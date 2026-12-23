@@ -744,6 +744,6 @@ def test_unit_records_the_host_each_child_ran_on(unit, monkeypatch):
     with kb.connect_closing(board="delegations") as conn:
         run = kb.latest_run(conn, unit.task_id)
     assert run.metadata["child_placement"] == [
-        {"host": "mac-studio-m3u", "requested": False, "reason": None},
-        {"host": "ace-ai", "requested": True, "reason": None}]
+        {"host": "mac-studio-m3u", "requested": False, "reason": None, "studio_reason": None},
+        {"host": "ace-ai", "requested": True, "reason": None, "studio_reason": None}]
     assert dpp.child_host_recorder is None

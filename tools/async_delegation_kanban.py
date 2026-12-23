@@ -479,7 +479,7 @@ def _archive_quietly(task_id: str) -> bool:
     kb = _kb()
     try:
         with kb.connect_closing(board=_board()) as conn:
-            return bool(kb.archive_task(conn, task_id))
+            return bool(kb.archive_task(conn, task_id, release_children=True))
     except Exception:
         logger.warning("async_delegation_kanban_archive_failed task_id=%s", task_id, exc_info=True)
         return False
@@ -535,7 +535,7 @@ def _replay_cancels(conn, live: Dict[str, str]) -> None:
         try:
             row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is not None and row["status"] not in ENDED_STATUSES:
-                kb.archive_task(conn, task_id)
+                kb.archive_task(conn, task_id, release_children=True)
         except Exception:
             logger.warning("async_delegation_kanban_cancel_replay_failed task_id=%s", task_id, exc_info=True)
 
@@ -594,7 +594,7 @@ def _mark_drained(conn, task_id: str, delegation_id: str, status: str) -> int:
     kb = _kb()
     if status != "archived":
         try:
-            if not kb.archive_task(conn, task_id):
+            if not kb.archive_task(conn, task_id, release_children=True):
                 row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if row is None or row["status"] != "archived":
                     return 0

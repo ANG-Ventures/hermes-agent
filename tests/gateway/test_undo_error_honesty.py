@@ -285,7 +285,7 @@ def test_empty_with_rows_incident_signature_warns(store, monkeypatch, caplog):
     with the active_count — not a silent DEBUG."""
     import logging
 
-    def fake_undo(session_id, n):
+    def fake_undo(session_id, n, *, db=None):
         return {
             "rewound_ids": [],
             "message": "nothing to undo",
@@ -306,7 +306,7 @@ def test_true_healthy_empty_stays_debug(store, monkeypatch, caplog):
     noise for the normal 'nothing to undo' case."""
     import logging
 
-    def fake_undo(session_id, n):
+    def fake_undo(session_id, n, *, db=None):
         return {"rewound_ids": [], "active_count": 0, "target_id": None}
     monkeypatch.setattr(hermes_undo, "undo", fake_undo)
     with caplog.at_level(logging.DEBUG, logger="gateway.session"):
@@ -316,3 +316,29 @@ def test_true_healthy_empty_stays_debug(store, monkeypatch, caplog):
     )
 
 
+def test_concurrent_undo_of_two_stores_stays_on_its_own_store(store, tmp_path, monkeypatch):
+    """/undo runs on worker threads: profile B's call landing between A's store lookup and A's
+    rewind must not redirect A onto B's state.db."""
+    other = SessionDB(db_path=tmp_path / "other.db")
+    try:
+        dbs = {"sid-a": store._db, "sid-b": other}
+        for sid, db in dbs.items():
+            db.create_session(sid, source="telegram")
+            _seed(db, sid)
+        monkeypatch.setattr(store, "_db_for_session_id", dbs.__getitem__)
+        real_undo, nested = hermes_undo.undo, []
+
+        def interleaved(session_id, *args, **kwargs):
+            if session_id == "sid-a" and not nested:
+                nested.append(store.rewind_session("sid-b", 1))
+            return real_undo(session_id, *args, **kwargs)
+
+        monkeypatch.setattr(hermes_undo, "undo", interleaved)
+        assert store.rewind_session("sid-a", 1)["rewound_ids"]
+        assert nested[0]["rewound_ids"]
+        assert [len(db.get_messages(sid, include_inactive=False)) for sid, db in dbs.items()] == [3, 3]
+        # /redo resolves the same owner store /undo used, not the ambient one.
+        assert store.restore_session("sid-b", 1)["reactivated_count"] == 1
+        assert len(other.get_messages("sid-b", include_inactive=False)) == 4
+    finally:
+        other.close()

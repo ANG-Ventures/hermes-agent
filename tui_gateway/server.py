@@ -2688,11 +2688,6 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
     return active
 
 
-# ``hermes_undo`` runs on one module-global store, and session.undo runs on the RPC pool: one session's
-# undo must not run on the store another session's undo just installed.
-_undo_core_lock = threading.Lock()
-
-
 def _run_undo_core(session: dict, verb: str, n: int) -> dict | None:
     """Run ``hermes_undo.<verb>`` on the store that owns this session's row; None when it is unavailable."""
     import hermes_undo
@@ -2703,12 +2698,8 @@ def _run_undo_core(session: dict, verb: str, n: int) -> dict | None:
         if persistence is None:
             return None
         # The undo core speaks the ``SessionDB`` verbs; this is a second handle on the same shared store.
-        with _undo_core_lock, contextlib.closing(SessionDB(store_location(persistence.scope))) as store:
-            previous, hermes_undo._session_db = hermes_undo._session_db, store
-            try:
-                return getattr(hermes_undo, verb)(session["session_key"], n)
-            finally:
-                hermes_undo._session_db = previous
+        with contextlib.closing(SessionDB(store_location(persistence.scope))) as store:
+            return getattr(hermes_undo, verb)(session["session_key"], n, db=store)
 
 
 def _undo_hint_after(session: dict, rewound_ids: list[int], params: dict | None) -> dict:

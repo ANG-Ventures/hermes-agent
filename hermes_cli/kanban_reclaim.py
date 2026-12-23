@@ -6,21 +6,20 @@ never became "preserved, then deleted" and ~750 trees sat on fleet-scratch. Ace 
 done card, delete the tree AFTER preserving it as an attachment on the card.
 
 Per card:
-  capture  every file outside a repository plus every untracked/ignored file inside one, minus build
-           residue (``kanban_survivor._is_residue`` + ``_DERIVED_DIRS``), into
-           ``workspace-reclaim-<card>-<utc>.tar.gz``; tracked changes as ``git diff --binary HEAD`` per
-           repository into ``workspace-reclaim-<card>-<utc>.patch``. Stored through ``kanban_survivor._store``.
+  hold     a tree with any git data stays, and no git runs in it (``kanban_survivor.local_hold``, operator
+           ruling on t_75cd16e1): an operator removes finished checkouts by hand.
+  capture  every other file, minus build residue (``kanban_survivor._is_residue`` + ``_DERIVED_DIRS``), into
+           ``workspace-reclaim-<card>-<utc>.tar.gz``, stored through ``kanban_survivor._store``.
   verify   the stored tarball re-read from the attachment dir hashes to the sha computed before the write
-           and lists exactly the planned members; each patch section ``git apply --check``s against its
-           repository's HEAD tree in a throwaway index.
+           and lists exactly the planned members.
   delete   ``kanban_db.safe_remove_workspace_dir(..., reclaimed=...)``: the same containment, liveness,
            owner, retention and audit gates, then ``remove_workspace_dir`` re-reads the tree and refuses
            if it changed since the capture. The survivor row records ``kind: reclaimed`` with
            ``ref: reclaimed:<attachment id>``; one ``workspace_reclaimed`` event names the attachments and
            the bytes freed.
 
-Anything the capture cannot express (an unpushed commit, a stash, a skip-worktree flag, a nested
-repository under residue, a capture over the attachment cap, a remote-host tree) HOLDS with a reason.
+Anything else the capture cannot express (a capture over the attachment cap, a remote-host tree) HOLDS
+with a reason.
 """
 
 from __future__ import annotations
@@ -32,7 +31,6 @@ import json
 import os
 import subprocess
 import tarfile
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,8 +40,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_survivor as ks
 
-# The held reasons a capture resolves (card body + spec §1). "local commits not on any remote" is NOT
-# here: a diff and a tarball do not carry commits.
+# The held reasons a capture resolves (card body + spec §1).
 RECLAIMABLE_PREFIXES = (
     "survivor_unavailable: remote workspace held: dirty, ignored or untracked work",
     "survivor_unavailable: missing repositories (.) are vouched for only by an unbound operator survivor",
@@ -55,7 +52,6 @@ RECLAIMABLE_PREFIXES = (
 )
 _TERMINAL = ("done", "archived")
 _RAW_CAP = 256 * 1024 * 1024   # stop reading before compressing a tree that cannot fit the attachment cap
-SECTION = "# workspace-reclaim repository: "
 
 
 class ReclaimHeld(ValueError):
@@ -70,37 +66,13 @@ def _residue_dir(name: str) -> bool:
     return name in ks._RESIDUE_DIRS or name in ks._DERIVED_DIRS
 
 
-def _residue_rel(rel: str) -> bool:
-    parts = [p for p in rel.split("/") if p]
-    return any(_residue_dir(p) for p in parts[:-1]) or (
-        bool(parts) and any(fnmatch.fnmatchcase(parts[-1], f) for f in ks._RESIDUE_FILES))
-
-
-def _git(repo: Path, *args: str, env=None) -> bytes:
-    return ks._git(repo, *args, env=env).stdout
-
-
-def _git_text(repo, *args: str) -> str:
-    """ks.stranded's git: raises on failure; ls-remote is the one network read."""
-    net = bool(args) and args[0] == "ls-remote"
-    return ks._git(repo, *args, network=net, timeout=60 if net else 30).stdout.decode("utf-8", "surrogateescape")
-
-
 @dataclass
 class Plan:
     workspace: Path
     files: list = field(default_factory=list)       # workspace-relative paths, sorted
-    diffs: dict = field(default_factory=dict)       # repo key -> (head sha, diff bytes)
     total_bytes: int = 0                            # lstat size of everything under the tree
     capture_bytes: int = 0                          # raw size of the planned members
     fingerprint: str = ""
-
-
-def _holds_git(root: Path) -> bool:
-    for _here, dirs, files in os.walk(root, onerror=_raise):
-        if ".git" in dirs or ".git" in files or ("HEAD" in files and "objects" in dirs and "refs" in dirs):
-            return True
-    return False
 
 
 def _raise(exc):
@@ -118,105 +90,30 @@ def _tree_bytes(workspace: Path) -> int:
     return total
 
 
-def _repo_dirt(repo: Path, key: str, workspace: Path, repo_set: set, files: list) -> Optional[tuple]:
-    """Add the repository's untracked/ignored non-residue files to ``files``; return (head, diff) or None."""
-    head = ks._git(repo, "rev-parse", "--verify", "HEAD", check=False)
-    try:
-        why = ks.stranded(_git_text, repo, ("HEAD",) if head.returncode == 0 else ())
-    except (ks.SurvivorUnavailable, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        raise ReclaimHeld(f"repository {key}: stranded work unknown ({type(exc).__name__})") from exc
-    if why:
-        raise ReclaimHeld(f"repository {key} has {why}")
-    if _git(repo, "stash", "list").strip():
-        raise ReclaimHeld(f"repository {key} has stashes")
-    flags = _git(repo, "ls-files", "-v", "-z").decode("utf-8", "surrogateescape")
-    if any(r[:1] == "S" or r[:1].islower() for r in flags.split("\0") if len(r) > 2):
-        raise ReclaimHeld(f"repository {key} has skip-worktree or assume-unchanged files")
-    recs = [r for r in _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored",
-                            "--ignore-submodules=none").decode("utf-8", "surrogateescape").split("\0") if r]
-    tracked = False
-    for rec in recs:
-        code, rel = rec[:2], rec[3:]
-        if code not in ("??", "!!"):
-            tracked = True
-            continue
-        full = repo / rel.rstrip("/")
-        if rel.endswith("/"):
-            # A collapsed directory: git did not descend (an ignored dir, or a nested repository).
-            if full in repo_set:
-                continue
-            if any(_residue_dir(part) for part in rel.split("/") if part):
-                if _holds_git(full):
-                    raise ReclaimHeld(f"nested repository under residue in {key}: {rel}")
-                continue
-            _scan(full, workspace, repo_set, files)
-        elif not _residue_rel(rel):
-            files.append(str(full.relative_to(workspace)))
-        elif _holds_residue_repo(full, repo):
-            raise ReclaimHeld(f"nested repository under residue in {key}: {rel}")
-    if not tracked:
-        return None
-    if head.returncode:
-        raise ReclaimHeld(f"repository {key} has staged files but no commit")
-    sha = head.stdout.decode().strip()
-    return sha, _git(repo, "diff", "--binary", "--no-color", "--no-ext-diff", "HEAD")
-
-
-def _holds_residue_repo(path: Path, top: Path) -> bool:
-    roots = [p for p in (path.parent, *path.parents) if _residue_dir(p.name) and p.is_relative_to(top)]
-    return bool(roots) and _holds_git(roots[-1])
-
-
-def _scan(root: Path, workspace: Path, repo_set: set, files: list) -> None:
-    """Every non-residue file under ``root`` that no repository below it owns."""
-    for here, dirs, names in os.walk(root, onerror=_raise):
+def _scan(workspace: Path) -> list:
+    """Every non-residue file under ``workspace``, workspace-relative."""
+    files = []
+    for here, dirs, names in os.walk(workspace, onerror=_raise):
         here_p = Path(here)
-        keep = []
-        for d in dirs:
-            p = here_p / d
-            if p in repo_set or d == ".git":
-                continue
-            if _residue_dir(d):
-                if _holds_git(p):
-                    raise ReclaimHeld(f"nested repository under residue: {p.relative_to(workspace)}")
-                continue
-            if p.is_symlink():
-                files.append(str(p.relative_to(workspace)))
-                continue
-            keep.append(d)
-        dirs[:] = keep
-        for n in names:
-            if n == ".git":
-                continue
-            rel = str((here_p / n).relative_to(workspace))
-            if not any(fnmatch.fnmatchcase(n, f) for f in ks._RESIDUE_FILES):
-                files.append(rel)
+        links = [d for d in dirs if not _residue_dir(d) and (here_p / d).is_symlink()]
+        dirs[:] = [d for d in dirs if not _residue_dir(d) and d not in links]
+        names = [n for n in names if not any(fnmatch.fnmatchcase(n, f) for f in ks._RESIDUE_FILES)]
+        files.extend(str((here_p / n).relative_to(workspace)) for n in links + names)
+    return sorted(files)
 
 
 def plan(workspace: Path) -> Plan:
     """What a capture of ``workspace`` would hold. Raises ReclaimHeld / SurvivorUnavailable / OSError."""
     workspace = Path(workspace).resolve(strict=True)
-    repos = ks._repos(workspace)
-    repo_set = set(repos)
-    out = Plan(workspace=workspace)
-    files: list = []
-    # Loose files: everything outside every repository (the worker's scratch dir).
-    if workspace not in repo_set:
-        _scan(workspace, workspace, repo_set, files)
-    for repo in repos:
-        key = str(repo.relative_to(workspace)) if repo != workspace else "."
-        dirt = _repo_dirt(repo, key, workspace, repo_set, files)
-        if dirt is not None:
-            out.diffs[key] = dirt
-    out.files = sorted(set(files))
+    held = ks.local_hold(workspace)
+    if held:
+        raise ReclaimHeld(held)
+    out = Plan(workspace=workspace, files=_scan(workspace))
     h = hashlib.sha256()
     for rel in out.files:
         st = os.lstat(workspace / rel)
         out.capture_bytes += st.st_size
         h.update(f"f\0{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "surrogateescape"))
-    for key in sorted(out.diffs):
-        sha, diff = out.diffs[key]
-        h.update(f"d\0{key}\0{sha}\0{hashlib.sha256(diff).hexdigest()}\n".encode())
     out.fingerprint = h.hexdigest()
     out.total_bytes = _tree_bytes(workspace)
     return out
@@ -235,35 +132,7 @@ def _tarball(p: Plan) -> bytes:
     return data
 
 
-def _patch(p: Plan) -> bytes:
-    return b"".join(f"{SECTION}{key} base {sha}\n".encode() + diff
-                    for key, (sha, diff) in sorted(p.diffs.items()))
-
-
-def _sections(data: bytes) -> dict:
-    out, key, chunk = {}, None, []
-    for line in data.splitlines(keepends=True):
-        if line.startswith(SECTION.encode()):
-            if key is not None:
-                out[key] = b"".join(chunk)
-            key, chunk = line[len(SECTION):].decode().rsplit(" base ", 1), []
-            key = (key[0], key[1].strip())
-        else:
-            chunk.append(line)
-    if key is not None:
-        out[key] = b"".join(chunk)
-    return out
-
-
-def _apply_check(repo: Path, sha: str, diff: bytes) -> bool:
-    with tempfile.TemporaryDirectory(prefix="kanban-reclaim-index-") as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
-        ks._git(repo, "read-tree", sha, env=env)
-        res = ks._git(repo, "apply", "--check", "--cached", "--binary", "-", input=diff, env=env, check=False)
-        return res.returncode == 0
-
-
-def _verify(conn, task_id, p: Plan, tar_ref: dict, patch_ref: Optional[dict]) -> None:
+def _verify(conn, task_id, p: Plan, tar_ref: dict) -> None:
     stored = ks._attachment_dir(conn, task_id) / Path(tar_ref["path"]).name
     data = stored.read_bytes()
     if hashlib.sha256(data).hexdigest() != tar_ref["sha256"]:
@@ -271,19 +140,6 @@ def _verify(conn, task_id, p: Plan, tar_ref: dict, patch_ref: Optional[dict]) ->
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         if sorted(m.name for m in tar.getmembers()) != p.files:
             raise ReclaimHeld("stored capture does not list the planned files")
-    if patch_ref is None:
-        return
-    stored = ks._attachment_dir(conn, task_id) / Path(patch_ref["path"]).name
-    data = stored.read_bytes()
-    if hashlib.sha256(data).hexdigest() != patch_ref["sha256"]:
-        raise ReclaimHeld("stored patch does not match the sha computed before the write")
-    sections = _sections(data)
-    if {k for k, _ in sections} != set(p.diffs):
-        raise ReclaimHeld("stored patch does not hold every repository's diff")
-    for (key, sha), diff in sections.items():
-        repo = p.workspace if key == "." else p.workspace / key
-        if not _apply_check(repo, sha, diff):
-            raise ReclaimHeld(f"stored patch for {key} does not apply to {sha[:12]}")
 
 
 def _attachment_id(conn, task_id, path) -> int:
@@ -297,14 +153,8 @@ def capture(conn, task_id: str, p: Plan) -> dict:
     utc = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     stem = f"workspace-reclaim-{task_id}-{utc}"
     tar_ref = ks._store(conn, task_id, f"{stem}.tar.gz", _tarball(p), "application/x-tar+gzip")
-    patch_ref = None
-    if p.diffs:
-        patch_ref = ks._store(conn, task_id, f"{stem}.patch", _patch(p), "text/x-diff")
-    _verify(conn, task_id, p, tar_ref, patch_ref)
+    _verify(conn, task_id, p, tar_ref)
     attachments = [dict(tar_ref, id=_attachment_id(conn, task_id, tar_ref["path"]), files=len(p.files))]
-    if patch_ref:
-        attachments.append(dict(patch_ref, id=_attachment_id(conn, task_id, patch_ref["path"]),
-                                repositories=sorted(p.diffs)))
     return {"ref": f"reclaimed:{attachments[0]['id']}", "attachments": attachments,
             "fingerprint": p.fingerprint, "bytes_freed": p.total_bytes}
 
@@ -313,6 +163,9 @@ def verify_unchanged(workspace: Path, reclaimed: dict) -> None:
     """The deleter's last read: the tree must still be what the capture holds."""
     if plan(workspace).fingerprint != reclaimed["fingerprint"]:
         raise ks.SurvivorUnavailable("survivor_unavailable: reclaim held (workspace changed after its capture)")
+    held = ks.git_hold(workspace)   # last: the scan skips residue dirs, so a clone landing there changes no fingerprint
+    if held:
+        raise ks.SurvivorUnavailable(f"survivor_unavailable: reclaim held ({held})")
 
 
 def record(conn, task_id: str, reclaimed: dict) -> dict:
@@ -394,17 +247,12 @@ def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
         if not dry_run:
             _hold(conn, c, why)
         return dict(row, outcome="held", why=why)
-    row.update(bytes=p.total_bytes, files=len(p.files), capture_bytes=p.capture_bytes,
-               repositories_with_diff=sorted(p.diffs))
+    row.update(bytes=p.total_bytes, files=len(p.files), capture_bytes=p.capture_bytes)
     if dry_run:
         try:
             # The apply's size checks (raw cap, compressed attachment cap) run in capture(); without them the dry
             # run said would-reclaim for 5 cards / 19.7 GB the apply then held (t_00064579).
             _tarball(p)
-            # capture() stores the patch through ks._store, which refuses one over the attachment limit
-            # (Prism 3ab5a651e66e): the tarball can fit while the patch does not.
-            if p.diffs and len(_patch(p)) > kb.KANBAN_ATTACHMENT_MAX_BYTES:
-                raise ks.SurvivorUnavailable("survivor_unavailable: implementation artifact exceeds attachment limit")
         except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
             return dict(row, outcome="held", why=str(exc).removeprefix("survivor_unavailable: "))
         return dict(row, outcome="would-reclaim")

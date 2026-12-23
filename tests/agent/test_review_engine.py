@@ -219,6 +219,10 @@ def test_start_review_dispatches_background_and_completes(monkeypatch):
     monkeypatch.setattr(dt, "_run_single_child", fake_run_single_child)
     monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(re_mod, "_load_review_credentials_cfg", lambda: None)
+    # t_4b6e6c7a: with the pool as the default placement the reviewer still runs beside the checkout it reviews.
+    from tools import delegate_pool_placement as dpp
+
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
 
     msgs = [
         {"role": "user", "content": "open a PR for the fix"},
@@ -226,6 +230,7 @@ def test_start_review_dispatches_background_and_completes(monkeypatch):
     ]
     result = start_review(_fake_parent(), msgs, "check the tests")
     assert result["status"] == "dispatched"
+    assert "studio_reason: /review reads the parent session's checkout" in result["placement"][0]
 
     # The reviewer briefing carries the conversation excerpt + user prompt.
     assert "PR #77 opened" in built["context"]

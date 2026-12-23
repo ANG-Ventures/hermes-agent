@@ -28,7 +28,7 @@ from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_ho
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
-from gateway.session_room_shape import SessionRoomShapeMixin
+from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from gateway.session_routing_state import RoutingIndexState
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
 from gateway.session_transcript import SessionTranscriptMixin
@@ -960,6 +960,14 @@ def is_single_principal_session(
     return group_sessions_per_user and (thread_sessions_per_user or not thread_id)
 
 
+def named_profile_key_prefix(profile: str) -> str:
+    """``agent:<ns>:`` prefix of every session key a NAMED profile owns, for bulk rekey/purge.
+    Raises for ``default``: its namespace is the launch profile's live conversations."""
+    if not profile or profile == "default":
+        raise ValueError(f"profile identity rekey/purge applies to named profiles only, got {profile!r}")
+    return _session_key_namespace(profile) + ":"
+
+
 def build_session_key(
     source: SessionSource, group_sessions_per_user: bool = True,
     thread_sessions_per_user: bool = False, profile: Optional[str] = None,
@@ -1064,6 +1072,12 @@ def parse_session_key(session_key: str) -> Optional[dict]:
         and (parts[1] in ("main", "main~") or PROFILE_ID_RE.match(parts[1]))
     ):
         return None
+    is_matrix = parts[2] == Platform.MATRIX.value
+    if is_matrix and len(parts) > 5:
+        # ``!room:server`` holds a colon of its own. Ids are typed, so a ``$event`` is the thread in
+        # any chat type (threaded messages keep the room's ``group``) and an ``@user`` never is.
+        room, *rest = _matrix_ids(":".join(parts[4:]))
+        parts[4:] = [room, *(i for i in rest if i.startswith("$"))]
     chat_at = _slack_chat_slot(parts) if parts[2] == Platform.SLACK.value else 4
     result = {"platform": parts[2], "chat_type": parts[3], "chat_id": parts[chat_at]}
     if chat_at == 5:
@@ -1071,7 +1085,7 @@ def parse_session_key(session_key: str) -> Optional[dict]:
     if parts[1] != "main":
         result["profile"] = profile_from_session_key_namespace(parts[1])
     if len(parts) > chat_at + 1 and (
-        parts[3] in {"dm", "thread"}
+        is_matrix or parts[3] in {"dm", "thread"}
         or (parts[2] == Platform.SLACK.value and _SLACK_THREAD_TS_RE.match(parts[chat_at + 1]))
     ):
         result["thread_id"] = parts[chat_at + 1]
@@ -1857,7 +1871,7 @@ class SessionStore(
         old, new = (old_name or "").strip(), (new_name or "").strip()
         if not old or not new or old == new:
             return 0
-        old_ns, new_ns = _session_key_namespace(old) + ":", _session_key_namespace(new) + ":"
+        old_ns, new_ns = named_profile_key_prefix(old), named_profile_key_prefix(new)
         self._ensure_loaded()
         with self._lock:
             held = self._state.unparsed_routes
@@ -1900,7 +1914,7 @@ class SessionStore(
         name = (profile or "").strip()
         if not name:
             return 0
-        ns = _session_key_namespace(name) + ":"
+        ns = named_profile_key_prefix(name)
         self._ensure_loaded()
         with self._lock:
             held = self._state.unparsed_routes
@@ -1975,7 +1989,7 @@ class SessionStore(
     # restart-resume freshness gate (#85709).
     def switch_session(
         self, session_key: str, target_session_id: str, *, expected_session_id: Optional[str] = None,
-        preserve_prompt_pin: bool = True,
+        preserve_prompt_pin: bool = True, preserve_route_preferences: bool = True,
     ) -> Optional[SessionEntry]:
         """Point a session key at an existing session ID (``/resume``): ends the current row and
         reopens the target so resume matches the CLI.
@@ -1985,6 +1999,13 @@ class SessionStore(
         across an await (async-delegation re-pin) cannot overwrite a concurrent /new or /resume.
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
         starts a different conversation on the same routing key.
+
+        The chat's own state follows the same rule: with ``preserve_prompt_pin`` the /stop marker,
+        ``metadata``, ``had_any_turn`` and ``last_served_identity`` move with the key.
+        ``preserve_route_preferences`` carries the persisted /model identity and /reasoning
+        override; /resume clears them and /branch applies its own inheritance rules, so both opt
+        out. Never carried, because they describe the outgoing transcript or its turn: token
+        counters, ``route_known``, ``suspended``, ``resume_*`` and ``active_turn_*``.
         """
         def _cas_entry_locked() -> Optional[SessionEntry]:
             entry = self._entries.get(session_key)
@@ -2010,6 +2031,21 @@ class SessionStore(
         with self._lock:
             old_entry = _cas_entry_locked()
             if old_entry is not None and old_entry.session_id != target_session_id:
+                carried: dict[str, Any] = {}
+                if preserve_prompt_pin:
+                    carried.update(  # metadata holds the chat's terminal cwd too
+                        metadata=dict(old_entry.metadata), had_any_turn=old_entry.had_any_turn,
+                        user_stopped_at=old_entry.user_stopped_at,
+                        user_stopped_boot_id=old_entry.user_stopped_boot_id,
+                        user_stopped_message_id=old_entry.user_stopped_message_id,
+                        last_served_identity=old_entry.last_served_identity,
+                    )
+                if preserve_route_preferences:
+                    carried.update(
+                        model_override_identity=old_entry.model_override_identity,
+                        _model_override_identity_invalid=old_entry._model_override_identity_invalid,
+                        reasoning_override=old_entry.reasoning_override,
+                    )
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name, model_override=old_entry.model_override,
@@ -2018,12 +2054,7 @@ class SessionStore(
                         dict(old_entry.prompt_pin)
                         if preserve_prompt_pin and old_entry.prompt_pin is not None else None
                     ),
-                    # Keep this chat's terminal cwd over non-boundary repoints (e.g. compression-tip
-                    # binding heals). An explicit /resume opts out, and /new takes the reset path.
-                    metadata=(
-                        {"terminal_cwd": old_entry.metadata["terminal_cwd"]}
-                        if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
-                    ),
+                    **carried,
                 )
         if old_entry is None or old_entry.session_id == target_session_id:
             return old_entry
@@ -2173,8 +2204,9 @@ class SessionStore(
             store = self._persistence_for_session_id(session_id)
             if store is None:
                 return None
-            hermes_undo._session_db = hermes_undo.PersistenceUndoStore(store)
-            result = hermes_undo.undo(session_id, n)
+            # Passed, never published on the module: concurrent /undo of two profiles run on
+            # worker threads and would swap each other's store.
+            result = hermes_undo.undo(session_id, n, db=hermes_undo.PersistenceUndoStore(store))
         except RewindWouldOrphanError as e:
             # A concurrent turn is mid-flush (an assistant(tool_calls)→tool pair
             # is being written) so the rewind would transiently orphan a tool
@@ -2703,8 +2735,7 @@ class SessionStore(
         try:
             import hermes_undo
 
-            hermes_undo._session_db = hermes_undo.PersistenceUndoStore(store)
-            result = hermes_undo.redo(session_id, n)
+            result = hermes_undo.redo(session_id, n, db=hermes_undo.PersistenceUndoStore(store))
         except Exception as e:
             if _is_transient_db_busy(e):
                 logger.warning(

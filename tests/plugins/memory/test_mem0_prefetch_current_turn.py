@@ -1,7 +1,7 @@
 """mem0 recall on the CURRENT message (t_0b8b363a, ownership redo t_6149c231).
 
 The block injected on a turn comes from a search on that turn's own message, started in
-on_turn_start() and waited for at most ``prefetch_wait_s`` (search plus Gate B). on_turn_start()
+on_turn_start() and waited for at most ``prefetch_wait_s``. on_turn_start()
 returns a handle; the turn passes that same object to prefetch(turn_handle=...). The provider keeps
 no table of turn searches, so nothing else can reach one. Over budget: no block, never a stale one.
 The gbrain document leg is warmed from the previous message (per non-empty session id) and never
@@ -11,7 +11,6 @@ waited on. ``prefetch_on_current_turn: false`` restores the previous-message loo
 import itertools
 import json
 import logging
-import math
 import threading
 import time
 import urllib.error
@@ -63,11 +62,6 @@ def _turn(p, message, session_id=""):
     with the handle that start returned (as agent/turn_context.py passes it)."""
     h = p.on_turn_start(next(_TURNS), message, session_id=session_id)
     return p.prefetch(MemoryManager._strip_skill_scaffolding(message), session_id=session_id, turn_handle=h)
-
-
-def _unit(v):
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
 
 
 # ---- 1. current message ---------------------------------------------------------------------
@@ -149,31 +143,6 @@ def test_search_finished_during_prompt_assembly_costs_no_wait(monkeypatch, tmp_p
     t0 = time.monotonic()
     assert p.prefetch(q, turn_handle=h).startswith("## Mem0 Memory")
     assert time.monotonic() - t0 < 0.05
-
-
-def test_gate_b_runs_inside_the_budget(monkeypatch, tmp_path):
-    p = _provider(monkeypatch, tmp_path, prefetch_relevance_floor={"enabled": True, "min_cosine": 0.5})
-    monkeypatch.setattr(p, "_get_client", lambda: _Client())
-    budgets = []
-
-    def embed(texts, *, timeout=15, hard=False):
-        budgets.append((timeout, hard))
-        return [_unit([1, 0, 0]), _unit([0, 1, 0])]  # the one row is orthogonal -> dropped
-
-    monkeypatch.setattr(p, "_dedup_embed", embed)
-    assert _turn(p, "where is the backup schedule for the nas") == ""
-    assert budgets and budgets[0][0] <= 1.5 and budgets[0][1] is True  # bounded end to end
-
-
-def test_too_little_time_for_gate_b_fails_open(monkeypatch, tmp_path, caplog):
-    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=1.0,
-                  prefetch_relevance_floor={"enabled": True, "min_cosine": 0.5})
-    monkeypatch.setattr(p, "_get_client", lambda: _Client(delay=0.3))
-    monkeypatch.setattr(p, "_dedup_embed", lambda *a, **k: pytest.fail("no time left: must not embed"))
-    caplog.set_level(logging.INFO)
-    out = _turn(p, "where is the backup schedule for the nas")
-    assert out.startswith("## Mem0 Memory\n- row for")  # un-floored rows, as Gate B fails open today
-    assert any("outcome=failed_open reason=no_budget" in r.getMessage() for r in caplog.records)
 
 
 # ---- 3. gbrain documents off the waiting path -------------------------------------------------
@@ -325,16 +294,12 @@ def test_a_250k_message_makes_one_capped_search(monkeypatch, tmp_path):
     p = _provider(monkeypatch, tmp_path, prefetch_relevance_floor={"enabled": True})
     c = _Client()
     monkeypatch.setattr(p, "_get_client", lambda: c)
-    embedded = []
-    monkeypatch.setattr(p, "_dedup_embed",
-                        lambda texts, **k: embedded.append(texts[0]) or [_unit([1, 0])] * len(texts))
     msg = "where is the nas backup " + "x" * 250_000 + " tail words"
     out = _turn(p, msg)
     assert out.startswith("## Mem0 Memory")
     assert len(c.calls) == 1
     sent = c.calls[0]["query"]
     assert len(sent) == 4000 and sent == msg[:2000] + msg[-2000:]
-    assert embedded and len(embedded[0]) == 4000  # Gate B embeds the capped query too
 
 
 def test_mem0_search_tool_caps_the_query(monkeypatch, tmp_path):
@@ -962,27 +927,6 @@ def test_a_fast_failure_logs_an_error_outcome_with_type_and_status_only(
 
 
 # ---- Prism round 1 (#892) ------------------------------------------------------------------------
-def test_a_slow_gate_b_injects_the_answered_rows_and_never_trips_the_breaker(monkeypatch, tmp_path, caplog):
-    """The store answered fast, Gate B's embed outlives the turn's wait: the turn injects the rows
-    Gate B would fail open to, and five such turns leave the breaker closed."""
-    p = _provider(monkeypatch, tmp_path, prefetch_wait_s=1.1,
-                  prefetch_relevance_floor={"enabled": True, "min_cosine": 0.5})
-    monkeypatch.setattr(p, "_get_client", lambda: _Client())
-
-    def slow_embed(texts, **k):
-        time.sleep(1.3)
-        return None
-
-    monkeypatch.setattr(p, "_dedup_embed", slow_embed)
-    caplog.set_level(logging.INFO)
-    for i in range(5):
-        q = f"where is the backup schedule for the nas {i}"
-        assert _turn(p, q) == f"## Mem0 Memory\n- row for <{q}>"
-    assert p._consecutive_failures == 0 and not p._is_breaker_open()
-    lines = _wait_lines(caplog)
-    assert len(lines) == 5 and all("outcome=ok" in l and "gate_b=unfinished" in l for l in lines)
-
-
 def test_overlapping_consumers_on_one_manager_each_get_their_own_result(monkeypatch, tmp_path):
     """Turn A waits on its held search inside prefetch_all while turn B, on the same manager,
     consumes its ready search: B gets its row (the manager's one-prefetch-per-provider guard no

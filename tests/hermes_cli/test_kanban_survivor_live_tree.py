@@ -118,7 +118,7 @@ def test_landed_covers_all_recorded_repositories_with_independent_live_trees(boa
         "changed_files": ["a/a.py", "b/b.py"], "landed": entries,
     })
     assert kb.latest_run(board, tid).metadata["survivor"]["kind"] == "landed"
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 @pytest.mark.parametrize("unbound", [False, True], ids=["bound-reclaims", "unbound-holds"])
@@ -173,10 +173,9 @@ def test_landed_missing_repo_explicit_rescue_requires_bound_ref_for_cleanup(
         assert ws.exists()
         assert (child / "lost_impl.py").read_text() == "unpublished child bytes\n"
         held = survivor_mod._state(board, tid)[1]
-        assert held is not None and "recorded repository missing" in held
+        assert held is not None and "git checkout" in held
     else:
-        assert not ws.exists()
-        assert survivor_mod._state(board, tid)[1] is None
+        assert ws.exists() and "git checkout" in survivor_mod._state(board, tid)[1]  # git data keeps the tree (t_75cd16e1)
 
 
 @pytest.fixture
@@ -295,7 +294,7 @@ def test_home_clone_closes_against_the_live_tree(board, tmp_path):
     assert ref["matched_by"] == "canonical"
     assert ref["repository_path"] == str(live.resolve())
     assert ref["sha"] == head
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     # The live tree really carries the work the workspace held.
     assert git(live, "rev-parse", "HEAD") == head
     # Advisory only: the mirror hint never stands alone as the accept reason.
@@ -317,7 +316,7 @@ def test_rewritten_mirror_over_cap_uses_live_tree_instead(board, tmp_path, monke
     assert recorded["kind"] == "ref"
     assert recorded["refs"][0]["repository_path"] == str(live.resolve())
     assert recorded["refs"][0]["sha"] == head
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_no_survivor_kind_permits_deletion_by_patch_id(board, tmp_path):
@@ -476,7 +475,7 @@ def test_landed_accepts_the_live_home_tree_without_any_mirror_claim(board, tmp_p
     # old `published_sha` field (which WAS the accept reason) is gone.
     assert "published_sha" not in entry
     assert entry.get("published", {}).get("matched_by") in {None, "sha", "patch-id"}
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_landed_rejects_patch_id_whitespace_collision(board, tmp_path):
@@ -562,7 +561,7 @@ def test_landed_allows_ignored_workspace_files(board, tmp_path):
         "changed_files": [".gitignore"],
         "landed": [{"repo_path": str(live), "sha": head}],
     })
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_landed_accepts_byte_identical_rewritten_workspace_history(board, tmp_path):
@@ -591,7 +590,7 @@ def test_landed_accepts_byte_identical_rewritten_workspace_history(board, tmp_pa
     assert entry["workspace_repositories"] == [{
         "repository": ".", "head": workspace_head, "matched_by": "exact-diff",
     }]
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_landed_rejects_replaced_workspace_commit_without_discarding_raw_work(board, tmp_path):
@@ -640,7 +639,7 @@ def test_landed_allows_unrelated_edit_to_inherited_path(board, tmp_path):
         "changed_files": ["implementation.py"],
         "landed": [{"repo_path": str(live), "sha": landed}],
     })
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 @pytest.mark.parametrize("rewritten", [False, True])
@@ -700,7 +699,7 @@ def test_landed_allows_unrelated_canonical_addition(board, tmp_path):
         "changed_files": ["implementation.py"],
         "landed": [{"repo_path": str(live), "sha": work}],
     })
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     assert _execution_value(live) == 1
 
 
@@ -775,7 +774,7 @@ def test_landed_rename_checks_both_source_and_destination(board, tmp_path, resto
     else:
         assert kb.complete_task(board, tid, metadata=metadata)
         assert kb.latest_run(board, tid).metadata["survivor"]["kind"] == "landed"
-        assert not ws.exists()
+        assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_landed_rejects_a_disposable_repository(board, tmp_path):
@@ -939,8 +938,7 @@ def test_landed_cleanup_keeps_a_truthful_row_when_the_manifest_changes(board, tm
     # rename is the cheapest (`_verify_landed` records the live branch).
     git(live, "branch", "-m", "renamed")
 
-    assert remove_workspace_dir(board, tid, ws)
-    assert not ws.exists()
+    assert not remove_workspace_dir(board, tid, ws) and ws.exists()  # git data keeps the tree (t_75cd16e1)
 
     stored = stored_survivor(board, tid)
     assert stored["kind"] == "landed", stored

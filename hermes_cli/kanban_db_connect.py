@@ -2240,6 +2240,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     (``complete_task`` & co.) must never run under an open outer transaction,
     since those side effects would fire while the outer txn can still roll back.
     """
+    from hermes_cli.kanban_linear_checkpoint import name_refusal
+
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
         if not allow_nested:
@@ -2254,11 +2256,12 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         mark = _post_commit_mark(conn)
         try:
             yield conn
-        except Exception:
+        except Exception as exc:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute(f"ROLLBACK TO {savepoint}")
                 conn.execute(f"RELEASE {savepoint}")
             _post_commit_truncate(conn, mark)
+            name_refusal(conn, exc)
             raise
         else:
             conn.execute(f"RELEASE {savepoint}")
@@ -2272,12 +2275,13 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         yield conn
         if guarded_before is not None:
             _kb._record_pending_foreign_action(conn, guarded_before)
-    except Exception:
+    except Exception as exc:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("ROLLBACK")
         _post_commit_drop(conn)
+        name_refusal(conn, exc)
         raise
     else:
         try:

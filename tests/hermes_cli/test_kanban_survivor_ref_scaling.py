@@ -304,7 +304,7 @@ def test_contained_head_capture_is_flat_in_ref_count(board, monkeypatch):
         (many_tid,),
     ).fetchone()
     assert row is not None, "completion dropped the survivor row"
-    assert row["held_reason"] is None, f"survivor HELD: {row['held_reason']}"
+    assert "git checkout" in row["held_reason"], row["held_reason"]
 
     assert many_spawns < few_spawns * 3, (
         f"contained-HEAD capture scales with published ref count: "

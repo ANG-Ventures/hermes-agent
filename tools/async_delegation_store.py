@@ -866,10 +866,12 @@ def _preview(value: Any) -> Any:
     return value
 
 
+#: What a batch result says about children that fell back from the pool to this host (delegate_pool_placement).
+PLACEMENT_KEYS = ("placement_warning", "local_fallbacks")
 _PREVIEW_CHILD_FIELDS = ("task_index", "status", "summary", "error", "model", "role", "goal",
                          "exit_reason", "api_calls", "duration_seconds", "placement")
 _PREVIEW_RESULT_FIELDS = ("status", "summary", "error", "exit_reason", "api_calls",
-                          "duration_seconds", "total_duration_seconds", "model")
+                          "duration_seconds", "total_duration_seconds", "model", *PLACEMENT_KEYS)
 
 
 def _preview_result(result: Any) -> Any:
@@ -1536,6 +1538,10 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
             "total_duration_seconds": _envelope_safe(
                 _safe_get(result, "total_duration_seconds")),
         })
+        for key in PLACEMENT_KEYS:
+            value = _safe_get(result, key, _MISSING)
+            if value is not _MISSING:
+                payload[key] = _envelope_safe(value)
     # Forced secret projection of the child's output, only now that every value is plain JSON: the
     # redactor walks and converts what it is given, which runner objects can turn into an exception.
     from agent.subagents.redaction import redact_child_result

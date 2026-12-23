@@ -14,7 +14,9 @@ reads that list, loads the named values and masks them exactly.
   so a block of backup codes is masked code by code. Shorter fragments are never registered. A
   ``notes`` value registers only its code-shaped tokens (backup codes, PINs): its other tokens are
   words, model numbers, dates, and as tokens they masked them in tool results and sent replies
-  (t_0c30bfb4).
+  (t_0c30bfb4). Every other free-text class is treated the same (``_prose_class``, t_c1db3ed9): ``unknown``
+  (a field nobody classed), ``card`` and any class this build does not know. A one-token value of any
+  class is still masked whole.
 * Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``. Grow-only: a
   refresh adds what the records hold now and never drops a form already loaded, so a value served
   earlier stays masked after its cache record is refreshed or removed. Fail-keep: an error reading the
@@ -52,6 +54,8 @@ _PRINTABLE_CLASS = "printable"
 _NOTES_CLASS = "notes"  # free text: only its code-shaped tokens are registered (module docstring)
 _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
 _DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
+# bcdef-83925, 4f2a-9c1e-77b0: equal-width hex groups of 4+ chars, a recovery code (needs a digit and a letter)
+_HEX_GROUPS = re.compile(r"[0-9A-Fa-f]{4,}(?:-[0-9A-Fa-f]{4,})+")
 _DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt].*)?|(\d{1,2})-(\d{1,2})-(\d{4})")  # 2026-12-10[T22:41:00Z]
 
 
@@ -72,7 +76,8 @@ def _is_date(t: str) -> bool:
 
 def _code_token(tok: str) -> bool:
     """A note token that reads as a code (backup code, PIN), not a word, model number, date or address:
-    all digits or hyphen-joined digit groups, or letters and digits in 3+ runs that mix case, or in 4+ runs
+    all digits or hyphen-joined digit groups, or equal-width hex groups of 4+ chars holding a digit and a
+    letter, or letters and digits in 3+ runs that mix case, or in 4+ runs
     (Prism 97f116dfe0c6, f3464d0550d0). A date or ISO timestamp is never a code (Prism 1dba6ce8cd3c)."""
     t = tok.strip(".,;:!?()[]{}<>\"'`")
     if _is_date(t):
@@ -81,10 +86,32 @@ def _code_token(tok: str) -> bool:
         return True
     if not (any(c.isdigit() for c in t) and any(c.isalpha() for c in t)):
         return False
+    if _HEX_GROUPS.fullmatch(t) and len({len(g) for g in t.split("-")}) == 1:
+        return True  # a fixed-width hex recovery code; spark-e047 and msa2-1 are not hex throughout (Prism e760bde5920a)
     runs = len(_ALNUM_RUN.findall(t))
     if runs >= 3 and any(c.islower() for c in t) and any(c.isupper() for c in t):
         return True  # k7Qp2xRa; a capitalised word plus digits (Windows11, iPhone16) is a word
     return runs >= 4
+
+
+def _prose_class(cls: str) -> bool:
+    """True when a value of class ``cls`` is free text: its whole value and each line are mask forms, and of
+    its whitespace tokens only the code-shaped ones (``_code_token``), as for ``notes`` since t_0c30bfb4.
+
+    Free text is every class that is not one of the vault's token classes (``secret_needles.PAGED`` minus
+    ``secret_needles.PROSE``: a password, a key, an OTP, a PIN, an identity or recovery value, whose every
+    token is the secret). So ``notes``, ``card``, ``unknown`` (a field nobody classed: a rotation note, a
+    status line) and any class this build does not know are free text. Measured 2026-12-23 (t_c1db3ed9): two
+    ``unknown`` prose fields served to one session turned 17 ordinary words of 6+ chars, a host name and a
+    date into masks in its tool results and stored replies. A one-token value of any class is still masked
+    whole: it is its own whole value. ``page-secret`` keeps its own rule (tokens only when it holds a digit).
+    """
+    if cls == _NOTES_CLASS:
+        return True
+    if cls == _PAGE_CLASS:
+        return False
+    from agent import secret_needles as sn
+    return cls in sn.PROSE or cls not in sn.PAGED
 
 
 _SWITCH = "redact_served_in_replies_and_logs"
@@ -316,13 +343,15 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
         if value is None:
             continue
         # A note's words are never a mask form on any path; its codes are (t_0c30bfb4, Prism 97f116dfe0c6).
+        # The same holds for every free-text class (_prose_class, t_c1db3ed9).
         toks = cls != 'page-secret' or any(ch.isdigit() for ch in value)
-        for form in _forms(value, tokens=toks, notes=cls == _NOTES_CLASS):
+        prose = _prose_class(cls)
+        for form in _forms(value, tokens=toks, notes=prose):
             if len(values) >= _MAX_VALUES_PER_SESSION:
                 _count("cap_reached")
                 break
             values[form] = None
-        for form in _forms(value, tokens=toks, notes=cls == _NOTES_CLASS):
+        for form in _forms(value, tokens=toks, notes=prose):
             if form in values:
                 reply[form] = None
     return (tuple(sorted(values, key=len, reverse=True)), tuple(sorted(reply, key=len, reverse=True)))

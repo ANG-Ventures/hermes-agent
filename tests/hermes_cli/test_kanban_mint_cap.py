@@ -67,18 +67,16 @@ def test_the_old_env_var_cannot_reinstate_a_cap(kanban_home, monkeypatch, env):
 
 
 def test_no_default_cap_path_remains():
-    for name in ("MINT_CAP_PER_DAY", "MINT_CAP_WINDOW_S", "mint_cap", "mint_count_24h", "mint_cap_bypass"):
+    for name in ("MINT_CAP_PER_DAY", "MINT_CAP_WINDOW_S", "mint_cap", "mint_count_24h", "mint_cap_bypass",
+                 "check_mint_cap"):
         assert not hasattr(kb, name), name
     src = Path(kb.__file__).read_text()
     assert "HERMES_KANBAN_MINT_CAP" not in src.replace('``HERMES_KANBAN_MINT_CAP``', "")
 
 
-def test_compat_shims_are_inert(kanban_home):
-    """Callers that still import MintCapError / call check_mint_cap keep working; nothing raises."""
+def test_mint_cap_error_still_imports():
+    """kanban_linear_in still names MintCapError in an except clause; nothing raises it."""
     assert issubclass(kb.MintCapError, ValueError)
-    with kb.connect() as conn:
-        _mint(conn, "ci-red-owner", 30)
-        assert kb.check_mint_cap(conn, "ci-red-owner") is None
 
 
 def test_idempotency_key_still_returns_the_existing_card(kanban_home):

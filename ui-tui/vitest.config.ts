@@ -5,6 +5,7 @@ import { workerSlotLimit } from '../scripts/vitest-worker-slots.mjs'
 export default defineConfig(async () => ({
   test: {
     maxWorkers: await workerSlotLimit(),
-    exclude: ['dist/**', 'node_modules/**']
+    exclude: ['dist/**', 'node_modules/**'],
+    setupFiles: ['./vitest.setup.ts']
   }
 }))

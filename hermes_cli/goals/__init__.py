@@ -30,6 +30,8 @@ from hermes_cli.goals.manager import (
     gather_background_processes,
     GOAL_ALREADY_SEEN_KICK,
     GOAL_CHECKIN_PREFIX,
+    GOAL_REPORT_LINE,
+    GOAL_REPORT_PREFIX,
     goal_judge_available,
     goal_kick_prompt,
     GoalContract,
@@ -53,6 +55,7 @@ from hermes_cli.goals.manager import (
     run_gate,
     same_active_goal,
     save_goal,
+    turn_was_real_event,
     undo_idle_wake,
 )
 
@@ -71,6 +74,8 @@ __all__ = [
     "DRAFT_CONTRACT_SYSTEM_PROMPT",
     "GOAL_ALREADY_SEEN_KICK",
     "GOAL_CHECKIN_PREFIX",
+    "GOAL_REPORT_LINE",
+    "GOAL_REPORT_PREFIX",
     "GoalContract",
     "GoalGate",
     "GoalManager",
@@ -101,5 +106,6 @@ __all__ = [
     "run_kanban_goal_loop",
     "same_active_goal",
     "save_goal",
+    "turn_was_real_event",
     "undo_idle_wake",
 ]

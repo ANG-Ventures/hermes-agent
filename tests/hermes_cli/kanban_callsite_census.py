@@ -168,6 +168,8 @@ _cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush", 
      "reconcile_status_requests")
 # the one local send decision linear-sync filters its cards through, read only (t_c373b737 round 1)
 _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
+# the in-scope cards whose id cold recovery refuses, board-wide, read only (t_7cf15b0c)
+_cls("admin", "hermes_cli.kanban_linear_out.", "unrecoverable_cards")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")

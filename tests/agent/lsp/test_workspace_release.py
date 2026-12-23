@@ -109,7 +109,7 @@ def _kanban_home(tmp_path: Path, monkeypatch) -> Path:
     return home
 
 
-# Production removal paths; each returns (root that goes away, sibling root that stays, remove()).
+# Production removal paths; each returns (root that is released, sibling root that stays, remove()).
 def _kanban_worktree(project, tmp_path, monkeypatch):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
@@ -184,7 +184,7 @@ def test_workspace_removal_releases_only_its_language_servers(entry, mock_pyrigh
 
         remove()
 
-        assert not gone.exists(), "the production removal path must have removed the tree"
+        assert gone.exists() is (entry in (_kanban_worktree, _kanban_scratch)), "kanban keeps git data (t_75cd16e1)"
         assert all(gone_s not in f for c in svc._clients.values() for f in c.workspace_folders)
         if len(clients) == 2:  # single-root: the released process is gone, the sibling's is not
             (gone_key,) = [k for k in clients if k[1] == gone_s]

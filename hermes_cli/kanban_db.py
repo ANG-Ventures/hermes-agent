@@ -5728,11 +5728,6 @@ def mint_cap_applies(created_by: Optional[str]) -> bool:
     return not any(by.lower().startswith(p) for p in AUTOMATED_CREATOR_HUMAN_PREFIXES)
 
 
-def check_mint_cap(conn: sqlite3.Connection, created_by: Optional[str], *, now: Optional[int] = None) -> None:
-    """Retired no-op (the per-creator mint cap was removed 2026-11-09). Kept for API compatibility only."""
-    return
-
-
 # Mint moratorium (Ace 2026-11-08 22:5x, t_fb98bedc): while ``<kanban root>/state/kanban-mint-moratorium`` exists,
 # the creators on a DENY LIST mint no NEW card. Narrowed from "every automated creator" on Ace's ruling 2026-12-21
 # (Discord msg 1584577169643012249, t_74e34bfc): the stop was meant for the sources that filed cards in mass;
@@ -14525,7 +14520,7 @@ def safe_remove_workspace_dir(
         from hermes_cli.kanban_survivor import remove_workspace_dir
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason, outcome=AUDIT_ATTEMPT,
                                   detail='remote=' + remote_host.name)
-        removed = remove_workspace_dir(conn, task_id, path, remote_host=remote_host, remote_root=remote_root)
+        removed = remove_workspace_dir(conn, task_id, path, remote_host=remote_host)
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason,
                                   outcome=AUDIT_DELETE if removed else AUDIT_FAILED,
                                   detail='remote=' + remote_host.name)
@@ -17791,10 +17786,90 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
         raise
 
 
+class WaitingChildrenError(ValueError):
+    """Archive refused: open cards wait on the target (t_6b639ece). A ValueError, so the dashboard answers 409.
+
+    An archived parent satisfies a gating edge like a done one, so archiving an UNFINISHED card released its
+    children at once: on 2026-12-22 two children of a dropped step went ready ahead of its open predecessor."""
+
+
+def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Row]:
+    """``(id, status, title, kind)`` of every card a gating edge from the unfinished ``task_id`` still holds."""
+    return conn.execute(
+        "SELECT c.id, c.status, c.title, COALESCE(l.kind, ?) AS kind FROM task_links l "
+        "JOIN tasks c ON c.id = l.child_id JOIN tasks p ON p.id = l.parent_id "
+        "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        "AND p.status NOT IN ('done', 'archived') "
+        "AND c.status NOT IN ('done', 'archived') ORDER BY c.id",
+        (DEFAULT_LINK_KIND, task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
+    ).fetchall()
+
+
+def _check_child_home(conn: sqlite3.Connection, child_id: str) -> Optional[MutationActor]:
+    """The guard ``link`` applies to its child, for an edge :func:`archive_task` writes. The archive's own wrapper
+    has cleared the bound actor by now and keeps it in the pending check."""
+    pending = _PENDING_HOME_CHECK.get()
+    token = _MUTATION_ACTOR.set(pending["actor"] if pending else None)
+    try:
+        return check_home_session(conn, child_id, "link")
+    finally:
+        _MUTATION_ACTOR.reset(token)
+
+
+def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) -> None:
+    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind (a gating edge the child already
+    has there stays as it is). Runs in the archive's write txn, so a refused edge leaves the graph as it was. The
+    old edge goes: an ``after-merge`` one outlives an archive."""
+    from hermes_cli import kanban_after_merge as am
+    target = get_task(conn, new_parent)
+    if target is None or target.status in ("done", "archived") or new_parent == task_id:
+        state = "unknown" if target is None else target.status
+        raise WaitingChildrenError(
+            f"--reparent {new_parent} ({state}) would hold nothing; name another card that is still open")
+    for child in _waiting_children(conn, task_id):
+        cid, kind = child["id"], child["kind"]
+        if child["status"] == "running":
+            raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
+        override = _check_child_home(conn, cid)
+        existing = dict(parent_links(conn, cid)).get(new_parent)
+        if existing in GATING_LINK_KINDS:
+            kind = existing
+        conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
+        if cid == new_parent or _would_cycle(conn, new_parent, cid):
+            raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
+        if kind == LINK_KIND_BLOCKS:
+            am.refuse_close_condition_deadlock(conn, new_parent, cid)
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) "
+            "ON CONFLICT(parent_id, child_id) DO UPDATE SET kind = excluded.kind", (new_parent, cid, kind))
+        _append_event(conn, cid, "unlinked", {"parent": task_id, "child": cid})
+        _append_event(conn, cid, "linked", {"parent": new_parent, "child": cid, "kind": kind})
+        _inherit_notify_subs(conn, cid, (new_parent,))
+        if override is not None:
+            record_foreign_action(conn, cid, "link", override, subscribe=False)
+
+
+def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
+    """Raise :class:`WaitingChildrenError` naming each child the archive would release. Runs in its write txn."""
+    held = _waiting_children(conn, task_id)
+    if not held:
+        return
+    names = "; ".join(f"{c['id']} [{c['status']}] {c['title']}" for c in held)
+    open_parents = [pid for pid, kind in parent_links(conn, task_id)
+                    if kind in GATING_LINK_KINDS and get_task(conn, pid).status not in ("done", "archived")]
+    hint = f"--reparent {open_parents[0]}" if open_parents else "--reparent <open card>"
+    raise WaitingChildrenError(
+        f"{len(held)} card(s) wait on it and would stop waiting: {names}. "
+        f"Use {hint} to make them wait on that card instead, or --release-children to let them go")
+
+
 @_home_session_guarded("archive")
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
+                 release_children: bool = False, reparent: Optional[str] = None) -> bool:
     """Archive ``task_id``. Raises :class:`kanban_open_pr.ClosedUnmergedPrError` (no state change) when
-    the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189).
+    the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189), and
+    :class:`WaitingChildrenError` when open cards wait on it and neither
+    ``release_children`` nor ``reparent`` (an open card they wait on instead) was given (t_6b639ece).
 
     A *running* task's host-local worker is terminated after commit (#76196):
     the kill is contingent on THIS caller winning the archive transition, and
@@ -17815,6 +17890,10 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
     with write_txn(conn):
+        if reparent:
+            _reparent_children(conn, task_id, reparent)
+        elif not release_children:
+            _refuse_if_waiting(conn, task_id)
         prior = conn.execute(
             "SELECT worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),
@@ -24303,6 +24382,15 @@ def list_runs(
     q += " ORDER BY started_at ASC, id ASC"
     rows = conn.execute(q, params).fetchall()
     return [Run.from_row(r) for r in rows]
+
+
+def read_card_runs(task_id: str) -> Optional[tuple[list[Run], set[int]]]:
+    """A card's runs and the ids of those that spawned a worker; None for no such card. Opens its own handle."""
+    with connect_closing() as conn:
+        if get_task(conn, task_id) is None:
+            return None
+        spawned = {e.run_id for e in list_events(conn, task_id) if e.kind == "spawned"}
+        return list_runs(conn, task_id), spawned
 
 
 def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:

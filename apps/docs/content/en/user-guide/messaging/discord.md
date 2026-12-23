@@ -804,6 +804,23 @@ Click a numbered button to answer, or click **Other** to type a free-form respon
 
 The buttons disable themselves once a choice is made so duplicate clicks don't double-resolve the prompt. Configure the response timeout via `agent.clarify_timeout` in `~/.hermes/config.yaml` (default `3600` seconds; `0` or less = unlimited). If you don't respond within the timeout, the agent unblocks with `"outcome": "timed_out"` and adapts rather than hanging. Reply `skip` to skip a question.
 
+### Questions nobody waits for
+
+With `wait=false` the agent posts 1 to 5 questions right under its final message and ends its turn. Each question has one row of 2 to 4 buttons. Your tap arrives in the same chat as a message from you, with the question quoted and your pick below it, and starts the next turn like anything you type. You can also just type an answer.
+
+- The buttons never expire and keep working after a gateway restart (one small file per open question message in `~/.hermes/gateway/asks/`).
+- Each question takes one tap. The message then shows the pick and its buttons are disabled.
+- Only one person's tap counts: `ask_owner_id` when set, otherwise the person the turn was answering. Anyone else gets a private refusal.
+- A question marked `irreversible` (it spends money or starts something that cannot be undone) never has buttons. You type the answer.
+
+```yaml
+discord:
+  ask_buttons: true     # false = no buttons, every such question is answered by typing
+  ask_owner_id: ""      # your user ID; needed for buttons in turns started by cron or another bot
+```
+
+Changes to these two keys apply after a gateway restart.
+
 ### Prompt layout
 
 Interactive prompts (command approvals, `clarify` questions, and slash-command confirmations) share one layout: the **plain message** carries the full payload — the command and why it was flagged plus the approval deadline, or the question and reply hint — the **embed card** underneath is a header only, and the buttons sit below the card. Everything you need to decide is in the plain text, so the prompt reads correctly on clients that hide or detach embeds, and nothing is shown twice on clients that render them.

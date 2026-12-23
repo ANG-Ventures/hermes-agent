@@ -98,8 +98,22 @@ delete refuse it.
 nothing copies back: mem0 lacks what was written since, and those memories are only in Hindsight. Writes still queued
 for Hindsight stay in the queue file.
 
-**Order of the write flip.** Let `capture_queue.db` drain its mem0 rows, run a last catch-up, then set `backend`. Rows still
-queued for mem0 are kept but only a profile on `backend: mem0` drains them.
+**Order of the write flip.** Let `capture_queue.db` drain its mem0 rows, run a last catch-up, then set `backend`. Saves
+still held for mem0 (queue rows, the maintenance window's journal) are kept, but only a profile on `backend: mem0` would
+send them. A provider that starts on `backend: hindsight` and finds some logs one ERROR with the counts. Hand them over
+once per machine, after its last profile is flipped and before `window.py close`:
+
+    HERMES_HOME=~/.hermes venv/bin/python -m plugins.memory.mem0.readdress --dry-run   # counts per profile and target
+    HERMES_HOME=~/.hermes venv/bin/python -m plugins.memory.mem0.readdress             # exit 0 = nothing left for mem0
+
+It refuses (exit 2) while that profile is on `backend: mem0`, contacts no store, and a second run changes nothing. A turn
+goes to the bank of the profile that queued it. It stays held (exit 1, reason printed) while that profile is on mem0,
+when the profile pins no `user_id` (the row does not say whose turn it was), or while it is being sent. The profiles of
+one machine must share one `hindsight_host`, and must have pinned the same `user_id` when the turn was queued.
+
+The moved rows are sent once the drain pause is over, by the next session (with capture on, also the next turn) of a
+profile with that bank: on an idle machine, send one message. A row whose earlier send to mem0 timed out may have landed
+there and been imported; Hindsight then holds that text twice.
 
 On `backend: hindsight` (`hindsight_backend.py`):
 
@@ -133,7 +147,7 @@ Who loads this plugin, and what each step means for them. The keys come from the
 | cron agent jobs | yes (`skip_memory=False`) | mem0 | as CLI | as CLI |
 | background review (`mem0_remember`) | own provider, rebuilt when `mem0.json` changes | mem0 | mem0 (duplicate check and write) | Hindsight |
 | delegate children, the review fork's own agent, curator, batch runner, Feishu comments | no (`skip_memory=True`) | nothing | nothing | nothing |
-| `window.py replay` / `close` | client only | mem0 | mem0 | mem0: replay before the last catch-up |
+| `window.py replay` / `close` | client only | mem0 | mem0 | mem0: replay before the last catch-up, or run `readdress` first |
 | `hermes doctor`, `memory setup`, `config_schema.py`, `resolve_capture` importers | config only | no store call | no store call | no store call |
 | `scripts/mem0-destructive-e2e.py` | yes, by hand | mem0 | writes mem0, search Hindsight: expect stale reads | Hindsight: point it at a scratch bank |
 
@@ -304,7 +318,7 @@ re-opens it for another 2 minutes. Only a success closes it.
 Off by default: with `prefetch_on_current_turn` absent or false the block answers the previous
 message (the old lookup). With `prefetch_on_current_turn: true` in a profile's mem0.json, the mem0
 block on a turn comes from a search on that turn's own message. The search starts when
-the turn starts (`on_turn_start`) and the turn waits for it, with Gate B, at most
+the turn starts (`on_turn_start`) and the turn waits for it at most
 `prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result

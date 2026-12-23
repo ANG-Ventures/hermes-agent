@@ -136,7 +136,7 @@ def test_complete_is_not_starved_by_ref_count(board, monkeypatch):
         (tid,),
     ).fetchone()
     assert row is not None and row["survivor"], "survivor row must still be recorded"
-    assert row["held_reason"] is None
+    assert "git checkout" in row["held_reason"]
 
 
 @pytest.mark.parametrize("transition", ["block", "request_review", "request_changes"])
@@ -264,4 +264,4 @@ def test_complete_is_not_starved_before_or_after_the_durable_write(
         (tid,),
     ).fetchone()
     assert row is not None and row["survivor"], "survivor row must still be recorded"
-    assert row["held_reason"] is None
+    assert "git checkout" in row["held_reason"]

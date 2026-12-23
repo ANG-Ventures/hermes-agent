@@ -59,6 +59,7 @@ def _wire(user_config, **runner_attrs):
         _make_bg_review_callbacks=lambda: (lambda message: None, lambda: None),
         _merge_turn_request_overrides=TurnRunner._merge_turn_request_overrides,
         _clarify_callback_sync=lambda *a, **k: None,
+        _ask_callback=lambda *a, **k: None,
         _notice_callback_sync=lambda *a, **k: None,
         # Fork (t_b2e9bb23): wiring redelivers a route-change line a previous send dropped.
         _flush_route_notice_outbox=lambda: 0,

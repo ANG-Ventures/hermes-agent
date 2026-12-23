@@ -257,11 +257,6 @@
    "why": "messaging-platform names (discord/telegram/...) are an enum written by the gateway; LOWER on both sides is the canonical compare for a value users also type.",
    "where": "hermes_cli/kanban_db_notify.py:714 dedupe_notify_subs"
   },
-  "hermes_cli/kanban_db_workspace.py::_cleanup_worktree_workspace::affix::branch::if branch.startswith(\"wt/\"):": {
-   "verdict": "kept",
-   "why": "argv/namespace check on a branch name (`-` = a flag passed where a branch was expected; `wt/` = the dispatcher's own worktree-branch namespace); case-sensitive startswith is already byte-exact.",
-   "where": "hermes_cli/kanban_db_workspace.py:422 _cleanup_worktree_workspace"
-  },
   "hermes_cli/kanban_diagnostics.py::_aux_slot_explicit::fold::provider::provider = str(slot.get(\"provider\") or \"\").strip().lower()": {
    "verdict": "kept",
    "why": "provider ids are canonical lower-case aliases (hermes_cli.models.normalize_provider folds the same way before alias lookup); every side of these compares is folded identically. Model ids are NOT folded (see kanban_worker_route._model_key).",

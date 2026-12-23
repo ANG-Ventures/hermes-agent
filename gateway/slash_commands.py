@@ -5233,7 +5233,9 @@ class GatewaySlashCommandsMixin(
         try:
             from hermes_undo import _content_to_text, _new_tail, _preview_text, _strip_injected_markers
 
-            rows = [row.as_wire_row() for row in self.persistence.messages.read_transcript(session_id)]
+            # The store /undo rewound, not the ambient one.
+            store = self.session_store._persistence_for_session_id(session_id)
+            rows = [row.as_wire_row() for row in store.messages.read_transcript(session_id)]
             tail = _new_tail(rows)
             text = _strip_injected_markers(_content_to_text(tail.get("content"))) if tail else ""
         except Exception as e:

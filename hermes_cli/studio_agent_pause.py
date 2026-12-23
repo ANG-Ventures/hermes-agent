@@ -13,6 +13,12 @@ plus one WARNING per version of the file. A broken pause file must not stop the 
 Every place that starts an agent asks :func:`wait_reason` (or :func:`state`) first; the table of those places is
 ``scripts/check_studio_agent_pause_sites.py``, which fails CI on a new one. A start that waits is listed under
 ``state/studio-agent-waiting/`` (:func:`waiting`, :func:`sync_waiting`), which ``fleet-pause`` counts.
+
+Kanban dispatch and recurring agent cron jobs also ask :func:`load_hold` (t_5cacdb6f): the agent start line, which holds
+new starts by itself while this host's run queue is long. Only those two: their queue survives a gateway restart. A
+delegated child, a wake child or a review fork has no such queue, so the line never holds one. The rule, its numbers and its kill switch are ``fleet_placement/admission.py``
+``admit_start`` and hermes-home ``fleet/allocation-policy.json`` ``agent_start_line``. Two differences from the pause:
+a pool host is no way around it, because the agent loop runs here wherever its commands run; and it ends by itself.
 """
 
 from __future__ import annotations
@@ -117,6 +123,25 @@ def wait_reason() -> Optional[str]:
     return f"{CODE} ({text[:200].replace('(', '[').replace(')', ']')})"
 
 
+def load_hold(*, book: bool = False) -> Optional[str]:
+    """``studio_load (<why>)`` while new starts wait for this host's run queue to shorten, else None. Never raises.
+
+    ``book=True`` counts one start when the answer is None: ask it right before the start, once per start."""
+    from hermes_cli.fleet_placement import admission
+    return admission.admit_start(_state_dir().parent, book=book)
+
+
+def start_wait() -> Optional[str]:
+    """Why a new agent may not start on this host now (the pause, else the start line), or None."""
+    return wait_reason() or load_hold()
+
+
+def is_load_wait(reason) -> bool:
+    """Is ``reason`` a string :func:`load_hold` made?"""
+    from hermes_cli.fleet_placement import admission
+    return str(reason or "").startswith(admission.START_CODE + " ")
+
+
 def exempt_cron_jobs() -> Tuple[str, ...]:
     """Config ``studio_agent_pause.exempt_cron_jobs``: ids or exact names of recurring agent cron jobs that run anyway.
 
@@ -169,6 +194,20 @@ def sync_waiting(kind: str, ids: Iterable[str], *, key: str = "") -> None:
         os.replace(tmp, path)
     except Exception as exc:
         logger.debug("studio agent pause: waiting list not written: %s", exc)
+
+
+def waiting_counts() -> dict:
+    """{kind: starts that wait} over every live process on this host."""
+    import psutil
+    out: dict = {}
+    for path in (_state_dir() / WAITING_DIR_NAME).glob("*.json"):
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8-sig"))
+            if psutil.pid_exists(int(doc["pid"])):
+                out[str(doc["kind"])] = out.get(str(doc["kind"]), 0) + len(doc["ids"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return out
 
 
 @contextmanager

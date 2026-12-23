@@ -666,6 +666,7 @@ class BoomerangWakeState:
 import asyncio  # noqa: E402
 import copy  # noqa: E402
 import contextvars  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 import re  # noqa: E402
@@ -752,6 +753,10 @@ _VERDICT_RE = re.compile(
 # reconciler knows a claimed child is dead.
 _INFLIGHT: dict = {}
 
+#: Wake children run on their own threads, not the loop's default executor (32): the Studio agent pause can hold them for
+#: hours, and every ``asyncio.to_thread`` of the gateway would then wait behind them (t_5cacdb6f).
+_CHILD_THREADS = ThreadPoolExecutor(max_workers=256, thread_name_prefix="boomerang-child")
+
 
 def stop_file_path() -> Path:
     from hermes_constants import get_hermes_home
@@ -763,6 +768,10 @@ def stop_file_path() -> Path:
 _LAST_ENABLED: dict = {}
 
 
+# Sender name of this module's lines in notify.py's send ledger.
+_NOTIFY_PRODUCER = "boomerang-wake"
+
+
 def _default_post_logs(text: str) -> None:
     """One line to #logs through notify.py, off the caller's thread (enabled() runs on the loop)."""
     def _send() -> None:
@@ -771,7 +780,8 @@ def _default_post_logs(text: str) -> None:
 
             script = _kw._alert_notify_script()  # noqa: SLF001
             if script is not None:
-                _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[1]])  # noqa: SLF001
+                _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[1]],  # noqa: SLF001
+                                 producer=_NOTIFY_PRODUCER)
         except Exception as exc:
             logger.debug("kanban boomerang-wake: #logs line not posted: %s", exc)
 
@@ -789,7 +799,8 @@ def _default_post_alerts(text: str) -> None:
     script = _kw._alert_notify_script()  # noqa: SLF001
     if script is None:
         raise RuntimeError("notify.py unavailable")
-    if not _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[0]]):  # noqa: SLF001
+    if not _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[0]],  # noqa: SLF001
+                            producer=_NOTIFY_PRODUCER):
         raise RuntimeError("notify.py send failed")
 
 
@@ -825,6 +836,9 @@ ROW_MECHANICAL_WAKE = "mechanical_wake"
 ROW_REVIEW_HUMAN = "own_repo_review_human"
 #: Its stop file, read every tick: present = that handoff is ``none`` again (today's plain wake).
 REVIEW_HANDOFF_STOP_FILE = "boomerang-wake-review-handoff.disabled"
+#: t_e5ac47cf, read every tick: present = a card that says ``operator-read: required`` gets the first-read child
+#: again; absent = its hand-off to a human reviewer wakes the home session at once.
+OPERATOR_READ_STOP_FILE = "boomerang-wake-operator-read.disabled"
 #: Outcomes of a handoff child that answered its review episode (the deadman's child is then skipped).
 #: request_changes: a handoff child's send-back. Not comment_why_waits (t_ff6f4be4 round 2): a park-return child's
 #: receipt is claimed on the review_requested event, which hermes-home's deadman does not count, so its page
@@ -849,6 +863,12 @@ def review_handoff_stop_file_path() -> Path:
     from hermes_constants import get_hermes_home
 
     return get_hermes_home() / "state" / REVIEW_HANDOFF_STOP_FILE
+
+
+def operator_read_stop_file_path() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "state" / OPERATOR_READ_STOP_FILE
 
 
 def park_return_stop_file_path() -> Path:
@@ -885,6 +905,14 @@ def human_reviewer(payload: Optional[dict], task: Any) -> bool:
     if not kb.is_human_reviewer(reviewer):
         return False
     return not review_handoff_stop_file_path().exists()
+
+
+def operator_read(task: Any) -> bool:
+    """t_e5ac47cf: the card body says ``operator-read: required`` (the landing rule's own pattern). False while
+    the row's stop file is present."""
+    from hermes_cli.kanban_operator_read import REQUIRED_RE
+
+    return bool(REQUIRED_RE.search(_field(task, "body") or "")) and not operator_read_stop_file_path().exists()
 
 
 def review_episode_answered(state: "BoomerangWakeState", board: Optional[str], task_id: str,
@@ -1117,6 +1145,7 @@ def collect_candidates(kb: Any, conn: Any, board: str, task: Any, events: list, 
             payload = review_payload(kb, conn, task_id, _field(task, "result"), ev.payload, ev.run_id,
                                      pr_health, memo)
             payload["human_reviewer"] = human_reviewer(ev.payload, task)
+            payload["operator_read"] = operator_read(task)
             payload["park_return"] = park_return(ev.payload, task)
         disp = classify_event(ev.kind, payload, task, retries)
         if disp.verdict == "auto":
@@ -2265,8 +2294,24 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "attempts": 0, "created_at": _time.time()}
 
 
+ONE_COMMENT_STOP_FILE = "boomerang-one-comment.disabled"
+
+
+def _verdict_on_card(comments: list, summary: str, tag: str) -> bool:
+    """t_cf95bcf6: the executor's own ``[boomerang-wake] <action>:`` comment of this delegation already says
+    ``summary``, so the ``boomerang:`` breadcrumb would repeat it (12-16..12-23: 6,079 of 13,133 comments by this
+    author were such repeats). Kill switch: ``<HERMES_HOME>/state/boomerang-one-comment.disabled``."""
+    from hermes_constants import get_hermes_home
+
+    if (get_hermes_home() / "state" / ONE_COMMENT_STOP_FILE).exists():
+        return False
+    return any(c.author == AUTHOR and c.body.startswith(f"{MARKER} ") and summary in c.body
+               and tag[:-1] in c.body for c in comments)
+
+
 def _breadcrumb(entry: dict, result: dict) -> None:
-    """The card's ``boomerang:`` comment, once per delegation. Best-effort: a failure logs and never
+    """The card's ``boomerang:`` comment, once per delegation and only when no executor comment of that delegation
+    carries the same summary. Best-effort: a failure logs and never
     raises past the handback (ruling t_e98f651e-handback-first-then-everything, Prism 9def48086ed1)."""
     from hermes_cli import kanban_db as kb
 
@@ -2276,8 +2321,10 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     try:
         conn = kb.connect(board=entry.get("board"))
         try:
-            if not any(c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
-                       for c in kb.list_comments(conn, entry["task_id"])):
+            comments = kb.list_comments(conn, entry["task_id"])
+            if not _verdict_on_card(comments, summary, tag) and not any(
+                    c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
+                    for c in comments):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
                     kb.add_comment(conn, entry["task_id"], AUTHOR, f"boomerang: {row} {summary} {tag}")
         finally:
@@ -3344,8 +3391,12 @@ def _live_agent(runner: Any, session_key: str) -> tuple:
 def _db_parent(runner: Any, home: Any) -> Any:
     """Route-only parent when no live agent exists (``no_live_parent``): an AIAgent on the gateway's
     runtime for the home session. It carries no transcript: its child runs fresh on the written
-    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride."""
+    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride.
+    A flagship session's model is swapped for the ``opus`` slot (``cold_route``, t_fdefac57). With no
+    usable Opus lane the parent keeps the home route and ``_cold_refusal`` says why: the dispatcher
+    runs an operator override off it, and never the parent's own model."""
     from run_agent import AIAgent
+    from gateway.kanban_wake_child_route import NoColdLane, cold_route
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
     # Fail closed on an unreadable provider_routing: building the parent anyway would send the
@@ -3358,17 +3409,24 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
+    home_provider, refusal, chain = runtime.get("provider"), None, runner._refresh_fallback_model()
+    try:
+        model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
+    except NoColdLane as exc:
+        refusal = str(exc)
     kw = dict(runtime)
     kw.pop("_fallback_notice", None)
     # The runtime kwargs carry no model unless a fallback route chose one; without it the child's
     # every turn sent model="" (400, puppet lane 2026-10-24). Same precedence as a gateway turn.
     kw["model"] = model
-    kw["fallback_model"] = runner._refresh_fallback_model()
+    kw["fallback_model"] = chain
     # The same routing filters a live gateway turn builds its agent with; the child inherits them.
     kw.update(provider_routing_agent_kwargs(getattr(runner, "_provider_routing", None) or {}))
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
+    agent._wake_home_provider = home_provider   # the lane an override's bare model is read against
+    agent._cold_refusal = refusal
     return agent
 
 
@@ -3492,6 +3550,8 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     if status == "interrupted" and str(final or "").startswith(EXPLICIT_STOP_PREFIX):
         return status, final   # t_cc0f520a: an explicit stop of this child ends it; no fallback child
     why = _first_line(final, 160) if str(final or "").strip() else "empty final message"
+    if getattr(parent, "_cold_refusal", None):
+        return status, final   # t_fdefac57: no parent route to rerun on (a flagship with no Opus lane)
     if status != "failed":
         why = f"{status}: {why}"
     from gateway.kanban_wake_child_route import shown
@@ -3539,7 +3599,8 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     refusal: list = []
     refusal_token = FORK_REFUSAL.set(refusal)
     try:
-        raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode))
+        raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
+                            studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)
@@ -3652,7 +3713,8 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
         return "interrupted", _shutdown_reason(runner)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
-        return await asyncio.to_thread(run_child, parent, goal or build_goal(entry), mode)
+        return await asyncio.get_running_loop().run_in_executor(
+            _CHILD_THREADS, contextvars.copy_context().run, run_child, parent, goal or build_goal(entry), mode)
     finally:
         watcher.cancel()
 
@@ -3896,7 +3958,8 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     try:
         value, source = _wcr.requested(entry.get("wake_model"), sids)
         label = _wcr.shown(value)
-        out.update(_wcr.resolve_route(value, getattr(parent, "provider", None), source=source or "",
+        lane = getattr(parent, "_wake_home_provider", None) or getattr(parent, "provider", None)
+        out.update(_wcr.resolve_route(value, lane, source=source or "",
                                       task_id=str(entry.get("task_id") or ""), parent=parent,
                                       live_routing=routing) or {})
     except Exception as exc:
@@ -3983,6 +4046,9 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     try:
         parent, mode = await parent_resolver(runner, entry)
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
+        refusal = getattr(parent, "_cold_refusal", None)
+        if refusal and not (route and route.get("model")):   # t_fdefac57: only an override may run this wake
+            raise RuntimeError(refusal)
         if route and route.get("unusable"):   # t_54bbaca0: the parent runs it; the home is told why
             extra["wake_model_fallback"] = route.pop("unusable")
             route = route if (route.get("model") or route.get("effort")) else None
@@ -4279,7 +4345,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
             if i.get("kind") == "review_requested":
                 # the owner-wake queues a review handback only when its fleet PR is red/dirty
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
-                               human_reviewer=human_reviewer(i.get("payload"), task))
+                               human_reviewer=human_reviewer(i.get("payload"), task),
+                               operator_read=operator_read(task))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)

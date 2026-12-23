@@ -762,13 +762,17 @@ def is_gateway_supervisor_process(environ: Mapping[str, str] | None = None) -> b
     Selects the exit-75 restart route, so only markers of a manager with a restart policy count:
     systemd ``INVOCATION_ID``, launchd ``XPC_SERVICE_NAME`` (or the wrapper-forwarded
     ``HERMES_LAUNCHD_LABEL`` the grandchild sees), the s6 sentinel, or the explicit
-    ``--external-supervisor`` opt-in. The generalized ``HERMES_SUPERVISED_CHILD`` launcher marker is
-    deliberately NOT read here: the Windows Scheduled-Task launcher sets it without a restart policy
-    (#113670), and routing its ``/restart`` through exit 75 would leave the gateway dead.
+    ``--external-supervisor`` opt-in. ``XPC_SERVICE_NAME=application.<bundle>...`` is the app
+    coalition a macOS terminal (VS Code, iTerm) exports to its shells: nothing relaunches a gateway
+    started there. Any other label counts, so a hand-written plist keeps its restart route. The
+    generalized ``HERMES_SUPERVISED_CHILD`` launcher marker is deliberately NOT read here: the
+    Windows Scheduled-Task launcher sets it without a restart policy (#113670), and routing its
+    ``/restart`` through exit 75 would leave the gateway dead.
     """
     env = os.environ if environ is None else environ
-    xpc_service = env.get("XPC_SERVICE_NAME", "")
-    return bool(env.get("INVOCATION_ID") or env.get("HERMES_S6_SUPERVISED_CHILD") or (xpc_service and xpc_service != "0")
+    xpc_service = str(env.get("XPC_SERVICE_NAME", "") or "").strip()
+    launchd_job = xpc_service not in ("", "0") and not xpc_service.startswith("application.")
+    return bool(env.get("INVOCATION_ID") or env.get("HERMES_S6_SUPERVISED_CHILD") or launchd_job
                 or launchd_job_label(env)
                 or str(env.get(EXTERNAL_GATEWAY_SUPERVISOR_ENV, "")).strip().lower() in _TRUTHY)
 

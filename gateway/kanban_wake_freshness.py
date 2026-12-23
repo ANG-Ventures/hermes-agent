@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from typing import Any, Iterable, Optional
@@ -211,6 +212,7 @@ def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_t
 RELEASE_LOG_DIR = "kanban-wake-releases"
 LIVE, STALE_TERMINAL, STALE_NOTICE = "live", "stale-terminal", "stale-notice"
 STALE_SUPERSEDED, REDUNDANT = "stale-superseded", "redundant"
+STALE_REPARKED = "stale-reparked"   # t_cf95bcf6: a timer turn on a card its own session re-timed since
 BUSY_META_KEY = "kanban_wake_busy_at_enqueue"
 #: The note busy-queue coalescing appends to a folded card wake (run_busy._coalesce_card_wake).
 # run_busy._with_folded_note; the ``: <kinds>`` form is t_fae510f4's, the other one is t_4a891379's.
@@ -227,23 +229,26 @@ def release_log_dir():
     return get_hermes_home() / "logs" / RELEASE_LOG_DIR
 
 
-def _log_release(row: dict) -> None:
-    """Append one row; best-effort (a failed write logs and never blocks the wake)."""
+def _log_release(row: dict) -> bool:
+    """Append one row; best-effort (a failed write logs and never blocks the wake). True when it was written."""
+    written = False
     try:
         root = release_log_dir()
         root.mkdir(parents=True, exist_ok=True)
         day = time.strftime("%Y-%m-%d", time.localtime(row.get("released_at") or time.time()))
         with open(root / f"{day}.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
+        written = True
     except Exception as exc:
         logger.warning("kanban wake release log not written (%s): %s", row.get("card"), exc)
     logger.info("kanban_wake_release card=%s class=%s action=%s stage=%s wake=%s delegation=%s",
                 row.get("card"), row.get("class"), row.get("action"), row.get("stage"),
                 row.get("wake_id"), row.get("delegation"))
+    return written
 
 
-#: Off switch, read per release (no restart): while this file exists under the fleet root, the two
-#: release-only drop classes (stale-superseded, redundant) are log-only. Rows keep their class.
+#: Off switch, read per release (no restart): while this file exists under the fleet root, the three
+#: release-only drop classes (stale-superseded, redundant, stale-reparked) are log-only. Rows keep their class.
 DROPS_OFF = ("state", "kanban-wake-release-drops-off")
 #: A deciding action by the home session (Apollo 2026-12-03 05:26 on t_a5b60f4b). A plain comment is
 #: not one: it shows neither a decision nor that the session read the wake.
@@ -260,16 +265,19 @@ def release_drops_off() -> bool:
         return False
 
 
-def _session_acted(board: Optional[str], task_id: str, session_id: str, since: float) -> bool:
+def _session_acted(board: Optional[str], task_id: str, session_id: str, since: float, timer: bool = False) -> bool:
     """True when the target session took a DECIDING action on the card after ``since``: complete,
     archive, request-changes / sendback, or an operator APPROVE stamp (a comment carrying an APPROVE
-    review_coverage record). A plain comment does not count."""
+    review_coverage record). A plain comment does not count. ``timer``: ask :func:`_reparked` instead."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_close_on_guard import is_operator_approve_stamp
 
     marks = ",".join("?" * len(_DECIDING_KINDS))
     conn = kb.connect_readonly(board=board or None)
     try:
+        if timer:
+            conn.row_factory = sqlite3.Row   # the store readers address columns by name
+            return _reparked(kb.get_task(conn, task_id), kb.list_events(conn, task_id), session_id, since)
         if conn.execute(f"SELECT 1 FROM task_events WHERE task_id = ? AND actor_session_id = ? AND created_at > ? "
                         f"AND kind IN ({marks}) LIMIT 1", (task_id, session_id, since, *_DECIDING_KINDS)).fetchone():
             return True
@@ -282,6 +290,15 @@ def _session_acted(board: Optional[str], task_id: str, session_id: str, since: f
     finally:
         conn.close()
     return any(is_operator_approve_stamp(a, b) for a, b in stamps)
+
+
+def _reparked(task: Any, events: list, session_id: str, since: float) -> bool:
+    """t_cf95bcf6: the card's LATEST timer change is the target session's own, made after ``since``, and the card's
+    deadline is still ahead. A ``schedule_elapsed`` turn queued before it asks a question the session already
+    answered, and the new timer wakes it again, so dropping the old turn loses nothing."""
+    timers = [e for e in events if e.kind in ("scheduled", "schedule_wake_set")]
+    return bool(task and task.status == "scheduled" and (task.next_eligible_at or 0) > time.time() and timers
+                and timers[-1].actor_session_id == session_id and timers[-1].created_at > since)
 
 
 def _remember(memo: dict, key: Any, value: Any) -> None:
@@ -307,6 +324,9 @@ def _classify(card: dict, status: Optional[str], session_id: str) -> str:
     since = card.get("enqueued_at")
     if session_id and since is not None:
         try:
+            if kinds == ["schedule_elapsed"] and _session_acted(
+                    card.get("board"), str(card.get("task_id") or ""), session_id, float(since), timer=True):
+                return STALE_REPARKED
             if _session_acted(card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
                 return STALE_SUPERSEDED
         except Exception as exc:
@@ -325,6 +345,8 @@ def _drops(card: dict, cls: str, drops_off: bool = False) -> bool:
         return False
     if cls in (STALE_TERMINAL, STALE_NOTICE):
         return True
+    if cls == STALE_REPARKED:
+        return not drops_off
     if cls == STALE_SUPERSEDED and card.get("fork_died"):
         # Prism 914ed5501793 (round 2): the child died before handling the wake, so the home session
         # still owes that turn; an owner action after enqueue does not cover it (send-time t_525de3f0).
@@ -399,7 +421,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             **({"handback_action": card["handback_action"]} if card.get("handback_action") else {}),
             **({"fork_died": True} if card.get("fork_died") else {}),
             **({"revises": prior} if prior else {}),
-            **({"drops_off": True} if drops_off and cls in (STALE_SUPERSEDED, REDUNDANT) else {}),
+            **({"drops_off": True} if drops_off and cls in (STALE_SUPERSEDED, REDUNDANT, STALE_REPARKED) else {}),
             # Prism b2bc0ac2d618: a dropped boomerang turn is the only full copy of the child's read (the card
             # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
             **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),

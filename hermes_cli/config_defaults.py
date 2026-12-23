@@ -1636,9 +1636,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # A kanban-eligible unit whose card cannot spawn: "detached" runs it as a detached child process
         # (survives a restart; never a gateway thread). "in_process" is the kill switch (t_49e02567).
         "background_kanban_fallback": "detached",
-        # delegate_task placement="pool" (t_30537365): "opt_in" lets a task run its terminal/file commands on a
-        # fleet pool host leased from the allocator; "off" ignores the field (kill switch).
+        # Where a delegate_task child's terminal/file/execute_code commands run (tools/delegate_pool_placement.py):
+        #   "off"     - on this host; a task's placement="pool" is not honoured (kill switch).
+        #   "opt_in"  - on this host, unless the task says placement="pool": a fleet pool host leased from the
+        #               allocator (t_30537365).
+        #   "default" - on a pool host. This host takes placement="studio" plus a non-blank studio_reason, and
+        #               the call is refused without the reason (t_4b6e6c7a).
+        # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
+        # does, the child waits pool_wait_seconds for a host and then fails.
         "pool_placement": "off",
+        "pool_wait_seconds": 600,
         "surface_child_process_notifications": False,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
@@ -1722,6 +1729,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
+        # Leave folded stubs (frontmatter metadata.hermes.redirect_to) out of the prompt's skills index; they
+        # still load by name and skill_search still finds them. false = list them.
+        "index_hide_redirects": True,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
         # Pre-execute !`cmd` snippets in SKILL.md, inlining stdout (dates, git state...). Off:
@@ -1852,6 +1862,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "max_attempts": 3,  # lifetime re-dispatch cap for one message, whatever its outcome
         },
         "reactions": True,  # add 👀/✅/❌ reactions to messages during processing
+        # Buttons under a clarify(wait=false) question; False = the owner types the answer.
+        "ask_buttons": True,
+        # The only user id whose tap counts. Empty = the person the turn answers, which leaves
+        # turns started by cron or another bot without buttons.
+        "ask_owner_id": "",
         # Gateway transport health probe: inspects the WebSocket's ready/open/heartbeat state (never
         # REST) as proof events still arrive. Any value 0 disables it.
         # Native slash-menu scope for THIS bot: "all" (default) | "none" | list of
@@ -2386,6 +2401,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
+        # The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes: assigned to
+        # orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition in its
+        # title or body. Read from the root config at spawn. false = every worker gets the block.
+        "orchestrator_guidance_gate": True,
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",

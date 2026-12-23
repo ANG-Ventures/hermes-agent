@@ -1,0 +1,161 @@
+"""Start hook servers at normal priority for a worker that runs deprioritised (t_132b3fdd).
+
+A kanban worker started with ``kanban.worker_cpu_priority: background`` runs at nice 19, with a
+utility QoS clamp on macOS and SCHED_IDLE on Linux. All of it is inherited, so the hook servers the
+worker starts (``shell_hooks_batch``) ran at the lowest priority too, and on a busy host the safety
+hook on every tool call timed out. An unprivileged process cannot lower its own nice (EACCES on both
+systems) and macOS has no call that lifts the clamp, so the server must descend from a process that
+was never lowered.
+
+That process is this file. The worker launcher (``kanban_proc_bounds``) starts it just BEFORE it
+lowers itself and leaves one end of a socketpair open across the exec; ``ENV`` names the owning pid
+and the descriptor. The worker sends (argv, env, cwd) plus the pipe ends over the socket and gets the
+server's pid back. Only the hook server goes through here: the agent and its commands stay lowered.
+The spawner exits when the worker's end closes, and each server exits on stdin EOF as before.
+
+Run as a script it is the spawner (stdlib only, ``-I -S``). Imported, it is the worker's side.
+"""
+
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+
+ENV = "HERMES_HOOK_SPAWNER"
+# The spawner runs at normal priority, so an answer this late means it is stuck: spawn directly.
+_REPLY_TIMEOUT_S = 5.0
+_HEAD = struct.Struct("!I")
+
+_lock = threading.Lock()
+_sock = None
+
+
+def _read_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError
+        buf += chunk
+    return buf
+
+
+# --- worker side ---------------------------------------------------------------------------------
+
+def claim():
+    """Take the socket the launcher left for THIS process. The pid check makes the variable inert in
+    any child that inherited it. Called once, when ``shell_hooks_batch`` is imported."""
+    global _sock
+    pid, _, fd = os.environ.pop(ENV, "").partition(":")
+    if pid != str(os.getpid()):
+        return
+    try:
+        sock = socket.socket(fileno=int(fd))
+    except (OSError, ValueError):
+        return
+    sock.set_inheritable(False)
+    sock.settimeout(_REPLY_TIMEOUT_S)
+    _sock = sock
+
+
+class SpawnedProcess:
+    """The part of ``subprocess.Popen`` the hook-server pool uses, for a process the spawner owns."""
+
+    def __init__(self, pid, stdin, stdout, status):
+        self.pid, self.stdin, self.stdout, self.returncode = pid, stdin, stdout, None
+        self._status = status  # carries the exit status, then EOF
+        self._status_lock = threading.Lock()
+
+    def wait(self, timeout=None):
+        import selectors
+        if self.returncode is None:
+            with selectors.DefaultSelector() as sel:
+                sel.register(self._status, selectors.EVENT_READ)
+                if not sel.select(timeout):
+                    raise subprocess.TimeoutExpired("hook server", timeout)
+            with self._status_lock:
+                if self.returncode is None:
+                    # EOF with no status: the spawner died, so nobody can say. Count it as killed.
+                    self.returncode = int(self._status.read() or -9)
+        return self.returncode
+
+    def poll(self):
+        try:
+            return self.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def kill(self):
+        if self.poll() is None:
+            import signal
+            os.kill(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
+
+
+def spawn(argv, env, stderr):
+    """``argv`` started by the spawner in its own process group, or ``None`` when there is no working
+    spawner (the caller starts it directly). A spawner that fails to answer is not asked again."""
+    global _sock
+    with _lock:
+        if _sock is None:
+            return None
+        body = json.dumps({"argv": argv, "env": env, "cwd": os.getcwd()}).encode("utf-8", "surrogateescape")
+        fds = [*os.pipe(), *os.pipe(), *os.pipe()]
+        in_r, in_w, out_r, out_w, status_r, status_w = fds
+        pid = 0
+        try:
+            socket.send_fds(_sock, [_HEAD.pack(len(body))], [in_r, out_w, stderr.fileno(), status_w])
+            _sock.sendall(body)
+            pid = _HEAD.unpack(_read_exact(_sock, _HEAD.size))[0]
+        except (OSError, EOFError):
+            _sock.close()
+            _sock = None
+        finally:
+            for fd in (in_r, out_w, status_w) if pid else fds:
+                os.close(fd)
+        if not pid:
+            return None
+        return SpawnedProcess(pid, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"), os.fdopen(status_r, "rb"))
+
+
+# --- spawner side --------------------------------------------------------------------------------
+
+def _report_exit(proc, status_w):
+    rc = proc.wait()
+    try:
+        os.write(status_w, b"%d" % rc)
+    except OSError:
+        pass  # the worker is gone
+    os.close(status_w)
+
+
+def _serve(sock):
+    while True:
+        head, fds, _, _ = socket.recv_fds(sock, _HEAD.size, 4)
+        if not head:
+            return
+        head += _read_exact(sock, _HEAD.size - len(head))
+        req = json.loads(_read_exact(sock, _HEAD.unpack(head)[0]).decode("utf-8", "surrogateescape"))
+        stdin, stdout, stderr, status_w = fds
+        pid = 0
+        try:
+            proc = subprocess.Popen(req["argv"], env=req["env"], cwd=req["cwd"], stdin=stdin, stdout=stdout,
+                                    stderr=stderr, process_group=0)
+            pid = proc.pid
+            threading.Thread(target=_report_exit, args=(proc, status_w), daemon=True).start()
+        except Exception:
+            if not pid:
+                os.close(status_w)
+        finally:
+            for fd in (stdin, stdout, stderr):
+                os.close(fd)
+        sock.sendall(_HEAD.pack(pid))
+
+
+if __name__ == "__main__":
+    try:
+        _serve(socket.socket(fileno=int(sys.argv[1])))
+    except (EOFError, OSError):
+        pass

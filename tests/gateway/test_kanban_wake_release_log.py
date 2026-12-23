@@ -356,3 +356,50 @@ def test_dropped_boomerang_turn_keeps_its_full_read_in_the_release_row(env):
     (row,) = _rows(env)
     assert (row["class"], row["action"], row["delegation"]) == ("stale-superseded", "dropped", "del-ev")
     assert "ARM64 smoke suite never ran" in row["dropped_text"]
+
+
+def _timer_wake(env, *, until_in, actor=None):
+    """A schedule_elapsed owner turn, then a new timer on the card by ``actor`` while the turn waits."""
+    tid = _card(env)
+    card = {"board": None, "task_id": tid, "title": "t",
+            "items": [{"kind": "schedule_elapsed", "trigger": "woke_nonspawnable", "event_ts": 1}]}
+    assert asyncio.run(_deliver(env, env["owner"], card)) is True
+    ev = env["adapter"].handled[-1]
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'scheduled', next_eligible_at = ? WHERE id = ?", (_enq(ev) + until_in, tid))
+        kb._append_event(conn, tid, "scheduled", {"until": _enq(ev) + until_in})
+        conn.execute("UPDATE task_events SET actor_session_id = ?, created_at = ? "
+                     "WHERE id = (SELECT MAX(id) FROM task_events)", (actor or env["owner"].session_id, _enq(ev) + 5))
+    return ev
+
+
+def test_timer_turn_is_dropped_once_its_session_set_a_new_timer(env):
+    """t_cf95bcf6: a timer turn that waited behind a busy turn in which the session re-timed the card."""
+    assert fresh.filter_event(_timer_wake(env, until_in=3600)) is True
+    (row,) = _rows(env)
+    assert (row["class"], row["action"]) == ("stale-reparked", "dropped")
+
+
+@pytest.mark.parametrize("kw", [{"until_in": -60}, {"until_in": 3600, "actor": "some-other-session"}])
+def test_timer_turn_still_wakes_without_a_new_timer_of_its_own_ahead(env, kw):
+    assert fresh.filter_event(_timer_wake(env, **kw)) is False
+
+
+def test_timer_turn_still_wakes_when_another_session_replaced_the_timer(env):
+    """Prism 95867c551c19: the session's own new timer is history once someone else re-parks the card."""
+    ev = _timer_wake(env, until_in=3600)
+    tid = ev.metadata[fresh.META_KEY][0]["task_id"]
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, "scheduled", {"until": None})
+        conn.execute("UPDATE task_events SET actor_session_id = 'some-other-session', created_at = ? "
+                     "WHERE id = (SELECT MAX(id) FROM task_events)", (_enq(ev) + 10,))
+    assert fresh.filter_event(ev) is False
+
+
+def test_timer_turn_off_switch(env):
+    ev = _timer_wake(env, until_in=3600)
+    _drops_off(True)
+    try:
+        assert fresh.filter_event(ev) is False
+    finally:
+        _drops_off(False)

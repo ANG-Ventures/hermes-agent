@@ -40,7 +40,19 @@ def _build_top_level_description(*, independent_completions=None) -> str:
     if independent_completions is None:
         independent_completions = _get_independent_completions()
     delivery = _DELIVERY_INDEPENDENT if independent_completions else _DELIVERY_JOINED
-    return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + _DESCRIPTION_TAIL
+    placement_rule = _POOL_DEFAULT_RULE if _pool_is_default() else ""
+    return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + placement_rule + _DESCRIPTION_TAIL
+
+def _pool_is_default() -> bool:
+    from tools.delegate_pool_placement import MODE_DEFAULT, mode
+
+    return mode() == MODE_DEFAULT
+
+_POOL_DEFAULT_RULE = (
+    "- A child's terminal, file and execute_code commands run on a fleet pool host by default, not here: it sees none "
+    "of your files, so name the repo and ref to fetch and have it push what must be kept. Only a child that needs "
+    "something that exists on this host alone gets placement='studio', and that needs a studio_reason.\n"
+)
 
 # The independent variant states the dispatch-time choice and its cost: a parent that meant to answer once but left
 # tasks ungrouped is woken per result and spends a filler turn on each.
@@ -123,6 +135,12 @@ def _build_dynamic_schema_overrides() -> dict:
             k: v for k, v in tasks["items"]["properties"].items() if k != "group"
         }}
 
+    if _pool_is_default():
+        tasks = overrides_params["properties"]["tasks"]
+        props = tasks["items"]["properties"]
+        tasks["items"] = {**tasks["items"], "properties": {
+            **props, "placement": {**props["placement"], "description": _PLACEMENT_DEFAULT_DESCRIPTION}}}
+
     # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
     # built-in default). Built from config with the rest of the definition, never per turn.
     from agent.subagents.routes import schema_extension
@@ -138,6 +156,17 @@ def _build_dynamic_schema_overrides() -> dict:
 
 def _p(type_: str, description: str, **extra) -> dict:
     return {"type": type_, **extra, "description": description}
+
+_PLACEMENT_DEFAULT_DESCRIPTION = (
+    "Where this child's terminal, file and execute_code commands run. Omitted = 'pool', the default: a fleet pool host "
+    "leased from the allocator, as the pool worker account with that host's own credentials (the model loop and the "
+    "web/browser/kanban/memory tools stay here). Its edits stay on that host unless it pushes. A child that gets no "
+    "host waits (10 min unless delegation.pool_wait_seconds says otherwise) and then fails; it never runs here instead. "
+    "'studio' = run on this host. Only for a child that must read live state here (the agent home, state.db, logs, "
+    "the vault, macOS tools) or your checkout; it needs studio_reason and is refused without one. While the operator "
+    "has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. "
+    "The dispatch result's `placement` list says where each task runs."
+)
 
 DELEGATE_TASK_SCHEMA: dict[str, Any] = {
     "name": "delegate_task",
@@ -217,13 +246,19 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                             "tools stay here. Use it only for a child that needs nothing but a repo at a ref it can "
                             "fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, "
                             "macOS tools) and must not edit your checkout (its edits stay on that host unless it "
-                            "pushes). Honoured only when delegation.pool_placement is opt_in; otherwise, or when no "
+                            "pushes). Honoured only when delegation.pool_placement is on; otherwise, or when no "
                             "host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. "
                             "'studio' = this child needs this host (the live state above) and must never go to the pool. "
                             "While the operator has paused new agents here, every child waits for a pool host and a "
                             "'studio' child waits for the resume. "
                             "The dispatch result's `placement` list says where each task runs.",
                             enum=["pool", "studio"],
+                        ),
+                        "studio_reason": _p(
+                            "string",
+                            "Only with placement='studio': what this child needs that exists only on this host. Required "
+                            "(non-blank) when delegation.pool_placement is default; shown in the dispatch reply and "
+                            "the child's goal.",
                         ),
                         "sign_grant": _p(
                             "object",

@@ -92,7 +92,7 @@ def test_b_a_nested_repo_under_the_tripwire_is_still_captured(board):
 
     assert kb.get_task(board, tid).status == "done"
     survivor, held = survivor_row(board, tid)
-    assert survivor is not None and not held
+    assert survivor is not None and "git checkout: repo" in held
     # The unpublished commit is carried in a bundle that really holds it.
     assert survivor["kind"] == "bundle"
     bundle = Path(survivor["bundles"][0]["path"])

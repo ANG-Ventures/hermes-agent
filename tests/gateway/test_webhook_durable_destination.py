@@ -33,6 +33,9 @@ async def test_destination_commits_with_input_and_survives_adapter_restart():
         retained = json.loads(row['payload_json'])['native_text_v1']['webhook_delivery']
         assert retained['deliver'] == 'github_comment'
         assert retained['deliver_extra'] == {'repo': 'owned/repo', 'pr_number': '7'}
+        # Another POST arriving after the TTL ages the entry out of a still-running delivery: the reply survives.
+        adapter._prune_delivery_info(float('inf'))
+        assert not adapter._delivery_info
         # A fresh adapter must recover from SQLite, not a copied delivery cache.
         replacement = WebhookAdapter(config)
         runner.adapters[adapter.platform] = replacement
@@ -46,6 +49,15 @@ async def test_destination_commits_with_input_and_survives_adapter_restart():
         replacement._deliver_github_comment = sink
         from gateway.platforms.webhook import _WebhookDeliveryIdentity
         chat_id = _WebhookDeliveryIdentity.from_parts(None, 'fixture', 'durable-one').session_chat_id
+        pruned = []
+        async def pruned_sink(content, delivery):
+            from gateway.platforms.base import SendResult
+            pruned.append(delivery)
+            return SendResult(success=True)
+        runner.adapters[adapter.platform] = adapter
+        adapter._deliver_github_comment = pruned_sink
+        assert (await adapter.send(chat_id, 'late answer')).success and pruned == [retained]
+        runner.adapters[adapter.platform] = replacement
         result = await replacement.send(chat_id, 'completed answer')
         assert result.success and calls[0][1] == retained
         replacement._global_secret = 'rotated-secret'

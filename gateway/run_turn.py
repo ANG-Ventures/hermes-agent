@@ -278,8 +278,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if getattr(event, "internal", False) and not getattr(event, "_absorbed_person_input", False):
             # t_07ffc6cb: a kanban wake that waited in the queue may be about a card
             # that has since gone done/archived. One that absorbed a person's message is kept.
+            from gateway.job_wake_read import drop_handled_job
             from gateway.kanban_wake_freshness import drop_stale
-            if await drop_stale(event):
+            peek = getattr(getattr(self, "session_store", None), "peek_session_id", None)
+            if await drop_stale(event) or await drop_handled_job(event, peek(_quick_key) if callable(peek) else None):
                 return None
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
@@ -1915,9 +1917,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             pending_event = self._select_and_dequeue(session_key, adapter)
             queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
                                      generation=run_generation)
+            from gateway.job_wake_read import drop_handled_job
             from gateway.kanban_wake_freshness import drop_stale
             # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
-            while (pending_event is not None and await drop_stale(pending_event)
+            while (pending_event is not None
+                   and (await drop_stale(pending_event) or await drop_handled_job(pending_event, session_id))
                    and not queue_mgmt.is_person_item(self, pending_event)):
                 if not owns_queue():
                     pending_event = None   # superseded during the await: the stale wake is dropped, nothing popped
