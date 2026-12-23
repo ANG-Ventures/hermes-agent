@@ -5,7 +5,7 @@
       "stable": 1829,
       "volatile": 1268
     },
-    "tool_tokens": 16933,
+    "tool_tokens": 16575,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -35,7 +35,6 @@
       "patch",
       "read_file",
       "search_files",
-      "session_model",
       "skill_manage",
       "skill_search",
       "skill_view",
@@ -57,7 +56,7 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 16933,
+    "tool_tokens": 16575,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -87,7 +86,6 @@
       "patch",
       "read_file",
       "search_files",
-      "session_model",
       "skill_manage",
       "skill_search",
       "skill_view",
@@ -109,7 +107,7 @@
       "stable": 1646,
       "volatile": 1266
     },
-    "tool_tokens": 16933,
+    "tool_tokens": 16575,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -139,7 +137,6 @@
       "patch",
       "read_file",
       "search_files",
-      "session_model",
       "skill_manage",
       "skill_search",
       "skill_view",
@@ -161,7 +158,7 @@
       "stable": 2420,
       "volatile": 1264
     },
-    "tool_tokens": 17088,
+    "tool_tokens": 16730,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -191,7 +188,6 @@
       "patch",
       "read_file",
       "search_files",
-      "session_model",
       "skill_manage",
       "skill_search",
       "skill_view",
@@ -213,7 +209,7 @@
       "stable": 1225,
       "volatile": 1268
     },
-    "tool_tokens": 16933,
+    "tool_tokens": 16575,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -243,7 +239,6 @@
       "patch",
       "read_file",
       "search_files",
-      "session_model",
       "skill_manage",
       "skill_search",
       "skill_view",
@@ -317,7 +312,7 @@
       "stable": 1473,
       "volatile": 1269
     },
-    "tool_tokens": 17583,
+    "tool_tokens": 17225,
     "tools": [
       "browser_back",
       "browser_cdp",
@@ -348,7 +343,6 @@
       "react_to_message",
       "read_file",
       "search_files",
-      "session_model",
       "skill_manage",
       "skill_search",
       "skill_view",
