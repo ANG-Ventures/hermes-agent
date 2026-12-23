@@ -22,7 +22,7 @@ guard is inert for every production env shape, because a guard that refused a
 real dispatcher would be far worse than the leak.
 
 The "live" board here is always a FAKE root injected into
-``hermes_state._STATE_DB_GUARD_EXTRA_DENY_ROOTS``; no test in this file
+``persistence.sqlite._holder._STATE_DB_GUARD_EXTRA_DENY_ROOTS``; no test in this file
 resolves a path under the machine's real ``~/.hermes``.
 """
 
@@ -37,10 +37,10 @@ _WORKTREE = Path(__file__).resolve().parents[2]
 if str(_WORKTREE) not in sys.path:
     sys.path.insert(0, str(_WORKTREE))
 
-import hermes_state
 import hermes_test_context
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from persistence.sqlite import _holder as state_holder
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def live_root(tmp_path, monkeypatch):
     """Declare a tmp dir to be a PRODUCTION Hermes root.
 
     ``_production_kanban_roots()`` delegates to
-    ``hermes_state._production_state_roots()``, whose
+    ``persistence.sqlite._holder._production_state_roots()``, whose
     ``_STATE_DB_GUARD_EXTRA_DENY_ROOTS`` tuple is the documented injection point
     for "also treat this root as production" (``tests/conftest.py`` uses it to
     cover custom-``HERMES_HOME`` deployments). Setting it here relocates what
@@ -57,7 +57,7 @@ def live_root(tmp_path, monkeypatch):
     root = tmp_path / "prodhome" / ".hermes"
     root.mkdir(parents=True)
     monkeypatch.setattr(
-        hermes_state, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (root.resolve(),)
+        state_holder, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (root.resolve(),)
     )
     kb._INITIALIZED_PATHS.clear()
     return root

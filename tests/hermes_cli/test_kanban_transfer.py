@@ -295,7 +295,7 @@ def test_import_skips_db_only_directories(kanban_root, tmp_path):
     assert result["board"] == "alpha-3"
     assert set(_tasks_by_title(result["board"])) == {"scratch task", "worktree task"}
     for slug in ("alpha", "alpha-2"):
-        assert not kb.board_exists(slug)
+        assert kb.board_exists(slug)  # fork: a kanban.db with cards in it is a board, board.json or not
         assert set(_tasks_by_title(slug)) == {"prior task"}
 
 
@@ -475,7 +475,7 @@ def test_concurrent_imports_of_the_same_slug_never_overwrite(kanban_root, tmp_pa
     )
 
 
-def test_import_refuses_a_worker_pin_before_creating_the_board(kanban_root, tmp_path, monkeypatch):
+def test_import_refuses_a_worker_pin_before_creating_the_board(kanban_root, tmp_path, monkeypatch, kanban_pins):
     ids = _seed_board()
     archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
     monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path(board="alpha")))
@@ -544,7 +544,7 @@ def test_an_older_archive_schema_is_still_migrated_on_import(kanban_root, tmp_pa
         db.execute("ALTER TABLE tasks DROP COLUMN artifact_pointer")
         db.execute("UPDATE tasks SET status = 'scheduled' WHERE id = ?", (ids["scratch"],))
         db.execute(
-            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'scheduled', ?, 0)",
+            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'scheduled', ?, 1)",
             (ids["scratch"], json.dumps({"reason": "SCHEDULED_UNTIL=2030-01-01T00:00:00+00:00"})),
         )
         db.commit()

@@ -51,7 +51,8 @@ def test_a_subscribe_from_the_topic_session_targets_that_topic(task, monkeypatch
 def test_an_existing_threaded_subscription_is_inherited_deterministically(task, capsys):
     with kbc.connect() as conn:
         for topic in ("topic2", "topic1"):
-            kbn.add_notify_sub(conn, task_id=task, platform="telegram", chat_id=DM, thread_id=topic)
+            kbn.add_notify_sub(conn, task_id=task, platform="telegram", chat_id=DM, thread_id=topic,
+                               also=True)  # the fork keeps one subscriber chat per card unless told
     _subscribe(task, "--platform", "telegram", "--chat-id", DM)
     err = capsys.readouterr().err
     assert "inherited thread_id=topic1" in err and "others: topic2" in err
@@ -86,6 +87,6 @@ def test_unsubscribe_with_the_same_arguments_removes_the_inferred_topic(task, mo
 def test_unsubscribe_without_thread_still_prefers_a_root_lane_row(task):
     with kbc.connect() as conn:
         kbn.add_notify_sub(conn, task_id=task, platform="telegram", chat_id=DM)
-        kbn.add_notify_sub(conn, task_id=task, platform="telegram", chat_id=DM, thread_id="7")
+        kbn.add_notify_sub(conn, task_id=task, platform="telegram", chat_id=DM, thread_id="7", also=True)
     assert _unsubscribe(task, "--platform", "telegram", "--chat-id", DM) == 0
     assert _threads(task) == ["7"]

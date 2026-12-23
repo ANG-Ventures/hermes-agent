@@ -13,8 +13,9 @@ import os
 import sys
 
 from hermes_cli import kanban_constants as kc
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_notify as kbn
+from hermes_cli.kanban_lazy import Module
+
+kb = Module("hermes_cli.kanban_db")  # calls only: building the parser must not import the DB stack
 
 
 def _arg(*flags: str, **kw):
@@ -109,13 +110,78 @@ def _base_check_setup(p: argparse.ArgumentParser) -> None:
 
 
 def _reclaim_setup(p: argparse.ArgumentParser) -> None:
-    from hermes_cli.kanban_reclaim import add_arguments
-    add_arguments(p)
+    """``reclaim-workspaces``; its module (``kanban_reclaim``) imports the DB stack, so the flags live here."""
+    p.add_argument("--apply", action="store_true",
+                   help="Capture, verify and delete (default is a dry run that writes nothing). "
+                        "Needs the operator token (KANBAN_OPERATOR_TOKEN).")
+    p.add_argument("--dry-run", action="store_true", help="Report only (the default; explicit for scripts).")
+    p.add_argument("--limit", type=int, default=None, help="At most N candidate cards.")
+    p.add_argument("--min-age-days", type=float, default=2,
+                   help="Only cards completed at least N days ago (default 2).")
+    p.add_argument("--json", dest="as_json", action="store_true", help="One JSON object per card, then a total.")
 
 
 def _obligation_setup(p: argparse.ArgumentParser) -> None:
-    from hermes_cli.kanban_work_obligations import setup_parser
-    setup_parser(p)
+    """``obligation`` sub-verbs (``kanban_work_obligations`` runs them)."""
+    sub = p.add_subparsers(dest="obligation_action")
+    o = sub.add_parser("open", help="Open a decision row (idempotent per (card, source key))")
+    o.add_argument("task_id")
+    o.add_argument("--source-key", required=True,
+                   help="detached:<run_id> | queue:<repo>#<pr>@<head>#<gen> | blocked:<event id> | "
+                        "review:<event id> | holderless:<...>")
+    o.add_argument("--created-at", type=int, help="EVENT time (epoch s); default now")
+    o.add_argument("--summary")
+    o.add_argument("--repo")
+    o.add_argument("--pr", type=int)
+    o.add_argument("--job-name")
+    c = sub.add_parser("claim", help="Operator claim (lease)")
+    c.add_argument("obligation_id")
+    c.add_argument("--expected-gen", type=int)
+    g = sub.add_parser("progress", help="Renew a claimed row's lease")
+    g.add_argument("obligation_id")
+    g.add_argument("line", nargs="+")
+    r = sub.add_parser("resolve", help="Resolve a row")
+    r.add_argument("obligation_id")
+    r.add_argument("resolution")
+    r.add_argument("--expected-gen", type=int)
+    rc = sub.add_parser("receipt", help="Record a wake attempt (never changes state)")
+    rc.add_argument("obligation_id")
+    rc.add_argument("--wake-outcome", required=True)
+    b = sub.add_parser("bind", help="Decide (read-only) which row a job queued on a card binds to")
+    b.add_argument("task_id")
+    b.add_argument("--job-name")
+    b.add_argument("--lands", required=True, choices=("yes", "no"),
+                   help="declared by the producer: does this job land the PR? The fork never "
+                        "parses job text")
+    b.add_argument("--repo")
+    b.add_argument("--pr", type=int)
+    b.add_argument("--obligation", dest="bind_obligation")
+    b.add_argument("--worker-owned", action="store_true")
+    b.add_argument("--holder-ref")
+    e = sub.add_parser("executor", help="A bound job / queue row holds the row (binding persisted once)")
+    e.add_argument("obligation_id")
+    e.add_argument("--holder-ref", required=True)
+    e.add_argument("--rule", default="explicit")
+    e.add_argument("--expected-gen", type=int)
+    rl = sub.add_parser("release", help="Bound job ended opening no row: back to unclaimed")
+    rl.add_argument("obligation_id")
+    rl.add_argument("--why", default="")
+    rl.add_argument("--expected-gen", type=int)
+    s = sub.add_parser("supersede", help="Open successor + resolve superseded in one transaction")
+    s.add_argument("obligation_id")
+    s.add_argument("--successor-key", required=True)
+    s.add_argument("--created-at", type=int)
+    s.add_argument("--summary")
+    s.add_argument("--repo")
+    s.add_argument("--pr", type=int)
+    s.add_argument("--job-name")
+    s.add_argument("--expected-gen", type=int)
+    sub.add_parser("expire", help="Return every expired claim to unclaimed")
+    ls = sub.add_parser("list", help="List rows (JSON)")
+    ls.add_argument("--card", dest="task_id")
+    ls.add_argument("--open", dest="open_only", action="store_true")
+    a = sub.add_parser("audit", help="Open rows with clocks; exit 1 when one is past its bound")
+    a.add_argument("--card", dest="task_id")
 
 
 _TASK_ID = _arg("task_id")
@@ -166,7 +232,7 @@ HUMAN_CREATED_BY = "user"
 
 # A cron script, a dispatched worker or a TTY-less script that omits --created-by still records "user";
 # the minter-origin class (kb.classify_create_origin) keeps those at 0 so no machine minter lands above 59.
-_MINTER_ORIGINS = frozenset({kb.CREATE_ORIGIN_CRON, kb.CREATE_ORIGIN_WORKER, kb.CREATE_ORIGIN_SCRIPT})
+_MINTER_ORIGINS = frozenset({kc.CREATE_ORIGIN_CRON, kc.CREATE_ORIGIN_WORKER, kc.CREATE_ORIGIN_SCRIPT})
 
 
 def create_default_priority(created_by: str | None, origin: str | None = None) -> int:
@@ -217,7 +283,7 @@ def live_band_default(conn, author: str | None, origin: str | None = None) -> in
     if author == HUMAN_CREATED_BY:
         eligible = origin not in _MINTER_ORIGINS
     else:
-        eligible = author in _LIVE_BAND_OPERATORS and origin != kb.CREATE_ORIGIN_CRON
+        eligible = author in _LIVE_BAND_OPERATORS and origin != kc.CREATE_ORIGIN_CRON
     if not eligible:
         return None
     try:
@@ -414,7 +480,7 @@ _SPECS = [
                   "TASK ran, and keeps TASK's workspace until this card is done. New cards "
                   "are portable unless a constraint says otherwise; a parent link is not a "
                   "constraint."),
-        _arg("--parent-kind", default=kb.DEFAULT_LINK_KIND, choices=sorted(kb.VALID_LINK_KINDS),
+        _arg("--parent-kind", default=kc.DEFAULT_LINK_KIND, choices=sorted(kc.VALID_LINK_KINDS),
              help="Semantics for every --parent edge. 'blocks' (default) holds this "
                   "task until the parents are done; 'derived-from' records that a "
                   "parent discovered/spawned this work without gating it. Neither "
@@ -491,7 +557,7 @@ _SPECS = [
                   "assignee profile default."),
         _arg("--brain", default=None, dest="brain", metavar="LANE",
              help="Per-card harness brain for a foreign-lane worker (cc-worker): "
-                  f"{kb.CARD_BRAIN_ALLOWED}. Overrides the profile's "
+                  f"{kc.CARD_BRAIN_ALLOWED}. Overrides the profile's "
                   "foreign_lane.brain for this card only; omit to inherit it."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
@@ -631,7 +697,7 @@ _SPECS = [
         _group(
             _arg("--brain", default=None, dest="brain", metavar="LANE",
                  help="Per-card harness brain for a foreign-lane worker (cc-worker): "
-                      f"{kb.CARD_BRAIN_ALLOWED}. Card > lane > profile "
+                      f"{kc.CARD_BRAIN_ALLOWED}. Card > lane > profile "
                       "foreign_lane.brain; applies on the next dispatch. Independent "
                       "of the model: with --brain alone the model override is left "
                       "untouched."),
@@ -701,7 +767,7 @@ _SPECS = [
             "session's chat, so its lifecycle lines land there"),
     _cmd("link", [
         _arg("parent_id"), _arg("child_id"),
-        _arg("--kind", default=kb.DEFAULT_LINK_KIND, choices=sorted(kb.VALID_LINK_KINDS),
+        _arg("--kind", default=kc.DEFAULT_LINK_KIND, choices=sorted(kc.VALID_LINK_KINDS),
              help="Edge semantics. 'blocks' (default) holds the child until the parent is done. "
                   "'derived-from' records provenance only — the parent discovered/spawned the "
                   "child, which stays independently dispatchable. A DEPLOY must never be gated "
@@ -976,7 +1042,7 @@ _SPECS = [
              help="Review coverage JSON; records a run-attributed comment before transition (human CLI). "
                   "Same as --json; with --finding its keys override the built ones."),
         _JSON_IN, _WHY,
-        _arg("--operator-kind", dest="operator_kind", choices=list(kb.OPERATOR_KINDS), default=None,
+        _arg("--operator-kind", dest="operator_kind", choices=list(kc.OPERATOR_KINDS), default=None,
              help="With --operator: who sent it back, recorded on the changes_requested event "
                   "(default human; automation passes machine so landing gates never treat it as a "
                   "human CHANGES REQUESTED)"),
@@ -1002,7 +1068,7 @@ _SPECS = [
     ], help="Manually move one or more todo/blocked tasks to ready (recovery path)"),
     _cmd("triage-resolve", [
         _TASK_ID,
-        _arg("--to", required=True, choices=list(kb.TRIAGE_RESOLVE_TARGETS),
+        _arg("--to", required=True, choices=list(kc.TRIAGE_RESOLVE_TARGETS),
              help="Where the card goes. 'todo' re-queues it through normal parent "
                   "gating; 'done'/'archived' close it. 'ready' is deliberately not "
                   "offered — jumping the queue re-arms the unblock loop."),
@@ -1156,7 +1222,7 @@ _SPECS = [
         _arg("--notifier-profile",
              help="Profile gateway that owns/delivers this subscription (default: active profile)"),
         # choices: single source of truth shared with the DB/watcher enum.
-        _arg("--delivery-mode", choices=(*kc.NOTIFY_DELIVERY_MODES, *kbn.BOOMERANG_REQUEST_MODES),
+        _arg("--delivery-mode", choices=(*kc.NOTIFY_DELIVERY_MODES, *kc.BOOMERANG_REQUEST_MODES),
              help="How the kanban-notifier reacts to terminal events for this "
                   "subscription: 'notify' (passive message only; default), "
                   "'notify+wake' (message AND wake the destination gateway agent so "
@@ -1313,9 +1379,7 @@ _SPECS = [
 def _add_home_guard_flags(sub: argparse._SubParsersAction) -> None:
     """``--takeover`` / ``--operator`` (+ ``--keep-home``/``--transfer-home`` on the
     re-homing verbs) on every subcommand the home-session guard polices."""
-    from hermes_cli.kanban import _HOME_GUARDED_ACTIONS
-
-    for name in _HOME_GUARDED_ACTIONS:
+    for name in kc.HOME_GUARDED_ACTIONS:
         p = sub.choices.get(name)
         if p is None or "foreign_ok" in {a.dest for a in p._actions}:
             continue
@@ -1329,7 +1393,7 @@ def _add_home_guard_flags(sub: argparse._SubParsersAction) -> None:
                  "--transfer-home. Never on complete, and never for cron/sweep actors. "
                  "Re-home without a status change: hermes kanban edit <id> --session <sid> --takeover R.",
         )
-        if name in kb.REHOME_ON_TAKEOVER_ACTIONS:
+        if name in kc.REHOME_ON_TAKEOVER_ACTIONS:
             home = p.add_mutually_exclusive_group()
             home.add_argument(
                 "--keep-home", dest="takeover_home", action="store_const", const="keep", default=None,

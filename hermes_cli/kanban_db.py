@@ -41,10 +41,26 @@ from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missi
 from hermes_cli.kanban_lazy import Module
 _kbd = Module("hermes_cli.kanban_db_dispatch")
 _kwh = Module("hermes_cli.kanban_worker_hosts")
-from hermes_cli.kanban_constants import (
+from hermes_cli.kanban_constants import (  # names the CLI parser needs live there; re-exported here
+    CARD_BRAIN_ALLOWED,
+    CREATE_ORIGIN_CRON,
+    CREATE_ORIGIN_GATEWAY,
+    CREATE_ORIGIN_HAND,
+    CREATE_ORIGIN_SCRIPT,
+    CREATE_ORIGIN_WORKER,
     DEFAULT_CLAIM_TTL_SECONDS,
+    DEFAULT_LINK_KIND,
+    LINK_KIND_AFTER_MERGE,
+    LINK_KIND_BLOCKS,
+    LINK_KIND_DERIVED_FROM,
+    OPERATOR_KIND_HUMAN,
+    OPERATOR_KIND_MACHINE,
+    OPERATOR_KINDS,
+    REHOME_ON_TAKEOVER_ACTIONS,
+    TRIAGE_RESOLVE_TARGETS,
     VALID_BLOCK_KINDS,
     VALID_INITIAL_STATUSES,
+    VALID_LINK_KINDS,
     VALID_SORT_ORDERS,
     VALID_STATUSES,
 )
@@ -260,11 +276,7 @@ VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 # went to triage, so the deploy could never promote — a merged, green fix sat
 # undeployed because a research task had not finished. A DEPLOY must never be
 # gated on a DISCOVERY; the link was right, the edge type was wrong.
-LINK_KIND_BLOCKS = "blocks"
-LINK_KIND_DERIVED_FROM = "derived-from"
-LINK_KIND_AFTER_MERGE = "after-merge"
-VALID_LINK_KINDS = {LINK_KIND_BLOCKS, LINK_KIND_DERIVED_FROM, LINK_KIND_AFTER_MERGE}
-DEFAULT_LINK_KIND = LINK_KIND_BLOCKS
+# (The kinds themselves: ``kanban_constants``.)
 # Kinds that hold the child while the parent is open. An ``after-merge`` edge
 # stops gating when the dispatcher releases it, so every gate reads one list.
 GATING_LINK_KINDS = (LINK_KIND_BLOCKS, LINK_KIND_AFTER_MERGE)
@@ -323,9 +335,6 @@ def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
 # its internal id and re-validates it at spawn. Pre-v2 internal ids are
 # accepted and stored in the f spelling. Bare ``clr`` / ``clx-N`` are the SLIM
 # harness since 2026-10-01 (t_faf5af7b) and are refused by name.
-CARD_BRAIN_ALLOWED = (
-    "clrf | clxf-<N> | dtlrf | dtlxf-<N> | alrf | cliproxy:<model> | openrouter:<model>"
-)
 _CARD_BRAIN_ALIASES = {"cpr-cli": "clrf", "dtlr": "dtlrf", "alrf": "alrf", "clrf": "clrf", "dtlrf": "dtlrf"}
 _CARD_BRAIN_MODEL_RE = re.compile(r"(cliproxy|openrouter):([A-Za-z0-9][A-Za-z0-9._/-]*)")
 
@@ -1262,8 +1271,9 @@ def _live_kanban_root() -> Optional[Path]:
     """
     global _LIVE_KANBAN_ROOT_MEMO
     if _LIVE_KANBAN_ROOT_MEMO is None:
-        from persistence.sqlite._state.guard import _real_platform_state_root
-        _LIVE_KANBAN_ROOT_MEMO = (_real_platform_state_root(),)
+        # The shared deny-list names the account's native root first; the storage backend is not imported here.
+        from hermes_state import _production_state_roots
+        _LIVE_KANBAN_ROOT_MEMO = (next(iter(_production_state_roots()), None),)
     return _LIVE_KANBAN_ROOT_MEMO[0]
 
 
@@ -3786,11 +3796,6 @@ class OrchestratorHomeRequired(ValueError):
 # ``--unhomed`` / ``--session``; a hand-typed CLI/TUI create only WARNS.
 # ``script`` = no marker and no TTY (launchd/systemd openers): refused, as
 # since t_09fea045.
-CREATE_ORIGIN_WORKER = "worker"
-CREATE_ORIGIN_CRON = "cron"
-CREATE_ORIGIN_GATEWAY = "gateway"
-CREATE_ORIGIN_HAND = "hand"
-CREATE_ORIGIN_SCRIPT = "script"
 # Set by cron/scheduler_script.py on every script-job child (HERMES_CRON_SCRIPT
 # is also set there when the gh shim is installed).
 CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
@@ -4270,15 +4275,11 @@ def _caller_session_lineage(session_id: str) -> tuple[str, ...]:
     compaction. Consulted only on the mismatch path, never on the hot path.
     """
     try:
-        from hermes_state import SessionDB
+        # The storage interface: ``hermes_state.SessionDB`` no longer answers lineage.
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        try:
-            lineage = db.get_compression_lineage(session_id)
-        finally:
-            close = getattr(db, "close", None)
-            if callable(close):
-                close()
+        with open_persistence(profile_scope()) as store:
+            lineage = store.lineage.lineage(session_id)
         return tuple(str(x) for x in (lineage or ()) if x)
     except Exception:
         return ()
@@ -4349,12 +4350,6 @@ def _actor_profiles(actor: MutationActor) -> frozenset[str]:
     if owners:
         return frozenset(owners)
     return frozenset({actor.profile} if actor.profile else ())
-
-
-# What sent an operator send-back back (request_changes ``operator_kind``).
-OPERATOR_KIND_HUMAN = "human"
-OPERATOR_KIND_MACHINE = "machine"
-OPERATOR_KINDS: tuple[str, ...] = (OPERATOR_KIND_HUMAN, OPERATOR_KIND_MACHINE)
 
 
 def _valid_operator_reason(reason: str) -> bool:
@@ -5142,15 +5137,6 @@ def _mutation_succeeded(result: Any) -> bool:
         return bool(result and result[0])
     return bool(result)
 
-# ``--takeover`` on these verbs ADOPTS the card: the taking session becomes its
-# home (children and pings follow). Other verbs stay a one-off foreign action;
-# ``edit --session <sid>`` re-homes without a status change. ``--operator``
-# never re-homes (it applies a relayed ruling, it does not adopt). ``complete``
-# is terminal, so it never adopts either. Sweep actors (cron sessions,
-# delegate children) never re-home: see :func:`_can_adopt_home`.
-REHOME_ON_TAKEOVER_ACTIONS: frozenset[str] = frozenset({
-    "assign", "unblock", "promote", "reclaim", "triage-resolve",
-})
 
 # Adopting verbs whose ``--takeover`` KEEPS the home unless the caller passes
 # ``--transfer-home``. A reclaim returns a running card to its queue (load
@@ -17602,12 +17588,6 @@ def specify_triage_task(
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)
     return True
-
-#: Statuses a human may resolve a ``triage`` card into. Deliberately does NOT
-#: include ``ready`` — routing straight into the work pool would re-arm the very
-#: unblock→re-block spin the escalation exists to stop. ``todo`` goes through
-#: ``recompute_ready``, so parent gating still applies.
-TRIAGE_RESOLVE_TARGETS = ("todo", "done", "archived")
 
 
 @_home_session_guarded("triage-resolve")

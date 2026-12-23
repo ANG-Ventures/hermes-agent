@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -108,7 +109,8 @@ def test_respawn_guard_survives_blob_comment_body_and_failure_error(board):
         with kb.write_txn(conn):
             conn.execute(
                 "UPDATE task_runs SET outcome='spawn_failed', status='failed', ended_at=?, error=? WHERE id=?",
-                (1000, sqlite3.Binary(b"429 quota exceeded"), run_id),
+                # ended now: the fork's guard lets an old blocker expire
+                (int(time.time()), sqlite3.Binary(b"429 quota exceeded"), run_id),
             )
             conn.execute(
                 "UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, "

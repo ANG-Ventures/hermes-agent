@@ -442,17 +442,6 @@ def sweep(conn, *, dry_run: bool = True, limit: Optional[int] = None, min_age_da
 
 # --------------------------------------------------------------------------- CLI
 
-def add_arguments(p) -> None:
-    p.add_argument("--apply", action="store_true",
-                   help="Capture, verify and delete (default is a dry run that writes nothing). "
-                        "Needs the operator token (KANBAN_OPERATOR_TOKEN).")
-    p.add_argument("--dry-run", action="store_true", help="Report only (the default; explicit for scripts).")
-    p.add_argument("--limit", type=int, default=None, help="At most N candidate cards.")
-    p.add_argument("--min-age-days", type=float, default=2,
-                   help="Only cards completed at least N days ago (default 2).")
-    p.add_argument("--json", dest="as_json", action="store_true", help="One JSON object per card, then a total.")
-
-
 def _gib(n: int) -> str:
     return f"{n / 1024 ** 3:.2f} GiB"
 

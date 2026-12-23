@@ -41,8 +41,7 @@
    "hermes_cli.kanban_db.reclaim_task",
    "hermes_cli.kanban_db.release_unbound_review_claim",
    "hermes_cli.kanban_db_dispatch.adopt_worker_pid",
-   "hermes_cli.kanban_db_dispatch.heartbeat_worker",
-   "tools.kanban_tools.<dynamic:fn>"
+   "hermes_cli.kanban_db_dispatch.heartbeat_worker"
   ],
   "local_only": [
    "hermes_cli.kanban_boomerang_default.wake_route",
@@ -79,6 +78,8 @@
    "hermes_cli.kanban_db_notify.rehome_card",
    "hermes_cli.kanban_db_notify.remove_notify_sub",
    "hermes_cli.kanban_db_workspace.set_workspace_path",
+   "hermes_cli.kanban_notify_thread.resolve_subscribe_thread",
+   "hermes_cli.kanban_notify_thread.resolve_unsubscribe_thread",
    "hermes_cli.kanban_pause_hold.clear_card",
    "hermes_cli.kanban_pause_hold.holds",
    "hermes_cli.kanban_pause_hold.record_refusal",
@@ -343,6 +344,8 @@
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
   "hermes_cli.kanban_live_comments.record_context": "local_policy",
+  "hermes_cli.kanban_notify_thread.resolve_subscribe_thread": "local_only",
+  "hermes_cli.kanban_notify_thread.resolve_unsubscribe_thread": "local_only",
   "hermes_cli.kanban_open_pr.find_done_with_open_pr": "admin",
   "hermes_cli.kanban_parser.live_band_default": "local_policy",
   "hermes_cli.kanban_pause_hold.clear_card": "local_only",
@@ -362,7 +365,6 @@
   "hermes_cli.kanban_swarm.create_swarm": "admin",
   "hermes_cli.kanban_verb_input.build_coverage": "local_policy",
   "hermes_cli.kanban_verb_input.why_report": "local_policy",
-  "tools.kanban_tools.<dynamic:fn>": "claim_liveness",
   "tools.kanban_tools._existing_task": "surface_helper",
   "tools.kanban_tools._goal_gate": "surface_helper",
   "tools.kanban_tools._goal_mode_handoff_rejection": "surface_helper",
@@ -1292,6 +1294,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_notify_thread.resolve_subscribe_thread",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db_connect.connect_closing",
      "count": 1,
      "kind": "open"
@@ -1305,6 +1313,12 @@
    "_cmd_notify_unsubscribe": [
     {
      "callee": "hermes_cli.kanban_db_notify.remove_notify_sub",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_notify_thread.resolve_unsubscribe_thread",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -3120,7 +3134,13 @@
    ],
    "heartbeat_current_worker_from_env": [
     {
-     "callee": "tools.kanban_tools.<dynamic:fn>",
+     "callee": "hermes_cli.kanban_db.heartbeat_claim",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db_dispatch.heartbeat_worker",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

@@ -13,9 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from cron import scheduler_worker_env
 from hermes_cli._startup_fast import project_root_str
-from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as dispatch
 from hermes_cli.kanban_db import Task
 
@@ -43,9 +41,12 @@ def test_worker_interpreter_does_not_import_from_its_workspace_cwd(tmp_path):
     assert "No module named shadow_probe" in result.stderr
 
 
-
 def _spawn_in_workspace(tmp_path, monkeypatch, files):
-    """Run ``_default_spawn`` for real from ``tmp_path/dispatcher``; return (workspace, log, child env)."""
+    """The launch ``_default_spawn`` builds from ``tmp_path/dispatcher``, run for real as ``hermes --version``.
+
+    The fork's dispatcher starts the CLI itself, not upstream's owner client (parity slice 2, lane 19 ruling 1),
+    so the interpreter, cwd and environment are the worker's own and only the turn is replaced.
+    Returns (workspace, the CompletedProcess, the child env)."""
     (tmp_path / ".hermes" / "profiles" / "coder").mkdir(parents=True)
     (tmp_path / "dispatcher").mkdir()
     monkeypatch.chdir(tmp_path / "dispatcher")
@@ -58,19 +59,24 @@ def _spawn_in_workspace(tmp_path, monkeypatch, files):
         (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
         (workspace / rel).write_text("open(__file__ + '.imported', 'w').close()\n", encoding="utf-8")
     task = _task()
-    task.assignee, task.model_override = "coder", "fixture-model"  # no run id: the client exits at once
+    task.assignee, task.model_override = "coder", "fixture-model"
     spawned = []
     real_popen = subprocess.Popen
-    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: spawned.append((cmd, kw, real_popen(cmd, **kw))) or spawned[-1][2])
 
+    class Popen(real_popen):
+        def __init__(self, cmd, *args, **kw):
+            if isinstance(cmd, list) and "hermes_cli.main" in cmd:
+                spawned.append((cmd, kw))
+                cmd = [*cmd[:cmd.index("hermes_cli.main") + 1], "--version"]
+            super().__init__(cmd, *args, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
     dispatch._default_spawn(task, str(workspace))
-    _, kw, proc = next(s for s in spawned if "hermes_cli.kanban_worker_client" in s[0])
-    try:
-        proc.wait(timeout=60)
-    finally:
-        proc.kill()
-        proc.wait()
-    return workspace, kb.worker_log_path(task.id).read_text(encoding="utf-8"), kw["env"]
+    monkeypatch.setattr(subprocess, "Popen", real_popen)
+    [(cmd, kw)] = spawned
+    result = subprocess.run([*cmd[:cmd.index("hermes_cli.main") + 1], "--version"], cwd=kw["cwd"], env=kw["env"],
+                            capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    return workspace, result, kw["env"]
 
 
 @pytest.mark.platforms("posix")
@@ -78,37 +84,23 @@ def test_spawned_worker_ignores_same_named_modules_in_its_workspace(tmp_path, mo
     """A workspace ``hermes_bootstrap.py`` / ``inspect.py`` replaced the real modules in the spawned
     worker (boot crash on ``inspect.signature``, or the workspace's code running instead of Hermes)."""
     monkeypatch.delenv("PYTHONPATH", raising=False)
-    workspace, log, _ = _spawn_in_workspace(tmp_path, monkeypatch, ["hermes_bootstrap.py", "inspect.py"])
+    workspace, result, _ = _spawn_in_workspace(tmp_path, monkeypatch, ["hermes_bootstrap.py", "inspect.py"])
 
-    assert sorted(p.name for p in workspace.iterdir()) == ["hermes_bootstrap.py", "inspect.py"], log
-    assert "Kanban owner refused: 'HERMES_KANBAN_RUN_ID'" in log  # the installed client ran to its own check
-
-
-_REPO = project_root_str()
+    assert sorted(p.name for p in workspace.iterdir()) == ["hermes_bootstrap.py", "inspect.py"], result.stderr
+    assert result.returncode == 0 and "Hermes Agent" in result.stdout, result.stderr
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize(("pythonpath", "purelib", "expected"), [
-    (".", False, [_REPO, "{dispatcher}"]),
-    ("./", False, [_REPO, "{dispatcher}"]),
-    ("{extra}:", False, [_REPO, "{extra}"]),
-    (":{extra}", False, [_REPO, "{extra}"]),
-    # Wheel / pipx / uv-tool layout: the tree is not pinned, so the operator's own entries are all there is.
-    (":" + _REPO, True, [_REPO]),
-    (_REPO + ":.", True, [_REPO, "{dispatcher}"]),
-], ids=["dot", "dot-slash", "trailing-empty", "leading-empty", "purelib-leading-empty", "purelib-dot"])
-def test_spawned_worker_pythonpath_never_resolves_into_its_workspace(
-        tmp_path, monkeypatch, pythonpath, purelib, expected):
+@pytest.mark.parametrize("pythonpath", [".", "./", "{extra}:", ":{extra}"],
+                         ids=["dot", "dot-slash", "trailing-empty", "leading-empty"])
+def test_spawned_worker_pythonpath_never_resolves_into_its_workspace(tmp_path, monkeypatch, pythonpath):
     """CPython resolves empty and relative PYTHONPATH entries against the cwd, which for the worker is
     the task workspace: a workspace ``selectors.py`` crashed the worker at boot, and a workspace
-    ``hermes_cli/`` hid the real client."""
-    paths = {"dispatcher": str(tmp_path / "dispatcher"), "extra": str(tmp_path / "extra")}
-    monkeypatch.setenv("PYTHONPATH", pythonpath.format(**paths))
-    if purelib:
-        monkeypatch.setattr(scheduler_worker_env, "_installed_purelib", lambda: Path(_REPO).resolve())
+    ``hermes_cli/`` hid the real client. The fork drops the dispatcher's PYTHONPATH whole (t_e8c867d3)."""
+    monkeypatch.setenv("PYTHONPATH", pythonpath.format(extra=tmp_path / "extra"))
     files = ["hermes_bootstrap.py", "inspect.py", "selectors.py", "hermes_cli/__init__.py"]
-    workspace, log, env = _spawn_in_workspace(tmp_path, monkeypatch, files)
+    workspace, result, env = _spawn_in_workspace(tmp_path, monkeypatch, files)
 
-    assert env["PYTHONPATH"].split(os.pathsep) == [e.format(**paths) for e in expected]
-    assert not list(workspace.rglob("*.imported")), log
-    assert "Kanban owner refused: 'HERMES_KANBAN_RUN_ID'" in log  # the installed client ran to its own check
+    assert env["PYTHONPATH"].split(os.pathsep) == [project_root_str()]
+    assert not list(workspace.rglob("*.imported")), result.stderr
+    assert result.returncode == 0 and "Hermes Agent" in result.stdout, result.stderr

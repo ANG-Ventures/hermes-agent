@@ -7013,7 +7013,8 @@ def _dispatch_once_locked(
         )
         try:
             from hermes_cli.config import load_config as _load_stall_config
-            stall_cfg = (_load_stall_config() or {}).get("kanban") or {}
+            stall_cfg = (_load_stall_config() or {}).get("kanban")
+            stall_cfg = stall_cfg if isinstance(stall_cfg, dict) else {}  # `kanban: "x"` must not end the tick
             stall_seconds = int(stall_cfg.get("stall_minutes", 15)) * 60
             reclaim_seconds = int(stall_cfg.get("stall_reclaim_minutes", 25)) * 60
         except (TypeError, ValueError, OSError):
@@ -7995,6 +7996,17 @@ def _dispatch_once_locked(
     except Exception:
         _model_policy_config = {}
 
+    # Cards whose flagship gate could not read the assignee's config this tick: card id -> why.
+    flagship_unread: dict[str, str] = {}
+
+    def require_flagship_verdict(claimed) -> None:
+        """Raise (an infrastructure deferral) for a card the flagship gate could not judge. The backend can
+        answer again between the gate and the spawn; without this the card would start on a route nobody checked."""
+        why = flagship_unread.get(claimed.id)
+        if why is not None:
+            from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
+            raise ProfileConfigUnavailable(why)
+
     def fallback_flagship_banned(task_id: str, model: Optional[str],
                                  assignee: Optional[str] = None) -> bool:
         """Whether a capped-pool fallback rung would put ``task_id`` on a
@@ -8003,25 +8015,32 @@ def _dispatch_once_locked(
         is judged as the ASSIGNEE runs it too: ``-m <rung>`` resolves through
         the assignee's own aliases at startup (Prism 25ab7b0858e4; an
         unreadable profile fails closed, as for a pin)."""
+        from hermes_cli.config_backend import ConfigBackendUnavailable
         from hermes_cli.model_policy import (
             assignee_pinned_model, assignee_route_gated, is_firepower_model,
         )
 
-        if not is_firepower_model(model, _model_policy_config) and not (
-                assignee and assignee_route_gated(
-                    assignee_pinned_model(assignee, model), _model_policy_config)):
-            return False
+        try:
+            if not is_firepower_model(model, _model_policy_config) and not (
+                    assignee and assignee_route_gated(
+                        assignee_pinned_model(assignee, model), _model_policy_config)):
+                return False
+        except ConfigBackendUnavailable as exc:  # a SystemExit: it would end the tick
+            _kb._log.warning("kanban flagship gate: %s config unavailable: %s", assignee, exc)
         return not _kb._card_flagship_authorized(conn, task_id)
 
     def flagship_refused(task_id: str, assignee: Optional[str] = None) -> bool:
         """``_flagship_verdict``; an assignee whose config backend is down is left to the spawn, which
         defers the card as an infrastructure failure (``ConfigBackendUnavailable`` is a ``SystemExit``
-        and would otherwise end the whole tick)."""
+        and would otherwise end the whole tick). ``require_flagship_verdict`` holds it there even when the
+        backend is back by then."""
         from hermes_cli.config_backend import ConfigBackendUnavailable
         try:
             return _flagship_verdict(task_id, assignee)
         except ConfigBackendUnavailable as exc:
             _kb._log.warning("kanban flagship gate: %s config unavailable: %s", assignee, exc)
+            if not _kb._card_flagship_authorized(conn, task_id):
+                flagship_unread[task_id] = f"config backend unavailable for profile {assignee}: {exc}"
             return False
 
     def _flagship_verdict(task_id: str, assignee: Optional[str] = None) -> bool:
@@ -8943,6 +8962,7 @@ def _dispatch_once_locked(
                     f"; {_ovr_note}, still waiting for a Studio run" if _ovr_note else "",
                 )
 
+            require_flagship_verdict(claimed)
             if admission_event is not None:
                 with _kbc.write_txn(conn):
                     _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_event,
@@ -9375,6 +9395,7 @@ def _dispatch_once_locked(
                 return _spawn(task, path, **kwargs)
             # The review start is a start like any other (round 5, Prism 7851057bf109): one door authorization,
             # upgraded in place from the booked pin reservation, before the worker exists.
+            require_flagship_verdict(claimed)
             pid = _review_door.spawn(conn, claimed, str(workspace),
                                      host=_review_origin_host.name if _review_origin_host else None,
                                      spawn=_review_spawn, spawn_kwargs={}, state=_review_launch,

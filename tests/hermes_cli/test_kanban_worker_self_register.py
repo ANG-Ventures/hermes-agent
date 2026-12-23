@@ -50,6 +50,9 @@ def test_worker_client_adopts_unrecorded_pid_before_owner_submit(board, monkeypa
     assert claimed is not None and claimed.worker_pid is None
     _set_worker_env(monkeypatch, db_path, claimed)
 
+    # The stand-in worker is this pytest process, born before the claim; a real one is born after it,
+    # which without a ``spawned`` event reads as unproven, i.e. alive (kanban_db._real_pid_started_in_claim).
+    monkeypatch.setattr(kb, "_pid_started_in_claim", lambda *a: None)
     observed = {}
 
     async def fake_run(params, board_db):
@@ -90,7 +93,8 @@ def test_worker_client_adopts_unrecorded_pid_before_owner_submit(board, monkeypa
 def test_worker_client_exits_without_trailer_when_run_reclaimed_before_start(board, monkeypatch, capsys):
     conn, db_path = board
     tid = kb.create_task(conn, title="late orphan", assignee="default")
-    first = kb.claim_task(conn, tid, ttl_seconds=2)
+    # Another host's claim: the fork holds a pid-less claim whose claimer still runs here (t_bf2c4ade).
+    first = kb.claim_task(conn, tid, ttl_seconds=2, claimer="gone-host:1")
     assert first is not None
     conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
     conn.commit()
