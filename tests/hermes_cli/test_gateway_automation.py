@@ -67,6 +67,21 @@ def test_judge_decision_comes_from_the_gateway(cli, monkeypatch):
     assert mgr.state.status == 'done'
 
 
+def test_a_real_event_reaches_the_gateways_goal(cli, monkeypatch):
+    """The CLI and TUI say whether the turn was a real event; it restarts quiet owner reports (t_10c90cbc)."""
+    from hermes_cli.goals import manager as goals
+    monkeypatch.setattr(goals, 'judge_goal', lambda *a, **k: ('continue', 'more to do', False, None, False))
+    mgr = cli.cli._get_goal_manager()
+    mgr.set('ship it')
+    local = goals.GoalManager(cli.cli.session_id)
+    local.set_report_minutes(60)
+    local.quiet_reports()
+    mgr.evaluate_after_turn('progress', real_event=False)
+    assert goals.load_goal(cli.cli.session_id).report_quiet
+    mgr.evaluate_after_turn('progress', real_event=True)
+    assert not goals.load_goal(cli.cli.session_id).report_quiet
+
+
 def test_cli_queue_answers_only_the_question_that_was_already_pending(cli, monkeypatch):
     import queue
     from hermes_cli.goals import manager as goals

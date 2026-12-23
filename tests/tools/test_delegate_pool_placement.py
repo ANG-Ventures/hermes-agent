@@ -643,7 +643,7 @@ def test_a_cancelled_waiter_stops_and_pages_nobody(quick_wait, monkeypatch):
 
 
 def test_the_wait_is_ten_minutes_unless_configured(monkeypatch):
-    import agent.subagents.spawn as dt
+    import agent.subagents.config as dt
 
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     monkeypatch.setattr(dt, "_load_config", lambda: {})

@@ -142,6 +142,7 @@ def _serve(sock):
         pid = 0
         try:
             proc = subprocess.Popen(req["argv"], env=req["env"], cwd=req["cwd"], stdin=stdin, stdout=stdout,
+                                    # detached-spawn: ok — awaited hook server; the worker kills it over SpawnedProcess.kill, and _serve ends with its socket
                                     stderr=stderr, process_group=0)
             pid = proc.pid
             threading.Thread(target=_report_exit, args=(proc, status_w), daemon=True).start()

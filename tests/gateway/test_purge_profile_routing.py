@@ -90,7 +90,7 @@ def _main_and_default(store):
         for key, chat, profile in (("agent:main:mattermost:dm:chatA", "chatA", None),
                                    ("agent:main~:mattermost:dm:chatB", "chatB", "main")):
             store._entries[key] = _entry(key, chat, profile)
-        store._save()
+    store._save()
 
 
 def test_profile_named_main_never_touches_the_default_namespace(tmp_path):

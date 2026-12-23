@@ -319,13 +319,16 @@ def test_true_healthy_empty_stays_debug(store, monkeypatch, caplog):
 def test_concurrent_undo_of_two_stores_stays_on_its_own_store(store, tmp_path, monkeypatch):
     """/undo runs on worker threads: profile B's call landing between A's store lookup and A's
     rewind must not redirect A onto B's state.db."""
-    other = SessionDB(db_path=tmp_path / "other.db")
+    from persistence_assembly import open_persistence, profile_scope
+    other = SessionDB(db_path=tmp_path / "other" / "state.db")
+    stores = {"sid-a": open_persistence(profile_scope(home=tmp_path)),
+              "sid-b": open_persistence(profile_scope(home=tmp_path / "other"))}
     try:
-        dbs = {"sid-a": store._db, "sid-b": other}
+        dbs = {"sid-a": store.test_db, "sid-b": other}
         for sid, db in dbs.items():
             db.create_session(sid, source="telegram")
             _seed(db, sid)
-        monkeypatch.setattr(store, "_db_for_session_id", dbs.__getitem__)
+        monkeypatch.setattr(store, "_persistence_for_session_id", stores.__getitem__)
         real_undo, nested = hermes_undo.undo, []
 
         def interleaved(session_id, *args, **kwargs):
@@ -341,4 +344,6 @@ def test_concurrent_undo_of_two_stores_stays_on_its_own_store(store, tmp_path, m
         assert store.restore_session("sid-b", 1)["reactivated_count"] == 1
         assert len(other.get_messages("sid-b", include_inactive=False)) == 4
     finally:
+        for opened in stores.values():
+            opened.close()
         other.close()

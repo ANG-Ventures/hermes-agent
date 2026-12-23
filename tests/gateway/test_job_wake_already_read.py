@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
 from gateway import job_wake_read as jobs
 from gateway import kanban_wake_freshness as fresh
 from gateway.run import GatewayRunner
+from hermes_state import SessionDB, _default_db_path
 from tests.gateway.test_control_socket_wake import (  # noqa: F401
     RecordingAdapter, _human_turn, _params, _runner, store,
 )
@@ -23,9 +26,13 @@ ENDED = time.time() - 600
 
 
 @pytest.fixture
-def rig(store, monkeypatch):  # noqa: F811
-    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", store._db.db_path)
-    return store, _human_turn(store).session_id
+def rig(store):  # noqa: F811
+    sid = _human_turn(store).session_id
+    store.test_db_path = _default_db_path()  # the profile's state.db, which the gateway store writes
+    store.test_db = SessionDB(db_path=store.test_db_path)
+    store.test_db.create_session(sid, source="discord")
+    yield store, sid
+    store.test_db.close()
 
 
 def _job(**kw):
@@ -41,13 +48,13 @@ def _wake(store, **job):  # noqa: F811
 
 
 def _tool(store, sid, command, output, at, call="c1"):  # noqa: F811
-    db = store._db
+    db = store.test_db
     db.append_message(sid, "assistant", "", tool_calls=[
         {"id": call, "type": "function", "function": {"name": "terminal",
                                                        "arguments": json.dumps({"command": command})}}])
     db.append_message(sid, "tool", json.dumps({"output": output}), tool_call_id=call, tool_name="terminal")
-    db._execute_write(lambda c: c.execute(
-        "UPDATE messages SET timestamp = ? WHERE id > (SELECT MAX(id) - 2 FROM messages)", (at,)))
+    with closing(sqlite3.connect(store.test_db_path)) as conn, conn:
+        conn.execute("UPDATE messages SET timestamp = ? WHERE id > (SELECT MAX(id) - 2 FROM messages)", (at,))
 
 
 def _dropped(event, sid):

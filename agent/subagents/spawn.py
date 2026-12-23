@@ -4460,7 +4460,7 @@ def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credential
 
 # Per-task fields the fork's delegate_task owns beside upstream's RESERVED_TASK_PARAMETERS: core reads them, so a
 # delegation provider never sees them (and never refuses the task as carrying an undeclared parameter).
-_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "sign_grant"})
+_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "studio_reason", "sign_grant"})
 
 
 def _hot_path_routes(task_list: list[dict[str, Any]], cfg: dict[str, Any], routing_cfg: dict[str, Any],

@@ -508,9 +508,8 @@ def _browser_daemon_absent(session_info: Dict[str, Any]) -> bool:
     if _browser_in_sandbox():
         from bots.desktop import runtime as _bd_runtime
         env = _bd_runtime._sandbox_env(create=False)
-        cdp_url = str(session_info.get("cdp_url") or "")
-        return env is None or _sandbox_daemon_absent(
-            env, _sandbox_socket_dir(env, name if _is_lease_cdp(cdp_url) else ""), "default" if cdp_url else name)
+        lease = name if _is_lease_cdp(str(session_info.get("cdp_url") or "")) else ""
+        return env is None or _sandbox_daemon_absent(env, _sandbox_socket_dir(env, lease), name)
     return _host_daemon_absent(name)
 
 

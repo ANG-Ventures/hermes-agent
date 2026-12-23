@@ -75,7 +75,7 @@ def test_cleanup_after_the_daemon_exited_makes_no_cli_call(cli):
 
 @pytest.mark.parametrize("cdp_url,daemon,argv", [
     (None, "h_a", "--session h_a --json close"),
-    ("ws://127.0.0.1:9/x", "default", "--cdp ws://127.0.0.1:9/x --json close"),  # --cdp runs as session "default"
+    ("ws://127.0.0.1:9/x", "h_a", "--session h_a --cdp ws://127.0.0.1:9/x --json close"),
 ])
 def test_cleanup_with_a_live_daemon_closes_exactly_once(cli, cdp_url, daemon, argv):
     _open_session("h_a", cdp_url)
@@ -120,7 +120,7 @@ def test_sandbox_daemon_is_looked_up_in_the_sandbox(sandbox, monkeypatch):
 
     (sandbox.dir / "h_a.pid").write_text(str(os.getpid()), encoding="utf-8")
     assert not bts._browser_daemon_absent(info)
-    assert bts._browser_daemon_absent({"session_name": "h_a", "cdp_url": "ws://x"})  # looks for default.pid
+    assert not bts._browser_daemon_absent({"session_name": "h_a", "cdp_url": "ws://x"})  # same daemon name
     bts._sandbox_close_daemon("h_a")
     assert sandbox.clis() == [["agent-browser", "--session", "h_a", "close"]]
 

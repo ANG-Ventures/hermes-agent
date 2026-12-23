@@ -21,6 +21,7 @@ from hermes_cli import goals
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.goals import kanban_loop as kanban_goal_loop
+from hermes_cli.goals import manager as goal_manager
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -464,7 +465,7 @@ def test_handoff_judge_passes_fit_under_the_tool_deadline(kanban_home, monkeypat
             return getattr(real_time, name)
 
     clock = Clock()
-    monkeypatch.setattr(goals, "time", clock)
+    monkeypatch.setattr(goal_manager, "time", clock)
     monkeypatch.setattr(chain, "time", clock)
     routes = [{"provider": f"p{i}", "model": "m", "timeout": t} for i, t in enumerate((75, 45, 45, 45))]
     monkeypatch.setattr(chain, "chain_config", lambda timeout: (routes, 240))

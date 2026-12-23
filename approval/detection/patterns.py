@@ -1411,6 +1411,8 @@ def _skip_shell_whitespace(command: str, pos: int) -> int:
     return pos
 
 
+_TRANSITION_WORD_RE = re.compile(
+    "(?:" + "|".join(map(re.escape, sorted(_SHELL_COMMAND_TRANSITIONS, key=len, reverse=True))) + r")(?=[\s;&|<>()]|\Z)")
 _WORD_RUN_RE = re.compile(r"[^\s;&|<>()'\"\\$`]*+")
 
 
@@ -1614,9 +1616,9 @@ def _iter_shell_command_starts(command: str):
             continue
         seen.add(start)
         yield start
-        _, end, word = _read_shell_word(command, start)
-        if word in _SHELL_COMMAND_TRANSITIONS:
-            starts.append(end)
+        # Same answer as reading the whole word, which in a long inline script can span hundreds of backticks.
+        if transition := _TRANSITION_WORD_RE.match(command, start):
+            starts.append(transition.end())
 
 
 def _mark_command_starts(command: str, marker: str = "\n", skip=()) -> str:
