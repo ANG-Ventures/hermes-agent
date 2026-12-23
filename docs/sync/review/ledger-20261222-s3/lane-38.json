@@ -1,0 +1,85 @@
+{
+ "lane": "38",
+ "card": "t_7788695a",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "agent/conversation_loop.py",
+  "agent/tool_executor.py",
+  "agent/turn_finalizer.py",
+  "agent/turn_tool_round.py",
+  "agent/tool_guardrails.py",
+  "agent/turn_explainers.py",
+  "agent/turn_response_check.py",
+  "agent/turn_failure_copy.py",
+  "agent/turn_final_response.py",
+  "agent/turn_tool_validation.py",
+  "agent/turn_truncation.py",
+  "tests/agent/test_tool_call_guardrail_runtime.py",
+  "tests/agent/test_tool_call_incremental_persistence.py",
+  "tests/agent/test_turn_finalizer_final_response_persistence.py",
+  "agent/turn_response_intake.py",
+  "tests/agent/test_continuation_ceiling_wedge.py",
+  "tests/agent/test_empty_response_recovery_persistence.py",
+  "tests/agent/test_inline_edit_persistence.py",
+  "tests/agent/test_kanban_stop.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "agent/tool_batch_publication.py",
+  "agent/turn_observer_lifecycle.py",
+  "tests/agent/test_loop_cap_denial.py",
+  "tests/agent/test_tool_guardrails.py",
+  "tests/agent/test_turn_end_failure_class.py"
+ ],
+ "followups": [
+  {
+   "id": "F-1",
+   "lane": "lane 44",
+   "file": "persistence/conversation/sessions.py and persistence/sqlite/conversation/sessions.py",
+   "where": "SessionRecord; the SessionRecord(...) build near line 152",
+   "change": "add `system_prompt_static_len: Optional[int] = None` and fill it with row.get(\"system_prompt_static_len\"). The value is written but never read back, so restore_static_prefix does nothing. conversation_loop reads it with getattr. Not tested"
+  },
+  {
+   "id": "F-2",
+   "lane": "lane 14",
+   "file": "agent/voice_turn_route.py",
+   "where": "spoken_steer_row, line 174",
+   "change": "`steer_user_row(steer_text, agent=agent)`. Upstream made agent a required keyword; without it a steer delivered between model calls raises TypeError in the turn. Tested in the overlay"
+  },
+  {
+   "id": "F-3",
+   "lane": "lane 14",
+   "file": "agent/interrupt_control.py",
+   "where": "settle_turn_end_steer, stand-in path (line 88)",
+   "change": "drain with `_drain_leftover_steer`, else `_drain_pending_steer_and_close`, else `_drain_pending_steer`. Tested in the overlay"
+  },
+  {
+   "id": "F-4",
+   "lane": "lane 50",
+   "file": "tools/file_operations_lint_shell.py",
+   "where": "line 19",
+   "change": "import LintResult from tools.builtin.files.models (was tools.file_operations_common). Until then write_file and patch fail. Tested in the overlay"
+  },
+  {
+   "id": "F-5",
+   "lane": "lane 35",
+   "file": "agent/turn_overflow.py",
+   "where": "import of split_user_originated_turn (line 306 in its wip)",
+   "change": "import it from session_rules.turns; upstream moved it there and agent/context_compressor.py no longer has it. This replaces my earlier note asking lane 31 to restore it"
+  },
+  {
+   "id": "F-6",
+   "lane": "lanes 33, 16, 49",
+   "file": "tests/agent/test_resume_interlock.py, tests/agent/test_redact_cards.py, tests/tools/test_boomerang_fork_permissions.py",
+   "where": "every patch(\"model_tools.handle_function_call\", ...)",
+   "change": "patch \"tools.calls.handle_function_call\"; the executor calls it there, so the old patch has no effect and the real tool runs. Tested in the overlay"
+  },
+  {
+   "id": "F-7",
+   "lane": "lane 43",
+   "file": "tui_gateway/session_workdir.py",
+   "where": "_write_submit_user_row, line 828",
+   "change": "_persistence_for is not defined there; define or import it. Seen on lane 43's wip"
+  }
+ ]
+}
