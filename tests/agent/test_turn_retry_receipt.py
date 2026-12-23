@@ -39,9 +39,9 @@ def _tool(arguments):
                           tool_calls=[_mock_tool_call(name="web_search", arguments=arguments)])
 
 
-# Exhausted: three rounds of (two silent retries + one error-results round) = 9 attempts;
-# 6 silent retries + the 9th unappended exhausted response = 7 thrown away.
-@pytest.mark.parametrize("bad_rounds, resolution, attempts, discarded", [(2, "repaired", 2, 2), (50, "exhausted", 9, 7)])
+# The fork re-sends nothing silently (t_4ba331a3): every broken reply is answered with its parse error, so none is
+# thrown away. Exhausted: only the last, unappended reply is thrown away.
+@pytest.mark.parametrize("bad_rounds, resolution, attempts, discarded", [(2, "repaired", 2, 0), (50, "exhausted", 9, 1)])
 def test_invalid_tool_json_receipt_survives_counter_resets(agent, bad_rounds, resolution, attempts, discarded):
     done = _mock_response(content="Done", finish_reason="stop")
     responses = [_tool("{'query': 'x'}")] * bad_rounds + [_tool('{"query": "x"}'), done]
@@ -51,7 +51,7 @@ def test_invalid_tool_json_receipt_survives_counter_resets(agent, bad_rounds, re
     assert receipt["cause"] == "invalid_tool_args"
     assert receipt["resolution"] == resolution
     assert receipt["attempts"] == attempts
-    # Only silent retries throw a response away; counts, never the text, ride the receipt.
+    # Counts, never the text, ride the receipt.
     assert receipt["discarded_chars"] + receipt["delivered_chars"] == len(_THINKING) * discarded
     assert _THINKING not in repr(result["retry_receipts"])
     assert any(f"Retry {resolution}" in s for s in statuses)

@@ -768,10 +768,10 @@ def test_failed_transcript_write_never_checkpoints_known_and_the_note_is_re_sent
     ladder.script = {OPUS: [503]}
     text = "hi"
     if arm == "api_content_rowcount_0":
-        fail = patch.object(db, "set_message_api_content", return_value=0)
+        fail = patch.object(agent.persistence.messages, "set_message_api_content", return_value=0)
     elif arm == "user_content_rowcount_0":
         text = [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
-        fail = patch.object(db, "set_user_message_content", return_value=0)
+        fail = patch.object(agent.persistence.messages, "set_user_message_content", return_value=0)
     else:
         real = agent._flush_messages_to_session_db
         fail = patch.object(agent, "_flush_messages_to_session_db",

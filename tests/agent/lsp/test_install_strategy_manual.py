@@ -74,10 +74,20 @@ def _settle(future):
     return None if future is None else future.result(timeout=60)
 
 
-def test_fresh_home_installs_nothing_by_default(world):
-    """No ``lsp.install_strategy`` in config: editing a Go file never runs an installer."""
-    home, repo, configure, go_calls = world
+def test_the_default_strategy_is_the_forks_auto(world):
+    """R6: the fork keeps ``auto`` where upstream's default moved to ``manual``."""
+    _home, _repo, configure, _go_calls = world
     svc = configure()
+    try:
+        assert svc.get_status()["install_strategy"] == "auto"
+    finally:
+        svc.shutdown()
+
+
+def test_manual_strategy_installs_nothing(world):
+    """``lsp.install_strategy: manual``: editing a Go file never runs an installer."""
+    home, repo, configure, go_calls = world
+    svc = configure(install_strategy="manual")
     src = repo / "main.go"
     src.write_text("package main\n", encoding="utf-8")
     try:

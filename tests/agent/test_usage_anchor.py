@@ -374,7 +374,7 @@ class TestCodexAppServerAnchor:
         patches = []
         agent = self._agent()
         agent.model, agent.provider, agent.base_url, agent.session_id = model, "custom", url, "s1"
-        agent.context_compressor = compressor
+        agent.context_compressor, agent.session_estimated_cost_usd = compressor, 0.0
         agent._session_db = SimpleNamespace(patch_session_model_config=lambda sid, p: patches.append(p))
         anchor = capture_usage_anchor(100, 10, _plain_history())
 

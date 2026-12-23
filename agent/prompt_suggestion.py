@@ -67,7 +67,7 @@ def enabled() -> bool:
     from utils import is_truthy_value
 
     try:
-        return is_truthy_value(cfg_get(load_config_readonly(), "display", "prompt_suggestions", default=True))
+        return is_truthy_value(cfg_get(load_config_readonly(), "display", "prompt_suggestions", default=False))
     except Exception:
         logger.debug("prompt suggestions: config unreadable, off for this turn", exc_info=True)
         return False

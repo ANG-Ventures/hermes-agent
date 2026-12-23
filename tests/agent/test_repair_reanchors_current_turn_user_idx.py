@@ -476,6 +476,7 @@ def test_run_conversation_keeps_history_when_the_turn_merges_after_a_notice(tmp_
                     assert {m.get("message_uid") for m in msgs[idx + 1:]} <= agent._current_turn_uids, shape
                     second = wire()  # the next iteration still carries the turn's context, and the prefix is stable
                     assert second[:len(first)] == first and "PLUGIN-CTX" in json.dumps(second[len(first) - 1]["content"])
+                    agent._open_steer()  # run_conversation opens steering at every turn start (t_2b16f0e6)
                     assert agent.steer("use staging")
                     apply_pending_steer_to_tool_results(agent, msgs, 2)
                     agent._persist_session(msgs, ctx.conversation_history)

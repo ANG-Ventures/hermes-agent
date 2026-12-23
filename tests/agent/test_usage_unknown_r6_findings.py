@@ -17,6 +17,8 @@ from agent.usage_pricing import (
     normalize_usage,
     prompt_tokens_unknown,
 )
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session, seed_usage
 
 
 class _Wire:
@@ -195,9 +197,9 @@ def test_f5_narrowness_a_measured_moa_advisor_still_prices(monkeypatch, tmp_path
 @pytest.fixture()
 def session_db(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     yield db
     try:
         db.close()
@@ -206,8 +208,8 @@ def session_db(tmp_path, monkeypatch):
 
 
 def _status(db, sid):
-    with db._lock:
-        row = db._conn.execute(
+    with raw_holder(db)._read_ctx() as conn:
+        row = conn.execute(
             "SELECT cost_status, estimated_cost_usd FROM sessions WHERE id = ?", (sid,)
         ).fetchone()
     return row["cost_status"], row["estimated_cost_usd"]
@@ -215,11 +217,11 @@ def _status(db, sid):
 
 def test_f13_resumed_session_is_not_relabelled_unknown_over_priced_dollars(session_db):
     sid = "resumed-session"
-    session_db.create_session(sid, "test")
+    seed_session(session_db, sid, "test")
     # Turn 1: a real, priced turn (the "previous agent" that has since been
     # evicted).
-    session_db.update_token_counts(
-        sid, input_tokens=4000, output_tokens=120,
+    seed_usage(
+        session_db, sid, input_tokens=4000, output_tokens=120,
         estimated_cost_usd=0.0112, cost_status="estimated",
         model="claude-sonnet-4-5", billing_provider="anthropic", api_call_count=1,
     )
@@ -229,8 +231,8 @@ def test_f13_resumed_session_is_not_relabelled_unknown_over_priced_dollars(sessi
     # session_estimated_cost_usd is 0.0 (agent_init.py sets it on every
     # construction and never rehydrates), so the caller-side guard computes
     # 'unknown'. The durable row still holds the dollars.
-    session_db.update_token_counts(
-        sid, cost_status="unknown",
+    seed_usage(
+        session_db, sid, cost_status="unknown",
         model="claude-sonnet-4-5", billing_provider="anthropic", api_call_count=1,
     )
     status, dollars = _status(session_db, sid)
@@ -243,9 +245,9 @@ def test_f13_resumed_session_is_not_relabelled_unknown_over_priced_dollars(sessi
 
 def test_f13_narrowness_a_session_with_no_priced_dollars_is_still_unknown(session_db):
     sid = "never-priced"
-    session_db.create_session(sid, "test")
-    session_db.update_token_counts(
-        sid, cost_status="unknown",
+    seed_session(session_db, sid, "test")
+    seed_usage(
+        session_db, sid, cost_status="unknown",
         model="claude-sonnet-4-5", billing_provider="anthropic", api_call_count=1,
     )
     status, _ = _status(session_db, sid)
@@ -257,14 +259,14 @@ def test_f13_narrowness_a_session_with_no_priced_dollars_is_still_unknown(sessio
 
 def test_f13_narrowness_a_measured_status_still_overwrites(session_db):
     sid = "heals"
-    session_db.create_session(sid, "test")
-    session_db.update_token_counts(
-        sid, cost_status="unknown",
+    seed_session(session_db, sid, "test")
+    seed_usage(
+        session_db, sid, cost_status="unknown",
         model="claude-sonnet-4-5", billing_provider="anthropic", api_call_count=1,
     )
     assert _status(session_db, sid)[0] == "unknown"
-    session_db.update_token_counts(
-        sid, input_tokens=10, output_tokens=5, estimated_cost_usd=0.001,
+    seed_usage(
+        session_db, sid, input_tokens=10, output_tokens=5, estimated_cost_usd=0.001,
         cost_status="estimated",
         model="claude-sonnet-4-5", billing_provider="anthropic", api_call_count=1,
     )
@@ -278,8 +280,8 @@ def test_f13_narrowness_a_measured_status_still_overwrites(session_db):
 
 
 def _model_rows(db, sid):
-    with db._lock:
-        rows = db._conn.execute(
+    with raw_holder(db)._read_ctx() as conn:
+        rows = conn.execute(
             "SELECT model, cost_status, estimated_cost_usd FROM session_model_usage "
             "WHERE session_id = ? ORDER BY model",
             (sid,),
@@ -289,18 +291,18 @@ def _model_rows(db, sid):
 
 def test_f1_a_wholly_unpriced_model_row_is_unknown_not_partial(session_db):
     sid = "model-switch"
-    session_db.create_session(sid, "test")
+    seed_session(session_db, sid, "test")
     # Model Y earns $2.00 of real spend.
-    session_db.update_token_counts(
-        sid, input_tokens=1000, output_tokens=100, estimated_cost_usd=2.0,
+    seed_usage(
+        session_db, sid, input_tokens=1000, output_tokens=100, estimated_cost_usd=2.0,
         cost_status="estimated", model="model-y",
         billing_provider="anthropic", api_call_count=1,
     )
     # User /model-switches to Z, whose first call returns no usage. The SESSION
     # has known dollars, so the caller hands down 'partial' — but none of them
     # are Z's.
-    session_db.update_token_counts(
-        sid, cost_status="partial", model="model-z",
+    seed_usage(
+        session_db, sid, cost_status="partial", model="model-z",
         billing_provider="anthropic", api_call_count=1,
     )
     rows = _model_rows(session_db, sid)
@@ -314,16 +316,16 @@ def test_f1_a_wholly_unpriced_model_row_is_unknown_not_partial(session_db):
 
 def test_f1_narrowness_a_model_row_with_its_own_dollars_is_partial(session_db):
     sid = "own-dollars"
-    session_db.create_session(sid, "test")
-    session_db.update_token_counts(
-        sid, input_tokens=1000, output_tokens=100, estimated_cost_usd=2.0,
+    seed_session(session_db, sid, "test")
+    seed_usage(
+        session_db, sid, input_tokens=1000, output_tokens=100, estimated_cost_usd=2.0,
         cost_status="estimated", model="model-y",
         billing_provider="anthropic", api_call_count=1,
     )
     # A SECOND call on the SAME model is unpriceable. That row really does hold
     # priced dollars, so it is incomplete — 'partial' — not wholly unmeasured.
-    session_db.update_token_counts(
-        sid, cost_status="unknown", model="model-y",
+    seed_usage(
+        session_db, sid, cost_status="unknown", model="model-y",
         billing_provider="anthropic", api_call_count=1,
     )
     assert _model_rows(session_db, sid)["model-y"][0] == "partial"

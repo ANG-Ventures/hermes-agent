@@ -123,6 +123,7 @@ def test_partial_stream_stub_settles_once_through_outer_accounting_across_all_pa
     import time
     import httpx
     from agent import turn_response_check as check, turn_usage
+    from agent.turn_retry_state import TurnRetryState
     from hermes_constants import PARTIAL_STREAM_STUB_ID
 
     class _StopAtRecovery(Exception):
@@ -132,7 +133,7 @@ def test_partial_stream_stub_settles_once_through_outer_accounting_across_all_pa
         kw = {k: None for k in inspect.signature(check.check_api_response).parameters if k != "agent"}
         kw.update(
             response=resp, api_start_time=time.time(), messages=[], api_call_count=1,
-            compression_attempts=0, max_compression_attempts=3,
+            compression_attempts=0, max_compression_attempts=3, _retry=TurnRetryState(),
         )
         try:
             check.check_api_response(agent, **kw)

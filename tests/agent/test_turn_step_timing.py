@@ -12,14 +12,15 @@ from unittest.mock import patch
 
 from agent import turn_step_timing
 from agent.turn_finalizer import finalize_turn
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import transcript_rows
 
 
 def _agent(db):
     with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
         from run_agent import AIAgent
         agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", model="test/model",
-                        quiet_mode=True, session_db=db, session_id="tail-timing", skip_context_files=True,
+                        quiet_mode=True, persistence=db, session_id="tail-timing", skip_context_files=True,
                         skip_memory=True)
     agent._ensure_db_session()
     return agent
@@ -39,7 +40,7 @@ def _tail_lines(caplog):
 
 
 def test_slow_persist_write_is_named_and_fast_tail_is_silent(tmp_path, caplog, monkeypatch):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
         agent = _agent(db)
         caplog.set_level(logging.INFO, logger="agent.conversation_loop")
@@ -49,13 +50,14 @@ def test_slow_persist_write_is_named_and_fast_tail_is_silent(tmp_path, caplog, m
 
         # The effective_last_active recompute runs inside the flush's one write txn (t_7bda73a8), so a slow
         # recompute is charged to the append_batch step that holds that txn.
-        real = db._recompute_last_active_best_effort
+        from persistence.sqlite.conversation._store import messages as store_messages
+        real = store_messages._recompute_last_active_best_effort
 
         def slow_recompute(conn, session_id):
             time.sleep(turn_step_timing.SLOW_TAIL_S + 0.2)
             return real(conn, session_id)
 
-        monkeypatch.setattr(db, "_recompute_last_active_best_effort", slow_recompute)
+        monkeypatch.setattr(store_messages, "_recompute_last_active_best_effort", slow_recompute)
         caplog.clear()
         _finalize(agent, [{"role": "user", "content": "again"}, {"role": "assistant", "content": "done"}])
 
@@ -63,6 +65,6 @@ def test_slow_persist_write_is_named_and_fast_tail_is_silent(tmp_path, caplog, m
         assert len(lines) == 1 and "phase=pre_turn_ended" in lines[0]
         step = next(tok for tok in lines[0].split() if ".append_batch=" in tok)
         assert float(step.split("=")[1].rstrip("s")) >= turn_step_timing.SLOW_TAIL_S
-        assert len(db.get_messages(agent.session_id)) == 4  # the timed write still landed
+        assert len(transcript_rows(db, agent.session_id)) == 4  # the timed write still landed
     finally:
         db.close()

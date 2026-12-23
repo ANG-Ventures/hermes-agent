@@ -78,11 +78,17 @@ def test_selection_verdict_accepts_openai_codex_and_refuses_the_rest():
     assert not pr.selection_verdict("cpa", "astra", api_mode="chat_completions").supported
 
 
-def test_persistent_is_not_an_effort_level_anywhere_config_can_reach():
-    from hermes_constants import VALID_REASONING_EFFORTS, parse_reasoning_effort
+def test_the_config_word_never_selects_the_forks_session_mode():
+    """Upstream (e87dbf2c2f7) made ``persistent`` a route-gated effort word, so config parses it. It is upstream's
+    wire effort, not the fork's session mode, and a kanban card still refuses it (slice 3 ruling on lane 26)."""
+    from hermes_cli.kanban_db import normalize_reasoning_effort
+    from hermes_constants import parse_reasoning_effort
 
-    assert "persistent" not in VALID_REASONING_EFFORTS
-    assert parse_reasoning_effort("persistent") is None  # config/cron/kanban/--reasoning paths cannot set it
+    parsed = parse_reasoning_effort("persistent")
+    assert parsed == {"enabled": True, "effort": "persistent"}
+    assert not pr.is_persistent_config(parsed) and pr.is_persistent_config(pr.persistent_config())
+    with pytest.raises(ValueError):
+        normalize_reasoning_effort("persistent")
 
 
 # --- transport: a direct Responses request never carries the mode ---------------------------------------

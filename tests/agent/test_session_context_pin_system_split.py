@@ -5,7 +5,7 @@ blocks while it knew the static prefix, then on one request (session 695fbaef, p
 marked block equal to static+suffix. Only the full prompt was persisted; a fresh agent re-derived the split from
 today's builder (``reconstruct_static_prefix``), and once the stable tier had changed (deploy, SOUL/skills edit)
 the derivation failed and the request fell back to one block. The fix persists the split point with the
-session. Real SessionDB, real restore, real cache planner; oracle: the request's system blocks.
+session. Real store, real restore, real cache planner; oracle: the request's system blocks.
 """
 
 from types import SimpleNamespace
@@ -13,7 +13,8 @@ from unittest.mock import MagicMock
 
 from agent.conversation_loop import _persist_system_prompt, _restore_or_build_system_prompt
 from agent.prompt_caching import build_prompt_cache_plan
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 STATIC = "You are Hermes.\n\n" + "stable guidance " * 40
 SUFFIX = "\n\n## Skills\n- a\n\nConversation started: Thursday, October 15, 2026\nModel: m\nProvider: p"
@@ -22,7 +23,8 @@ SUFFIX = "\n\n## Skills\n- a\n\nConversation started: Thursday, October 15, 2026
 def _agent(db, session_id):
     agent = MagicMock()
     agent.session_id, agent.model, agent.provider, agent.platform = session_id, "m", "p", "discord"
-    agent._session_db, agent._use_prompt_caching, agent.pass_session_id = db, True, False
+    agent._session_db = agent.persistence = db
+    agent._use_prompt_caching, agent.pass_session_id = True, False
     agent._persist_disabled = False
     agent.enabled_toolsets = agent.disabled_toolsets = None
     agent.tools = []
@@ -44,8 +46,8 @@ def _system_blocks(agent):
 def test_session_context_pin_keeps_two_block_system_split(tmp_path, monkeypatch):
     import agent.system_prompt as sp
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("sess-i", source="discord")
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, "sess-i", "discord")
 
     # Turn N: the first build knows the static tier and is sent as [static, suffix].
     first = _agent(db, "sess-i")

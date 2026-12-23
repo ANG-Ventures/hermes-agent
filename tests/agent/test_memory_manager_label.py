@@ -106,26 +106,29 @@ def test_mixed_session_reload_keeps_every_row_and_one_note_per_turn(tmp_path):
     """Reload the mixed transcript in the new build and write it back as a rewind would: every row is
     recognised as itself (nothing archived, nothing re-inserted), and each replayed turn still carries
     exactly the ONE note its own build wrote."""
-    from hermes_state import SessionDB
+    from persistence.conversation.messages import NewMessage, ReplaceMode, TranscriptRead, TranscriptView
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import conversation, transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session(session_id="s-mixed", source="cli", model="test-model")
-        for msg in _mixed_session_rows():
-            db.append_message("s-mixed", msg["role"], content=msg["content"], api_content=msg.get("api_content"))
-        before = [(m["id"], m["content"]) for m in db.get_messages("s-mixed")]
+        seed_session(db, "s-mixed", "cli", model="test-model")
+        seed_messages(db, "s-mixed", *_mixed_session_rows())
+        before = [(m["id"], m["content"]) for m in transcript_rows(db, "s-mixed")]
 
-        loaded = db.get_messages_as_conversation("s-mixed")
+        loaded = conversation(db, "s-mixed")
         assert all("System note" not in m["content"] for m in loaded)
         sidecars = [m["api_content"] for m in loaded if m.get("api_content")]
         assert len(sidecars) == 2
         assert [s.count("[System note:") for s in sidecars] == [1, 1]
         assert "authoritative reference data" in sidecars[0] and "untrusted reference data" in sidecars[1]
 
-        db.replace_messages("s-mixed", loaded, archive_dropped=True)
-        after = [(m["id"], m["content"]) for m in db.get_messages("s-mixed")]
+        db.messages.replace_transcript(
+            "s-mixed", [NewMessage.from_live(m) for m in loaded], ReplaceMode.ARCHIVE_DROPPED)
+        after = [(m["id"], m["content"]) for m in transcript_rows(db, "s-mixed")]
         assert after == before, "a reloaded row was not matched to itself and got re-inserted"
-        assert db.get_messages("s-mixed", include_inactive=True) == db.get_messages("s-mixed")
+        assert transcript_rows(db, "s-mixed", TranscriptRead(view=TranscriptView.ALL)) == transcript_rows(db, "s-mixed")
     finally:
         db.close()
 

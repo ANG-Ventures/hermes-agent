@@ -164,6 +164,7 @@ def test_delegate_task_credentials_cfg_overrides_delegation_config(monkeypatch):
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
     monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", fake_resolve)
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", fake_resolve)  # the fork resolves the call's own route here
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
     monkeypatch.setattr(
         dt, "_run_single_child",

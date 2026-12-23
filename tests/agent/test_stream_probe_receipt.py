@@ -53,7 +53,7 @@ def test_probe_reply_booked_once(agent, monkeypatch, inline, opening, probe_usag
     def stream():
         yield construct_type(type_=ChatCompletionChunk, value=dict(id="c", created=1, object="chat.completion.chunk",
                              model="test/model", choices=[], usage=dict(prompt_tokens=11, completion_tokens=2, total_tokens=13)))
-        yield NS(model="test/model", choices=[], error_type="503", error_message="busy")
+        yield NS(model="test/model", choices=[], error_type="500", error_message="busy")  # the fork never probes a 503
 
     def create(**kw):
         posts.append(bool(kw.get("stream")))

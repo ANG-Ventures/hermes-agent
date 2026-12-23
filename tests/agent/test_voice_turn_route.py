@@ -192,7 +192,7 @@ def test_spoken_reply_note_rides_only_the_spoken_turns_user_message(tmp_path, mo
 
     mine = "Always reply in English."
     with FakeLLMServer([Text("one"), Text("two"), Text("three")]) as main:
-        extra = f"voice:\n  instructions: {mine!r}\n" + ("" if concise else "  concise_responses: false\n")
+        extra = f"voice:\n  instructions: {mine!r}\n  concise_responses: {str(concise).lower()}\n"  # fork R6: off by default
         home = write_hermes_home(tmp_path / ".hermes", main.base_url, extra_config=extra)
         monkeypatch.setenv("HERMES_HOME", str(home))
         agent = _agent(home, main.base_url)
@@ -304,11 +304,13 @@ def test_asides_a_voice_turn_ended_before_taking_come_back_as_one_turn(tmp_path,
 
     asides = ("How far along are you?", "And does it fold?")
     with FakeLLMServer([Text("typed"), Text("Nearly done. It does not fold.")]) as main:
-        home = write_hermes_home(tmp_path / ".hermes", main.base_url)
+        home = write_hermes_home(tmp_path / ".hermes", main.base_url,
+                                  extra_config="voice:\n  concise_responses: true\n")
         monkeypatch.setenv("HERMES_HOME", str(home))
         agent = _agent(home, main.base_url)
         history = None
         for next_turn in ("a typed question", None):
+            agent._open_steer()  # a turn is running: the fork closes steering at its end (t_2b16f0e6)
             for aside, voice in zip(asides, voices):
                 agent.steer(aside, **({"voice": voice} if voice else {}))
             result: dict = {}

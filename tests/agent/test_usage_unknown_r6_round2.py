@@ -182,7 +182,7 @@ class _FinalizerAgent:
         self.quiet_mode = True
         self.model = "claude-sonnet-4-5"
         self.provider = "anthropic"
-        self.base_url = ""
+        self.base_url, self.api_mode = "", "anthropic_messages"
         self.session_id = "f9-producer"
         self.context_compressor = SimpleNamespace(
             last_prompt_tokens=4000, context_length=200_000
@@ -209,6 +209,10 @@ class _FinalizerAgent:
         self._primary_runtime = None
         self.last_served_model = None
         self._voice_route_state = None  # read as data too: a truthy lambda reads as a live voice route
+
+    def _settle_turn_end_steer(self):  # read as data: no Stop, no leftover steer
+        from agent.interrupt_control import TurnEndSettlement
+        return TurnEndSettlement(None, False)
 
     def _handle_max_iterations(self, *_a):
         raise AssertionError("not expected")

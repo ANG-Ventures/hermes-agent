@@ -30,10 +30,12 @@ class _SteerableStub(_StubAgent):
     _drain_pending_steer_and_close = getattr(InterruptControlMixin, "_drain_pending_steer_and_close", None)
     _close_steer = getattr(InterruptControlMixin, "_close_steer", None)
     _open_steer = getattr(InterruptControlMixin, "_open_steer", None)
+    _settle_turn_end_steer = getattr(InterruptControlMixin, "_settle_turn_end_steer", None)
 
     def __init__(self):
         super().__init__(raise_in=())
         self._pending_steer = None
+        self._execution_thread_id = None
         self._pending_steer_lock = threading.Lock()
 
 

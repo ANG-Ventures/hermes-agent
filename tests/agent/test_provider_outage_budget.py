@@ -188,6 +188,16 @@ class _CountingMeta:
     def list_prefix(self, prefix):
         return self.inner.list_prefix(prefix)
 
+    # The rest of the StateMetaRepository contract: the seam refuses a stand-in that lacks a verb.
+    def get_committed(self, key):
+        return self.inner.get_committed(key)
+
+    def transact(self, change):
+        return self.inner.transact(change)
+
+    def sessions_last_active(self, session_ids):
+        return self.inner.sessions_last_active(session_ids)
+
 
 def _agent(meta, *, session_id=ROUTE.session_id, model="m"):
     return SimpleNamespace(session_id=session_id, provider="custom", base_url="http://p/v1", model=model,

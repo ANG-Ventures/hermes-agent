@@ -170,21 +170,23 @@ def _backoff_exit(agent):
 ], ids=["finalizer", "abort"])
 def test_stop_arriving_during_turn_end_settlement_is_not_cleared(tmp_path, end_turn):
     """A soft interrupt ends the turn; the user's Stop is issued from another thread while the turn-end
-    drain runs (after the Stop check, before the interrupt clear). It must stay pending, not be cleared."""
+    step runs (after the Stop check, before the interrupt clear). It must stay pending, not be cleared.
+    The fork closes steering at that point in the step; its drain runs after the lock (t_2b16f0e6)."""
     from agent.interrupt_control import is_user_stop
 
     db = SessionDB(tmp_path / "state.db")
     try:
         agent = _agent(db)
-        drain = agent._drain_leftover_steer
+        close_steer = agent._close_steer
         stopper = threading.Thread(target=agent.hard_interrupt, daemon=True)
 
-        def drain_with_stop():
-            stopper.start()
-            stopper.join(0.3)  # a Stop that has to wait for the settlement is still waiting here
-            return drain()
+        def close_with_stop():
+            if stopper.ident is None:  # the turn's outer exit closes steering once more
+                stopper.start()
+                stopper.join(0.3)  # a Stop that has to wait for the settlement is still waiting here
+            close_steer()
 
-        agent._drain_leftover_steer = drain_with_stop
+        agent._close_steer = close_with_stop
         result = end_turn(agent)
         stopper.join(5)
         assert result.get("pending_steer") == TEXT  # the soft interrupt came first: one hand-back

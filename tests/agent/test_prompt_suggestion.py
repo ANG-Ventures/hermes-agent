@@ -24,6 +24,14 @@ from tests.agent.test_side_question_request import (
 pytest_plugins = ["tests.agent.test_side_question_request"]
 
 
+@pytest.fixture(autouse=True)
+def _suggestions_on():
+    """The fork ships ``display.prompt_suggestions`` off (R6); these tests are about the feature switched on."""
+    from hermes_cli.config import get_config_path
+
+    get_config_path().write_text("display:\n  prompt_suggestions: true\n", encoding="utf-8")
+
+
 def _local_parent(**kwargs):
     return _make_parent(platform="cli", **kwargs)
 
@@ -90,11 +98,11 @@ def test_the_setting_turns_it_off(provider, monkeypatch):
     assert take_capture(parent) is None
 
 
-def test_the_setting_defaults_on_and_reads_the_real_file():
+def test_the_setting_defaults_off_and_reads_the_real_file():
     from hermes_cli.config import get_config_path
 
-    assert prompt_suggestion.enabled() is True
-    get_config_path().write_text("display:\n  prompt_suggestions: false\n", encoding="utf-8")
+    assert prompt_suggestion.enabled() is True  # the fixture's file
+    get_config_path().unlink()
     assert prompt_suggestion.enabled() is False
 
 
@@ -123,7 +131,8 @@ def test_a_model_on_a_local_server_gets_no_request(provider, base_url):
     for up to its timeout, and a message sent meanwhile is read again from the start."""
     parent = _local_parent()
     parent.base_url = base_url
-    _run_parent_turn(parent, provider)
+    with patch("agent.usage_pricing.fetch_endpoint_model_metadata", return_value={}):  # pricing reads /models
+        _run_parent_turn(parent, provider)
     assert take_capture(parent) is None
 
 

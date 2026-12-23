@@ -126,6 +126,7 @@ def test_next_turn_replays_the_previous_request_as_its_prefix(tmp_path, case):
         assert first["completed"] is True
 
         if steer_first:
+            agent._open_steer()  # the fork closes steering between turns (t_2b16f0e6)
             assert agent.steer(STEER) is True
         steered_requests = _scripted(agent, script)
         second = agent.run_conversation("second task", conversation_history=first["messages"])
