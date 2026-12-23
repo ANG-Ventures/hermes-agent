@@ -171,6 +171,74 @@ class TestIgnoredMatchNote:
         assert f"[{catch_all / 'seen'}] Incomplete" in w and "gone.txt" in w
         assert f"[{catch_all / 'dark'}] 0 matches in visible files" in w and "b.txt" in w
 
+    @pytest.mark.parametrize("roots", [("seen",), ("dark",), ("seen", "dark")])  # partial, zero-match, merged
+    def test_no_note_names_or_counts_a_file_the_read_rules_refuse(self, catch_all, roots):
+        for name in ("seen/gone.txt", "dark/b.txt"):
+            (catch_all / name).unlink()
+        for root in ("seen", "dark"):
+            (catch_all / root / ".env").write_text("NOTE_TOKEN = 1\n")
+        r = json.loads(search_tool("NOTE_TOKEN", path=",".join(str(catch_all / x) for x in roots),
+                                   task_id="t-ig-env-" + "-".join(roots)))
+        assert r["total_count"] == ("seen" in roots)
+        w = r.get("warning", "")
+        assert ".env" not in w and "match" not in w
+
+    def test_a_refused_file_beside_a_hidden_one_is_not_counted(self, catch_all):
+        (catch_all / "seen" / ".env").write_text("NOTE_TOKEN = 1\n")
+        r = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all / "seen"), task_id="t-ig-env-count"))
+        assert "1 more file(s)" in r["warning"] and "gone.txt" in r["warning"] and ".env" not in r["warning"]
+
+    @pytest.mark.parametrize("output_mode", ["content", "files_only", "count"])
+    def test_visible_files_with_odd_names_or_bytes_are_not_called_hidden(self, tmp_path, monkeypatch, output_mode):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        for name in ("plain.py", "my file.py", "x:12:y.py"):
+            (repo / name).write_text("NOTE_TOKEN = 1\n")
+        (repo / "late_nul.py").write_bytes(b"NOTE_TOKEN = 1\n" + b"x" * 200_000 + b"\n\0\n")
+        r = json.loads(search_tool("NOTE_TOKEN", path=str(repo), output_mode=output_mode,
+                                   task_id=f"t-ig-odd-{output_mode}"))
+        assert r["total_count"] >= 1 and "Incomplete" not in r.get("warning", "")
+
+    def test_more_hidden_matches_than_the_bound_say_many(self, catch_all, monkeypatch):
+        monkeypatch.setattr("tools.file_operations_search._IGNORED_NOTE_MAX_FILES", 4)
+        for i in range(8):
+            (catch_all / "seen" / f"gone{i}.txt").write_text("NOTE_TOKEN = 1\n")
+        r = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all / "seen"), task_id="t-ig-many"))
+        assert "Incomplete: many more file(s)" in r["warning"] and "(and more)" in r["warning"]
+
+    @pytest.mark.parametrize("root, noted", [("home/u", False), ("home", False), ("home/u/repo", True)])
+    def test_no_note_at_a_remote_users_home(self, tmp_path, root, noted):
+        from tools.environments.local import LocalEnvironment
+        from tools.file_operations import ShellFileOperations
+
+        home = tmp_path / "home" / "u"
+        (home / "repo").mkdir(parents=True)
+        for name in ("a.py", ".netrc", "repo/a.py", "repo/.hidden"):
+            (home / name).write_text("NOTE_TOKEN = 1\n")
+        inner = LocalEnvironment(str(tmp_path))
+
+        class Remote:  # a backend that is not LocalEnvironment, whose user's home is ``home``
+            cwd, is_local = str(tmp_path), False
+
+            def execute(self, command, **kwargs):
+                return inner.execute(f"export HOME={home}; {command}", **kwargs)
+
+        r = ShellFileOperations(Remote()).search("NOTE_TOKEN", path=str(tmp_path / root), target="content")
+        assert r.total_count >= 1
+        assert ("Incomplete" in (r.warning or "")) is noted
+
+    def test_a_cut_answer_with_too_many_visible_files_stops_after_one_extra_run(self, catch_all, monkeypatch):
+        from tools.file_tools import _get_file_ops
+
+        monkeypatch.setattr("tools.file_operations_search._IGNORED_NOTE_MAX_FILES", 1)
+        ops = _get_file_ops(task_id="t-ig-cut")
+        runs, real = [], ops._run_rg_bounded
+        monkeypatch.setattr(ops, "_run_rg_bounded", lambda words, *a, **k: runs.append(words) or real(words, *a, **k))
+        r = ops.search("NOTE_TOKEN", path=str(catch_all), target="content", limit=1)
+        assert r.total_count >= 1 and not r.warning
+        assert len([w for w in runs if "--files-with-matches" in w]) == 1
+
 
 class TestZeroMatchProbeEngineParity:
     """The hint must be attached on BOTH search engines' code paths.

@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, List, Optional
 
+from agent.file_safety import get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from tools import interrupt as tool_interrupt
 from tools.file_operations_common import ExecuteResult, SearchMatch, SearchResult
@@ -703,7 +704,7 @@ class SearchMixin:
             total, per_file = 0, []
             for line in (probe.stdout or "").strip().splitlines():
                 p, _sep, n = line.rpartition(":")
-                if n.isdigit():
+                if n.isdigit() and not self._read_refused(p):
                     total += int(n)
                     per_file.append(p)
             if total > 0:
@@ -712,23 +713,33 @@ class SearchMixin:
                 return template.format(total=total, n=len(per_file), paths=paths)
         return None
 
+    def _read_refused(self, path: str) -> bool:
+        """Whether the read rules refuse ``path`` (as the search backend names it). A hint
+        must not name or count such a file: that would confirm guesses about its content."""
+        return bool(get_read_block_error(_normalized_filename_search_root(self.env, path, self.cwd)))
+
+    def _is_remote_home(self, path: str) -> bool:
+        """Whether ``path`` is, or holds, the home of a non-local backend's user."""
+        from tools.environments.local import LocalEnvironment
+
+        if isinstance(self.env, LocalEnvironment):
+            return False  # _heavy_filename_root knows the local home
+        home = getattr(self, "_remote_home", None)
+        if home is None:
+            home = self._remote_home = posixpath.normpath(self._expand_path("~"))
+        root = _normalized_filename_search_root(self.env, path, self.cwd)
+        return not posixpath.isabs(home) or home == root or home.startswith(root.rstrip("/") + "/")
+
     def _ignored_match_note(self, pattern: str, path: str, file_glob: Optional[str],
                             result: SearchResult, complete: bool) -> Optional[str]:
         """Name the files a content search with matches left out because they are hidden
         or gitignored, or None. Files an .ignore/.rgignore skips were left out on
-        purpose and are not named. ``complete``: ``result`` holds every visible match."""
+        purpose and are not named, nor are files the read rules refuse.
+        ``complete``: ``result`` holds every visible match."""
         rg_executable = self._resolve_command("rg")
-        if not rg_executable or _heavy_filename_root(self.env, [path], self.cwd):
+        if (not rg_executable or result.limit_reason or _heavy_filename_root(self.env, [path], self.cwd)
+                or self._is_remote_home(path)):
             return None
-
-        def matching_files(*flags: str) -> Optional[List[str]]:
-            words = [self._quote_executable(rg_executable), "--files-with-matches", *flags,
-                     *self._rg_exclusion_globs(path), "--",
-                     self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
-            probe = self._run_rg_bounded(words, _IGNORED_NOTE_MAX_FILES, timeout=_IGNORED_NOTE_TIMEOUT_S)
-            files = [line for line in (probe.stdout or "").splitlines() if line]
-            # Cut short (time or row bound): the list proves nothing about what is missing.
-            return None if probe.exit_code in (124, 130) or len(files) >= _IGNORED_NOTE_MAX_FILES else files
 
         flags = []
         if _pattern_has_regex_newline(pattern):
@@ -737,20 +748,45 @@ class SearchMixin:
             flags.append("--pcre2")
         if file_glob:
             flags.extend(["--glob", self._escape_shell_arg(file_glob)])
-        everything = matching_files(*flags, "--hidden", "--no-ignore-vcs", self._search_prune_glob_args())
+
+        def matching_files(*extra: str) -> Optional[set[str]]:
+            words = [self._quote_executable(rg_executable), "--files-with-matches", *flags, *extra,
+                     *self._rg_exclusion_globs(path), "--",
+                     self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
+            probe = self._run_rg_bounded(words, _IGNORED_NOTE_MAX_FILES, timeout=_IGNORED_NOTE_TIMEOUT_S)
+            # Out of time or interrupted: the list proves nothing.
+            return None if probe.exit_code in (124, 130) else set(filter(None, (probe.stdout or "").splitlines()))
+
+        def visible_files() -> Optional[set[str]]:
+            files = matching_files()
+            # At the bound the rest is unknown, so no file can be called hidden.
+            return None if files is None or len(files) >= _IGNORED_NOTE_MAX_FILES else files
+
+        # A cut answer needs the visible list anyway: take it first, it can end the matter in one run.
+        visible = None if complete else visible_files()
+        if visible is None and not complete:
+            return None
+        everything = matching_files("--hidden", "--no-ignore-vcs", self._search_prune_glob_args())
         if not everything:
             return None
-        visible = ([m.path for m in result.matches] + result.files + list(result.counts)
-                   if complete else matching_files(*flags))
-        if visible is None:
-            return None
-        left_out = sorted(set(everything) - set(visible))
+        shown = {m.path for m in result.matches} | set(result.files) | set(result.counts)
+        left_out = {f for f in everything - shown - (visible or set()) if not self._read_refused(f)}
+        if left_out and visible is None:
+            # Paths parsed out of match lines can differ from rg's own (spaces, ``:12:``): ask rg.
+            visible = visible_files()
+            if visible is None:
+                return None
+            left_out -= visible
         if not left_out:
             return None
-        extra = len(left_out) - 5
-        paths = ", ".join(left_out[:5]) + (f" (+{extra} more)" if extra > 0 else "")
-        return (f"Incomplete: {len(left_out)} more file(s) match but are hidden or gitignored, so they are "
-                f"excluded by default: {paths}. Search such a file by its own path to see its matches.")
+        named = sorted(left_out)[:5]
+        count, rest = str(len(left_out)), len(left_out) - len(named)
+        if len(everything) >= _IGNORED_NOTE_MAX_FILES:
+            count, more = "many", " (and more)"
+        else:
+            more = f" (+{rest} more)" if rest else ""
+        return (f"Incomplete: {count} more file(s) match but are hidden or gitignored, so they are "
+                f"excluded by default: {', '.join(named)}{more}. Search such a file by its own path to see its matches.")
 
     def _is_broad_local_search_root(self, path: str) -> bool:
         """Whether a no-rg LOCAL root (filesystem root, $HOME or an ancestor of it) is
