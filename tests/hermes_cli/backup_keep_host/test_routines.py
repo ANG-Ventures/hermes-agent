@@ -55,7 +55,7 @@ def test_a_transfer_brings_the_routines_paused_and_a_plain_keep_host_import_does
 @pytest.mark.parametrize("live_mode", [0o640, None])
 def test_the_paused_routine_list_gets_the_owner_and_mode_a_plain_restore_gives_it(homes, monkeypatch, live_mode):
     """Pausing rewrites the job list in a staging store, but the published file still takes the
-    live file's owner and mode (or the new-file mode, and no chown, when there was none)."""
+    live file's owner (no chown when there was none) and the store's own private mode."""
     import shutil
     import stat
 
@@ -89,9 +89,9 @@ def test_the_paused_routine_list_gets_the_owner_and_mode_a_plain_restore_gives_i
         return [(uid, gid) for path, uid, gid in chowns if path.resolve() == target]
 
     assert _jobs(dst)["Weekly report"]["state"] == "paused"
-    assert mode(dst) == mode(plain) == (live_mode or mode(plain))
-    live = (os.getuid(), os.getgid())
-    assert owner_calls(dst) == owner_calls(plain) == ([live] if live_mode is not None else [])
+    # Fork: the store pair publishes jobs.json owner-only, whatever mode the live file had.
+    assert mode(dst) == mode(plain) == 0o600
+    assert owner_calls(dst) == owner_calls(plain) == []  # an unprivileged writer already owns the file
 
 
 def _due_watch(monkeypatch, home: Path, witness: Path) -> None:

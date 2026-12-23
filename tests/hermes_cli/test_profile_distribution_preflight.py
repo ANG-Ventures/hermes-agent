@@ -47,7 +47,7 @@ def _break_step(mp, failure):
     if failure in ("staged", "readback"):
         mp.setattr(config, "atomic_config_replace", stop if failure == "staged" else lambda *args: None)
     copy = shutil.copyfile
-    fail_copy = {"copied": "config.yaml", "croncopy": "jobs.json"}
+    fail_copy = {"copied": "config.yaml"}
 
     def copying(src, dst, *args, **kwargs):
         if Path(src).name == fail_copy.get(failure):
@@ -55,6 +55,10 @@ def _break_step(mp, failure):
         return copy(src, dst, *args, **kwargs)
 
     mp.setattr(shutil, "copyfile", copying)
+    if failure == "croncopy":  # fork: the shipped jobs.json is read by the store pair, not copied
+        from cron import store_pair
+
+        mp.setattr(store_pair, "read_definitions", lambda *args, **kwargs: stop())
 
 
 @pytest.mark.parametrize("route,failure", [(r, f) for r, failures in _FAILURES.items() for f in failures])
