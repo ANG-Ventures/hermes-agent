@@ -3620,6 +3620,14 @@ class GatewaySlashCommandsMixin(
                 session_key,
                 _live_agent,
             )
+            _store = getattr(self, "persistence", None)
+            if _store is not None:  # the dashboard's session-model column (#34850)
+                try:
+                    _entry = await self.async_session_store.get_or_create_session(event.source)
+                    await _store.aio.sessions.update_model(
+                        _entry.session_id, configured_model, provider=configured_provider or None)
+                except Exception:
+                    logger.debug("Failed to persist model reset to DB", exc_info=True)
             try:
                 self._evict_cached_agent(session_key)
             except Exception:
