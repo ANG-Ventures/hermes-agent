@@ -194,6 +194,7 @@ async def _send(ws, event_id, text):
     assert sent['result']['accepted'], sent
 
 
+@pytest.mark.slow_test(180, reason="two gateways, each booted twice: 48 s alone, past 60 s beside seven workers")
 def test_peer_member_on_another_gateway_joins_replies_stops_recovers_and_is_revoked(gateways):
     g = gateways('HOLD_STOP', 'HOLD_RESTART')
     grants, routes = [], []

@@ -641,3 +641,24 @@ def test_shutdown_watchdog_preserves_resume_and_spool(tmp_path, mode, negative):
     assert held == adapter == (negative != "no-spool")
     print(f"pid={child.pid} mode={mode} negative={negative or 'none'} exit=1 watchdog=2s resume={entry.resume_pending} held={held} adapter={adapter}")
 
+
+
+@pytest.mark.asyncio
+async def test_drain_lets_a_finished_release_leave_the_set():
+    """A release that is done, with its discard callback still queued, must not freeze shutdown:
+    gather() of finished tasks returns without yielding, so the loop would never run the callback."""
+    class Releases(set):
+        reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            assert self.reads < 100, "the drain spins without yielding to the event loop"
+            return super().__iter__()
+
+    runner = _make_runner(1)
+    done = asyncio.create_task(asyncio.sleep(0))
+    await done
+    runner._active_session_release_tasks = tasks = Releases({done})
+    asyncio.get_running_loop().call_soon(tasks.discard, done)
+    await runner._drain_active_session_releases()
+    assert not tasks

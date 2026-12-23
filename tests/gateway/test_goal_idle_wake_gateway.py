@@ -275,6 +275,7 @@ async def test_retry_wake_tracks_execution_not_adapter_acceptance(rig, monkeypat
     # Settlement may launch the persisted compare-and-refund as a tracked adapter task.
     while adapter._background_tasks:
         await asyncio.gather(*list(adapter._background_tasks), return_exceptions=True)
+        await asyncio.sleep(0)  # gather() of finished tasks does not yield: let their discard callbacks run
     assert received[0]._gateway_accepted is True
     restored = await asyncio.to_thread(goals.GoalManager, "goal-sess")
     judge.assert_not_called()

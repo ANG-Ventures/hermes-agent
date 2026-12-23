@@ -12,6 +12,7 @@ pytestmark = pytest.mark.live_system_guard_bypass
 gateways = _base.gateways
 
 
+@pytest.mark.slow_test(180, reason="boots two gateways and waits out a recovery: 56 s alone, past 60 s beside seven workers")
 def test_a_lost_admission_reply_never_runs_the_peer_turn_twice(gateways):
     """The member's gateway admits the turn, its reply is lost, and the home's identical replay
     is refused before admission. That refusal proves nothing about the first request, so the home recovers the
