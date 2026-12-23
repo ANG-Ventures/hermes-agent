@@ -82,7 +82,7 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     import gateway.run as gateway_run
     from gateway.run_turn_runner import TurnRunner
     from tests.gateway.test_slash_access_dispatch import _make_event, _make_runner, _make_source
-    from tools import approval
+    from approval import gate as approval
 
     home = tmp_path / "hermes"
     home.mkdir()

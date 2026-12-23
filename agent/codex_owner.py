@@ -268,7 +268,7 @@ def load():
         # Keep the established singleton freshness gate, but only against the
         # explicitly owned singleton, never a fallback from another store.
         if tokens.get("access_token") and "device_code" not in suppressed:
-            from agent.credential_pool import _upsert_entry
+            from agent.credential_pool.seeding import _upsert_entry
 
             entries = [PooledCredential.from_dict(PROVIDER, r) for r in raw]
             state = store["providers"][PROVIDER]

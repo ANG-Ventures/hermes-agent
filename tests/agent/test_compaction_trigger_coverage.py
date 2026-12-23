@@ -105,7 +105,8 @@ def test_every_manual_surface_passes_the_manual_label():
         "gateway": REPO / "gateway" / "slash_commands.py",
         "tui": REPO / "tui_gateway" / "server.py",
         "cli": REPO / "hermes_cli" / "cli_session_mixin.py",
-        "acp": REPO / "acp_adapter" / "commands.py",
+        # An editor (ACP) compresses through the gateway's ``session.mutate compress``, which runs this handler.
+        "acp": REPO / "gateway" / "slash_commands_session.py",
     }
     for name, path in surfaces.items():
         text = path.read_text(errors="replace")

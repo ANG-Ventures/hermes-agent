@@ -33,8 +33,8 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
 from hermes_state import SessionDB
 
-_STT = "tools.transcription_tools.transcribe_audio"
-_LOCAL = "tools.transcription_tools.transcribe_audio_local_fallback"
+_STT = "speech.transcription.transcriber.transcribe_audio"
+_LOCAL = "speech.transcription.transcriber.transcribe_audio_local_fallback"
 _NO_LOCAL = {"success": False, "transcript": "", "error": "No installed local STT backend is available."}
 _PLACEHOLDER = "(The user sent a message with no text content)"
 _NOT_READY = {"success": False, "transcript": "", "error": "Connection error: Connection refused"}

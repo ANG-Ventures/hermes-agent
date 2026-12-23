@@ -103,7 +103,7 @@ async def test_text_and_audio_file_events_are_not_voice(tmp_path):
 async def test_stt_success_logs_chat_chars_not_content(caplog):
     runner = _runner()
     with caplog.at_level(logging.INFO, logger="gateway.run"), patch(
-        "tools.transcription_tools.transcribe_audio",
+        "speech.transcription.transcriber.transcribe_audio",
         return_value={"success": True, "transcript": "we need to account for voice"},
     ):
         text, transcripts = await _enrich(
@@ -129,9 +129,9 @@ async def test_stt_success_logs_chat_chars_not_content(caplog):
 async def test_stt_failure_logs_failed_line(caplog, result, why):
     runner = _runner()
     with caplog.at_level(logging.INFO, logger="gateway.run"), patch(
-        "tools.transcription_tools.transcribe_audio", return_value=result,
+        "speech.transcription.transcriber.transcribe_audio", return_value=result,
     ), patch(
-        "tools.transcription_tools.transcribe_audio_local_fallback",
+        "speech.transcription.transcriber.transcribe_audio_local_fallback",
         return_value={"success": False, "error": "no local stt"},
     ):
         _, transcripts = await _enrich(runner, "", ["/tmp/v.ogg"], "42")
@@ -146,7 +146,7 @@ async def test_stt_failure_logs_failed_line(caplog, result, why):
 async def test_stt_exception_and_disabled_log_failed(caplog):
     runner = _runner()
     with caplog.at_level(logging.INFO, logger="gateway.run"), patch(
-        "tools.transcription_tools.transcribe_audio", side_effect=RuntimeError("boom"),
+        "speech.transcription.transcriber.transcribe_audio", side_effect=RuntimeError("boom"),
     ):
         await _enrich(runner, "", ["/tmp/v.ogg"], "7")
     runner.config = GatewayConfig(stt_enabled=False)
@@ -172,7 +172,7 @@ async def test_pending_voice_event_passes_its_chat(caplog):
         source=SessionSource(platform=Platform.TELEGRAM, chat_id="99", chat_type="dm"),
     )
     with caplog.at_level(logging.INFO, logger="gateway.run"), patch(
-        "tools.transcription_tools.transcribe_audio",
+        "speech.transcription.transcriber.transcribe_audio",
         return_value={"success": True, "transcript": "hello"},
     ):
         await runner._transcribe_pending_audio_event_once(event)

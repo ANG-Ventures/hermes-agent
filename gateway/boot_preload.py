@@ -53,6 +53,17 @@ PRELOAD_PACKAGES: tuple[str, ...] = (
     "providers",
     "hermes_platform",
     "pm",
+    "approval",
+    "bots",
+    "browser",
+    "hermes_agent",
+    "hermes_sdk",
+    "hermes_secret_port",
+    "persistence",
+    "session_rules",
+    "speech",
+    "terminal_backends",
+    "utils",
 )
 
 # Modules whose import has side effects that are unsafe inside a running
@@ -86,9 +97,6 @@ EXCLUDED_MODULES: dict[str, str] = {
         "repro script: runs `git show` in a subprocess and executes the result at import"
     ),
     "repro_executor_slot_leak": "repro script: mutates sys.path at import and is run standalone",
-    "mini_swe_runner": (
-        "standalone benchmark runner: calls load_dotenv() at import, mutating os.environ"
-    ),
 }
 
 

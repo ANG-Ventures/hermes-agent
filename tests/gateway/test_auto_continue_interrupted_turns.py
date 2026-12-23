@@ -300,10 +300,7 @@ def test_t6_config_default_bridge_invalid_enum_and_docs(tmp_path, monkeypatch):
 
     docs = (
         Path(__file__).resolve().parents[2]
-        / "website"
-        / "docs"
-        / "user-guide"
-        / "configuration.md"
+        / "apps/docs/content/en/user-guide/configuration.mdx"
     ).read_text()
     assert "resume_interrupted_turns" in docs
     assert "prompt" in docs

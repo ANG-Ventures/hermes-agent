@@ -40,7 +40,6 @@ EXEMPT = "exempt"
 
 # module path -> host that registers shell hooks for the turns it runs.
 AGENT_CONSTRUCTION_HOSTS: dict[str, str] = {
-    "acp_adapter/session.py": CLI,
     "agent/background_review.py": CHILD,
     "agent/curator.py": CHILD,
     "batch_runner.py": EXEMPT + ": standalone trajectory-generation runner, not a profile agent host",
@@ -52,18 +51,17 @@ AGENT_CONSTRUCTION_HOSTS: dict[str, str] = {
     "gateway/run_turn_hygiene.py": GATEWAY,
     "gateway/session_cold_review.py": GATEWAY,
     "gateway/session_execution.py": GATEWAY + "; a session of another profile re-registers its own (session_policy)",
+    "agent/subagents/spawn.py": CHILD,
+    "gateway/run_auto_resume.py": GATEWAY,
     "gateway/session_tui_side.py": GATEWAY,
     "gateway/slash_commands_session.py": GATEWAY,
     "hermes_cli/cli_agent_setup_mixin.py": CLI,
     "hermes_cli/cli_commands_mixin.py": CLI,
-    "hermes_cli/oneshot.py": CLI,
     "hermes_cli/prompt_size.py": EXEMPT + ": inspect-only agent, never runs a turn",
-    "plugins/platforms/feishu/feishu_comment.py": GATEWAY,
     "run_agent.py": EXEMPT + ": `python run_agent.py` dev entrypoint",
     # #2135 moved the gateway's recovery parent here (in-process recovery, or the detached child).
     "tools/delegate_detached.py": GATEWAY + "; the detached child (_child_main) registers the profile's hooks "
                                   "itself before building the parent",
-    "tools/delegate_tool.py": CHILD,
     "tools/delegation_unit_worker.py": GATEWAY + "; the delegation-unit worker (run) registers the profile's hooks "
                                        "before building the parent",
     "tools/dev_probes/boomerang_v2_p2_live.py": EXEMPT + ": operator-run dev probe against a scratch home, never imported",
@@ -124,7 +122,7 @@ def startup_spy(monkeypatch):
     """Record hook registration; neutralise plugin + MCP discovery side effects."""
     import hermes_cli.mcp_startup as mcp_startup
     import hermes_cli.plugins as plugins_mod
-    import tools.mcp_tool_discovery as mcp_tool_discovery
+    import tools.mcp.manager as mcp_tool_discovery
 
     calls: list[dict] = []
     monkeypatch.setattr(
@@ -134,8 +132,8 @@ def startup_spy(monkeypatch):
     )
     monkeypatch.setattr(plugins_mod, "start_background_plugin_discovery", lambda: None)
     monkeypatch.setattr(mcp_startup, "start_background_mcp_discovery", lambda **kw: None)
-    # discover_mcp_tools lives in tools.mcp_tool_discovery since upstream's MCP decomposition
-    # (the tools.mcp_tool compat re-export was removed in a5bd246865b); main.py imports it there.
+    # discover_mcp_tools lives in tools.mcp.manager since upstream's MCP decomposition
+    # (the tools.mcp.connection compat re-export was removed in a5bd246865b); main.py imports it there.
     monkeypatch.setattr(mcp_tool_discovery, "discover_mcp_tools", lambda *a, **kw: None)
     return calls
 

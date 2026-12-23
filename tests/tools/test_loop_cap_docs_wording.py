@@ -4,7 +4,7 @@ from pathlib import Path
 
 from agent.tool_guardrails import _subagent_spawn_count
 
-_DOC = Path(__file__).resolve().parents[2] / "website/docs/user-guide/configuration.md"
+_DOC = Path(__file__).resolve().parents[2] / "apps/docs/content/en/user-guide/configuration.mdx"
 
 
 def test_doc_distinguishes_repeat_spawn_from_control_call():

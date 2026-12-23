@@ -296,6 +296,16 @@ def test_snapshot_exports_reads_only_the_export_dump(tmp_path):
     assert snapshot_exports(str(tmp_path / "missing.sh")) == {}
 
 
+def test_snapshot_exports_read_past_the_handoff_generation_line(tmp_path):
+    """A snapshot with a secret handoff opens with ``__hermes_sgen=<generation>``; stopping there hid every
+    earlier export from the guard."""
+    from agent.home_deletion_guard import snapshot_exports
+
+    snap = tmp_path / "snap.sh"
+    snap.write_text('__hermes_sgen=40b49c4b9186470d\ndeclare -x D="/home/u/.hermes/runtime"\n')
+    assert snapshot_exports(str(snap)) == {"D": "/home/u/.hermes/runtime"}
+
+
 def test_snapshot_exports_continue_past_exported_arrays(tmp_path):
     from agent.home_deletion_guard import _UNKNOWN, snapshot_exports
 

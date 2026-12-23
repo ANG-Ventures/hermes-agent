@@ -40,6 +40,10 @@ KNOWN_UNCOVERED_LAZY: dict[str, str] = {
         "tools.delegate_tool's steer-authority probe, which is try/except-guarded and "
         "only meaningful inside a TUI backend that already imported it at boot"
     ),
+    "tui_gateway.entry": (
+        "the TUI process entry point; lazily imported only by tui_gateway.session_registry's agent build, "
+        "which runs in the TUI backend that entry itself started, never in a messaging gateway"
+    ),
     "tui_gateway.ws": (
         "imports tui_gateway.server at module level; lazily imported only by the "
         "dashboard/serve web server, never by gateway code"

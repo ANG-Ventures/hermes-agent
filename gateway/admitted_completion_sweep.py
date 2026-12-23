@@ -40,7 +40,7 @@ def _profile_homes(runner: Any) -> List[Path]:
 
 
 def _load_admitted(homes: Iterable[Path]) -> List[Tuple[Path, dict]]:
-    from tools.async_delegation import admitted_outbox_events
+    from agent.subagents.background import admitted_outbox_events
     from tools.async_delegation_store import note_sweeper_serves
     out: List[Tuple[Path, dict]] = []
     for home in homes:
@@ -55,7 +55,7 @@ def _load_admitted(homes: Iterable[Path]) -> List[Tuple[Path, dict]]:
 
 def _in_transcript(home: Path, event: dict) -> bool:
     """True when a user row since admission carries this wake; raises when it cannot be read."""
-    from tools.async_delegation import admission_receipt_needle
+    from agent.subagents.background import admission_receipt_needle
     from hermes_state import SessionDB
     payload = event.get("payload") or {}
     needle = admission_receipt_needle(payload)
@@ -103,8 +103,8 @@ def _needle_terminated_in(text: str, needle: str) -> bool:
 
 async def sweep_admitted_completions(runner: Any, *, now: float | None = None) -> int:
     """One sweep; returns the number of wakes re-queued."""
-    from tools import async_delegation as ad
-    from tools.process_registry import process_registry
+    from agent.subagents import background as ad
+    from terminal_backends.process_registry import process_registry
     now = time.time() if now is None else now
     suspects: set = runner.__dict__.setdefault("_admitted_sweep_suspects", set())
     started = float(getattr(runner, "_gateway_started_at", 0.0) or 0.0)

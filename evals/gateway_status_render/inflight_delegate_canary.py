@@ -3,7 +3,7 @@
 Two modes:
 
   rehearse   Offline, no network, no gateway. Builds REAL ``AIAgent`` parent/child objects, attaches the
-             child with the real ``tools.delegate_tool_child_run._attach_child``, backdates the in-flight
+             child with the real ``agent.subagents.child_run._attach_child``, backdates the in-flight
              ``delegate_task`` to 6 min, then drives the real heartbeat loop
              (``GatewayRunner._run_agent_notify_long_running``) and the real progress-bubble painter
              (``TurnRunner._paint_inflight_notice``) against a stub adapter. Prints the exact text a user
@@ -74,7 +74,7 @@ def _agent():
 
 
 def _build_scene():
-    from tools.delegate_tool_child_run import _attach_child
+    from agent.subagents.child_run import _attach_child
 
     parent, child = _agent(), _agent()
     now = time.time()

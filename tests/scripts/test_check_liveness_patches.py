@@ -53,7 +53,7 @@ def test_every_spelling_of_the_patch_is_seen():
     for src in (
         'import os\ndef test_x(monkeypatch):\n    monkeypatch.setattr("os.kill", lambda *a: None)\n',
         'import os\nfrom unittest.mock import patch\ndef test_x():\n    with patch("os.kill"):\n        pass\n',
-        'import os\nfrom unittest.mock import patch\ndef test_x():\n    with patch("tools.mcp_tool.os.kill", return_value=None):\n        pass\n',
+        'import os\nfrom unittest.mock import patch\ndef test_x():\n    with patch("tools.mcp.connection.os.kill", return_value=None):\n        pass\n',
         'import os\nfrom unittest.mock import patch\ndef test_x():\n    with patch.object(os, "kill", lambda *a: None):\n        pass\n',
         'import os\ndef test_x(monkeypatch):\n    monkeypatch.setattr(os, "waitpid", lambda *a: (0, 0))\n',
         'import socket\ndef test_x(monkeypatch):\n    monkeypatch.setattr(socket.socket, "connect", lambda self, a: None)\n',

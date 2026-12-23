@@ -77,13 +77,38 @@ class TestGhShimSkip:
         assert git_credentials._gh_cli_token() == "gho_real"
         assert ran == [real]
 
+    def test_pr_preview_skips_a_shim_and_runs_a_real_gh(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from hermes_cli import github_pr_preview as preview
+        for k in self._MARKERS:
+            monkeypatch.delenv(k, raising=False)
+        d = tmp_path / "gh-shim"
+        d.mkdir()
+        shim = self._script(d / "gh", "exit 3\n")
+        real = self._script(tmp_path / "real-gh", "echo gho_real\n")
+        ran = []
+
+        def fake_probe(cmd, **kw):
+            ran.append(cmd[0])
+            return SimpleNamespace(returncode=0, stdout="gho_real\n")
+
+        monkeypatch.setattr(preview, "bounded_probe_run", fake_probe)
+        monkeypatch.setattr(preview, "_gh_path", lambda: shim)
+        assert preview._read_gh_token() is None
+        assert ran == []
+        monkeypatch.setattr(preview, "_gh_path", lambda: real)
+        assert preview._read_gh_token() == "gho_real"
+        assert ran == [real]
+
     def test_skills_hub_skips_gh_cli_under_shim(self, tmp_path, monkeypatch):
         from tools import skills_hub_github as skills_hub  # GitHubAuth's home after upstream's hub split
+        from hermes_cli import git_credentials
         d = tmp_path / "gh-shim"
         d.mkdir()
         shim = self._script(d / "gh", "exit 3\n")
         monkeypatch.delenv("GH_SHIM_REAL", raising=False)
         monkeypatch.setattr(skills_hub.shutil, "which", lambda name: shim)
-        with patch.object(skills_hub.subprocess, "run") as run:
+        with patch.object(git_credentials.subprocess, "run") as run:
             assert skills_hub.GitHubAuth()._try_gh_cli() is None
         run.assert_not_called()

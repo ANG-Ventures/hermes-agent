@@ -125,7 +125,7 @@ def _warm(parent, prefix_tokens: int) -> dict:
 
 
 def _child(parent, goal: str, mode: str, max_iterations: int):
-    from tools.delegate_tool import _build_child_agent
+    from agent.subagents.spawn import _build_child_agent
 
     child = _build_child_agent(
         task_index=0, goal=goal, context=None, toolsets=None, model=None, max_iterations=max_iterations,
@@ -140,7 +140,7 @@ def _run_child(child, goal: str, parent=None):
     QA F-1 (t_230d37a3): the first AC-4/AC-4b pack called ``fork_run_inputs`` here itself, so it
     measured a path production never took (the live supervisor ran forks on the bare goal). Going
     through ``_run_single_child`` measures exactly what a delegate_task fork sends."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     out = delegate_tool._run_single_child(0, goal, child=child, parent_agent=parent)
     return {"final_response": (out or {}).get("summary") or ""}
@@ -188,10 +188,10 @@ _TASKS = {
                   "name the single test most likely to break if apply_fork_overlay stopped copying tools[]. One line.",
     "changes_requested": "A reviewer requested changes: 'fork_prefix_messages must drop an in-flight user row'. Read "
                          "tools/delegate_tool_fork.py and say whether the current code already does that. One line.",
-    "first_crash_retry": "A worker crashed once importing tools/delegate_tool_child_run.py. Read the top 40 lines of "
+    "first_crash_retry": "A worker crashed once importing agent/subagents/child_run.py. Read the top 40 lines of "
                          "that file and say whether any import there is obviously broken. One line.",
     "long_investigation": "Investigate how the fork child's first-request seat pin flows: read "
-                          "agent/fork_ext/relay_headers.py (consume_first_request_headers) and tools/delegate_tool.py "
+                          "agent/fork_ext/relay_headers.py (consume_first_request_headers) and agent/subagents/spawn.py "
                           "(_arm_first_request_pin) and explain in 5 lines when the pin is sent and when it is not.",
 }
 

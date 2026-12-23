@@ -54,7 +54,7 @@ def _default_state() -> Dict[str, Any]:
 def _send_page(message: str) -> None:
     """Deliver through Hermes' sender and require its documented positive ack."""
     from hermes_cli.send_cmd import _load_hermes_env
-    from tools.send_message_tool import send_message_tool
+    from gateway.outbound.send import send_message_tool
 
     _load_hermes_env()
     raw = send_message_tool({

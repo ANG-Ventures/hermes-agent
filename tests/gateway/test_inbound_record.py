@@ -214,7 +214,7 @@ def _runner(tmp_path):
 async def test_inbound_voice_stt_writes_transcript_and_source_into_the_record(tmp_path):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event()
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                _stt({"success": True, "transcript": "Place it.", "provider": "parakeet"})):
         text = await runner._enrich_inbound_voice(ev, ev.source, "COMPOSED place it", ev.media_urls)
     assert "Place it." in text
@@ -228,8 +228,8 @@ async def test_inbound_voice_stt_writes_transcript_and_source_into_the_record(tm
 async def test_failed_or_empty_stt_leaves_no_transcript(tmp_path, result):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event()
-    with patch("tools.transcription_tools.transcribe_audio", _stt(result)), \
-            patch("tools.transcription_tools.transcribe_audio_local_fallback", _stt({"success": False})):
+    with patch("speech.transcription.transcriber.transcribe_audio", _stt(result)), \
+            patch("speech.transcription.transcriber.transcribe_audio_local_fallback", _stt({"success": False})):
         await runner._enrich_inbound_voice(ev, ev.source, "place it", ev.media_urls)
     assert inbound_record.display_metadata(ev)[inbound_record.KEY]["transcript"] is None
 
@@ -238,7 +238,7 @@ async def test_failed_or_empty_stt_leaves_no_transcript(tmp_path, result):
 async def test_two_clips_carry_no_transcript(tmp_path):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event(n_clips=2)
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                _stt({"success": True, "transcript": "place it", "provider": "local"})):
         await runner._enrich_inbound_voice(ev, ev.source, "", ev.media_urls)
     assert inbound_record.display_metadata(ev)[inbound_record.KEY]["transcript"] is None
@@ -249,7 +249,7 @@ async def test_pending_voice_path_also_records_the_transcript(tmp_path):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event()
     runner._pending_event_audio_paths = lambda e: list(e.media_urls)
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                _stt({"success": True, "transcript": "Place it.", "provider": "local"})):
         await runner._transcribe_pending_audio_event_once(ev, "")
     rec = inbound_record.display_metadata(ev)[inbound_record.KEY]
