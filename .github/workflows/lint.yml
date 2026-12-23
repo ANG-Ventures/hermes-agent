@@ -3,7 +3,7 @@ name: Lint (ruff + ty)
 # Three things here:
 #   1. Advisory diff — ruff + ty diagnostics as a diff vs the target branch.
 #      Writes a Markdown summary to the run page. Exit zero always.
-#   2. Blocking ``ruff check .`` — enforces the explicit rules in
+#   2. Blocking ``ruff check --config pyproject.toml .`` — enforces the explicit rules in
 #      ``[tool.ruff.lint.select]`` (currently PLW1514). Failure blocks merge.
 #      Separate job so the advisory diff still runs even when enforcement
 #      fails.
@@ -201,7 +201,8 @@ jobs:
         # No --exit-zero, no || true. Exit code propagates to the job,
         # which propagates to the required-check gate.
         run: |
-          ruff check .
+          # Fork: pyproject.toml holds the fork's rules; ruff.toml (upstream's) would win without --config.
+          ruff check --config pyproject.toml .
 
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that

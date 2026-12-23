@@ -1994,7 +1994,6 @@ def test_flat_entries_unaffected_by_tier_machinery():
 # https://developers.openai.com/api/docs/models/gpt-6-sol (and .../gpt-6-luna)
 
 import pytest
-from datetime import UTC
 
 
 @pytest.mark.parametrize(

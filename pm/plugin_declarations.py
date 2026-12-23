@@ -79,13 +79,6 @@ class PythonDeclaration:
         a member's whole tree (each enable or update would build a generation for nothing)."""
         return not self.external and (bool(self.install_requirements) or self.pyproject_installs)
 
-    @property
-    def installs_packages(self) -> bool:
-        """Upstream's name for "admission puts packages into the shared environment" (read by the official
-        plugins' own tests). Here it is ``is_member``: unlike upstream, a pyproject declaring no
-        dependencies still counts."""
-        return self.is_member
-
     def python_error(self, version: str) -> str | None:
         """Why this member cannot join a workspace built for *version*; uv intersects every
         member's requires-python, so one excluding member fails the whole lock."""

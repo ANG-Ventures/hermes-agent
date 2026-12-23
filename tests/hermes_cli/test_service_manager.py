@@ -186,13 +186,15 @@ def test_seed_supervise_skeleton_restores_modes_after_chown(
     """
     import os
     from pathlib import Path
+    from types import SimpleNamespace
 
+    from hermes_cli import service_manager
     from hermes_cli.service_manager import _seed_supervise_skeleton
 
     operations: list[tuple[str, Path, int | None]] = []
     real_chmod = Path.chmod
 
-    def record_chown(path, _uid, _gid) -> None:
+    def record_chown(path, _uid, _gid, **_kw) -> None:
         operations.append(("chown", Path(path), None))
 
     def record_chmod(path: Path, mode: int, *args, **kwargs) -> None:
@@ -201,6 +203,8 @@ def test_seed_supervise_skeleton_restores_modes_after_chown(
 
     monkeypatch.setattr(os, "chown", record_chown)
     monkeypatch.setattr(Path, "chmod", record_chmod)
+    # Only root changes owners; this is the root path without being root.
+    monkeypatch.setattr(service_manager, "_root_hermes_account", lambda: SimpleNamespace(pw_uid=1, pw_gid=1))
 
     svc_dir = tmp_path / "gateway-foo"
     svc_dir.mkdir()

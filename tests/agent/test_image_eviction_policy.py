@@ -189,10 +189,10 @@ def test_one_oversized_image_keeps_the_strict_trigger(odd):
 
 def test_wire_pass_enforces_the_byte_budget_below_the_block_ceiling():
     """The aux/MoA Anthropic path reaches the wire pass alone, and that pass used to have no
-    request-size guard: 10 image blocks is half the block ceiling, but 30 MB of base64 is over
-    Anthropic's 32 MB Messages limit once text and JSON framing are added. Byte pressure must
-    retire carriers even while the block count is comfortably fine."""
-    big = "Q" * (3 * MB)  # ~2.2 MB decoded per image, unreadable header -> strict trigger
+    request-size guard: 10 image blocks is half the block ceiling, but 100 MB of base64 is over the
+    fork's 96 MB budget (upstream's is 24 MB). Byte pressure must retire carriers even while the
+    block count is comfortably fine."""
+    big = "Q" * (10 * MB)  # unreadable header -> strict trigger
     result: list[dict] = [
         {
             "role": "user",

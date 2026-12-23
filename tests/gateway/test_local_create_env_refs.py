@@ -116,7 +116,6 @@ async def test_new_alias_session_uses_the_current_profile_env(tmp_path, monkeypa
         '  alias-env: {model: model-alias, provider: custom, base_url: "${CFG4_BASE_URL}"}\n')
     monkeypatch.setattr(model_switch, 'DIRECT_ALIASES', {})
     monkeypatch.setattr(model_switch, '_DIRECT_ALIAS_LOADED', None)
-    monkeypatch.setattr(model_switch, '_DIRECT_ALIAS_IDENTITY', None)
     monkeypatch.setenv('CFG4_BASE_URL', 'http://boot.invalid/v1')
     (home / '.env').write_text('CFG4_BASE_URL=http://rotated.invalid/v1\n')
     owner, connection = await _owner(home, monkeypatch)

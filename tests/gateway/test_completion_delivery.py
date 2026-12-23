@@ -647,6 +647,30 @@ def test_failed_async_injection_is_retried_and_only_success_is_acked(
     assert acknowledgements == ["deleg_duplicate"]
 
 
+def test_an_undeliverable_async_completion_is_parked_by_elapsed_time(monkeypatch, isolated_registry, caplog):
+    """Parked after about 30 minutes (operator ruling, parity slice 2). The retries back off up to a minute
+    apart, so a count (900) would hold it for about 15 hours."""
+    isolated = queue.Queue()
+    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    isolated.put(_async_event())
+    runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
+    offered = []
+
+    async def _refuse(group):
+        offered.append(run_notifications.time.monotonic())
+        return False
+
+    monkeypatch.setattr(runner, "_deliver_async_delegation_group", _refuse)
+    _stop_after_sleeps(monkeypatch, runner, count=45, minutes_apart=True)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(runner._async_delegation_watcher(interval=0))
+
+    assert isolated.empty()
+    assert 1800 <= offered[-1] - offered[0] <= 1800 + 180  # one backoff step late at most
+    assert "parking until next boot" in caplog.text
+
+
 def _persist_pending_completion(event):
     from tools import async_delegation
 

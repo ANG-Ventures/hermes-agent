@@ -12,6 +12,13 @@ from hermes_cli import prune_advisor
 _Usage = namedtuple("_Usage", "total used free")
 
 
+@pytest.fixture(autouse=True)
+def _pruning_off_by_default(monkeypatch):
+    """The question exists only where pruning is off by default (upstream); the fork's default is on."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    monkeypatch.setitem(DEFAULT_CONFIG["sessions"], "auto_prune", False)
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     from hermes_state import SessionDB
@@ -29,6 +36,17 @@ def home(tmp_path, monkeypatch):
 def _disk(monkeypatch, free_gb, total_gb=100):
     gib = prune_advisor.GIB
     monkeypatch.setattr(shutil, "disk_usage", lambda _p: _Usage(total_gb * gib, (total_gb - free_gb) * gib, free_gb * gib))
+
+
+def test_the_fork_default_never_asks(home, monkeypatch):
+    """Operator ruling (parity slice 2): no home channel gets the low-disk question on a fleet default."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    _disk(monkeypatch, free_gb=1)
+    assert prune_advisor.should_ask(home) is not None
+    monkeypatch.undo()
+    assert DEFAULT_CONFIG["sessions"]["auto_prune"] is True
+    _disk(monkeypatch, free_gb=1)
+    assert prune_advisor.should_ask(home) is None
 
 
 def test_asks_only_when_low_and_undecided_and_either_answer_ends_it(home, monkeypatch):

@@ -322,7 +322,6 @@ def test_an_alias_runs_on_the_endpoint_the_switch_resolved_when_the_config_chang
 
     monkeypatch.setattr("hermes_cli.models_validate.validate_requested_model", validate)
     monkeypatch.setattr(model_switch, "DIRECT_ALIASES", {})
-    monkeypatch.setattr(model_switch, "_DIRECT_ALIAS_IDENTITY", None)
     monkeypatch.setattr(model_switch, "_DIRECT_ALIAS_LOADED", None)
     monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
     model, runtime = one_turn_runtime(

@@ -273,7 +273,7 @@ def test_decompose_explicit_board_reads_that_board(kanban_home):
     for p in patches:
         p.start()
     try:
-        with _patch_aux_client(llm_payload) as call_llm, _patch_extra_body():
+        with _patch_aux_client(llm_payload) as call_llm:
             outcome = decomp.decompose_task(tid, author="me", board="beta")
     finally:
         for p in patches:
@@ -306,7 +306,7 @@ def test_decompose_on_beta_uses_beta_default_workdir(kanban_home, tmp_path):
     for p in patches:
         p.start()
     try:
-        with _patch_aux_client(llm_payload), _patch_extra_body():
+        with _patch_aux_client(llm_payload):
             outcome = decomp.decompose_task(tid, author="me", board="beta")
     finally:
         for p in patches:

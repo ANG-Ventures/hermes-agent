@@ -126,6 +126,12 @@ CONTROLLER_REFERENCES = (
     ("key: visual-baselines-${{ github.ref_name }}", "restores main's baselines and never writes them for a stable run"),
     ("inputs.ref == github.sha", "saves candidates only for the triggering commit, so a stable claim never writes"),
     ("inputs.channel-build != '' && inputs.controller-sha", "smoke tests the staged artifact with the dispatched ref's scripts"),
+    # Fork lines in tests.yml (sharding, overflow ledger, flake quarantine).
+    ("ci-executed-sha::${GITHUB_SHA}", "names the tree of the run for the re-run guard, which only reads pull_request runs"),
+    ("GH_REF: ${{ github.ref }}", "decides where slices are placed, never what they test"),
+    ("CI_HEAD_SHA: ${{ github.sha }}", "key of the placement ledger, never checked out"),
+    ("github.event.before || github.sha }}", "the base whose flake-quarantine list applies"),
+    ("needs.test.result != 'skipped' && github.ref == 'refs/heads/main'", "saves main's test durations, not a verdict"),
 )
 FALLBACK = re.compile(r"inputs\.(commit|ref|sha) \|\|")
 REFERENCE = re.compile(r"GITHUB_SHA|github\.sha|github\.ref_name|github\.ref\b|GITHUB_REF")

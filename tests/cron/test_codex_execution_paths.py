@@ -9,6 +9,7 @@ sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
 sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
 import run_agent
+from cron import scheduler as cron_scheduler
 
 
 def _run_owned_job(job, tmp_path):
