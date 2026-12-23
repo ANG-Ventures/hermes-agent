@@ -143,6 +143,7 @@ async def test_local_lineage_transitions_preserve_owner_or_roll_back(tmp_path, m
     assert turn._approval_owner[1] == reset.session_id
 
 
+@pytest.mark.slow_test(120, reason="reboots a real daemon: 57 to 59 s beside seven workers")
 @pytest.mark.platforms("linux")
 def test_real_local_lineage_survives_cold_daemon(tmp_path):
     from tests.gateway.fixtures.local_lineage_probe import probe

@@ -46,6 +46,7 @@ async def branch_round(home, descriptor, previous=None):
         return params, receipt
 
 
+@pytest.mark.slow_test(120, reason="reboots a real daemon: 53 to 58 s beside seven workers")
 @pytest.mark.platforms("linux")
 def test_branch_route_and_frozen_policy_survive_owner_restart(tmp_path):
     with daemon(tmp_path) as (home, descriptor):

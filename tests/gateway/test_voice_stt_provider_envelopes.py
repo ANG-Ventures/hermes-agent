@@ -135,7 +135,7 @@ async def test_gateway_retries_real_connect_error_and_503_then_delivers_one_tran
     text, transcripts, clips = await _enrich(clip)
     assert mistral["requests"] == 3
     assert transcripts == ["turn on the porch light"]
-    assert text == '"turn on the porch light"'
+    assert text == f'"turn on the porch light"\n[User sent audio: {clip}]'
     assert [(c["retry_class"], c["attempts"]) for c in clips] == [("transient_recovered", 3)]
     gateway_log = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("gateway"))
     assert _BODY_SECRET not in gateway_log and clip not in gateway_log

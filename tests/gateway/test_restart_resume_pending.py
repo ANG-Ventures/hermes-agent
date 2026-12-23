@@ -1883,6 +1883,7 @@ async def test_auto_resume_runs_agent_exactly_once_through_full_path():
         await asyncio.gather(*tuple(runner._background_tasks))
         while adapter._background_tasks:
             await asyncio.gather(*tuple(adapter._background_tasks))
+            await asyncio.sleep(0)  # gather() of finished tasks does not yield: let their discard callbacks run
 
     # Exactly one agent run for the resumed session — not zero (the
     # pre-claim did not swallow the resume) and not two (no duplicate).

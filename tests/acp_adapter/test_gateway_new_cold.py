@@ -14,6 +14,7 @@ from tests.acp_adapter.test_gateway_sessions import editor, viewer
 from tests.gateway.test_normal_runtime_boot import control
 
 
+@pytest.mark.slow_test(120, reason="reboots a real daemon: 54 s beside seven workers")
 @pytest.mark.platforms("linux")
 @pytest.mark.asyncio
 async def test_cold_acp_load_retains_policy_and_executes_after_daemon_restart(daemon, tmp_path, model_peer):

@@ -160,6 +160,7 @@ async def test_terminal_submission_does_not_move_bot_chat_off_desktop(recording_
     assert 'no attachment channel' not in messages[-1]['content']
 
 
+@pytest.mark.slow_test(120, reason="real gateway and worker: 49 to 67 s beside seven workers")
 @pytest.mark.asyncio
 @pytest.mark.parametrize('recording_gateway', [False, True], indirect=True, ids=['in-process', 'worker'])
 async def test_queued_reply_follows_the_submitter_not_the_launch_or_last_viewer(recording_gateway):

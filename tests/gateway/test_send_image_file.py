@@ -3,6 +3,7 @@ Tests for native local-file sends on Telegram, Discord and Slack.
 """
 
 import asyncio
+import importlib.util
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -72,6 +73,8 @@ def _ensure_discord_mock():
     """Install mock discord module so DiscordAdapter can be imported."""
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
         return
+    if "discord" not in sys.modules and importlib.util.find_spec("discord") is not None:
+        return  # the real library is installed: the adapter imports it
 
     discord_mod = MagicMock()
     discord_mod.Intents.default.return_value = MagicMock()

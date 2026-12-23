@@ -71,6 +71,7 @@ def wait_for(predicate, detail, timeout=30):
     pytest.fail(detail())
 
 
+@pytest.mark.slow_test(120, reason="kills and reboots a real gateway: 46 to 60 s beside seven workers")
 @pytest.mark.skipif(importlib.machinery.PathFinder.find_spec("telegram") is None, reason="python-telegram-bot not installed (on-demand extra)")
 @pytest.mark.platforms("linux")
 def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_path):
@@ -87,7 +88,7 @@ def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_pat
         threading.Thread(target=peer.serve_forever, daemon=True).start()
     base = f'http://127.0.0.1:{model.server_port}/v1'
     cfg = {'model': {'provider': 'custom', 'default': 'local-wire-stub', 'base_url': base},
-           'gateway': {'multiplex_profiles': False},
+           'gateway': {'multiplex_profiles': False, 'chat_queue_in_process': False},  # the durable queue under test
            'platforms': {'telegram': {'enabled': True, 'extra': {
                'base_url': f'http://127.0.0.1:{bot.server_port}/bot', 'dm_policy': 'allowlist'}}},
            'auxiliary': {'title_generation': {'enabled': False}},

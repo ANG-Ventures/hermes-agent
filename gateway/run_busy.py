@@ -1290,6 +1290,9 @@ class GatewayBusySessionMixin:
         """Do not cancel lease cleanup with ordinary background work at shutdown."""
         while tasks := tuple(getattr(self, "_active_session_release_tasks", ())):
             await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+            # gather() of tasks that are all done returns without yielding, so their queued discard
+            # callbacks would never run and this loop would freeze the gateway's shutdown.
+            await asyncio.sleep(0)
 
     @staticmethod
     def _agent_has_active_subagents(running_agent: Any) -> bool:

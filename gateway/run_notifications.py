@@ -1737,6 +1737,18 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         evt["chat_id"] = parsed.get("chat_id", "")
         evt.update({slot: parsed[slot] for slot in ("scope_id", "thread_id") if parsed.get(slot)})
 
+    @staticmethod
+    def _format_coalesced_async_delegations(blocks: list[str]) -> str:
+        """Join per-delegation blocks into one turn that names the token the gateway suppresses."""
+        from agent.completion_notices.rendering import COMPLETION_SILENCE_HINT
+        header = (
+            f"[IMPORTANT: {len(blocks)} background subagent delegations "
+            "completed for this session. Treat these results as one "
+            "completion batch and send at most one consolidated user-facing "
+            f"response. {COMPLETION_SILENCE_HINT}]"
+        )
+        return "\n\n".join([header, *blocks])
+
     async def _deliver_async_delegation_group(self, group: list[dict]) -> Optional[bool]:
         """Deliver a same-session batch of async completions as ONE turn: the primary carries the
         consolidated text of every sibling THIS runner claimed (siblings owned elsewhere are excluded;
@@ -1802,13 +1814,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 delivered = await self._deliver_completion_notification(primary_text, primary_evt)
                 settled = True
                 return delivered
-            header = (
-                f"[IMPORTANT: {len(blocks)} background subagent delegations "
-                "completed for this session. Treat these results as one "
-                "completion batch and send at most one consolidated user-facing "
-                "response. If a result does not change the current conclusion, absorb it silently.]"
-            )
-            consolidated = "\n\n".join([header, *blocks])
+            consolidated = self._format_coalesced_async_delegations(blocks)
             if getattr(self, 'session_authority', None) is not None:
                 from agent.completion_notices.rendering import completion_resumes_parent, delegation_wakes_parent
                 primary_evt = dict(primary_evt, _automation_identities=self._producer_identities(

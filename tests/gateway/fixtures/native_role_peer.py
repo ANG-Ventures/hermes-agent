@@ -92,6 +92,7 @@ async def probe(peer):
             return {'id': chat_id}
 
     runner = GatewayRunner()
+    runner.chat_queue_in_process = False  # fork default is on; this peer proves the authority's durable queue
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='role-peer')
     adapter = Adapter(PlatformConfig(enabled=True, token='owned-discord-peer'))
     adapter.deliveries = []

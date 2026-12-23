@@ -396,6 +396,7 @@ async def test_fifo_depth_limit_preserves_every_accepted_message(monkeypatch, tm
         # Exercise the real adapter's fresh-task handoff as well as the runner's recursion.
         while adapter._background_tasks:
             await asyncio.wait_for(asyncio.gather(*list(adapter._background_tasks)), 10)
+            await asyncio.sleep(0)  # gather() of finished tasks does not yield: let their discard callbacks run
         remaining_depth = runner._queue_depth(SESSION_KEY, adapter=adapter)
         guard_live = SESSION_KEY in adapter._active_sessions
     finally:

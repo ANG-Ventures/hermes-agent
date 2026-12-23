@@ -7,10 +7,13 @@ import sqlite3
 import threading
 import time
 
+import pytest
+
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 from tests.gateway.test_session_hosted_daemon import RoomModel
 
 
+@pytest.mark.slow_test(120, reason="two daemons, each booted twice: 41 s alone, 57 s beside seven workers")
 def test_room_unknown_discard_releases_only_its_followers(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'

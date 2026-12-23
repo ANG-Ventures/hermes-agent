@@ -232,6 +232,7 @@ def kill_recorded_gateway(root, timeout=45):
             os.kill(pid, signal.SIGKILL)
 
 
+@pytest.mark.slow_test(120, reason="boots a real multiplexer: 49 to 51 s beside seven workers")
 @pytest.mark.live_system_guard_bypass
 def test_named_profile_ensure_during_multiplexer_downtime_starts_the_multiplexer(mux):
     """The multiplexer is down (restart/update) and ``hermes -p boot gateway ensure`` runs: the client
