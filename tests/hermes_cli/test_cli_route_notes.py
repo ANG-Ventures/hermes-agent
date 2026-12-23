@@ -81,8 +81,8 @@ def _turn(cli, ladder, text):
         for p in (
             patch.object(cli, "_ensure_runtime_credentials", return_value=True),
             patch.object(cli, "_sync_fallback_chain_with_config"),
-            patch("model_tools.get_tool_definitions", return_value=[]),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=[]),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch.object(AIAgent, "_interruptible_api_call", side_effect=ladder),
             patch.object(AIAgent, "_save_trajectory"),
             patch.object(AIAgent, "_cleanup_task_resources"),

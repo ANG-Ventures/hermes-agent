@@ -47,7 +47,7 @@ def _no_session_platform_env(monkeypatch):
 def _agent(provider="claude-apr", session_id="20261004_120000_aaaaaa", platform="discord",
            delegate_depth=0):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):

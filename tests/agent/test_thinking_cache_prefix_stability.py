@@ -320,8 +320,8 @@ def test_tail_walk_and_preflight_agree_when_only_requested_provider_names_the_la
     lane_registry["window"] = "latest"  # kill switch: both sides flip together
     assert _agent_stale_thinking_on_wire(agent) is False and cc._stale_thinking_on_wire() is False
 
-    with (patch("model_tools.get_tool_definitions", return_value=[]),
-          patch("model_tools.check_toolset_requirements", return_value={}),
+    with (patch("tools.schemas.get_tool_definitions", return_value=[]),
+          patch("tools.schemas.check_toolset_requirements", return_value={}),
           patch("agent.process_bootstrap.OpenAI")):
         real = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1",  # gitleaks:allow
                        quiet_mode=True, skip_context_files=True, skip_memory=True)

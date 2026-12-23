@@ -78,7 +78,9 @@ class RateLimitError(Exception):
 
 
 class _Entry(SimpleNamespace):
-    pass
+    model_cooldowns: dict = {}
+    auth_type = "api_key"
+    access_token = ""
 
 
 class _Pool:
@@ -121,7 +123,7 @@ def _make_agent(statuses: list, *, fallback: bool = True) -> AIAgent:
     chain = [{"provider": "openrouter", "model": "fallback/model",
               "base_url": "https://fallback.example/v1"}] if fallback else None
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -366,7 +368,8 @@ def test_pool_rotates_on_the_first_long_reset_429_instead_of_retrying_the_entry(
     ctx = {"reset_at": time.time() + 375875, "unified_reset": time.time() + 375875, "message": MSG}
     recovered, retried = _recover_rate_limit(
         pool, has_retried_429=False, error_context=ctx, api_key_hint="k1",
-        credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True)
+        credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True,
+        model="m", base_url="")
     assert (recovered, retried) == (True, False)
     assert rotated == [(429, "rate limit")]
     # Control: a short reset keeps the retry-once step.
@@ -374,7 +377,8 @@ def test_pool_rotates_on_the_first_long_reset_429_instead_of_retrying_the_entry(
     recovered, retried = _recover_rate_limit(
         pool, has_retried_429=False,
         error_context={"reset_at": time.time() + 30, "unified_reset": time.time() + 30, "message": MSG},
-        api_key_hint="k1", credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True)
+        api_key_hint="k1", credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True,
+        model="m", base_url="")
     assert (recovered, retried, rotated) == (False, True, [])
 
 

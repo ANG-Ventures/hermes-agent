@@ -165,8 +165,8 @@ def _make_agent(model=OPUS, fallbacks=(SONNET,), session_db=..., session_id=None
         from hermes_state import SessionDB
         session_db = SessionDB(db_path=Path(tempfile.mkdtemp(prefix="route-notes-")) / "state.db")
     with (
-        patch("model_tools.get_tool_definitions", return_value=tool_defs),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=tool_defs),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
     ):
         agent = AIAgent(
