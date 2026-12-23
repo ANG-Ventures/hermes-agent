@@ -44,3 +44,26 @@ Extra edits: hermes_cli/kanban_constants.py, hermes_cli/kanban_db_schedule.py, t
    tests/plugins/test_kanban_*, gateway owner_wake / boomerang wake). New test to watch: test_a_review_card_and_the_board_side_tables_survive_an_import.
    test_chronos_cron: 2 failed, 20 passed, not diagnosed (IndexError; the two profile/root config cases).
 4. Checks 1 to 7 of the brief, call_signature_breaks, moved_functions, registry row 63, ledger lane-21.md and lane-21.json, one commit, push.
+
+# RUN 2 (msa2-3, 2026-12-23 00:46-01:00): parked on operator order (Studio overload)
+Merge restaged, fingerprint cfc9b604 matched. Files done: all 15 plus the 3 extra edits. Files left: none to resolve.
+Fixed this run: kanban_db.py imports build_subprocess_env from terminal_backends.local (old tools.environments.local is a stub);
+tests/hermes_cli/test_kanban_db.py lacked `import os` (NameError in test_dispatch_does_not_restore_expired_spilled_board_state), put back, NOT re-run.
+Better scaffold than run 1: scaffold.sh 21, then overlay.py (other lanes' wip branches, fetched as refs/w/NN, over upstream's side), then
+fill.sh (grafts what is still missing), enumfix.py after grafting agent/error_classifier.py. Every kanban module, gateway.run and
+hermes_cli.main import on that tree. No hand-made conftest edit was made. When final lane branches exist, fetch those in place of the -wip ones.
+Workspace on msa2-3: /Volumes/fleet-scratch/workspaces/default/t_702c8a4b, repo/ (scaffolded merge, .venv), base/ (fork base, .venv, for comparison).
+
+Tests run (BEFORE `import os` was put back); no file is green:
+  test_kanban_blocked_sticky 3E; test_kanban_board_path_priority 6E; test_kanban_boards 13F 11P 2E;
+  test_kanban_core_functionality 2F 5P 17E; test_kanban_db 18F 52P 1S 134E; test_kanban_db_schedule 5P 15E;
+  test_kanban_transfer 18F 7P; test_kanban_model_override 1P 16E; test_chronos_cron 2F 20P.
+230 of the error lines are one scaffold fault: persistence/sqlite/_holder.py (lane 08) imports register_live_writer and
+unregister_live_writer from persistence/sqlite/_state/dbfile.py (lane 07, no wip branch yet; the fork's functions are in hermes_state_dbfile.py).
+In the one case read (test_import_never_targets_the_default_board) the "is not in the subpath" ValueError is chained context of that ImportError.
+NOT diagnosed: the 2 test_chronos_cron IndexErrors, 3 `assert 1 == 0`.
+
+Next: append those two functions and their registry globals to the scaffold's _state/dbfile.py, re-run t.sh on the lane's files,
+then the wider set: 657 test files name the lane's modules (487 in tests/hermes_cli, 80 in tests/gateway); start with test_kanban_*,
+tests/kanban, tests/plugins/test_kanban_*, the wake tests; compare reds with base/. Then the checks, ledger, manifest, final commit.
+Extra FOLLOWUP: persistence/sqlite/_state/dbfile.py (lane 07) must define register_live_writer and unregister_live_writer.
