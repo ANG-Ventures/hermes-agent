@@ -155,6 +155,7 @@ from hermes_cli.cli_config_load import (
     _parse_service_tier_config,
     _resolve_prefill_messages_file,
     load_cli_config,
+    save_config_value,
 )
 from hermes_cli.cli_terminal_input import (
     _BACKSLASH_LINE_CONTINUATION_RE,
@@ -848,28 +849,6 @@ def _parse_skills_argument(skills: str | list[str] | tuple[str, ...] | None) -> 
     raw_values = [str(item) for item in skills if item is not None] if isinstance(skills, (list, tuple)) else [str(skills)]
     parts = (p.strip() for raw in raw_values for p in raw.split(","))
     return list(dict.fromkeys(p for p in parts if p))
-
-
-def save_config_value(key_path: str, value: any) -> bool:
-    """Persist dot-separated ``key_path`` = value into HERMES_HOME/config.yaml; True on success.
-
-    Never the repo's cli-config.yaml: no config reader loads it, so the value would vanish.
-    """
-    config_path = get_hermes_home() / 'config.yaml'
-
-    try:
-        from hermes_constants import mkdir_under_hermes_home
-        mkdir_under_hermes_home(config_path.parent)
-        from hermes_cli.config_backend import write_config_key
-        write_config_key(config_path, key_path, value)
-        try:  # owner-only: config files contain API keys
-            os.chmod(config_path, 0o600)
-        except (OSError, NotImplementedError):
-            pass
-        return True
-    except Exception as e:
-        logger.error("Failed to save config: %s", e)
-        return False
 
 
 def _normalize_moa_model(model: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -1656,14 +1635,6 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             return
         self._reasoning_preview_buf = getattr(self, "_reasoning_preview_buf", "") + reasoning_text
         self._flush_reasoning_preview(force=False)
-
-    # Inline tokens that bypass the destructive-slash confirmation modal (scripting, or
-    # when the modal can't be marshaled onto the app loop).
-    # A general escape hatch for non-interactive use (scripting/automation) and for the degraded path where
-    # the modal can't be marshaled onto the app loop — lets users self-serve without flipping
-    # approvals.destructive_slash_confirm in config. (Native Windows now drives the modal normally — see
-    # #33961.)
-    _DESTRUCTIVE_SKIP_TOKENS = frozenset({"now", "--yes", "-y"})
 
 
     def run(self):

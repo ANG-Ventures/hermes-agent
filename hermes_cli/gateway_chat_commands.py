@@ -8,7 +8,7 @@ CLI ran in-process, mapped onto what the owner serves -- the mapping Ink uses
 - ``/title <name>`` -> ``session.mutate rename``; bare ``/title`` -> the owner's report
 - ``/undo`` / ``/retry`` -> ``session.mutate rewind`` to the newest user turn (``/undo`` puts the
   removed text back in the composer, ``/retry`` resubmits it); ``/undo N`` from 2 up counts
-  half-turns, as ``hermes chat`` does (fork)
+  half-turns, as ``hermes chat`` does; ``/undo`` asks the classic CLI's confirmation first (fork)
 - ``/redo [N]`` -> ``session.mutate restore`` of what this view's last N rewinds removed (fork)
 - ``/new [title]`` / ``/reset`` -> ``session.create`` with this session's frozen launch request
 - ``/usage`` -> the owner's session report plus this view's last committed turn
@@ -113,8 +113,18 @@ async def _title(view, rest):
 
 async def _undo(view, rest):
     from agent.i18n import t
-    count = _count("undo", rest)
-    result = await _rewind(view, _rewind_to(1) if count == 1 else {"half_turns": count})
+    count = _count("undo", rest.partition(" ")[0])  # a skip token may follow N: ``/undo 2 --yes``
+    payload = _rewind_to(1) if count == 1 else {"half_turns": count}
+    if not view.mutations.retained(view.session_id, "rewind", payload):
+        # As main: nothing to undo is said without asking. (A retained rewind may already have emptied it.)
+        snapshot = await view.client.rpc("session.resume", session_id=view.session_id)
+        if all(row.get("archived") for row in snapshot.get("messages", [])):
+            print(t("cli.session.undo_no_messages"))
+            return
+    from hermes_cli.gateway_chat_confirm import confirm_undo
+    if not await confirm_undo(view, count, f"/undo {rest}"):
+        return
+    result = await _rewind(view, payload)
     if result is None:
         print(t("cli.session.undo_no_user_message"))
     elif count == 1:
