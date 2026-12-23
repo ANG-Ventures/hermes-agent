@@ -67,3 +67,37 @@ def test_namespace_scoped_and_idempotent(tmp_path):
 
     assert "agent:foo_bar:feishu:dm:chatA" not in store._entries
     assert "agent:fooXbar:feishu:dm:chatB" in store._entries
+
+
+def _main_and_default(store):
+    with store._lock:
+        for key, chat, profile in (("agent:main:feishu:dm:chatA", "chatA", None),
+                                   ("agent:main~:feishu:dm:chatB", "chatB", "main")):
+            store._entries[key] = _entry(key, chat, profile)
+        store._save()
+
+
+def test_profile_named_main_never_touches_the_default_namespace(tmp_path):
+    store = _make_store(tmp_path)
+    _main_and_default(store)
+    assert store.purge_profile_routing("main") == 1
+    assert set(store._entries) == {"agent:main:feishu:dm:chatA"}
+
+
+def test_default_profile_is_refused(tmp_path):
+    import pytest
+    store = _make_store(tmp_path)
+    _main_and_default(store)
+    with pytest.raises(ValueError, match="named profiles only"):
+        store.purge_profile_routing("default")
+    assert len(store._entries) == 2
+
+
+def test_purge_loads_an_unloaded_index_first(tmp_path):
+    from gateway.session import SessionStore
+    first = _make_store(tmp_path)
+    _main_and_default(first)
+    cold = SessionStore(first.sessions_dir, first.config)
+    assert not cold._loaded
+    assert cold.purge_profile_routing("main") == 1
+    assert "agent:main~:feishu:dm:chatB" not in _make_store(tmp_path)._entries

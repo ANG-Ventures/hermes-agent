@@ -890,6 +890,14 @@ def _canonical_participant(source: SessionSource) -> Optional[str]:
     return participant_id
 
 
+def named_profile_key_prefix(profile: str) -> str:
+    """``agent:<ns>:`` prefix of every session key a NAMED profile owns, for bulk rekey/purge.
+    Raises for ``default``: its namespace is the launch profile's live conversations."""
+    if not profile or profile == "default":
+        raise ValueError(f"profile identity rekey/purge applies to named profiles only, got {profile!r}")
+    return _session_key_namespace(profile) + ":"
+
+
 def build_session_key(
     source: SessionSource, group_sessions_per_user: bool = True,
     thread_sessions_per_user: bool = False, profile: Optional[str] = None,
@@ -1690,8 +1698,9 @@ class SessionStore(
         old, new = (old_name or "").strip(), (new_name or "").strip()
         if not old or not new or old == new:
             return 0
-        old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
+        old_ns, new_ns = named_profile_key_prefix(old), named_profile_key_prefix(new)
         with self._lock:
+            self._ensure_loaded_locked()
             moving = [key for key in self._entries if key.startswith(old_ns)]
             collisions = [
                 new_ns + key[len(old_ns):] for key in moving
@@ -1722,8 +1731,9 @@ class SessionStore(
         name = (profile or "").strip()
         if not name:
             return 0
-        ns = f"agent:{name}:"
+        ns = named_profile_key_prefix(name)
         with self._lock:
+            self._ensure_loaded_locked()
             dropped = [key for key in self._entries if key.startswith(ns)]
             for key in dropped:
                 self._entries.pop(key, None)
@@ -1762,7 +1772,7 @@ class SessionStore(
     # restart-resume freshness gate (#85709).
     def switch_session(
         self, session_key: str, target_session_id: str, *, expected_session_id: Optional[str] = None,
-        preserve_prompt_pin: bool = True,
+        preserve_prompt_pin: bool = True, preserve_route_preferences: bool = True,
     ) -> Optional[SessionEntry]:
         """Point a session key at an existing session ID (``/resume``): ends the current row and
         reopens the target so resume matches the CLI.
@@ -1772,6 +1782,13 @@ class SessionStore(
         across an await (async-delegation re-pin) cannot overwrite a concurrent /new or /resume.
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
         starts a different conversation on the same routing key.
+
+        The chat's own state follows the same rule: with ``preserve_prompt_pin`` the /stop marker,
+        ``metadata``, ``had_any_turn`` and ``last_served_identity`` move with the key.
+        ``preserve_route_preferences`` carries the persisted /model identity and /reasoning
+        override; /resume clears them and /branch applies its own inheritance rules, so both opt
+        out. Never carried, because they describe the outgoing transcript or its turn: token
+        counters, ``route_known``, ``suspended``, ``resume_*`` and ``active_turn_*``.
         """
         with self._lock:
             old_entry = self._entry_locked(session_key)
@@ -1785,6 +1802,21 @@ class SessionStore(
                 return None
             if old_entry.session_id == target_session_id:
                 return old_entry
+            carried: Dict[str, Any] = {}
+            if preserve_prompt_pin:
+                carried.update(
+                    metadata=dict(old_entry.metadata), had_any_turn=old_entry.had_any_turn,
+                    user_stopped_at=old_entry.user_stopped_at,
+                    user_stopped_boot_id=old_entry.user_stopped_boot_id,
+                    user_stopped_message_id=old_entry.user_stopped_message_id,
+                    last_served_identity=old_entry.last_served_identity,
+                )
+            if preserve_route_preferences:
+                carried.update(
+                    model_override_identity=old_entry.model_override_identity,
+                    _model_override_identity_invalid=old_entry._model_override_identity_invalid,
+                    reasoning_override=old_entry.reasoning_override,
+                )
             new_entry = self._replace_route_locked(
                 session_key, old_entry, target_session_id, _now(),
                 display_name=old_entry.display_name, model_override=old_entry.model_override,
@@ -1792,6 +1824,7 @@ class SessionStore(
                     dict(old_entry.prompt_pin)
                     if preserve_prompt_pin and old_entry.prompt_pin is not None else None
                 ),
+                **carried,
             )
 
             self._discard_turn_handoff(session_key)
@@ -1935,8 +1968,9 @@ class SessionStore(
         try:
             import hermes_undo
 
-            hermes_undo._session_db = self._db_for_session_id(session_id)
-            result = hermes_undo.undo(session_id, n)
+            # Passed, never published on the module: concurrent /undo of two profiles run on
+            # worker threads and would swap each other's store.
+            result = hermes_undo.undo(session_id, n, db=self._db_for_session_id(session_id))
         except RewindWouldOrphanError as e:
             # A concurrent turn is mid-flush (an assistant(tool_calls)→tool pair
             # is being written) so the rewind would transiently orphan a tool
@@ -2559,13 +2593,13 @@ class SessionStore(
         - ``{"status": "error"}`` — a genuine bug / non-lock error (logged ERROR).
         - ``None`` — only when there is no DB handle at all.
         """
-        if not self._db:
+        db = self._db_for_session_id(session_id)  # the store /undo rewound
+        if not db:
             return None
         try:
             import hermes_undo
 
-            hermes_undo._session_db = self._db
-            result = hermes_undo.redo(session_id, n)
+            result = hermes_undo.redo(session_id, n, db=db)
         except sqlite3.OperationalError as e:
             if _is_transient_db_busy(e):
                 logger.warning(

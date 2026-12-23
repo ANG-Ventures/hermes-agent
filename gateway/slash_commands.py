@@ -5106,8 +5106,8 @@ class GatewaySlashCommandsMixin(
         try:
             import hermes_undo
 
-            hermes_undo._session_db = self.session_store._db
-            info = hermes_undo.tail_preview(session_id)
+            info = hermes_undo.tail_preview(
+                session_id, db=self.session_store._db_for_session_id(session_id))
         except Exception as e:
             logger.debug("undo/redo tail preview skipped: %s", e)
             return ""

@@ -91,3 +91,22 @@ def test_supervised_child_marker_is_a_launch_not_a_restart_route():
     assert is_gateway_supervisor_process(task_env) is False
     assert is_supervised_gateway_launch({}) is False
     assert is_supervised_gateway_launch({"INVOCATION_ID": "abc"}) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label, via_service", [
+    ("application.com.microsoft.VSCode.12345.67890", False),
+    ("0", False),
+    ("ai.hermes.gateway", True),
+    ("com.example.my-hermes", True),
+])
+async def test_terminal_app_label_is_not_a_supervisor(label, via_service, tmp_path, monkeypatch):
+    """A gateway hand-started in an IDE terminal inherits the app-coalition label; exit 75 there
+    leaves it dead. A hand-written plist's own label is still a real job."""
+    runner = _make_runner_with_mock_restart(tmp_path, monkeypatch)
+    monkeypatch.delenv("HERMES_LAUNCHD_LABEL", raising=False)
+    monkeypatch.setenv("XPC_SERVICE_NAME", label)
+
+    await runner._handle_restart_command(_make_restart_event())
+
+    runner.request_restart.assert_called_once_with(detached=not via_service, via_service=via_service)

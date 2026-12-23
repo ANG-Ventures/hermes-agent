@@ -151,3 +151,39 @@ async def test_completed_webhook_delivery_closes_its_session(tmp_path):
     store._db.close()
 
 
+@pytest.mark.asyncio
+async def test_run_longer_than_the_ttl_keeps_its_delivery_target():
+    """Another POST arriving after the TTL must not cost a still-running delivery its reply; once
+    that run ends the entry ages out as before."""
+    adapter = _make_adapter({})
+    release, started = asyncio.Event(), asyncio.Event()
+
+    async def handler(event):
+        started.set()
+        await release.wait()
+        return None
+
+    adapter.set_message_handler(handler)
+    ttl, chat_id = adapter._idempotency_ttl, "webhook:r:long"
+    route = {"deliver": "github_comment", "deliver_extra": {"repo": "o/r", "pr_number": "1"}}
+    adapter._spawn_agent_run({}, "go", "long", 1000.0, route_config=route, route_name="r",
+                             profile=None, event_type="e")
+    await asyncio.wait_for(started.wait(), 5)
+
+    adapter._prune_delivery_info(1000.0 + ttl + 1)
+    assert adapter._delivery_info[chat_id]["deliver"] == "github_comment"
+
+    release.set()
+    for _ in range(200):
+        if not adapter._active_sessions:
+            break
+        await asyncio.sleep(0.01)
+    assert not adapter._active_sessions
+    adapter._prune_delivery_info(1000.0 + 2 * ttl + 3)
+    assert chat_id not in adapter._delivery_info
+
+
+@pytest.mark.asyncio
+async def test_send_without_a_delivery_target_reports_failure():
+    result = await _make_adapter({}).send("webhook:r:unknown", "the answer")
+    assert result.success is False

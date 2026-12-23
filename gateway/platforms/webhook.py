@@ -279,7 +279,11 @@ class WebhookAdapter(BasePlatformAdapter):
         if is_autonomous_silence_response(content):
             logger.info("[webhook] Response for %s is a silence marker — not delivering", chat_id)
             return SendResult(success=True)
-        delivery = self._delivery_info.get(chat_id, {})
+        delivery = self._delivery_info.get(chat_id)
+        if delivery is None:
+            logger.error("[webhook] No delivery target on record for %s; response not delivered: %s",
+                         chat_id, content[:200])
+            return SendResult(success=False, error="No delivery info for this webhook delivery")
         deliver_type = delivery.get("deliver", "log")
         if deliver_type == "log":
             logger.info("[webhook] Response for %s: %s", chat_id, content[:200])
@@ -293,7 +297,8 @@ class WebhookAdapter(BasePlatformAdapter):
 
     def _prune_delivery_info(self, now: float) -> None:
         """Drop delivery_info entries older than the idempotency TTL (bounds the dict by ``rate_limit * TTL``
-        even when runs never produce a final response)."""
+        even when runs never produce a final response). An entry whose run is still going is renewed
+        instead: its final answer has yet to be sent."""
         created, order = self._delivery_info_created, self._delivery_info_order
         if len(order) < len(created):
             order = self._delivery_info_order = deque(
@@ -302,6 +307,10 @@ class WebhookAdapter(BasePlatformAdapter):
         while order and order[0][0] < cutoff:
             created_at, key = order.popleft()
             if created.get(key) == created_at:
+                if self._delivery_info.get(key, {}).get("session_key") in self._active_sessions:
+                    created[key] = now
+                    order.append((now, key))
+                    continue
                 self._delivery_info.pop(key, None)
                 created.pop(key, None)
 
@@ -728,6 +737,8 @@ class WebhookAdapter(BasePlatformAdapter):
             source.profile = profile
         event = MessageEvent(text=prompt, message_type=MessageType.TEXT, source=source, raw_message=payload,
                              message_id=delivery_id)
+        # Lets the age prune see that this run is still going.
+        self._delivery_info[session_chat_id]["session_key"] = self._event_session_key(event)
         # The per-delivery session is closed by ``on_processing_complete`` once the run finishes
         # (``handle_message`` is fire-and-forget, so nothing can be closed here).
         task = asyncio.create_task(self.handle_message(event))

@@ -225,3 +225,28 @@ class TestRekeyProfileState:
             "SELECT obligation_id, session_key FROM delivery_obligations")}
         assert keys == {"ob_gone": "agent:newname:feishu:dm:chatA",
                         "ob_keep": "agent:keepme:feishu:dm:chatB"}
+
+
+def test_profile_named_main_leaves_default_routes_alone(tmp_path):
+    db = SessionDB(tmp_path / "main-ns.db")
+    try:
+        for key in ("agent:main:feishu:dm:a", "agent:main~:feishu:dm:b"):
+            db._write_sql("INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
+                          "VALUES ('s', ?, '{}', 0)", (key,))
+
+        def keys():
+            return {r[0] for r in db._conn.execute("SELECT session_key FROM gateway_routing")}
+
+        assert db.rekey_profile_state("main", "x")["gateway_routing"] == 1
+        assert keys() == {"agent:main:feishu:dm:a", "agent:x:feishu:dm:b"}
+        db.rekey_profile_state("x", "main")
+        assert keys() == {"agent:main:feishu:dm:a", "agent:main~:feishu:dm:b"}
+        assert db.purge_profile_state("main")["gateway_routing"] == 1
+        assert keys() == {"agent:main:feishu:dm:a"}
+        for call in (lambda: db.purge_profile_state("default"),
+                     lambda: db.rekey_profile_state("default", "x")):
+            with pytest.raises(ValueError, match="named profiles only"):
+                call()
+        assert keys() == {"agent:main:feishu:dm:a"}
+    finally:
+        db.close()

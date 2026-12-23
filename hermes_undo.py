@@ -58,6 +58,7 @@ _session_db: Optional[SessionDB] = None
 
 
 def _get_db() -> SessionDB:
+    """Process default, for single-store surfaces. A caller serving several stores passes ``db=``."""
     global _session_db
     if _session_db is None:
         _session_db = SessionDB()
@@ -262,7 +263,7 @@ def _preview_text(text: str, max_len: int) -> str:
     return window.rstrip() + "…"
 
 
-def tail_preview(session_id: str, max_len: int = 240) -> Dict[str, Any]:
+def tail_preview(session_id: str, max_len: int = 240, *, db: Optional[SessionDB] = None) -> Dict[str, Any]:
     """Describe the CURRENT active tail of a session for at-a-glance confirmation.
 
     Returns ``{"role": <role|None>, "preview": <str|None>, "empty": <bool>,
@@ -276,7 +277,7 @@ def tail_preview(session_id: str, max_len: int = 240) -> Dict[str, Any]:
     bubble — a long assistant reply that a chat platform splits into several
     messages is a single tail row here.
     """
-    db = _get_db()
+    db = _get_db() if db is None else db
     try:
         msgs = db.get_messages(session_id, include_inactive=False)
     except Exception:
@@ -297,8 +298,8 @@ def tail_preview(session_id: str, max_len: int = 240) -> Dict[str, Any]:
     }
 
 
-def undo(session_id: str, n: int) -> Dict[str, Any]:
-    db = _get_db()
+def undo(session_id: str, n: int, *, db: Optional[SessionDB] = None) -> Dict[str, Any]:
+    db = _get_db() if db is None else db
     state = get_state(session_id)
     msgs = db.get_messages(session_id, include_inactive=False)
     target_id = compute_half_turn_target(msgs, n)
@@ -400,8 +401,8 @@ def undo(session_id: str, n: int) -> Dict[str, Any]:
     }
 
 
-def redo(session_id: str, m: int) -> Dict[str, Any]:
-    db = _get_db()
+def redo(session_id: str, m: int, *, db: Optional[SessionDB] = None) -> Dict[str, Any]:
+    db = _get_db() if db is None else db
     state = get_state(session_id)
     if m <= 0:
         return {
