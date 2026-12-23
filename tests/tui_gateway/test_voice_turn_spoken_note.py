@@ -28,7 +28,9 @@ def _wait_until_idle(session: dict) -> None:
 @pytest.mark.parametrize("voice_first", [True, False])
 def test_only_the_voice_turn_carries_the_spoken_reply_note(tmp_path, monkeypatch, voice_first):
     with FakeLLMServer([Text("one"), Text("two")]) as llm:
-        home = write_hermes_home(tmp_path / ".hermes", llm.base_url)
+        # The brief-reply note is off by default here (config_defaults_voice.py; slice 3 lane 03).
+        home = write_hermes_home(tmp_path / ".hermes", llm.base_url,
+                                 extra_config="voice:\n  concise_responses: true\n")
         monkeypatch.setenv("HERMES_HOME", str(home))
         agent = AIAgent(
             model="fake-model", provider="custom", base_url=llm.base_url, api_key="sk-fake-e2e",

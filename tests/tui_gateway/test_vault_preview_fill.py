@@ -57,6 +57,8 @@ def window(monkeypatch):
             result = json.dumps({"landed": expr.count('"index"'), "reverted": 0, "missing": []})
         elif "unstamped" in expr:
             result = json.dumps({"unstamped": True})
+        elif expr.endswith("=== true ? (true) : null"):  # the bound document is still the one shown
+            result = True
         else:
             state["fill"] = expr
             result = json.dumps({"filled": sum(json.dumps(v) in expr for v in (PASSWORD, "me@example.test"))})

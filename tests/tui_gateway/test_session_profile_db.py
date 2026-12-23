@@ -385,17 +385,17 @@ def test_session_undo_and_redo_use_the_profile_store(server, launch_db, profile_
 
         assert not undo.get("error"), undo.get("error")
         assert undo["result"]["removed"] == 1
-        assert _texts(pdb.get_messages_as_conversation(SESSION_KEY)) == full[:-1]
+        assert _texts(conversation(pdb, SESSION_KEY)) == full[:-1]
         assert _texts(session["history"]) == full[:-1]
 
         redo = _rpc(server, "session.redo", {"session_id": SESSION_ID})
 
         assert not redo.get("error"), redo.get("error")
         assert redo["result"]["reactivated_count"] == 1
-        assert _texts(pdb.get_messages_as_conversation(SESSION_KEY)) == full
+        assert _texts(conversation(pdb, SESSION_KEY)) == full
         assert _texts(session["history"]) == full
         if seed_launch:
-            assert not (launch_db.get_session(SESSION_KEY) or {}).get("rewind_count")
+            assert launch_db.sessions.get(SESSION_KEY).as_session_row()["rewind_count"] == 0
         # The dedicated profile handle is closed on return: nobody may inherit it.
         assert hermes_undo._session_db is before
     finally:
