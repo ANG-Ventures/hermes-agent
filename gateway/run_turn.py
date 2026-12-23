@@ -1745,7 +1745,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         self._session_state(session_key).conversation.queued_events.append(
             MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
                          wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
-                         message_id=_leftover_steer_message_id(display_metadata), channel_prompt=channel_prompt)
+                         message_id=_leftover_steer_message_id(display_metadata), channel_prompt=channel_prompt,
+                         allow_gateway_control=False)  # replayed later: never the answer to an open prompt
         )
         logger.info(
             "Leftover /steer queued behind pending follow-up for session %s (%d chars)",
