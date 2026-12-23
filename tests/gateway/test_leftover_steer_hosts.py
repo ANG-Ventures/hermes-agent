@@ -83,7 +83,7 @@ async def test_leftover_steer_behind_interrupt_stays_literal_through_the_fifo():
     delivered = await _drain_all(runner, adapter, source, key, result)
     assert [text for _, text in delivered] == ["replacement", "!ls"]
     event = delivered[1][0]
-    assert event is not None and event.get_command() is None
+    assert event is not None and event.get_command() is None and not event.allow_gateway_control
 
 
 @pytest.mark.asyncio

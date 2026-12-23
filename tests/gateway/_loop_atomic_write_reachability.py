@@ -63,7 +63,7 @@ from pathlib import Path
 
 # Package roots whose *.py files may be scanned.  A module discovered through
 # the import walk is kept only when its file lives under one of these.
-PACKAGE_ROOTS = ("gateway", "plugins/platforms", "utils.py")
+PACKAGE_ROOTS = ("gateway", "plugins/platforms", "utils")
 
 # The entry point the scope is derived FROM.
 GRAPH_ENTRY_MODULE = "gateway.run"

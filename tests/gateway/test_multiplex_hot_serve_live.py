@@ -243,7 +243,7 @@ def test_named_profile_ensure_during_multiplexer_downtime_starts_the_multiplexer
     assert recorded_served(root) == ['default', 'boot']
     try:
         ensured = subprocess.run([sys.executable, '-m', 'hermes_cli.main', '-p', 'boot', 'gateway', 'ensure',
-                                  '--json', '--timeout', '90'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False)
+                                  '--json', '--timeout', '90'], cwd=ROOT, env=dict(env, HERMES_ALLOW_SHADOW_CWD='1'), capture_output=True, text=True, timeout=120, check=False)
         payload = json.loads(ensured.stdout.strip().splitlines()[-1])
         assert payload['state'] == 'ready', (payload, ensured.stderr)
         # The answering owner is the multiplexer at the root, serving boot as a secondary.

@@ -267,15 +267,16 @@ def test_hook_timeout_check_opens_no_file_and_still_sees_a_same_stat_rewrite(san
 
     config = sandbox_home / "config.yaml"
     config.write_text("plugins:\n  hook_callback_timeout: 7\n", encoding="utf-8")
-    monkeypatch.setattr(utils, "file_signature", lambda st: (1, st.st_size, 1, 1))  # a coarse clock: every write looks alike
     settling = [True]
-    monkeypatch.setattr(utils, "mtime_is_racy", lambda _ns: settling[0])
+    for module in (utils, utils.files):  # plugins.py reads the package, the config backend its submodule
+        monkeypatch.setattr(module, "file_signature", lambda st: (1, st.st_size, 1, 1))  # a coarse clock: every write looks alike
+        monkeypatch.setattr(module, "mtime_is_racy", lambda _ns: settling[0])
     plugmod._reset_hook_callback_timeout_cache()
     assert plugmod._resolve_hook_callback_timeout() == 7.0
 
     hashed: list[str] = []
-    real = utils._file_digest
-    monkeypatch.setattr(utils, "_file_digest", lambda path: hashed.append(str(path)) or real(path))
+    real = utils.files._file_digest
+    monkeypatch.setattr(utils.files, "_file_digest", lambda path: hashed.append(str(path)) or real(path))
     for _ in range(20):
         plugmod._resolve_hook_callback_timeout()
     assert hashed == []
