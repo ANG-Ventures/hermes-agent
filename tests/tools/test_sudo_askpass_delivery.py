@@ -768,6 +768,7 @@ def test_live_local_backend_noclobber_startup_keeps_caller_input(configured_pass
     temp.mkdir()
     monkeypatch.setenv("TERMINAL_TEMP_DIR", str(temp))
     env = LocalEnvironment(cwd=str(tmp_path), timeout=10, env={"TMPDIR": str(temp), "BASH_ENV": str(startup)})
+    env._sudo_askpass_ok = True  # the probe asks the host's own sudo, which cannot run inside the test gate's sandbox
     try:
         assert env.execute(f"export PATH={fake.parent}:$PATH")["returncode"] == 0
         # The export must survive into the next command under noclobber, or the host's sudo runs.
