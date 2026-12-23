@@ -119,6 +119,7 @@ def test_lazy_installable_extras_excluded_from_all():
         "telegram", "discord",
         "wake", "wake-openwakeword", "wake-sherpa", "wake-porcupine",
         "google-chat",
+        "mem0",
         "mistral",  # mistralai — Voxtral STT/TTS, lazy-installed (stt.mistral / tts.mistral)
     }
     all_extra_specs = optional_dependencies["all"]
@@ -132,6 +133,18 @@ def test_lazy_installable_extras_excluded_from_all():
             f"Remove it from [all] in pyproject.toml — it lazy-installs "
             f"at first use. Found in [all]: {offending}"
         )
+
+
+def test_the_bundled_mem0_provider_keeps_its_extra():
+    """This fork still ships mem0 (upstream moved it to the catalog and dropped the extra): without the extra
+    ``hermes memory setup mem0`` installs nothing and hosted mode has no SDK."""
+    from hermes_cli.memory_setup import memory_provider_dependency_inputs
+    from pm.extras import ANCHORS
+
+    _meta, inputs = memory_provider_dependency_inputs("mem0")
+    assert inputs.get("extras") == ["mem0"]
+    assert any(spec.startswith("mem0ai==") for spec in _load_optional_dependencies()["mem0"])
+    assert ANCHORS["mem0"] == "mem0"
 
 
 def _exact_pins(specs):
