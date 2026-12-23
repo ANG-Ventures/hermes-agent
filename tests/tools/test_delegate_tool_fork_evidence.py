@@ -16,9 +16,9 @@ from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 from run_agent import AIAgent
-from tools import delegate_tool
+from agent.subagents import spawn as delegate_tool
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import delegate_task
+from agent.subagents.spawn import delegate_task
 
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _patches, _warm_parent, _wire_agent
 import pytest
@@ -72,8 +72,8 @@ def _delegate(parent, replies=("done: the canary is fine",), **kw):
         st.enter_context(patch("agent.turn_api_call._should_stream", return_value=False))
         st.enter_context(patch.object(AIAgent, "_persist_session", lambda self, *a, **k: None))
         st.enter_context(patch.object(AIAgent, "_save_trajectory", lambda self, *a, **k: None))
-        st.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
-        st.enter_context(patch("tools.delegate_tool._build_child_agent", side_effect=_build_and_wire))
+        st.enter_context(patch("agent.subagents.config._load_config", return_value={}))
+        st.enter_context(patch("agent.subagents.spawn._build_child_agent", side_effect=_build_and_wire))
         st.enter_context(patch("hermes_cli.plugins.invoke_hook", side_effect=_hook))
         out = delegate_task(goal="verify the canary", parent_agent=parent, background=False, **kw)
     return json.loads(out), requests, hook_calls

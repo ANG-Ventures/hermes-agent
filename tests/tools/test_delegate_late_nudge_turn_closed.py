@@ -36,9 +36,9 @@ class _ClosableParent(_Agent):
 def test_late_result_nudge_after_the_parent_turn_returned_reaches_its_next_turn(
     fleet_home, monkeypatch
 ):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _slow(self):

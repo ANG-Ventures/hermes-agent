@@ -16,7 +16,7 @@ import pytest
 
 from gateway import kanban_boomerang_wake as ah
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 from tests.tools.test_delegate_tool_fork_mode import (
     _PIN, _SEAT, _build, _child_first_request, _prefix_digest, _run, _warm_parent,
 )
@@ -90,7 +90,7 @@ def test_refused_fork_of_a_live_wake_parent_builds_no_child(why, caplog):
     holder: list = []
     token = fork.FORK_REFUSAL.set(holder)
     try:
-        with caplog.at_level("WARNING", logger="tools.delegate_tool"), \
+        with caplog.at_level("WARNING", logger="agent.subagents.spawn"), \
                 pytest.raises(fork.LiveParentForkRefused) as exc:
             _wake_build(view, cfg=cfg)
     finally:
@@ -141,7 +141,7 @@ def test_cold_fork_without_a_live_wake_parent_is_refused(case, caplog):
     if case == "no_live_parent":
         parent._boomerang_route_source = "session-rehydrated"   # _db_parent's mark
     try:
-        with caplog.at_level("WARNING", logger="tools.delegate_tool"), pytest.raises(fork.ForkRefused) as exc:
+        with caplog.at_level("WARNING", logger="agent.subagents.spawn"), pytest.raises(fork.ForkRefused) as exc:
             _wake_build(parent) if case == "no_live_parent" else _build(parent)
         assert not isinstance(exc.value, fork.LiveParentForkRefused) and exc.value.reason == "warm"
         assert fork.LIVE_PARENT_NO_FORK_TOKEN not in caplog.text

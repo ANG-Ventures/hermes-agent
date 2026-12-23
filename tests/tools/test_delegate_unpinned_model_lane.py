@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import delegate_tool
+from agent.subagents import spawn as delegate_tool
 from hermes_cli import model_registry
 from hermes_cli import model_switch as ms
 

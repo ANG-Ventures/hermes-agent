@@ -159,7 +159,7 @@ def test_children_never_inherit_persistent():
 def test_delegate_child_kwargs_drop_persistent(monkeypatch):
     from types import SimpleNamespace
 
-    from tools import delegate_tool_config as dtc
+    from agent.subagents import config as dtc
 
     parent = SimpleNamespace(reasoning_config=pr.persistent_config())
     src = Path(dtc.__file__).read_text(encoding="utf-8")

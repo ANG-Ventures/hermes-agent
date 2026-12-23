@@ -661,7 +661,7 @@ def test_live_delegate_child_of_an_idle_parent_is_covered(ledger, monkeypatch):
     """2026-12-04 20:03: two boomerang-wake children (``...:sa-0-93ac43c2:99bad20a``,
     ``...:sa-0-b84e1d93:0ee7813d``) ran under a snapshot parent that is in no running
     map, so shutdown never saw them and their calls orphaned (t_29caf852)."""
-    from tools import delegate_tool_registry as reg
+    from agent.subagents import registry as reg
 
     tid = "20261204_200008_155c66:sa-0-93ac43c2:99bad20a"
     _in_flight_call(tid, http_status=200)
@@ -682,7 +682,7 @@ def test_shutdown_watchdog_hard_exit_records_in_flight_turns(ledger, monkeypatch
     Drives the REAL watchdog thread with the pre_exit the gateway arms."""
     from cron import scheduler
     from gateway import shutdown_watchdog as wd
-    from tools import delegate_tool_registry as reg
+    from agent.subagents import registry as reg
     from agent import background_review as br
 
     cron_tid = "cron_b972c9e3ed5d_20261204_200206:cron:b972c9e3ed5d:57b0078f:e9598972"

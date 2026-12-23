@@ -25,25 +25,25 @@ def fleet_home(tmp_path, monkeypatch):
 
 def _heartbeats():
     from agent.tool_executor import _TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S
-    from tools.delegate_tool import _HEARTBEAT_INTERVAL
+    from agent.subagents.spawn import _HEARTBEAT_INTERVAL
 
     return float(_TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S), float(_HEARTBEAT_INTERVAL)
 
 
 @pytest.mark.parametrize("configured", [1, 29.9, 30, 45])
 def test_config_floor_clears_every_heartbeat(fleet_home, monkeypatch, configured):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {"child_timeout_seconds": configured})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"child_timeout_seconds": configured})
     cap = delegate_tool._get_child_timeout()
     for hb in _heartbeats():
         assert cap >= 2 * hb, (configured, cap, hb)
 
 
 def test_env_floor_clears_every_heartbeat(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {})
     monkeypatch.setenv("DELEGATION_CHILD_TIMEOUT_SECONDS", "5")
     cap = delegate_tool._get_child_timeout()
     for hb in _heartbeats():
@@ -51,10 +51,10 @@ def test_env_floor_clears_every_heartbeat(fleet_home, monkeypatch):
 
 
 def test_disabled_and_large_caps_unchanged(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     for val, want in ((0, None), (-1, None), (600, 600.0)):
-        monkeypatch.setattr(delegate_tool, "_load_config", lambda v=val: {"child_timeout_seconds": v})
+        monkeypatch.setattr("agent.subagents.config._load_config", lambda v=val: {"child_timeout_seconds": v})
         assert delegate_tool._get_child_timeout() == want, val
 
 
@@ -76,9 +76,9 @@ class _SilentToolLeaf:
 
 def test_live_leaf_in_silent_tool_survives_min_cap_timeout(fleet_home, monkeypatch):
     """Cap at the floor, last tick one full heartbeat + overhead ago: still live."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {"child_timeout_seconds": 1})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"child_timeout_seconds": 1})
     cap = delegate_tool._get_child_timeout()
     tool_hb, _ = _heartbeats()
     # Worst case just before the next tool-activity tick lands.
@@ -95,9 +95,9 @@ def test_live_leaf_in_silent_tool_survives_min_cap_timeout(fleet_home, monkeypat
 
 def test_leaf_silent_past_cap_is_still_hung(fleet_home, monkeypatch):
     """The floor must not blind the hang check: no tick for a full cap is hung."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {"child_timeout_seconds": 1})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"child_timeout_seconds": 1})
     cap = delegate_tool._get_child_timeout()
     leaf = _SilentToolLeaf(time.time() - (cap + 1.0))
     assert (

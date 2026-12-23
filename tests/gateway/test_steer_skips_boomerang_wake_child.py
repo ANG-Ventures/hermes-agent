@@ -15,7 +15,7 @@ from gateway.kanban_boomerang_wake import build_goal, is_wake_child
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from tools import delegate_tool_registry as reg
+from agent.subagents import registry as reg
 
 
 class _Agent:

@@ -287,7 +287,7 @@ def test_cron_ordinary_model_needs_no_reason(tmp_path, monkeypatch, model):
 def test_delegate_refuses_flagship_without_reason(model):
     from types import SimpleNamespace
 
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     result = delegate_task(goal="Diagnose concurrency failure", model=model,
                            parent_agent=SimpleNamespace(_delegate_depth=0))

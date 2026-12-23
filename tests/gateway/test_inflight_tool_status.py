@@ -143,7 +143,7 @@ def test_format_duration():
 
 
 def test_attach_child_records_on_parent():
-    from tools.delegate_tool_child_run import _attach_child
+    from agent.subagents.child_run import _attach_child
 
     parent = SimpleNamespace(_active_children=[], _active_children_lock=threading.Lock(), _interrupt_requested=False)
     child = SimpleNamespace(session_id="sess_1")

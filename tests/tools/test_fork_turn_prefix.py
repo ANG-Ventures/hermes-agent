@@ -25,7 +25,7 @@ from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
 from gateway import kanban_boomerang_wake as ah
 from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 from tests.tools import test_delegate_tool_fork_mode as _fork_mode
 from tests.tools.test_delegate_tool_fork_mode import (
     _SEAT, _anthropic_response, _build, _child_first_request, _patches, _wire_agent,

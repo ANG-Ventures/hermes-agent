@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from tools import delegate_tool
+from agent.subagents import spawn as delegate_tool
 from hermes_cli.model_registry import retired_rewrite
 
 RETIRED = (
@@ -127,7 +127,7 @@ FULL_CHAIN = {"gpt-5.6-sol": "gpt-6-sol", "gpt-6-sol": "gpt-6.1-sol", "gpt-6.1-s
 
 
 def test_spawn_dispatches_the_chain_end_and_manifest_records_both_ids(home, tmp_path, monkeypatch):
-    from tools import delegation_live_log as dll
+    from agent.subagents import live_log as dll
 
     _write_successors(home, FULL_CHAIN)
     seen = _capture(monkeypatch, json.dumps({"status": "dispatched"}))

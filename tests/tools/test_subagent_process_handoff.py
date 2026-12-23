@@ -14,9 +14,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.delegate_tool import _register_subagent, _unregister_subagent
-from tools.process_registry import ProcessRegistry, process_registry, _handle_process
-from tools.process_registry_notifications import _process_accounting_lines, format_process_notification
+from agent.subagents.child_run import _ChildRun
+from agent.subagents.spawn import _register_subagent, _unregister_subagent
+from tools.process_manage_tool import _handle_process
+from terminal_backends.process_registry import ProcessRegistry, process_registry
+from agent.completion_notices.rendering import _process_accounting_lines, format_process_notification
 
 
 class _Parent:
@@ -38,8 +40,8 @@ def _register(sid, child):
 @pytest.fixture(autouse=True)
 def _plain_spawn(monkeypatch):
     """Spawn plain children: the systemd-run --user --scope wrapper is irrelevant here and stalls under pytest."""
-    import tools.process_registry as _pr
-    monkeypatch.setattr(_pr, "_SYSTEMD_SCOPE_AVAILABLE", False)
+    from gateway import systemd_scope
+    monkeypatch.setattr(systemd_scope, "_SYSTEMD_SCOPE_AVAILABLE", False)
 
 
 @pytest.fixture
@@ -112,9 +114,9 @@ def test_handoff_refuses_exited_foreign_or_non_child_callers(clean_queue):
             time.sleep(0.05)
         ids = [s.id for s in process_registry.unread_completions_owned_by(sid)]
         assert ids == [unread.id]
-        assert "UNREAD_RESULT" in _process_accounting_lines(
-            {"unread_completions": [{"session_id": unread.id, "command": "echo", "exit_code": 0,
-                                     "output_tail": unread.output_buffer}]})[0]
+        entry = {}
+        _ChildRun.account_background_processes(SimpleNamespace(child=_Child(parent), child_task_id=sid), entry)
+        assert "UNREAD_RESULT" in _process_accounting_lines(entry)[0]
 
         foreign = process_registry.spawn_local("sleep 30", task_id=other, owner_task_id=other)
         assert "error" in json.loads(_handle_process(
@@ -143,7 +145,7 @@ async def test_child_spawn_gateway_handoff_and_unread_accounting(tmp_path, monke
     from pathlib import Path
     from unittest.mock import AsyncMock
 
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     import gateway.run as gateway_run
     from agent.delegation_context import delegated_child_context
     from gateway.config import GatewayConfig, Platform
@@ -151,7 +153,7 @@ async def test_child_spawn_gateway_handoff_and_unread_accounting(tmp_path, monke
     from gateway.session import SessionSource
     from gateway.session_context import set_session_vars, clear_session_vars
     from hermes_state import SessionDB, AsyncSessionDB
-    from tools.delegate_tool_child_run import _ChildRun
+    from agent.subagents.child_run import _ChildRun
     from tools.terminal_tool_background import spawn_background_process
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
