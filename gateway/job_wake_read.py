@@ -48,9 +48,20 @@ def job_result_meta(params: dict, text: str) -> dict:
                            "pr_wait": pr if _PR_REF.fullmatch(pr) else ""}}
 
 
-def _squash(text: Any) -> str:
-    """Letters and digits only: a tool result is JSON-escaped, the job's last line is not."""
-    return re.sub(r"[^a-z0-9]+", "", re.sub(r"\\+(?:u[0-9a-f]{4}|[nrt])", " ", str(text or "").lower()))
+def _shows(content: Any, last: str) -> bool:
+    """A line of the tool result ends with the job's whole last line: ``passed: 100`` or ``passed: 10, 3 failed`` is
+    not ``passed: 10`` (Prism 9ff50b754b4a). A prefix (a line number, ``last:``) is fine."""
+    try:
+        todo = [json.loads(content)]
+    except (TypeError, ValueError):
+        todo = [content]
+    while todo:
+        v = todo.pop()
+        if isinstance(v, (dict, list)):
+            todo.extend(v.values() if isinstance(v, dict) else v)
+        elif isinstance(v, str) and any(f" {' '.join(ln.split())}".endswith(f" {last}") for ln in v.splitlines()):
+            return True
+    return False
 
 
 def _job_handled(job: dict, session_id: str) -> Optional[str]:
@@ -62,8 +73,8 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
     from hermes_state import _default_db_path
     from hermes_state_holders import read_only_db_uri
 
-    last = _squash(job["last"])
-    last = last[:60] if len(last) >= JOB_LAST_MIN else ""
+    last = " ".join(job["last"].split())
+    last = last if len(last) >= JOB_LAST_MIN else ""
     merged = re.compile(r"(?:^|\n|\\n|\")MERGED %s [0-9a-f]{7,40}\b" % re.escape(job["pr_wait"])) if job["pr_wait"] else None
     if not last and merged is None:
         return None
@@ -83,7 +94,7 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
                         calls.add(cid)
                     if merged is not None and _LAND_CALL.search(asked):
                         lands.add(cid)
-            elif last and call_id and call_id in calls and last in _squash(content):
+            elif last and call_id and call_id in calls and _shows(content, last):
                 return READ_BY_SESSION
             elif merged is not None and call_id in lands and merged.search(str(content or "")):
                 return PR_MERGED_BY_SESSION

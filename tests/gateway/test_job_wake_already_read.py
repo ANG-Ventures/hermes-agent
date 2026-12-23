@@ -60,7 +60,7 @@ READ = f"tail -n 5 ~/.hermes/var/detached/{NAME}/log"
 def test_result_read_after_the_job_ended_is_dropped_and_logged(rig):
     store, sid = rig  # noqa: F811
     event = _wake(store)
-    _tool(store, sid, READ, f"line\n{LAST}\n", ENDED + 30)
+    _tool(store, sid, READ, f"line\nlast: {LAST}\n", ENDED + 30)
     # the real admitted-turn entry stops before any session or model setup
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.session_store = store
@@ -74,6 +74,8 @@ def test_result_read_after_the_job_ended_is_dropped_and_logged(rig):
 @pytest.mark.parametrize("command, output, at", [
     (READ, f"{LAST}", ENDED - 5),                       # read while it was still running
     (READ, "still waiting", ENDED + 30),                # read, but not the result
+    (READ, f"{LAST}7", ENDED + 30),                     # a longer number: Prism 9ff50b754b4a, round 2
+    (READ, f"{LAST}, 3 failed", ENDED + 30),            # the line goes on
     ("uptime", f"{LAST}", ENDED + 30),                  # the same words from something else
     (READ.replace(NAME, NAME + "-b"), LAST, ENDED + 30),  # another job whose name starts the same
 ])
