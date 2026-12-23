@@ -1013,13 +1013,17 @@ class GatewayModelCommandsMixin:
                                   config_path=(profile_home or _hermes_home) / "config.yaml",
                                   persist_global=False)
         ctx.read_config()
-        channel = None
+        # The channel's full route, exactly as the typed handler reads it (endpoint and key included).
+        from gateway.session_info_route import channel_override_route
         with contextlib.suppress(Exception):
-            channel = self._channel_override_for(source)
-        if channel is not None:
-            if channel.provider and channel.provider != ctx.current_provider:
-                ctx.current_provider, ctx.current_base_url = channel.provider, ""
-            ctx.current_model = channel.model or ctx.current_model
+            ch_model, ch_route, ch_forced = channel_override_route(
+                self._serving_channel_config(source) if source is not None else None, source)
+            ctx.current_model = ch_model or ctx.current_model
+            if ch_route:
+                ctx.current_provider = ch_route["provider"]
+                ctx.current_base_url, ctx.current_api_key = ch_route.get("base_url") or "", ch_route.get("api_key") or ""
+            elif ch_forced and ch_forced != ctx.current_provider:
+                ctx.current_provider, ctx.current_base_url = ch_forced, ""
         ctx.apply_override(self._session_model_overrides.get(session_key, {}))
         live = None
         with contextlib.suppress(Exception):
