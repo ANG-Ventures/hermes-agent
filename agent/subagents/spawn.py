@@ -2963,9 +2963,9 @@ def _run_single_child(
                 if subagent_worktree.local_backend_active():
                     _parent_cwd = None
                     try:
-                        from tools.terminal_tool import get_session_cwd as _gsc
+                        from tools.terminal_tool import tool_session_cwd
 
-                        _parent_cwd = _gsc(parent_task_id)
+                        _parent_cwd = tool_session_cwd(parent_task_id)  # a chat's ``cd`` is recorded under its chat key
                     except Exception:
                         pass
                     _worktree_info = subagent_worktree.create_subagent_worktree(
