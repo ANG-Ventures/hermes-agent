@@ -57,6 +57,23 @@ def test_cap_edits_apply_without_a_restart_and_a_bad_read_keeps_them(tmp_path, m
     assert settings.max_in_progress == 1
 
 
+def test_a_per_profile_mapping_is_re_read_live_and_a_bad_entry_keeps_it(tmp_path, monkeypatch):
+    """Fork: ``max_in_progress_per_profile`` may be ``{default: N, <profile>: M}``; the re-read keeps that form."""
+    mapping = "kanban:\n  max_in_progress_per_profile:\n    default: 2\n    coder: {}\n"
+    cfg_path = _home(tmp_path, monkeypatch, mapping.format(4))
+    settings = kwd._resolve_dispatcher_settings(load_config().get("kanban", {}), kb)
+    dispatcher = kwd._KanbanDispatcher(MagicMock(), settings)
+
+    _write(cfg_path, mapping.format(7))
+    dispatcher.refresh_caps(load_config)
+    assert settings.max_in_progress_per_profile == {"default": 2, "coder": 7}
+
+    for untrusted in ("many", ""):
+        _write(cfg_path, mapping.format(untrusted))
+        dispatcher.refresh_caps(load_config)
+        assert settings.max_in_progress_per_profile == {"default": 2, "coder": 7}, untrusted
+
+
 def test_a_paused_board_stays_paused_through_a_half_saved_or_typod_config(tmp_path, monkeypatch):
     """An editor mid-save leaves an empty or cut-off file; the loader's defaults must not lift a pause."""
     paused = "kanban:\n  max_spawn: 0\n  max_in_progress: 1\n  max_in_progress_per_profile: 1\n"
