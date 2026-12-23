@@ -90,6 +90,11 @@
    "change": "lane 43: keep action \"use\" (set_browser_use_mode) and the `browser_use` field of the reply (base lines 1293 to 1297). If upstream moved the method to tui_gateway/methods_browser.py, put it there. Test: tests/tui_gateway/test_tui_gateway_server_browser_manage.py::test_browser_manage_use_swaps_the_profiles_browser_tools_for_new_agents."
   },
   {
+   "file": "tools/registry.py",
+   "where": "_TOOL_MODULES",
+   "change": "lane 45, REQUIRED (R1, R3-7): add \"tools.browser_tool\" (after tools.browser_dialog_tool). Upstream replaced the folder scan with this fixed list, so without the line none of the fork's built-in browser_* tools is registered, with no error. Measured: with the line all of them register. Four other fork modules are missing the same way: tools.mem0_remember_tool, tools.mixture_of_agents_tool, tools.session_model_tool, tools.skill_search."
+  },
+  {
    "file": "tools/toolsets.py",
    "where": "browser toolset and _HERMES_CORE_TOOLS",
    "change": "lane 45: list the fork browser_* and browser_vault_* names. Tests: tests/tools/test_builtin_browser_offered_by_default.py (2 red without it), tests/tools/test_browser_vault.py::test_every_vault_tool_is_in_the_browser_toolset."

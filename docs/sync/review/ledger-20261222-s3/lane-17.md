@@ -43,6 +43,7 @@ All 14 rows carried to the place the manifest names. CDPSupervisor.__init__ (no 
 - FOLLOWUP: cli.py (startup notices): lane 10: keep the call of tools.browser_use_cli.default_downgrade_notice (base cli.py:1077). In the scaffold (upstream's side) nothing calls it.
 - FOLLOWUP: hermes_cli/cli_commands_mixin.py (/browser use [off] and the browser status line): lane 10: keep set_browser_use_mode (base line 255) and the is_browser_use_cli_mode probe (base line 378).
 - FOLLOWUP: tui_gateway/methods_tools.py (browser.manage): lane 43: keep action "use" (set_browser_use_mode) and the `browser_use` field of the reply (base lines 1293 to 1297). If upstream moved the method to tui_gateway/methods_browser.py, put it there. Test: tests/tui_gateway/test_tui_gateway_server_browser_manage.py::test_browser_manage_use_swaps_the_profiles_browser_tools_for_new_agents.
+- FOLLOWUP: tools/registry.py (_TOOL_MODULES): lane 45, REQUIRED (R1, R3-7): add "tools.browser_tool" (after tools.browser_dialog_tool). Upstream replaced the folder scan with this fixed list, so without the line none of the fork's built-in browser_* tools is registered, with no error. Measured: with the line all of them register. Four other fork modules are missing the same way: tools.mem0_remember_tool, tools.mixture_of_agents_tool, tools.session_model_tool, tools.skill_search.
 - FOLLOWUP: tools/toolsets.py (browser toolset and _HERMES_CORE_TOOLS): lane 45: list the fork browser_* and browser_vault_* names. Tests: tests/tools/test_builtin_browser_offered_by_default.py (2 red without it), tests/tools/test_browser_vault.py::test_every_vault_tool_is_in_the_browser_toolset.
 - FOLLOWUP: hermes_cli/config_defaults.py (DEFAULT_CONFIG["browser"]): lane 03: keep snapshot_threshold. Test: tests/tools/test_browser_snapshot_threshold.py::test_default_matches_browser_config.
 - FOLLOWUP: tests/tools/test_browser_lease.py (imports): lane 37 (same for test_browser_lease_screenless.py, test_browser_lease_socket_dir.py, test_bot_desktop_private_root.py, tests/bots/desktop/test_bot_desktop_placement.py): tools.bot_desktop -> bots.desktop, tools.environments.{ssh,docker,streams} -> terminal_backends.{ssh,docker,streams}. I ran them with exactly that edit: all green.
@@ -216,7 +217,7 @@ Run in the staged merge on msa2-3 with scaffold.sh 17, one file at a time throug
 | tests/tools/test_builtin_browser_hybrid_routing.py | 9 passed in 1.10s |  |
 | tests/tools/test_builtin_browser_lightpanda.py | 38 passed in 1.86s |  |
 | tests/tools/test_builtin_browser_lightpanda_serve.py | 26 passed, 1 skipped in 1.52s |  |
-| tests/tools/test_builtin_browser_offered_by_default.py | 2 failed, 1 passed in 2.96s | lane 45 toolsets |
+| tests/tools/test_builtin_browser_offered_by_default.py | 2 failed, 1 passed in 2.82s | lane 45: tools/toolsets.py; the run has the tools/registry.py line of the FOLLOWUP |
 | tests/tools/test_builtin_browser_open_timeout.py | 10 passed in 1.18s |  |
 | tests/tools/test_builtin_browser_orphan_reaper.py | 20 passed in 1.16s |  |
 | tests/tools/test_builtin_browser_secret_exfil.py | 9 passed in 1.15s |  |
@@ -226,7 +227,7 @@ Run in the staged merge on msa2-3 with scaffold.sh 17, one file at a time throug
 | tests/tools/test_builtin_browser_use_session_expiry.py | 3 passed in 1.00s |  |
 | tests/tools/test_builtin_browser_windows_headless.py | 3 passed, 1 skipped in 0.92s |  |
 | tests/tools/test_managed_browserbase_and_modal.py | 3 passed in 0.95s |  |
-| tests/tools/test_rail_preflight.py | 14 failed, 25 passed in 3.23s | lanes 16 and 21; mine were stale imports, repointed here |
+| tests/tools/test_rail_preflight.py | 12 failed, 27 passed in 2.58s | lanes 16 and 21 (computer_use, kanban_db names) and turn code; stale imports repointed here; the run has the tools/registry.py line of the FOLLOWUP |
 | tests/tools/test_web_extract_budget.py | 8 failed, 16 errors in 1.25s | lane 34: gateway.session_context.resolve_current_session_id |
 | tests/tools/test_web_search_budget.py | 1 failed, 7 errors in 1.00s | lane 34: gateway.session_context.resolve_current_session_id |
 | tests/tui_gateway/test_tui_gateway_server_browser_manage.py | 1 failed, 20 passed in 2.29s | lane 43, see FOLLOWUP |
