@@ -22,6 +22,13 @@ def tmp_cron_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture
+def json_mode(monkeypatch):
+    """A run rewrites jobs.json only in json mode: with the fork's runtime store it writes the job's row.
+    An existing store is scrubbed once at rollout (operator decision, slice 3 ledger 19:5)."""
+    monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+
+
 def _jobs_json(tmp_path) -> str:
     return (tmp_path / "cron" / "jobs.json").read_text(encoding="utf-8")
 
@@ -37,7 +44,7 @@ def test_failed_run_error_is_redacted_in_jobs_json(tmp_cron_dir):
     assert _KEY not in _jobs_json(tmp_cron_dir)
 
 
-def test_success_scrubs_preupgrade_sticky_failure(tmp_cron_dir):
+def test_success_scrubs_preupgrade_sticky_failure(json_mode, tmp_cron_dir):
     """A successful run rewrites jobs.json but retains the previous failure (#118354)."""
     from cron.jobs import save_jobs
 
@@ -58,7 +65,7 @@ def test_success_scrubs_preupgrade_sticky_failure(tmp_cron_dir):
     {"success": False, "status": "cancelled"},
     {"success": False, "error": "boom"},
 ], ids=["cancelled", "failed"])
-def test_any_outcome_scrubs_preupgrade_sticky_stamps(tmp_cron_dir, outcome):
+def test_any_outcome_scrubs_preupgrade_sticky_stamps(json_mode, tmp_cron_dir, outcome):
     """Cancelled and failed runs also rewrite jobs.json and keep a stamp they don't replace."""
     from cron.jobs import save_jobs
 
@@ -75,7 +82,7 @@ def test_any_outcome_scrubs_preupgrade_sticky_stamps(tmp_cron_dir, outcome):
     assert "Key limit exceeded" in stored["last_fire_error"]["detail"]
 
 
-def test_run_scrubs_preupgrade_stamps_on_other_job(tmp_cron_dir):
+def test_run_scrubs_preupgrade_stamps_on_other_job(json_mode, tmp_cron_dir):
     """A run of job A also rewrites job B, even when B is paused and never runs."""
     from cron.jobs import save_jobs
 

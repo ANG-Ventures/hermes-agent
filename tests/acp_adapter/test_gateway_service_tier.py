@@ -11,6 +11,10 @@ from tests.acp_adapter.test_gateway_session_metadata import _updates
 from tests.waiting import async_wait_until
 
 
+# The fork asks the route, not the model alone (resolve_fast_mode_capability): name the whole route.
+ROUTE = {'provider': 'openai', 'base_url': 'https://api.openai.com/v1'}
+
+
 def _tier(result):
     options = {option['id']: option for option in result['configOptions']}
     assert 'service_tier' in options, options
@@ -77,7 +81,7 @@ async def test_older_owner_keeps_existing_pickers_without_a_service_tier_read():
 
     owner = AsyncMock()
     owner.rpc.side_effect = GatewayRPCError('invalid_params')
-    info = {'model': 'gpt-6.1-sol', 'reasoning_effort': 'high'}
+    info = {'model': 'gpt-5.4', **ROUTE, 'reasoning_effort': 'high'}
     options = await session_config_options(owner, 'session', None, info, 'default')
     assert {option.id for option in options} == {'edit_approval_policy', 'reasoning_effort'}
     owner.rpc.side_effect = GatewayRPCError('permission_denied')
@@ -91,7 +95,7 @@ async def test_an_existing_unavailable_tier_is_not_silently_displayed_as_normal(
 
     owner = AsyncMock()
     owner.rpc.return_value = {'value': 'ultrafast', 'options': ['normal', 'fast']}
-    options = await session_config_options(owner, 'session', None, {'model': 'gpt-6.1-sol'}, 'default')
+    options = await session_config_options(owner, 'session', None, {'model': 'gpt-5.4', **ROUTE}, 'default')
     tier = next(option for option in options if option.id == 'service_tier')
     assert tier.current_value == 'ultrafast'
     assert next(row.name for row in tier.options if row.value == 'ultrafast') == 'Ultrafast (unavailable on this route)'
@@ -103,11 +107,11 @@ async def test_reconnect_projects_speed_using_the_connection_being_attached(monk
     agent = GatewayACPAgent()
     agent._conn = AsyncMock()
     agent._snapshots['session'] = {}
-    agent._configs['session'] = {'model': 'gpt-6.1-sol', 'mode': 'default', 'service_tier': ''}
+    agent._configs['session'] = {'model': 'gpt-5.4', **ROUTE, 'mode': 'default', 'service_tier': ''}
 
     async def rpc(method, **params):
         if method == 'session.resume':
-            return {'info': {'model': 'gpt-6.1-sol', 'service_tier': 'ultrafast'}}
+            return {'info': {'model': 'gpt-5.4', **ROUTE, 'service_tier': 'ultrafast'}}
         if method == 'config.get':
             return {'value': 'ultrafast', 'options': ['normal', 'fast', 'ultrafast']}
         return {}

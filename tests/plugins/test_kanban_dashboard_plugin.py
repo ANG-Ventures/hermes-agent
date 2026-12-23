@@ -582,7 +582,7 @@ def _client_with_session(session):
         return await call_next(request)
 
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
-    return TestClient(app)
+    return naming_board(TestClient(app))
 
 
 @pytest.fixture

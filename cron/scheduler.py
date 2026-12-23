@@ -44,6 +44,8 @@ from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
+from cron.scheduler_failure_copy import (
+    cron_output_dir_display, runner_failure_line, script_display, without_captured_output)
 from cron.script_findings import failure_key, findings_in_lines
 from agent.inactivity_watch import (
     POLL_INTERVAL_SECONDS,
@@ -350,28 +352,19 @@ def _repeated_script_error_page(job: dict, error: str | None) -> str | None:
         return ""
     job_id = job.get("id") or "<job_id>"
     job_name = job.get("name") or job_id
-    cause = str(error).strip()
-    if len(cause) > 1500:
-        cause = cause[:1500] + " …"
-    lower = cause.lower()
+    lower = str(error).strip().lower()
     hint = next(
         (h for needle, h in _REPEATED_ERROR_FIX_HINTS if needle in lower),
         "Fix the script, then verify with `hermes cron run {job_id}`; or "
         "pause it with `hermes cron pause {job_id}`.",
     ).format(job_id=job_id)
-    # House page shape (t_4bcf8c20): subject, one cause line, one fix line;
-    # the full cause and the alert-once note are folded.
-    page = _script_exit_page(job_name, str(error))
-    cause_line = page.splitlines()[1] if page and len(page.splitlines()) > 1 else re.sub(
-        r"\s+", " ", cause)[:300]
-    folded = re.sub(r"\s+", " ", cause)
-    if len(folded) > 600:
-        folded = folded[:599].rstrip() + "…"
+    # House page shape (t_4bcf8c20): subject, one cause line, one fix line, where the output is.
+    # The cause never quotes the script's output (t_03e5947d).
     return (
         f"🚨 **{job_name}** · stuck: same error {streak} runs in a row\n"
-        f"Cause: {cause_line}\n"
+        f"Cause: {_script_failure_cause(job, str(error))}\n"
         f"Fix: {hint}\n"
-        f"-# job {job_id} · error: {folded}\n"
+        f"-# job {job_id} · log: {cron_output_dir_display(job_id)} (`hermes cron runs {job_id}`)\n"
         + _STUCK_PAGE_TAIL
     )
 
@@ -398,9 +391,10 @@ _PAGE_LINE_MAX = 300
 _LEAD_GLYPHS_RE = re.compile(r"^(?:[\u2600-\u27bf\U0001f300-\U0001faff]\ufe0f?\s*)+")
 
 
-def _script_exit_page(job_name: str, error: str) -> str:
-    """House page for a no_agent script's nonzero exit, or "" when ERROR is not
-    the script runner's ``Script exited with code N`` contract."""
+def _script_exit_routing_text(job_name: str, error: str) -> str:
+    """The job name plus the script's own cause and ask lines, or "" when ERROR is not the runner's
+    ``Script exited with code N`` contract. For the host-down gate only, which routes a page by the
+    hosts it names: it is captured output, so it must never be sent."""
     m = _SCRIPT_EXIT_RE.match(error or "")
     if not m:
         return ""
@@ -442,17 +436,40 @@ def _script_exit_page(job_name: str, error: str) -> str:
     # with findings, the script's own ask may sit above or below the block
     rest = (out_lines + err_lines) if found else (out_lines + err_lines)[took:]
     ai = next((i for i, x in enumerate(rest) if _ASK_LINE_RE.match(x)), None)
-    used = 0
     if ai is not None:
-        ask, used = rest[ai], 1
+        ask = rest[ai]
         # a wrapped ask ("Fix (apx lane, one box):" / "... re-verify with") continues on its next line
         if not re.search(r"[.!?)`]$", ask) and ai + 1 < len(rest):
-            ask, used = f"{ask} {rest[ai + 1]}", 2
+            ask = f"{ask} {rest[ai + 1]}"
         lines.append(clip(ask.replace("**", "")))
-    extra = len(out_lines) + len(err_lines) - took - used
-    if extra > 0:
-        lines.append(f"-# +{extra} more output line(s) saved in the cron output")
     return "\n".join(lines)
+
+
+# Transient job key: the text the host-down gate reads in place of the page (which quotes no output).
+_HOST_GATE_TEXT_KEY = "_host_gate_text"
+
+
+def _script_failure_cause(job: dict, error: str) -> str:
+    """One line naming what failed in a no_agent script run, never a line the script printed: a
+    credential in a command line reached chat that way (upstream 6b6db4ae759, #78503)."""
+    m = _SCRIPT_EXIT_RE.match(error)
+    if m:
+        return f"{script_display(job.get('script'))} exited with code {m.group(1)}"
+    return runner_failure_line(error)
+
+
+def _script_exit_page(job: dict, error: str) -> str:
+    """House page for a no_agent script's nonzero exit, or "" when ERROR is not
+    the script runner's ``Script exited with code N`` contract."""
+    m = _SCRIPT_EXIT_RE.match(error or "")
+    if not m:
+        return ""
+    job_id = job.get("id") or job.get("name") or "<job_id>"
+    return (
+        f"⚠️ **{job.get('name') or job_id}** · rc={m.group(1)}\n"
+        f"{_script_failure_cause(job, error)}. Its output is not quoted here because it can hold credentials.\n"
+        f"Log: {cron_output_dir_display(job_id)} (`hermes cron runs {job_id}`)"
+    )
 
 
 def _findings_deliver_job(job: dict, error: Optional[str]) -> dict:
@@ -460,12 +477,15 @@ def _findings_deliver_job(job: dict, error: Optional[str]) -> dict:
     ``cron.findings_deliver_map`` ({job deliver target: findings target}), e.g.
     #alerts -> #logs: house exit contract (scripts/lib/cron_exit_contract.py in
     hermes-home) -- exit 1 = findings delivered, exit >= 2 = monitor blind and
-    still pages the job's own target. Unset map (default) = unchanged routing."""
+    still pages the job's own target. Unset map (default) = unchanged routing.
+    Also leaves the host-down gate its text on JOB: the page itself quotes no output."""
     try:
         if not job.get("no_agent"):
             return job
         text = str(error or "")
         m = _SCRIPT_EXIT_RE.match(text)
+        if m:
+            job[_HOST_GATE_TEXT_KEY] = _script_exit_routing_text(str(job.get("name") or job.get("id") or ""), text)
         if not m or m.group(1) != "1":
             return job
         # the stdout section must hold a report: stop at the next section marker so an
@@ -579,13 +599,15 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     job_name = job.get("name") or job.get("id") or "cron job"
     job_id = job.get("id") or job_name
     text = (error or "unknown error").strip()
+    if job.get("no_agent") and not _SCRIPT_EXIT_RE.match(text):
+        text = without_captured_output(text)
     lower = text.lower()
 
     # Script/monitor runner shapes precede provider classification: the job never reached a model,
     # and their captured output stays out of chat (#78503, #82460, #99988, #156227).
     # Fork (t_4bcf8c20), ahead of that: a no_agent script IS the job, so its nonzero exit renders the
-    # house page (subject = job + rc, cause = first stdout line, ask = the script's own next action).
-    if job.get("no_agent") and (page := _script_exit_page(job_name, text)):
+    # house page (subject = job + rc, then the script and where its output is saved).
+    if job.get("no_agent") and (page := _script_exit_page(job, text)):
         return page
     if (notice := source_failure_notice(job_name, job_id, text)) is not None:
         return notice
@@ -2167,17 +2189,18 @@ def _apply_host_down_gate(job: dict, content: str, targets: list[dict],
         if not armed:
             return content, targets
         producers = _host_down_producers(job)
+        about = job.get(_HOST_GATE_TEXT_KEY) or content or ""
         # The owner deadman's own DOWN/recovery notes are exempt -- for the
         # host it owns only. A note that names only OTHER down hosts is gated.
         owned = {h for h, a in armed.items() if a["owner"] in producers}
         if owned:
             others = set(armed) - owned
-            named = _host_down_named(content or "", cfg)
+            named = _host_down_named(about, cfg)
             if not others or not named or named - others:
                 return content, targets
             hosts = sorted(named)
         else:
-            hosts = _host_down_decision(content or "", cfg, armed, producers)
+            hosts = _host_down_decision(about, cfg, armed, producers)
         if not hosts:
             return content, targets
         first = armed[hosts[0]]

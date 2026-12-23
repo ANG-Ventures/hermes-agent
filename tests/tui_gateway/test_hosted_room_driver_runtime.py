@@ -441,6 +441,30 @@ def _wait_for(predicate, *, timeout: float = 10.0) -> None:
     raise AssertionError("condition was not reached before timeout")
 
 
+def test_idle_poll_keeps_the_shared_stores_wal_files(store):
+    """The worker's WAL anchor on the shared store, whose every call opens and closes its own connection
+    (the profile store's handle stays open, so its case below holds without the anchor). Red without it:
+    the last close unlinks -wal, and no poll finds the file."""
+    hosted_rooms.list_rooms(store, placement="shared")  # creates the store: the anchor needs a file to open
+    wal = Path(f"{hosted_rooms.default_db_path(store.scope.profile_dir)}-wal")
+    seen: list[int | None] = []
+
+    def rooms():
+        hosted_rooms.list_rooms(store, placement="shared")
+        seen.append(wal.stat().st_ino if wal.exists() else None)
+        return ()
+
+    runtime = HostedRoomRuntime(
+        store=store, placement="shared", rooms=rooms, rpc=FakeSessionRPC(), turn_lock=RecordingTurnLocks(),
+        poll_interval_seconds=0.01)
+    runtime.start()
+    try:
+        _wait_for(lambda: len(seen) >= 6)
+    finally:
+        assert runtime.stop(timeout=5.0)
+    assert None not in seen and len(set(seen)) == 1, seen
+
+
 def test_idle_poll_does_not_recreate_the_wal_files(db: Path, store):
     """t_dd40e9f2: each idle poll opened and closed its own connection, and the last
     close of a WAL store unlinks -wal/-shm, so every 5 s tick created and deleted both

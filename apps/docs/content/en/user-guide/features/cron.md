@@ -599,9 +599,9 @@ cron:
 ```
 
 A script-only (`no_agent`) job that exits nonzero is reported as a short page:
-the job name and exit code, the script's first stdout line, and its own
-`fix:`/`next:` line if it printed one. The rest of the output stays in the
-saved cron output. By the exit contract, exit 1 with a printed report means
+the job name, the script, its exit code and where the output is saved. The
+output itself is never quoted in chat, because a script can print a credential
+from its own command line. By the exit contract, exit 1 with a printed report means
 "findings delivered" and exit 2 or higher means the monitor itself is broken.
 To send findings somewhere quieter than the job's own target, map the target:
 

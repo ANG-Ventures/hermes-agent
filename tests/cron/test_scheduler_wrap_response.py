@@ -35,15 +35,16 @@ def test_per_job_wrap_response_false_overrides_global_true():
     sent = _deliver({"name": "morning-briefing", "wrap_response": False}, "Good morning.", True)
 
     assert sent == "Good morning."
-    assert "Cronjob Response" not in sent
+    assert "-# cron " not in sent
 
 
 def test_per_job_wrap_response_true_overrides_global_false():
     """A per-job wrap_response=True forces wrapping even when the global config disables it."""
     sent = _deliver({"name": "noisy-job", "wrap_response": True}, "Output.", False)
 
-    assert "Cronjob Response: noisy-job" in sent
-    assert "To stop or manage this job" in sent
+    # The fork's house wrapper (t_cb147820): the output leads and one footer line names the job.
+    assert sent.splitlines()[0] == "Output."
+    assert sent.splitlines()[-1] == '-# cron noisy-job · job test-job · reply "stop reminder noisy-job" to manage'
 
 
 def test_delivery_skips_wrapping_when_config_disabled():
@@ -51,5 +52,5 @@ def test_delivery_skips_wrapping_when_config_disabled():
     sent = _deliver({"name": "daily-report"}, "Clean output only.", False)
 
     assert sent == "Clean output only."
-    assert "Cronjob Response" not in sent
+    assert "-# cron " not in sent
     assert "The agent cannot see" not in sent

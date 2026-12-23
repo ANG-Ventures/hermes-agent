@@ -20,7 +20,7 @@ def _slow_video(release: asyncio.Event, user_id: int = 1):
     file_obj = _make_file_obj(b"clip")
     file_obj.file_path = "videos/clip.mp4"
 
-    async def download():
+    async def download(**_timeouts):  # the fork bounds each fetch (FETCH_TIMEOUTS)
         await release.wait()
         return bytearray(b"clip")
     file_obj.download_as_bytearray = AsyncMock(side_effect=download)
