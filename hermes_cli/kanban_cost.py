@@ -1,0 +1,213 @@
+"""``hermes kanban cost <card>``: what a card cost, from the Blackbox records. Read-only.
+
+A run's turns are found two ways: ``turns.chat_id`` = the card id, and the run's worker session id as the
+``turn_id`` prefix (a killed or reclaimed run can leave calls with no turn row, or a row with no chat id).
+Dollars are priced per ``turn_api_calls`` row, because ``turns.model`` holds only a turn's last model. A turn
+with no call rows falls back to its stored row. Every database is opened ``mode=ro``.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+from hermes_constants import get_default_hermes_root
+
+HEADER = "Dollars are list price (notional) and exclude operator chat time."
+_SLACK_S = 10
+_TOKENS = ("input_tokens", "output_tokens", "cache_read", "cache_write")
+
+
+def _ro(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _stores(root: Path) -> dict[str, Path]:
+    """profile name -> that profile's home."""
+    homes = {"default": root}
+    homes.update({p.name: p for p in sorted((root / "profiles").glob("*")) if p.is_dir()})
+    return homes
+
+
+def _bucket() -> dict:
+    return {**dict.fromkeys(_TOKENS, 0), "usd": 0.0, "priced": 0, "unpriced": 0, "from_row": 0, "records": 0}
+
+
+def _add(into: dict, row: dict, usd: float | None) -> None:
+    for key in _TOKENS:
+        into[key] += row.get(key) or 0
+    into["records"] += 1
+    if usd is None:
+        into["unpriced"] += 1
+    else:
+        into["usd"] += usd
+        into["priced"] += 1
+
+
+def _price_call(call: dict) -> float | None:
+    from plugins.blackbox.cost import compute_turn_cost
+    from plugins.blackbox.store import _ledger_call
+
+    item = _ledger_call(*(call.get(k) for k in (*_TOKENS, "reasoning", "provider", "model")))
+    if call.get("ts"):
+        item["priced_at"] = datetime.fromtimestamp(call["ts"], timezone.utc)
+    if call.get("corrected_prompt_tokens") is not None:
+        item["tier_prompt_tokens"] = call["corrected_prompt_tokens"]
+        item["tier_requests"] = call.get("upstream_requests")
+    usd, status, _ = compute_turn_cost(item["model"], item["provider"], None, [item])
+    return None if status == "unknown" else usd
+
+
+def _session_ids(home: Path, card: str, start: float, end: float) -> set[str]:
+    """Sessions started inside the run window whose first user message is this card's kickoff."""
+    path = home / "state.db"
+    if not path.is_file() or not path.stat().st_size:
+        return set()
+    kickoff = re.compile(rf"\s*work kanban task {re.escape(card)}(?![0-9A-Za-z_])")
+    found = set()
+    with closing(_ro(path)) as conn:
+        for row in conn.execute("SELECT id FROM sessions WHERE started_at BETWEEN ? AND ?", (start, end)):
+            first = conn.execute(
+                "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            if first and kickoff.match(str(first["content"] or "")):
+                found.add(row["id"])
+    return found
+
+
+def _read_runs(conn: sqlite3.Connection, card: str, now: float) -> list[dict]:
+    runs = [dict(r) for r in conn.execute(
+        "SELECT id, profile, outcome, started_at, ended_at, metadata FROM task_runs "
+        "WHERE task_id = ? ORDER BY started_at, id", (card,))]
+    spawned = {r[0] for r in conn.execute(
+        "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'spawned'", (card,))}
+    for run in runs:
+        run["spawned"] = run["id"] in spawned
+        try:
+            meta = json.loads(run.pop("metadata") or "{}")
+        except ValueError:
+            meta = {}
+        run["session_id"] = meta.get("worker_session_id") if isinstance(meta, dict) else None
+    workers = [r for r in runs if r["spawned"]]
+    for i, run in enumerate(workers):
+        nxt = workers[i + 1]["started_at"] if i + 1 < len(workers) else now
+        run["window"] = (run["started_at"] - _SLACK_S, (run["ended_at"] or nxt) + _SLACK_S)
+    return workers
+
+
+def card_cost(card: str, conn: sqlite3.Connection, root: Path | None = None, now: float | None = None) -> dict:
+    """``{"runs": [run + bucket], "outside": bucket, "unreadable": [str]}`` for ``card``."""
+    root = root or get_default_hermes_root()
+    runs = _read_runs(conn, card, now or time.time())
+    for run in runs:
+        run["cost"] = _bucket()
+    outside, unreadable, seen = _bucket(), [], set()
+    if not runs:
+        return {"runs": runs, "outside": outside, "unreadable": unreadable}
+    since = min(r["window"][0] for r in runs)
+    homes = _stores(root)
+
+    sessions: dict[str, dict[str, dict]] = {}  # profile -> session id -> run
+    for run in runs:
+        profile = run["profile"] or "default"
+        home = homes.get(profile)
+        if home is None:
+            continue
+        ids = {run["session_id"]} if run["session_id"] else set()
+        try:
+            ids |= _session_ids(home, card, *run["window"])
+        except sqlite3.Error as exc:
+            unreadable.append(f"{home / 'state.db'}: {exc}")
+        for sid in ids:
+            sessions.setdefault(profile, {}).setdefault(sid, run)
+
+    for profile, home in homes.items():
+        path = home / "blackbox" / "turns.db"
+        if not path.is_file():
+            continue
+        try:
+            with closing(_ro(path)) as db:
+                turns: dict[str, dict | None] = {}  # turn_id -> run named by its session
+                for sid, run in sessions.get(profile, {}).items():
+                    for table in ("turns", "turn_api_calls"):
+                        for r in db.execute(
+                            f"SELECT DISTINCT turn_id FROM {table} WHERE turn_id >= ? AND turn_id < ?",
+                            (sid + ":", sid + ";"),
+                        ):
+                            turns[r["turn_id"]] = run
+                for r in db.execute(
+                    "SELECT turn_id FROM turns WHERE ts_start >= ? AND chat_id = ?", (since, card)):
+                    turns.setdefault(r["turn_id"], None)
+                for turn_id, run in turns.items():
+                    if turn_id not in seen:
+                        seen.add(turn_id)
+                        _add_turn(db, turn_id, run, runs, outside)
+        except sqlite3.Error as exc:
+            unreadable.append(f"{path}: {exc}")
+    return {"runs": runs, "outside": outside, "unreadable": unreadable}
+
+
+def _add_turn(db: sqlite3.Connection, turn_id: str, run: dict | None, runs: list[dict], outside: dict) -> None:
+    row = db.execute("SELECT * FROM turns WHERE turn_id = ?", (turn_id,)).fetchone()
+    row = dict(row) if row else None
+    calls = [dict(c) for c in db.execute("SELECT * FROM turn_api_calls WHERE turn_id = ? ORDER BY seq", (turn_id,))]
+    # A composite (MoA) virtual row repeats the sum of its children: count the children only.
+    parents = {c["parent_call_id"] for c in calls if c.get("parent_call_id") is not None}
+    calls = [c for c in calls if c["seq"] not in parents]
+    if run is None:
+        ts = (row or {}).get("ts_start") or 0
+        run = next((r for r in reversed(runs) if r["window"][0] <= ts <= r["window"][1]), None)
+    into = run["cost"] if run else outside
+    for call in calls:
+        if any(call.get(k) is None or call.get(k) for k in _TOKENS):
+            _add(into, call, _price_call(call))
+    if not calls and row and any(row.get(k) for k in _TOKENS):
+        _add(into, row, row.get("cost_usd"))
+        into["from_row"] += 1
+
+
+def _money(bucket: dict) -> str:
+    return f"${bucket['usd']:.2f}" if bucket["priced"] else "unpriced"
+
+
+def _line(label: str, bucket: dict) -> str:
+    return (f"{label}  in {bucket['input_tokens']:,}  out {bucket['output_tokens']:,}  "
+            f"cache read {bucket['cache_read']:,}  cache write {bucket['cache_write']:,}  {_money(bucket)}")
+
+
+def render(card: str, report: dict) -> str:
+    runs, outside = report["runs"], report["outside"]
+    lines = [HEADER, f"card {card}"]
+    total, unmatched = _bucket(), 0
+    for run in runs:
+        label = f"run {run['id']}  {run['profile']}  {run['outcome'] or 'running'}"
+        if run["cost"]["records"]:
+            lines.append(_line(label, run["cost"]))
+        else:
+            unmatched += 1
+            lines.append(f"{label}  unmatched")
+    if outside["records"]:
+        lines.append(_line("outside any run window", outside))
+    for bucket in [r["cost"] for r in runs] + [outside]:
+        for key in total:
+            total[key] += bucket[key]
+    if not runs:
+        lines.append("no worker runs")
+    elif not total["records"]:
+        lines.append(f"total  unmatched ({unmatched}/{len(runs)} runs)")
+    else:
+        lines.append(_line(f"total  {len(runs) - unmatched}/{len(runs)} runs matched", total))
+    if total["records"] and (unmatched or total["unpriced"] or report["unreadable"]):
+        lines.append(f"total is a lower bound: {unmatched} unmatched run(s), {total['unpriced']} unpriced record(s)")
+    if total["from_row"]:
+        lines.append(f"{total['from_row']} turn(s) had no per-call rows: priced from the stored turn row")
+    lines += [f"unreadable: {item}" for item in report["unreadable"]]
+    return "\n".join(lines)

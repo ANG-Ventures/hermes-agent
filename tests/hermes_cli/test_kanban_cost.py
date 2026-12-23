@@ -1,0 +1,122 @@
+"""``hermes kanban cost``: matched, session-id-only, unmatched and mid-turn model change (t_85db6ad8)."""
+
+import sqlite3
+
+import pytest
+
+from plugins.blackbox import store
+from plugins.blackbox.cost import compute_turn_cost
+from hermes_cli import kanban_cost
+
+CARD = "t_0000cafe"
+SONNET, OPUS = "claude-sonnet-4-5", "claude-opus-4-5"
+
+
+def _usd(model, inp, out):
+    return compute_turn_cost(model, "anthropic", None, [
+        {"input_tokens": inp, "output_tokens": out, "provider": "anthropic", "model": model}])[0]
+
+
+@pytest.fixture
+def world(tmp_path):
+    """One card, one profile store, an empty state.db; returns helpers that add runs, turns and calls."""
+    board = sqlite3.connect(":memory:")
+    board.row_factory = sqlite3.Row
+    board.executescript(
+        "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id, profile, outcome, started_at, ended_at, metadata);"
+        "CREATE TABLE task_events (task_id, run_id, kind);")
+    home = tmp_path / "profiles" / "coder"
+    (home / "blackbox").mkdir(parents=True)
+    turns = sqlite3.connect(home / "blackbox" / "turns.db")
+    store._ensure_schema(turns)
+    state = sqlite3.connect(home / "state.db")
+    state.executescript("CREATE TABLE sessions (id, started_at); CREATE TABLE messages (id, session_id, role, content);")
+
+    class World:
+        def run(self, run_id, start, metadata=None, spawned=True):
+            board.execute("INSERT INTO task_runs VALUES (?,?,?,?,?,?,?)",
+                          (run_id, CARD, "coder", "completed", start, start + 100, metadata))
+            if spawned:
+                board.execute("INSERT INTO task_events VALUES (?,?,'spawned')", (CARD, run_id))
+
+        def session(self, sid, start, first):
+            state.execute("INSERT INTO sessions VALUES (?,?)", (sid, start))
+            state.execute("INSERT INTO messages VALUES (1,?,'user',?)", (sid, first))
+            state.commit()
+
+        def turn(self, turn_id, ts, chat_id, model=SONNET, cost=None):
+            turns.execute(
+                "INSERT INTO turns (turn_id, ts_start, chat_id, model, provider, input_tokens, output_tokens,"
+                " cache_read, cache_write, cost_usd) VALUES (?,?,?,?,'anthropic',1000,100,0,0,?)",
+                (turn_id, ts, chat_id, model, cost))
+            turns.commit()
+
+        def call(self, turn_id, seq, ts, model=SONNET, inp=1000, out=100, **extra):
+            row = {"turn_id": turn_id, "seq": seq, "ts": ts, "provider": "anthropic", "model": model,
+                   "input_tokens": inp, "output_tokens": out, "cache_read": 0, "cache_write": 0, **extra}
+            turns.execute(f"INSERT INTO turn_api_calls ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                          tuple(row.values()))
+            turns.commit()
+
+        def cost(self):
+            return kanban_cost.card_cost(CARD, board, root=tmp_path, now=10_000)
+
+    yield World()
+    board.close(), turns.close(), state.close()
+
+
+def test_matched_session_only_and_unmatched_runs(world):
+    world.run(1, 1000)
+    world.turn("s1:a:1", 1001, CARD)
+    world.call("s1:a:1", 1, 1001)
+    # run 2 was killed: calls only, no turn row; found by the session's kickoff message
+    world.run(2, 2000)
+    world.session("s2", 2001, f"work kanban task {CARD}")
+    world.call("s2:a:1", 1, 2002)
+    world.run(3, 3000)  # nothing recorded
+    world.run(4, 4000, spawned=False)  # never had a worker: not listed
+
+    report = world.cost()
+    one = _usd(SONNET, 1000, 100)
+    assert [r["id"] for r in report["runs"]] == [1, 2, 3]
+    assert [r["cost"]["usd"] for r in report["runs"]] == pytest.approx([one, one, 0])
+    text = kanban_cost.render(CARD, report)
+    assert text.splitlines()[0] == kanban_cost.HEADER
+    assert "run 3  coder  completed  unmatched" in text
+    assert f"total  2/3 runs matched  in 2,000  out 200  cache read 0  cache write 0  ${2 * one:.2f}" in text
+    assert "lower bound: 1 unmatched" in text
+
+
+def test_session_id_from_run_metadata_matches_a_turn_with_no_chat_id(world):
+    world.run(1, 1000, metadata='{"worker_session_id": "s9"}')
+    world.turn("s9:a:1", 1001, "")
+    world.call("s9:a:1", 1, 1001)
+    assert world.cost()["runs"][0]["cost"]["usd"] == pytest.approx(_usd(SONNET, 1000, 100))
+
+
+def test_model_change_mid_turn_is_priced_per_call(world):
+    world.run(1, 1000)
+    world.turn("s1:a:1", 1001, CARD, model=OPUS, cost=999.0)  # the row names only the last model
+    world.call("s1:a:1", 1, 1001, model=SONNET)
+    world.call("s1:a:1", 2, 1002, model=OPUS)
+    got = world.cost()["runs"][0]["cost"]
+    assert _usd(SONNET, 1000, 100) != _usd(OPUS, 1000, 100)
+    assert got["usd"] == pytest.approx(_usd(SONNET, 1000, 100) + _usd(OPUS, 1000, 100))
+
+
+def test_composite_parent_is_not_counted_twice_and_rowonly_turn_uses_stored_cost(world):
+    world.run(1, 1000)
+    world.turn("s1:a:1", 1001, CARD)
+    world.call("s1:a:1", 1, 1001, sub_harness="moa:x")
+    world.call("s1:a:1", 2, 1001, sub_harness="moa:x", parent_call_id=1)
+    world.turn("s1:b:2", 1002, CARD, cost=1.25)  # no call rows
+    got = world.cost()["runs"][0]["cost"]
+    assert got["input_tokens"] == 2000
+    assert got["usd"] == pytest.approx(_usd(SONNET, 1000, 100) + 1.25)
+
+
+def test_no_match_at_all_is_never_zero_dollars(world):
+    world.run(1, 1000)
+    text = kanban_cost.render(CARD, world.cost())
+    assert "total  unmatched (1/1 runs)" in text
+    assert "$" not in text

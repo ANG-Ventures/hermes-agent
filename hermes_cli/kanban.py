@@ -1696,6 +1696,17 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
     return kls.cli_show(staged, reader)
 
 
+def _cmd_cost(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_cost
+
+    with kbc.connect_closing() as conn:
+        if not kb.SqliteRecordStore(conn).get_task(args.task_id):
+            return _err(f"no such task: {args.task_id}")
+        report = kanban_cost.card_cost(args.task_id, conn)
+    print(kanban_cost.render(args.task_id, report))
+    return 0
+
+
 def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if stage_reader is not None:  # offline Linear stage (t_97c5d175): returns before any board open
         from hermes_cli import kanban_linear_show as kls
@@ -6229,7 +6240,7 @@ def _cmd_linear_release_secret(args: argparse.Namespace) -> int:
 
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "budget": _cmd_budget, "swarm": _cmd_swarm,
-    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate,
+    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate, "cost": _cmd_cost,
     "assign": _cmd_assign, "set-model": _cmd_set_model, "priority": _cmd_priority,
     "lane-model": _cmd_lane_model, "pins": _cmd_pins,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
