@@ -1,0 +1,134 @@
+"""t_cf95bcf6: a green ``--wake-on-exit`` job wake is dropped only when its session already read the result.
+
+Every drop is paired with the nearest case that must still wake. The wake goes through the real control-socket
+handler; the transcript is a real state.db."""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+
+from gateway import kanban_wake_freshness as fresh
+from gateway.run import GatewayRunner
+from tests.gateway.test_control_socket_wake import (  # noqa: F401
+    RecordingAdapter, _human_turn, _params, _runner, store,
+)
+
+NAME, LAST = "ci-wait-19568-1223", 'RESULT "green" 34 checks \u2014 0 red'
+PR = "ANG-Ventures/hermes-home#19568"
+ENDED = time.time() - 600
+
+
+@pytest.fixture
+def rig(store, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", store._db.db_path)
+    return store, _human_turn(store).session_id
+
+
+def _job(**kw):
+    return {"name": NAME, "rc": "0", "ended_at": ENDED, "queued_at": ENDED - 900, "last": LAST, **kw}
+
+
+def _wake(store, **job):  # noqa: F811
+    adapter = RecordingAdapter()
+    res = asyncio.run(_runner(store, adapter)._deliver_control_wake(
+        _params(text=f"[detached-run] FINISHED\nlast: {LAST}", job_result=_job(**job))))
+    assert res["delivered"]
+    return adapter.handled[0]
+
+
+def _tool(store, sid, command, output, at, call="c1"):  # noqa: F811
+    db = store._db
+    db.append_message(sid, "assistant", "", tool_calls=[
+        {"id": call, "type": "function", "function": {"name": "terminal",
+                                                       "arguments": json.dumps({"command": command})}}])
+    db.append_message(sid, "tool", json.dumps({"output": output}), tool_call_id=call, tool_name="terminal")
+    db._execute_write(lambda c: c.execute(
+        "UPDATE messages SET timestamp = ? WHERE id > (SELECT MAX(id) - 2 FROM messages)", (at,)))
+
+
+def _dropped(event, sid):
+    return asyncio.run(fresh.drop_handled_job(event, sid))
+
+
+READ = f"tail -n 5 ~/.hermes/var/detached/{NAME}/log"
+
+
+def test_result_read_after_the_job_ended_is_dropped_and_logged(rig):
+    store, sid = rig  # noqa: F811
+    event = _wake(store)
+    _tool(store, sid, READ, f"line\n{LAST}\n", ENDED + 30)
+    # the real admitted-turn entry stops before any session or model setup
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.session_store = store
+    key = next(k for k, e in store._entries.items() if e.session_id == sid)
+    assert asyncio.run(runner._handle_message_with_agent_admitted(event, event.source, key, 0)) is None
+    (row,) = [json.loads(x) for p in fresh.release_log_dir().glob("*.jsonl") for x in p.read_text().splitlines()]
+    assert (row["class"], row["action"], row["job"]) == ("already-read", "dropped", NAME)
+    assert LAST in row["dropped_text"]
+
+
+@pytest.mark.parametrize("command, output, at", [
+    (READ, f"{LAST}", ENDED - 5),                       # read while it was still running
+    (READ, "still waiting", ENDED + 30),                # read, but not the result
+    ("uptime", f"{LAST}", ENDED + 30),                  # the same words from something else
+    (READ.replace(NAME, NAME + "-b"), LAST, ENDED + 30),  # another job whose name starts the same
+])
+def test_unread_result_still_wakes(rig, command, output, at):
+    store, sid = rig  # noqa: F811
+    event = _wake(store)
+    _tool(store, sid, command, output, at)
+    assert _dropped(event, sid) is False
+
+
+@pytest.mark.parametrize("rc", ["1", "4", "orphaned", ""])
+def test_a_failed_job_always_wakes(rig, rc):
+    store, sid = rig  # noqa: F811
+    event = _wake(store, rc=rc)
+    _tool(store, sid, READ, LAST, ENDED + 30)
+    assert fresh.JOB_META_KEY not in event.metadata
+    assert _dropped(event, sid) is False
+
+
+def test_a_human_message_merged_into_the_wake_is_never_dropped(rig):
+    store, sid = rig  # noqa: F811
+    event = _wake(store)
+    _tool(store, sid, READ, LAST, ENDED + 30)
+    event.text += "\n\nalso look at the door"
+    assert _dropped(event, sid) is False
+
+
+def test_short_last_line_and_unknown_session_still_wake(rig):
+    store, sid = rig  # noqa: F811
+    _tool(store, sid, READ, "done", ENDED + 30)
+    assert _dropped(_wake(store, last="done"), sid) is False
+    assert _dropped(_wake(store), None) is False
+
+
+@pytest.mark.parametrize("pr_wait, line, drop", [
+    (PR, f"MERGED {PR} b3fa2fc1aa", True),
+    (PR, f"MERGED {PR}0 b3fa2fc1aa", False),            # another PR
+    (PR, f"survivor PR open; closes on merged=true ({PR})", False),
+    ("", f"MERGED {PR} b3fa2fc1aa", False),             # the job does more than wait for this PR
+])
+def test_pr_checks_waiter_for_a_pr_the_session_merged(rig, pr_wait, line, drop):
+    store, sid = rig  # noqa: F811
+    event = _wake(store, pr_wait=pr_wait)
+    _tool(store, sid, "python3 scripts/operator-approve-now.py", line, ENDED + 30)
+    assert _dropped(event, sid) is drop
+
+
+def test_kill_switch_delivers_and_still_logs(rig):
+    from hermes_constants import get_default_hermes_root
+
+    store, sid = rig  # noqa: F811
+    event = _wake(store)
+    _tool(store, sid, READ, LAST, ENDED + 30)
+    off = get_default_hermes_root().joinpath(*fresh.JOB_DROPS_OFF)
+    off.parent.mkdir(parents=True, exist_ok=True)
+    off.touch()
+    assert _dropped(event, sid) is False
+    (row,) = [json.loads(x) for p in fresh.release_log_dir().glob("*.jsonl") for x in p.read_text().splitlines()]
+    assert row["action"] == "delivered" and row["drops_off"] is True
