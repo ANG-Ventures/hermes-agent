@@ -180,9 +180,12 @@ async def handle_interaction(adapter, interaction) -> None:
     if not enabled(adapter):
         await _tell(interaction, t("platform.discord.prompt.clarify_hint_text"))
         return
-    status, record = await asyncio.to_thread(_claim, adapter, ask_id, str(interaction.user.id), q)
+    # The same channel and user rules as a typed message, as they are now, not as they were at the ask.
+    allowed, reason = adapter._evaluate_slash_authorization(interaction)
+    status, record = (await asyncio.to_thread(_claim, adapter, ask_id, str(interaction.user.id), q)
+                      if allowed else ("refused", None))
     if status != "ok" or record is None:
-        logger.info("[%s] ask %s: tap by %s %s", adapter.name, ask_id, interaction.user.id, status)
+        logger.info("[%s] ask %s: tap by %s %s (%s)", adapter.name, ask_id, interaction.user.id, status, reason)
         await _tell(interaction, _unauthorized() if status == "refused"
                     else t("platform.discord.prompt.clarify_already_answered"))
         return
@@ -190,6 +193,8 @@ async def handle_interaction(adapter, interaction) -> None:
     quoted = " ".join(question["question"].split())
     # The leading quote also keeps a pick such as "/stop" from being read as a command.
     event = adapter._build_slash_event(interaction, f"> {quoted}\n\n{question['choices'][c]}")
+    # Admitted above; the runner cannot look a Discord role up itself (as in _discord_message_admission).
+    event.source.role_authorized = bool(adapter._allowed_role_ids)
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
     try:

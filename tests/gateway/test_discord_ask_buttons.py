@@ -20,6 +20,7 @@ OWNER, OTHER, THREAD = "42", "77", 555
 def _adapter(**extra):
     adapter = discord_adapter.DiscordAdapter(PlatformConfig(enabled=True, token="t", extra=extra))
     adapter._client = MagicMock()
+    adapter._allowed_user_ids = {OWNER, OTHER}
     adapter.handle_message = AsyncMock()
     adapter.channel = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=9001)))
     adapter._resolve_channel = AsyncMock(return_value=adapter.channel)
@@ -134,6 +135,33 @@ async def test_former_owner_cannot_tap_after_the_owner_changed():
     adapter = _adapter(ask_owner_id=OTHER)
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tap_is_refused_in_a_channel_ignored_since_the_ask():
+    buttons = await _ask(_adapter(), _question())
+    adapter = _adapter(ignored_channels=str(THREAD))
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_not_awaited()
+
+    reopened = _adapter()
+    await ask_buttons.handle_interaction(reopened, _tap(buttons[0]))
+    reopened.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles, delivered", [([9], True), ([], False)])
+async def test_role_only_member_is_admitted_by_the_role_held_now(roles, delivered):
+    adapter = _adapter()
+    adapter._allowed_user_ids, adapter._allowed_role_ids = set(), {9}
+    buttons = await _ask(adapter, _question())
+    tap = _tap(buttons[0])
+    tap.guild = SimpleNamespace(id=1, get_member=lambda _uid: None)
+    tap.user.guild, tap.user.roles = tap.guild, [SimpleNamespace(id=r) for r in roles]
+    await ask_buttons.handle_interaction(adapter, tap)
+    assert adapter.handle_message.await_count == int(delivered)
+    if delivered:
+        assert adapter.handle_message.await_args.args[0].source.role_authorized is True
 
 
 @pytest.mark.asyncio
