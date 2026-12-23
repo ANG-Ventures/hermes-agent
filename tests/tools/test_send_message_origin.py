@@ -5,12 +5,11 @@ explicit chat target silently fell back to the platform's *global home channel*.
 An agent posting a mid-turn update from a non-home channel leaked the message
 into the home channel (sometimes a different platform's home / a DM).
 
-These tests exercise the real ``_handle_send`` / ``_handle_react`` path with the
+These tests exercise the real ``_handle_send`` path with the
 real session-context ContextVars the gateway binds per turn; only the network
 send (``_send_to_platform``) and the live config are stubbed. They assert:
 
   * AC1  — bare send inside a live messaging turn → the turn's OWN channel.
-  * AC1b — bare react inside a live messaging turn → the turn's OWN channel.
   * AC2  — bare send with no messaging context (cron/CLI) → home (unchanged).
   * AC2b — bare send with HERMES_GATEWAY_SESSION set but NO platform bound
            (TUI/desktop/ACP) → home, NOT an error (Pass-2 blocker guard).
@@ -32,7 +31,7 @@ pytest.importorskip("telegram", reason="python-telegram-bot not installed")
 
 from gateway.config import Platform  # noqa: E402
 from gateway.session_context import clear_session_vars, set_session_vars  # noqa: E402
-from tools.send_message_tool import send_message_tool  # noqa: E402
+from gateway.outbound.send import send_message_tool  # noqa: E402
 
 HOME_CHAT = "home-9999"
 ORIGIN_CHAT = "origin-1515"
@@ -86,9 +85,9 @@ def test_bare_target_in_turn_routes_to_origin(_clear_session):
     tokens = set_session_vars(platform="discord", chat_id=ORIGIN_CHAT)
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = _send("discord")
@@ -102,45 +101,14 @@ def test_bare_target_in_turn_routes_to_origin(_clear_session):
 
 
 # --------------------------------------------------------------------------- #
-# AC1b — bare react inside a live messaging turn -> the turn's OWN channel
-# --------------------------------------------------------------------------- #
-def test_bare_react_in_turn_routes_to_origin(_clear_session):
-    config = _config_with_home()
-    captured = {}
-
-    class _Adapter:
-        async def add_reaction(self, chat_id=None, emoji=None, message_id=None):
-            captured["chat_id"] = chat_id
-            return {"success": True}
-
-    runner = SimpleNamespace(adapters={Platform.DISCORD: _Adapter()})
-    tokens = set_session_vars(platform="discord", chat_id=ORIGIN_CHAT)
-    try:
-        with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("gateway.run._gateway_runner_ref", return_value=runner), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately):
-            result = json.loads(
-                send_message_tool(
-                    {"action": "react", "target": "discord", "emoji": "✅"}
-                )
-            )
-    finally:
-        clear_session_vars(tokens)
-
-    assert result["success"] is True
-    assert captured["chat_id"] == ORIGIN_CHAT
-    assert captured["chat_id"] != HOME_CHAT
-
-
-# --------------------------------------------------------------------------- #
 # AC2 — no messaging context (cron/CLI) -> home (unchanged)
 # --------------------------------------------------------------------------- #
 def test_bare_target_no_context_routes_to_home(_clear_session):
     config = _config_with_home()
     with patch("gateway.config.load_gateway_config", return_value=config), \
-         patch("tools.interrupt.is_interrupted", return_value=False), \
-         patch("model_tools._run_async", side_effect=_run_async_immediately), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("tools.context.is_interrupted", return_value=False), \
+         patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send_mock, \
          patch("gateway.mirror.mirror_to_session", return_value=True):
         result = _send("discord")
@@ -160,9 +128,9 @@ def test_bare_target_gateway_session_no_platform_routes_to_home(_clear_session):
     tokens = set_session_vars(session_key="some-tui-uuid")
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = _send("discord")
@@ -186,9 +154,9 @@ def test_bare_target_cron_routes_to_home(_clear_session):
     tokens = set_session_vars(platform="discord", chat_id=ORIGIN_CHAT)
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = _send("discord")
@@ -212,9 +180,9 @@ def test_in_turn_unresolvable_origin_errors_not_home(_clear_session):
     tokens = set_session_vars(platform="discord", chat_id=ORIGIN_CHAT)
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform", new=send_mock), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform", new=send_mock), \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = _send("telegram")
     finally:
@@ -234,9 +202,9 @@ def test_explicit_target_unchanged(_clear_session):
     tokens = set_session_vars(platform="discord", chat_id=ORIGIN_CHAT)
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = _send("discord:7777000011112222")
@@ -251,7 +219,7 @@ def test_explicit_target_unchanged(_clear_session):
 # AC7 — origin resolution reads task-local session-context (not a global)
 # --------------------------------------------------------------------------- #
 def test_origin_resolution_reads_session_context(_clear_session):
-    from tools.send_message_tool import _resolve_send_target, _SEND_TARGET_ORIGIN
+    from gateway.outbound.send import _resolve_send_target, _SEND_TARGET_ORIGIN
 
     tokens = set_session_vars(platform="discord", chat_id=ORIGIN_CHAT)
     try:
@@ -262,9 +230,19 @@ def test_origin_resolution_reads_session_context(_clear_session):
     assert chat_id == ORIGIN_CHAT
 
     # With nothing bound, it's NOT_IN_TURN (home path).
-    from tools.send_message_tool import _SEND_TARGET_NOT_IN_TURN
+    from gateway.outbound.send import _SEND_TARGET_NOT_IN_TURN
     state2, _c, _t = _resolve_send_target("discord")
     assert state2 == _SEND_TARGET_NOT_IN_TURN
+
+
+def test_origin_falls_back_to_the_session_key_when_no_chat_id_is_bound(_clear_session):
+    from gateway.outbound.send import _resolve_send_target, _SEND_TARGET_ORIGIN
+
+    tokens = set_session_vars(platform="discord", session_key=f"agent:main:discord:channel:{ORIGIN_CHAT}")
+    try:
+        assert _resolve_send_target("discord")[:2] == (_SEND_TARGET_ORIGIN, ORIGIN_CHAT)
+    finally:
+        clear_session_vars(tokens)
 
 
 # --------------------------------------------------------------------------- #
@@ -277,9 +255,9 @@ def test_origin_preserves_thread_id(_clear_session):
     )
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = _send("discord")
