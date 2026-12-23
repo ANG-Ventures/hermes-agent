@@ -449,7 +449,7 @@ def test_remote_owner_check_refuses_ancestor_workspace(db, tmp_path, monkeypatch
     db.execute("UPDATE tasks SET workspace_path=? WHERE id='t_11111111'", (str(root / 'outer' / 'inner'),))
     card(db, 't_22222222', status='blocked')
     db.execute("UPDATE tasks SET workspace_path=? WHERE id='t_22222222'", (str(root / 'outer'),))
-    monkeypatch.setattr(kb, '_is_managed_scratch_path', lambda p: True)
+    monkeypatch.setattr(kb, '_remote_scratch_root', lambda conn, p: str(root))
     monkeypatch.setattr(ks, 'remove_workspace_dir', lambda *a, **kw: pytest.fail('must not reach the deleter'))
     host = SimpleNamespace(name='fixture', target='unused', ssh_port=22)
     assert not kb.safe_remove_workspace_dir(root / 'outer' / 'inner', task_id='t_11111111', reason='t',
