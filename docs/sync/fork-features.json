@@ -3327,6 +3327,7 @@
       "tests/plugins/memory/test_mem0_conclude_queue.py",
       "tests/plugins/memory/test_mem0_destructive_scope.py",
       "tests/plugins/memory/test_mem0_window.py",
+      "tests/plugins/memory/test_mem0_readdress.py",
       "tests/plugins/memory/test_mem0_rerank_guard.py",
       "tests/plugins/memory/test_mem0_prefetch_current_turn.py",
       "tests/plugins/memory/test_gbrain_recall_nonfinite_score.py",
@@ -3354,6 +3355,7 @@
       "plugins/memory/mem0/gbrain_recall.py",
       "plugins/memory/mem0/history_hint.py",
       "plugins/memory/mem0/live_e2e_capture.py",
+      "plugins/memory/mem0/readdress.py",
       "plugins/memory/mem0/rerank_guard.py",
       "plugins/memory/mem0/temporal_parse.py",
       "plugins/memory/mem0/window.py"
