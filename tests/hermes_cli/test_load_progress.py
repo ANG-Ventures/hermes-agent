@@ -22,10 +22,10 @@ def setup_function(_fn):
 
 
 @pytest.fixture(autouse=True)
-def _no_live_watcher(monkeypatch):
-    """get_loading_progress() starts the real SSE watcher; with no managed router its first
-    loop is _clear_snapshot(), which races the snapshot these tests just built (red on
-    #1624 slice 14: assert 'm1' in {})."""
+def _no_sse_watcher(monkeypatch):
+    """These tests feed ``_apply_event`` by hand. The real watcher thread that
+    ``get_loading_progress`` would start finds no managed router and its first
+    pass clears the snapshot, racing the test's own read."""
     monkeypatch.setattr(lp, "_ensure_watcher", lambda: None)
 
 
