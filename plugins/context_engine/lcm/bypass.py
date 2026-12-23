@@ -12,6 +12,8 @@ import importlib
 import logging
 from typing import Any, Dict, List, Optional
 
+from tools.tool_result_storage import persisted_path_line
+
 from .message_analysis import _assistant_tool_call_ids
 from .message_content import normalize_content_value
 from .session_patterns import build_session_match_keys, matches_session_pattern
@@ -262,6 +264,9 @@ class BypassMixin:
         if isinstance(content, str):
             if len(content) <= char_budget:
                 return content
+            line = persisted_path_line(content)
+            if line is not None and line.start() < char_budget <= line.end():
+                char_budget = line.start()  # no path is better than a wrong one
             return content[:char_budget] + (suffix if char_budget > 0 else "")
         if isinstance(content, list):
             truncated_parts: list[Any] = []

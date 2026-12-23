@@ -47,7 +47,8 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     reads it at agent/compaction_stats.py (_LCM_SUMMARY_TAG) with a COMPACTION_STATS_TAG_MISSING
     tripwire.
   - `api_content` sidecar handling (t_f8274214, 2026-12-22): the host sends a row's `api_content` in
-    place of `content`, so engine.py drops or redacts it wherever it rewrites `content`, bypass.py cuts it like `content`,
+    place of `content`, so engine.py drops or redacts it wherever it rewrites `content`, bypass.py cuts it like `content`
+    (never inside a spill path line),
     and tokens.py counts it (`count_stored_message_tokens` / `count_stored_messages_tokens` for rows LCM
     stores or summarizes).
     Tests: tests/context_engine/test_lcm_api_content_sidecar.py, tests/agent/test_tool_row_sidecar_hygiene.py.

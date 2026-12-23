@@ -92,6 +92,18 @@ def test_bypass_truncation_keeps_a_sidecar_that_fits(tmp_path):
         assert _sent(capped)[1] == "saved to: /spill/c1.txt"
 
 
+def test_bypass_truncation_never_leaves_half_a_spill_path(tmp_path):
+    engine = _engine(tmp_path)
+    line = "Full output saved to: /cache/spillover/c1.txt"
+    sent = f"<persisted-output>\n{line}\n" + "p" * 2000
+    end = sent.index(line) + len(line)
+    for budget in range(end + 3):
+        row = engine._truncate_bypass_row(_tool("word " * 3000, sent), budget, suffix="…")
+        assert len(row["api_content"]) <= budget + 1
+        found = [part for part in row["api_content"].splitlines() if part.startswith("Full")]
+        assert found == ([line] if budget > end else []), budget
+
+
 @pytest.mark.parametrize("parallel", [False, True])
 def test_a_leaf_summary_is_sized_by_the_text_it_reads(tmp_path, monkeypatch, parallel):
     """The summarizer reads ``content``: a short sidecar must not shrink its budget, nor a long one grow it."""

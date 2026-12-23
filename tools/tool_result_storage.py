@@ -324,6 +324,11 @@ def _build_persisted_message(preview: str, has_more: bool, original_size: int,
 _PERSISTED_PATH_RE = re.compile(r"^Full output saved to: (.+)$", re.MULTILINE)
 
 
+def persisted_path_line(text: str) -> "re.Match[str] | None":
+    """The line naming a spilled output's file. A text cut must not end inside it: half a path reads as a wrong one."""
+    return _PERSISTED_PATH_RE.search(text)
+
+
 def extract_persisted_path(content: str) -> str | None:
     """File path from a <persisted-output> block, or None (lets the result-reference stubbing
     guard in agent/tool_guardrails.py carry the spillover path instead of leaving it dangling)."""

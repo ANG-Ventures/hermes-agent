@@ -16,6 +16,13 @@
           "tests/gateway/test_api_server_responses_history_cap.py::test_cap_keeps_the_path_of_a_spilled_output"
         ],
         "failure": "AssertionError: the replayed row is not cut to the cap"
+      },
+      {
+        "consumer": "gateway/platforms/api_server_openai_routes.py::_cap_tool_text",
+        "removed": "the whole-path-line rule (plain _cap_text)",
+        "red": true,
+        "red_by": ["tests/gateway/test_api_server_responses_history_cap.py::test_no_cap_leaves_a_wrong_spill_path"],
+        "failure": "AssertionError: the capped row has no path line, or half of one"
       }
     ],
     "not_covered": ["User and assistant rows under a role check: the scan reads only rewrites that can touch a tool row."]
@@ -29,6 +36,7 @@
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_an_ignored_row_sends_its_placeholder", "existing": false},
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_an_externalized_raw_payload_sends_its_placeholder", "existing": false},
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_bypass_truncation_reaches_the_wire", "existing": false},
+      {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_bypass_truncation_never_leaves_half_a_spill_path", "existing": false},
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_the_token_counter_prices_what_is_sent", "existing": false}
     ],
     "consumers": [
@@ -52,6 +60,13 @@
         "red": true,
         "red_by": ["tests/context_engine/test_lcm_api_content_sidecar.py::test_the_token_counter_prices_what_is_sent"],
         "failure": "AssertionError: assert 2505 == 8"
+      },
+      {
+        "consumer": "plugins/context_engine/lcm/bypass.py::BypassMixin._truncate_bypass_content_value",
+        "removed": "the cut before a spill path line",
+        "red": true,
+        "red_by": ["tests/context_engine/test_lcm_api_content_sidecar.py::test_bypass_truncation_never_leaves_half_a_spill_path"],
+        "failure": "AssertionError: half a path line is left"
       }
     ],
     "not_covered": [

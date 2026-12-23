@@ -88,3 +88,25 @@ def test_cap_keeps_the_path_of_a_spilled_output():
         substitute_api_content(row)
         assert extract_persisted_path(row["content"]) == "/cache/spillover/c.txt"
         assert len(row["content"]) < 1100
+
+
+def test_no_cap_leaves_a_wrong_spill_path():
+    """The cut must not fall inside the path line, which a wrapped external result has further in (t_f8274214)."""
+    from agent.tool_dispatch_helpers import make_tool_result_message
+    from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
+    from tools.tool_result_storage import _build_persisted_message
+
+    line = "Full output saved to: /home/u/.hermes/cache/spillover/call_abc_0123456789ab.txt"
+    block = _build_persisted_message("p" * 5_000, True, len(BIG), line.split(": ")[1])
+    wrapped = make_tool_result_message("web_extract", block, "c")["content"]
+    assert wrapped.index(line) > 300  # the wrapper is in front of the block
+    for sent in (block, wrapped):
+        end = sent.index(line) + len(line)
+        for cap in (1, *range(end - len(line) - 1, end + 3), 1000):
+            history = [{"role": "tool", "tool_call_id": "c", "content": BIG, "api_content": sent}]
+            for _ in range(3):  # the stored history is capped again on every chained turn
+                history = _cap_history_tool_outputs(history, cap)
+                replayed = history[0]["api_content"]
+                paths = [row for row in replayed.splitlines() if row.startswith("Full output")]
+                assert paths == [line], (cap, paths)
+                assert len(replayed) < cap + 150
