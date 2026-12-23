@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -129,6 +130,9 @@ def paused_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
     for var in ("HERMES_KANBAN_TASK", "HERMES_SESSION_ID"):
         monkeypatch.delenv(var, raising=False)
+    # cli.exec starts its child with ``-P`` (upstream): the checkout comes from PYTHONPATH, as the
+    # launcher sets it, never from the working directory.
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
     kdp.engage("containment", "apollo", now=100.0)
     return kdp
 
