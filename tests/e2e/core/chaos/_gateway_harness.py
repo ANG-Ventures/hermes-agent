@@ -135,6 +135,12 @@ class GatewayProc:
         self._conn = conn
         threading.Thread(target=self._pump, name=f"chaos-gw-{self.tag}", daemon=True).start()
         self.wait_for(lambda e: e.ev == "ready", BOOT_DEADLINE_S, "adapter ready")
+        # Fork: until the startup restore ends, a message is queued and answered with "Still starting up" first.
+        gate = self.hermes_home / "logs" / "gateway.log"
+        while not (gate.exists() and "PHASE=startup_restore_gate_flip state=released" in gate.read_text(errors="replace")):
+            if self.proc.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(f"the gateway did not open its startup gate\n{self.log_tail()}")
+            time.sleep(0.05)
 
     def _pump(self) -> None:
         assert self._conn is not None

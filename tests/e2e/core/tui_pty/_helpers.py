@@ -35,7 +35,7 @@ from typing import Callable, Iterable
 
 import pytest
 
-from tests._fixtures.env_filter import _HERMES_BEHAVIORAL_VARS, _looks_like_credential
+from tests._fixtures.env_filter import _BRIDGED_ENV_PREFIXES, _HERMES_BEHAVIORAL_VARS, _looks_like_credential
 from tests.e2e.core._pending_fixes import known_failure
 from tests.e2e.core.terminal._pty import cmdline, poll, session_members
 from tests.e2e.core.terminal._vt import Screen
@@ -227,7 +227,7 @@ def child_base_env() -> dict[str, str]:
     the launch, because module-scoped fixtures start the TUI before the function-scoped hermetic
     fixture has run (Prism 2a9d928660c9, t_50fc8d17)."""
     return hermes_child_env(
-        lambda k: not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_"))
+        lambda k: not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_", *_BRIDGED_ENV_PREFIXES))
         and not _looks_like_credential(k) and k not in _HERMES_BEHAVIORAL_VARS)
 
 

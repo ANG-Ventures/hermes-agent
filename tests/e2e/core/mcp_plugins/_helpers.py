@@ -36,7 +36,8 @@ FINAL = "MCPE2E-TURN-COMPLETE"
 TURN_TIMEOUT = 240.0
 
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY")
-_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ"})
+# MALLOC_ARENA_MAX: the suite's address-space cap reaches every child, and uv aborts under it without the variable.
+_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "MALLOC_ARENA_MAX"})
 
 __all__ = [
     "FINAL",
