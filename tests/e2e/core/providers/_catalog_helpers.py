@@ -215,6 +215,9 @@ def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | No
            # auto_recovery_cycles: 0 — the documented post-exhaustion ladder (15/30/60/60/60 s) would
            # otherwise park a transport-failed turn for minutes; one bounded attempt is the contract here.
            "agent": {"api_max_retries": 1, "auto_recovery_cycles": 0}, "updates": {"check": False},
+           # One home per provider, and each leaves an auto-started gateway behind: at the default ten idle
+           # minutes 40 of them pile up (12 GB, and the kernel ends the run).
+           "gateway": {"unmanaged_idle_exit_seconds": 5},
            **(extra_cfg or {})}
     (home / ".hermes" / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     select_test_dependencies(home / ".hermes", REPO_ROOT)
