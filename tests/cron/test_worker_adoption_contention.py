@@ -14,14 +14,9 @@ def test_worker_retries_real_busy_before_ack_and_runs_once(tmp_path, monkeypatch
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", db)
     record = executions.create_execution("busy-job", source="builtin")
     assert executions.mark_execution_handoff_pending(record["id"])
-    real_connect = executions._connect
-
-    def immediate_connection():
-        conn = real_connect()
-        conn.execute("PRAGMA busy_timeout=0")
-        return conn
-
-    monkeypatch.setattr(executions, "_connect", immediate_connection)
+    # The fork keeps one ledger connection per process (t_e92870f8): make that one fail at once.
+    with executions._lock:
+        executions._shared_connection(db).execute("PRAGMA busy_timeout=0")
     holder = sqlite3.connect(db)
     holder.execute("BEGIN IMMEDIATE")
     payload, ack = tmp_path / "payload.json", tmp_path / "ready.json"

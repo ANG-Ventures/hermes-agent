@@ -289,7 +289,9 @@ def _golden_scenario(home, clock, control):
         if isinstance(value, dict):
             return {k: norm(v) for k, v in sorted(value.items())
                     # canonical_completions: upstream v0.23.0's receipt ids (random), absent from the golden.
-                    if k not in ("created_at", "by", "pid", "canonical_completions") and "execution" not in k}
+                    # last_run_silent: upstream's per-run marker (7c2020a87cc), newer than the golden.
+                    if k not in ("created_at", "by", "pid", "canonical_completions", "last_run_silent")
+                    and "execution" not in k}
         if isinstance(value, list):
             return [norm(v) for v in value]
         return value

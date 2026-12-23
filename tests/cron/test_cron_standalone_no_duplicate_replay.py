@@ -166,9 +166,13 @@ def test_discord_refused_standalone_post_is_queued(monkeypatch, loop):
         status = 429
         content = None
         charset = "utf-8"
+        headers = {"Retry-After": "0"}
 
         async def text(self):
             return '{"message": "You are being rate limited."}'
+
+        async def read(self):  # the fork's paced sender reads the 429 body for retry_after
+            return b'{"message": "You are being rate limited.", "retry_after": 0}'
 
         async def __aenter__(self):
             return self
