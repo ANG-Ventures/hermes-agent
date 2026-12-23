@@ -110,7 +110,7 @@ class _FakeStore:
         self._lock = threading.RLock()
         self._entries = entries
 
-    def _ensure_loaded_locked(self):
+    def _ensure_loaded(self):
         return None
 
 
