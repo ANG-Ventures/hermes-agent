@@ -12345,6 +12345,10 @@ def _assignee_gh_env(worker: str) -> tuple:
 
 _UNRESOLVED = object()
 
+# All the PRs of one handoff share this budget. It was 180 s for EACH PR, one after another, so two slow checks
+# took 360 s of the 420 s tool deadline and the worker got a bare "timed out" (15 calls, t_a930ac05).
+_PRE_PR_BUDGET_S = 180.0
+
 
 def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> list:
     """Forge L0 section 2.3 (a), card PRE t_7ff229a7: run hermes-home ``scripts/lib/landable.py check`` on each
@@ -12391,12 +12395,18 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         return []
     from agent import shell_hook_spawner
     out = []
+    deadline = time.monotonic() + _PRE_PR_BUDGET_S
     for ref in refs:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            _log.warning("pre-PR verifier %s#%s did not run: the handoff's %d s limit is used up",
+                         ref.repo, ref.number, _PRE_PR_BUDGET_S)
+            continue
         argv = [sys.executable, script, "check", "--repo", ref.repo, "--pr", str(ref.number),
                 "--card", task_id, "--worker", worker or "worker", "--draft-ok"]
         try:
             # At normal priority even when this worker is deprioritised (t_c8c14453).
-            proc = shell_hook_spawner.run(argv, 180, env)
+            proc = shell_hook_spawner.run(argv, left, env)
         except (OSError, subprocess.SubprocessError) as exc:
             _log.warning("pre-PR verifier %s#%s did not run: %s", ref.repo, ref.number, exc)
             continue

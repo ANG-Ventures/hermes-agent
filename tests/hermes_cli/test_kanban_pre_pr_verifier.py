@@ -191,6 +191,35 @@ def test_verifier_runs_with_the_assignee_profile_env(kanban_home, tmp_path, monk
     assert not dump.exists()
 
 
+def test_all_prs_of_a_handoff_share_one_limit(tmp_path, monkeypatch, caplog):
+    """t_c8c14453: the limit was 180 s per PR, so three slow checks could take 540 s inside a 420 s tool call."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 1)
+    clock, limits = [1000.0], []
+
+    def run(argv, timeout, env=None):
+        limits.append(timeout)
+        took = 100.0 if len(limits) == 1 else 1000.0  # the first PR is refused after 100 s, the next one hangs
+        clock[0] += min(took, timeout)
+        if took > timeout:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 1, json.dumps({"landable": False, "text": "refused"}), "")
+
+    monkeypatch.setattr(kb, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    refs = op.extract_pr_refs("o/r#7 o/r#8 o/r#9")
+    got = kb._pre_pr_refusals(refs, task_id="t_x", worker="")
+    assert clock[0] - 1000.0 <= 180
+    assert limits == [180.0, 80.0]
+    # The refusal already found still stands; the PRs that were not checked are named in the log.
+    assert got == [("o/r#7", "refused")]
+    assert "o/r#8 did not run" in caplog.text and "o/r#9 did not run" in caplog.text
+
+
 def test_pr_lookup_is_pinned_to_github_com(monkeypatch):
     """Prism 7cf1422cf1d2: the assignee env may carry GH_HOST; every extracted ref is a github.com ref."""
     seen = {}
