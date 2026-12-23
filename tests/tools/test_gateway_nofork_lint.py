@@ -56,7 +56,7 @@ ALLOWED: dict[tuple[str, str, str], str] = {
         "runs inside the warm shell-hook dispatcher CHILD process (agent/shell_hooks_batch.py starts it "
         "with plain Popen, which the hook covers); forking that small interpreter is the design "
         "(one compiled hook per fork), never the gateway.",
-    ("tools/process_registry.py", "ProcessRegistry._spawn_local_pty", "import:ptyprocess"):
+    ("terminal_backends/process_registry.py", "ProcessRegistry._spawn_local_pty", "import:ptyprocess"):
         "terminal(pty=True): ptyprocess.PtyProcess.spawn forks to make the pty the child's "
         "controlling terminal (setsid + TIOCSCTTY between fork and exec). Follow-up card: posix_spawn "
         "with SETSID + addopen of the slave (macOS acquires the ctty on open).",

@@ -23,7 +23,7 @@ import time
 
 import pytest
 
-import tools.process_registry as pr_mod
+import terminal_backends.process_registry as pr_mod
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX spawn path")

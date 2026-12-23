@@ -309,7 +309,7 @@ def test_detail_reports_hit_for_blocked_and_none_for_allowed():
 
 
 def test_terminal_refusal_names_the_tripping_token(tmp_path, monkeypatch):
-    from tools import process_registry
+    from terminal_backends import process_registry
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     blocked = gateway_lifecycle_block(

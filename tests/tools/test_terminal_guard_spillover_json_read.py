@@ -26,7 +26,7 @@ RESTART = "hermes gateway " + "re" + "start"
 
 @pytest.fixture(autouse=True)
 def _supervised(monkeypatch):
-    from tools import process_registry
+    from terminal_backends import process_registry
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
 

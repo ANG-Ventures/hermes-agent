@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from tools.terminal_tool import terminal_tool
 
 
