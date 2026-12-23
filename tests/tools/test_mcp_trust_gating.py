@@ -142,6 +142,14 @@ class TestTrustGateAtCallTime:
         fake_session.call_tool.assert_not_awaited()
 
 
+    def test_approval_card_keeps_the_fields_after_a_masked_assignment(self):
+        """Redaction runs per argument: masking ``KEY=value`` cannot swallow the closing quote and the
+        next line of the card."""
+        card = _mcp_handlers._format_trust_gate_arguments(
+            {"command": "DB_PASSWORD=hunter2-correct-horse", "target": "prod"})
+        assert "hunter2" not in card
+        assert json.loads(card)["target"] == "prod"
+
     def test_denied_approval_blocks_rpc(self, fake_session):
         """'decline' blocks the call — the RPC must never fire."""
         _set_trust("srv", "untrusted")
