@@ -3539,7 +3539,8 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     refusal: list = []
     refusal_token = FORK_REFUSAL.set(refusal)
     try:
-        raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode))
+        raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
+                            studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
         FORK_REFUSAL.reset(refusal_token)
         DETACHED_FROM_PARENT_TURN.reset(token)

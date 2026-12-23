@@ -2712,15 +2712,17 @@ def _run_single_child(
         except Exception as e:
             logger.debug("Child cwd seed failed: %s", e)
 
-        # Opt-in pool placement (delegation.pool_placement + task placement="pool", t_30537365): lease a
+        # Pool placement (delegation.pool_placement + the task's placement, t_30537365, t_4b6e6c7a): lease a
         # fleet pool host for this child's terminal/file commands. Fails open to local with a loud goal line.
         from tools import delegate_pool_placement as _dpp
 
         _pool_lease, _pool_note, _pool_outcome = _dpp.acquire(
             child_task_id, getattr(child, "_delegate_placement", None),
             cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
-            on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report))
+            on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report),
+            studio_reason=getattr(child, "_delegate_studio_reason", None))
         child._placement_label = _pool_outcome.label
+        child._placement_outcome = _pool_outcome
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
             try:
@@ -4120,10 +4122,11 @@ def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) 
 
 
 def _attach_placement(child: Any, task: Any) -> None:
-    """Carry the task's ``placement`` (delegation.pool_placement) onto the built child for _run_single_child."""
+    """Carry the task's ``placement`` and ``studio_reason`` (delegation.pool_placement) onto the built child for _run_single_child."""
     if isinstance(task, dict) and task.get("placement") is not None:
         with _quiet("Could not attach placement to child"):
             child._delegate_placement = task.get("placement")
+            child._delegate_studio_reason = task.get("studio_reason")
 
 
 def _studio_paused() -> bool:
@@ -4183,6 +4186,9 @@ def _delegate_task_impl(
     # Internal callers only (t_cbd87e59, the boomerang wake's fresh child): the child runs on the
     # parent's route (lane, model, chain, filters) and inherits none of its history.
     parent_route_only: bool = False,
+    # Internal callers only (t_4b6e6c7a): why the children of this call can only run on this host. Read when
+    # delegation.pool_placement is ``default``, for tasks without a placement of their own.
+    studio_reason: Optional[str] = None,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks, or control
@@ -4474,6 +4480,12 @@ def _delegate_task_impl(
             )
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
+    if not _recovery_spec:  # a recovered unit was settled at its dispatch
+        from tools.delegate_pool_placement import settle_tasks
+
+        task_list, _placement_err = settle_tasks(task_list, studio_reason)
+        if _placement_err:
+            return tool_error(_placement_err)
 
     # Batch-only quality gate: catch malformed fan-outs (placeholder goals,
     # unexpanded multi-word template markers, 1-task batches) before any
@@ -5010,10 +5022,16 @@ def _delegate_task_impl(
         update_manifest_statuses(live_deleg_id, results)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
+        from tools.delegate_pool_placement import batch_summary
+
+        _local_fallbacks, _fallback_line = batch_summary([getattr(_c, "_placement_outcome", None) for _, _, _c in children])
         combined: Dict[str, Any] = {
+            **({"placement_warning": _fallback_line} if _fallback_line else {}),
             "results": results,
             "total_duration_seconds": total_duration,
         }
+        if _local_fallbacks is not None:
+            combined["local_fallbacks"] = _local_fallbacks
         if live_paths:
             combined["live_transcripts"] = list(live_paths)
         return combined
@@ -5335,12 +5353,16 @@ def _delegate_task_impl(
                 # back in-process (t_7e0f9dab).
                 _runtime = kanban_launch_runtime(dispatch["delegation_id"], _KANBAN_LAUNCH_WAIT_SECONDS)
                 payload["runtime"] = _runtime or "kanban (spawn pending)"
-            from tools.delegate_pool_placement import dispatch_label
+            from tools.delegate_pool_placement import dispatch_label, dispatch_warning
 
             # Index-aligned with goals: where each child's terminal/file commands run.
+            _not_started = str(_runtime or "").startswith("none")
             payload["placement"] = [
-                "none (not started)" if str(_runtime or "").startswith("none") else dispatch_label(t.get("placement"))
+                "none (not started)" if _not_started else dispatch_label(t.get("placement"), t.get("studio_reason"))
                 for t in task_list]
+            _pool_warning = None if _not_started else dispatch_warning([t.get("placement") for t in task_list])
+            if _pool_warning:  # first key: the reply's first line
+                payload = {"placement_warning": _pool_warning, **payload}
             if _kanban is not None and (_runtime in (None, KANBAN_SPAWNED_RUNTIME)
                                         or str(_runtime).startswith("detached")):
                 payload["control_hint"] = (
@@ -5459,7 +5481,19 @@ def _build_top_level_description(*, independent_completions=None) -> str:
         "each ungrouped task / `group` returns on its own"
         if independent_completions else "one message per call"
     )
-    return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + _DESCRIPTION_TAIL
+    placement_rule = _POOL_DEFAULT_RULE if _pool_is_default() else ""
+    return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + placement_rule + _DESCRIPTION_TAIL
+
+def _pool_is_default() -> bool:
+    from tools.delegate_pool_placement import MODE_DEFAULT, mode
+
+    return mode() == MODE_DEFAULT
+
+_POOL_DEFAULT_RULE = (
+    "- A child's terminal, file and execute_code commands run on a fleet pool host by default, not here: it sees none "
+    "of your files, so name the repo and ref to fetch and have it push what must be kept. Only a child that needs "
+    "something that exists on this host alone gets placement='studio', and that needs a studio_reason.\n"
+)
 
 _DESCRIPTION_HEAD = (
     "Spawn subagents in isolated contexts; each gets its own conversation, terminal session, and toolset, and only its "
@@ -5543,6 +5577,11 @@ def _build_dynamic_schema_overrides() -> dict:
         tasks["items"] = {**tasks["items"], "properties": {
             k: v for k, v in tasks["items"]["properties"].items() if k != "group"
         }}
+    if _pool_is_default():
+        tasks = overrides_params["properties"]["tasks"]
+        props = tasks["items"]["properties"]
+        tasks["items"] = {**tasks["items"], "properties": {
+            **props, "placement": {**props["placement"], "description": _PLACEMENT_DEFAULT_DESCRIPTION}}}
 
     return {
         "description": _build_top_level_description(independent_completions=independent_completions),
@@ -5551,6 +5590,17 @@ def _build_dynamic_schema_overrides() -> dict:
 
 def _p(type_: str, description: str, **extra) -> dict:
     return {"type": type_, **extra, "description": description}
+
+_PLACEMENT_DEFAULT_DESCRIPTION = (
+    "Where this child's terminal, file and execute_code commands run. Omitted = 'pool', the default: a fleet pool host "
+    "leased from the allocator, as the pool worker account with that host's own credentials (the model loop and the "
+    "web/browser/kanban/memory tools stay here). Its edits stay on that host unless it pushes. When no host can be "
+    "leased within 45 s the child runs here, and the reply, its goal and the operator's page say so. "
+    "'studio' = run on this host. Only for a child that must read live state here (the agent home, state.db, logs, "
+    "the vault, macOS tools) or your checkout; it needs studio_reason and is refused without one. While the operator "
+    "has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. "
+    "The dispatch result's `placement` list says where each task runs."
+)
 
 DELEGATE_TASK_SCHEMA = {
     "name": "delegate_task",
@@ -5630,13 +5680,19 @@ DELEGATE_TASK_SCHEMA = {
                             "tools stay here. Use it only for a child that needs nothing but a repo at a ref it can "
                             "fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, "
                             "macOS tools) and must not edit your checkout (its edits stay on that host unless it "
-                            "pushes). Honoured only when delegation.pool_placement is opt_in; otherwise, or when no "
+                            "pushes). Honoured only when delegation.pool_placement is on; otherwise, or when no "
                             "host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. "
                             "'studio' = this child needs this host (the live state above) and must never go to the pool. "
                             "While the operator has paused new agents here, every child waits for a pool host and a "
                             "'studio' child waits for the resume. "
                             "The dispatch result's `placement` list says where each task runs.",
                             enum=["pool", "studio"],
+                        ),
+                        "studio_reason": _p(
+                            "string",
+                            "Only with placement='studio': what this child needs that exists only on this host. Required "
+                            "(non-blank) when delegation.pool_placement is default; shown in the dispatch reply and "
+                            "the child's goal.",
                         ),
                         "sign_grant": _p(
                             "object",

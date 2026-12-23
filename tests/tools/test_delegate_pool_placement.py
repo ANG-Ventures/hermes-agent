@@ -73,6 +73,8 @@ def test_mode_reads_the_delegation_knob(monkeypatch):
     import tools.delegate_tool as dt
     monkeypatch.setattr(dt, "_load_config", lambda: {"pool_placement": "opt_in"})
     assert dpp.mode() == dpp.MODE_OPT_IN
+    monkeypatch.setattr(dt, "_load_config", lambda: {"pool_placement": " Default "})
+    assert dpp.mode() == dpp.MODE_DEFAULT
     monkeypatch.setattr(dt, "_load_config", lambda: {})
     assert dpp.mode() == dpp.MODE_OFF
     monkeypatch.setattr(dt, "_load_config", lambda: {"pool_placement": "yes"})
@@ -404,3 +406,144 @@ def test_dispatch_labels(pool, monkeypatch):
     assert dpp.dispatch_label("pool").startswith("pool (requested")
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)
     assert dpp.dispatch_label("pool") == "studio (pool requested, fell back: knob_off)"
+
+
+# ── delegation.pool_placement: default (t_4b6e6c7a) ───────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def by_default(pool, monkeypatch):
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
+    return pool
+
+
+@pytest.mark.parametrize("placement", [None, "", "pool", "typo"])
+def test_default_mode_leases_for_every_child_that_does_not_say_studio(by_default, placement):
+    lease, note, outcome = dpp.acquire("sa-1", placement)
+    assert lease is not None and by_default["admit"] == ["sa-1"]
+    assert outcome.label == "ace-ai (pool)" and "ace-ai" in note
+    assert dpp.dispatch_label(placement).startswith("pool (")
+
+
+@pytest.mark.parametrize("fork", [False, True])
+def test_default_mode_runs_an_unmarked_child_on_the_pool(fleet_home, by_default, fork):
+    import tools.delegate_tool as dt
+
+    seen = {}
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-def", parent=parent, behavior=_child_that_reports(seen))
+    if fork:
+        child._inherit_mode = "fork"
+    dt._attach_placement(child, {"goal": "g"})
+    entry = dt._run_single_child(0, "goal", child, parent)
+    assert entry["status"] == "completed", entry
+    assert seen["key"] == "delegate-pool:sa-0-def" and seen["host"] == "192.0.2.16"
+
+
+def test_studio_with_a_reason_runs_here_and_says_why(fleet_home, by_default):
+    import tools.delegate_tool as dt
+
+    seen = {}
+    task = {"goal": "g", "placement": "studio", "studio_reason": "reads\n state.db"}
+    assert dpp.settle_tasks([task]) == ([task], None)
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-st", parent=parent, behavior=_child_that_reports(seen))
+    dt._attach_placement(child, task)
+    entry = dt._run_single_child(0, "goal", child, parent)
+    assert entry["status"] == "completed", entry
+    assert by_default["admit"] == [] and seen["key"] != "delegate-pool:sa-0-st"
+    assert "studio_reason: reads state.db" in seen["goal"]
+    assert child._placement_label.endswith("(studio_reason: reads state.db)")
+    assert dpp.dispatch_label("studio", task["studio_reason"]) == child._placement_label
+
+
+@pytest.mark.parametrize("reason", [None, "", " \n", 7])
+def test_studio_without_a_reason_is_refused_before_any_child_is_built(by_default, monkeypatch, reason):
+    import tools.delegate_tool as dt
+
+    monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", lambda **_kw: pytest.fail("a child was built"))
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a: {})
+    out = json.loads(dt.delegate_task(parent_agent=_Agent(None, depth=0), tasks=[
+        {"goal": "read the vendor changelog"},
+        {"goal": "read the gateway log", "placement": "studio", "studio_reason": reason}]))
+    assert out["error"].startswith("No child started: task 1 has placement \"studio\"")
+    assert "add studio_reason" in out["error"] and "\n" not in out["error"]
+
+
+def test_opt_in_and_off_do_not_ask_for_a_reason(pool, monkeypatch):
+    tasks = [{"goal": "g", "placement": "studio"}, {"goal": "h"}]
+    for value in (dpp.MODE_OPT_IN, dpp.MODE_OFF):
+        monkeypatch.setattr(dpp, "mode", lambda value=value: value)
+        assert dpp.settle_tasks(tasks, "wake") == (tasks, None)
+
+
+def test_a_caller_inside_hermes_names_its_reason_for_tasks_without_a_placement(by_default):
+    tasks, err = dpp.settle_tasks([{"goal": "g"}, {"goal": "h", "placement": "pool"}], "live board")
+    assert err is None and tasks == [{"goal": "g", "placement": "studio", "studio_reason": "live board"},
+                                     {"goal": "h", "placement": "pool"}]
+
+
+def test_a_child_of_a_parent_on_a_pool_host_stays_with_it(by_default, monkeypatch):
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setenv("TERMINAL_SSH_HOST", "192.0.2.7")
+    lease, note, outcome = dpp.acquire("sa-1", None)
+    assert (lease, note) == (None, None) and outcome.host == "192.0.2.7" and by_default["admit"] == []
+
+
+def test_a_pool_outage_in_default_mode_still_runs_the_child_and_labels_it(by_default, monkeypatch):
+    monkeypatch.setattr(dpp, "_admit", lambda *_a: (None, dpp.Refusal("no_capacity", "no lease")))
+    monkeypatch.setattr(dpp, "_pager", lambda *_a: None)
+    lease, note, fell = dpp.acquire("sa-1", None)
+    assert lease is None and "the pool is the default placement but" in note and fell.local_fallback
+    placed = dpp.Outcome("ace-ai", True)
+    n, line = dpp.batch_summary([fell, placed, fell])
+    assert n == 2 and line.startswith("POOL FALLBACK: 2 of 3 children ran on ") and "no_capacity 2" in line
+    assert dpp.batch_summary([placed]) == (0, None)
+    assert dpp.batch_summary([dpp.Outcome("h", False), object()]) == (None, None)
+
+
+def _shadow(monkeypatch, answer):
+    from hermes_cli.fleet_placement import alloc_client
+    asked = []
+
+    def ask(consumer, *, candidates, timeout):
+        asked.append(candidates)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(alloc_client, "shadow_admit", ask)
+    return asked
+
+
+def test_dispatch_warning_names_the_fault_and_is_silent_when_the_pool_can_take_the_child(by_default, monkeypatch):
+    monkeypatch.setattr(dpp, "_shown", lambda _h: "studio")
+    asked = _shadow(monkeypatch, {"host": "ace-ai", "reason": ""})
+    assert dpp.dispatch_warning([None, "studio"]) is None and asked == [["ace-ai"]]
+    assert dpp.dispatch_warning(["studio"]) is None and len(asked) == 1  # nothing bound for the pool: no ask
+    _shadow(monkeypatch, {"host": None, "reason": "no_headroom"})
+    line = dpp.dispatch_warning([None, "studio"])
+    assert line.startswith("POOL FALLBACK: 1 of 2 children will run on studio unless") and "no_headroom" in line
+    _shadow(monkeypatch, ConnectionRefusedError("refused"))
+    assert "the allocator did not answer" in dpp.dispatch_warning([None])
+    monkeypatch.setattr(dpp, "_pool_hosts", lambda: [])
+    assert "no active pool host" in dpp.dispatch_warning([None])
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)
+    assert "pool_placement is off" in dpp.dispatch_warning(["pool"]) and dpp.dispatch_warning([None]) is None
+
+
+def test_schema_says_the_pool_is_the_default_only_in_default_mode(monkeypatch):
+    import tools.delegate_tool as dt
+
+    def texts():
+        out = dt._build_dynamic_schema_overrides()
+        props = out["parameters"]["properties"]["tasks"]["items"]["properties"]
+        return out["description"], props["placement"]["description"], props["studio_reason"]["description"]
+
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
+    top, placement, _ = texts()
+    assert "by default" not in top and "the default" not in placement
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
+    top, placement, reason = texts()
+    assert "fleet pool host by default" in top and "studio_reason" in top
+    assert "Omitted = 'pool', the default" in placement and "refused without" in placement and "Required" in reason
