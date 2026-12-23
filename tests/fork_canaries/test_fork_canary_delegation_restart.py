@@ -76,6 +76,9 @@ def test_the_gateway_delivers_a_finished_units_answer(unit, monkeypatch):  # noq
         def _current_boot_id(self):
             return "200:2.0"
 
+        def _retain_background_task(self, task):
+            return task
+
         def _sweep_orphaned_completion_ledgers(self):  # a different recovery path; it must not deliver the unit
             pass
 

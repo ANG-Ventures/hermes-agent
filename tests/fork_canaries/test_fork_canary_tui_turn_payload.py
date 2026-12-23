@@ -12,7 +12,7 @@ import types
 
 # Bind the state-lock watchdog's real Thread before ``turn_env`` swaps in an inline one, or its endless loop runs
 # on the test thread (tests/tui_gateway/conftest.py does the same).
-import hermes_state_lockowners  # noqa: F401
+import persistence.sqlite._state.lockowners  # noqa: F401
 from tests.tui_gateway.test_turn_system_context import _recording_agent, _session, turn_env  # noqa: F401
 from tui_gateway import server
 

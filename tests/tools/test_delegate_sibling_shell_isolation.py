@@ -278,10 +278,10 @@ def test_pool_placed_child_keeps_its_own_environment_shell():
     from tools import delegate_pool_placement as dpp
 
     _spawn_child("child-a")
-    assert tt._delegate_shell_scope("child-a") is not None
+    assert tt._shell_state_chain("child-a")
     token = dpp._env_key_var.set("pool:lease-1")
     try:
-        assert tt._delegate_shell_scope("child-a") is None
+        assert not tt._shell_state_chain("child-a")
     finally:
         dpp._env_key_var.reset(token)
 

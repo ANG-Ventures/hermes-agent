@@ -471,7 +471,7 @@
       "tests/tools/test_tool_search.py::TestRegression_ToolsetScoping::test_search_catalog_is_scoped_to_session_toolsets",
       "tests/tools/test_tool_search.py::TestRegression_ToolsetScoping::test_scoped_deferrable_names_helper",
       "tests/hermes_cli/test_capability_gap.py::test_drill_shape_through_the_bridge_dispatch",
-      "tests/tools/test_delegate_toolset_scope.py::TestToolsetIntersection::test_strip_blocked_removes_delegation",
+      "tests/agent/subagents/test_delegate_toolset_scope.py::TestToolsetIntersection::test_strip_blocked_removes_delegation",
       "tests/hermes_cli/test_capability_gap.py::test_drill_shape_through_the_real_scope_branch",
       "tests/hermes_cli/test_capability_gap.py::test_named_scope_reason_is_recorded_through_tool_executor",
       "tests/fork_canaries/test_fork_canary_tool_scope_gate.py::test_out_of_scope_call_is_blocked_before_plugins_and_never_runs"
@@ -503,8 +503,8 @@
   {
     "feature": "state pure fork helpers preserve denorm gate and platform session search",
     "tests": [
-      "tests/hermes_state/test_session_list_denorm_reland.py::test_session_list_denorm_flag_is_live_config_only",
-      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle"
+      "tests/persistence_sqlite/core/test_session_list_denorm_reland.py::test_session_list_denorm_flag_is_live_config_only",
+      "tests/persistence_sqlite/conversation_store/test_title_search.py"
     ],
     "paths": [
       "hermes_state_ext.py",
@@ -1351,7 +1351,7 @@
       "tests/fork_canaries/test_fork_canary_delegation_fallback_contract.py"
     ],
     "paths": [
-      "tools/delegate_tool_config.py",
+      "agent/subagents/config.py",
       "hermes_cli/fallback_config.py",
       "hermes_cli/config.py",
       "hermes_cli/config_*.py",
@@ -1385,7 +1385,7 @@
       "gateway/run_turn_runner_*.py",
       "gateway/stream_consumer.py",
       "gateway/stream_consumer_*.py",
-      "tools/process_registry_notifications.py",
+      "agent/completion_notices/*.py",
       "hermes_cli/config_defaults.py",
       "hermes_cli/config_defaults_*.py"
     ],
@@ -1601,7 +1601,7 @@
     ],
     "paths": [
       "hermes_cli/goal_turn_effects.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "gateway/run_goals.py",
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
@@ -1683,7 +1683,7 @@
   {
     "feature": "SessionDB periodic PASSIVE WAL checkpoint runs on its own connection, off SessionDB._lock",
     "tests": [
-      "tests/hermes_state/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock"
+      "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock"
     ],
     "paths": [
       "hermes_state.py",
@@ -1832,7 +1832,7 @@
       "tests/tools/test_async_delegation_compaction.py::test_compacted_other_attempt_writes_its_result_without_reopening"
     ],
     "paths": [
-      "tools/async_delegation.py",
+      "agent/subagents/background.py",
       "tools/async_delegation_*.py"
     ],
     "why": "2026-10-26 Apollo gateway py-spy: state/async-delegations.json had grown to ~10 MB for ~150 records and every locked_registry() enter re-ran json.loads (24-81 ms) plus a per-record sha256 (claim_completion_delivery enters once per delivered event): 13% of gateway GIL samples. Fixed by hermes-agent#2323 (merge efabaac983b5, 2026-10-27): _load caches on (mtime_ns, size, ino, sha256) and skips parse+checksum on a hit (content-hash confirm inside 2 s of mtime), write=True callers get a private copy, delivered terminal outbox bodies are compacted with payload_sha256 (live copy 10.1 MB -> 2.8 MB, pending events byte-identical). Upstream has no tools/async_delegation_store.py (path absent in upstream/main): PR shape is a re-author against upstream's delegation store; repro = 100 read enters on a 10 MB registry -> 1 parse. Not registered: test_unchanged_registry_parses_and_checksums_once (the 100-enters = 1-parse guard) is RED on fork/main itself on macOS: the harness per-test RSS budget trips at 1.00-1.03 GiB grown (limit 1.00 GiB) before its assertion runs.",
@@ -1985,7 +1985,7 @@
       "gateway/run_goals.py",
       "gateway/run_inbound.py",
       "gateway/run_inbound_*.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "hermes_state.py",
       "hermes_state_*.py"
     ],
@@ -2095,7 +2095,7 @@
     "paths": [
       "gateway/session_recovery.py",
       "gateway/run_goals.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "hermes_cli/loops.py",
       "hermes_cli/config_defaults.py",
       "hermes_cli/config_defaults_*.py"
@@ -2328,7 +2328,7 @@
       "gateway/run_turn_runner.py",
       "gateway/run_turn_runner_*.py",
       "hermes_cli/cli_agent_setup_mixin.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tui_gateway/session_auto_continue.py",
       "tui_gateway/session_workdir.py"
@@ -2623,7 +2623,7 @@
       "agent/content_class.py",
       "agent/context_compressor.py",
       "agent/context_compressor_*.py",
-      "agent/context_engine.py",
+      "agent/context_engine/*.py",
       "agent/context_engine_*.py",
       "agent/conversation_compression.py",
       "agent/conversation_compression_*.py",
@@ -2653,7 +2653,7 @@
     ],
     "paths": [
       "agent/codex_owner.py",
-      "agent/credential_pool.py",
+      "agent/credential_pool/*.py",
       "agent/credential_pool_*.py",
       "hermes_cli/auth_codex.py",
       "hermes_cli/auth_codex_*.py"
@@ -2779,12 +2779,12 @@
       "hermes_cli/model_switch.py",
       "hermes_cli/model_switch_*.py",
       "tools/cronjob_tools.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_config.py",
+      "agent/subagents/config.py",
       "tools/kanban_tools.py",
       "tools/kanban_tools_*.py",
-      "tools/x_search_tool.py"
+      "plugins/web/xai/x_search.py"
     ],
     "why": "2026-10-11: a card pinned to an id no lane serves got HTTP 404 on every dispatch for 8 h. Every writer validates the id through one resolver before it is stored. Audit t_11272f83, id A18.",
     "lifecycle": "fork-permanent",
@@ -2828,7 +2828,7 @@
       "hermes_cli/kanban_ops.py",
       "hermes_cli/kanban_output.py",
       "hermes_cli/model_policy.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py"
     ],
     "why": "Owner ruling: Fable and Mythos are orchestrator-only. The gate has to hold at card create, at override and at dispatch, and a cron run never uses Fable as primary or fallback (2026-12-22). Audit t_11272f83, id A19.",
@@ -2899,7 +2899,7 @@
       "gateway/slash_commands_session.py",
       "hermes_cli/cli_agent_setup_mixin.py",
       "hermes_cli/cli_commands_mixin.py",
-      "tools/delegate_tool_config.py"
+      "agent/subagents/config.py"
     ],
     "why": "Persistent reasoning is a session mode with its own wire shape. Treated as an effort level it reaches routes that reject it or is saved as the default. Audit t_11272f83, id A21.",
     "lifecycle": "upstream-intended",
@@ -3061,12 +3061,12 @@
   {
     "feature": "Relay lane identity and per-model relay capacity evidence",
     "tests": [
-      "tests/tools/test_delegate_child_cache_ttl.py",
+      "tests/agent/subagents/test_delegate_child_cache_ttl.py",
       "tests/agent/test_tool_args_key_order.py",
       "tests/agent/test_relay_lane_quota_state.py",
       "tests/agent/test_model_metadata_local_ctx.py",
       "tests/agent/test_model_metadata_local_ctx.py::TestRelayLaneSkipsLocalReprobe::test_relay_lane_with_known_window_makes_no_http_call",
-      "tests/tools/test_delegate_child_cache_ttl.py::test_explicit_1h_kept_on_subscription_lane",
+      "tests/agent/subagents/test_delegate_child_cache_ttl.py::test_explicit_1h_kept_on_subscription_lane",
       "tests/agent/test_banner_quota_cause_and_seat_bound.py",
       "tests/agent/test_wait_notice_capacity.py",
       "tests/fork_canaries/test_fork_canary_relay_door_lane_identity.py::test_a_credit_lane_door_failure_leaves_the_pooled_lanes_usable",
@@ -3079,13 +3079,13 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/conversation_loop.py",
-      "agent/credential_pool.py",
+      "agent/credential_pool/*.py",
       "agent/credential_pool_*.py",
       "agent/fork_ext/relay_capacity.py",
       "agent/model_metadata.py",
       "agent/model_metadata_*.py",
       "agent/relay_lanes.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py"
     ],
     "why": "Every Claude relay lane reaches the same subscriptions, so a per-lane quota verdict in the harness is wrong; the relay's own answer decides. Audit t_11272f83, id A29.",
@@ -3155,7 +3155,7 @@
       "tests/agent/test_shell_hooks_missing.py"
     ],
     "paths": [
-      "agent/shell_hooks.py",
+      "agent/shell_hooks/*.py",
       "agent/shell_hooks_*.py",
       "agent/shell_hooks_missing.py"
     ],
@@ -3225,7 +3225,7 @@
     ],
     "paths": [
       "run_agent.py",
-      "tools/delegate_tool_progress.py",
+      "agent/subagents/progress.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool.py",
@@ -3248,13 +3248,12 @@
       "tests/agent/test_empty_tool_name_loop_dampening.py",
       "tests/agent/test_tool_result_call_order.py",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_budget_replaced_tool_result_reload_replays_what_was_sent",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_interrupted_command_notice_is_not_hidden_by_the_spill_sidecar",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_interrupted_command_notice_survives_the_spill",
+      "tests/agent/test_turn_budget_durable_rows.py",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_dedupe_keeps_a_full_output_whose_newer_copy_replays_truncated",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_persisted_corruption_marker_clears_the_stored_sidecar",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_a_replacement_that_reaches_no_row_is_logged_once",
       "tests/tools/test_tool_result_storage.py::TestSpillover::test_a_reused_call_id_keeps_the_earlier_spill"
     ],
     "paths": [
@@ -3417,7 +3416,7 @@
       "hermes_cli/models_*.py",
       "hermes_cli/models_catalog_static.py",
       "hermes_cli/oneshot.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tui_gateway/methods_config.py",
       "tui_gateway/methods_config_*.py",
@@ -4220,7 +4219,7 @@
       "gateway/run_turn_runner_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
-      "tools/delegate_tool_child_run.py"
+      "agent/subagents/child_run.py"
     ],
     "why": "A 20-minute delegate call looked like a hang, and after a mid-turn reconnect the bubble kept editing through a dead adapter. Audit t_11272f83, id G08.",
     "lifecycle": "upstream-intended",
@@ -4344,7 +4343,7 @@
       "gateway/slash_commands_*.py",
       "hermes_state.py",
       "hermes_state_*.py",
-      "hermes_state_gateway.py"
+      "persistence/sqlite/gateway/*.py"
     ],
     "why": "A turn the person ended with /stop resumed by itself after a restart, and a stale resume could clear a newer stop. Audit t_11272f83, id G13.",
     "lifecycle": "upstream-intended",
@@ -4397,7 +4396,7 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/run_notifications.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool_background.py"
@@ -4420,7 +4419,7 @@
     "paths": [
       "gateway/run_inbound.py",
       "gateway/run_inbound_*.py",
-      "tools/transcription_cloud.py"
+      "speech/transcription/cloud.py"
     ],
     "why": "A voice note that arrived while speech-to-text was starting, or that was cut by /stop, disappeared without a word. Audit t_11272f83, id G16.",
     "lifecycle": "upstream-intended",
@@ -4512,7 +4511,7 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "tools/environments/local.py",
-      "tools/environments/local_*.py",
+      "terminal_backends/local*.py",
       "tools/spawn_nofork.py"
     ],
     "why": "A child forked without exec inherited the asyncio wakeup fd, so a SIGTERM sent to the child ran the gateway's own shutdown handler. Audit t_11272f83, id G20.",
@@ -4703,7 +4702,7 @@
       "tests/gateway/test_plugin_command_channel_context.py::test_plugin_command_sees_channel_context"
     ],
     "paths": [
-      "tools/send_message_tool.py"
+      "gateway/outbound/send.py"
     ],
     "why": "A send_message with no target went to the home channel, sometimes a different server, and plugin commands showed another channel's figures. Audit t_11272f83, id G28.",
     "lifecycle": "upstream-intended",
@@ -4762,7 +4761,7 @@
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
       "tools/discord_tool.py",
-      "tools/environments/local_env_policy.py"
+      "terminal_backends/local_env_policy.py"
     ],
     "why": "A reply to a page in a pages-only channel opened a session on the channel itself; native slash events in a thread carried no parent id. Audit t_11272f83, id D03.",
     "lifecycle": "upstream-intended",
@@ -4789,7 +4788,7 @@
       "gateway/run_adapters.py",
       "gateway/session.py",
       "gateway/session_*.py",
-      "hermes_state_messages.py",
+      "persistence/sqlite/conversation/_store/messages.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py"
     ],
@@ -4861,7 +4860,7 @@
     "tests": [
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_get_file_timeout_retries_then_caches_without_resend_prompt",
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_bad_request_surfaces_immediately_without_retry",
-      "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_download_timeout_stops_after_three_exponential_attempts",
+      "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_download_timeout_stops_after_three_attempts",
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_media_download_uses_dedicated_generous_timeouts",
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_oversized_voice_short_circuits_before_download_or_retry",
       "tests/gateway/test_telegram_network_reconnect.py::test_network_retry_tunables_default",
@@ -5179,7 +5178,7 @@
       "hermes_cli/kanban_drained_pin.py",
       "hermes_cli/kanban_pause_hold.py",
       "hermes_cli/kanban_unknown_pin.py",
-      "tools/async_delegation.py",
+      "agent/subagents/background.py",
       "tools/async_delegation_*.py"
     ],
     "why": "A paused host kept receiving cards, and a pin to a draining host waited 25 minutes with the wrong reason. Audit t_11272f83, id K04.",
@@ -5978,7 +5977,7 @@
       "tools/browser_vault_tool.py",
       "tools/capability_gap_hooks.py",
       "tools/computer_use/tool.py",
-      "tools/environments/ssh.py",
+      "terminal_backends/ssh.py",
       "tools/rail_preflight.py",
       "tools/skills_tool.py",
       "tools/skills_tool_*.py",
@@ -6082,9 +6081,9 @@
       "gateway/run_inbound.py",
       "gateway/run_inbound_*.py",
       "hermes_cli/boomerang_command.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_child_run.py",
+      "agent/subagents/child_run.py",
       "tools/delegate_tool_fork.py",
       "tools/delegate_tool_routing.py"
     ],
@@ -6109,8 +6108,7 @@
       "tests/tools/test_delegation_unit_worker.py",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_dispatchers_command_line_runs_the_unit",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
-      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[8192-invalidating stale cache]",
-      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[131072-Reconciling stale]",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_codex_route_log_hides_the_url_password",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_client_log_hides_the_url_password",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_env_refresh_log_hides_the_url_password",
@@ -6128,12 +6126,12 @@
       "hermes_cli/main.py",
       "hermes_cli/main_*.py",
       "hermes_cli/subcommands/delegation_unit.py",
-      "tools/async_delegation.py",
+      "agent/subagents/background.py",
       "tools/async_delegation_*.py",
       "tools/async_delegation_kanban.py",
       "tools/async_delegation_store.py",
       "tools/delegate_detached.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tools/delegation_unit_worker.py"
     ],
@@ -6162,13 +6160,13 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "tools/delegate_pool_placement.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tools/delegate_tool_admission.py",
       "tools/delegate_tool_sign_grant.py",
-      "tools/environments/delegated_child_qos.py",
+      "terminal_backends/delegated_child_qos.py",
       "tools/environments/local.py",
-      "tools/environments/local_*.py",
+      "terminal_backends/local*.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool.py",
@@ -6199,9 +6197,9 @@
       "agent/agent_runtime_helpers.py",
       "agent/agent_runtime_helpers_*.py",
       "run_agent.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_registry.py"
+      "agent/subagents/registry.py"
     ],
     "why": "A child that passed its wait limit was reported dead while it was still working, and its late result was dropped. Audit t_11272f83, id L04.",
     "lifecycle": "upstream-intended",
@@ -6290,10 +6288,10 @@
       "tests/tools/test_gateway_foreground_deafness.py::TestPollingLoopGuard::test_gateway_turn_refuses_the_incident_loop"
     ],
     "paths": [
-      "tools/file_operations_lint.py",
+      "tools/builtin/files/lint.py",
       "tools/file_operations_lint_*.py",
       "tools/file_operations_lint_shell.py",
-      "tools/file_tools_write_guards.py",
+      "tools/builtin/files/guards.py",
       "tools/pkill_argorder_guard.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
@@ -6316,36 +6314,35 @@
   {
     "feature": "ssh terminal backend: a timed-out command kills its remote group; keepalive fails a dead host fast",
     "tests": [
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_keepalive_flags",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_placed_worker_shell_carries_task_and_host_workspace",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_unplaced_or_delegated_shell_gets_no_kanban_identity",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_run_bash_tags_remote_command_with_its_run_token",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_kill_process_kills_the_client_then_the_remote_group",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_force_kill_runs_a_kill_only_remote_kill_off_thread",
-      "tests/tools/test_ssh_environment.py::test_pidfile_location",
-      "tests/tools/test_ssh_environment.py::test_failed_runtime_write_removes_empty_file_before_fallback",
-      "tests/tools/test_ssh_environment.py::test_remote_group_kill_reaps_the_whole_tree",
-      "tests/tools/test_ssh_environment.py::test_runtime_dir_case_arms_parse_inside_command_substitution",
-      "tests/tools/test_ssh_environment.py::test_remote_deadline_hangs_up_the_command_and_spares_nohup",
-      "tests/tools/test_ssh_environment.py::test_remote_deadline_passes_stdin_and_status_and_leaves_no_watchdog",
-      "tests/tools/test_ssh_environment.py::test_remote_deadline_without_a_positive_timeout_sets_no_deadline",
-      "tests/tools/test_ssh_environment.py::test_finished_command_leaves_no_pidfile_and_kill_is_a_noop",
-      "tests/tools/test_ssh_environment.py::test_next_command_sweeps_a_pidfile_the_command_left",
-      "tests/tools/test_ssh_environment.py::test_kill_dollar_dollar_still_ends_the_command",
-      "tests/tools/test_ssh_environment.py::test_stale_pidfile_sweep_removes_dead_keeps_live_and_foreign",
-      "tests/tools/test_ssh_environment.py::test_stale_pidfile_sweep_without_dir_is_a_noop",
-      "tests/tools/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_env_with_a_live_foreground_command_is_not_reaped",
-      "tests/tools/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_sharing_a_busy_envs_master_is_not_reaped",
-      "tests/tools/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_without_a_command_is_still_reaped",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_dropped_connection_kills_the_remote_command_and_names_it",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_unreachable_host_still_names_the_failure",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_no_marker_and_nothing_running_is_named_without_claiming_a_lost_link",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_completed_command_with_cwd_marker_costs_no_probe",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_other_exit_codes_cost_no_probe",
-      "tests/tools/test_ssh_environment.py::test_remote_group_kill_reports_whether_it_killed_a_live_command"
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_keepalive_flags",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_placed_worker_shell_carries_task_and_host_workspace",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_unplaced_or_delegated_shell_gets_no_kanban_identity",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_run_bash_tags_remote_command_with_its_run_token",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_kill_reaches_the_remote_group_and_the_client",
+      "tests/terminal_backends/test_ssh_environment.py::test_pidfile_location",
+      "tests/terminal_backends/test_ssh_environment.py::test_failed_runtime_write_removes_empty_file_before_fallback",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_group_kill_reaps_the_whole_tree",
+      "tests/terminal_backends/test_ssh_environment.py::test_runtime_dir_case_arms_parse_inside_command_substitution",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_deadline_hangs_up_the_command_and_spares_nohup",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_deadline_passes_stdin_and_status_and_leaves_no_watchdog",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_deadline_without_a_positive_timeout_sets_no_deadline",
+      "tests/terminal_backends/test_ssh_environment.py::test_finished_command_leaves_no_pidfile_and_kill_is_a_noop",
+      "tests/terminal_backends/test_ssh_environment.py::test_next_command_sweeps_a_pidfile_the_command_left",
+      "tests/terminal_backends/test_ssh_environment.py::test_kill_dollar_dollar_still_ends_the_command",
+      "tests/terminal_backends/test_ssh_environment.py::test_stale_pidfile_sweep_removes_dead_keeps_live_and_foreign",
+      "tests/terminal_backends/test_ssh_environment.py::test_stale_pidfile_sweep_without_dir_is_a_noop",
+      "tests/terminal_backends/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_env_with_a_live_foreground_command_is_not_reaped",
+      "tests/terminal_backends/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_sharing_a_busy_envs_master_is_not_reaped",
+      "tests/terminal_backends/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_without_a_command_is_still_reaped",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_dropped_connection_kills_the_remote_command_and_names_it",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_unreachable_host_still_names_the_failure",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_no_marker_and_nothing_running_is_named_without_claiming_a_lost_link",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_completed_command_with_cwd_marker_costs_no_probe",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_other_exit_codes_cost_no_probe",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_group_kill_reports_whether_it_killed_a_live_command"
     ],
     "paths": [
-      "tools/environments/ssh.py"
+      "terminal_backends/ssh.py"
     ],
     "why": "A timed-out command kept running on the remote host, and a dead pool host held a tool call for the whole timeout. Audit t_11272f83, id L08.",
     "lifecycle": "upstream-intended",
@@ -6376,14 +6373,13 @@
   {
     "feature": "MCP: a write refused with \"session not found\" is resent; in-flight call fails fast when its session is lost",
     "tests": [
-      "tests/tools/test_mcp_tool_session_expired.py",
+      "tests/tools/mcp/test_mcp_fork_contracts.py",
       "tests/tools/test_mcp_http_inflight_session_loss.py",
-      "tests/tools/test_mcp_tool_session_expired.py::test_write_refused_by_404_is_resent_once"
+      "tests/tools/mcp/test_mcp_fork_contracts.py::test_write_refused_by_404_is_resent_once"
     ],
     "paths": [
-      "tools/mcp_tool_handlers.py",
-      "tools/mcp_tool_transport.py",
-      "tools/mcp_tool_health.py"
+      "tools/mcp/handlers.py",
+      "tools/mcp/*.py"
     ],
     "why": "After an MCP server restart a refused write was lost, and an in-flight call hung for the full tool timeout. Audit t_11272f83, id L10.",
     "lifecycle": "upstream-intended",
@@ -6399,7 +6395,7 @@
     "tests": [
       "tests/tools/test_registry_unknown_args.py",
       "tests/tools/test_code_kernel_parallel_rpc.py",
-      "tests/tools/test_file_operations.py::TestWriteFilePostWriteVerification::test_write_file_fails_when_content_clobbered",
+      "tests/tools/builtin/files/test_fork_file_tools.py::test_write_file_fails_when_content_clobbered",
       "tests/tools/test_vision_native_fast_path.py::TestHandleVisionAnalyzeFastPath::test_path_aliases_resolve_like_image_url"
     ],
     "paths": [
@@ -6410,7 +6406,7 @@
       "tools/registry.py",
       "tools/vision_tools.py",
       "tools/vision_tools_*.py",
-      "tools/file_operations.py",
+      "tools/builtin/files/operations.py",
       "tools/file_operations_*.py"
     ],
     "why": "A misspelled argument was dropped in silence and the tool ran with defaults; a write that did not persist reported success. Audit t_11272f83, id L11.",
@@ -6564,7 +6560,7 @@
       "hermes_cli/setup_*.py",
       "hermes_cli/update_cmd.py",
       "hermes_cli/update_cmd_*.py",
-      "hermes_state_repair.py",
+      "persistence/sqlite/_state/repair.py",
       "tools/self_repo_guard.py"
     ],
     "why": "A printed remedy with a leading dash or a space failed when it was pasted. Audit t_11272f83, id S05.",
@@ -6587,7 +6583,7 @@
       "gateway/goal_status_delivery.py",
       "gateway/run_goals.py",
       "hermes_cli/goal_judge_chain.py",
-      "hermes_cli/goals.py"
+      "hermes_cli/goals/*.py"
     ],
     "why": "A judge timeout stopped a goal loop although a fallback was configured, and a parked goal posted a line on every check. Audit t_11272f83, id S06.",
     "lifecycle": "upstream-intended",
@@ -6602,10 +6598,10 @@
   {
     "feature": "state.db write lock: holder ledger, hold history, side checkpointer",
     "tests": [
-      "tests/hermes_state/test_writer_autocheckpoint_off.py",
-      "tests/hermes_state/test_write_lock_hold_history.py",
-      "tests/hermes_state/test_write_lock_holder_ledger.py",
-      "tests/hermes_state/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock::test_the_interval_writer_does_not_wait_for_the_checkpoint"
+      "tests/persistence_sqlite/core/test_writer_autocheckpoint_off.py",
+      "tests/persistence_sqlite/core/test_write_lock_hold_history.py",
+      "tests/persistence_sqlite/core/test_write_lock_holder_ledger.py",
+      "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock::test_the_interval_writer_does_not_wait_for_the_checkpoint"
     ],
     "paths": [
       "agent/turn_explainers.py",
@@ -6613,8 +6609,8 @@
       "gateway/run_*.py",
       "hermes_state.py",
       "hermes_state_*.py",
-      "hermes_state_lockowners.py",
-      "hermes_state_maintenance.py"
+      "persistence/sqlite/_state/lockowners.py",
+      "persistence/sqlite/_state/*.py"
     ],
     "why": "2026-10-18: three surfaces failed with \"database is locked\" and nothing named the holder. Audit t_11272f83, id S07.",
     "lifecycle": "upstream-intended",
@@ -6630,14 +6626,14 @@
     "feature": "Session list and search: platform name match, archive retires routing, trigram gate",
     "tests": [
       "tests/tui_gateway/test_desktop_auto_resume.py",
-      "tests/hermes_state/test_session_list_denorm_acceptance.py",
-      "tests/test_hermes_state_core.py",
-      "tests/test_hermes_state_maintenance.py::TestCompressionChainProjection",
-      "tests/hermes_state/test_archive_retires_routing.py",
+      "tests/persistence_sqlite/core/test_session_list_denorm_acceptance.py",
+      "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py",
+      "tests/persistence_sqlite/conversation_store/test_compression_chain_projection.py",
+      "tests/persistence_sqlite/core/test_archive_retires_routing.py",
       "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_info_says_the_session_is_pinned",
-      "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
-      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
-      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+      "tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions",
+      "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_platform_only_query_matches_platform_sessions",
+      "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_channel_and_thread_names_match",
       "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_list_says_which_sessions_are_pinned"
     ],
     "paths": [
@@ -6645,15 +6641,15 @@
       "gateway/run_turn_runner_*.py",
       "hermes_state.py",
       "hermes_state_*.py",
-      "hermes_state_compression.py",
-      "hermes_state_gateway.py",
-      "hermes_state_maintenance.py",
-      "hermes_state_messages.py",
-      "hermes_state_portability.py",
-      "hermes_state_profile_repair.py",
-      "hermes_state_schema.py",
-      "hermes_state_sessions.py",
-      "hermes_state_usage.py",
+      "persistence/sqlite/conversation/_store/compression.py",
+      "persistence/sqlite/gateway/*.py",
+      "persistence/sqlite/_state/*.py",
+      "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/portability.py",
+      "persistence/sqlite/_state/repair.py",
+      "persistence/sqlite/_schema*.py",
+      "persistence/sqlite/conversation/_store/sessions.py",
+      "persistence/sqlite/conversation/_store/usage.py",
       "tui_gateway/methods_session.py",
       "tui_gateway/methods_session_*.py",
       "tui_gateway/server.py",
@@ -6716,7 +6712,7 @@
   {
     "feature": "A test process is refused the live home, state.db and board (hermes_test_context); cwd probe survives a dead mount",
     "tests": [
-      "tests/hermes_state/test_session_db_leak_sweep.py",
+      "tests/persistence_sqlite/core/test_holder_leak_sweep.py",
       "tests/test_proc_cwd.py",
       "tests/hermes_cli/test_managed_scope_test_context.py",
       "tests/hermes_cli/test_kanban_worker_leftover_reap.py",
@@ -6729,7 +6725,7 @@
       "hermes_constants_scratch.py",
       "hermes_constants_scratch_*.py",
       "hermes_proc_cwd.py",
-      "hermes_state_guard.py",
+      "persistence/sqlite/_state/guard.py",
       "hermes_test_context.py"
     ],
     "why": "A pytest run that opened the live board or state.db changed production data; psutil cwd() on a dead NFS mount froze the dispatcher. Audit t_11272f83, id S11.",
@@ -6754,7 +6750,7 @@
       "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_in_process_turn",
       "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_the_footer_rides_the_final_message_as_metadata",
       "tests/tui_gateway/test_tui_gateway_server.py::test_session_resume_does_not_rebind_after_client_gone_interrupt_claim",
-      "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+      "tests/tui_gateway/test_tui_gateway_server_history_guards.py::test_interrupt_only_clears_own_session_pending",
       "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_no_footer_unless_it_is_switched_on"
     ],
     "paths": [
@@ -6781,10 +6777,10 @@
       "tests/acp_adapter/test_acp_delegate_inline.py"
     ],
     "paths": [
-      "acp_adapter/server.py",
-      "tools/delegate_tool.py",
+      "acp_adapter/*.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_dispatch.py"
+      "agent/subagents/*.py"
     ],
     "why": "An ACP client has no consumer for a background completion, so the child's result was never shown. Audit t_11272f83, id U02.",
     "lifecycle": "upstream-intended",
@@ -7029,7 +7025,7 @@
       "tests/context_engine/test_anchored_trigger_no_double_skew.py"
     ],
     "paths": [
-      "agent/context_engine.py",
+      "agent/context_engine/*.py",
       "agent/context_engine_*.py",
       "agent/turn_api_call.py",
       "agent/turn_context.py",
@@ -7117,8 +7113,8 @@
       "tests/tools/test_docker_mounted_host_session_cwd.py"
     ],
     "paths": [
-      "tools/environments/base_output.py",
-      "tools/environments/base_session_env.py"
+      "terminal_backends/environment_output.py",
+      "terminal_backends/environment_session_env.py"
     ],
     "why": "Worker identity variables leaked from one execution into every later shell of the same backend, and the terminal returned empty output with exit 0 for every command. Audit t_11272f83, id L13.",
     "lifecycle": "upstream-intended",
@@ -7381,7 +7377,7 @@
     "tests": [
       "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it",
       "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_with_time_left_is_used_as_is",
-      "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone",
+      "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_ships_no_bundled_gemini",
       "tests/plugins/model_providers/test_google_ai_ultra.py::test_explicit_effort_wins_over_suffix",
       "tests/plugins/model_providers/test_google_ai_ultra.py::test_pool_refreshes_ultra_rows_ahead_of_expiry_and_keeps_grants_unforked",
       "tests/agent/test_provider_client_seam.py::test_an_out_of_tree_profile_supplies_the_client_through_create_openai_client",
@@ -7392,7 +7388,7 @@
       "agent/agent_runtime_helpers_*.py",
       "agent/auxiliary_client.py",
       "agent/auxiliary_client_*.py",
-      "agent/credential_pool.py",
+      "agent/credential_pool/*.py",
       "agent/credential_pool_*.py",
       "agent/credential_pool_plugin.py",
       "hermes_cli/auth_oauth_grants.py",

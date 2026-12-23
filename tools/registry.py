@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 from hermes_constants import hermes_home_key, normalize_scope
 from tools.context import ToolNotStarted, hosted_tool_refusal, run_async
