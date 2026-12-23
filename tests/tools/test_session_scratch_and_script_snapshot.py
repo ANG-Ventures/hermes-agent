@@ -59,7 +59,7 @@ def test_apply_session_scratch_env_follows_the_bridged_session(home):
 
 
 def test_terminal_child_env_carries_session_scratch(home, monkeypatch):
-    from tools.environments import local
+    from terminal_backends import local
     monkeypatch.setenv("HERMES_SESSION_ID", "sess-env")
     env = local._make_run_env({})
     assert env.get(hc.SESSION_SCRATCH_ENV) == str(home / "var" / "scratch" / "sess-env")

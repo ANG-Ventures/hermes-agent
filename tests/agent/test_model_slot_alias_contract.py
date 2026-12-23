@@ -245,7 +245,7 @@ def test_c_cron_job_is_stored_as_the_slot_and_fires_as_the_id(aliased, monkeypat
 # ── (d) delegate_task(model='sol') ─────────────────────────────────────────────
 
 def test_d_delegate_runs_the_id_on_the_alias_lane(aliased, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from hermes_cli import model_registry
 
     seen = []

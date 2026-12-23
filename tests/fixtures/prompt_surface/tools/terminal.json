@@ -1,15 +1,14 @@
 {
-  "description": "Run shell commands on the OS/shell/backend named in your environment section. The working directory, files and exported variables persist between calls: activate a virtualenv or export once, not before every command.\n\nUse read_file, search_files, patch and write_file instead of cat/head/tail, grep/find/ls, sed/awk and echo/heredoc. Output is auto-truncated with the full text saved to a file; never pipe through head/tail to shorten it.\n\nForeground (default) returns as soon as the command finishes. To wait a fixed time, run the wait in the foreground; never background a sleep or polling loop. Background is only for commands that must keep running after this call returns; health-check a server in a separate call. Collect a bounded job (tests, builds, deploys) with process_manage(action=\"wait\", timeout=...) or process_manage(action=\"log\"), not notify=true: exit notifications are off by default in messaging gateways and invite a duplicate reply. When a command changes directory, trust the result's \"cwd\" instead of prefixing later commands with cd.\n",
+  "description": "Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.\n\nForeground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's \"cwd\" after a cd. Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked; for several files or counts, call them in parallel or loop in execute_code.",
   "name": "terminal",
   "parameters": {
     "properties": {
       "background": {
         "default": false,
-        "description": "Keep running after this call returns; returns a session_id. For anything with a defined end (tests, builds, deploys), get the result with process_manage(action=wait, timeout=...) or process_manage(action=log).",
+        "description": "Only for commands that must keep running after this call returns; returns a session_id.",
         "type": "boolean"
       },
       "command": {
-        "description": "The shell command to execute",
         "type": "string"
       },
       "heartbeat": {
@@ -30,7 +29,7 @@
             "type": "array"
           }
         ],
-        "description": "With background=true: notify=['pattern', ...] notifies when a line matches — only for one-shot readiness signals on processes that never exit (e.g. ['Application startup complete']); rate-limited and auto-disabled if it over-fires. Do NOT use notify=true for bounded jobs (builds, tests, deploys): use process_manage(action=wait, timeout=...) or process_manage(action=log) instead. Exit notifications are off by default in messaging gateways (display.background_process_agent_notify), and when on they re-enter as a turn that invites a duplicate reply. Omit for silent daemons."
+        "description": "With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons."
       },
       "persist_on_release": {
         "default": false,
@@ -43,7 +42,7 @@
         "type": "boolean"
       },
       "timeout": {
-        "description": "Max seconds to wait (default: 180, foreground max: 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
+        "description": "Max seconds (default 180, foreground max 600). Finishing early returns at once, so set it generously. Above 600s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
         "minimum": 1,
         "type": "integer"
       },

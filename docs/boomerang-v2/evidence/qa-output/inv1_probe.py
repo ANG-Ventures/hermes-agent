@@ -25,8 +25,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from run_agent import AIAgent
-from tools import delegate_tool
-from tools.delegate_tool import delegate_task
+from agent.subagents import spawn as delegate_tool
+from agent.subagents.spawn import delegate_task
 
 assert os.path.realpath(delegate_tool.__file__).startswith(os.path.realpath(tree)), delegate_tool.__file__
 
@@ -77,7 +77,7 @@ with ExitStack() as st:
     st.enter_context(patch.object(AIAgent, "_anthropic_messages_create", _create))
     st.enter_context(patch.object(AIAgent, "_persist_session", lambda self, *a, **k: None))
     st.enter_context(patch.object(AIAgent, "_save_trajectory", lambda self, *a, **k: None))
-    st.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+    st.enter_context(patch("agent.subagents.config._load_config", return_value={}))
     parent = AIAgent(api_key="test-key", base_url="http://127.0.0.1:18810/anthropic", provider="claude-alr",
                      model="claude-fable-5-1", api_mode="anthropic_messages", quiet_mode=True,
                      skip_context_files=True, skip_memory=True, session_id="20261018_200000_parent")
@@ -96,7 +96,7 @@ with ExitStack() as st:
         c = real_build(*a, **k)
         return _wire(c) if getattr(c, "provider", None) == "claude-alr" else c
 
-    st.enter_context(patch("tools.delegate_tool._build_child_agent", side_effect=_build_and_wire))
+    st.enter_context(patch("agent.subagents.spawn._build_child_agent", side_effect=_build_and_wire))
     kw = {"goal": "verify the canary", "parent_agent": parent, "background": False}
     if case == "inherit_true":
         kw["inherit_context"] = True

@@ -16,7 +16,7 @@ import pytest
 
 import agent.fork_ext.relay_headers as rh
 from run_agent import AIAgent
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 from tools import delegate_tool_fork as fork
 from tests.tools.test_delegate_tool_fork_mode import _make_parent, _patches
 
@@ -45,11 +45,11 @@ def _durable_elr_fork_record(monkeypatch):
     from gateway.session_context import restore_session_vars, set_session_vars
     parent = _elr_parent()
     monkeypatch.setattr(fork, "fork_eligible", lambda *a: (True, ""))
-    monkeypatch.setattr("tools.delegate_tool._resolve_child_runtime",
+    monkeypatch.setattr("agent.subagents.spawn._resolve_child_runtime",
                         lambda *a, **kw: {**_elr_runtime(), "model": parent.model, "command": None, "args": []})
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={"model": "w", "fallback_providers": []}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={"model": "w", "fallback_providers": []}))
         child = dt._build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
                                       max_iterations=4, task_count=1, parent_agent=parent,
                                       inherit_mode="fork", inherit_parent_route=True)
@@ -81,7 +81,7 @@ def test_elr_fork_child_rebuilt_after_a_restart_is_refused_as_seat_known(monkeyp
     restored = _durable_elr_fork_record(monkeypatch)
     requests = []
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _elr_runtime)
-    with ExitStack() as stack, caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with ExitStack() as stack, caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         _patches(stack)
         stack.enter_context(patch.object(AIAgent, "_anthropic_messages_create",
                                          lambda self, kwargs, **kw: requests.append(kwargs)))

@@ -61,15 +61,15 @@ def main(argv=None) -> int:
     vmain._advertise_agent_env()
     vmain._apply_process_env_files()
 
-    from tools import env_passthrough
+    from terminal_backends import env_passthrough
     real_passthrough = env_passthrough.get_all_passthrough
     if a.without_profile_git:
         env_passthrough.get_all_passthrough = lambda: frozenset(
             n for n in real_passthrough() if not IDENTITY_NAME_RE.fullmatch(n))
-    from tools.environments import ssh as _ssh
-    from tools.environments.remote_common import resolve_passthrough_env
+    from terminal_backends import ssh as _ssh
+    from terminal_backends.remote_common import resolve_passthrough_env
     from tools.terminal_tool import _get_env_config
-    from tools.terminal_tool_backends import _create_environment, _ssh_config_from_config
+    from terminal_backends.backends import _create_environment, _ssh_config_from_config
 
     cfg = _get_env_config()
     # An instance-private ControlMaster (Prism 0aac8d745a32): the inherited ``run<id>`` scope is board-local, so
@@ -78,7 +78,7 @@ def main(argv=None) -> int:
     out = {"env_type": cfg["env_type"], "emails": None, "forwarded": {}}
     if cfg["env_type"] == "ssh":
         values, _unset = resolve_passthrough_env(explicit_forward=_ssh._placed_lease_env_names(),
-                                                 hermes_env_loader=_ssh._load_hermes_env_vars)
+                                                 hermes_env_loader=_ssh.load_hermes_env_vars)
         out["forwarded"] = {n: (values[n] if n in _EMAIL_NAMES else "") for n in sorted(values)
                             if IDENTITY_NAME_RE.fullmatch(n)}
         env = _create_environment("ssh", "", a.workspace, a.timeout, ssh_config=_ssh_config_from_config(cfg),

@@ -8,7 +8,7 @@ import importlib
 
 import pytest
 
-import agent.context_engine as ce
+import agent.context_engine.contract as ce
 
 
 @pytest.fixture(autouse=True)

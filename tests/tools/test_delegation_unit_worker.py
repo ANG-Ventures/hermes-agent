@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_kanban as akb
 from tools import async_delegation_store as store
 from tools import delegation_unit_worker as duw

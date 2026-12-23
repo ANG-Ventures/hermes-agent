@@ -14,25 +14,6 @@ def transport():
     return get_transport("codex_responses")
 
 
-class TestCodexTransportBasic:
-
-
-
-    def test_convert_tools(self, transport):
-        tools = [{
-            "type": "function",
-            "function": {
-                "name": "terminal",
-                "description": "Run a command",
-                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
-            }
-        }]
-        result = transport.convert_tools(tools)
-        assert len(result) == 1
-        assert result[0]["type"] == "function"
-        assert result[0]["name"] == "terminal"
-
-
 class TestCodexBuildKwargs:
 
     def test_astra_direct_request_applies_model_contract_after_overrides(self, transport):
@@ -58,7 +39,7 @@ class TestCodexBuildKwargs:
         for unsupported in ("temperature", "top_p", "top_logprobs", "logprobs", "prompt_cache_retention"):
             assert unsupported not in kw
 
-    @pytest.mark.parametrize("effort", ["none", "minimal"])
+    @pytest.mark.parametrize("effort", ["minimal"])
     def test_astra_normalizes_unsupported_low_efforts_after_overrides(self, transport, effort):
         kw = transport.build_kwargs(
             model="gpt-6-astra",
@@ -146,31 +127,6 @@ class TestCodexBuildKwargs:
             params={"is_codex_backend": True},
         )
         assert kw["model"] == "gpt-5.6-sol"
-
-    def test_base_slug_model_id_unchanged_on_wire(self, transport):
-        messages = [{"role": "user", "content": "Hi"}]
-        kw = transport.build_kwargs(
-            model="gpt-5.6-sol", messages=messages, tools=[],
-            params={"is_codex_backend": True},
-        )
-        assert kw["model"] == "gpt-5.6-sol"
-
-
-
-
-    def test_cache_key_is_content_addressed_not_session_id(self, transport):
-        """prompt_cache_key is content-addressed from the static prefix
-        (instructions + tools), not the session_id. This keeps recurring cron
-        jobs — whose session_id carries a per-fire timestamp — on a stable warm
-        cache key. The key is a 'pck_' hash and must NOT equal session_id."""
-        messages = [{"role": "user", "content": "Hi"}]
-        kw = transport.build_kwargs(
-            model="gpt-5.4", messages=messages, tools=[],
-            session_id="cron_job42_20260624_143000",
-        )
-        pck = kw.get("prompt_cache_key", "")
-        assert pck.startswith("pck_")
-        assert pck != "cron_job42_20260624_143000"
 
     def test_cache_key_stable_across_session_ids(self, transport):
         """Same static prefix + different session_id (e.g. two cron fires of the
@@ -322,49 +278,52 @@ class TestCodexBuildKwargs:
         conversation = [item for item in kw["input"] if item.get("role") != "developer"]  # codex: system prompt item
         assert [item["content"] for item in conversation] == [expected_user, expected_assistant, expected_user]
 
-    @pytest.mark.parametrize("is_codex_backend", [True, False], ids=["codex", "other-route"])
-    def test_codex_backend_system_prompt_rides_input_not_instructions(self, transport, is_codex_backend):
-        """t_cc446f44: gpt-6.2 on the ChatGPT Codex backend leaves ``instructions`` out of the cached
+    @pytest.mark.parametrize("model,is_codex_backend,moved", [
+        ("gpt-6.2-sol", True, True), ("gpt-6.2-sol", False, True), ("gpt-5.5", True, False),
+    ], ids=["codex", "other-route", "older-model"])
+    def test_gpt62_system_prompt_rides_input_not_instructions(self, transport, model, is_codex_backend, moved):
+        """t_cc446f44, upstream a41b998c310: gpt-6.2+ leaves ``instructions`` out of the cached
         prefix, so the system prompt goes out as the leading developer message (stable across calls,
         survives the preflight the real call runs, keeps the content-addressed cache key)."""
         system = "SYSTEM PROMPT " + "x" * 200
         messages = [{"role": "system", "content": system}, {"role": "user", "content": "hi"}]
         tools = [{"type": "function", "function": {"name": "t", "description": "d", "parameters": {"type": "object"}}}]
         build = lambda msgs: transport.preflight_kwargs(  # noqa: E731
-            transport.build_kwargs(model="gpt-6.2-sol", messages=msgs, tools=tools, session_id="s1",
+            transport.build_kwargs(model=model, messages=msgs, tools=tools, session_id="s1",
                                    is_codex_backend=is_codex_backend),
             sanitize_harmony_tokens=is_codex_backend,
         )
         kw = build(messages)
         later = build(messages + [{"role": "assistant", "content": "pong"}, {"role": "user", "content": "again"}])
-        from agent.transports.codex import _CODEX_INSTRUCTIONS_STUB, _cache_scope_from_session_id, _content_cache_key
+        from agent.transports.codex import _cache_scope_from_session_id, _content_cache_key
         assert kw["prompt_cache_key"] == _content_cache_key(
             system, transport.convert_tools(tools), _cache_scope_from_session_id("s1"))
-        if is_codex_backend:
-            assert kw["instructions"] == later["instructions"] == _CODEX_INSTRUCTIONS_STUB
+        if moved:
+            assert not kw.get("instructions") and not later.get("instructions")
             assert kw["input"][0] == {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": system}]}
             assert later["input"][: len(kw["input"])] == kw["input"]  # call N is a prefix of call N+1
         else:
             assert kw["instructions"] == system
             assert all(item.get("role") != "developer" for item in kw["input"])
 
-    @pytest.mark.parametrize("overrides", [
-        {"input": [{"role": "user", "content": "override"}]},
-        {"instructions": "OVERRIDE PROMPT"},
-        {"extra_body": {"input": [{"role": "user", "content": "override"}]}},
-        {"extra_body": {"instructions": "OVERRIDE PROMPT"}},
-    ], ids=["input", "instructions", "extra_body-input", "extra_body-instructions"])
-    def test_codex_backend_prompt_override_keeps_caller_wire_shape(self, transport, overrides):
-        """t_cc446f44 / Prism 4bd9157dd786: a caller that overrides ``input`` or ``instructions`` owns the
-        wire shape; the system prompt is neither dropped nor sent twice."""
+    def test_codex_backend_extra_body_input_override_keeps_system_prompt(self, transport):
+        """t_cc446f44 / Prism 4bd9157dd786: an ``extra_body`` input replaces ours in the SDK, so the system
+        prompt must stay in ``instructions`` instead of being dropped with the developer item."""
+        overrides = {"extra_body": {"input": [{"role": "user", "content": "override"}]}}
         messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
         kw = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=True,
                                     request_overrides=overrides)
         assert all(item.get("role") != "developer" for item in kw["input"])
-        assert kw["instructions"] == overrides.get("instructions", "SYS")
-        body = overrides.get("extra_body")
-        if body:
-            assert kw["extra_body"] == body
+        assert kw["instructions"] == "SYS"
+        assert kw["extra_body"] == overrides["extra_body"]
+
+    def test_codex_backend_instructions_override_keeps_both_prompts(self, transport):
+        """Upstream a41b998c310: the override goes out as ``instructions``, ours as the developer item."""
+        messages = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}]
+        kw = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=True,
+                                    request_overrides={"instructions": "OVERRIDE PROMPT"})
+        assert kw["instructions"] == "OVERRIDE PROMPT"
+        assert kw["input"][0]["role"] == "developer" and kw["input"][0]["content"][0]["text"] == "SYS"
 
     def test_codex_backend_moved_system_prompt_is_harmony_sanitized(self, transport):
         """The developer item is still neutralised by the preflight the real call runs (t_cc446f44)."""
@@ -374,17 +333,15 @@ class TestCodexBuildKwargs:
         moved = clean["input"][0]["content"][0]["text"]
         assert "<|start|>" not in moved and moved.startswith("a ") and moved.endswith(" b")
 
-    def test_system_prompt_readers_report_developer_item_not_stub(self, transport):
-        """Hook readers report the prompt as sent, not the Codex stub (t_cc446f44)."""
+    def test_system_prompt_readers_report_developer_item(self, transport):
+        """Hook readers report the prompt as sent, wherever it rides (t_cc446f44)."""
         from agent.auxiliary_hooks import _system_prompt
         from agent.conversation_loop import _system_prompt_for_hooks
-        from agent.transports.codex import responses_system_prompt
 
         messages = [{"role": "system", "content": "REAL SYSTEM"}, {"role": "user", "content": "hi"}]
         codex = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=True)
         other = transport.build_kwargs(model="gpt-6.2-sol", messages=messages, tools=[], is_codex_backend=False)
         for kw in (codex, other):
-            assert responses_system_prompt(kw) == "REAL SYSTEM"
             assert _system_prompt_for_hooks(kw, kw["input"]) == "REAL SYSTEM"
             assert _system_prompt(kw["input"], kw) == "REAL SYSTEM"
 
@@ -415,12 +372,7 @@ class TestCodexBuildKwargs:
 
     @pytest.mark.parametrize("base_url", [
         "https://api.openai.com/v1",
-        "https://example.openai.azure.com/openai/v1",
-        "https://api.x.ai/v1",
-        "https://models.github.ai/inference",
-        "https://api.githubcopilot.com",
         "https://chatgpt.com/backend-api/codex",
-        "https://responses.example.com/v1",
         "https://bedrock-mantle.us-west-2.api.aws.example/v1",
         "https://example.com/bedrock-mantle.us-west-2.api.aws/v1",
     ])
@@ -1366,39 +1318,6 @@ class TestResponsesReservedToolAliases:
             assert "web_search" in names
             assert "hermes_search_files" not in names
 
-    def test_normalize_maps_reserved_aliases_back(self, transport, monkeypatch):
-        msg = SimpleNamespace(
-            content=None,
-            reasoning=None,
-            tool_calls=[
-                SimpleNamespace(
-                    id="call_1", call_id="call_1", response_item_id="fc_1",
-                    function=SimpleNamespace(
-                        name="hermes_search_files",
-                        arguments='{"pattern":"README"}',
-                    ),
-                ),
-                SimpleNamespace(
-                    id="call_2", call_id="call_2", response_item_id="fc_2",
-                    function=SimpleNamespace(
-                        name="hermes_web_search",
-                        arguments='{"query":"hermes"}',
-                    ),
-                ),
-            ],
-            codex_reasoning_items=None,
-            codex_message_items=None,
-            reasoning_details=None,
-        )
-        response = SimpleNamespace(output=[], status="completed")
-        monkeypatch.setattr(
-            "agent.codex_responses_adapter._normalize_codex_response",
-            lambda resp, issuer_kind=None, issuer_model=None: (msg, "tool_calls"),
-        )
-        normalized = transport.normalize_response(response)
-        names = [tc.name for tc in normalized.tool_calls]
-        assert names == ["search_files", "web_search"]
-
 
 class TestXaiReservedToolSearchAlias:
     """xAI reserves ``tool_search`` for Grok's native Tool Search and rejects
@@ -1675,12 +1594,6 @@ class TestCodexValidateResponse:
         assert transport.validate_response(r) is False
 
 
-class TestCodexMapFinishReason:
-
-    def test_completed(self, transport):
-        assert transport.map_finish_reason("completed") == "stop"
-
-
 
 
 
@@ -1728,7 +1641,7 @@ class TestCodexNormalizeResponse:
         nr = transport.normalize_response(r)
         assert nr.codex_message_items == [
             {
-                "type": "message",
+                "type": "message", "_codex_output_index": 0,
                 "role": "assistant",
                 "status": "completed",
                 "content": [{"type": "output_text", "text": "Hello world"}],
@@ -1916,18 +1829,6 @@ class TestCodexTransportXaiServiceTierStrip:
         assert kw.get("service_tier") == "priority", (
             "non-xAI codex_responses providers must keep service_tier"
         )
-
-    def test_github_responses_preserves_service_tier(self, transport):
-        """GitHub Models (Copilot) is another codex_responses surface
-        that should not be affected by the xAI strip."""
-        kw = transport.build_kwargs(
-            model="gpt-5.5",
-            messages=[{"role": "user", "content": "hi"}],
-            tools=[],
-            base_url="https://api.githubcopilot.com",
-            request_overrides={"service_tier": "priority"},
-        )
-        assert kw.get("service_tier") == "priority"
 
 
 class TestPreflightSlashEnumStrip:

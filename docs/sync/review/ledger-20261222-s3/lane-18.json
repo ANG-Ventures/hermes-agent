@@ -1,0 +1,76 @@
+{
+ "lane": "18",
+ "card": "t_bf9d9b20",
+ "resolved": [
+  "agent/auxiliary_client.py",
+  "agent/client_lifecycle.py",
+  "agent/transports/codex.py",
+  "agent/aux_accounting.py",
+  "agent/codex_runtime.py",
+  "agent/acp_client.py",
+  "agent/auxiliary_health.py",
+  "agent/auxiliary_hooks.py",
+  "agent/bedrock_adapter.py",
+  "agent/codex_headers.py",
+  "agent/codex_responses_adapter.py",
+  "agent/transports/chat_completions.py",
+  "tests/agent/test_codex_xai_oauth_recovery.py",
+  "tests/agent/test_run_agent_codex_responses.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "agent/auxiliary_error_policy.py",
+  "agent/auxiliary_profile_gates.py",
+  "hermes_cli/goal_judge_chain.py",
+  "tests/agent/test_anthropic_credential_ownership.py",
+  "tests/agent/test_auxiliary_anthropic_foundry_key.py",
+  "tests/agent/test_auxiliary_pool_exhausted_fallback.py",
+  "tests/agent/test_aux_runtime_follows_credential_swap.py",
+  "tests/agent/test_codex_no_tools_nonetype.py",
+  "tests/agent/test_compression_fallen_back_live_credential.py",
+  "tests/agent/test_credential_rotation_route_settings.py",
+  "tests/agent/test_lcm_context_window_fallback.py",
+  "tests/agent/test_pool_rotation_prepares_entry.py",
+  "tests/agent/test_route_verdicts_route_moves.py",
+  "tests/agent/transports/test_codex_transport_cron_scope.py",
+  "tests/agent/transports/test_codex_transport.py"
+ ],
+ "followups": [
+  {
+   "file": "agent/agent_init.py",
+   "function": "_resolve_per_model_threshold and the other callers of _compression_threshold_for_model",
+   "change": "keep the fork's call `_cthresh_fn(agent.model, agent.provider)`; upstream's allow_codex_gpt55_autoraise argument does not exist on the resolved function (the fork gates builtins with per_model_builtins_enabled). Inside `with suppress(Exception)` the TypeError would be silent and the threshold lost.",
+   "lane": "33"
+  },
+  {
+   "file": "agent/replay_cleanup.py",
+   "function": "module imports",
+   "change": "add `import re` after the module docstring imports: the clean merge dropped the import, line 201 still calls re.sub (NameError on every Codex app-server turn start). No lane owns the file.",
+   "lane": "50"
+  },
+  {
+   "file": "hermes_cli/kanban_headroom.py",
+   "function": "lines 1005 and 1062",
+   "change": "import run_control_scope, control_socket_path, control_sockets from terminal_backends.ssh, not tools.environments.ssh (the old path raises ImportError on lane 37's tree)",
+   "lane": "50"
+  },
+  {
+   "file": "hermes_cli/kanban_worker_hosts.py",
+   "function": "line 63",
+   "change": "import run_control_scope from terminal_backends.ssh",
+   "lane": "50"
+  },
+  {
+   "file": "hermes_cli/kanban_worker_ident_probe.py",
+   "function": "lines 69 and 70",
+   "change": "import ssh and remote_common from terminal_backends, not tools.environments",
+   "lane": "50"
+  },
+  {
+   "file": "tests/agent/test_primary_runtime_restore.py",
+   "function": "lines 600 and 623",
+   "change": "`agent._swap_credential(...) is True` -> `is SwapOutcome.SWAPPED`, with `from run_agent import SwapOutcome` (fork's tri-state)",
+   "lane": "33"
+  }
+ ]
+}

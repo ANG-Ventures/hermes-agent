@@ -1,0 +1,118 @@
+{
+ "lane": "17",
+ "card": "t_6f5becd4",
+ "resolved": [
+  "browser/session_cdp.py",
+  "plugins/web/firecrawl/provider.py",
+  "tests/bots/desktop/test_bot_desktop_browser_fence.py",
+  "tests/bots/desktop/test_bot_desktop_runtime.py",
+  "tests/e2e/core/security/test_attach_handshake.py",
+  "tests/tools/test_browser_use_harness.py",
+  "tools/bot_desktop/browser.py",
+  "tools/bot_desktop/sandbox_host.py",
+  "tools/bot_mode_dm.py",
+  "tools/browser_cdp_tool.py",
+  "tools/browser_supervisor.py",
+  "tools/browser_use_cli.py"
+ ],
+ "deleted": [
+  "tools/browser_session_lifecycle.py"
+ ],
+ "extra_edits": [
+  "bots/desktop/sandbox_host.py",
+  "bots/dm_delivery.py",
+  "browser/desktop_profile.py",
+  "browser/session_lifecycle.py",
+  "browser/supervisor.py",
+  "tests/browser/test_session_daemon_teardown.py",
+  "tests/cli/test_chrome_launcher_keychain_guard.py",
+  "tests/tools/test_browser_eval_shim_args.py",
+  "tests/tools/test_browser_suspect_recycle.py",
+  "tests/tools/test_browser_tool_real_profile.py",
+  "tests/tools/test_browser_use_cli.py",
+  "tests/tools/test_browser_use_lease_contract.py",
+  "tests/tools/test_browser_use_vault_target.py",
+  "tests/tools/test_browser_use_vault_transaction.py",
+  "tests/tools/test_builtin_browser_bot_desktop_fence.py",
+  "tests/tools/test_builtin_browser_cdp_override.py",
+  "tests/tools/test_builtin_browser_env_loopback_no_proxy.py",
+  "tests/tools/test_builtin_browser_eval_supervisor_path.py",
+  "tests/tools/test_builtin_browser_headed_mode.py",
+  "tests/tools/test_builtin_browser_lightpanda.py",
+  "tests/tools/test_builtin_browser_lightpanda_serve.py",
+  "tests/tools/test_builtin_browser_open_timeout.py",
+  "tests/tools/test_builtin_browser_orphan_reaper.py",
+  "tests/tools/test_builtin_browser_secret_exfil.py",
+  "tests/tools/test_builtin_browser_supervisor_capture.py",
+  "tests/tools/test_builtin_browser_supervisor_healthcheck.py",
+  "tests/tools/test_builtin_browser_windows_headless.py",
+  "tests/tools/test_rail_preflight.py",
+  "tools/browser_camofox.py",
+  "tools/browser_lease.py",
+  "tools/browser_tool.py",
+  "tools/browser_tool_cdp.py",
+  "tools/browser_tool_cloud.py",
+  "tools/browser_tool_lifecycle.py",
+  "tools/browser_tool_real_profile.py",
+  "tools/browser_tool_session.py",
+  "tools/browser_tool_snapshot.py",
+  "tools/browser_use_target.py"
+ ],
+ "followups": [
+  {
+   "file": "pyproject.toml",
+   "where": "dependency browser-harness (and uv.lock)",
+   "change": "lane 02: see OPERATOR-DECISION 1. Upstream pins 0.1.16, which has no lease_acquire/lease_check/lease_release request."
+  },
+  {
+   "file": "agent/delegation_context.py",
+   "where": "spare_dispatched_workers, _live_dispatched_worker_roots",
+   "change": "lane 06: keep both fork functions; terminal_backends/process_registry_termination.py imports the first on every host tree-kill. Lane 06's WIP has them: with it the tests/browser launcher files are green."
+  },
+  {
+   "file": "tools/browser_vault_tool.py",
+   "where": "evaluate/focus calls",
+   "change": "lane 01: supervisor contract is evaluate_runtime(expr, *, return_by_value, await_promise, timeout, session_id, target_id, deadline, dispatch_guard), success carries `document`, a fenced failure carries `outcome`; focus_page returns session_id AND target_id. fit_default_socket_dir is gone upstream (namespace_harness_dirs does it): import it nowhere."
+  },
+  {
+   "file": "cli.py",
+   "where": "startup notices",
+   "change": "lane 10: keep the call of tools.browser_use_cli.default_downgrade_notice (base cli.py:1077). In the scaffold (upstream's side) nothing calls it."
+  },
+  {
+   "file": "hermes_cli/cli_commands_mixin.py",
+   "where": "/browser use [off] and the browser status line",
+   "change": "lane 10: keep set_browser_use_mode (base line 255) and the is_browser_use_cli_mode probe (base line 378)."
+  },
+  {
+   "file": "tui_gateway/methods_tools.py",
+   "where": "browser.manage",
+   "change": "lane 43: keep action \"use\" (set_browser_use_mode) and the `browser_use` field of the reply (base lines 1293 to 1297). If upstream moved the method to tui_gateway/methods_browser.py, put it there. Test: tests/tui_gateway/test_tui_gateway_server_browser_manage.py::test_browser_manage_use_swaps_the_profiles_browser_tools_for_new_agents."
+  },
+  {
+   "file": "tools/registry.py",
+   "where": "_TOOL_MODULES",
+   "change": "lane 45, REQUIRED (R1, R3-7): add \"tools.browser_tool\" (after tools.browser_dialog_tool). Upstream replaced the folder scan with this fixed list, so without the line none of the fork's built-in browser_* tools is registered, with no error. Measured: with the line all of them register. Four other fork modules are missing the same way: tools.mem0_remember_tool, tools.mixture_of_agents_tool, tools.session_model_tool, tools.skill_search."
+  },
+  {
+   "file": "tools/toolsets.py",
+   "where": "browser toolset and _HERMES_CORE_TOOLS",
+   "change": "lane 45: list the fork browser_* and browser_vault_* names. Tests: tests/tools/test_builtin_browser_offered_by_default.py (2 red without it), tests/tools/test_browser_vault.py::test_every_vault_tool_is_in_the_browser_toolset."
+  },
+  {
+   "file": "hermes_cli/config_defaults.py",
+   "where": "DEFAULT_CONFIG[\"browser\"]",
+   "change": "lane 03: keep snapshot_threshold. Test: tests/tools/test_browser_snapshot_threshold.py::test_default_matches_browser_config."
+  },
+  {
+   "file": "tests/tools/test_browser_lease.py",
+   "where": "imports",
+   "change": "lane 37 (same for test_browser_lease_screenless.py, test_browser_lease_socket_dir.py, test_bot_desktop_private_root.py, tests/bots/desktop/test_bot_desktop_placement.py): tools.bot_desktop -> bots.desktop, tools.environments.{ssh,docker,streams} -> terminal_backends.{ssh,docker,streams}. I ran them with exactly that edit: all green."
+  },
+  {
+   "file": "docs/sync/fork-features.json",
+   "where": "row 80 paths",
+   "change": "lane 50: tools/bot_mode_dm.py -> bots/dm_delivery.py."
+  }
+ ]
+}

@@ -60,7 +60,7 @@ def placement_env(host: PoolHost, workspace: str, *, run_id: Optional[int] = Non
     # and raced to create it; the loser printed "ControlSocket ... already
     # exists" into its tool output (t_3d487402). One socket per run.
     if run_id is not None:
-        from tools.environments.ssh import run_control_scope
+        from terminal_backends.ssh import run_control_scope
         values["TERMINAL_SSH_CONTROL_SCOPE"] = run_control_scope(run_id, task_id)
     # ssh's own diagnostics go to the worker's run log, never a tool result.
     if log_file:

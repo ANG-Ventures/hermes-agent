@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import tools.delegate_tool as dt
+import agent.subagents.spawn as dt
 from acp_adapter.server import HermesACPAgent
 from tests.tools.test_delegate_cron_sync_fallback import _make_real_child
 from tools.registry import registry
@@ -47,7 +47,7 @@ def test_acp_ungranted_delegate_task_result_reaches_the_acp_session(monkeypatch,
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: child)
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
     dispatched = []
-    monkeypatch.setattr("tools.async_delegation.dispatch_async_delegation_batch",
+    monkeypatch.setattr("agent.subagents.background.dispatch_async_delegation_batch",
                         lambda *a, **k: dispatched.append(k) or {"status": "dispatched", "delegation_id": "d1"})
 
     parent = _parent()
@@ -127,7 +127,7 @@ def test_acp_delegation_declaration_survives_a_failed_session_binding(monkeypatc
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: child)
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
     dispatched = []
-    monkeypatch.setattr("tools.async_delegation.dispatch_async_delegation_batch",
+    monkeypatch.setattr("agent.subagents.background.dispatch_async_delegation_batch",
                         lambda *a, **k: dispatched.append(k) or {"status": "dispatched", "delegation_id": "d1"})
 
     parent = _parent()
@@ -161,7 +161,7 @@ def test_dispatch_shim_wake_target_honours_the_delegation_declaration():
     from gateway.session_context import (
         _SESSION_DELEGATION_ASYNC, async_delivery_supported, declare_stateless_for_delegation,
     )
-    from tools.delegate_tool_dispatch import _resolve_async_wake_sid
+    from agent.subagents.batch import _resolve_async_wake_sid
 
     assert _resolve_async_wake_sid("") == ""
     token = declare_stateless_for_delegation()

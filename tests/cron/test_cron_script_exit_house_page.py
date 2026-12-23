@@ -82,7 +82,7 @@ def _send(job, content):
     cfg = MagicMock()
     cfg.platforms = {Platform.TELEGRAM: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send_mock:
         _deliver_result(job, content, success=False)
     return send_mock.call_args.kwargs.get("content") or send_mock.call_args[0][-1]

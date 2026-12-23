@@ -13,7 +13,7 @@ import sys
 
 import pytest
 
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG, extract_persisted_path, maybe_persist_tool_result
+from tools.results import PERSISTED_OUTPUT_TAG, extract_persisted_path, maybe_persist_tool_result
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="bash-backed fake remote")
 
@@ -46,7 +46,7 @@ def writer_home(tmp_path, monkeypatch):
     home = tmp_path / "writer" / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("TERMINAL_ENV", "ssh")
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
     return home
 
@@ -85,7 +85,7 @@ def test_local_backend_without_env_keeps_host_spill(tmp_path, monkeypatch):
     """No regression for the plain local case: the host path is the reader's path."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     monkeypatch.setenv("TERMINAL_ENV", "local")
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
     result = maybe_persist_tool_result(content=_content(), tool_name="kanban_show",
                                        tool_use_id="toolu_local", env=None, threshold=30_000)

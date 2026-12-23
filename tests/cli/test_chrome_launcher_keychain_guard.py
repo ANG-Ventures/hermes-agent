@@ -40,7 +40,7 @@ _LAUNCHER_SIGNATURES = (
 _REQUIRED_FLAGS = ("--password-store=basic", "--use-mock-keychain")
 
 # Directories that contain harness launch code worth scanning.
-_SCAN_DIRS = ("hermes_cli", "tools")
+_SCAN_DIRS = ("hermes_cli", "tools", "browser")
 
 
 def _python_sources() -> list[Path]:
@@ -119,7 +119,7 @@ def test_every_detached_chrome_launch_construct_suppresses_macos_keychain_modal(
     offenders: list[str] = []
     for path in _detached_chrome_launchers():
         text = path.read_text(encoding="utf-8", errors="replace")
-        if path.name == "browser_launcher.py":
+        if path.relative_to(REPO_ROOT).as_posix() == "browser/launcher.py":
             # Upstream's launcher (v0.23.0) builds argv from shared constants, and leaves the flags out for a
             # real-profile session only; the last test pins its real argv.
             continue
@@ -145,9 +145,9 @@ def test_every_detached_chrome_launch_construct_suppresses_macos_keychain_modal(
 
 
 def test_the_shared_launcher_keeps_the_flags_for_every_packaged_launch(monkeypatch):
-    """tools/browser_launcher.py: Hermes' own Chromium never raises the Keychain modal; the user's real
+    """browser/launcher.py: Hermes' own Chromium never raises the Keychain modal; the user's real
     profile keeps the OS store on purpose (the flags would sign the copy out)."""
-    from tools import browser_launcher
+    from browser import launcher as browser_launcher
 
     monkeypatch.setattr(browser_launcher.sys, "platform", "darwin")
     monkeypatch.setattr(browser_launcher, "_configured_chromium_args", list)

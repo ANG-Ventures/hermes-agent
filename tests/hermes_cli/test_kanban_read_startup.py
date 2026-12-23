@@ -154,7 +154,7 @@ def forbidden(*args, **kwargs):
     raise AssertionError("provider discovery probed git/version")
 version.get_version_info = forbidden
 subprocess.Popen = forbidden
-from tools.environments.local_env_policy import _PROVIDER_ENV_BLOCKLIST
+from terminal_backends.local_env_policy import _PROVIDER_ENV_BLOCKLIST
 assert _PROVIDER_ENV_BLOCKLIST
 version_info = type('Version', (), {'base_version': 'request-sentinel'})()
 version.get_version_info = lambda: version_info

@@ -1,5 +1,7 @@
+import contextlib
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -9,8 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway import server
+
+
+def _open(home: Path):
+    return open_persistence(profile_scope(home=home))
 
 
 class LiveTransport:
@@ -37,9 +44,9 @@ def _clean_server_state(monkeypatch):
     server._compute_host_inflight_turns.clear()
 
 
-def _create_db(tmp_path: Path) -> SessionDB:
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("desktop-session", source="desktop", model="test-model")
+def _create_db(tmp_path: Path):
+    db = _open(tmp_path)
+    seed_session(db, "desktop-session", "desktop", model="test-model")
     return db
 
 
@@ -71,7 +78,7 @@ def test_sessiondb_persists_marker_breaker_and_monotonic_consumed_reason(tmp_pat
     db = _create_db(tmp_path)
     now = 1000.0
 
-    db.upsert_desktop_resume_marker(
+    db.fork.upsert_desktop_resume_marker(
         "desktop-session",
         reason=server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED,
         prompt="continue",
@@ -81,7 +88,7 @@ def test_sessiondb_persists_marker_breaker_and_monotonic_consumed_reason(tmp_pat
             server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED
         ],
     )
-    db.upsert_desktop_resume_marker(
+    db.fork.upsert_desktop_resume_marker(
         "desktop-session",
         reason=server.DESKTOP_REASON_RESTART_CONSUMED,
         prompt="do not continue",
@@ -91,7 +98,7 @@ def test_sessiondb_persists_marker_breaker_and_monotonic_consumed_reason(tmp_pat
             server.DESKTOP_REASON_RESTART_CONSUMED
         ],
     )
-    db.upsert_desktop_resume_marker(
+    db.fork.upsert_desktop_resume_marker(
         "desktop-session",
         reason=server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED,
         prompt="lower priority must not win",
@@ -103,12 +110,12 @@ def test_sessiondb_persists_marker_breaker_and_monotonic_consumed_reason(tmp_pat
     )
     db.close()
 
-    reopened = SessionDB(db_path=tmp_path / "state.db")
-    marker = reopened.get_desktop_resume_marker("desktop-session")
+    reopened = _open(tmp_path)
+    marker = reopened.fork.get_desktop_resume_marker("desktop-session")
     assert marker["reason"] == server.DESKTOP_REASON_RESTART_CONSUMED
     assert marker["prompt"] == "do not continue"
 
-    claimed = reopened.claim_desktop_auto_resume(
+    claimed = reopened.fork.claim_desktop_auto_resume(
         "desktop-session",
         marker_created_at=marker["created_at"],
         now=now + 3,
@@ -127,12 +134,12 @@ def test_shutdown_marker_write_is_default_off_and_requires_live_transport(monkey
     monkeypatch.setattr(server, "_load_cfg", lambda: {})
 
     assert server._write_desktop_resume_markers_for_shutdown("sigterm") == 0
-    assert db.get_desktop_resume_marker("desktop-session") is None
+    assert db.fork.get_desktop_resume_marker("desktop-session") is None
 
     monkeypatch.setattr(server, "_load_cfg", lambda: {"dashboard": {"desktop_auto_resume": True}})
     server._sessions["live"]["transport"] = server._detached_ws_transport
     assert server._write_desktop_resume_markers_for_shutdown("sigterm") == 0
-    assert db.get_desktop_resume_marker("desktop-session") is None
+    assert db.fork.get_desktop_resume_marker("desktop-session") is None
 
 
 class _DbContext:
@@ -148,7 +155,7 @@ class _DbContext:
 
 def test_shutdown_marker_write_covers_running_and_compute_host_turns(monkeypatch, tmp_path):
     db = _create_db(tmp_path)
-    db.create_session("isolated-session", source="desktop", model="test-model")
+    seed_session(db, "isolated-session", "desktop", model="test-model")
     live = _live_session("desktop-session", running=True)
     isolated = _live_session("isolated-session", running=False)
     server._sessions["live"] = live
@@ -160,11 +167,11 @@ def test_shutdown_marker_write_covers_running_and_compute_host_turns(monkeypatch
     monkeypatch.setattr(server, "_session_db", lambda _session: _DbContext(db))
 
     assert server._write_desktop_resume_markers_for_shutdown("sigterm") == 2
-    live_marker = db.get_desktop_resume_marker("desktop-session")
+    live_marker = db.fork.get_desktop_resume_marker("desktop-session")
     assert live_marker["reason"] == server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED
     assert "Do NOT blindly re-execute old tool calls" in live_marker["prompt"]
     assert "deploy it" in live_marker["prompt"]
-    isolated_marker = db.get_desktop_resume_marker("isolated-session")
+    isolated_marker = db.fork.get_desktop_resume_marker("isolated-session")
     assert isolated_marker["reason"] == server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED
     assert "isolated prompt" in isolated_marker["prompt"]
 
@@ -196,7 +203,7 @@ def test_self_restart_reason_is_excluded_from_continuation(monkeypatch, tmp_path
     monkeypatch.setattr(server, "_session_db", lambda _session: _DbContext(db))
 
     assert server._write_desktop_resume_markers_for_shutdown("sigterm") == 1
-    marker = db.get_desktop_resume_marker("desktop-session")
+    marker = db.fork.get_desktop_resume_marker("desktop-session")
     assert marker["reason"] == server.DESKTOP_REASON_RESTART_CONSUMED_INTERRUPTED
 
     started = []
@@ -219,7 +226,7 @@ def test_external_marker_claim_launches_once_and_clears_atomically(monkeypatch, 
     db = _create_db(tmp_path)
     session = _live_session(running=False)
     server._sessions["sid"] = session
-    db.upsert_desktop_resume_marker(
+    db.fork.upsert_desktop_resume_marker(
         "desktop-session",
         reason=server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED,
         prompt="continue safely",
@@ -247,14 +254,14 @@ def test_external_marker_claim_launches_once_and_clears_atomically(monkeypatch, 
     assert started == ["continue safely"]
     assert first["desktop_auto_resume"]["status"] == "started"
     assert "desktop_auto_resume" not in second
-    assert db.get_desktop_resume_marker("desktop-session") is None
+    assert db.fork.get_desktop_resume_marker("desktop-session") is None
 
 
 def test_stale_marker_surfaces_signal_without_silent_continuation(monkeypatch, tmp_path):
     db = _create_db(tmp_path)
     session = _live_session(running=False)
     server._sessions["sid"] = session
-    db.upsert_desktop_resume_marker(
+    db.fork.upsert_desktop_resume_marker(
         "desktop-session",
         reason=server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED,
         prompt="continue",
@@ -279,7 +286,7 @@ def test_stale_marker_surfaces_signal_without_silent_continuation(monkeypatch, t
 
     assert started == []
     assert updated["desktop_auto_resume"]["status"] == "stale_marker_present"
-    assert db.get_desktop_resume_marker("desktop-session") is not None
+    assert db.fork.get_desktop_resume_marker("desktop-session") is not None
 
 
 def test_state_db_unavailable_disables_auto_continue_without_crash(monkeypatch):
@@ -299,22 +306,19 @@ def test_state_db_unavailable_disables_auto_continue_without_crash(monkeypatch):
 
 
 def test_breaker_survives_real_process_respawns(tmp_path):
-    db_path = tmp_path / "state.db"
-    setup_db = SessionDB(db_path=db_path)
-    setup_db.create_session("desktop-session", source="desktop", model="test-model")
-    setup_db.close()
+    _create_db(tmp_path).close()
 
     script = textwrap.dedent(
         """
         import json
         import sys
         from pathlib import Path
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
         from tui_gateway import server
 
-        db = SessionDB(db_path=Path(sys.argv[1]))
+        db = open_persistence(profile_scope(home=Path(sys.argv[1])))
         now = float(sys.argv[2])
-        db.upsert_desktop_resume_marker(
+        db.fork.upsert_desktop_resume_marker(
             'desktop-session',
             reason=server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED,
             prompt='continue',
@@ -324,8 +328,8 @@ def test_breaker_survives_real_process_respawns(tmp_path):
                 server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED
             ],
         )
-        marker = db.get_desktop_resume_marker('desktop-session')
-        result = db.claim_desktop_auto_resume(
+        marker = db.fork.get_desktop_resume_marker('desktop-session')
+        result = db.fork.claim_desktop_auto_resume(
             'desktop-session',
             marker_created_at=marker['created_at'],
             now=now,
@@ -342,7 +346,7 @@ def test_breaker_survives_real_process_respawns(tmp_path):
     results = []
     for i in range(4):
         proc = subprocess.run(
-            [sys.executable, "-c", script, str(db_path), str(1000 + i)],
+            [sys.executable, "-c", script, str(tmp_path), str(1000 + i)],
             text=True,
             capture_output=True,
             check=True,
@@ -377,13 +381,14 @@ def test_signal_shutdown_writes_marker_but_sigkill_cannot(tmp_path, signum, expe
             "from pathlib import Path",
             "home = Path(os.environ['HERMES_HOME'])",
             "(home / 'config.yaml').write_text('dashboard:\\n  desktop_auto_resume: true\\n', encoding='utf-8')",
-            "from hermes_state import SessionDB",
+            "from persistence_assembly import open_persistence, profile_scope",
+            "from tests.fixtures.storage_seed import seed_session",
             "from tui_gateway import server",
             "server._cfg_cache = None",
             "server._cfg_mtime = None",
             "server._cfg_path = None",
-            "db = SessionDB()",
-            "db.create_session('desktop-session', source='desktop', model='test-model')",
+            "db = open_persistence(profile_scope(home=home))",
+            "seed_session(db, 'desktop-session', 'desktop', model='test-model')",
             "class LiveTransport:",
             "    _closed = False",
             "    def write(self, _obj):",
@@ -433,8 +438,8 @@ def test_signal_shutdown_writes_marker_but_sigkill_cannot(tmp_path, signum, expe
             proc.kill()
             proc.wait(timeout=10)
 
-    db = SessionDB(db_path=home / "state.db")
-    marker = db.get_desktop_resume_marker("desktop-session")
+    db = _open(home)
+    marker = db.fork.get_desktop_resume_marker("desktop-session")
     assert (marker is not None) is expect_marker
 
 
@@ -446,13 +451,13 @@ def test_get_db_boot_sweep_purges_expired_markers_and_breakers(monkeypatch, tmp_
     Mutation-proof: remove the sweep call in _get_db → expired rows survive → RED.
     """
     db_path = tmp_path / "state.db"
-    seed = SessionDB(db_path=db_path)
-    seed.create_session("stale-desktop", source="desktop", model="test-model")
+    seed = _open(tmp_path)
+    seed_session(seed, "stale-desktop", "desktop", model="test-model")
     now = 10_000.0
     # An already-EXPIRED marker (expires_at in the past) — the stale/never-resumed
     # path that would otherwise accrete forever. No claim: a claim would consume
     # the marker, and we want the SWEEP to be what removes it.
-    seed.upsert_desktop_resume_marker(
+    seed.fork.upsert_desktop_resume_marker(
         "stale-desktop",
         reason=server.DESKTOP_REASON_EXTERNAL_RESTART_INTERRUPTED,
         prompt="continue",
@@ -466,45 +471,37 @@ def test_get_db_boot_sweep_purges_expired_markers_and_breakers(monkeypatch, tmp_
     # session so it doesn't touch the marker above. Seed it directly since a live
     # claim would stamp updated_at=now (not aged). The breaker table FKs to
     # sessions(id), so the session row must exist first.
-    seed.create_session("aged-breaker", source="desktop", model="test-model")
-    seed._execute_write(
-        lambda conn: conn.execute(
+    seed_session(seed, "aged-breaker", "desktop", model="test-model")
+    seed.close()
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
             "INSERT INTO desktop_resume_breakers "
             "(session_id, window_started_at, replay_count, updated_at) VALUES (?, ?, ?, ?)",
             ("aged-breaker", now - 1_000_000.0, 2, now - 1_000_000.0),
         )
-    )
-    seed.close()
+
+    def breakers():
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM desktop_resume_breakers WHERE session_id = ?", ("aged-breaker",)
+            ).fetchone()[0]
 
     # Sanity: BEFORE the boot sweep, both rows are present (get_* / a direct read
     # do not filter on expiry — only the sweep DELETEs them).
-    pre = SessionDB(db_path=db_path)
-    assert pre.get_desktop_resume_marker("stale-desktop") is not None
-    assert (
-        pre._conn.execute(
-            "SELECT COUNT(*) FROM desktop_resume_breakers WHERE session_id = ?",
-            ("aged-breaker",),
-        ).fetchone()[0]
-        == 1
-    )
+    pre = _open(tmp_path)
+    assert pre.fork.get_desktop_resume_marker("stale-desktop") is not None
+    assert breakers() == 1
     pre.close()
 
-    # Reset the _get_db singleton and point SessionDB() at our seeded db.
+    # Reset the _get_db singleton and point the launch home at our seeded store.
     monkeypatch.setattr(server, "_db", None, raising=False)
     monkeypatch.setattr(server, "_db_error", None, raising=False)
-    import hermes_state as _hs
-    monkeypatch.setattr(_hs, "SessionDB", lambda *a, **k: SessionDB(db_path=db_path))
+    monkeypatch.setattr(server, "_launch_home", lambda: tmp_path)
 
     db = server._get_db()
     assert db is not None
     # Boot sweep fired → the expired marker AND the aged breaker are gone.
-    assert db.get_desktop_resume_marker("stale-desktop") is None
-    assert (
-        db._conn.execute(
-            "SELECT COUNT(*) FROM desktop_resume_breakers WHERE session_id = ?",
-            ("aged-breaker",),
-        ).fetchone()[0]
-        == 0
-    )
+    assert db.fork.get_desktop_resume_marker("stale-desktop") is None
+    assert breakers() == 0
     db.close()
     monkeypatch.setattr(server, "_db", None, raising=False)

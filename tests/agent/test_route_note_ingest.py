@@ -22,7 +22,7 @@ from agent.turn_context import export_current_turn_boundary
 from hermes_state import SessionDB
 from gateway.platforms.api_server_turn_boundary import response_turn_start_index
 from tests.tui_gateway.test_submit_time_user_row import _desktop_session
-from tools.delegate_tool import _SteerLedger
+from agent.subagents.spawn import _SteerLedger
 from tui_gateway import server
 from tui_gateway.session_workdir import _adopt_submit_user_row
 from agent.transports import get_transport
@@ -78,7 +78,7 @@ def test_fetched_page_is_relabelled_but_a_local_read_of_the_same_bytes_is_not():
 
 def test_route_note_boundary_covers_every_remote_tool_and_no_local_tool():
     from agent.tool_dispatch_helpers import tool_output_relabels_route_notes
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     remote = set(resolve_toolset("web", include_registry=False)) | set(resolve_toolset("browser", include_registry=False))
     local = set(resolve_toolset("file", include_registry=False)) | set(resolve_toolset("terminal", include_registry=False))

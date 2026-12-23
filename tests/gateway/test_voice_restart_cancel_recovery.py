@@ -25,7 +25,7 @@ from gateway.run import GatewayRunner, _build_gateway_agent_history
 from gateway.session import SessionSource, SessionStore
 from hermes_state import SessionDB
 
-_STT = "tools.transcription_tools.transcribe_audio"
+_STT = "speech.transcription.transcriber.transcribe_audio"
 _MID = "m-voice"
 
 

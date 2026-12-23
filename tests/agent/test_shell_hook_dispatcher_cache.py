@@ -199,7 +199,7 @@ _BRACE = ("{", ",")
 
 def _wire(command: str) -> bytes:
     """The payload exactly as the agent writes it to a hook's stdin (envelope braces and ", ")."""
-    return shell_hooks._serialize_payload("pre_tool_call", {
+    return shell_hooks.wire._serialize_payload("pre_tool_call", {
         "tool_name": "terminal", "args": {"command": command}, "session_id": "s"}).encode("utf-8")
 
 

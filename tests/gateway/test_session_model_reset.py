@@ -37,7 +37,6 @@ def _make_runner():
     runner._voice_mode = {}
     runner.hooks = SimpleNamespace(emit=AsyncMock(), loaded_hooks=False)
     runner._session_model_overrides = {}
-    runner._session_reasoning_overrides = {}
     runner._pending_model_notes = {}
     runner._background_tasks = set()
 
@@ -83,7 +82,6 @@ def _make_runner():
     runner.session_store._generate_session_key.return_value = session_key
     runner._running_agents = {}
     runner._pending_messages = {}
-    runner._pending_approvals = {}
     runner._session_db = None
     runner._agent_cache_lock = None  # disables _evict_cached_agent lock path
     runner._is_user_authorized = lambda _source: True
@@ -440,8 +438,10 @@ async def test_new_command_only_rotates_own_session_preferences():
         "base_url": "",
         "api_mode": "anthropic",
     }
-    runner._session_reasoning_overrides[session_key] = {"enabled": True, "effort": "high"}
-    runner._session_reasoning_overrides[other_key] = {"enabled": True, "effort": "low"}
+    runner._session_state(session_key).conversation.reasoning_override = {"enabled": True, "effort": "high"}
+    runner._session_state(other_key).conversation.reasoning_override = {"enabled": True, "effort": "low"}
+    runner._pending_model_notes[session_key] = "[Note: switched to gpt-4o.]"
+    runner._pending_model_notes[other_key] = "[Note: switched to claude-sonnet-4-6.]"
     entry = runner.session_store._entries[session_key]
     entry.model_override_identity = {
         "model": "gpt-4o",
@@ -454,8 +454,10 @@ async def test_new_command_only_rotates_own_session_preferences():
 
     assert runner._session_model_overrides[session_key]["model"] == "gpt-4o"
     assert other_key in runner._session_model_overrides
-    assert runner._session_reasoning_overrides[session_key]["effort"] == "high"
-    assert other_key in runner._session_reasoning_overrides
+    assert runner._session_state(session_key).conversation.reasoning_override["effort"] == "high"
+    assert runner._session_state(other_key).conversation.reasoning_override is not None
+    assert session_key not in runner._pending_model_notes
+    assert other_key in runner._pending_model_notes
 
 
 @pytest.mark.parametrize("command", ["/new", "/reset"])
@@ -466,12 +468,9 @@ async def test_reset_banner_matches_durable_chat_route(tmp_path, monkeypatch, ca
     import gateway.run as gateway_run
     from gateway.chat_model_pins import ChatModelPins
     from gateway.session import SessionStore
-    from hermes_state import SessionDB
 
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr("hermes_state.SessionDB", lambda: db)
     runner = _make_runner()
     del runner._format_session_info
     runner.session_store = SessionStore(tmp_path / "sessions", runner.config)
@@ -559,4 +558,4 @@ async def test_reset_banner_matches_durable_chat_route(tmp_path, monkeypatch, ca
         if route == "pin":
             assert pins.get("main", "telegram", source.chat_id) == (True, identity)
     finally:
-        db.close()
+        runner.session_store.close_all_db_handles()

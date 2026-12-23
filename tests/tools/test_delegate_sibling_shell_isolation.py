@@ -167,7 +167,7 @@ def test_release_child_handles_releases_the_childs_shell_scope():
     """The delegate teardown hook every path (normal end and late completion) goes through."""
     from types import SimpleNamespace
 
-    from tools.delegate_tool import _release_child_handles
+    from agent.subagents.spawn import _release_child_handles
 
     _spawn_child("child-a")
     _run("child-a", "export X=1")
@@ -189,7 +189,7 @@ def fake_home(tmp_path, monkeypatch):
     root = tmp_path / "work" / ".hermes"
     (root / "runtime").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("terminal_backends.process_registry._is_supervised_gateway_process", lambda: False)
     return root
 
 
@@ -223,7 +223,7 @@ def test_childs_cd_does_not_move_the_parents_guard(_isolated_terminal, fake_home
 
 def test_hook_payload_cwd_is_the_childs_own(_isolated_terminal, tmp_path):
     """Prism a59939c1e616: the pre-tool hook payload names the directory the child's call starts in."""
-    from agent.shell_hooks import _terminal_session_cwd
+    from agent.shell_hooks.wire import _terminal_session_cwd
 
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -237,7 +237,7 @@ def test_hook_payload_cwd_is_the_childs_own(_isolated_terminal, tmp_path):
 def test_git_record_is_per_shell_and_seeded():
     """Prism 6a977fed1229: a sibling's later commands must not replace another shell's GIT_* record, and a
     child that has not run yet reports the record of the shell it will be seeded from."""
-    from agent.shell_hooks import _terminal_session_git_env
+    from agent.shell_hooks.wire import _terminal_session_git_env
 
     _spawn_child("child-a")
     _spawn_child("child-b")
@@ -255,7 +255,7 @@ def test_git_record_is_per_shell_and_seeded():
 def test_remote_background_launch_gets_the_resolved_cwd():
     """Prism c37820bbeb8c: ``spawn_via_env`` (docker/ssh/modal background) hands the resolved cwd to
     ``env.execute``; without it the backend falls back to its shared ``env.cwd``. Unit level: no docker in CI."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = []
 
@@ -291,7 +291,7 @@ def test_pool_placed_child_keeps_its_own_environment_shell():
 
 def _seed_step(env) -> str:
     """The seeding line ``_wrap_command`` puts ahead of a child's command (everything before the wrapper)."""
-    from tools.environments.base import shell_scope
+    from terminal_backends.environment import shell_scope
 
     with shell_scope("child-a", None):
         wrapped = env._wrap_command("true", "/")
@@ -357,7 +357,7 @@ def sub_home(_isolated_terminal, tmp_path, monkeypatch):
     root = _isolated_terminal / "sub" / ".hermes"
     (root / "runtime").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("terminal_backends.process_registry._is_supervised_gateway_process", lambda: False)
     away = tmp_path / "process-cwd"
     away.mkdir()
     monkeypatch.chdir(away)
@@ -432,7 +432,7 @@ def home_h(_isolated_terminal, tmp_path, monkeypatch):
     (root / "runtime").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("terminal_backends.process_registry._is_supervised_gateway_process", lambda: False)
     away = tmp_path / "process-cwd"
     away.mkdir()
     monkeypatch.chdir(away)

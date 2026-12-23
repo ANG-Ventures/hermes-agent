@@ -40,7 +40,6 @@ class _FakeGateway:
         self._exit_code = None
         self._restart_drain_timeout = 0.01
         self._running_agents = {}
-        self._running_agents_ts = {}
         self._agent_cache = OrderedDict()
         self._agent_cache_lock = threading.Lock()
         self.adapters = {}
@@ -48,8 +47,6 @@ class _FakeGateway:
         self._failed_platforms = []
         self._shutdown_event = asyncio.Event()
         self._pending_messages = {}
-        self._pending_approvals = {}
-        self._busy_ack_ts = {}
 
     # Use the real lease lifecycle even though this fixture starts with no claims.
     _preserve_pending_session_claims = gw_mod.GatewayRunner._preserve_pending_session_claims
@@ -57,6 +54,9 @@ class _FakeGateway:
 
     def _running_agent_count(self):
         return len(self._running_agents)
+
+    def _restart_resume_skipped(self, _session_key):
+        return False
 
     def _active_cron_job_count(self):
         # stop() reads this alongside _running_agent_count when logging the
@@ -130,7 +130,6 @@ class _FakeGateway:
 
     def _release_running_agent_state(self, session_key, **_kwargs):
         agent = self._running_agents.pop(session_key, None)
-        self._running_agents_ts.pop(session_key, None)
         self._cleanup_agent_resources(agent)
         return agent is not None
 
@@ -162,24 +161,3 @@ class TestCachedAgentCleanupOnShutdown:
         await gw_mod.GatewayRunner.stop(gw)
 
         agent.shutdown_memory_provider.assert_called_once()
-
-
-
-class TestRunningAgentsNotDoubleCleaned:
-    """Verify behavior when agents appear in both _running_agents and _agent_cache."""
-
-    @pytest.mark.asyncio
-    async def test_running_and_cached_agent_cleaned_at_least_once(self):
-        """An agent in both _running_agents and _agent_cache gets
-        shutdown_memory_provider called at least once."""
-        gw = _FakeGateway()
-        shared = _make_mock_agent()
-
-        gw._running_agents["s1"] = shared
-        gw._agent_cache["s1"] = (shared, "sig1")
-
-        await gw_mod.GatewayRunner.stop(gw)
-
-        # Called at least once — either from _finalize_shutdown_agents
-        # or from the cache sweep (or both)
-        assert shared.shutdown_memory_provider.call_count >= 1

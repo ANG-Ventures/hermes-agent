@@ -99,7 +99,7 @@ def _run(parent, history, seq, *, user=PROMPT, on_tool=None, finalize=None):
         st.enter_context(patch.object(parent, "_anthropic_messages_create", side_effect=create))
         st.enter_context(patch.object(parent, "_save_trajectory"))
         st.enter_context(patch.object(parent, "_cleanup_task_resources"))
-        st.enter_context(patch("model_tools.handle_function_call", side_effect=tool))
+        st.enter_context(patch("tools.calls.handle_function_call", side_effect=tool))
         rec["result"] = parent.run_conversation(user, conversation_history=copy.deepcopy(history),
                                                 persist_user_timestamp=1796880000.0, persist_user_platform_id="plat-42")
     return rec

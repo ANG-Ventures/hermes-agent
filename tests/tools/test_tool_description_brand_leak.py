@@ -148,7 +148,7 @@ def test_core_toolset_has_no_brand_tokens():
     tokens, phrases, allowed = _load_corpus()
     needles = tokens + phrases
 
-    from toolsets import _HERMES_CORE_TOOLS
+    from tools.toolsets import _HERMES_CORE_TOOLS
     from tools.registry import registry, discover_builtin_tools
 
     discover_builtin_tools()

@@ -18,7 +18,8 @@ from tests.gateway.test_completion_delivery import (
     _seed_json_outbox,
     isolated_registry,  # noqa: F401 — autouse fixture for real temp storage
 )
-from tools import async_delegation as ad
+from agent.subagents import background as ad
+from tests._delegation_ledger import ledger_transaction
 from tools import async_delegation_store as store
 
 
@@ -252,7 +253,8 @@ def test_reopen_leaves_a_newer_generations_mirror_alone(tmp_path, isolated_regis
     _persist_pending_completion(event)
     assert ad.claim_completion_delivery("deleg_gen", "claim-live", event=event)
     assert ad.admit_event_outbox(event, session_key=KEY, session_id="parent-sess")
-    ad._update_delivery("UPDATE async_delegations SET event_json=json_set(event_json, '$.event_id', ?) "
-                        "WHERE delegation_id=?", ("deleg_gen:terminal:g2", "deleg_gen"))
+    with ledger_transaction() as conn:
+        conn.execute("UPDATE async_delegations SET event_json=json_set(event_json, '$.event_id', ?) "
+                     "WHERE delegation_id=?", ("deleg_gen:terminal:g2", "deleg_gen"))
     assert ad.reopen_admitted_event(event["event_id"], tmp_path, reason="x") is not None
     assert not ad.claim_completion_delivery("deleg_gen", "claim-other", event=None)

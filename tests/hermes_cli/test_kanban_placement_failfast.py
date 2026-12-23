@@ -234,7 +234,7 @@ def test_midrun_skill_view_returns_the_token_and_records_it(board, monkeypatch, 
     _skills_home(monkeypatch, tmp_path)
     from tools import rail_preflight as rp
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="daedalus", body="x")
@@ -252,7 +252,7 @@ def test_undeclared_browser_navigate_on_ci_box_returns_the_token_and_records_it(
     monkeypatch.setenv("BROWSER_CDP_URL", "wss://cdp.browsers.ace/id-github-kyzcreig")
     from tools import rail_preflight as rp
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="daedalus", body="host: ci-box\nopen example.com")
@@ -437,7 +437,7 @@ def test_background_review_fork_never_gates_or_queues(board, monkeypatch, tmp_pa
     from tools import rail_preflight as rp
     from tools.registry import registry
     from tools.skill_provenance import set_current_write_origin, BACKGROUND_REVIEW, _write_origin
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="daedalus", body="x")
@@ -507,7 +507,7 @@ def test_midrun_qualified_skill_view_is_gated_through_the_registry(board, monkey
     _skills_home(monkeypatch, tmp_path)
     from tools import rail_preflight as rp
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="daedalus", body="x")
@@ -791,7 +791,7 @@ def test_every_loader_spelling_is_gated_through_the_real_registry(board, monkeyp
     from tools import rail_preflight as rp
     from tools.registry import registry
     from tools.skills_tool import skill_view
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     assert khc.skill_key(spelling) == "amazon-cart-ops-local"
     with kb.connect_closing() as conn:
@@ -812,7 +812,7 @@ def test_skill_gate_runs_without_the_optional_task_id(board, monkeypatch, tmp_pa
     _skills_home(monkeypatch, tmp_path)
     from tools import rail_preflight as rp
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="daedalus", body="x")
@@ -828,7 +828,7 @@ def test_review_fork_without_task_id_is_never_gated(board, monkeypatch, tmp_path
     from tools import rail_preflight as rp
     from tools.registry import registry
     from tools.skill_provenance import set_current_write_origin, BACKGROUND_REVIEW, _write_origin
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     rp._emitted.clear()
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", assignee="daedalus", body="x")

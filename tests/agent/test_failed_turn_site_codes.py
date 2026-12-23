@@ -18,7 +18,8 @@ from agent.turn_overflow import _Recovery
 
 def _recovery():
     agent = SimpleNamespace(
-        model="gpt-5", log_prefix="", _flush_status_buffer=lambda: None, _vprint=lambda *a, **k: None,
+        model="gpt-5", log_prefix="", _interrupt_requested=False, context_compressor=None,
+        _flush_status_buffer=lambda: None, _vprint=lambda *a, **k: None,
         _persist_session=lambda *a, **k: None,
     )
     return _Recovery(
@@ -29,7 +30,7 @@ def _recovery():
 
 
 def test_overflow_exhaustion_is_non_retryable_context_overflow_with_slash_commands():
-    verdict = _recovery().count_attempt()
+    verdict = _recovery().count_attempt("context_overflow", compression_exhausted=True)
     result = verdict.result
     assert result["failed"] is True and result["compression_exhausted"] is True
     assert result["failure_reason"] == "context_overflow" and result["failure_retryable"] is False
@@ -58,7 +59,7 @@ def _context_rejection(request_tokens: int, window: int = 65_536, error="HTTP 50
     st.agent._compress_context = lambda msgs, *a, **k: (compressed.append(1) or [{"role": "user", "content": "x"}], None)
     with patch("agent.model_metadata.estimate_request_tokens_rough", return_value=request_tokens), \
          patch("agent.model_metadata.estimate_messages_tokens_rough", side_effect=[request_tokens, 10]), \
-         patch("agent.turn_overflow.time.sleep", lambda _: None):
+         patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: None):
         verdict = _recover_context_length(st, TurnRetryState(), error)
     return verdict, compressed
 
@@ -67,7 +68,7 @@ def test_context_rejection_far_below_the_window_is_not_blamed_on_the_conversatio
     """A single-slot local server rejecting a ~3k-token request (another thread held its
     context) must not read as "this conversation has grown too long": no compression, transient
     + retryable, and the gateway's overflow verdict (drop message / auto-reset) stays off."""
-    from gateway.run_turn import is_context_overflow_failure_result
+    from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 
     verdict, compressed = _context_rejection(3_000)
     result = verdict.result
@@ -125,7 +126,7 @@ _RELAY_REJECTION = (
 def _assert_session_kept(result):
     """``compression_exhausted`` makes ``gateway/run_turn.py::_hmwa_compression_exhaustion_reset``
     wipe the session; a rejection far below the window is not proof the transcript is too long."""
-    from gateway.run_turn import is_context_overflow_failure_result
+    from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 
     assert result["failed"] is True
     assert "compression_exhausted" not in result
@@ -175,7 +176,7 @@ def test_unrelated_digits_in_the_rejection_still_keep_the_session(error):
 def test_kept_rejection_with_400_in_its_counts_is_not_read_as_overflow(request_tokens):
     """Prism 82b3fd6acb0e: the copy prints ~155,400; the gateway's bare-"400" heuristic for long
     sessions must not reclassify the session-keeping failure as a context overflow."""
-    from gateway.run_turn import is_context_overflow_failure_result
+    from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 
     verdict, _ = _context_rejection(
         request_tokens, window=1_000_000, base_url="http://127.0.0.1:18816/v1/", provider="claude-dtlr",
@@ -194,7 +195,7 @@ def test_local_server_rejection_with_a_request_id_is_still_shared_slot_contentio
 
 def test_local_server_rejection_with_400_in_its_counts_is_not_read_as_overflow():
     """Same class on main's sibling exit (local shared-slot rejection)."""
-    from gateway.run_turn import is_context_overflow_failure_result
+    from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 
     verdict, compressed = _context_rejection(3_400)
     assert not compressed and "400" in verdict.result["error"]
@@ -233,6 +234,33 @@ def test_context_ceiling_observation_never_logs_url_credentials(caplog):
         assert "endpoint=https://relay.example:8443 " in text
         for secret in ("alice", "s3cretpw", "sk-leak123", "api_key", "tenant-path"):
             assert secret not in text
+
+
+@pytest.mark.parametrize("base_url", ["process://fixture-cli", "acp://fixture-cli"])
+def test_process_transport_context_rejection_compresses_like_hosted_route(monkeypatch, base_url):
+    """An external-process provider is a hosted model behind a child process, whatever its URL looks
+    like: no single-slot local-server wait, compress and retry (#129153)."""
+    from providers.base import ProviderProfile
+
+    profile = ProviderProfile(name="fixture-cli", auth_type="external_process", base_url=base_url)
+    monkeypatch.setattr("providers.get_provider_profile", lambda name: profile if name == profile.name else None)
+    verdict, compressed = _context_rejection(
+        47_000, window=1_000_000, base_url=base_url, provider=profile.name, error="prompt is too long",
+    )
+    assert compressed and verdict.action == "break"
+
+
+def test_unparseable_output_cap_rejection_is_not_a_gateway_overflow():
+    """An output-cap 400 with no stated limit fails fast without compressing; on a long gateway
+    session it must still take the failed-turn path (user row kept, boundary closed), not the
+    #1630 overflow skip (#134261)."""
+    from gateway.run_turn_context_overflow import is_context_overflow_failure_result
+
+    verdict, compressed = _context_rejection(
+        3_000, error="HTTP 400: max_tokens must be less than or equal to the model output limit",
+    )
+    assert not compressed and verdict.action == "return"
+    assert not is_context_overflow_failure_result(verdict.result, history_len=407)
 
 
 def test_empty_response_exhaustion_has_one_text_everywhere():

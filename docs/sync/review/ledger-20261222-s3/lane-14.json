@@ -1,0 +1,56 @@
+{
+ "lane": "14",
+ "card": "t_221d1e13",
+ "resolved": [
+  "agent/activity_tracking.py",
+  "agent/chat_completion_helpers.py",
+  "agent/chat_completion_stream_monitor.py",
+  "agent/interrupt_control.py",
+  "agent/route_binding.py",
+  "agent/status_output.py",
+  "agent/stream_delivery.py",
+  "agent/stream_diag.py",
+  "agent/voice_turn_route.py",
+  "tests/agent/test_deadline.py",
+  "tests/agent/test_dropped_tool_call_recovery.py",
+  "tests/agent/test_non_stream_stale_timeout.py",
+  "tests/agent/test_stream_unmask_5xx.py",
+  "tests/agent/test_tool_activity_heartbeat.py",
+  "tests/agent/test_voice_turn_route.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "agent/fallback_notice.py",
+  "tests/agent/test_fallback_announce.py",
+  "tests/agent/test_fallback_policy.py",
+  "tests/agent/test_fallback_restore_codex_early_reopen.py",
+  "tests/agent/test_relay_error_class.py",
+  "tests/gateway/test_fallback_tier_bounded_overlay.py",
+  "tests/gateway/test_fallback_tier_cached_reuse.py",
+  "tests/gateway/test_fast_off_command_during_fallback.py",
+  "tests/gateway/test_route_change_turn_contract.py",
+  "tests/run_agent/test_rate_limit_long_reset_failover.py"
+ ],
+ "followups": [
+  {
+   "file": "agent/fallback_wiring.py",
+   "where": "restore_allowed",
+   "change": "lane 33 carries it (same edit in its WIP 3da3d6d7b7). REQUIRED: compare rl_until with hermes_time.deadline_clock() instead of time.monotonic(), and add `import hermes_time`. If lane-33.json does not list the file, apply this edit."
+  },
+  {
+   "file": "agent/turn_recovery.py",
+   "where": "the notice call that uses _fallback_reason_text (base line 1349)",
+   "change": "lane 35, already done in its WIP db807c2709: import fallback_reason_text from agent.fallback_notice. chat_completion_helpers no longer has _fallback_reason_text."
+  },
+  {
+   "file": "tests/agent/test_error_classifier.py",
+   "where": "endpoint_not_found label test (base lines 946 to 954)",
+   "change": "lane 35, already done in its WIP db807c2709: import _FALLBACK_REASON_LABELS and fallback_reason_text from agent.fallback_notice."
+  },
+  {
+   "file": "docs/sync/fork-features.json",
+   "where": "rows 32, 34 (0-based, as in the lane table)",
+   "change": "lane 50: row 34 paths add agent/chat_completion_stream_monitor.py (the budget cut and its evidence live there now). Row 32 already lists it."
+  }
+ ]
+}

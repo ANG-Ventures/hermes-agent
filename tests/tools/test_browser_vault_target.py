@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from tools import browser_tool as bt, browser_vault_tool as vault
-from tools.browser_supervisor import CDPSupervisor, SUPERVISOR_REGISTRY
+from browser.supervisor import CDPSupervisor, SUPERVISOR_REGISTRY
+from tests.vault_page_binding import SyntheticBackend
 
 
 def devtools_endpoint(profile, browser, timeout=15.0):
@@ -85,8 +86,7 @@ def pages(monkeypatch, request):
         monkeypatch.setattr("tools.browser_tool_session._run_browser_command", command)
         meta = SimpleNamespace(id="fixture-address", kind="address", fill_supported=True,
                                origin="https://site.example.test", allowed_origins=(), label="Fixture")
-        backend = SimpleNamespace(name="fixture", needs_unlock=False, get_meta=lambda _: meta,
-                                  resolve_secret=lambda _: {"address_line1": "NONSECRET FIXTURE STREET"})
+        backend = SyntheticBackend(meta, {"address_line1": "NONSECRET FIXTURE STREET"})
         monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _: backend)
         try:
             yield current, wrong, driver, backend, meta, sup, calls
@@ -270,18 +270,25 @@ def _inspect_and_select(page, nonce="n0nce"):
     return raw, select_password_fill(classified, "FIXTURE-PW")
 
 
+def _fill_frame_page(page, fills, nonce="n0nce"):
+    """The write, then the stamp removal every vault operation ends with (``_stamps_removed``)."""
+    from agent.vault_login_classifier import build_fill_js, build_unstamp_js
+    out = page.evaluate(build_fill_js(fills, "https://site.example.test", nonce=nonce))
+    page.evaluate(build_unstamp_js(nonce))
+    return out
+
+
 def _stamps(frame):
-    return frame.evaluate("document.querySelectorAll('[data-hermes-vault-slot],[data-hermes-vault-frame]').length")
+    return frame.evaluate("document.querySelectorAll('[data-hermes-vault-slot-n0nce],[data-hermes-vault-frame-n0nce]').length")
 
 
 def test_same_origin_iframe_login_is_found_and_filled(frame_page):
-    from agent.vault_login_classifier import build_fill_js
     frame_page.goto("https://site.example.test/top-frame")
     widget = _frame(frame_page, "https://site.example.test/widget")
     raw, fills = _inspect_and_select(frame_page)
     assert {r["name"].strip() for r in raw} >= {"account_name_text_field", "password_text_field"}, raw
     assert len(fills) == 1
-    out = json.loads(frame_page.evaluate(build_fill_js(fills, "https://site.example.test", nonce="n0nce")))
+    out = _fill_frame_page(frame_page, fills)
     assert out == {"filled": 1}, out
     assert widget.locator("#password_text_field").input_value() == "FIXTURE-PW"
     assert widget.locator("#account_name_text_field").input_value() == ""
@@ -289,7 +296,6 @@ def test_same_origin_iframe_login_is_found_and_filled(frame_page):
 
 
 def test_cross_origin_iframe_inputs_are_never_stamped_or_filled(frame_page):
-    from agent.vault_login_classifier import build_fill_js
     frame_page.goto("https://site.example.test/top-both")
     pay = _frame(frame_page, "https://pay.other.test/widget")
     raw, fills = _inspect_and_select(frame_page)
@@ -297,14 +303,13 @@ def test_cross_origin_iframe_inputs_are_never_stamped_or_filled(frame_page):
     assert _stamps(pay) == 0
     # Even an index that would exist if the frame had been walked resolves to nothing.
     every = [{"index": i, "token": "current-password", "value": "FIXTURE-PW"} for i in range(4)]
-    out = json.loads(frame_page.evaluate(build_fill_js(every, "https://site.example.test", nonce="n0nce")))
+    out = _fill_frame_page(frame_page, every)
     assert out == {"filled": 1}, out
     assert pay.locator("input[name=xpw]").input_value() == ""
     assert frame_page.locator("input[name=toppw]").input_value() == "FIXTURE-PW"
 
 
 def test_fill_refuses_when_the_inspected_frame_left_the_origin(frame_page):
-    from agent.vault_login_classifier import build_fill_js
     frame_page.goto("https://site.example.test/top-frame")
     _, fills = _inspect_and_select(frame_page)
     assert fills
@@ -312,20 +317,19 @@ def test_fill_refuses_when_the_inspected_frame_left_the_origin(frame_page):
         frame_page.evaluate("document.getElementById('aid').src = 'https://pay.other.test/widget'")
     pay = _frame(frame_page, "https://pay.other.test/widget")
     pay.wait_for_load_state()
-    out = json.loads(frame_page.evaluate(build_fill_js(fills, "https://site.example.test", nonce="n0nce")))
+    out = _fill_frame_page(frame_page, fills)
     assert out.get("refused") == "origin_changed", out
     assert pay.locator("input[name=xpw]").input_value() == ""
     assert _stamps(frame_page.main_frame) == 0
 
 
 def test_password_fill_in_a_frame_still_requires_type_password(frame_page):
-    from agent.vault_login_classifier import build_fill_js
     frame_page.goto("https://site.example.test/top-frame")
     widget = _frame(frame_page, "https://site.example.test/widget")
     raw, _ = _inspect_and_select(frame_page)
     text_idx = next(r["index"] for r in raw if r["name"].strip() == "password_hint")
     fill = [{"index": text_idx, "token": "current-password", "value": "FIXTURE-PW"}]
-    out = json.loads(frame_page.evaluate(build_fill_js(fill, "https://site.example.test", nonce="n0nce")))
+    out = _fill_frame_page(frame_page, fill)
     assert out == {"filled": 0}, out
     assert widget.locator("input[name=password_hint]").input_value() == ""
     assert _stamps(widget) == 0
@@ -333,27 +337,25 @@ def test_password_fill_in_a_frame_still_requires_type_password(frame_page):
 
 @pytest.mark.parametrize("path", ["top-hidden-none", "top-hidden-opacity", "top-hidden-tiny", "top-hidden-parent"])
 def test_hidden_same_origin_frame_is_never_stamped_or_filled(frame_page, path):
-    from agent.vault_login_classifier import build_fill_js
     frame_page.goto(f"https://site.example.test/{path}")
     widget = _frame(frame_page, "https://site.example.test/widget")
     raw, fills = _inspect_and_select(frame_page)
     assert [r["name"].strip() for r in raw] == ["toppw"], raw
     assert _stamps(widget) == 0
     every = [{"index": i, "token": "current-password", "value": "FIXTURE-PW"} for i in range(4)]
-    out = json.loads(frame_page.evaluate(build_fill_js(every, "https://site.example.test", nonce="n0nce")))
+    out = _fill_frame_page(frame_page, every)
     assert out == {"filled": 1}, out
     assert widget.locator("#password_text_field").input_value() == ""
     assert frame_page.locator("input[name=toppw]").input_value() == "FIXTURE-PW"
 
 
 def test_fill_refuses_when_the_inspected_frame_was_hidden(frame_page):
-    from agent.vault_login_classifier import build_fill_js
     frame_page.goto("https://site.example.test/top-frame")
     widget = _frame(frame_page, "https://site.example.test/widget")
     _, fills = _inspect_and_select(frame_page)
     assert fills
     frame_page.evaluate("document.getElementById('aid').style.opacity = '0'")
-    out = json.loads(frame_page.evaluate(build_fill_js(fills, "https://site.example.test", nonce="n0nce")))
+    out = _fill_frame_page(frame_page, fills)
     assert out == {"refused": "origin_changed", "found": "frame:hidden"}, out
     assert widget.locator("#password_text_field").input_value() == ""
     assert _stamps(frame_page.main_frame) == 0 and _stamps(widget) == 0

@@ -1,0 +1,52 @@
+{
+ "lane": "05",
+ "card": "t_c433a423",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "gateway/slash_access.py",
+  "gateway/slash_commands.py",
+  "gateway/slash_commands_goals.py",
+  "gateway/slash_commands_model.py",
+  "gateway/slash_commands_session.py",
+  "gateway/slash_commands_status.py",
+  "hermes_cli/commands.py",
+  "hermes_cli/commands_platforms.py",
+  "tests/gateway/test_branch_thread_command.py",
+  "tests/gateway/test_channel_overrides.py",
+  "tests/gateway/test_fast_command.py",
+  "tests/gateway/test_usage_command.py",
+  "tests/hermes_cli/test_branch_command.py",
+  "tests/hermes_cli/test_commands.py"
+ ],
+ "deleted": [
+  "tests/gateway/test_stop_kills_chat_processes.py"
+ ],
+ "extra_edits": [
+  "tests/gateway/test_slash_access_dispatch.py",
+  "tests/gateway/test_reset_paused_queue_discard_command.py",
+  "tests/gateway/test_stop_generation_races.py",
+  "tests/gateway/test_channel_override_displays.py",
+  "tests/gateway/test_queue_idle_parity.py",
+  "tests/gateway/test_telegram_topic_handoff_reset.py",
+  "tests/gateway/test_local_goal_gate_owner_admin.py",
+  "tests/hermes_cli/test_reasoning_persistent_gate.py",
+  "tests/gateway/test_stop_revokes_slash_confirmation.py",
+  "tests/gateway/test_branch_fork_notice_and_overrides.py",
+  "tests/gateway/test_branch_thread_context_pin.py",
+  "tests/gateway/test_discord_branch_thread_merge.py",
+  "tests/gateway/test_compress_command.py",
+  "tests/gateway/test_stop_keeps_background_processes.py",
+  "tests/gateway/test_stop_durable_recovery.py"
+ ],
+ "followups": [
+  "gateway/session.py mark_user_stopped (lane 34): BLOCKER in its wip. It calls `_save_entry(..., lock_held=True)` while it holds `self._lock`; `_save_entries` in gateway/session_persistence.py takes the same non-reentrant lock, so /stop hangs for ever (stack: mark_user_stopped -> _save_entry -> _save_entries -> io_guard.acquire). The fork deferred that write to the lock release through `_StoreLock`. Carry `_StoreLock`, or move the save after the `with self._lock` block, still before the method returns. Guard: tests/gateway/test_stop_revokes_slash_confirmation.py (hangs today, 10/0 with the save outside the lock).",
+  "gateway/session.py and gateway/session_persistence.py (lane 34): define `_seed_chat_model_pins(entries)`, `_redirect_legacy_alias_routes(entries)` (returns a pair, second item the retired keys), `_find_session_key_conflict(entries=...)`, `_next_routing_generation_locked` and `class _StoreLock`; all are called and none is defined in its wip. Without them every load of a non-empty routing index raises AttributeError.",
+  "gateway/session.py rewind_session (lane 34): calls `self._db_for_session_id`, which is gone, so /undo and /redo (registry row 17) answer with an error. Guard: tests/gateway/test_undo_rewind_session.py (1 passed, 3 failed on this today).",
+  "hermes_undo.py (in no lane): still built on SessionDB; `_undo_tail_suffix` in gateway/slash_commands.py imports private helpers from it. Check it together with rewind_session.",
+  "persistence usage store (lane 44): /usage reads the last-turn card through `store.aio.usage.get_last_turn_usage(session_id)`. Lane 44's final has that method only on hermes_state.SessionDB. Add it to the storage interface's usage store; until then /usage silently omits the persisted card. test_usage_command.py mocks the method, so it does not catch this.",
+  "persistence/sqlite/_backend.py: lanes 06 and 08 both edit it. Keep \"delegation_mirror\" in the attribute list (both have it), or no store opens.",
+  "tests/gateway/test_stop_durable_recovery.py, the 3 cases of test_wedged_marker_writer_unblocks_stop_and_finalizer_and_reconciles: expected red. They wait for `adapter.get_pending_message` during a stop, and gateway/run_agent_cache.py `_interrupt_and_clear_session` (lane 32) skips that call for stop_command reasons because the fork holds queued messages. Rewrite the hook onto the hold path, or drop the three cases.",
+  "gateway/run_agent_cache.py `_schedule_chat_process_stop` and gateway/stop_processes.py: no caller in lane 05 (R3-5). Check for other callers after assembly, then drop both. test_stop_durable_recovery.py imports gateway.stop_processes to prove it is not called; drop those lines too.",
+  "Regenerate after assembly: the desktop slash registry, the slash exec verdicts and the gateway command parity page (their tests compare against hermes_cli/commands.py)."
+ ]
+}

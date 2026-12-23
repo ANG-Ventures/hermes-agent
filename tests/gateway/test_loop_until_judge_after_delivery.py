@@ -10,8 +10,10 @@ import time
 
 import pytest
 
+from gateway.run_loop_acceptance import LOOP_TICK_METADATA
 from tests.gateway.test_turn_lease_flush_window import KEY, SESSION_ID, _msg, _Rig, _wait_for
-from hermes_cli import goals, loops
+from hermes_cli import loops
+from hermes_cli.goals import manager as goals
 
 
 @pytest.fixture
@@ -30,6 +32,13 @@ def _arm_until_loop():
     mgr.set("check the build", interval_seconds=60, until="the build is green")
     assert mgr.fire_tick()  # the wakeup this turn answers: awaiting_response
     return mgr
+
+
+def _tick_msg(mgr):
+    """The wakeup's own turn: only a turn that carries the tick's claim may complete the tick."""
+    event = _msg("first")
+    event.metadata = {**(event.metadata or {}), LOOP_TICK_METADATA: mgr.state.queued_turn}
+    return event
 
 
 def _instrument(rig, monkeypatch, verdict, *, judge_s=0.5, during=None):
@@ -53,16 +62,17 @@ def _instrument(rig, monkeypatch, verdict, *, judge_s=0.5, during=None):
 
     rig.adapter.send = send
     monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)  # where complete_tick looks it up
     return log
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verdict, status", [("done", "done"), ("blocked", "paused"), ("continue", "active")])
 async def test_until_judge_runs_after_the_send_and_its_verdict_applies(loop_rig, monkeypatch, verdict, status):
-    await asyncio.to_thread(_arm_until_loop)
+    mgr = await asyncio.to_thread(_arm_until_loop)
     log = _instrument(loop_rig, monkeypatch, verdict)
     started = time.time()
-    await loop_rig.adapter.handle_message(_msg("first"))
+    await loop_rig.adapter.handle_message(_tick_msg(mgr))
     await _wait_for(lambda: any(e[0] == "judged" for e in log), "judge", timeout=10)
     await loop_rig.settle(1)
     kinds = [e[0] for e in log]
@@ -79,17 +89,17 @@ async def test_until_judge_runs_after_the_send_and_its_verdict_applies(loop_rig,
 async def test_tick_fired_during_the_judge_is_not_stopped_by_its_verdict(loop_rig, monkeypatch):
     """The session slot is released before the post-delivery callback, so the wakeup scanner can fire
     a new tick while the judge runs: the late verdict belongs to the old tick and must not land."""
-    await asyncio.to_thread(_arm_until_loop)
+    mgr = await asyncio.to_thread(_arm_until_loop)
 
     def fire_next_tick():
         # The premise: _run_agent's finally freed the slot, so the scanner's busy check passes now.
         assert KEY not in loop_rig.runner._running_agents
-        mgr = loops.LoopManager(session_id=SESSION_ID)
-        mgr.state.next_due_at = 0
-        assert mgr.fire_tick()
+        late = loops.LoopManager(session_id=SESSION_ID)
+        late.state.next_due_at = 0
+        assert late.fire_tick()
 
     log = _instrument(loop_rig, monkeypatch, "done", judge_s=0.1, during=fire_next_tick)
-    await loop_rig.adapter.handle_message(_msg("first"))
+    await loop_rig.adapter.handle_message(_tick_msg(mgr))
     await _wait_for(lambda: any(e[0] == "judged" for e in log), "judge", timeout=10)
     await loop_rig.settle(1)
     state = await asyncio.to_thread(loops.load_loop, SESSION_ID)
@@ -100,7 +110,7 @@ def test_complete_tick_inline_still_judges(monkeypatch, tmp_path):
     """CLI/TUI callers (no defer_judge) keep the judge inside complete_tick."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     goals._DB_CACHE.clear()
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("done", "ok", False, None, False))
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", lambda *a, **k: ("done", "ok", False, None, False))
     mgr = _arm_until_loop()
     assert mgr.complete_tick("did it")["status"] == "done"
     goals._DB_CACHE.clear()

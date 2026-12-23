@@ -7,7 +7,7 @@ skill_view while dropping write_file / patch / skill_manage.
 
 import pytest
 
-from toolsets import TOOLSETS, resolve_toolset
+from tools.toolsets import TOOLSETS, resolve_toolset
 from hermes_cli.tools_config import (
     CONFIGURABLE_TOOLSETS,
     _DEFAULT_OFF_TOOLSETS,

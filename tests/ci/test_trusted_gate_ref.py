@@ -69,6 +69,8 @@ def _world(tmp: Path, rel: str, pr_bytes: str) -> tuple[Path, dict]:
     seed = tmp / "seed"
     (seed / rel).parent.mkdir(parents=True)
     shutil.copy(ROOT / rel, seed / rel)
+    if rel == "scripts/ci/classify_changes.py":  # the classifier imports this sibling
+        shutil.copy(ROOT / "scripts/ci/desktop_core_deflake.py", seed / "scripts/ci")
     _git(seed, "init", "-q", "-b", "main")
     _git(seed, "add", "-A")
     _git(seed, "commit", "-q", "-m", "base")

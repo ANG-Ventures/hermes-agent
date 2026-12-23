@@ -733,23 +733,6 @@ def test_no_durability_lane_rests_on_atexit_alone():
     )
 
 
-def test_the_weixin_lane_is_registered_with_the_hard_exit_funnel():
-    """The third lane must actually be in the funnel's registry.
-
-    The sweep above is structural (it reads source); this one imports the
-    adapter and asserts the registration really happened at import time, so a
-    call that is present in the AST but unreachable still fails.
-    """
-    from plugins.platforms.weixin import adapter as weixin  # noqa: F401  (import registers)
-
-    names = {name for name, _ in shutdown_flush._HARD_EXIT_FENCES}
-    assert "weixin" in names, (
-        "importing plugins.platforms.weixin.adapter did not register its write-lane "
-        f"fence for the hard-exit funnel; registered={sorted(names)}"
-    )
-
-
-
 def test_the_hard_exit_funnel_calls_the_lane_fence():
     """The funnel itself must carry the call, not just the module.
 

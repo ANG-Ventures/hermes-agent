@@ -40,7 +40,7 @@ def _env_config(cwd, timeout=180):
 
 
 def test_foreground_timeout_above_executor_deadline_is_promoted_not_killed(monkeypatch, tmp_path):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.terminal_tool import terminal_tool
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hh"))

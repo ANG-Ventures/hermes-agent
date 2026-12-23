@@ -93,7 +93,7 @@ def _run(backend, *, origins, consent="accept", controls=LINKTECH_CONTROLS, fill
          patch.object(t, "_eval_js", return_value={"success": True, "result": json.dumps(controls)}), \
          patch.object(t, "_eval_js_secret", side_effect=eval_secret), \
          patch("agent.redact.register_vault_redaction_value", side_effect=register), \
-         patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent_fn):
+         patch("approval.prompt.request_elicitation_consent", side_effect=consent_fn):
         raw = t.browser_vault_fill("op:card1", task_id="t")
     return json.loads(raw), raw, seen
 
@@ -253,7 +253,7 @@ def test_formatted_card_number_readback_is_redacted(number, shown):
              patch.object(t, "_current_page_origin", return_value="https://c.example"), \
              patch.object(t, "_eval_js", return_value={"success": True, "result": json.dumps(controls)}), \
              patch.object(t, "_eval_js_secret", return_value={"success": True, "result": json.dumps({"filled": 5})}), \
-             patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+             patch("approval.prompt.request_elicitation_consent", return_value="accept"):
             assert json.loads(t.browser_vault_fill("op:card1", task_id="t"))["success"] is True
         echoed = _redact_cdp_output({"result": {"type": "string", "value": shown}})
         assert shown not in json.dumps(echoed)

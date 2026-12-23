@@ -23,8 +23,8 @@ from gateway.session_context import set_session_vars
 from gateway.config import GatewayConfig, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
-from tools import async_delegation
-from tools.process_registry import process_registry
+from agent.subagents import background as async_delegation
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +86,7 @@ def _runner():
 
 
 def test_gateway_stop_leaves_background_child_running_and_delivering(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     from gateway.run import _INTERRUPT_REASON_STOP
 
     started, release, cancelled = threading.Event(), threading.Event(), []
@@ -113,7 +113,7 @@ def test_gateway_stop_leaves_background_child_running_and_delivering(monkeypatch
 
     monkeypatch.setattr(dt, "_build_child_agent", build)
     monkeypatch.setattr(dt, "_run_single_child", run)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: {
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: {
         "model": "m", "provider": None, "base_url": None, "api_key": None,
         "api_mode": None, "command": None, "args": None})
     monkeypatch.setattr(dt, "_get_detached_background", lambda: False)

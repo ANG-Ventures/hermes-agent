@@ -115,10 +115,10 @@ def test_custom_codex_responses_route_reads_the_row(home):
 def test_row_makes_no_900k_alias(home):
     """The row gives the bare id and its slot the large window; the ``-900k`` spelling answers as with no row."""
     before = _windows(NEW)
-    assert (before["eligible"], before["large"], before["variant"], before["wire"]) == (False, False, False, f"{NEW}-900k")
+    assert (before["eligible"], before["large"], before["variant"], before["wire"]) == (False, False, False, NEW)
     _meta(home, {NEW: ROW})
     got = _windows(NEW)
-    assert (got["eligible"], got["large"], got["variant"], got["wire"]) == (False, True, False, f"{NEW}-900k")
+    assert (got["eligible"], got["large"], got["variant"], got["wire"]) == (False, True, False, NEW)
     assert (got["codex-900k"], got["cpa-900k"]) == (before["codex-900k"], before["cpa-900k"])
     assert codex_uses_large_window("astra") and not is_codex_900k_base("astra")
     assert not codex_uses_large_window(f"{NEW}-900k")
@@ -189,12 +189,12 @@ def test_row_advertised_replaces_the_legacy_stale_constant(home, monkeypatch):
 
 
 def test_900k_spellings_of_a_row_id_are_not_variants(home):
-    """Slot and canonical ``-900k`` spellings of a row-only id go out unchanged; built-in ``gpt-6.2-sol-900k`` is
+    """Slot and canonical ``-900k`` spellings of a row-only id get no large window (the wire strips the suffix); built-in ``gpt-6.2-sol-900k`` is
     still main's variant. The slot's base window is the row's."""
     _meta(home, {NEW: ROW})
     for v in ("astra-900k", "sol-900k", f"{NEW}-900k", f"cpa/{NEW}-900k", f"openai-codex/{NEW}-900k"):
         assert not is_codex_context_variant(v)
-        assert strip_codex_context_variant_suffix(v) == v
+        assert strip_codex_context_variant_suffix(v) == v.removesuffix("-900k")
     assert is_codex_context_variant("gpt-6.2-sol-900k") and strip_codex_context_variant_suffix("gpt-6.2-sol-900k") == "gpt-6.2-sol"
     assert get_model_context_length("astra", **CODEX) == 900_000
 
@@ -235,7 +235,7 @@ def test_new_id_without_lane_context_is_main(home):
     plain = {"context": 1_050_000, "family": "astra"}
     _meta(home, {NEW: plain})
     before = _windows(NEW)
-    assert (before["codex"], before["eligible"], before["wire"]) == (1_050_000, False, f"{NEW}-900k")
+    assert (before["codex"], before["eligible"], before["wire"]) == (1_050_000, False, NEW)
     _meta(home, {NEW: plain, "gpt-9.2-astra": ROW})
     assert _windows(NEW) == before
 
@@ -378,8 +378,8 @@ def test_final_payload_model_is_mains_on_every_path(home):
     _meta(home, {NEW: ROW})
     with_row = {m: _paths(m) for m in SPELLINGS}
     assert with_row == without
-    assert set(with_row[f"{NEW}-900k"].values()) == {f"{NEW}-900k"}  # the row id's -900k is never stripped
-    assert set(with_row["astra-900k"].values()) == {"astra-900k"}
+    # Direct Codex strips the Hermes-only suffix syntactically (parity slice 3); a row changes nothing about it.
+    assert with_row[f"{NEW}-900k"]["direct-codex"] == NEW
     assert with_row["gpt-6.2-sol-900k"]["direct-codex"] == "gpt-6.2-sol"  # built-in variant: main's strip
 
 
@@ -413,6 +413,8 @@ def test_model_validation_is_mains(home, monkeypatch, route):
     assert table() == without
 
 
+@pytest.mark.xfail(strict=True, reason="parity slice 3 OPERATOR-DECISION: upstream strips every -900k suffix, "
+                   "also for a custom relay that lists the suffixed id literally")
 def test_custom_responses_suffixed_listing_is_consistent(home, monkeypatch):
     """Operator evidence on 9a1aa1d4: a custom Responses listing with only ``gpt-9.1-astra-900k`` validated and was
     then sent as the absent base. Now validation and the wire agree on the literal id."""

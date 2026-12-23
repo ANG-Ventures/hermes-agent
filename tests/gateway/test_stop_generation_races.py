@@ -39,6 +39,7 @@ async def test_idle_stop_invalidates_inflight_queue_release():
     runner._same_chat_runs = lambda *args: []
     runner._sibling_thread_run_keys = lambda *args: []
     runner._chat_scoped_run_keys = lambda *args: []
+    runner._snapshot_stop_durable_targets = lambda *_keys: []
     async def stop_during_clear(_key, **_kw):
         await runner._handle_stop_command(_event(source, '/stop', internal=False))
     runner._async_session_store.clear_user_stopped.side_effect = stop_during_clear

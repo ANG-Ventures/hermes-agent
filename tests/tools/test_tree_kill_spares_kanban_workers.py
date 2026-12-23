@@ -16,7 +16,7 @@ import time
 import pytest
 
 from agent.deadline import kill_process_tree
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 # Real signal delivery is the point: the orphaned workers leave the test subtree by design
 # (setsid + reparent), and every pid signalled here was spawned by the test itself.

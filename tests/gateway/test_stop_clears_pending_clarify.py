@@ -3,7 +3,7 @@
 Incident 2026-07-19: a turn was blocked on a ``clarify`` question when the
 user ``/stop``'d it.  ``_interrupt_and_clear_session`` interrupted the agent
 and invalidated the generation but left the clarify entry registered in
-``tools.clarify_gateway`` (cleanup only ran in the turn's ``finally``, which
+``approval.clarify_gateway`` (cleanup only ran in the turn's ``finally``, which
 a thread parked in ``wait_for_response`` had not reached).  The user's NEXT
 message was then intercepted by the gateway's clarify hook and fed to the
 dead turn — whose output was suppressed by the invalidated generation — so
@@ -21,7 +21,7 @@ import pytest
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.platforms.base import Platform
-from tools import clarify_gateway
+from approval import clarify_gateway
 
 
 SESSION_KEY = "agent:main:discord:thread:12345:12345"

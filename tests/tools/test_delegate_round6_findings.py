@@ -32,7 +32,7 @@ def _delivered_seqs(path):
 
 # :334 Ambiguous Delivery -- REAL ---------------------------------------------
 def test_f334_undelivered_substring_steer_is_not_settled_for_the_delivered_batch(tmp_path):
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     led = _SteerLedger(tmp_path / "steer.jsonl")
     led.accept("o\nb")  # drained, never delivered
@@ -45,7 +45,7 @@ def test_f334_undelivered_substring_steer_is_not_settled_for_the_delivered_batch
 
 def test_f334_multiline_steer_vs_batch_settles_the_delivered_entries(tmp_path):
     """Prism's own example: "foo\\nbar" drained, then "foo" and "bar" delivered."""
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     led = _SteerLedger(tmp_path / "steer.jsonl")
     led.accept("foo\nbar")
@@ -58,7 +58,7 @@ def test_f334_multiline_steer_vs_batch_settles_the_delivered_entries(tmp_path):
 
 
 def test_f334_put_back_order_and_duplicates_are_tiled(tmp_path):
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     led = _SteerLedger(tmp_path / "steer.jsonl")
     for t in ("a", "b", "a"):
@@ -70,7 +70,7 @@ def test_f334_put_back_order_and_duplicates_are_tiled(tmp_path):
 
 
 def test_f334_untileable_text_settles_only_line_aligned_entries(tmp_path):
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     led = _SteerLedger(tmp_path / "steer.jsonl")
     led.accept("stop")
@@ -84,7 +84,7 @@ def test_f334_real_agent_drain_then_delivery_reports_the_dropped_steer(tmp_path)
     it, two more steers are delivered by the real drain + delivery sink."""
     from agent.agent_runtime_helpers import note_steer_delivered
     from run_agent import AIAgent
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     child = types.SimpleNamespace(_pending_steer=None, _pending_steer_lock=threading.Lock())
     for name in ("steer", "_drain_pending_steer"):
@@ -106,7 +106,7 @@ def test_f334_real_agent_drain_then_delivery_reports_the_dropped_steer(tmp_path)
 # :486 Teardown door raising -- BY DESIGN -------------------------------------
 def test_f486_raising_door_never_direct_closes_and_the_owner_run_still_closes(monkeypatch):
     import run_agent
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     closes = []
     child = types.SimpleNamespace(close=lambda: closes.append("close"), _subagent_id="sa-f486")
@@ -131,8 +131,8 @@ def test_f486_raising_door_never_direct_closes_and_the_owner_run_still_closes(mo
 
 # :297 Steer ledger growth -- FALSE -------------------------------------------
 def test_f297_both_ledger_path_shapes_are_removed_by_the_live_dir_prune(tmp_path, monkeypatch):
-    from tools import delegation_live_log as dll
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents import live_log as dll
+    from agent.subagents.spawn import _SteerLedger
 
     root = tmp_path / "live"
     monkeypatch.setattr(dll, "live_transcript_root", lambda: root)

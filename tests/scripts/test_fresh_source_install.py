@@ -53,9 +53,10 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
            "UV_PYTHON_DOWNLOADS": "never", "UV_CACHE_DIR": str(tmp_path / "cache")}
     canary = tmp_path / "ambient-bin"
     canary.mkdir()
-    npm_called = tmp_path / "npm-called"
-    (canary / "npm").write_text(f'#!/bin/sh\nprintf called > "{npm_called}"\nexit 99\n', encoding="utf-8")
-    (canary / "npm").chmod(0o755)
+    manager_called = tmp_path / "package-manager-called"
+    for name in ("npm", "pnpm"):
+        (canary / name).write_text(f'#!/bin/sh\nprintf {name} >> "{manager_called}"\nexit 99\n', encoding="utf-8")
+        (canary / name).chmod(0o755)
     env["PATH"] = str(canary) + os.pathsep + env["PATH"]
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"):
         if key in os.environ:
@@ -70,9 +71,9 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     run([uv, "python", "install", "--no-bin", "--no-registry", minor])
     source = tmp_path / "fixture source"
     source.mkdir()
-    for name in ("pm", "hermes_cli", "hermes_platform"):
+    for name in ("pm", "hermes_cli", "hermes_platform", "hermes_agent", "utils"):
         shutil.copytree(ROOT / name, source / name, ignore=shutil.ignore_patterns("__pycache__"))
-    for name in ("utils.py", "hermes_constants.py", "hermes_dir_acl.py", "hermes_yaml.py", "hermes_bootstrap.py",
+    for name in ("hermes_constants.py", "hermes_dir_acl.py", "hermes_yaml.py", "hermes_bootstrap.py",
                  "hermes_test_context.py",  # stdlib-only leaf that hermes_cli.managed_scope imports
                  "setup-hermes.sh"):
         shutil.copy2(ROOT / name, source / name)
@@ -82,7 +83,7 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     # a dependency on the agent runtime.
     (source / "agent").mkdir()
     for name in ("__init__.py", "jiter_preload.py", "i18n.py", "i18n_layers.py", "i18n_languages.py",
-                 "safe_worker_policy.py", "deadline.py"):
+                 "safe_worker_policy.py", "deadline.py", "header_merge.py"):
         shutil.copy2(ROOT / "agent" / name, source / "agent" / name)
     (source / "locales").mkdir()
     shutil.copy2(ROOT / "locales/en.yaml", source / "locales/en.yaml")
@@ -137,7 +138,7 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
     command = ["bash", str(ROOT / "scripts/install.sh"), "--dir", str(install),
                "--branch", "fixture", "--commit", commit, "--non-interactive", "--json"]
     result = run(command, expected=1 if fault else 0)
-    assert not npm_called.exists()
+    assert not manager_called.exists()
     if fault:
         assert not (install / ".hermes-bootstrap-complete").exists()
         assert not (home / ".local/bin/hermes").exists()

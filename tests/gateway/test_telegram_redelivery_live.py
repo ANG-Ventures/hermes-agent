@@ -31,7 +31,8 @@ def _make_store(tmp_path, with_db=True):
     with patch("gateway.session.SessionStore._ensure_loaded"):
         store = SessionStore(sessions_dir=tmp_path / "sessions", config=config)
     if with_db:
-        store._db = SessionDB(db_path=tmp_path / "state.db")
+        from persistence_assembly import store_location
+        store.test_db = SessionDB(db_path=store_location(store.persistence.scope))  # the file the store opens
     else:
         store._db = None
     store._loaded = True
@@ -50,9 +51,9 @@ def test_live_suppress_when_message_id_present(tmp_path):
     whose update_id is within scope, SUPPRESSES — proving update_id-scope and
     message_id-answerability line up against the real store."""
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
+    store.test_db.create_session(session_id="s1", source="telegram")
     # The agent answered this message: it's in the transcript by message_id 500.
-    store._db.append_message(
+    store.test_db.append_message(
         session_id="s1", role="user", content="what time is it",
         platform_message_id="500",
     )
@@ -72,8 +73,8 @@ def test_live_b1_mutation_feeding_update_id_misses(tmp_path):
     silent no-op. This test proves feeding the wrong id fails to suppress, i.e.
     the id-space split is load-bearing and really tested."""
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
-    store._db.append_message(
+    store.test_db.create_session(session_id="s1", source="telegram")
+    store.test_db.append_message(
         session_id="s1", role="user", content="q", platform_message_id="500",
     )
     in_scope = in_redelivery_scope(1000, 1000, seconds_since_boot=5)
@@ -93,7 +94,7 @@ def test_live_absent_message_processes(tmp_path):
     even when in scope — real DB miss is answered=True, present=False → fail-open
     to PROCESS."""
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
+    store.test_db.create_session(session_id="s1", source="telegram")
     in_scope = in_redelivery_scope(1000, 1000, seconds_since_boot=5)
     suppress = decide_redelivery(
         in_scope=in_scope, session_id="s1", message_id="777", is_edited=False,
@@ -164,9 +165,9 @@ def test_live_aggregate_companion_rows_make_middle_constituent_answerable(tmp_pa
     MIDDLE constituent N+1 must be answerable (present) → SUPPRESS. The turn row
     stamps only N; the companion observed rows carry N+1, N+2."""
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
+    store.test_db.create_session(session_id="s1", source="telegram")
     # The conversational turn row stamps the FIRST constituent (300).
-    store._db.append_message(
+    store.test_db.append_message(
         session_id="s1", role="user", content="hello world part one",
         platform_message_id="300",
     )
@@ -192,8 +193,8 @@ def test_live_aggregate_mutation_stamp_only_first_leaves_middle_unanswerable(tmp
     (drop companion rows), the middle re-delivery would MISS → the aggregate fix
     would not gate. Prove that: with only the turn row, N+1 is absent → PROCESS."""
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
-    store._db.append_message(
+    store.test_db.create_session(session_id="s1", source="telegram")
+    store.test_db.append_message(
         session_id="s1", role="user", content="hello", platform_message_id="300",
     )
     # NO companion rows written (the mutation).
@@ -210,8 +211,8 @@ def test_live_aggregate_mutation_stamp_only_first_leaves_middle_unanswerable(tmp
 def test_live_aggregate_single_message_writes_no_companions(tmp_path):
     """A non-aggregated turn (one constituent) writes no companion rows."""
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
-    store._db.append_message(
+    store.test_db.create_session(session_id="s1", source="telegram")
+    store.test_db.append_message(
         session_id="s1", role="user", content="solo", platform_message_id="300",
     )
     bare = _runner_with_store(store)

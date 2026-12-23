@@ -72,8 +72,9 @@ def remote(monkeypatch, tmp_path):
     """An ssh backend whose filesystem is not this host's: WORKER_DIR resolves only through its
     ``execute``. The real ``fetch_file`` shell command runs against it."""
     import subprocess
-    from tools import file_tools, terminal_tool
-    from tools.environments.base import BaseEnvironment
+    from tools import terminal_tool
+    from tools.builtin.files import tool as file_tools
+    from terminal_backends.environment import BaseEnvironment
 
     root = tmp_path / "pool-host"
     root.mkdir()
@@ -162,7 +163,8 @@ def test_remote_backend_oversize_file_names_the_cap(worker_env, remote, monkeypa
 
 
 def test_remote_backend_that_cannot_start_never_falls_back_to_the_host(worker_env, tmp_path, monkeypatch):
-    from tools import file_tools, kanban_tools as kt
+    from tools import kanban_tools as kt
+    from tools.builtin.files import tool as file_tools
 
     def down(_task_id="default"):
         raise RuntimeError("ssh: connect to host pool: timed out")
@@ -205,7 +207,7 @@ def test_config_selected_remote_backend_beats_stale_local_env(worker_env, remote
 def test_scoped_profile_backend_beats_the_launch_profiles_local_env(worker_env, remote, tmp_path, monkeypatch):
     """Prism 897adf217b4e: a routed ssh profile in a local-launched process must not read this host."""
     from tools import kanban_tools as kt
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
 
     monkeypatch.setenv("TERMINAL_ENV", "local")
     host_dir = tmp_path / "same-path"
@@ -224,7 +226,7 @@ def test_scoped_profile_backend_beats_the_launch_profiles_local_env(worker_env, 
 
 def test_refused_terminal_policy_never_reads_the_host(worker_env, tmp_path):
     from tools import kanban_tools as kt
-    from tools.terminal_scope import TerminalPolicyRefusal, reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal, reset_terminal_scope, set_terminal_scope
 
     src = tmp_path / "artifact.txt"
     src.write_bytes(b"host bytes")

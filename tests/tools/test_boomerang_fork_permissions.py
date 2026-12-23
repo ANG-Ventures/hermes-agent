@@ -22,8 +22,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _build_child_agent
-from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
+from agent.subagents.spawn import _build_child_agent
+from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS
 from tests.tools.test_delegate_tool_fork_mode import _build, _patches, _warm_parent, _wire_agent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
@@ -160,7 +160,7 @@ def test_delegate_task_fork_cannot_delegate():
     parent = _parent_with_denied_tools()
     child = _build(parent)
     try:
-        with patch("tools.delegate_tool.delegate_task") as nested:
+        with patch("agent.subagents.spawn.delegate_task") as nested:
             names_run, rows = _run_fork_turn(child, _tool_use("delegate_task"))
         nested.assert_not_called()
         assert names_run == []
@@ -203,7 +203,7 @@ def test_denied_name_refused_even_when_a_pin_restore_widens_valid_tool_names(den
     """r2 invariant: ``_fork_denied_tool_names`` wins over ``valid_tool_names``. The real pin
     restore (tools/mcp_tool_agent.py restore_agent_tool_prefix) rewrites valid_tool_names from the
     merged schemas, which on a fork are the parent's; the denied name must still never run."""
-    from tools.mcp_tool_agent import restore_agent_tool_prefix, tool_pin_version
+    from agent.tool_snapshot import restore_agent_tool_prefix, tool_pin_version
     parent = _parent_with_denied_tools()
     child = _build(parent)
     try:
@@ -318,7 +318,7 @@ def _code_child(parent, mode, toolsets):
     with ExitStack() as stack:
         _patches(stack)
         stack.enter_context(patch("model_tools.get_tool_definitions", side_effect=_defs_by_toolset))
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         child = _build_child_agent(task_index=0, goal="verify the canary", context=None, toolsets=toolsets,
                                    model=None, max_iterations=5, task_count=1, parent_agent=parent,
                                    inherit_mode=mode)

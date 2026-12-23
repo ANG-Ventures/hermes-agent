@@ -85,8 +85,6 @@ PLUGIN_REACHABLE_BASELINE = frozenset({
     # _handle_message_event_data and google_chat _handle_setup_files_command no longer reach a
     # sink on upstream's structure. feishu connect -> acquire_scoped_lock is pre-existing (same
     # on fork/main c14e059f8f2).
-    "plugins/platforms/feishu/adapter.py connect -> os.replace",
-    "plugins/platforms/feishu/adapter.py disconnect -> atomic_json_write",
     "plugins/platforms/google_chat/adapter.py _build_message_event -> os.replace",
     "plugins/platforms/google_chat/adapter.py _create_message -> os.replace",
     "plugins/platforms/google_chat/adapter.py _send_file -> os.replace",

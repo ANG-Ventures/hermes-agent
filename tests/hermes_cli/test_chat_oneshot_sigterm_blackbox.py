@@ -59,7 +59,7 @@ class _Provider(BaseHTTPRequestHandler):
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGHUP"), reason="POSIX signals")
 def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path):
     from plugins.blackbox import orphans
-    from tools.environments.local import _kill_process_group_posix
+    from terminal_backends.local import _kill_process_group_posix
 
     handler = type("_P", (_Provider,), {"hits": [], "release": threading.Event()})
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)

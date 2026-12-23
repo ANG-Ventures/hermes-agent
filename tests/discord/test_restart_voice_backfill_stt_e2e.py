@@ -12,7 +12,7 @@ Path under test (everything real except the two stubs named below):
       -> GatewayRunner._handle_message                -- real (user authorization)
       -> GatewayRunner._handle_message_with_agent     -- real
       -> _prepare_inbound_message_text -> STT handoff -- real
-      -> tools.transcription_tools.transcribe_audio   -- STUB (speech service)
+      -> speech.transcription.transcriber.transcribe_audio   -- STUB (speech service)
       -> GatewayRunner._run_agent                     -- STUB (the model)
 
 The speech stub decodes the cached file as Ogg Opus (RFC 3533 page CRCs, RFC 7845
@@ -355,8 +355,8 @@ def env(tmp_path, monkeypatch):
     # Transient-STT retry backoff (2 s, 5 s) collapsed to zero; the attempt count is unchanged.
     monkeypatch.setattr("gateway.run_inbound_transcription._STT_RETRY_DELAYS_S", (0.0, 0.0))
     speech = _SpeechStub()
-    monkeypatch.setattr("tools.transcription_tools.transcribe_audio", speech.transcribe)
-    monkeypatch.setattr("tools.transcription_tools.transcribe_audio_local_fallback", speech.no_fallback)
+    monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio", speech.transcribe)
+    monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio_local_fallback", speech.no_fallback)
     return SimpleNamespace(home=tmp_path, speech=speech, channel=_Channel(), model_inputs=[])
 
 

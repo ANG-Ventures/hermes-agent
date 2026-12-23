@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_provider import MemoryProvider, is_trivial_prompt, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
-from tools.daemon_pool import DaemonThreadPoolExecutor
+from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 _RERANK_DEFAULT_DEADLINE_MS = 8647.166891023517
 
 
-# Daemon workers (tools.daemon_pool): the shared fleet executor whose workers neither block
+# Daemon workers (agent.daemon_pool): the shared fleet executor whose workers neither block
 # interpreter exit nor register in ``_threads_queues``; it also tracks CPython 3.14's worker
 # signature (``_create_worker_context`` replaced ``_initializer``/``_initargs``), which the former
 # private copy here did not — every prefetch submit raised AttributeError on 3.14.

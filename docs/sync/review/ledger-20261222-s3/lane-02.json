@@ -1,0 +1,64 @@
+{
+ "resolved": [
+  "tests/conftest.py",
+  "pyproject.toml",
+  "tests/e2e/core/cli_tmux/test_resize_scrollback.py",
+  "tests/e2e/core/tui_pty/_helpers.py",
+  "tests/fakes/platforms/discord_standin.py",
+  "tests/pm/test_cold_runtime_e2e.py",
+  "ui-tui/src/__tests__/virtualHistoryOffsetCache.test.ts",
+  "batch_runner.py",
+  "evals/api_delegation_http_probe.py",
+  "evals/api_delegation_sync_probe.py",
+  "hermes_bootstrap.py",
+  "hermes_logging.py",
+  "hermes_yaml.py",
+  "pm/index_config.py",
+  "pm/network.py",
+  "tests/_fixtures/live_system_guard.py",
+  "tests/e2e/core/chaos/test_agent_turn_liveness.py",
+  "tests/e2e/core/providers/test_catalog_matrix_0.py",
+  "tests/e2e/core/upgrade/handoff/_handoff.py",
+  "tests/e2e/core/upgrade/test_fresh_process_entrypoints.py",
+  "tests/e2e/core/upgrade/test_upgrade_path.py",
+  "tests/providers/test_installed_plugin_discovery.py",
+  "tests/providers/test_registry_home_scope.py",
+  "tests/test_batch_runner_checkpoint.py",
+  "tests/test_tests_tree_layout.py",
+  "ui-tui/src/__tests__/createSlashHandler.test.ts",
+  "ui-tui/src/domain/messages.ts",
+  "web/package.json"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tests/fixtures/child_env.py",
+  ".github/scripts/check-typecheck-files.mjs"
+ ],
+ "followups": [
+  {
+   "file": "tools/terminal_tool.py",
+   "where": "line 146, the import inside the wait-limit helper",
+   "change": "lane 37: import `_EXECUTOR_DEADLINE_MARGIN_S` from `terminal_backends.process_registry_wait` (lane 27 put it there), not from `terminal_backends.process_registry`. As it stands terminal calls fail with ImportError. With this one line changed, tests/e2e/core/chaos/test_agent_turn_liveness.py goes from 2 failed, 20 passed to 22 passed."
+  },
+  {
+   "file": "gateway/session_persistence.py",
+   "where": "_settle_loaded_routes, line 760",
+   "change": "lane 34 (seen in its wip branch ec327fa3f83e, may be fixed in the final one): it calls `self._seed_chat_model_pins(entries)`, but gateway/session.py only defines `_seed_chat_model_pins_locked(self)`. The gateway dies at boot. Add the method or call the existing one."
+  },
+  {
+   "file": "uv.lock",
+   "where": "whole file",
+   "change": "assembler: regenerate with `uv lock` (uv 0.13.5) after pyproject.toml is in. It resolves: browser-harness goes to the fork's 0.1.13 commit, mem0ai 2.0.10 and its dependencies are added, pyyaml 6.0.4 becomes 6.0.3."
+  },
+  {
+   "file": "tests/_fixtures/provider_registry_isolation.py",
+   "where": "whole file",
+   "change": "assembler: take lane 20's version. Lane 02's wip branch had an equivalent edit; it is not in this branch."
+  },
+  {
+   "file": "hermes_cli/config.py",
+   "where": "line 3076 in lane 03's branch, the in-place scalar edit",
+   "change": "lane 03: it builds its own `YAML(typ=\"safe\", pure=True).compose(text)` with the comment \"hermes_yaml has no composer\". hermes_yaml.py does have one: lane 02 kept the fork's `compose`, which also sets YAML 1.1. Call `hermes_yaml.compose(text)` as the fork does; otherwise `compose` has no caller."
+  }
+ ]
+}

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 
 PARENT_SECRET = "PARENT-HISTORY-7f3a: the deploy key lives in vault slot 9"
 # Exactly the message main's builder (bc6f607332 _fold_conversation_history_to_context) wrote.
@@ -37,7 +37,7 @@ def _replay(monkeypatch, task):
     monkeypatch.setattr("run_agent.AIAgent", lambda **kw: captured.append(kw))
     real = dt.delegate_task
     monkeypatch.setattr(dt, "delegate_task", lambda **kw: calls.append(kw) or real(**kw))
-    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "parent"})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"model": "parent"})
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kw: {
         "provider": "openrouter", "api_key": "k", "base_url": "http://parent", "api_mode": "chat_completions"})
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **kw: {

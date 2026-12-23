@@ -15,7 +15,7 @@ answer is identical on every connection topology.
 import pytest
 
 from tui_gateway import server
-from toolsets import TOOLSETS
+from tools.toolsets import TOOLSETS
 
 GUI_TOOLS = {
     "annotate_preview",
@@ -44,7 +44,7 @@ class TestDesktopUiToolset:
 
     def test_stays_off_the_core_tool_list(self):
         """Core ships on every API call — a GUI-only tool must not be there."""
-        from toolsets import _HERMES_CORE_TOOLS
+        from tools.toolsets import _HERMES_CORE_TOOLS
 
         assert GUI_TOOLS.isdisjoint(_HERMES_CORE_TOOLS)
 
@@ -167,13 +167,13 @@ class TestDisabledToolsetsHonored:
 
     def test_final_session_tools_exclude_denied(self, no_desktop_env):
         """Real resolver + real get_tool_definitions: the schema the model sees."""
-        import model_tools
+        from tools import schemas as tool_schemas
 
         cc = self._patch_cfg(no_desktop_env, self._cfg(["project"]))
         no_desktop_env.setattr(cc, "coding_selection", lambda **_: None)
 
         def names(disabled, **kw):
-            defs = model_tools.get_tool_definitions(
+            defs = tool_schemas.get_tool_definitions(
                 enabled_toolsets=server._load_enabled_toolsets("clanker-warm-client"),
                 disabled_toolsets=disabled,
                 quiet_mode=True,

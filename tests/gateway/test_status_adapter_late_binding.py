@@ -93,7 +93,7 @@ def test_adapter_for_source_still_prefers_registered_transport():
 #
 # Parity 2026-10-01: upstream extracted the turn body into ``TurnRunner``
 # (gateway/run_turn_runner.py); the fork's side-channel closures became methods
-# there. ``_current_status_adapter`` is bound onto the TurnContext in
+# there. The resolver is bound onto the TurnContext (``bind_status_adapter``) in
 # ``GatewayRunner._run_agent_bind_turn_callbacks`` (gateway/run_turn.py) and
 # every send site reads it through ``TurnRunner._status_adapter_now``.
 _SIDE_CHANNEL_METHODS = {
@@ -124,18 +124,24 @@ def _attr_refs(node, attr):
 
 
 def test_turn_binding_publishes_the_late_bind_resolver():  # noqa: source-proxy structural AST census of the late-bind resolver
+    """The turn binds a resolver (upstream's ``bind_status_adapter``), so ``ctx._status_adapter`` is live."""
     import gateway.run_turn as bind_mod
+    from gateway.turn_context import TurnContext
 
-    tree = ast.parse(inspect.getsource(bind_mod))
-    defs = _find_defs(tree, {"_current_status_adapter"})
-    assert "_current_status_adapter" in defs, (
-        "_current_status_adapter (the per-send late-bind helper) is missing "
-        "from gateway/run_turn.py — the stale-adapter fix was reverted"
-    )
-    stores = [n for n in ast.walk(tree)
-              if isinstance(n, ast.Attribute) and n.attr == "_current_status_adapter"
-              and isinstance(n.ctx, ast.Store)]
-    assert stores, "turn_ctx._current_status_adapter is never bound onto the TurnContext"
+    calls = [n for n in ast.walk(ast.parse(inspect.getsource(bind_mod)))
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "bind_status_adapter"]
+    assert calls and all(isinstance(c.args[0], ast.Lambda) for c in calls), (
+        "gateway/run_turn.py no longer binds a per-send adapter resolver — the stale-adapter fix was reverted")
+
+    registry = {"live": "turn-start"}
+    ctx = object.__new__(TurnContext)
+    ctx.bind_status_adapter(lambda: registry["live"])
+    registry["live"] = "reconnected"
+    assert ctx._status_adapter == "reconnected"
+    registry["live"] = None  # the reconnect gap
+    assert ctx._status_adapter == "turn-start"
+    del registry["live"]  # a lookup that raises never drops the send
+    assert ctx._status_adapter == "turn-start"
 
 
 def test_side_channel_closures_late_bind_the_adapter():

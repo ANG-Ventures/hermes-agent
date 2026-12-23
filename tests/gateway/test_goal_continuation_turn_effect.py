@@ -30,7 +30,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     goals._DB_CACHE.clear()
     goals._get_session_db()  # warm from a sync context (see test_goal_verdict_send.py)
@@ -88,7 +88,7 @@ def _event(text, messages, *, internal):
 
 async def _run_turn(runner, adapter, entry, src, event, wait=2.0):
     # The enqueue happens inline after the judge hop; ``wait`` only absorbs scheduler jitter.
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more to do", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "more to do", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="ok", event=event)
         deadline = time.monotonic() + wait
         while not adapter._pending_messages and time.monotonic() < deadline:
@@ -150,7 +150,7 @@ def test_idle_checkin_still_fires_after_held_turns(hermes_home):
     t0 = time.time()
     mgr.state.last_turn_at = t0
     mgr._save()
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "k", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "k", False, None, False)):
         for _ in range(10):
             d = mgr.evaluate_after_turn("ack", real_event=True, turn_effect="read")
             assert not d["should_continue"] and d["status"] == "active"
@@ -160,7 +160,7 @@ def test_idle_checkin_still_fires_after_held_turns(hermes_home):
 
 def test_judge_can_still_end_the_goal_on_a_read_only_turn(hermes_home):
     mgr = _set_goal("done-on-read")
-    with patch("hermes_cli.goals.judge_goal", return_value=("done", "merged", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("done", "merged", False, None, False)):
         d = mgr.evaluate_after_turn("PR merged", turn_effect="read")
     assert d["status"] == "done"
 
@@ -198,7 +198,7 @@ def test_spent_checkin_budget_does_not_hold(hermes_home):
     mgr = _set_goal("spent-budget")
     mgr.state.idle_wakes = 3
     mgr._save()
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "k", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "k", False, None, False)):
         d = mgr.evaluate_after_turn("ack", turn_effect="read", checkin_minutes=30, max_checkins=3)
         assert d["should_continue"] and d["hold_overridden"]
         mgr.state.idle_wakes = 0  # control: a check-in can still follow -> held
@@ -382,7 +382,7 @@ async def test_failed_turn_pauses_goal_instead_of_continuation_storm(monkeypatch
     sid = f"fail-{uuid.uuid4().hex[:8]}"
     runner, adapter, src, calls, state = _failing_rig(monkeypatch, hermes_home, sid)
     await asyncio.to_thread(lambda: GoalManager(sid).set("ship the fix"))
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more to do", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "more to do", False, None, False)):
         await adapter.handle_message(MessageEvent(text="go", message_type=MessageType.TEXT, source=src,
                                                   message_id="go"))
         await _settle(adapter, calls, 1)
@@ -398,7 +398,7 @@ async def test_failed_turn_pauses_goal_instead_of_continuation_storm(monkeypatch
     # Repair, then the user resumes: the loop works again (normal continuation is queued).
     state["broken"] = False
     await asyncio.to_thread(lambda: GoalManager(sid).resume())
-    with patch("hermes_cli.goals.judge_goal", return_value=("done", "fixed", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("done", "fixed", False, None, False)):
         await adapter.handle_message(MessageEvent(text="retry", message_type=MessageType.TEXT, source=src,
                                                   message_id="retry"))
         await _settle(adapter, calls, 2)
@@ -439,7 +439,7 @@ def _concurrent(action, sid):
 ])
 async def test_failed_turn_pause_loses_to_concurrent_goal_write(hermes_home, action, status, goal,
                                                                   paused_reason, subgoals, after_read, pinned):
-    from hermes_cli import goals as g
+    from hermes_cli.goals import manager as g
 
     runner, adapter, entry, src = _runner()
     sid = entry.session_id
@@ -470,7 +470,7 @@ async def test_failed_turn_pause_loses_to_concurrent_goal_write(hermes_home, act
 async def test_failed_turn_does_not_pause_a_goal_set_after_the_turn_ended(hermes_home):
     """The turn-end pin is the old goal; a replacement set during the send was never run by the
     failed turn and must stay active (no pause notice either)."""
-    from hermes_cli import goals as g
+    from hermes_cli.goals import manager as g
 
     runner, adapter, entry, src = _runner()
     sid = entry.session_id

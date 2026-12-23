@@ -56,7 +56,7 @@ def boot(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway_run, "GatewayRunner", _Runner)
     # The stub runner has no store, so the profile authorities (upstream v0.23.0) are not built here.
     monkeypatch.setattr("gateway.run_runtime.initialize_gateway_runtime", AsyncMock(return_value=None))
-    monkeypatch.setattr("gateway.run_runtime.start_gateway_runtime_api", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.run_runtime_listener.start_gateway_runtime_api", AsyncMock(return_value=None))
     monkeypatch.setattr("gateway.run_bootstrap._start_gateway_start_control_socket",
                         AsyncMock(return_value=SimpleNamespace(stop=AsyncMock(), cleanup_files=lambda: None)))
     monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", _mcp)

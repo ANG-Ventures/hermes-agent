@@ -48,94 +48,63 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
+  plan:
+    # One job per journey (one install). Every update and gateway lifetime on a runner takes the
+    # harness's machine-wide gateway-phase lock (tests/e2e/core/windows_update/_machine.py), so
+    # with all files on one runner the journeys queued for it: ~33 of the job's ~40 minutes
+    # were serialized gateway phases, and more cores did not shorten it. One runner per journey
+    # leaves each journey's lock uncontended. A file is one journey unless its module fixtures
+    # are several (test_crash_cells.py, test_upgrade_over_old_gateway.py,
+    # test_update_lock_tree.py): then each fixture group is a job selecting its tests with -k
+    # (scripts/ci/windows_journeys.py). A new test_*.py or fixture gets its own job without
+    # editing this file.
+    name: Plan Windows install + update journeys
+    # Fork: ci.yaml reaches this job, so it follows the plumbing pool like `detect` does.
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - name: Checkout code
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ inputs.commit }}
+          # The clean-worktree step below loads its action from the checkout.
+          sparse-checkout: |
+            tests/e2e/core/windows_update
+            scripts/ci/windows_journeys.py
+            scripts/run_tests/__init__.py
+            scripts/run_tests/split.py
+            .github/actions/check-clean-worktree
+      - name: List journeys
+        id: plan
+        run: |
+          set -euo pipefail
+          # Exits non-zero on a plan that selects nothing: a wiring bug, not a pass.
+          shards=$(python3 scripts/ci/windows_journeys.py tests/e2e/core/windows_update)
+          echo "shards=$shards" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py).
+        uses: ./.github/actions/check-clean-worktree
+
   install-update:
-    name: Windows install.ps1 + hermes update E2E (${{ matrix.leg }})
-    # Fork: no windows-latest-32-core pool in this org.
+    name: Windows install.ps1 + hermes update E2E (${{ matrix.shard.name }})
+    needs: plan
+    # Measured over two dispatches each: the longest job (test_crash_cells.py) took 16.1-17.8 min
+    # on 8 vCPU, 16.6-18.2 on 4 vCPU, and 20.4 on 2 vCPU, where its mid-git-bootstrap kill cell
+    # also missed its window. One journey per runner needs no more than 4 vCPU.
+    # Fork: windows-latest, the 4-vCPU hosted runner; no Blacksmith Windows pool in this org.
     runs-on: windows-latest
-    # One journey file per leg (13 legs). A file is one module-scoped fixture (install ->
-    # update -> turns), so a file is the smallest unit a leg can hold, and its floor is one
-    # install.ps1. Measured per file over runs 37105724870, 37151309078, 37157739858
-    # (timings.json, 2 files per runner): install.ps1 650-1212 s; post-install test time
-    # fresh 335-352 s (203-217 s of it waiting for gw's gateway-phase lock), gw 203-217 s,
-    # git 108-126 s, interp 147-161 s, paths 239-446 s, spares 94-99 s (spares installs
-    # two machines at once, 1087-1212 s). One file per runner removes the cross-file
-    # gateway-phase wait and the second concurrent install on the same 4 vCPUs.
-    # No shared install job: every fixture runs install.ps1 itself because the install is
-    # the system under test (fresh: a clean machine without git; paths: a non-ASCII profile
-    # with a space; spares: two installs on one host), each into its own fake profile.
+    # Fork: the hosted runner is slower than the one measured above. install.ps1 alone took
+    # 650-1212 s, and the slowest one-file leg (two installs) ran up to 1795 s over 159 green
+    # runs. The per-file timeout below plus the cold setup (up to 565 s) stays under this wall,
+    # so a stuck journey is killed and named before the job wall cancels it blind.
+    timeout-minutes: 74
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - leg: fresh
-            files: tests/e2e/core/windows_update/test_fresh_install_update.py
-          - leg: gateway
-            files: tests/e2e/core/windows_update/test_gateway_across_update.py
-          - leg: git-holders
-            files: tests/e2e/core/windows_update/test_git_and_holders.py
-          - leg: interpreter
-            files: tests/e2e/core/windows_update/test_interpreter.py
-          - leg: paths-acls
-            files: tests/e2e/core/windows_update/test_paths_and_acls.py
-          - leg: spares
-            files: tests/e2e/core/windows_update/test_update_spares_other_installs.py
-            # Two install.ps1 at once on 4 vCPUs: the slowest leg by design. Its test step
-            # over 159 green runs (2026-09-29..10-06): p50 1022 s, p90 1245 s, max 1795 s,
-            # five above 1500 s, so the shared 1800 s file timeout sat at its max and killed a
-            # still-progressing run (37428113550, main 86e289df). ~1.5x the observed max, and
-            # the job wall grows by the same 15 min so the file timeout still fires first; idle
-            # stays above the file timeout (silence is not a hang signal here, see the step env).
-            file_timeout: '2700'
-            idle_timeout: '3000'
-            timeout: 59
-          # The four legs below came with upstream v0.21.6. No fork run has measured them on a
-          # 4-vCPU runner yet; re-fit the budgets from the first green runs.
-          # crash-cells: upstream allows 3600 s on 32 cores (~2100 s normal); 1.5x that here.
-          - leg: crash-cells
-            files: tests/e2e/core/windows_update/test_crash_cells.py
-            file_timeout: '5400'
-            idle_timeout: '5700'
-            timeout: 104
-          # One install each plus several real updates / gateway restarts: the spares budget.
-          - leg: pause-custody
-            files: tests/e2e/core/windows_update/test_pause_custody.py
-            file_timeout: '2700'
-            idle_timeout: '3000'
-            timeout: 59
-          - leg: pause-durable
-            files: tests/e2e/core/windows_update/test_pause_durable.py
-            file_timeout: '2700'
-            idle_timeout: '3000'
-            timeout: 59
-          # Two installs, one after the other, plus their updates.
-          - leg: update-lock-tree
-            files: tests/e2e/core/windows_update/test_update_lock_tree.py
-            file_timeout: '3600'
-            idle_timeout: '3900'
-            timeout: 74
-          # The three legs below came with upstream v0.23.0; unmeasured here, same re-fit note.
-          # One install, a rerun of the installer over the damaged checkout, two updates.
-          - leg: damaged-checkout
-            files: tests/e2e/core/windows_update/test_damaged_checkout.py
-            file_timeout: '3600'
-            idle_timeout: '3900'
-            timeout: 74
-          # No install: one control pipe and one standard-user child process.
-          - leg: elevated-attach
-            files: tests/e2e/core/windows_update/test_elevated_gateway_attach.py
-          # Two installs of the pre-#106742 release, one after the other, plus their updates.
-          - leg: old-gateway
-            files: tests/e2e/core/windows_update/test_upgrade_over_old_gateway.py
-            file_timeout: '3600'
-            idle_timeout: '3900'
-            timeout: 74
-    # 2x the measured p90 leg wall: 17 green legs over runs 37168966958, 37169022868,
-    # 37170959667 had wall 650-1403 s (p90 1297 s), test step 494-1006 s (p90 812 s) and
-    # setup (checkout + setup-pm) 89-565 s (565 s on a cold cache). The per-file timeout
-    # (2x the test-step p90, rounded up) plus the cold setup max stays under this wall, so a
-    # stuck file is killed and named before the job wall cancels the leg blind.
-    # Legs with their own budgets override both (see their matrix rows).
-    timeout-minutes: ${{ matrix.timeout || 44 }}
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -144,6 +113,11 @@ jobs:
           # serve.git is a bare clone of this checkout: the installer's treeless clone and
           # `hermes update` need real history and release tags (version identity), as on GitHub.
           fetch-depth: 0
+          # Commits and trees of every ref, blobs only for the checked-out tree: fetching every
+          # blob of the history took most of the 1.1-1.6 min checkout. serve.git (a local clone
+          # of this one) then holds no blob of an older commit, so the one journey that installs
+          # an older release (test_upgrade_over_old_gateway.py, base_ref) keeps a full clone.
+          filter: ${{ matrix.shard.file != 'test_upgrade_over_old_gateway.py' && 'blob:none' || '' }}
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -156,9 +130,14 @@ jobs:
       - name: Run Windows install + update E2E
         shell: bash
         run: |
-          scripts/run_tests.sh ${{ matrix.files }} -- \
-            -m "platforms and integration" -v --tb=short -rA
+          select=()
+          [ -z "$KEYWORD" ] || select=(-k "$KEYWORD")
+          scripts/run_tests.sh "tests/e2e/core/windows_update/$FILE" -- \
+            -m "platforms and integration" "${select[@]}" -v --tb=short -rA
         env:
+          FILE: ${{ matrix.shard.file }}
+          # One journey of a file with several (its fixture group); empty runs the whole file.
+          KEYWORD: ${{ matrix.shard.keyword }}
           HERMES_E2E_WINDOWS_INSTALL: '1'
           HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # Machine work dirs (serve.git, transcripts) stay short under runner.temp. The fake
@@ -168,49 +147,59 @@ jobs:
           HERMES_E2E_MACHINE_ROOT: ${{ runner.temp }}\wm
           HERMES_E2E_PROFILES_ROOT: C:\Users
           HERMES_E2E_ARTIFACTS: ${{ runner.temp }}\win-update-e2e
-          # Upstream runs one journey per file, all six in parallel, on a 32-core pool. On the
-          # 4-vCPU hosted runner six concurrent install.ps1 (toolchain unpack + uv sync + npm ci)
-          # are CPU-bound: install.ps1 reached "Preparing Node dependencies" at 1246-1405 s and
-          # every journey hit INSTALL_TIMEOUT=1500 (run 37100414187, 0/18). With 2 workers the
-          # install takes 870-1015 s and the cells pass (run 37102491348: 15/15 across the 4
-          # files that finished inside the old job wall).
-          HERMES_TEST_WORKERS: '2'
-          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.file_timeout || '1800' }}
-          # Six journeys each run install.ps1 (a cold PM toolchain + venv + Node deps) on a
-          # 4-vCPU hosted runner. A journey is one module-scoped fixture (install -> update
-          # -> turns) that runs BEFORE its first cell can print, so pytest is silent for the
-          # whole walk: 730-1025 s per file on upstream's 32-core pool (run 36307037128),
-          # longer here. The fork's idle hang detector (scripts/run_tests_parallel.py
-          # --idle-timeout; upstream has none on this job) killed all six at 269 s (240 s,
-          # run 37081194693) and again at 1229 s (1200 s, run 37094436303). Silence is not
-          # a hang signal for this suite: let the wall ceiling alone gate it, as upstream does.
-          CI_TEST_IDLE_TIMEOUT: ${{ matrix.idle_timeout || '2400' }}
+          # Fork: twice the slowest measured one-file leg on the hosted runner (1795 s). A
+          # test_crash_cells.py journey (install, two crash cells) is the unmeasured one here.
+          HERMES_TEST_FILE_TIMEOUT: '3600'
+          # A journey is one module-scoped fixture (install -> update -> turns) that runs BEFORE
+          # its first cell can print, so pytest is silent for the whole walk. The fork's idle hang
+          # detector (scripts/run_tests_parallel.py --idle-timeout; upstream has none on this job)
+          # killed all six at 269 s (240 s, run 37081194693) and again at 1229 s (1200 s, run
+          # 37094436303). Silence is not a hang signal here: the wall ceiling alone gates it.
+          CI_TEST_IDLE_TIMEOUT: '3900'
           HERMES_TEST_FILE_RETRIES: '0'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
 
       - name: Every crash cell ran
-        # Fork: one journey file per leg, so only the crash leg can write the manifest.
-        if: matrix.leg == 'crash-cells'
+        if: matrix.shard.file == 'test_crash_cells.py'
         # run_tests.sh passes a file whose tests were all deselected (pytest exit 5) or skipped,
-        # so a lost marker or opt-in would run zero crash cells green. The crash journey writes
-        # this manifest only when it ran (tests/e2e/core/windows_update/test_crash_cells.py).
+        # so a lost marker, opt-in or -k would run zero crash cells green. Each crash journey
+        # writes its manifest only when it ran (tests/e2e/core/windows_update/test_crash_cells.py).
         shell: pwsh
         env:
           HERMES_E2E_ARTIFACTS: ${{ runner.temp }}\win-update-e2e
+          JOURNEYS: ${{ matrix.shard.fixtures }}
         run: |
-          $manifest = Join-Path $env:HERMES_E2E_ARTIFACTS 'crash-cells-ran.txt'
-          if (-not (Test-Path -LiteralPath $manifest)) {
-            throw "test_crash_cells.py ran no crash cells: $manifest is missing"
+          $journeys = @(-split $env:JOURNEYS)
+          if ($journeys.Count -eq 0) { throw "the plan named no crash journey for this job" }
+          foreach ($journey in $journeys) {
+            $manifest = Join-Path $env:HERMES_E2E_ARTIFACTS ('crash-cells-ran-{journey}.txt' -replace '\{journey\}', $journey)
+            if (-not (Test-Path -LiteralPath $manifest)) {
+              throw "test_crash_cells.py ran no $journey cells: $manifest is missing"
+            }
+            Get-Content -LiteralPath $manifest
           }
-          Get-Content -LiteralPath $manifest
+
+      - name: Record the measured journey wall
+        if: always()
+        # The runner's per-file walls of this job (test_durations.json), kept in the job's
+        # artifact beside the transcripts; scripts/ci/refresh_slice_weights.py reads the same
+        # walls from the job logs of any run.
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath 'test_durations.json') {
+            New-Item -ItemType Directory -Force -Path "${{ runner.temp }}\win-update-e2e" | Out-Null
+            Copy-Item -LiteralPath 'test_durations.json' -Destination "${{ runner.temp }}\win-update-e2e\measured-walls.json"
+            Get-Content -LiteralPath 'test_durations.json'
+          }
 
       - name: No machine install left behind
         if: always()
         # Each journey's teardown deletes its fake profile (a full install: checkout, venv with
-        # every extra, PM tools, caches) and its serve.git. All of them on the runner's one drive
-        # outgrew its free space once the suite reached 13 files (run 39853224877: 92 MB left).
+        # every extra, PM tools, caches) and its serve.git. When every journey shared one runner,
+        # their leftovers filled its drive (run 39853224877: 92 MB left); this stays the backstop
+        # for a teardown that misses.
         shell: pwsh
         run: |
           $left = @(Get-ChildItem -LiteralPath 'C:\Users' -Directory -Filter '*hermes-e2e-*' -ErrorAction SilentlyContinue)
@@ -225,7 +214,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-install-update-e2e-${{ matrix.leg }}-${{ github.run_attempt }}
+          name: windows-install-update-e2e-${{ matrix.shard.id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/win-update-e2e
           if-no-files-found: ignore
           retention-days: 7  # text transcripts only, 7 d (evidence policy t_fccbe101)

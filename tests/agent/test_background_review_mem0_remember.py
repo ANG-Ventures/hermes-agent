@@ -83,7 +83,7 @@ def mem0_home(tmp_path, monkeypatch):
 
 
 def _parent_tools():
-    from model_tools import get_tool_definitions
+    from tools.schemas import get_tool_definitions
     return get_tool_definitions(enabled_toolsets=["hermes-cli"], quiet_mode=True)
 
 
@@ -114,7 +114,7 @@ def _fork_from(parent_tools):
 
 
 def _dispatch(fact, supersedes=""):
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
     token = set_current_write_origin("background_review")
     try:
         args = {"fact": fact, **({"supersedes": supersedes} if supersedes else {})}
@@ -153,7 +153,7 @@ def test_knob_on_tool_resident_under_an_explicit_platform_toolsets_list(mem0_hom
         fh.write("platform_toolsets:\n  discord:\n    - memory\n    - skills\n    - terminal\n")
     from hermes_cli.config import load_config
     from hermes_cli.tools_config import _get_platform_tools
-    from model_tools import get_tool_definitions
+    from tools.schemas import get_tool_definitions
 
     enabled = sorted(_get_platform_tools(load_config(), "discord"))
     parent_tools = get_tool_definitions(enabled_toolsets=enabled, quiet_mode=True)
@@ -205,7 +205,7 @@ def test_similar_fact_is_deduped_without_supersedes(mem0_home, monkeypatch):
 
 def test_foreground_call_is_refused(mem0_home):
     fake = mem0_home(knob=True)
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
     out = json.loads(handle_function_call("mem0_remember", {"fact": "x is y"}))
     assert "error" in out and "mem0_conclude" in out["error"]
     assert fake.rows == []

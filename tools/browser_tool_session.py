@@ -34,7 +34,7 @@ _CHROMIUM_MISSING_HINT = f"Chromium browser is missing. Install it with: {_CHROM
 
 # THE Chromium startup flags for a host where its sandbox cannot work; agent-browser gets them through
 # AGENT_BROWSER_ARGS and the Bot Desktop dock's Browser icon (same binary, same profile) through
-# ``tools.bot_desktop.browser.dock_argv`` — one list, or the human's click dies while the agent's works.
+# ``browser.desktop_profile.dock_argv`` — one list, or the human's click dies while the agent's works.
 CHROMIUM_SANDBOX_BYPASS_ARGS = ("--no-sandbox", "--disable-dev-shm-usage")
 
 
@@ -201,7 +201,7 @@ def _daemon_idle_timeout_seconds() -> int:
     daemon's own timer must not decide (it cannot see the lease); the lease-aware Python janitor owns that
     browser's lifetime, and a crashed hermes leaves it to the orphan reaper (#110064)."""
     if _cloud._is_headed_mode():
-        from tools.bot_desktop.runtime import published_env
+        from bots.desktop.runtime import published_env
         if published_env().get("DISPLAY"):
             return _SHARED_HEADED_DAEMON_IDLE_SECONDS
     return _bt.BROWSER_SESSION_INACTIVITY_TIMEOUT
@@ -213,7 +213,7 @@ def human_holds_shared_browser(session_info: Dict[str, Any]) -> bool:
     them, not an idle agent's cleanup (#110064)."""
     if not _shares_bot_desktop_browser(session_info):
         return False
-    from tools.bot_desktop import lease as _bd_lease
+    from bots.desktop import lease as _bd_lease
     return _bd_lease.human_holds()
 
 
@@ -222,7 +222,7 @@ def _ensure_screen_for_headed_chromium() -> None:
     about to be spawned for a real browser action, so a fresh headless profile gets its screen first. Headless
     browsing, Lightpanda and the env-only callers of ``_build_browser_env`` never bring one up."""
     if _cloud._is_headed_mode():
-        from tools.bot_desktop.runtime import ensure_started_for_tool
+        from bots.desktop.runtime import ensure_started_for_tool
         ensure_started_for_tool()
 
 
@@ -292,7 +292,7 @@ def _create_local_session(task_id: str, allow_real_profile: bool = True) -> Dict
 
 def _create_lightpanda_session(task_id: str) -> Dict[str, Any]:
     """Spawn ``lightpanda serve`` for this session key (Browser Use mode)."""
-    from tools.browser_lightpanda import launch_lightpanda
+    from browser.lightpanda import launch_lightpanda
 
     info = _session_record("lp", None, {"local": True, "lightpanda": True})
     server, err = launch_lightpanda(info["session_name"], block_private_networks=not _cloud._is_local_backend())
@@ -307,7 +307,7 @@ def _local_backend_process_dead(session_info: Dict[str, Any]) -> bool:
     """True for a Lightpanda session whose ``lightpanda serve`` is gone."""
     if not (session_info.get("features") or {}).get("lightpanda"):
         return False
-    from tools.browser_lightpanda import get_server
+    from browser.lightpanda import get_server
 
     server = get_server(session_info.get("session_name", ""))
     return server is None or not server.is_alive()
@@ -550,8 +550,8 @@ def _recycle_local_session(task_id: str, session_info: Dict[str, Any], task_sock
 def _sandbox_close_daemon(session_name: str) -> None:
     """``agent-browser --session <name> close`` inside the sandbox (best effort; the daemon's own idle timer and
     the sandbox's lifetime bound it otherwise)."""
-    from tools.bot_desktop import runtime as _bd_runtime, sandbox_host
-    from tools.environments import streams
+    from bots.desktop import runtime as _bd_runtime, sandbox_host
+    from terminal_backends import streams
     env = _bd_runtime._sandbox_env(create=False)
     if env is None or not session_name:
         return
@@ -567,7 +567,7 @@ def _sandbox_socket_dir(env, lease_session: str = "") -> str:
     """The daemon socket dir in the terminal backend. One per login is safe for ``--session <unique>`` commands,
     but a lease command passes ``--cdp`` and no ``--session`` (agent-browser then uses session "default"), so every
     lease session gets its own dir: two workers on one login must not share a daemon (t_db945925)."""
-    from tools.bot_desktop import sandbox_host
+    from bots.desktop import sandbox_host
     base = f"{sandbox_host.remote_root(env)}/agent-browser"
     return f"{base}-{lease_session}" if lease_session else base
 
@@ -577,8 +577,8 @@ _lease_socket_dirs: Dict[str, Any] = {}  # remote lease socket dir -> its sandbo
 
 def _sandbox_drop_lease_dirs() -> None:
     """On lease end: stop each lease session's daemon and remove its private socket dir (t_db945925)."""
-    from tools.bot_desktop import sandbox_host
-    from tools.environments import streams
+    from bots.desktop import sandbox_host
+    from terminal_backends import streams
     while _lease_socket_dirs:
         sock, env = _lease_socket_dirs.popitem()
         d = shlex.quote(sock)
@@ -594,11 +594,11 @@ def sandbox_screenshot_path(host_path: "Path") -> Optional[str]:
     """Where the sandboxed CLI should write a screenshot (its own tmp), or None on a gateway-hosted browser."""
     if not _browser_in_sandbox():
         return None
-    from tools.bot_desktop import runtime as _bd_runtime
+    from bots.desktop import runtime as _bd_runtime
     env = _bd_runtime._sandbox_env(create=False)
     if env is None:
         return None
-    from tools.bot_desktop import sandbox_host
+    from bots.desktop import sandbox_host
     return f"{sandbox_host.remote_root(env)}/shots/{host_path.name}"
 
 
@@ -606,7 +606,7 @@ def fetch_sandbox_file(remote_path: str, local_dest: "Path", *, max_bytes: int =
     """Copy a file the sandboxed browser wrote (a screenshot) to the host; False when not in sandbox mode."""
     if not _browser_in_sandbox():
         return False
-    from tools.bot_desktop import runtime as _bd_runtime
+    from bots.desktop import runtime as _bd_runtime
     env = _bd_runtime._sandbox_env(create=False)
     if env is None:
         return False
@@ -680,7 +680,7 @@ def _browser_in_sandbox() -> bool:
     liveness: same Chromium a human takes over in the pane, same profile, and the host is never touched by a
     page the model chose — whether or not the screen happens to be up right now). ``_browser_command_preflight``
     is where the screen is brought up or the command refused."""
-    from tools.bot_desktop import placement
+    from bots.desktop import placement
     return placement.resolve().where == placement.TERMINAL
 
 
@@ -711,8 +711,8 @@ def _sandbox_wrap(cmd_parts: List[str], browser_env: Dict[str, str], task_socket
     ``screenless`` (a lease CDP session, t_ba46cfe3): no screen is required or exported, but the CLI must exist."""
     if not _browser_in_sandbox():
         return cmd_parts, browser_env
-    from tools.bot_desktop import runtime as _bd_runtime, sandbox_host
-    from tools.environments import streams
+    from bots.desktop import runtime as _bd_runtime, sandbox_host
+    from terminal_backends import streams
     env = _bd_runtime._sandbox_env(create=True)
     if env is None:
         raise RuntimeError("the terminal backend's sandbox is not running, so there is nowhere to run the browser")
@@ -767,11 +767,11 @@ def _sandbox_wrap(cmd_parts: List[str], browser_env: Dict[str, str], task_socket
 def _browser_command_preflight() -> Dict[str, Any]:
     """Fail fast before spawning (missing CLI, Termux gap, interrupt, no Chromium in local
     mode — else every call hangs for command_timeout). Error result, or ``{"browser_cmd": path}``."""
-    from tools.bot_desktop import placement, runtime as _bd_runtime
+    from bots.desktop import placement, runtime as _bd_runtime
     if _is_lease_cdp(_cdp._get_cdp_override_raw()) and placement.resolve().where == placement.TERMINAL:
         # t_ba46cfe3: a live identity lease renders in the Studio's browser; agent-browser runs in the terminal
         # backend next to the lease forwarder and needs no screen there, so never start or require one.
-        from tools.interrupt import is_interrupted
+        from tools.context import is_interrupted
         if is_interrupted():
             return {"success": False, "error": "Interrupted"}
         return {"browser_cmd": _SANDBOX_AGENT_BROWSER}
@@ -785,7 +785,7 @@ def _browser_command_preflight() -> Dict[str, Any]:
             return {"success": False, "error": rail}
         return {"success": False, "error": f"The browser cannot run here: {e}"}
     if where == placement.TERMINAL:
-        from tools.interrupt import is_interrupted
+        from tools.context import is_interrupted
         if is_interrupted():
             return {"success": False, "error": "Interrupted"}
         return {"browser_cmd": _SANDBOX_AGENT_BROWSER}  # resolved inside the sandbox, not on this host
@@ -806,7 +806,7 @@ def _browser_command_preflight() -> Dict[str, Any]:
         _bt.logger.warning("browser command blocked: %s", hint)
         return {"success": False, "error": hint}
 
-    from tools.interrupt import is_interrupted
+    from tools.context import is_interrupted
     if is_interrupted():
         return {"success": False, "error": "Interrupted"}
     return {"browser_cmd": browser_cmd}
@@ -878,7 +878,7 @@ def run_fenced(session_info: Dict[str, Any], fn: Callable[[], Dict[str, Any]]) -
     """
     if not _shares_bot_desktop_browser(session_info):
         return fn()
-    from tools.bot_desktop import lease as _bd_lease
+    from bots.desktop import lease as _bd_lease
     try:
         admitted = _bd_lease.assert_agent_may_act()
     except _bd_lease.HumanHasControl as e:
@@ -911,7 +911,7 @@ def _shares_bot_desktop_browser(session_info: Dict[str, Any]) -> bool:
     A human lease with the screen already gone (dead Xvnc) still fences — computer_use does the same."""
     if not (session_info.get("features") or {}).get("local"):
         return False
-    from tools.bot_desktop import lease as _bd_lease, runtime as _bd_runtime
+    from bots.desktop import lease as _bd_lease, runtime as _bd_runtime
     return bool(_bd_runtime.published_env().get("DISPLAY")) or _bd_lease.human_holds()
 
 
@@ -919,7 +919,7 @@ def _bot_desktop_attach_port(session_info: Dict[str, Any]) -> Optional[int]:
     """DevTools port of a human-started Chromium on the Bot Desktop's shared profile, else ``None``."""
     if not _shares_bot_desktop_browser(session_info):
         return None
-    from tools.bot_desktop import browser as _bd_browser
+    from browser import desktop_profile as _bd_browser
     return _bd_browser.running_instance_cdp_port(str(_bd_browser.profile_dir()),
                                                  exclude_session=session_info["session_name"])
 

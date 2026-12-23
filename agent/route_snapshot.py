@@ -25,7 +25,7 @@ def snapshot_parent(parent, *, timeout=2.0):
     Non-route parent facilities (callbacks, session store and ownership locks) remain
     the parent's; the view never runs a parent turn or resets its primary runtime.
     """
-    from tools.delegate_tool_config import _inherit_parent_endpoint
+    from agent.subagents.config import _inherit_parent_endpoint
 
     lock = route_lock(parent)
     if not lock.acquire(timeout=timeout):

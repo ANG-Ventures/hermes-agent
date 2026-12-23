@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import url_safety
+from utils import url_safety
 from tools import web_pdf_local
 from tools import web_tools
 

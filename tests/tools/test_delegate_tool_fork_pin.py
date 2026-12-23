@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from run_agent import AIAgent
-from tools.delegate_tool import _arm_first_request_pin, _should_pin_first_request
+from agent.subagents.spawn import _arm_first_request_pin, _should_pin_first_request
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 

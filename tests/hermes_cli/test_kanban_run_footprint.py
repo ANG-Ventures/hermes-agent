@@ -22,7 +22,7 @@ import pytest
 
 from hermes_cli import kanban_headroom as kh
 from hermes_cli import kanban_worker_pool as kwp
-from tools.environments import ssh as ssh_env
+from terminal_backends import ssh as ssh_env
 
 pytestmark = pytest.mark.platforms("linux")   # logind session scopes, stat -c
 

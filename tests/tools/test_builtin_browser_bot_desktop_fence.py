@@ -7,15 +7,16 @@ import json
 
 import pytest
 
-from tools.bot_desktop import lease, runtime
+from bots.desktop import lease, runtime
+from tests.bot_desktop_lease import reset_lease
 
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    lease._reset_for_tests()
+    reset_lease()
     monkeypatch.setattr(runtime, "published_env", lambda: {"DISPLAY": ":37"})
     yield
-    lease._reset_for_tests()
+    reset_lease()
 
 
 def _wire(monkeypatch, commands):
@@ -82,7 +83,7 @@ def test_browser_console_supervisor_fast_path_is_fenced_while_human_controls_sha
     """`browser_console(expression=...)` answers over the CDP supervisor's WebSocket without ever reaching
     `_run_browser_command`, so the fence must sit in front of that fast path too — otherwise the one
     command that reads arbitrary page state is the one command the human's takeover does not stop."""
-    import tools.browser_supervisor as supervisor_mod
+    import browser.supervisor as supervisor_mod
 
     commands: list = []
     browser, _ = _wire(monkeypatch, commands)
@@ -142,7 +143,7 @@ def test_secret_write_re_admits_after_a_takeover_during_the_code_prompt(monkeypa
     evaluated = []
 
     class Sup:
-        def evaluate_runtime(self, expr):
+        def evaluate_runtime(self, expr, **_kwargs):
             evaluated.append(expr)
             return {"ok": True, "result": "{}"}
 

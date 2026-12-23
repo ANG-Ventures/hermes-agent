@@ -42,6 +42,58 @@ def _append_progress_repeat_count(message: str, occurrences: int) -> str:
     return f"{message} {suffix}"
 
 
+def _note_flood(st, result) -> bool:
+    """True when a failed progress edit was refused by flood control; arms ``st.flood_until`` from
+    the result's ``retry_after``, else the wait stated in its error text (default 30s), so no
+    progress call fires into the open window. The edit is owed: ``st.flood_pending`` is set."""
+    from gateway.delivery_ledger import flood_wait_seconds, is_flood_error
+    error = getattr(result, "error", "") or ""
+    if not (is_flood_error(error) or "flood" in error.lower() or "retry after" in error.lower()):
+        return False
+    try:
+        wait = float(getattr(result, "retry_after", None) or 0.0)
+    except (TypeError, ValueError):
+        wait = 0.0
+    if wait <= 0:
+        # Raw platform wording (the Telegram overflow-split path forwards the exception text with
+        # no retry_after): honour the stated wait, or a 185 s penalty becomes a 30 s window.
+        wait = flood_wait_seconds(error, default=30.0)
+    st.flood_until = time.monotonic() + wait
+    st.flood_pending = True
+    return True
+
+
+def _in_flood_window(st) -> bool:
+    return time.monotonic() < st.flood_until
+
+
+# Attempts a carried remainder (lines a content reset rolled out of a flood-held bubble, never
+# shown) gets against non-flood send failures before the roll gives the group up.
+_OWED_SEND_ATTEMPTS = 5
+
+
+def _owed_send_failed(st) -> bool:
+    """True when a failed send of a carried remainder should stay owed for a later tick: unlike a
+    fresh tool line, those lines exist nowhere else on screen, so a permission or network failure
+    is retried (bounded) instead of dropped. Arms ``flood_pending`` so the idle tick retries."""
+    st.owed_send_failures += 1
+    if st.owed_send_failures >= _OWED_SEND_ATTEMPTS:
+        logger.warning("Progress: gave up on carried tool-progress lines after %d failed sends",
+                       _OWED_SEND_ATTEMPTS)
+        st.owed_send_failures, st.owed_fresh = 0, False
+        return False
+    st.flood_pending = True
+    return True
+
+
+def _settle_progress_send(st, result) -> None:
+    """A fresh progress send retires the owed update unless flood control refused it: a 429 is a
+    confirmed non-delivery (the window reopens, the update stays owed), while any other failure
+    may have landed (timeout) or never will (permission), so re-sending would duplicate or spin."""
+    if result.success or not _note_flood(st, result):
+        st.flood_pending = False
+
+
 def _tool_lifecycle_payload(call_id, tool_name, args) -> dict:
     """The ``ToolStartPayload`` contract every client reads (``tool_id``/``name``/``context``),
     plus the ``tool_call_id``/``tool_name`` the gateway's own consumers were built on."""
@@ -95,14 +147,20 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     if kind == "tool.start":
         from agent.display import build_tool_preview
         publish_api_tool_progress(authority, session_id, generation, "tool.started", name,
-                                  build_tool_preview(name, args), args)
+                                  build_tool_preview(name, args), args, tool_call_id=call_id)
     else:
         publish_api_tool_progress(authority, session_id, generation, "tool.completed", name, None, None,
-                                  is_error=frame["is_error"], result=result)
+                                  is_error=frame["is_error"], result=result, tool_call_id=call_id)
     return True
 
 
 class GatewayTurnProgressMixin:
+
+    def _skip_discord_voice_consult_text_progress(self) -> bool:
+        """True when this turn is a Grok Voice hand-off whose text stays out of the bound channel
+        (no "running terminal" bubbles in #general for a spoken task; decided at turn start)."""
+        return getattr(self._ctx, "voice_consult_silent", False)  # ty: ignore[missing-attribute]
+
     # ── shared thread→loop plumbing ─────────────────────────────────────────────────────────
 
     def _schedule(self, coro, log_message: str, loop=None):
@@ -176,6 +234,10 @@ class GatewayTurnProgressMixin:
             ctx.log_queue.put(f"{ts}  {tool_name}:{preview_str}".rstrip())
         if not ctx.progress_queue or not ctx._run_still_current():
             return
+        # Live Discord supervisor consult: don't dump progress bubbles into the bound text
+        # channel unless discord_text_mirror is on.
+        if self._skip_discord_voice_consult_text_progress():
+            return
         if event_type == "tool.completed" and not ctx.long_tool_hint_fired[0]:
             self._progress_onboarding_hint(kwargs)
             return
@@ -240,8 +302,8 @@ class GatewayTurnProgressMixin:
         from gateway.warning_notifications import render_notification
         status = kwargs.get("status")
         try:
-            from tools.delegate_tool import format_subagent_failure_line
-            from tools.delegate_tool_progress import renders_failure_notice
+            from agent.subagents.progress import renders_failure_notice
+            from agent.subagents.spawn import format_subagent_failure_line
             if renders_failure_notice(kwargs) and ctx._run_still_current():
                 line = format_subagent_failure_line(
                     kwargs.get("goal"), status, error=kwargs.get("summary") or preview,
@@ -612,6 +674,22 @@ class GatewayTurnProgressMixin:
         repaint_pending: bool = False
         # The original bubble could not be edited after a reconnect and was re-posted (at most once).
         recreated_after_reconnect: bool = False
+        # monotonic() until which a flood-refused edit's retry_after runs: no progress call fires
+        # into that window, the buffer just keeps absorbing lines (#76494).
+        flood_until: float = 0.0
+        # A progress update held back by that window: delivered once it closes, even when no
+        # further tool event arrives (a long-running last tool must not leave the bubble stale).
+        flood_pending: bool = False
+        # (message_id, text) of bubbles a content reset closed while their update was flood-held.
+        owed_bubbles: list = dataclasses.field(default_factory=list)
+        # The buffer (no bubble id yet) holds a remainder a reset carried out of a flood-held
+        # bubble: owed as a fresh bubble, so a further reset carries it on instead of clearing it.
+        owed_fresh: bool = False
+        owed_send_failures: int = 0
+        # A split send/edit the adapter delivered only partly, with its certain-undelivered tail
+        # (``raw_response["undelivered_chunks"]``): only that tail is retried, ahead of newer lines.
+        owed_tail: Any = None
+        owed_tail_failures: int = 0
 
     def _fresh_progress_lines(self, st) -> list:
         return [st.wake_head] if st.wake_head and st.can_edit else []
@@ -650,12 +728,17 @@ class GatewayTurnProgressMixin:
         if not (st.can_edit and st.progress_msg_id is not None and st.progress_lines):
             st.repaint_pending = False
             return
+        if _in_flood_window(st):
+            return  # the reconnected adapter talks to the same penalised chat: repaint once it closes
         text = self._progress_text(st.progress_lines)
         result = await self._edit_progress_message(st, st.progress_msg_id, text)
         if result.success:
+            st.repaint_pending = st.flood_pending = False
+            return
+        if self._settle_partial_progress(st, result, []):
             st.repaint_pending = False
             return
-        if getattr(result, "retryable", False) or self._progress_transport_stale(st):
+        if getattr(result, "retryable", False) or self._progress_transport_stale(st) or _note_flood(st, result):
             return  # still transient: next tick retries
         st.repaint_pending = False
         if st.recreated_after_reconnect:
@@ -663,8 +746,12 @@ class GatewayTurnProgressMixin:
             return
         st.recreated_after_reconnect = True
         sent = await self._send_progress_text(st, text)
+        if self._settle_partial_progress(st, sent, []):
+            return
         if sent.success and sent.message_id:
             st.progress_msg_id = sent.message_id
+        elif _note_flood(st, sent):
+            st.progress_msg_id = None  # confirmed unsent: the buffer goes out as a fresh bubble later
 
     @staticmethod
     def _drop_inflight_line(st) -> bool:
@@ -765,11 +852,22 @@ class GatewayTurnProgressMixin:
     def _progress_text(lines: list) -> str:
         return "\n".join(str(line) for line in lines)
 
+    @staticmethod
+    def _cap_sized_pieces(st, line) -> list:
+        """One progress item as pieces that each fit the cap: a /verbose terminal block is one item of
+        any length, and a group holding it would make the adapter split the message itself, so a
+        partial delivery could no longer be settled or carried by line. Fences are closed/reopened."""
+        text = str(line)
+        if st._progress_len_fn(text) <= st._PROGRESS_TEXT_LIMIT:
+            return [line]
+        chunks = BasePlatformAdapter.truncate_message(text, st._PROGRESS_TEXT_LIMIT, len_fn=st._progress_len_fn)
+        return [re.sub(r" \(\d+/\d+\)$", "", chunk) for chunk in chunks]
+
     def _split_progress_groups(self, st, lines: list) -> list[list]:
         """Partition progress lines into platform-sized editable bubbles."""
         groups: list[list] = []
         current: list = []
-        for line in lines:
+        for line in (piece for item in lines for piece in self._cap_sized_pieces(st, item)):
             candidate = current + [line]
             if current and st._progress_len_fn(self._progress_text(candidate)) > st._PROGRESS_TEXT_LIMIT:
                 groups.append(current)
@@ -785,21 +883,71 @@ class GatewayTurnProgressMixin:
         self._track_progress_result(result)
         return result
 
+    @staticmethod
+    def _hold_partial_tail(st, result) -> bool:
+        """True when the adapter delivered a split payload only partly (its head is on screen and must
+        never be sent again). The tail it reports certain-undelivered (``undelivered_chunks``) becomes
+        ``st.owed_tail``; an uncertain tail (timeout) is not resent, as ``_send_with_retry`` does."""
+        if not BasePlatformAdapter._is_partial_delivery(result):
+            return False
+        if result.raw_response.get("undelivered_chunks"):
+            st.owed_tail = result
+        return True
+
+    def _settle_partial_progress(self, st, result, rest: list) -> bool:
+        """A partly delivered progress group is settled, never retried whole: its unsent tail is owed on
+        its own and the groups after it (``rest``) are carried as a fresh bubble that follows the tail."""
+        if not self._hold_partial_tail(st, result):
+            return False
+        _note_flood(st, result)
+        st.progress_msg_id, st.progress_lines = None, rest
+        st.owed_fresh = st.flood_pending = bool(rest)
+        return True
+
+    async def _owed_tail_blocks(self, st) -> bool:
+        """Deliver the owed tail of a partial split first; True while it is still owed (newer progress
+        then waits behind it, so the chat reads in order)."""
+        if st.owed_tail is None:
+            return False
+        resume = getattr(st.adapter, "_resume_partial_send", None)
+        ctx = self._ctx
+        result = resume and await resume(
+            ctx.source.chat_id, st.owed_tail, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata)
+        if result is None or result.success:
+            if result is not None:
+                self._track_progress_result(result)
+            st.owed_tail, st.owed_tail_failures = None, 0  # landed, or the adapter cannot resume: never replay the head
+            return False
+        raw = result.raw_response if isinstance(result.raw_response, dict) else {}
+        flooded = _note_flood(st, result)
+        st.owed_tail_failures += 0 if flooded else 1
+        if raw.get("undelivered_chunks") and (flooded or st.owed_tail_failures < _OWED_SEND_ATTEMPTS):
+            st.owed_tail = result  # only what is still certain-undelivered stays owed
+            return True
+        if not flooded:
+            logger.warning("Progress: gave up on the undelivered tail of a split tool-progress message")
+        st.owed_tail, st.owed_tail_failures = None, 0
+        return False
+
     async def _roll_progress_overflow_if_needed(self, st) -> bool:
         """Start fresh editable progress bubbles before a bubble exceeds limit.
 
         Returns True when it delivered/split the buffer or a transient edit failure left it
         intact for retry — either way the caller skips the normal send/edit path this tick.
         """
-        if not st.progress_lines or not st.can_edit:
+        if not st.progress_lines or not st.can_edit or _in_flood_window(st):
             return False
         groups = self._split_progress_groups(st, st.progress_lines)
         if len(groups) <= 1:
             return False
+        if await self._owed_tail_blocks(st):
+            return True  # newer bubbles wait behind the owed tail of an earlier split
         if st.progress_msg_id is not None:
             result = await self._edit_progress_message(st, st.progress_msg_id, self._progress_text(groups[0]))
+            if self._settle_partial_progress(st, result, [line for g in groups[1:] for line in g]):
+                return True
             if not result.success:
-                if getattr(result, "retryable", False):
+                if getattr(result, "retryable", False) or _note_flood(st, result):
                     logger.debug("[%s] Transient overflow edit failure — keeping can_edit=True", st.adapter.name)
                     return True
                 if self._progress_transport_stale(st):
@@ -809,10 +957,22 @@ class GatewayTurnProgressMixin:
                 # Fall back to the existing non-edit behavior.
                 return False
             groups = groups[1:]
-        for group in groups:
+        for i, group in enumerate(groups):
             result = await self._send_progress_text(st, self._progress_text(group))
+            if self._settle_partial_progress(st, result, [line for g in groups[i + 1:] for line in g]):
+                return True
+            if not result.success and _note_flood(st, result):
+                # Confirmed non-delivery: stop sending into the window; the unsent continuations stay
+                # owed and go out as a fresh bubble rather than overwriting the last one.
+                st.progress_msg_id, st.progress_lines = None, [line for g in groups[i:] for line in g]
+                return True
+            if st.owed_fresh and not result.success and _owed_send_failed(st):
+                st.progress_msg_id, st.progress_lines = None, [line for g in groups[i:] for line in g]
+                return True
             if result.success and result.message_id:
                 st.progress_msg_id = result.message_id
+                st.owed_send_failures = 0
+        st.flood_pending = st.owed_fresh = False
         # The newest continuation is the only mutable bubble: keep just its lines so later
         # edits update it instead of replaying the full transcript into new messages.
         st.progress_lines = groups[-1]
@@ -825,7 +985,23 @@ class GatewayTurnProgressMixin:
     def _reset_progress_bubble(self, st) -> None:
         """Content bubble landed — close the tool-progress bubble so the next tool starts fresh
         below it; else tool edits hit the ORIGINAL message above (out of order)."""
-        st.progress_msg_id, st.progress_lines = None, self._fresh_progress_lines(st)
+        head = self._fresh_progress_lines(st)
+        carried: list = []
+        if st.flood_pending and st.can_edit and st.progress_msg_id is not None and st.progress_lines:
+            # The window kept the overflow roll from running, so the bubble may hold more than one
+            # message: owe the closed bubble one cap-sized edit and carry the rest into the next
+            # bubble, where the roll sends it and stops at a flood refusal. A whole-buffer edit makes
+            # the adapter split it and re-post its continuations on every retry (#151789).
+            self._retire_inflight_line(st)  # nothing can remove a "still inside" line from a closed bubble
+            first, *rest = self._split_progress_groups(st, st.progress_lines)
+            st.owed_bubbles.append((st.progress_msg_id, self._progress_text(first)))
+            carried = [line for group in rest for line in group]
+        elif st.owed_fresh and st.progress_msg_id is None:
+            self._drop_inflight_line(st)
+            # A carried remainder still unsent: it rides on to the next bubble (whose header is added below).
+            carried = st.progress_lines[len(head):] if st.progress_lines[:len(head)] == head else st.progress_lines
+        st.owed_fresh = bool(carried)
+        st.progress_msg_id, st.progress_lines = None, head + carried
         self._ctx.last_progress_msg[0], self._ctx.repeat_count[0] = None, 0
 
     def _progress_absorb(self, st, raw) -> Any:
@@ -833,7 +1009,7 @@ class GatewayTurnProgressMixin:
         self._drop_inflight_line(st)  # a real progress line supersedes the "still inside" line
         if isinstance(raw, tuple) and len(raw) == 3 and raw[0] == "__dedup__":
             _, base_msg, count = raw
-            if len(st.progress_lines) <= len(self._fresh_progress_lines(st)):
+            if not st.progress_lines or st.progress_lines == self._fresh_progress_lines(st):
                 if st.progress_lines:  # header-only bubble: never overwrite the header, never send it alone
                     st.progress_lines.append(base_msg)
                 return base_msg
@@ -843,7 +1019,7 @@ class GatewayTurnProgressMixin:
         return raw
 
     async def _flush_progress_edit(self, st) -> None:
-        if st.can_edit and st.progress_lines and st.progress_msg_id:
+        if st.can_edit and st.progress_lines and st.progress_msg_id and not _in_flood_window(st):
             with suppress(Exception):
                 await self._edit_progress_message(st, st.progress_msg_id, self._progress_text(st.progress_lines))
 
@@ -881,12 +1057,27 @@ class GatewayTurnProgressMixin:
         Transient network errors (ConnectError, timeouts) must not disable editing; only permanent
         failures (not found, permissions) set can_edit=False. Flood control backs off but keeps editing.
         """
+        if _in_flood_window(st):
+            st.flood_pending = True
+            return False
+        if await self._owed_tail_blocks(st):
+            st.flood_pending = True  # this tick's lines follow the owed tail of an earlier split
+            return False
         if st.can_edit and st.progress_msg_id is not None:
             result = await self._edit_progress_message(st, st.progress_msg_id, "\n".join(st.progress_lines))
             if result.success:
+                st.flood_pending = False
+                return True
+            if self._settle_partial_progress(st, result, []):
                 return True
             if getattr(result, "retryable", False):
                 logger.debug("[%s] Transient edit failure — keeping can_edit=True", st.adapter.name)
+                return False
+            if _note_flood(st, result):
+                # Never answer a flood-refused edit with a fresh send into the same chat: Telegram
+                # bills every call against the open penalty and escalates it (#76494). The buffer
+                # stays intact; a later tick (or the final flush) edits the same bubble.
+                logger.info("[%s] Progress edit flood control, backing off", st.adapter.name)
                 return False
             if self._progress_transport_stale(st):
                 # "Session is closed" from a dead/superseded adapter: the message is fine, the transport
@@ -895,20 +1086,52 @@ class GatewayTurnProgressMixin:
                             st.adapter.name, getattr(result, "error", ""))
                 st.repaint_pending = True
                 return False
-            if any(w in (getattr(result, "error", "") or "").lower() for w in ("flood", "retry after")):
-                logger.info("[%s] Progress edit flood control, backing off", st.adapter.name)
-            else:
-                st.can_edit = False
-            await self._send_progress_text(st, msg)
+            st.can_edit = False
+            result = await self._send_progress_text(st, msg)
+            if not self._settle_partial_progress(st, result, []):
+                _settle_progress_send(st, result)
             return True
         # First tool: send all accumulated text as a new message; editing unsupported: just this line.
         text = "\n".join(st.progress_lines) if st.can_edit else msg
         if not st.can_edit and st.wake_head and not st.wake_head_sent:
             text = f"{st.wake_head}\n{text}"
-        st.wake_head_sent = True
         result = await self._send_progress_text(st, text)
+        st.wake_head_sent = st.wake_head_sent or bool(result.success)
+        if self._settle_partial_progress(st, result, []):
+            return True
+        if st.owed_fresh and not result.success and not _note_flood(st, result) and _owed_send_failed(st):
+            return True
+        _settle_progress_send(st, result)
         if result.success and result.message_id:
             st.progress_msg_id = result.message_id
+            st.owed_fresh, st.owed_send_failures = False, 0
+        return True
+
+    async def _deliver_flood_pending_progress(self, st) -> bool:
+        """Idle tick: push the update a flood window held back once the window has closed.
+
+        Returns True when it attempted delivery, so the caller spaces retries by the edit interval.
+        The update stays owed until a send/edit lands (the delivery paths retire it), so a transient
+        failure is retried on a later tick instead of being dropped.
+        """
+        if _in_flood_window(st) or not ((st.flood_pending and st.progress_lines) or st.owed_bubbles or st.owed_tail):
+            return False
+        if not self._ctx._run_still_current() or self._agent_interrupted():
+            return False
+        if st.owed_bubbles:
+            result = await self._edit_progress_message(st, *st.owed_bubbles[0])
+            # A partial split already put its head on screen: replaying it re-posts those
+            # continuations, so it is settled once (a flood refusal still opens the window) and
+            # only the tail the adapter reports certain-undelivered stays owed.
+            partial = self._hold_partial_tail(st, result)
+            flooded = not result.success and _note_flood(st, result)
+            if result.success or partial or not (getattr(result, "retryable", False) or flooded):
+                st.owed_bubbles.pop(0)
+            return True
+        if st.owed_tail is not None and (await self._owed_tail_blocks(st) or not (st.flood_pending and st.progress_lines)):
+            return True
+        if not await self._roll_progress_overflow_if_needed(st):
+            await self._progress_send_or_edit(st, st.progress_lines[-1])
         return True
 
     async def send_progress_messages(self):
@@ -965,6 +1188,8 @@ class GatewayTurnProgressMixin:
                 try:
                     await self._rebind_progress_adapter(st)
                     await self._paint_inflight_notice(st)
+                    if time.monotonic() - last_edit_ts >= EDIT_INTERVAL and await self._deliver_flood_pending_progress(st):
+                        last_edit_ts = time.monotonic()
                     await asyncio.sleep(0.3)
                 except asyncio.CancelledError:
                     with suppress(Exception):
@@ -982,7 +1207,22 @@ class GatewayTurnProgressMixin:
     def voice_ack_callback(self, call_id, tool_name, args):
         """tool_start_callback: speak a one-time ack in the voice channel."""
         ctx = self._ctx
-        if ctx._voice_ack_fired[0] or ctx._voice_ack_guild[0] is None or not ctx._run_still_current():
+        if ctx._voice_ack_guild[0] is None or not ctx._run_still_current():
+            return
+        # Grok Voice hand-off: a silent status note to the voice (rate-limited inside
+        # narrate_tool) instead of the one-shot TTS ack.
+        if getattr(ctx, "voice_consult_turn", False):
+            _rt_ctrl = self._runner._voice_realtime_controller_for_ack(ctx)  # ty: ignore[missing-attribute]
+            if _rt_ctrl is not None:
+                _rt_ctrl.narrate_tool(tool_name)
+            return
+        # Any other turn (typed message) while a supervisor session is live: grok owns the
+        # speaker — skip the classic TTS ack entirely. The session lives on the turn's own
+        # (profile) adapter.
+        _rt_session = getattr(self._runner._delivery_adapter_for(ctx.source), "voice_realtime_session", None)  # ty: ignore[missing-attribute]
+        if _rt_session is not None and _rt_session(ctx._voice_ack_guild[0]) is not None:
+            return
+        if ctx._voice_ack_fired[0]:
             return
         ctx._voice_ack_fired[0] = True
         # The bot whose call the guild was resolved on (#139345), not the default profile's.
@@ -1002,7 +1242,8 @@ class GatewayTurnProgressMixin:
 
     def _native_card_gate(self) -> bool:
         ctx = self._ctx
-        return bool(ctx.progress_queue) and ctx._run_still_current() and not self._agent_interrupted()
+        return (bool(ctx.progress_queue) and ctx._run_still_current() and not self._agent_interrupted()
+                and not self._skip_discord_voice_consult_text_progress())
 
     # ── Slack-native task cards: ID-bearing lifecycle callbacks (#29483) ── These ride
     # agent.tool_start_callback / agent.tool_complete_callback so start/completion events correlate by the
@@ -1110,10 +1351,11 @@ class GatewayTurnProgressMixin:
             "ttl_ms": notice.ttl_ms, "key": notice.key, "id": notice.id}),
             platform=ctx.source.platform, user_config=ctx.user_config, diagnostic=is_diagnostic_notice(notice))
 
-    def _local_notice_clear_callback_sync(self, key) -> None:
-        """Recovery -> ``notification.clear`` for local viewers (main's TUI payload)."""
+    def _local_notice_clear_callback_sync(self, key, scope=None) -> None:
+        """Recovery -> ``notification.clear`` for local viewers (main's TUI payload); ``scope`` per
+        ``NotificationClearPayload``."""
         if key and self._status_live():
-            self._publish_execution("notification.clear", {"key": str(key)})
+            self._publish_execution("notification.clear", {"key": str(key), **({"scope": scope} if scope else {})})
 
     def _status_adapter_now(self):
         """The side-channel adapter resolved at SEND time (fork, 2026-08-05 incident): a platform
@@ -1159,13 +1401,16 @@ class GatewayTurnProgressMixin:
                 # Main's CLI repainted its status-bar title when the auto-title landed.
                 authority, canonical_id, _generation = self._approval_owner
 
-                def republish(title, title_source):
+                async def publish():
                     from gateway.session_contract import SessionRef
-                    from gateway.session_local import local_session_info
-                    ref = SessionRef(getattr(authority, "profile_id", ""), canonical_id)
-                    authority.sessions[canonical_id].event_stream.publish(
-                        canonical_id, local_session_info(authority, ref), event_type="session.info")
-                agent._on_session_title = republish
+                    from gateway.session_local import publish_local_session_info
+                    publish_local_session_info(authority, SessionRef(getattr(authority, "profile_id", ""), canonical_id))
+
+                # Read and publish on the owner loop, like every other session.info publisher: read on
+                # the title thread, a snapshot from before a model pick could be stamped after it and
+                # land last, and viewers accept it (it names the current generation).
+                agent._on_session_title = lambda title, title_source: self._schedule(
+                    publish(), "Local session title republish failed to schedule")
                 return
             runner = self._runner
             source = runner._recover_discord_auto_thread_source(ctx.source, ctx.session_key)
@@ -1212,8 +1457,7 @@ class GatewayTurnProgressMixin:
             key = self._route_notice_chat_key()
             if not outbox.pending(key):
                 return 0
-            resolver = ctx._current_status_adapter
-            adapter = resolver() if callable(resolver) else None
+            adapter = self._status_adapter_now()
             if not adapter:
                 return 0
             scheduled = 0
@@ -1250,7 +1494,7 @@ class GatewayTurnProgressMixin:
         """Deliver a status line; for a route/effort announcement return whether it was scheduled.
 
         Route-change notices are durable (fresh message, never an edited progress bubble), resolve the
-        adapter LATE through ``ctx._current_status_adapter`` (a reconnect mid-retry must not send
+        adapter LATE through the turn's live resolver (a reconnect mid-retry must not send
         through the stale snapshot), log the exact drop reason, and queue an undelivered line on the
         route-notice outbox so the next turn in this chat redelivers it (t_b2e9bb23).
         """
@@ -1258,6 +1502,7 @@ class GatewayTurnProgressMixin:
             _is_model_route_change_status, _prepare_gateway_status_message,
             _redact_gateway_user_facing_secrets, _send_or_update_status_coro,
         )
+        from gateway.run_status_filter import status_chat_type
         from gateway.warning_notifications import is_warning_status, render_notification
         ctx = self._ctx
         is_route_change = _is_model_route_change_status(message)
@@ -1310,21 +1555,20 @@ class GatewayTurnProgressMixin:
                 logger.info("WAIT_NOTICE_MUTED page_channel=%s: %s", ctx._status_chat_id,
                             _redact_gateway_user_facing_secrets(str(message))[:160])
                 return None
-        resolver = ctx._current_status_adapter
+        # ``ctx._status_adapter`` is itself live; a context may also carry the fork's own resolver.
+        resolver = getattr(ctx, "_current_status_adapter", None)
         try:
-            adapter = resolver() if callable(resolver) else None
+            adapter = (resolver() if callable(resolver) else None) or self._status_adapter_now()
         except Exception as exc:
             _warn_route_drop("adapter_resolution_failed", type(exc).__name__)
             return dropped
-        if not adapter:
-            adapter = self._status_adapter_now()  # turn-start snapshot fallback (bare test contexts)
         if not adapter:
             _warn_route_drop("no_status_adapter")
             return dropped
         if not ctx._run_still_current():
             _warn_route_drop("run_not_current")
             return dropped
-        prepared = _prepare_gateway_status_message(ctx.source.platform, event_type, message)
+        prepared = _prepare_gateway_status_message(ctx.source.platform, event_type, message, status_chat_type(ctx.source))
         if prepared is None:
             if is_route_change:
                 _warn_route_drop("status_filtered")
@@ -1335,6 +1579,10 @@ class GatewayTurnProgressMixin:
                     _redact_gateway_user_facing_secrets(str(message or ""))[:160],
                 )
             return dropped
+        # Session keys identify lanes; generations distinguish turns in each lane.
+        status_key = event_type
+        if ctx.session_key and ctx.run_generation is not None:
+            status_key = f"{ctx.session_key}:run:{ctx.run_generation}:{event_type}"
         outcome = [dropped]
 
         def _track_status_result(fut) -> None:
@@ -1368,7 +1616,8 @@ class GatewayTurnProgressMixin:
 
         def present():
             if local_viewer_turn(self):
-                self._publish_execution("status.update", {"kind": _viewer_status_kind(event_type, prepared),
+                from agent.conversation_compression import compaction_status_kind
+                self._publish_execution("status.update", {"kind": compaction_status_kind(event_type, message),
                                                           "text": prepared})
                 if is_route_change:
                     outcome[0] = True
@@ -1377,7 +1626,7 @@ class GatewayTurnProgressMixin:
             # direct safe_schedule_threadsafe.
             fut = self._schedule(
                 _send_or_update_status_coro(
-                    adapter, ctx._status_chat_id, event_type, prepared, ctx._status_thread_metadata,
+                    adapter, ctx._status_chat_id, status_key, prepared, ctx._status_thread_metadata,
                     durable=is_route_change,
                 ),
                 f"status_callback ({event_type}) scheduling error",
@@ -1401,9 +1650,3 @@ def local_viewer_turn(runner) -> bool:
     source = getattr(runner._ctx, "source", None) if getattr(runner, "_approval_owner", None) is not None else None
     from gateway.session_detached import detached_route_of
     return getattr(source, "platform", None) == Platform.LOCAL or detached_route_of(source) is not None
-
-
-def _viewer_status_kind(kind, text):
-    """The TUI's ``status.update`` kind: auto-compaction progress is re-tagged ``compacting``."""
-    from agent.conversation_compression import is_compaction_progress_status
-    return "compacting" if kind == "lifecycle" and is_compaction_progress_status(text) else str(kind)

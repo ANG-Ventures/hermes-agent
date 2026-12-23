@@ -186,7 +186,7 @@ time.sleep(30)
     def interrupted_once_two_run():
         return tool.calls >= 2 and time.monotonic() - tool.first_start > 0.3
     with _config(max_parallel_tool_calls=2), patch("model_tools.handle_function_call", new=tool):
-        with patch("tools.interrupt.is_interrupted", new=interrupted_once_two_run):
+        with patch("tools.context.is_interrupted", new=interrupted_once_two_run):
             interrupted = _run(code)
         second = _run("import time; time.sleep(1.5)\nprint('ok')")
     assert interrupted["status"] == "interrupted", interrupted

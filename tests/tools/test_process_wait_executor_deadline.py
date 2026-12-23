@@ -11,7 +11,7 @@ import pytest
 
 import agent.tool_executor as tool_executor
 from agent.tool_executor import _ManagedToolResult, _ToolTimeoutResult, _run_sequential_tool_execution_middleware
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 class _FakeAgent:

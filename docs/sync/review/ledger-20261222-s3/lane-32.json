@@ -1,0 +1,108 @@
+{
+ "lane": "32",
+ "card": "t_13ee55f7",
+ "resolved": [
+  "gateway/run.py",
+  "gateway/run_startup.py",
+  "gateway/run_bootstrap.py",
+  "gateway/display_config.py",
+  "gateway/run_agent_cache.py",
+  "gateway/control_socket.py",
+  "gateway/run_config_loaders.py",
+  "gateway/run_runtime_init.py",
+  "gateway/code_skew.py",
+  "gateway/config_loader.py",
+  "gateway/run_adapters.py",
+  "gateway/run_plugin_injection.py",
+  "gateway/status.py",
+  "tests/gateway/test_custom_provider_request_overrides.py",
+  "tests/gateway/test_display_null_turn_wiring.py",
+  "tests/gateway/test_gateway_command_dispatch_minimal.py",
+  "tests/gateway/test_profile_resolution.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "gateway/run_startup_liveness.py",
+  "gateway/run_restored_delivery.py",
+  "gateway/control_dispatch.py",
+  "hermes_cli/process_bootstrap.py",
+  "gateway/boot_preload.py",
+  "tests/gateway/test_boot_preload.py",
+  "tests/gateway/env_write_allowlist.txt",
+  "tests/gateway/test_stop_marker_fast_lookup.py"
+ ],
+ "followups": [
+  {
+   "lane": "20",
+   "file": "hermes_cli/fallback_config.py",
+   "function": "apply_fallback_chain_to_agent",
+   "change": "carry the fork delta that sat in GatewayRunner._apply_fallback_chain_to_agent: replace the `_rate_limited_until` check by `if getattr(agent, '_fallback_activated', False): from agent.fallback_wiring import restore_allowed; if not restore_allowed(agent, probe=False).allowed: return`. gateway/run_config_loaders.py now binds this function. Guard: tests/agent/test_fallback_policy.py line 1292 (red without it)."
+  },
+  {
+   "lane": "39",
+   "file": "gateway/run_notifications.py",
+   "function": "_settle_durable_claim",
+   "change": "lane-39-wip defines the name twice: upstream's staticmethod, then the fork's async method, which hides it. `_settle_durable_claims` calls `_settle_durable_claim_sync`, which no longer exists, and upstream's `_ledger.settle_claims(self._settle_durable_claim, ...)` would get a coroutine. Keep upstream's static function and route the fork's callers through `_ledger.settle_claims`, or rename the static one to `_settle_durable_claim_sync` and pass that to the ledger."
+  },
+  {
+   "lane": "42",
+   "file": "gateway/outbound/send.py",
+   "function": "session-key fallback in the bare-target resolver (line 181 of lane-42-wip)",
+   "change": "import `parse_session_key` from gateway.session instead of `_parse_session_key` from gateway.run, which is gone. The import sits in a try/except, so today it fails silently and the origin chat is not found. Return shape: same dict, plus scope_id for Slack."
+  },
+  {
+   "lane": "39",
+   "file": "gateway/run_notifications.py",
+   "function": "any fork text that still imports `_parse_session_key` from gateway.run",
+   "change": "use gateway.session.parse_session_key (lane-39-wip is already clean)"
+  },
+  {
+   "lane": "12",
+   "file": "gateway/run_shutdown.py",
+   "function": "any fork text that still imports `_parse_session_key` from gateway.run",
+   "change": "use gateway.session.parse_session_key (lane-12-wip is already clean)"
+  },
+  {
+   "lane": "33",
+   "file": "agent/agent_init.py",
+   "function": "_SERVICE_TIER_OVERRIDE_KEYS",
+   "change": "keep this fork constant: gateway/run_turn_prepare.py and gateway/run_turn_runner.py import it on every turn"
+  },
+  {
+   "lane": "38",
+   "file": "agent/turn_finalizer.py",
+   "function": "emit_abandoned_session_ends, in_flight_turn_ids",
+   "change": "keep both fork functions: gateway/run.py calls them at shutdown and from the watchdog pre-exit"
+  },
+  {
+   "lane": "34",
+   "file": "gateway/session.py + gateway/session_persistence.py",
+   "function": "_seed_chat_model_pins, _find_session_key_conflict(entries=), _StoreLock",
+   "change": "lane-34-wip is half merged here: the persistence file calls names and arguments session.py does not have. No SessionStore loads until fixed."
+  },
+  {
+   "lane": "06",
+   "file": "tests/gateway/test_stop_ends_background_delegations.py",
+   "function": "whole file",
+   "change": "delete: it asserts upstream's wider /stop, which R3-5 refuses (lane 06 notes say the same). tests/gateway/test_stop_keeps_background_delegations.py is the fork's guard."
+  },
+  {
+   "lane": "none",
+   "file": "tests/gateway/test_stop_kills_chat_processes.py",
+   "function": "whole file",
+   "change": "delete or invert: upstream's test of /stop killing background processes, refused by R3-5. test_stop_keeps_chat_processes.py is the fork's guard."
+  },
+  {
+   "lane": "none",
+   "file": "tests/gateway/test_runtime_bootstrap_lifecycle.py",
+   "function": "the two drain cases (lines 99 and 154)",
+   "change": "adapt: they assert that the drain withdraws adapter handlers; slice 2 lane 09 ruling 2 keeps them so a late message is spooled. To confirm with lane 12's final run_shutdown.py."
+  },
+  {
+   "lane": "none",
+   "file": "gateway/session_detached.py, gateway/session_local_recovery.py, tests that patch gateway.run._parse_session_key",
+   "function": "",
+   "change": "no action on the merged versions (clean). Docstring mentions only."
+  }
+ ]
+}

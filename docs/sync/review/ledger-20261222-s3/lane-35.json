@@ -1,0 +1,41 @@
+{
+  "lane": "35",
+  "card": "t_5be42f0a",
+  "resolved": [
+    "agent/turn_recovery.py",
+    "agent/turn_overflow.py",
+    "agent/error_classifier.py",
+    "tests/agent/test_error_classifier.py",
+    "agent/turn_api_error.py",
+    "agent/turn_api_request.py",
+    "tests/agent/test_failed_turn_site_codes.py",
+    "tests/agent/test_fallback_reasoning_override.py",
+    "tests/agent/test_provider_fallback.py",
+    "agent/error_surface.py",
+    "agent/errors.py",
+    "agent/turn_api_call.py",
+    "agent/turn_retry_state.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "agent/turn_interrupt_exit.py",
+    "tests/agent/test_error_classifier_aux_phrasings.py",
+    "tests/agent/test_error_classifier_byte_size.py",
+    "tests/agent/test_fallback_failover_cause.py",
+    "tests/agent/test_refusal_breaker.py",
+    "tests/agent/test_relay_quota_retry_handoff.py",
+    "tests/agent/test_steer_wiped_on_abort_log.py",
+    "tests/gateway/test_person_first_drain.py"
+  ],
+  "followups": [
+    "agent/turn_failure_copy.py (lane 38), dict `_NONRETRYABLE_LABELS`: add `FailoverReason.pin_refused: \"The relay refused the pinned seat (a pinned request is never re-routed)\"`. Missing in lane-38-wip a472932270d7. Without it the refusal gets the generic 'rejected the request' line.",
+    "agent/conversation_loop.py (lane 38): keep what lane-38-wip a472932270d7 has now, my files depend on it: `_settle_unaccepted_billed_responses`; `_LoopState` fields `_turn_calls`, `_call_route`, `_dispatched_pressure`, `thinking_spinner`, `api_messages`; `refusal_breaker_guard` before each request; the return on build_api_request action \"return\". No edit needed if the final lane 38 branch still has them.",
+    "session_rules/turns.py (lane 33): keep `split_user_originated_turn` there; agent/turn_overflow.py imports it from there.",
+    "tests/plugins/blackbox/test_provider_error_turn_row.py (lane 33 edits it): at line 101 change `agent.turn_recovery.interruptible_backoff_sleep` to `agent.turn_interrupt_exit.interruptible_backoff_sleep`. With that edit: 3 passed.",
+    "tests/run_agent/test_rate_limit_long_reset_failover.py (lanes 14 and 33 both edit it; take lane 33's) and tests/run_agent/test_cpa_transient_429_retry.py (lane 33): after `patch(\"agent.turn_recovery.time\", clock),` add `patch(\"agent.turn_interrupt_exit.time\", clock),`. The backoff sleep moved there. Without it 1 test red in each file, with it 25 and 8 passed.",
+    "tests/run_agent/test_pool_capacity_503_retry.py, test_same_pool_fallback.py, test_relay_door_503.py, test_pin_refused_503.py, test_fallback_wall_budget.py (lane 33): the same added patch line. The last three also pass without it; the first two were run only with it.",
+    "tests/gateway/test_person_first_pick_paths.py (lanes 41 and 42), test_row05_row06_*: import abort_turn_on_interrupt from agent.turn_interrupt_exit; `agent = MagicMock(_tool_interrupt_reason=\"explicit stop requested\")`; `del agent._settle_turn_end_steer`; make the call under `patch(\"agent.provider_outage_budget.close_on_user_stop\")`. Same edit as in my tests/gateway/test_person_first_drain.py.",
+    "tests/gateway/test_boomerang_wake_child_detached.py (lane 49), line 334: import interruptible_backoff_sleep from agent.turn_interrupt_exit; `_BackoffChild` needs `def _drain_pending_steer(self): return None`.",
+    "tests/tools/test_fork_bridge_seed_refused.py line 100 and tests/tools/test_fork_pin_kept_until_served.py line 71 (lane 49): patch target `agent.turn_recovery.interruptible_backoff_sleep` becomes `agent.turn_interrupt_exit.interruptible_backoff_sleep`."
+  ]
+}

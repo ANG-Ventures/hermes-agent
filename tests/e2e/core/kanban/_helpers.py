@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 from tests.e2e.environ_snapshot import environ_snapshot
+from tests.fixtures.child_env import SUITE_OPT_OUTS
 
 REPO = Path(__file__).resolve().parents[4]
 PY = sys.executable
@@ -132,8 +133,12 @@ class Board:
 
     # env / processes -------------------------------------------------------
     def env(self) -> dict[str, str]:
-        env = {k: v for k, v in environ_snapshot().items()
+        # ``hermes_child_env``'s contract (scrub, then the suite opt-outs) over a snapshot
+        # that is safe off the main thread.
+        host = environ_snapshot()
+        env = {k: v for k, v in host.items()
                if not k.startswith("HERMES_") and not k.endswith(("_API_KEY", "_TOKEN"))}
+        env.update({name: host.get(name) or default for name, default in SUITE_OPT_OUTS.items()})
         env.pop("PYTEST_CURRENT_TEST", None)
         for var in GH_TOKEN_VARS:
             env.pop(var, None)

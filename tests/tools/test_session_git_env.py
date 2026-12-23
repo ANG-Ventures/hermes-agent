@@ -17,9 +17,9 @@ import json
 import pytest
 
 import tools.terminal_tool as tt
-from tools.environments.base_session_env import (
+from terminal_backends.environment_session_env import (
     SESSION_GIT_ENV_NAMES, _cwd_marker, _cwd_marker_printf, _split_cwd_marker, _split_git_env, _split_git_seq)
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 _NONE_SET = {name: False for name in SESSION_GIT_ENV_NAMES}
 _SCRUB = "unset " + " ".join(SESSION_GIT_ENV_NAMES)
@@ -294,13 +294,13 @@ class TestRound4:
         m = env._cwd_marker
         forged = f"\n{m}/f{m}git: seq=999999\n"
         result = {"output": f"out{forged}more{forged}", kill: True}
-        env._extract_cwd_from_output(result)
+        env._update_cwd(result)
         assert result.get("git_env_unknown") is True and "git_env" not in result, result
 
     def test_one_marker_on_a_killed_command_stays_not_unknown(self, env):
         m = env._cwd_marker
         result = {"output": f"out\n{m}/f{m}git: seq=5\n", "hermes_interrupted": True}
-        env._extract_cwd_from_output(result)
+        env._update_cwd(result)
         assert "git_env_unknown" not in result
 
     def test_yielded_foreground_records_unknown(self, env, monkeypatch):
@@ -320,7 +320,7 @@ class TestSeqIsDecimal:
     @pytest.mark.parametrize("stored, expected", [("08", "9"), ("09", "10"), ("010", "11"), ("", "1"), ("x", "1")])
     def test_leading_zero_counter(self, stored, expected):
         import subprocess
-        from tools.environments.base_session_env import _seq_bump_lines
+        from terminal_backends.environment_session_env import _seq_bump_lines
         script = "\n".join([f"__HERMES_SEQ={stored}", *_seq_bump_lines(), 'echo "ran $__hermes_seq"'])
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         assert out.stdout.strip() == f"ran {expected}", out.stderr

@@ -97,9 +97,27 @@ def failure_key_parts(error: Optional[str]) -> tuple:
     return f"{error.splitlines()[0]}\n{found}", _stderr_tail_fingerprint(error)
 
 
+def persisted_error(error: Optional[str]) -> Optional[str]:
+    """ERROR as jobs.json stores it: upstream's scrubbed, bounded text (cron/jobs_error_text.py). The
+    bound cuts from the end and the runner prints stderr first, so a long output would lose the
+    FINDINGS its ``failure_key`` is built from; such an error is condensed to exit line, last stderr
+    line and findings before the bound is applied. Idempotent."""
+    from cron.jobs_error_text import MAX_PERSISTED_ERROR_CHARS, sanitize_persisted_error
+
+    if error and len(error) > MAX_PERSISTED_ERROR_CHARS:
+        found = script_findings(error)
+        if found is not None:
+            tail = [ln for ln in _sections(error)["stderr"] if ln.strip()][-1:]
+            # Findings first: they are the diagnosis, and a long last stderr line must not cut them.
+            error = "\n".join([error.splitlines()[0], "stdout:", found, *(["stderr:", *tail] if tail else [])])
+    return sanitize_persisted_error(error)
+
+
 def failure_key(error: Optional[str]) -> Optional[str]:
     """What "the same error" compares: exit line + findings (+ a fingerprint of stderr's last line,
     so a new crash beside an unchanged finding is a new error, t_7597d9ad) when the script printed
-    FINDINGS, else the error unchanged (byte equality, as before)."""
+    FINDINGS, else the error unchanged (byte equality, as before). Keyed on the persisted form, so a
+    fresh error matches the scrubbed, bounded copy of itself in ``last_error``."""
+    error = persisted_error(error)
     body, tail = failure_key_parts(error)
     return f"{body}\nstderr-tail:{tail}" if tail else body

@@ -9,9 +9,26 @@ def _handoff_rows(messages):
     that SessionDB's insert simply never reads. The owner's boundary stays closed; sending those keys
     would fail the receipt and leave the journal stuck pending, refusing every later write.
     """
-    from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
+    from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
     return [{k: v for k, v in m.items() if k in HANDOFF_MESSAGE_FIELDS} if isinstance(m, dict) else m
             for m in messages]
+
+
+# What the owner's held-row compare (held_row_mismatches) reads from a row that carries its stored
+# digest: the row is addressed by _row_id or message_uid and compared by the digest alone.
+_CAS_DIGEST_FIELDS = ('role', '_row_id', 'message_uid', '_db_persisted', '_db_row_snapshot')
+
+
+def _held_cas_row(message):
+    """One held row for ``held_for_cas``. A row with a stored-row digest travels as its identity and
+    digest only, since the owner compares nothing else for it; sending its body too doubled a
+    prune's receipt and could push it past the journal cap (#150588). A persisted row without a
+    digest keeps its handoff body, which is what the owner compares then. Unpersisted rows are
+    dropped by the caller: the owner skips them."""
+    from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS
+    if isinstance(message.get('_db_row_snapshot'), str):
+        return {k: message[k] for k in _CAS_DIGEST_FIELDS if k in message}
+    return {k: v for k, v in message.items() if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
 
 
 class RuntimeSessionCompressionMixin:
@@ -42,6 +59,9 @@ class RuntimeSessionCompressionMixin:
     def get_conversation_root(self, session_id):
         return self._apply('compression.lineage', {'target': session_id})['root']
 
+    def get_tool_rotation_root(self, session_id):
+        return self._apply('compression.lineage', {'target': session_id})['tool_root']
+
     def get_compression_tip(self, session_id):
         return self._apply('compression.lineage', {'target': session_id})['tip']
 
@@ -59,12 +79,12 @@ class RuntimeSessionCompressionMixin:
 
     def get_messages_as_conversation(self, session_id, include_ancestors=False, include_inactive=False,
                                      repair_alternation=False, include_row_ids=False, include_compacted=False,
-                                     include_timestamp=False):
+                                     include_timestamp=True):
         payload = dict(target=session_id, include_ancestors=include_ancestors,
             include_inactive=include_inactive, repair_alternation=repair_alternation,
             include_row_ids=include_row_ids, include_compacted=include_compacted)
-        if include_timestamp:
-            payload['include_timestamp'] = True
+        if not include_timestamp:  # the owner's default is True, as in every conversation projection
+            payload['include_timestamp'] = False
         return self._apply('compression.history', payload)['messages']
 
     def get_active_message_watermark(self, session_id):
@@ -83,17 +103,17 @@ class RuntimeSessionCompressionMixin:
         # The lease-less staleness fence (#124102): the owner re-verifies the caller's held rows
         # inside its commit transaction. The projection keeps the closed handoff fields plus the
         # persistence marker the CAS compare reads; anything else stays worker-local.
-        from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
         cas = None if held_for_cas is None else [
-            {k: v for k, v in m.items()
-             if k in HANDOFF_MESSAGE_FIELDS or k == '_db_persisted'}
-            for m in held_for_cas if isinstance(m, dict)]
+            _held_cas_row(m) for m in held_for_cas if isinstance(m, dict) and m.get('_db_persisted')]
         result = self._apply('compression.archive', dict(messages=_handoff_rows(compacted_messages),
             model_config_patch=model_config_patch, watermark=watermark, lock_holder=lock_holder,
             tail_count=tail_count, carried_messages=carried, covered_ids=covered_ids,
             unresolved_held=unresolved, held_for_cas=cas))
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(compacted_messages, result['annotations'])
+        # The worker's local context version (the prompt-cache clock's compaction witness): every
+        # in-place rewrite archives through here, a prune or micro-compaction included.
+        self.context_rewrites = getattr(self, 'context_rewrites', 0) + 1
         return result['value']
 
     def publish_compression_child(self, *, parent_session_id, child_session_id, source, messages,

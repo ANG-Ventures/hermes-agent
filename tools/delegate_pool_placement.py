@@ -65,8 +65,8 @@ def bound_env_key() -> Optional[str]:
 def mode() -> str:
     """``delegation.pool_placement``; anything but ``opt_in`` is ``off``."""
     try:
-        from tools.delegate_tool_config import _cfg
-        value = str((_cfg() or {}).get("pool_placement") or MODE_OFF).strip().lower()
+        from agent.subagents.config import _load_config
+        value = str((_load_config() or {}).get("pool_placement") or MODE_OFF).strip().lower()
     except Exception:
         return MODE_OFF
     return MODE_OPT_IN if value == MODE_OPT_IN else MODE_OFF
@@ -199,7 +199,7 @@ def _renew_loop(lease: PoolLease) -> None:
 
 def _scope_with(values: Dict[str, str]) -> Optional[Dict[str, str]]:
     """The active terminal policy overlaid with ``values``; None under a refusal scope (it stays refused)."""
-    from tools.terminal_scope import TerminalPolicyRefusal, get_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal, get_terminal_scope
     current = get_terminal_scope()
     if isinstance(current, TerminalPolicyRefusal):
         return None
@@ -217,7 +217,7 @@ def bound(lease: Optional[PoolLease]) -> Iterator[None]:
     if not isinstance(lease, PoolLease) or lease._released:
         yield
         return
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
     scope = _scope_with(lease.values)
     if scope is None:
         yield
@@ -239,7 +239,7 @@ def release(lease: Optional[PoolLease]) -> None:
     lease._released = True
     lease._stop.set()
     try:
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         cleanup_vm(lease.env_key)
     except Exception as exc:
         logger.debug("delegate pool placement: env cleanup of %s failed: %s", lease.env_key, exc)
@@ -274,7 +274,7 @@ def _remove_workspace(lease: PoolLease) -> None:
     import shlex
     try:
         from hermes_cli.kanban_worker_pool import _ssh_argv
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
         env["ALLOC_RESERVATION"] = lease.reservation_id
         subprocess.run(_ssh_argv(lease.pool_host, f"rm -rf -- {shlex.quote(lease.workspace)}"),

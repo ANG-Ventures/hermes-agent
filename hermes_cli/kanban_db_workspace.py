@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 import contextlib
 from hermes_cli.worktree_ops import release_lsp_clients
 from hermes_cli import kanban_worktree_add as _kwa
+from utils.git import run_git
+
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
 _REMOVABLE_KINDS = ("scratch", "worktree")
@@ -95,19 +97,11 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
     unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
     """
-    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
-    env = noninteractive_repo_git_env(repo_root)
-    if env is None:
+    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, workspace_git
+    guarded = workspace_git(repo_root, worktree_add=args[:2] == ("worktree", "add"))
+    if guarded is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
-    return subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True, encoding='utf-8', errors='replace',
-        timeout=timeout,
-        check=False,
-        stdin=subprocess.DEVNULL,
-        env=env,
-    )
+    return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
 
 
 def _branch_tip_is_durable(repo_root: Path, branch: str, checked_head: str) -> bool:

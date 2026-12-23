@@ -511,7 +511,7 @@ def test_set_refuses_global_scope(monkeypatch):
 
 
 def test_tool_is_in_the_core_bundle():
-    from toolsets import TOOLSETS, _HERMES_CORE_TOOLS
+    from tools.toolsets import TOOLSETS, _HERMES_CORE_TOOLS
 
     assert "session_model" in _HERMES_CORE_TOOLS
     assert TOOLSETS["session_model"]["tools"] == ["session_model"]

@@ -54,17 +54,15 @@ ROWS = (
 
 # Half (2): the queue side refuses these, the idle dispatch starts a turn with the same text. A literal list,
 # one line of why per row; a row that appears or disappears without this list changing fails the tests below.
-QUEUE_ONLY = {
-    "/set_home check this": "underscore spelling of /set-home, which registers no underscore alias: "
-                            "idle resolve misses it and hands it to the agent raw (as on main)",
-}
+# Empty since ``resolve_command`` reads ``_`` as ``-``: /set_home is /set-home on both sides.
+QUEUE_ONLY: dict[str, str] = {}
 # The two skill-load failure paths: the skill rewrite leaves the text unchanged, so idle starts a same-text turn.
 SKILL_LOAD_FAILURES = {
     "no_prompt": "build_skill_invocation_message returns nothing: the text goes to the agent raw (as on main)",
     "raises": "the skill lookup raises; the rewrite swallows it and the text goes to the agent raw (as on main)",
 }
 # Hyphen built-ins without an underscore alias (each underscore spelling is a QUEUE_ONLY row). Literal.
-HYPHEN_WITHOUT_UNDERSCORE_ALIAS = {"set-home"}
+HYPHEN_WITHOUT_UNDERSCORE_ALIAS: set[str] = set()
 assert set(QUEUE_ONLY) <= set(ROWS), "every named over-refusal is a row of the table"
 
 

@@ -29,6 +29,10 @@ def _is_transient_redo_error(exc: BaseException) -> bool:
     non-retryable rather than telling the user to '/redo again' into an infinite
     identical re-fail."""
     import sqlite3
+
+    from persistence.core.errors import TransientStoreError
+    if isinstance(exc, TransientStoreError):
+        return exc.reason == "busy"
     if isinstance(exc, sqlite3.OperationalError):
         msg = str(exc).lower()
         return "locked" in msg or "busy" in msg
@@ -54,10 +58,30 @@ class UndoRedoState:
 # evicted session behaves exactly like /redo after a restart (handled in redo()).
 _STATE_CAP = 2048
 _states: "OrderedDict[str, UndoRedoState]" = OrderedDict()
-_session_db: Optional[SessionDB] = None
+_session_db: Any = None  # a ``SessionDB`` or anything with its calls (``PersistenceUndoStore``, the CLI's gateway client)
 
 
-def _get_db() -> SessionDB:
+class PersistenceUndoStore:
+    """The calls this module makes on ``_session_db``, over a storage interface handle (what the gateway's
+    session store holds instead of a ``SessionDB``)."""
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+        self.rewind_to_message = store.fork.rewind_to_message
+        self.restore_ids = store.fork.restore_ids
+        self.bump_redo_count = store.fork.bump_redo_count
+
+    def get_messages(self, session_id: str, include_inactive: bool = False) -> List[Dict[str, Any]]:
+        from persistence.conversation.messages import TranscriptRead, TranscriptView
+        view = TranscriptView.ALL if include_inactive else TranscriptView.ACTIVE
+        return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id, TranscriptRead(view=view))]
+
+    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+        record = self._store.sessions.get(session_id)
+        return None if record is None else record.as_session_row()
+
+
+def _get_db() -> Any:
     global _session_db
     if _session_db is None:
         _session_db = SessionDB()

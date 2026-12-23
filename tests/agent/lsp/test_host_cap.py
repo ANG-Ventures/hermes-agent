@@ -16,6 +16,7 @@ import pytest
 from agent.lsp import eventlog, host_slots
 from agent.lsp.manager import DEFAULT_MAX_SERVERS_PER_HOST, LSPService
 from agent.lsp.servers import SERVERS, ServerDef, SpawnSpec
+from tests.agent.lsp.test_service import check_edit
 
 MOCK_SERVER = str(Path(__file__).parent / "_mock_lsp_server.py")
 
@@ -48,7 +49,10 @@ def repo(monkeypatch, tmp_path):
 
 
 def _service(**kw) -> LSPService:
-    return LSPService(enabled=True, wait_mode="document", wait_timeout=3.0, install_strategy="manual", **kw)
+    # "auto": no command probe before the spawn, so ``spawns`` counts process starts; "ty" off: .py files route to
+    # the mock "pyright" on a box that has ty installed too.
+    return LSPService(enabled=True, wait_mode="document", wait_timeout=3.0, install_strategy="auto",
+                      disabled_servers=["ty"], **kw)
 
 
 def _wait_until(predicate, timeout: float = 10.0) -> bool:
@@ -64,9 +68,9 @@ def test_no_server_until_first_edit(repo):
     svc = _service(max_servers_per_host=6)
     try:
         f = str(repo.path / "x.py")
-        assert svc.enabled_for(f)  # the pre-write gate must not spawn either
+        assert svc.resolve_server(f).runnable  # deciding which checker runs must not spawn either
         assert repo.spawns == [] and host_slots.held_count(6) == 0
-        svc.snapshot_baseline(f)  # what write_file/patch call before the first write
+        check_edit(svc, f)  # what write_file/patch call after a write
         assert len(repo.spawns) == 1 and host_slots.held_count(6) == 1
     finally:
         svc.shutdown()
@@ -76,7 +80,7 @@ def test_no_server_until_first_edit(repo):
 def test_idle_server_is_stopped_and_frees_its_slot(repo):
     svc = _service(max_servers_per_host=6, idle_timeout=0.5)
     try:
-        svc.snapshot_baseline(str(repo.path / "x.py"))
+        check_edit(svc, str(repo.path / "x.py"))
         assert svc.get_status()["clients"] and host_slots.held_count(6) == 1
         assert _wait_until(lambda: not svc.get_status()["clients"]), "idle server was never reaped"
         # The slot is released only after the reaped server's shutdown
@@ -91,22 +95,22 @@ def test_cap_refuses_the_seventh_server_until_a_slot_frees(repo, caplog):
     workers = [_service(max_servers_per_host=6) for _ in range(7)]
     try:
         for svc in workers[:6]:
-            svc.snapshot_baseline(f)
+            check_edit(svc, f)
         assert len(repo.spawns) == 6 and host_slots.held_count(6) == 6
 
         seventh = workers[6]
         with caplog.at_level(logging.INFO, logger="hermes.lint.lsp"):
-            assert not seventh.enabled_for(f)  # shell linter runs instead
-            seventh.snapshot_baseline(f)
-            assert seventh.get_diagnostics_sync(f) == []
+            assert seventh.resolve_server(f).reason == "host cap"  # not runnable: the shell linter runs instead
+            check_edit(seventh, f)
+            assert check_edit(seventh, f) is None
         assert len(repo.spawns) == 6
         cap_lines = [r for r in caplog.records if "max_servers_per_host" in r.getMessage() and r.levelno == logging.INFO]
         assert len(cap_lines) == 1
         assert seventh.get_status()["broken"] == []  # over-cap is not broken: it retries later
 
         workers[0].shutdown()
-        assert seventh.enabled_for(f)
-        seventh.snapshot_baseline(f)
+        assert seventh.resolve_server(f).runnable
+        check_edit(seventh, f)
         assert len(repo.spawns) == 7 and host_slots.held_count(6) == 6
     finally:
         for svc in workers:
@@ -115,15 +119,15 @@ def test_cap_refuses_the_seventh_server_until_a_slot_frees(repo, caplog):
 
 
 def test_unwritable_slot_dir_skips_lsp_instead_of_raising(repo, monkeypatch, tmp_path):
-    """Slot-file I/O errors must not escape enabled_for() into write_file (#1019 C4)."""
+    """Slot-file I/O errors must not escape resolve_server() into write_file (#1019 C4)."""
     not_a_dir = tmp_path / "lock-dir-is-a-file"
     not_a_dir.write_text("")
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(not_a_dir))  # mkdir(<file>/lsp-slots) -> OSError
     f = str(repo.path / "x.py")
     svc = _service(max_servers_per_host=3)
     try:
-        assert svc.enabled_for(f) is False
-        svc.snapshot_baseline(f)  # the pre-write hook must not raise either
+        assert svc.resolve_server(f).runnable is False
+        check_edit(svc, f)  # the write path must not raise either
         assert repo.spawns == []
     finally:
         svc.shutdown()
@@ -149,13 +153,13 @@ def test_dead_server_gives_back_its_slot_to_a_replacement(repo):
     f = str(repo.path / "x.py")
     svc = _service(max_servers_per_host=1, crash_backoff_seconds=())  # backoff: test_crash_backoff.py
     try:
-        svc.snapshot_baseline(f)
+        check_edit(svc, f)
         assert len(repo.spawns) == 1 and host_slots.held_count(1) == 1
         [client] = list(svc._clients.values())
         client._proc.kill()
         assert _wait_until(lambda: not client.is_running), "mock server did not die"
-        assert svc.enabled_for(f)
-        svc.snapshot_baseline(f)
+        assert svc.resolve_server(f).runnable
+        check_edit(svc, f)
         assert len(repo.spawns) == 2 and host_slots.held_count(1) == 1
     finally:
         svc.shutdown()
@@ -169,7 +173,7 @@ def test_idle_reap_keeps_the_slot_until_the_server_is_shut_down(repo):
     svc = _service(max_servers_per_host=6, idle_timeout=0.5)
     held_at_shutdown = []
     try:
-        svc.snapshot_baseline(str(repo.path / "x.py"))
+        check_edit(svc, str(repo.path / "x.py"))
         (client,) = list(svc._clients.values())
         real = client.shutdown
 
@@ -191,8 +195,8 @@ def test_spawn_logs_root_uri_and_config_once_per_process(repo, caplog):
     caplog.set_level(logging.INFO, logger="hermes.lint.lsp")
     svc = _service(max_servers_per_host=6)
     try:
-        svc.snapshot_baseline(str(repo.path / "x.py"))
-        svc.snapshot_baseline(str(repo.path / "x.py"))
+        check_edit(svc, str(repo.path / "x.py"))
+        check_edit(svc, str(repo.path / "x.py"))
     finally:
         svc.shutdown()
     spawned = [r.getMessage() for r in caplog.records if "spawned pid=" in r.getMessage()]

@@ -147,7 +147,8 @@ def test_browser_fill_resolves_scoped_password_on_bound_origin_only(op_backend):
          patch("agent.vault_backends.enabled_backends", return_value=[backend]), \
          patch("tools.browser_vault_tool._eval_js", return_value={"success": True, "result": controls}), \
          patch("tools.browser_vault_tool._eval_js_secret",
-               return_value={"success": True, "result": json.dumps({"filled": 1})}) as secret_eval:
+               side_effect=lambda _task, expr: {"success": True, "result": json.dumps(
+                   {"landed": 1, "reverted": 0, "missing": []} if "reverted" in expr else {"filled": 1})}) as secret_eval:
         with patch("tools.browser_vault_tool._current_page_origin", return_value="https://evil.example"):
             refused = json.loads(browser_vault_fill("op:bbb", task_id="t"))
         assert refused["success"] is False and refused["error_type"] == "origin_mismatch"

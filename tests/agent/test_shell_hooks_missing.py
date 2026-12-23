@@ -49,9 +49,9 @@ def test_page_runs_off_the_verdict_path_on_a_non_daemon_thread(home, monkeypatch
         release.wait(10)
         return True
 
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", slow_page)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", slow_page)
     path = home / "hooks" / "missing.py"
-    cb = shell_hooks._make_callback(_spec(path))
+    cb = shell_hooks.runner._make_callback(_spec(path))
     try:
         assert cb(tool_name="terminal") is None  # verdict returned while the page blocks
         assert not shell_hooks_missing.flush_pages(timeout=0.2)  # still in flight, logged
@@ -63,10 +63,10 @@ def test_page_runs_off_the_verdict_path_on_a_non_daemon_thread(home, monkeypatch
 
 def test_missing_script_allows_logs_and_pages_once(home, monkeypatch, caplog):
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *args: pages.append(path) or True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *args: pages.append(path) or True)
     path = home / "hooks" / "merge_attribution_policy.py"
-    cb = shell_hooks._make_callback(_spec(path))
-    with caplog.at_level(logging.ERROR, logger=shell_hooks.logger.name):
+    cb = shell_hooks.runner._make_callback(_spec(path))
+    with caplog.at_level(logging.ERROR, logger=shell_hooks_missing.logger.name):
         assert cb(tool_name="terminal", args={"command": "pwd"}) is None
         assert cb(tool_name="terminal", args={"command": "pwd"}) is None
     assert pages == [str(path)]
@@ -77,7 +77,7 @@ def test_registered_missing_hook_allows_real_tool_dispatch(home, monkeypatch):
     from hermes_cli import plugins
     monkeypatch.setattr(plugins, "_plugin_manager", plugins.PluginManager())
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *args: pages.append(path) or True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *args: pages.append(path) or True)
     path = home / "hooks" / "merge_attribution_policy.py"
     cfg = {"hooks": {"missing_hook_policy": "fail_open_and_page", "pre_tool_call": [{"command": f"{sys.executable} {path}",
                                         "matcher": "terminal", "fail_closed": True}]}}
@@ -88,11 +88,11 @@ def test_registered_missing_hook_allows_real_tool_dispatch(home, monkeypatch):
 
 def test_page_dedup_survives_runner_restart(home, monkeypatch):
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *args: pages.append(path) or True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *args: pages.append(path) or True)
     path = home / "hooks" / "missing.py"
-    assert shell_hooks._make_callback(_spec(path))(tool_name="terminal") is None
+    assert shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal") is None
     shell_hooks.reset_for_tests()
-    assert shell_hooks._make_callback(_spec(path))(tool_name="terminal") is None
+    assert shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal") is None
     assert pages == [str(path)]
 
 
@@ -101,9 +101,9 @@ def test_failed_page_does_not_burn_dedup(home, monkeypatch):
     def deliver(path, *args):
         pages.append(path)
         return len(pages) > 1
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", deliver)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", deliver)
     path = home / "hooks" / "missing.py"
-    cb = shell_hooks._make_callback(_spec(path))
+    cb = shell_hooks.runner._make_callback(_spec(path))
     assert cb(tool_name="terminal") is None
     assert cb(tool_name="terminal") is None
     assert cb(tool_name="terminal") is None
@@ -113,25 +113,25 @@ def test_failed_page_does_not_burn_dedup(home, monkeypatch):
 def test_real_exit_two_still_blocks(home):
     path = home / "policy.py"
     path.write_text('import sys\nprint("real denial", file=sys.stderr)\nsys.exit(2)\n')
-    result = shell_hooks._make_callback(_spec(path))(tool_name="terminal")
+    result = shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal")
     assert result == {"action": "block", "message": "real denial"}
 
 
 def test_interpreter_missing_fails_open(home, monkeypatch):
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *args: pages.append(path) or True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *args: pages.append(path) or True)
     path = home / "policy.py"
     path.write_text("print('ok')\n")
     spec = shell_hooks.ShellHookSpec(event="pre_tool_call", command=f"{home / 'absent-python'} {path}", fail_closed=True, missing_hook_policy="fail_open_and_page")
-    assert shell_hooks._make_callback(spec)(tool_name="terminal") is None
+    assert shell_hooks.runner._make_callback(spec)(tool_name="terminal") is None
     assert pages
 
 
 def test_missing_interpreted_script_exit_two_fails_open(home, monkeypatch):
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *args: pages.append(path) or True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *args: pages.append(path) or True)
     path = home / "hooks" / "missing.py"
-    result = shell_hooks._make_callback(_spec(path))(tool_name="terminal")
+    result = shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal")
     assert result is None
     assert pages == [str(path)]
 
@@ -139,7 +139,7 @@ def test_missing_interpreted_script_exit_two_fails_open(home, monkeypatch):
 def test_policy_reason_mentioning_missing_file_still_blocks(home):
     path = home / "policy.py"
     path.write_text('import sys\nprint("No such file or directory is forbidden", file=sys.stderr)\nsys.exit(2)\n')
-    assert shell_hooks._make_callback(_spec(path))(tool_name="terminal") == {
+    assert shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal") == {
         "action": "block", "message": "No such file or directory is forbidden",
     }
 
@@ -153,8 +153,8 @@ def test_self_heal_restores_from_head_then_runs(home, monkeypatch):
     subprocess.run(["git", "-C", str(home), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"], check=True, stdin=subprocess.DEVNULL)
     path.unlink()
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *args: pages.append(p) or True)
-    assert shell_hooks._make_callback(_spec(path))(tool_name="terminal") == {"action": "block", "message": "restored policy"}
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *args: pages.append(p) or True)
+    assert shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal") == {"action": "block", "message": "restored policy"}
     assert path.exists() and pages == [str(path)]
 
 
@@ -170,14 +170,14 @@ def test_profile_hook_self_heals_from_shared_checkout(home, monkeypatch):
     profile.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(profile))
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *args: pages.append(p) or True)
-    assert shell_hooks._make_callback(_spec(path))(tool_name="terminal") == {"action": "block", "message": "restored policy"}
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *args: pages.append(p) or True)
+    assert shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal") == {"action": "block", "message": "restored policy"}
     assert path.exists() and pages == [str(path)]
 
 
 def test_diagnostic_missing_hook_does_not_page(home, monkeypatch):
     path = home / "hooks" / "missing.py"
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *args: pytest.fail("diagnostic must not page"))
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *args: pytest.fail("diagnostic must not page"))
     spec = shell_hooks.ShellHookSpec(event="pre_tool_call", command=f"{sys.executable} {path}", fail_closed=True)
     result = shell_hooks.run_once(spec, {"tool_name": "terminal"})
     assert result["infra_failure"] == str(path)
@@ -188,8 +188,8 @@ def test_diagnostic_missing_hook_does_not_page(home, monkeypatch):
 def test_unrecoverable_missing_hook_blocks_with_infra_reason_and_pages(home, monkeypatch):
     path = home / "hooks" / "absent.py"
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *args: pages.append(p) or True)
-    cb = shell_hooks._make_callback(shell_hooks.ShellHookSpec(
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *args: pages.append(p) or True)
+    cb = shell_hooks.runner._make_callback(shell_hooks.ShellHookSpec(
         event="pre_tool_call", command=f"{sys.executable} {path}", fail_closed=True,
     ))
     result = cb(tool_name="terminal")
@@ -207,8 +207,8 @@ def test_untracked_hook_in_checkout_stays_closed(home, monkeypatch, caplog):
     subprocess.run(["git", "-C", str(home), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture"], check=True, stdin=subprocess.DEVNULL)
     path = home / "hooks" / "not-in-head.py"
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *args: pages.append(p) or True)
-    result = shell_hooks._make_callback(shell_hooks.ShellHookSpec(
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *args: pages.append(p) or True)
+    result = shell_hooks.runner._make_callback(shell_hooks.ShellHookSpec(
         event="pre_tool_call", command=f"{sys.executable} {path}", fail_closed=True,
     ))(tool_name="terminal")
     assert result["action"] == "block"
@@ -227,7 +227,7 @@ def test_alert_uses_shared_root_for_profile_and_never_live_home(home, monkeypatc
     output = home / "notice.txt"
     notify.write_text(f'#!/bin/sh\nprintf "%s" "$*" > "{output}"\n')
     notify.chmod(0o755)
-    assert shell_hooks._page_missing_hook(str(home / "hooks" / "missing.py"))
+    assert shell_hooks_missing.page_missing_hook(str(home / "hooks" / "missing.py"))
     assert "--severity high" in output.read_text()
     assert "infrastructure failure" in output.read_text()
 
@@ -238,8 +238,8 @@ def test_config_knob_fail_closed(home, monkeypatch):
     from hermes_cli.config import load_config
     spec, = shell_hooks.iter_configured_hooks(load_config())
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *args: pages.append(p) or True)
-    result = shell_hooks._make_callback(spec)(tool_name="terminal")
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *args: pages.append(p) or True)
+    result = shell_hooks.runner._make_callback(spec)(tool_name="terminal")
     assert result["action"] == "block"
     assert pages == [str(path)]
 
@@ -274,8 +274,8 @@ def test_tracked_hook_closure_recovers_and_pages(home, monkeypatch, damage, prof
         profile_dir.mkdir(parents=True)
         monkeypatch.setenv("HERMES_HOME", str(profile_dir))
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *a: pages.append((p, a)) or True)
-    assert shell_hooks._make_callback(_spec(path, "restore_then_fail_closed"))(tool_name="terminal", args={"command": "pwd"}) is None
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *a: pages.append((p, a)) or True)
+    assert shell_hooks.runner._make_callback(_spec(path, "restore_then_fail_closed"))(tool_name="terminal", args={"command": "pwd"}) is None
     assert path.exists() and (hooks / "sibling.py").exists()
     assert len(pages) == 1 and pages[0][0] == str(path)
     assert "restored" in str(pages[0][1])
@@ -287,8 +287,8 @@ def test_tracked_hook_closure_recovers_and_pages(home, monkeypatch, damage, prof
 def test_unrecoverable_hook_page_describes_failed_restore(home, monkeypatch):
     path = home / "hooks" / "absent.py"
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *a: pages.append((p, a)) or True)
-    result = shell_hooks._make_callback(_spec(path, "restore_then_fail_closed"))(tool_name="terminal")
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *a: pages.append((p, a)) or True)
+    result = shell_hooks.runner._make_callback(_spec(path, "restore_then_fail_closed"))(tool_name="terminal")
     assert result["action"] == "block" and "infrastructure" in result["message"]
     assert len(pages) == 1 and "failed" in str(pages[0][1])
 
@@ -310,7 +310,7 @@ def test_restore_resolution_never_consults_hermes_home(tmp_path, monkeypatch):
         raise AssertionError("restore path consulted the profile home")
 
     monkeypatch.delenv("HERMES_HOME", raising=False)
-    monkeypatch.setattr(shell_hooks, "get_hermes_home", forbidden)
+    monkeypatch.setattr(shell_hooks_missing, "get_hermes_home", forbidden)
     restored, outcome = shell_hooks_missing.restore_absent_files(hooks / "policy.py")
     assert restored, outcome
     assert (hooks / "policy.py").is_file() and (hooks / "sibling.py").is_file()
@@ -358,8 +358,8 @@ def test_restore_never_rewrites_an_existing_file(home, monkeypatch, damage):
     before = {f: f.read_bytes() for f in (edited, untracked, hooks / "policy.py") if f.exists()}
     assert (hooks / "policy.py" in before) == (damage == "present_but_broken")
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *a: pages.append((p, a)) or True)
-    result = shell_hooks._make_callback(_spec(hooks / "policy.py", "restore_then_fail_closed"))(tool_name="terminal")
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *a: pages.append((p, a)) or True)
+    result = shell_hooks.runner._make_callback(_spec(hooks / "policy.py", "restore_then_fail_closed"))(tool_name="terminal")
     assert {f: f.read_bytes() for f in before} == before
     assert [p for p, _ in pages] == [str(hooks / "policy.py")]
     if damage == "partial_wipe":
@@ -405,10 +405,10 @@ _POLICY_WITH_IMPORTERROR_NOTE = (
 def test_present_hook_output_text_never_classifies_as_missing(home, monkeypatch, policy):
     """A present hook whose stderr mentions ImportError / No such file keeps its own verdict (Argus r3 G2)."""
     hooks = _commit_hooks(home, {"policy.py": _POLICY_WITH_IMPORTERROR_NOTE})
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda p, *a: pytest.fail("present hook paged"))
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda p, *a: pytest.fail("present hook paged"))
     monkeypatch.setattr(shell_hooks_missing, "restore_absent_files",
                         lambda p: pytest.fail("present hook triggered a restore"))
-    cb = shell_hooks._make_callback(_spec(hooks / "policy.py", policy))
+    cb = shell_hooks.runner._make_callback(_spec(hooks / "policy.py", policy))
     assert cb(tool_name="terminal", args={"command": "pwd"}) is None
     assert cb(tool_name="terminal", args={"command": "rm -rf /tmp/x"}) == {
         "action": "block", "message": "POLICY: rm -rf is forbidden",
@@ -439,9 +439,9 @@ def test_malformed_page_stamp_still_fails_open_and_pages(home, monkeypatch, stam
     float() (FleetReview 8a8bbfe65e62)."""
     import json
     pages = []
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *args: pages.append(path) or True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *args: pages.append(path) or True)
     path = home / "hooks" / "missing.py"
     (home / "state").mkdir()
     (home / "state" / "missing-hook-pages.json").write_text("{%s: %s}" % (json.dumps(str(path)), stamp))
-    assert shell_hooks._make_callback(_spec(path))(tool_name="terminal") is None
+    assert shell_hooks.runner._make_callback(_spec(path))(tool_name="terminal") is None
     assert pages == [str(path)]

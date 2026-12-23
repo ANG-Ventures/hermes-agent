@@ -15,6 +15,7 @@ import types
 
 import pytest
 
+import hermes_time
 import agent.auxiliary_client as ac
 from agent.chat_completion_helpers import try_activate_fallback
 from agent.error_classifier import FailoverReason
@@ -192,8 +193,7 @@ def test_fallback_reannounces_on_new_turn_after_cooldown_pin(monkeypatch):
     # The primary is now cooldown-pinned; simulate restore_primary_runtime's
     # cooldown early-return (it does NOT clear the dedupe). The stale transition
     # is still on the agent.
-    import time as _t
-    agent._rate_limited_until = _t.monotonic() + 3600
+    agent._rate_limited_until = hermes_time.deadline_clock() + 3600
     assert agent._last_fallback_announced is not None
 
     # Turn 2 begins: the per-turn reset clears the dedupe (the fix). We call it

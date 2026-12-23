@@ -5,15 +5,14 @@ them; the hazard surfaced only when the unattended run aborted.
 """
 
 import pytest
-import yaml
 
-from tests.tools.test_file_operations import make_real_subprocess_env
-from tools.file_operations import ShellFileOperations
+from terminal_backends.local import LocalEnvironment
+from tools.builtin.files.operations import ShellFileOperations
 from tools.file_operations_lint_shell import bash32_findings
 
 
 def _write(tmp_path, name, content):
-    ops = ShellFileOperations(make_real_subprocess_env(str(tmp_path)))
+    ops = ShellFileOperations(LocalEnvironment(str(tmp_path)))
     result = ops.write_file(str(tmp_path / name), content)
     assert result.error is None, result.error
     assert (tmp_path / name).read_text() == content  # a finding never blocks the write
@@ -63,7 +62,7 @@ def test_parse_error_is_an_error_and_keeps_the_write(tmp_path):
 
 def test_patch_that_introduces_the_hazard_warns(tmp_path):
     _write(tmp_path, "p.sh", '#!/usr/bin/env bash\nset -u\na=()\necho ok\n')
-    ops = ShellFileOperations(make_real_subprocess_env(str(tmp_path)))
+    ops = ShellFileOperations(LocalEnvironment(str(tmp_path)))
     result = ops.patch_replace(str(tmp_path / "p.sh"), "echo ok", 'echo "${a[@]}"')
     assert result.success and result.lint["status"] == "warning", result.lint
     assert "p.sh:4: " in result.lint["warnings"]
@@ -94,6 +93,6 @@ def test_kill_switch_disables_shell_lint(tmp_path, monkeypatch):
 
     home = get_hermes_home()
     os.makedirs(home, exist_ok=True)
-    (home / "config.yaml").write_text(yaml.safe_dump({"file_lint": {"shell": False}}))
+    (home / "config.yaml").write_text("file_lint:\n  shell: false\n")
     lint = _write(tmp_path, "s.sh", '#!/usr/bin/env bash\nset -u\necho "${a[@]}"\nif then\n')
     assert lint["status"] == "skipped" and "No linter for .sh" in lint["message"], lint

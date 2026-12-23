@@ -9,7 +9,7 @@ from scripts.refactor_equiv.runner import capture, load_cases
 class _InlineToolGateAdapter:
     def __init__(self):
         import agent.tool_executor as tool_executor
-        import tools.delegate_tool as delegate_tool
+        import agent.subagents.spawn as delegate_tool
 
         self._tool_executor = tool_executor
         self._delegate_tool = delegate_tool
@@ -29,7 +29,7 @@ class _InlineToolGateAdapter:
         return json.dumps({"error": self.tool_scope_block_message(tool_name)}, ensure_ascii=False)
 
     def resolve_tool_search_unwrap(self, agent, function_name, function_args):
-        from tools import tool_search as _ts
+        from tools import deferral as _ts
 
         out_name = function_name
         out_args = function_args
@@ -205,7 +205,7 @@ def exercise_coverage():
 
     mod.tool_search_scoped_names(NoCacheAgent())
 
-    from tools import tool_search
+    from tools import deferral as tool_search
 
     original_resolve = tool_search.resolve_underlying_call
     tool_search.resolve_underlying_call = lambda args: (_ for _ in ()).throw(RuntimeError("forced unwrap failure"))

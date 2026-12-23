@@ -14,7 +14,7 @@ import pytest
 from tools import browser_lease
 from tools import browser_tool_session as bts
 from tools.bot_desktop import placement, runtime, sandbox_host
-from tools.environments import streams
+from terminal_backends import streams
 
 LEASE = "http://127.0.0.1:36753"
 NO_SCREEN = "Bot Desktop needs Xvnc, xfwm4, xfce4-panel inside the terminal backend's sandbox"
@@ -52,7 +52,7 @@ def test_lease_preflight_needs_no_screen_and_the_command_uses_the_lease_cdp(monk
     assert bts._browser_command_preflight() == {"browser_cmd": "agent-browser"}
     assert placed_no_screen == []  # the screen was neither started nor required
 
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     env = SSHEnvironment.__new__(SSHEnvironment)
     env.user, env.host = "alexgierczyk", "mbp-2026"
     monkeypatch.setattr(runtime, "_sandbox_env", lambda *, create: env)
@@ -98,7 +98,7 @@ def test_no_lease_and_no_screen_keeps_the_refusal(monkeypatch, placed_no_screen,
 
 def test_lease_on_a_host_without_agent_browser_names_what_is_missing(monkeypatch, placed_no_screen):
     _lease(monkeypatch, LEASE)
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     env = SSHEnvironment.__new__(SSHEnvironment)
     env.user, env.host = "alexgierczyk", "mbp-2026"
     monkeypatch.setattr(runtime, "_sandbox_env", lambda *, create: env)

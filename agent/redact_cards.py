@@ -435,7 +435,7 @@ def _ocr(path: str) -> Tuple[Optional[str], Optional[str]]:
             data = f.read(MAX_OCR_BYTES + 1)
         if len(data) > MAX_OCR_BYTES:
             return None, "image larger than %d MiB, not OCRed" % (MAX_OCR_BYTES >> 20)
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         out = subprocess.run([binary, "stdin", "stdout", "--psm", "11"], input=data, capture_output=True,
                              timeout=OCR_TIMEOUT_S, env=build_subprocess_env(extra={"OMP_THREAD_LIMIT": "1"}))
     except subprocess.TimeoutExpired:

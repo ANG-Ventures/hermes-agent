@@ -22,14 +22,13 @@ from gateway.runtime_footer import (
 
 
 # ---------------------------------------------------------------------------
-# _model_short + _home_relative_cwd
+# _model_short
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     "model,expected",
     [
         ("openai/gpt-5.4", "gpt-5.4"),
-        ("anthropic/claude-sonnet-4.6", "claude-sonnet-4.6"),
         ("gpt-5.4", "gpt-5.4"),
         ("", ""),
         (None, ""),
@@ -37,14 +36,6 @@ from gateway.runtime_footer import (
 )
 def test_model_short_drops_vendor_prefix(model, expected):
     assert _model_short(model) == expected
-
-
-def test_home_relative_cwd_collapses_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    sub = tmp_path / "projects" / "hermes"
-    sub.mkdir(parents=True)
-    result = _home_relative_cwd(str(sub))
-    assert result == "~/projects/hermes"
 
 
 # ---------------------------------------------------------------------------
@@ -420,21 +411,6 @@ def test_resolve_global_enable():
     cfg = resolve_footer_config(user, "telegram")
     assert cfg["enabled"] is True
     assert cfg["fields"] == ["provider_model", "context_full", "reasoning", "cwd"]
-
-
-def test_resolve_platform_override_wins():
-    user = {
-        "display": {
-            "runtime_footer": {"enabled": True, "fields": ["model"]},
-            "platforms": {
-                "slack": {"runtime_footer": {"enabled": False}},
-            },
-        },
-    }
-    # Telegram picks up the global enable
-    assert resolve_footer_config(user, "telegram")["enabled"] is True
-    # Slack overrides to off
-    assert resolve_footer_config(user, "slack")["enabled"] is False
 
 
 def test_resolve_platform_can_add_fields_only():

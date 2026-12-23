@@ -34,6 +34,9 @@ from typing import Optional
 # Connection helpers
 # ---------------------------------------------------------------------------
 _INITIALIZED_PATHS: set[str] = set()
+# resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the file the init pass ran on. A
+# backup restored at the same path is a different file (or schema) and must be migrated again.
+_INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
 _INIT_LOCK = threading.RLock()
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _INIT_DEADLINE = ContextVar("kanban_init_deadline", default=None)
@@ -1108,6 +1111,24 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, int, int]]:
+    """Which file, at which schema, ``conn`` has open. ``None`` when unreadable."""
+    try:
+        st = path.stat()
+        (schema_version,) = conn.execute("PRAGMA schema_version").fetchone()
+    except (OSError, sqlite3.DatabaseError):
+        return None
+    return st.st_dev, st.st_ino, schema_version
+
+
+def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) -> bool:
+    """Whether ``conn`` sees the same file, at the same schema, this process initialized.
+    A swapped file (backup restore, external re-create) gets a new inode; one rewritten in
+    place or migrated by another process gets a new schema cookie."""
+    identity = _INITIALIZED_FILES.get(resolved)
+    return identity is not None and identity == _file_identity(path, conn) and _schema_is_present(conn)
+
+
 def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
@@ -1121,8 +1142,8 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
         conn.text_factory = _kb._lossy_text
         with _INIT_LOCK:
             # WAL doesn't work on network filesystems; the helper falls back to
-            # DELETE with one ERROR log (see hermes_state_wal._WAL_INCOMPAT_MARKERS).
-            from hermes_state_wal import apply_wal_with_fallback
+            # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
+            from sqlite_support import apply_wal_with_fallback
             apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
             # FULL (not NORMAL): fsync before each checkpoint to narrow the
             # crash window that can leave a b-tree page header torn.
@@ -1367,26 +1388,26 @@ def connect(
     # nothing for it to protect (no schema/migration writes).
     resolved = str(path.resolve())
     if resolved in _INITIALIZED_PATHS:
-        conn, schema_present = _open_configured(path, _schema_is_present)
-        if schema_present:
+        conn, same_file = _open_configured(path, lambda c: _is_initialized_file(path, resolved, c))
+        if same_file:
             try:
                 _kb._install_status_audit_marker(conn)
             except Exception:
                 conn.close()
                 raise
             return conn
-        # Cache says "initialized", file says otherwise: it was deleted or
-        # replaced under a live process and the open silently recreated an empty
-        # DB. Left alone, every query fails with "no such table: tasks" for the
-        # rest of the process's life. Drop the stale entry and re-init.
+        # Cache says "initialized", but the file is not the one this process initialized: it was
+        # deleted, replaced (a backup restore) or migrated externally. Left alone, queries fail with
+        # "no such table: tasks" (empty re-create) or "no such table: task_runs" (an older board)
+        # for the rest of the process's life. Drop the stale entry and re-init.
         conn.close()
         with _INIT_LOCK:
             # Drop the stale cache entry and fall through to the full init path, which re-runs the header
             # and integrity probes and the schema script under the cross-process lock. See #83445.
             _INITIALIZED_PATHS.discard(resolved)
         _kb._log.warning(
-            "kanban DB %s lost its schema after this process initialized it "
-            "(deleted or replaced externally); re-initializing.",
+            "kanban DB %s changed after this process initialized it "
+            "(deleted, replaced or migrated externally); re-initializing.",
             path,
         )
 
@@ -1394,7 +1415,7 @@ def connect(
         # Read-only file/sidecar preflight first, so a stray read-only kanban.db
         # fails actionably instead of "attempt to write a readonly database".
         # See #12508.
-        from hermes_state import preflight_db_writability
+        from sqlite_support import preflight_db_writability
         preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
         # Cheap byte-level header check before any sqlite connection, then the
         # full integrity probe (cached per path via _INITIALIZED_PATHS).
@@ -1432,6 +1453,11 @@ def connect(
                 from hermes_cli.kanban_lifecycle_guards import install
                 install(conn)
                 _record_initialization(conn)
+            # After the last DDL, also when another process already migrated the
+            # board: the identity carries the schema cookie.
+            identity = _file_identity(path, conn)
+            if identity is not None:
+                _INITIALIZED_FILES[resolved] = identity
             _INITIALIZED_PATHS.add(resolved)
             _kb._install_status_audit_marker(conn)
 
@@ -1821,6 +1847,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     for name, table, column, ddl in _TICK_INDEXES:
         if column in _column_names(conn, table):
             conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}{ddl}")
+    # Diagnostics read a card's history without its heartbeat log.
+    if "kind" in _column_names(conn, "task_events"):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_non_heartbeat "
+                     "ON task_events(task_id, id) WHERE kind != 'heartbeat'")
 
 
 _TICK_INDEXES = (

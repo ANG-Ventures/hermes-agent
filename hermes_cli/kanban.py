@@ -229,7 +229,7 @@ def _run_state_kwargs(args: argparse.Namespace, cmd: str) -> tuple[Optional[dict
     sn = getattr(args, "state_name", None)
     if (st is None) != (sn is None):
         return None, _err(f"kanban {cmd}: pass both --state-type and --state-name, or omit both", 2)
-    return ({} if st is None else {"state_type": st, "state_name": sn}), 0
+    return ({} if st is None else {"state_type": str(st), "state_name": str(sn)}), 0
 
 
 def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -3697,7 +3697,7 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     )
     if rejection is None:
         return None
-    if verdicts.get("verdict") == "blocked":
+    if verdicts.get("verdict") in ("blocked", "needs_user", "needs_external"):
         return (f"kanban: goal {handoff} of {tid} rejected: judge ruled "
                 f"the goal unachievable — {rejection}. {blocked_hint}")
     return f"kanban: goal {handoff} of {tid} rejected by judge: {rejection}. {continue_hint}"
@@ -4237,6 +4237,8 @@ def _parse_wake_at(value: str) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_db_schedule import resolve_deadline
+
     reason = _joined_words(args.reason)
     author = _profile_author()
     if reason:
@@ -4252,6 +4254,13 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         except ValueError:
             print(f"invalid --at {args.at!r} (epoch seconds or ISO-8601)", file=sys.stderr)
             return 1
+    else:
+        try:
+            # --until, else a SCHEDULED_UNTIL marker in the reason. Validated before any
+            # write so a bad one never half-applies a bulk park.
+            wake_at = resolve_deadline(reason, getattr(args, "until", None))
+        except ValueError as e:
+            return _err(f"kanban schedule: {e}")
     failed: list[str] = []
     with kb.connect_closing() as conn:
         if reason:
@@ -4269,7 +4278,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             from hermes_cli.kanban_lifecycle_guards import has_event_gate
             if wake_at is None and not (current and has_event_gate(current.body)):
                 failed.append(tid)
-                print(f"cannot schedule {tid}: needs --at, --now or unblock_when: event:<name>", file=sys.stderr)
+                print(f"cannot schedule {tid}: needs --at, --now, --until or unblock_when: event:<name>", file=sys.stderr)
                 continue
             # Provenance before the transition: scheduling ends the run.
             _run_id, _sess_ref = safe_comment_provenance(tid) if reason else (None, None)
@@ -4947,9 +4956,9 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
         try:
             import stat
 
-            from hermes_state import _default_db_path
+            from persistence_assembly import profile_scope, store_location
 
-            db = Path(_default_db_path())
+            db = Path(store_location(profile_scope()))
             # Not db.is_file(): it answers False on a stat error (EACCES), which would
             # read as "no store". Only a missing file is absent (Prism 6693304bd9e9 r3).
             try:
@@ -5134,6 +5143,23 @@ def _cmd_rehome(args: argparse.Namespace) -> int:
     return 0
 
 
+def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
+    """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
+    in when the target IS that session's chat and no id was given. An agent running this command
+    from a group chat omits ``--user-id``; under ``group_sessions_per_user`` the wake would then key
+    a second, participant-less session (#147522). Another chat's (or topic's) subscription is
+    never stamped with the caller's identity."""
+    if user_id or user_id_alt:  # an explicit recipient is never paired with the caller's other id
+        return user_id, user_id_alt
+    from gateway.session_context import get_session_env
+    if (str(get_session_env("HERMES_SESSION_PLATFORM", "")).lower() != str(platform or "").lower()
+            or str(get_session_env("HERMES_SESSION_CHAT_ID", "")) != str(chat_id or "")
+            or str(get_session_env("HERMES_SESSION_THREAD_ID", "")) != str(thread_id or "")):
+        return user_id, user_id_alt
+    return (get_session_env("HERMES_SESSION_USER_ID", "") or None,
+            get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None)
+
+
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
     delivery_metadata = {
         key: value
@@ -5143,13 +5169,17 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         )
         if value
     }
+    from hermes_cli.kanban_notify_thread import resolve_subscribe_thread
     with kbc.connect_closing() as conn:
         if kb.SqliteRecordStore(conn).get_task(args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
+        thread_id = resolve_subscribe_thread(conn, args)
+        user_id, user_id_alt = _caller_identity_for_target(
+            args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
         outcome = kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-            chat_type=args.chat_type, thread_id=args.thread_id, user_id=args.user_id,
-            user_id_alt=getattr(args, "user_id_alt", None),
+            chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
+            user_id_alt=user_id_alt,
             notifier_profile=args.notifier_profile or _profile_identity(),
             delivery_mode=(
                 getattr(args, "delivery_mode", None)
@@ -5165,7 +5195,7 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
             getattr(args, "delivery_mode", None) in (*kbn.NOTIFY_WAKE_MODES, *kbn.BOOMERANG_REQUEST_MODES)
             or getattr(args, "wake", False) or getattr(args, "boomerang_wake", False)
         )
-        thread = args.thread_id or ""
+        thread = thread_id or ""
         if wants_wake and outcome != "kept" and waker is not None and not (
             waker["platform"] == args.platform and waker["chat_id"] == args.chat_id
             and (waker.get("thread_id") or "") == thread
@@ -5186,7 +5216,7 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
                   f"{args.platform}:{args.chat_id}. Pass --also to add a second chat.")
             return 0
     verb = "Re-homed" if outcome == "rehomed" else "Subscribed"
-    print(f"{verb} {args.platform}:{args.chat_id}" + (f":{args.thread_id}" if args.thread_id else "")
+    print(f"{verb} {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "")
           + f" to {args.task_id}")
     return 0
 
@@ -5238,9 +5268,10 @@ def _cmd_notify_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_notify_thread import resolve_unsubscribe_thread
     with kbc.connect_closing() as conn:
         ok = kbn.remove_notify_sub(conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-                                  thread_id=args.thread_id)
+                                  thread_id=resolve_unsubscribe_thread(conn, args))
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
@@ -6199,7 +6230,7 @@ Common subcommands:
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
-  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts

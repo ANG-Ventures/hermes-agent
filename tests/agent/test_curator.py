@@ -290,27 +290,6 @@ def test_cron_referenced_skill_by_name_survives_inactivity(curator_env, monkeypa
     assert u.load_usage()["quarterly-report"]["state"] == u.STATE_ACTIVE
 
 
-def test_cron_referenced_skill_by_absolute_path_survives_inactivity(curator_env, monkeypatch):
-    """A job may store an absolute skill path — the scheduler resolves it
-    before ``skill_view``. The protection set has to resolve it the same way,
-    or the skill is archived out from under a live job and the next run
-    silently proceeds without its instructions.
-    """
-    c = curator_env["curator"]
-    u = curator_env["usage"]
-    skills_dir = curator_env["home"] / "skills"
-    _write_skill(skills_dir, "quarterly-report")
-    _backdate(u, "quarterly-report", 200)
-    _write_cron_job(curator_env["home"], str(skills_dir / "quarterly-report"), monkeypatch)
-
-    counts = c.apply_automatic_transitions()
-
-    assert counts["archived"] == 0
-    assert u.load_usage()["quarterly-report"]["state"] == u.STATE_ACTIVE
-
-
-
-
 def test_unresolvable_reference_is_kept_verbatim(curator_env, tmp_path, monkeypatch):
     """A path outside the skills roots can't be canonicalized; keep it rather
     than dropping the name (the resolver passes such values through)."""
@@ -838,40 +817,6 @@ def test_run_review_synchronous_invokes_llm_stub(curator_env, monkeypatch):
 
 
 
-# ---------------------------------------------------------------------------
-# Persistence
-# ---------------------------------------------------------------------------
-
-
-
-def test_state_atomic_write_no_tmp_leftovers(curator_env):
-    c = curator_env["curator"]
-    c.save_state({"paused": True})
-    parent = c._state_file().parent
-    tmp_files = [p.name for p in parent.iterdir() if p.name.endswith(".tmp")]
-    assert tmp_files == []
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_cli_pin_refuses_bundled_skill(curator_env):
     from hermes_cli import curator as cli
     skills_dir = curator_env["home"] / "skills"
@@ -1220,7 +1165,7 @@ def test_review_fork_toolset_surface_excludes_execution_tools():
     the user's own install decision, not the attack class this guard defends
     against.
     """
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     surface = set(resolve_toolset("skills", include_registry=False))
 

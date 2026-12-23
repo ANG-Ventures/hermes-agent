@@ -43,8 +43,14 @@ RELAY_GUARD_RE = re.compile(r"\b(relay_lanes|relay_lane_quota_is_relays|is_relay
 
 # (module, name) -> (verdict, who writes / reads / clears it). Keep one line each.
 LEDGER: dict[tuple[str, str], tuple[str, str]] = {
+    # ── arrived with parity slice 3 ──
+    ("agent/account_usage_cache.py", "_rate_limited_until"): (
+        "display", "back-off of the account usage-page fetch; never refuses or skips a model route"),
+    ("gateway/bot_loop_guard.py", "_cooldown_until"): ("unrelated", "bot-to-bot reply loop breaker, per conversation"),
+    ("gateway/run_turn_persistence.py", "exhaustion_replayed"): (
+        "unrelated", "one-replay marker for a turn that exhausted its compression, not provider quota"),
     # ── the per-lane quota stores this card fixed ──
-    ("agent/credential_pool.py", "~auth.json credential_pool.last_status"): (
+    ("agent/credential_pool/pool.py", "~auth.json credential_pool.last_status"): (
         "relay-guarded", "row status; not an AST store, listed so its module guard is checked"),
     ("agent/fallback_policy.py", "~arm_sticky quota until"): (
         "relay-guarded", "sticky quota cache lifetime: relay reset or RELAY_QUOTA_CACHE_S"),
@@ -225,9 +231,9 @@ def _func(path: str, name: str) -> ast.FunctionDef:
 
 
 @pytest.mark.parametrize("path,func", [
-    ("agent/credential_pool.py", "_mark_exhausted"),        # the one writer of last_status=exhausted
-    ("agent/credential_pool.py", "_exhausted_until"),       # the one reader every bench goes through
-    ("agent/credential_pool.py", "mark_exhausted_and_rotate"),
+    ("agent/credential_pool/pool.py", "_mark_exhausted"),        # the one writer of last_status=exhausted
+    ("agent/credential_pool/entries.py", "_exhausted_until"),       # the one reader every bench goes through
+    ("agent/credential_pool/pool.py", "_mark_failed_entry"),      # mark_exhausted_and_rotate's verdict half
     ("agent/fallback_policy.py", "arm_sticky"),             # the one quota writer of fallback_sticky
     ("agent/agent_runtime_helpers.py", "_recover_rate_limit"),
 ])

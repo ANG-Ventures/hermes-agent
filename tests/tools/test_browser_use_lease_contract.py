@@ -119,7 +119,7 @@ def test_pre_lease_daemon_dropping_the_request_reports_predates_leases(monkeypat
     monkeypatch.setattr("pm.environments.committed_venv", lambda _: None)
     runtime = tempfile.TemporaryDirectory(prefix="bu-")
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(Path(runtime.name) / "bu.sock"))
+    server.bind(str(Path(runtime.name) / "bu-scoped.sock"))
     server.listen()
     server.settimeout(5)
     seen = []
@@ -136,7 +136,7 @@ def test_pre_lease_daemon_dropping_the_request_reports_predates_leases(monkeypat
 
     thread = threading.Thread(target=serve)
     thread.start()
-    route = target.BrowserUseRoute({"BU_NAME": "scoped", "BH_RUNTIME_DIR": runtime.name,
+    route = target.BrowserUseRoute({"BU_NAME": "scoped", "BH_RUNTIME_DIR": runtime.name, "BH_RUNTIME_DIR_SHARED": "1",
                                     "BH_TMP_DIR": runtime.name}, "ws://synthetic", False)
     try:
         with pytest.raises(RuntimeError, match="predates selection leases"):

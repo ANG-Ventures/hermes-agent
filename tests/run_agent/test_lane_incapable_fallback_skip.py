@@ -196,7 +196,7 @@ _TOOL = {"type": "function", "function": {"name": "read_file", "description": "r
 
 def _make_agent(*, with_tools: bool):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[_TOOL] if with_tools else []),
+        patch("tools.schemas.get_tool_definitions", return_value=[_TOOL] if with_tools else []),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):

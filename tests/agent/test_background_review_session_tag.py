@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import hermes_logging
 from hermes_logging import clear_session_context, set_session_context
-from tools.thread_context import propagate_context_to_thread
+from tools.context import propagate_context_to_thread
 
 
 def _tag_of(record: logging.LogRecord) -> str:

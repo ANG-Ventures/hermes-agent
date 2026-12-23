@@ -146,8 +146,7 @@ def test_hint_value_survives_a_real_shell_as_one_unchanged_word(token, hostile_c
      # quoter that merely picks a quote style by looking for an apostrophe.
      "don't $HOME", "Ace's $(id)", "it's `id`"],
 )
-def test_the_resume_hint_does_not_expand_a_session_title(title, hostile_cwd,
-                                                         monkeypatch, capsys):
+def test_the_resume_hint_does_not_expand_a_session_title(title, hostile_cwd, capsys):
     """SIBLING SITE (same class, different spelling): the session-resume hints
     printed `hermes -c "<title>"` with HAND-ROLLED double quotes.
 
@@ -157,25 +156,13 @@ def test_the_resume_hint_does_not_expand_a_session_title(title, hostile_cwd,
     (`_print_tui_exit_summary`) and then a real bash -- reconstructing the
     string here instead would be the round-1 tautology all over again.
     """
-    import hermes_state
-
-    # upstream moved the print site to hermes_cli.main_tui_launch (same lazy SessionDB import).
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from hermes_cli import main_tui_launch as cli_main
 
-    class _FakeDB:
-        def __init__(self, *args, **kwargs):  # upstream opens SessionDB(read_only=True)
-            pass
-
-        def get_session(self, sid):
-            return {"message_count": 3, "input_tokens": 1, "output_tokens": 1}
-
-        def get_session_title(self, sid):
-            return title
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(hermes_state, "SessionDB", _FakeDB, raising=False)
+    with open_persistence(profile_scope()) as store:
+        seed_session(store, "sess_1", "tui", title=title)
+        seed_messages(store, "sess_1", {"role": "user", "content": "hi"})
     cli_main._print_tui_exit_summary("sess_1")
 
     printed = [ln.strip() for ln in capsys.readouterr().out.splitlines()
@@ -196,7 +183,7 @@ def test_the_live_checkout_block_message_names_a_clonable_path(tmp_path, hostile
     under a path with a space -- an unreachable remedy on a guard whose whole
     job is to route the operator somewhere safe.
     """
-    from tools.self_repo_guard import _block_message
+    from approval.detection.self_repo_guard import _block_message
 
     root = tmp_path / "My Projects" / "hermes-agent"
     root.mkdir(parents=True)
@@ -331,28 +318,24 @@ def test_the_session_repair_remedy_is_accepted_verbatim(tmp_path, monkeypatch, c
 
     Drives the real print site and a real bash, not the helper.
     """
-    import hermes_state
-    import hermes_state_repair
-
+    import persistence_assembly
     from hermes_cli import sessions_cmd
 
-    backup = tmp_path / "My Drive (old)" / "state.db.bak"
-    backup.parent.mkdir(parents=True)
-    backup.write_bytes(b"")
+    backup_file = tmp_path / "My Drive (old)" / "state.db.bak"
+    backup_file.parent.mkdir(parents=True)
+    backup_file.write_bytes(b"")
     db = tmp_path / "state.db"
     db.write_bytes(b"")
 
-    # `_cmd_repair` imports the path from `hermes_state` and the repair helpers from
-    # `hermes_state_repair` at call time (upstream moved them out of hermes_state).
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", db, raising=False)
-    monkeypatch.setattr(hermes_state_repair, "_db_opens_cleanly",
-                        lambda p: "database disk image is malformed", raising=False)
-    monkeypatch.setattr(
-        hermes_state_repair, "repair_state_db_schema",
-        lambda *a, **k: {"repaired": False, "error": "disk image is malformed",
-                         "backup_path": str(backup)},
-        raising=False,
-    )
+    class _Admin:
+        def opens_cleanly(self):
+            return "database disk image is malformed"
+
+        def repair_schema(self, *, backup):
+            return {"repaired": False, "error": "disk image is malformed", "backup_path": str(backup_file)}
+
+    monkeypatch.setattr(persistence_assembly, "store_location", lambda scope: db)
+    monkeypatch.setattr(persistence_assembly, "open_store_admin", lambda path, read_only: _Admin())
 
     sessions_cmd.cmd_sessions(argparse.Namespace(sessions_action="repair", no_backup=False))
 
@@ -368,4 +351,4 @@ def test_the_session_repair_remedy_is_accepted_verbatim(tmp_path, monkeypatch, c
         parser = argparse.ArgumentParser(prog="hermes sessions recover", add_help=False)
         parser.add_argument("--source", required=True)
         args, _rest = parser.parse_known_args(words[3:])
-        assert args.source == str(backup), f"printed {line!r} bound {args.source!r}"
+        assert args.source == str(backup_file), f"printed {line!r} bound {args.source!r}"

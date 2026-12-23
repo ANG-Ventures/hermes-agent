@@ -14,7 +14,7 @@ import threading
 import time
 
 from tests.tools.test_fork_bridge_seed_refused import _bridge_refuses, _run
-from tools import interrupt as ti
+from tools import context as ti
 
 
 def _on_reused_id(target, make_fn, *, batches=50, width=16):
@@ -65,7 +65,7 @@ def test_refused_fork_leaves_no_interrupt_on_any_thread(tmp_path, monkeypatch):
 
     # What the sessions saw: a later thread handed the child's freed id runs a terminal command.
     def make_call():
-        from tools.environments.local import LocalEnvironment
+        from terminal_backends.local import LocalEnvironment
 
         env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
         return lambda: env.execute("sleep 1.5; echo ok")
@@ -127,7 +127,7 @@ def test_stop_that_read_the_id_cannot_write_it_back_after_the_release(monkeypatc
     """Send-back 1, other half: the stop read the bound id, the child's turn released the thread and cleared
     its bit, then the stop wrote the bit back on the finished thread's id. The release now waits for it."""
     import agent.interrupt_control as icm
-    from tools.delegate_tool import _release_child_thread
+    from agent.subagents.spawn import _release_child_thread
 
     _, _, child = _run(_bridge_refuses("fork_seed_refused"))
     child.clear_interrupt()

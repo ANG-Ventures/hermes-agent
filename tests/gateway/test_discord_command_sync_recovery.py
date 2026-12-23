@@ -125,7 +125,7 @@ async def test_rate_limited_recreate_never_deletes_the_command(adapter):
     still be present in Discord's registry afterwards — i.e. the sync must
     never open a delete-before-create window.
     """
-    live = {"stop": _ExistingCommand(11, _payload("stop"))}
+    live = {"stop": {**_payload("stop"), "id": "11"}}
     desired = _payload("stop", nsfw=True)  # patch-identical, canonical differs
 
     async def _delete(app_id, command_id):
@@ -140,12 +140,12 @@ async def test_rate_limited_recreate_never_deletes_the_command(adapter):
 
     fake_tree = SimpleNamespace(
         get_commands=lambda: [_DesiredCommand(desired)],
-        fetch_commands=AsyncMock(return_value=list(live.values())),
         sync=AsyncMock(side_effect=_bulk_sync),
     )
     adapter._client = SimpleNamespace(
         tree=fake_tree,
         http=SimpleNamespace(
+            get_global_commands=AsyncMock(return_value=list(live.values())),
             upsert_global_command=AsyncMock(side_effect=_upsert),
             edit_global_command=AsyncMock(),
             delete_global_command=AsyncMock(side_effect=_delete),
@@ -166,15 +166,15 @@ async def test_rate_limited_recreate_never_deletes_the_command(adapter):
 @pytest.mark.asyncio
 async def test_sync_with_a_recreate_uses_one_atomic_bulk_overwrite(adapter):
     """Under the 100-command cap, any create/recreate goes through one PUT."""
-    existing = _ExistingCommand(11, _payload("stop"))
+    existing = {**_payload("stop"), "id": "11"}
     desired = _payload("stop", nsfw=True)
 
     fake_tree = SimpleNamespace(
         get_commands=lambda: [_DesiredCommand(desired)],
-        fetch_commands=AsyncMock(return_value=[existing]),
         sync=AsyncMock(return_value=[]),
     )
     fake_http = SimpleNamespace(
+        get_global_commands=AsyncMock(return_value=[existing]),
         upsert_global_command=AsyncMock(),
         edit_global_command=AsyncMock(),
         delete_global_command=AsyncMock(),

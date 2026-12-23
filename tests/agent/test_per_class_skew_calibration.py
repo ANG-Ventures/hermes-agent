@@ -34,7 +34,7 @@ from agent.content_class import (
     CLASS_TOOL,
     dominant_content_class,
 )
-from agent.context_engine import (
+from agent.context_engine.contract import (
     _SKEW_SCALE_UP_MAX,
     ContextEngine,
     call_with_messages,
@@ -272,7 +272,7 @@ class TestSampleFloorFallback:
     def test_class_below_floor_falls_back_to_global(self, monkeypatch):
         """Two readings is below the default floor of 3 ⇒ global is used."""
         monkeypatch.setattr(
-            "agent.context_engine._per_class_min_samples", lambda: 3
+            "agent.context_engine.contract._per_class_min_samples", lambda: 3
         )
         e = _engine()
         # Global history gets a distinctly different level than the class.
@@ -285,7 +285,7 @@ class TestSampleFloorFallback:
 
     def test_class_at_the_floor_engages(self, monkeypatch):
         monkeypatch.setattr(
-            "agent.context_engine._per_class_min_samples", lambda: 3
+            "agent.context_engine.contract._per_class_min_samples", lambda: 3
         )
         e = _engine()
         _train(e, _text_heavy_messages(), 1.00, 4)
@@ -295,7 +295,7 @@ class TestSampleFloorFallback:
     def test_floor_of_zero_disables_the_class_arm_entirely(self, monkeypatch):
         """Documented operator kill switch restores single-global-ratio."""
         monkeypatch.setattr(
-            "agent.context_engine._per_class_min_samples", lambda: 0
+            "agent.context_engine.contract._per_class_min_samples", lambda: 0
         )
         e = _engine()
         _train(e, _text_heavy_messages(), 1.00, 4)
@@ -312,7 +312,7 @@ class TestSampleFloorFallback:
 
     def test_min_samples_knob_is_read_from_config_not_hardcoded(self, monkeypatch):
         """The tuning value is a config.yaml knob with an EXPLICIT reader."""
-        import agent.context_engine as ce
+        import agent.context_engine.contract as ce
 
         captured = {}
 

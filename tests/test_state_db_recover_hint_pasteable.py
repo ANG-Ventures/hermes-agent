@@ -1,6 +1,6 @@
 """The `hermes sessions recover --source <db>` remedy must survive the shell when pasted.
 
-`hermes_state` (now ``hermes_state_repair``, re-exported through the facade) prints a
+``persistence.sqlite._state.repair`` prints a
 salvage command at three sites on the DB-corruption recovery path — the
 exhausted-repair-budget diagnostic and both ``_backup_db_file`` disk-space
 refusals. Each interpolated the DB path bare into a backticked span the operator
@@ -43,8 +43,9 @@ from unittest.mock import patch
 
 import pytest
 
-import hermes_state
+import persistence_assembly
 from hermes_cli import sessions_cmd
+from persistence.sqlite._state import repair
 
 BASH = _shutil.which("bash")
 
@@ -81,13 +82,13 @@ def _damaged_db(home: Path) -> Path:
     """A file that really does fail to open as a database."""
     db = home / "state.db"
     db.write_bytes(b"not a database")
-    assert hermes_state._db_opens_cleanly(db) is not None
+    assert repair._db_opens_cleanly(db) is not None
     return db
 
 
 def _run_repair(db: Path, monkeypatch) -> str:
     """Captured stdout of the REAL `hermes sessions repair` command path."""
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", db, raising=False)
+    monkeypatch.setattr(persistence_assembly, "store_location", lambda scope: db)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         sessions_cmd.cmd_sessions(
@@ -109,16 +110,16 @@ def _expected_remedy_words(db: Path) -> list:
 
 def _exhaust_the_repair_budget(db: Path) -> None:
     """Write the REAL ledger the real exhaustion probe reads."""
-    hermes_state._repair_ledger_path(db).write_text(
+    repair._repair_ledger_path(db).write_text(
         json.dumps(
             {
-                "fingerprint": hermes_state._db_fingerprint(db),
-                "failed_attempts": hermes_state._MAX_PERSISTENT_REPAIR_ATTEMPTS,
+                "fingerprint": repair._db_fingerprint(db),
+                "failed_attempts": repair._MAX_PERSISTENT_REPAIR_ATTEMPTS,
             }
         ),
         encoding="utf-8",
     )
-    assert hermes_state._persistent_repair_attempts_exhausted(db)
+    assert repair._persistent_repair_attempts_exhausted(db)
 
 
 @requires_bash
@@ -151,7 +152,7 @@ def test_low_disk_backup_refusal_remedy_pastes_as_one_path(tmp_path, monkeypatch
         {
             "total": 10_000_000_000,
             "used": 0,
-            "free": hermes_state._REPAIR_BACKUP_MIN_FREE_BYTES // 2,
+            "free": repair._REPAIR_BACKUP_MIN_FREE_BYTES // 2,
         },
     )()
 
@@ -194,7 +195,7 @@ def test_the_readable_form_is_kept_for_an_ordinary_path(tmp_path):
     db.parent.mkdir(parents=True)
     db.write_bytes(b"not a database")
 
-    message = hermes_state._persistent_repair_exhausted_error(db)
+    message = repair._persistent_repair_exhausted_error(db)
     assert f"`hermes sessions recover --source {db} --inspect-only`" in message, message
 
 
@@ -224,16 +225,14 @@ def test_a_home_that_would_EXECUTE_is_neutralised(tmp_path, monkeypatch):
     )
 
 
-def test_every_sqlite3_recover_remedy_in_hermes_state_is_escaped():
+def test_every_sqlite3_recover_remedy_in_the_repair_module_is_escaped():
     """Class guard: no site may re-introduce a bare interpolation.
 
     The three call sites are one class, and a fourth is cheap to add. Pins the
     source shape so a new `--source {db_path}` (or a resurrected
     `sqlite3 {db_path} ".recover"`) cannot land silently without its own paste test.
     """
-    import hermes_state_repair
-
-    source = Path(hermes_state_repair.__file__).read_text(encoding="utf-8")
+    source = Path(repair.__file__).read_text(encoding="utf-8")
     bare = re.findall(r"sqlite3 \{(?!hint_value\()[^}]*\}", source)
     assert not bare, f"unescaped sqlite3 remedy interpolation(s): {bare}"
     # ``_MANUAL_RECOVER_HINT`` is a template whose ``{db_path}`` slot is filled with

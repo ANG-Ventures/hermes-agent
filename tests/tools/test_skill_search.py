@@ -59,8 +59,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.skill_utils.get_project_skills_dirs", lambda: [])
     ss.clear_cache()
     st._SKILLS_CACHE.clear()
-    import model_tools
-    model_tools._clear_tool_defs_cache()
+    from tools import schemas as tool_schemas
+    tool_schemas._clear_tool_defs_cache()
     yield h
     ss.clear_cache()
     st._SKILLS_CACHE.clear()
@@ -88,7 +88,7 @@ def _names(payload):
 
 
 def _defs(toolsets):
-    from model_tools import _clear_tool_defs_cache, get_tool_definitions
+    from tools.schemas import _clear_tool_defs_cache, get_tool_definitions
     _clear_tool_defs_cache()
     defs = get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True, skip_tool_search_assembly=True)
     return {d["function"]["name"] for d in defs if "function" in d}
@@ -447,12 +447,12 @@ def test_real_turn_sends_hint_once_and_keeps_saved_text(wire_env, monkeypatch):
     assert "- docker-management:" in sent_1
     assert _user_messages(reqs[1])[0]["content"] == sent_1  # tool-loop call: same bytes, no re-injection
     assert reqs[0]["messages"][0] == reqs[1]["messages"][0]  # system prompt untouched
-    row = [r for r in db.get_messages(sid) if r["role"] == "user"][0]
-    assert row["content"] == text and row["api_content"] == sent_1
+    row = [r for r in db.messages.read_transcript(sid) if r.role == "user"][0]
+    assert row.content == text and row.api_content == sent_1
     assert agent._skill_hint_usage["skill_hints"] == 1
 
     # Turn N+1, fresh agent, same topic: turn N replays byte-identical, no duplicate hint.
-    history = db.get_messages_as_conversation(sid)
+    history = [m.as_openai_message() for m in db.messages.read_conversation(sid)]
     handler.captured_requests = []
     agent2 = make_agent()
     agent2.valid_tool_names = {"read_file", "skill_view"}

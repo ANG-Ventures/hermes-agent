@@ -19,7 +19,8 @@ from gateway.session import SessionSource, SessionStore, build_session_key
 from gateway.slash_commands_branch_thread import (
     BRANCH_NOTICE_DISPLAY_KIND, branch_notice_content, is_branch_notice_row, parse_branch_flags,
 )
-from hermes_state import AsyncSessionDB
+from tests.fixtures.storage_read import session_row, transcript_rows
+from tests.fixtures.storage_seed import seed_messages
 
 
 class _ThreadAdapter:
@@ -60,7 +61,6 @@ def _runner(store, adapter, *, resolver=None):
     runner._update_prompt_pending = {}
     runner._agent_cache_lock = None
     runner.session_store = store
-    runner._session_db = AsyncSessionDB(store._db)
     runner._pending_skills_reload_notes = {}
     runner._session_model_override_unavailable = set()
     runner._reresolve_model_override_credentials = resolver or (
@@ -83,7 +83,7 @@ def _thread_source(thread_id="777000"):
 def _seed(store, source, rows=(("user", "hello"), ("assistant", "world"))):
     entry = store.get_or_create_session(source)
     for role, content in rows:
-        store._db.append_message(entry.session_id, role=role, content=content)
+        seed_messages(store.persistence, entry.session_id, {"role": role, "content": content})
     return entry
 
 
@@ -168,7 +168,7 @@ async def test_branch_child_transcript_ends_with_branch_notice(store):
     await runner._handle_branch_command(MessageEvent(text="/fork idea", source=source))
 
     child = store.get_or_create_session(_thread_source())
-    rows = store._db.get_messages(child.session_id)
+    rows = transcript_rows(store.persistence, child.session_id)
     assert [r["content"] for r in rows[:2]] == ["hello", "world"]
     notice = rows[-1]
     assert notice["role"] == "user" and notice["display_kind"] == BRANCH_NOTICE_DISPLAY_KIND
@@ -182,10 +182,10 @@ async def test_branch_child_transcript_ends_with_branch_notice(store):
     from agent.context_compressor import is_user_originated_turn
     assert not is_user_originated_turn(replay[-1])
     # The parent transcript is untouched.
-    assert [r["content"] for r in store._db.get_messages(parent.session_id)] == ["hello", "world"]
+    assert [r["content"] for r in transcript_rows(store.persistence, parent.session_id)] == ["hello", "world"]
     # Branch point = the copied rows only; the notice sits after it (decision (1): excluded).
     import json
-    mc = json.loads(store._db.get_session(child.session_id)["model_config"] or "{}")
+    mc = json.loads(session_row(store.persistence, child.session_id)["model_config"] or "{}")
     assert mc["_branch_point_len"] == 2
 
 
@@ -297,7 +297,7 @@ async def test_branch_fresh_yields_no_overrides(store):
     assert child_key not in runner._session_model_overrides
     assert runner._resolved_effort_label(session_key=child_key) == "medium"
     assert "xhigh" not in reply and "claude-fable-5-1" not in reply
-    assert store._db.get_session_title(child.session_id) == "idea"  # the flag is not the title
+    assert store.persistence.sessions.get_title(child.session_id) == "idea"  # the flag is not the title
     # The parent is untouched by --fresh.
     assert runner._resolved_effort_label(session_key=parent_key) == "xhigh"
 
@@ -367,17 +367,17 @@ async def test_merge_delta_excludes_branch_notice(store):
     result = await runner._handle_merge_command(MessageEvent(text="/merge", source=thread))
     assert "nothing new" in result.lower() or "no turns" in result.lower()
     assert "history" not in seen
-    assert [r["content"] for r in store._db.get_messages(parent.session_id)] == ["hello", "world"]
+    assert [r["content"] for r in transcript_rows(store.persistence, parent.session_id)] == ["hello", "world"]
 
     # Real exploration after the notice -> only those rows reach the summarizer.
-    store._db.append_message(child.session_id, role="user", content="NEW q")
-    store._db.append_message(child.session_id, role="assistant", content="NEW a")
+    seed_messages(store.persistence, child.session_id, {"role": "user", "content": "NEW q"})
+    seed_messages(store.persistence, child.session_id, {"role": "assistant", "content": "NEW a"})
     result = await runner._handle_merge_command(MessageEvent(text="/merge", source=thread))
     assert "DELTA SUMMARY" in result or "Folded" in result
     contents = [m["content"] for m in seen["history"]]
     assert contents == ["NEW q", "NEW a"]
     assert not any(is_branch_notice_row(m) for m in seen["history"])
-    parent_rows = [r["content"] for r in store._db.get_messages(parent.session_id)]
+    parent_rows = [r["content"] for r in transcript_rows(store.persistence, parent.session_id)]
     assert any("DELTA SUMMARY" in c for c in parent_rows)
 
 
@@ -407,8 +407,8 @@ async def test_merge_delta_survives_fold_when_parent_was_mid_turn(store):
     await runner._handle_branch_command(MessageEvent(text="/fork idea", source=source))
     thread = _thread_source()
     child = store.get_or_create_session(thread)
-    store._db.append_message(child.session_id, role="user", content="NEW q")
-    store._db.append_message(child.session_id, role="assistant", content="NEW a")
+    seed_messages(store.persistence, child.session_id, {"role": "user", "content": "NEW q"})
+    seed_messages(store.persistence, child.session_id, {"role": "assistant", "content": "NEW a"})
     # The replay really does fold three user rows into one (the condition the bug needs).
     replay = store.load_transcript(child.session_id)
     assert len(replay) == 4 and "NEW q" in replay[2]["content"] and "mid-turn ask" in replay[2]["content"]
@@ -418,7 +418,7 @@ async def test_merge_delta_survives_fold_when_parent_was_mid_turn(store):
 
     assert "DELTA SUMMARY" in result or "Folded" in result
     assert [m["content"] for m in seen["history"]] == ["NEW q", "NEW a"]
-    parent_rows = [r["content"] for r in store._db.get_messages(parent.session_id)]
+    parent_rows = [r["content"] for r in transcript_rows(store.persistence, parent.session_id)]
     assert parent_rows[:3] == ["hello", "world", "mid-turn ask"]
     assert any("DELTA SUMMARY" in c for c in parent_rows)
 
@@ -440,8 +440,8 @@ async def test_merge_delta_after_branching_an_unexplored_branch_again(store):
     child2_src = _thread_source("777001")
     child2 = store.get_or_create_session(child2_src)
     import json
-    assert json.loads(store._db.get_session(child2.session_id)["model_config"])["_branched_from"] == child1.session_id
-    raw = store._db.get_messages(child2.session_id)
+    assert json.loads(session_row(store.persistence, child2.session_id)["model_config"])["_branched_from"] == child1.session_id
+    raw = transcript_rows(store.persistence, child2.session_id)
     assert [r.get("display_kind") for r in raw] == [None, None, BRANCH_NOTICE_DISPLAY_KIND, BRANCH_NOTICE_DISPLAY_KIND]
 
     seen = _capture_merge(runner)
@@ -449,12 +449,12 @@ async def test_merge_delta_after_branching_an_unexplored_branch_again(store):
     assert "nothing new" in result.lower() or "no turns" in result.lower()
     assert "history" not in seen
 
-    store._db.append_message(child2.session_id, role="user", content="NEW q")
-    store._db.append_message(child2.session_id, role="assistant", content="NEW a")
+    seed_messages(store.persistence, child2.session_id, {"role": "user", "content": "NEW q"})
+    seed_messages(store.persistence, child2.session_id, {"role": "assistant", "content": "NEW a"})
     result = await runner._handle_merge_command(MessageEvent(text="/merge", source=child2_src))
     assert "DELTA SUMMARY" in result or "Folded" in result
     assert [m["content"] for m in seen["history"]] == ["NEW q", "NEW a"]
     # Folded into child1 (its parent), which keeps its own notice row intact.
-    child1_rows = store._db.get_messages(child1.session_id)
+    child1_rows = transcript_rows(store.persistence, child1.session_id)
     assert child1_rows[2]["display_kind"] == BRANCH_NOTICE_DISPLAY_KIND
     assert any("DELTA SUMMARY" in (r["content"] or "") for r in child1_rows)

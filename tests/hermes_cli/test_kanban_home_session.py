@@ -860,8 +860,8 @@ EXECUTION_LANE = {
     "_reclaim_dead_workers": (
         "upstream dispatcher-tick helper (kanban_db_dispatch); no CLI verb, tool "
         "or slash path calls it"),
-    "_apply_default_assignee": (
-        "upstream dispatcher-tick helper (kanban_db_dispatch): assigns "
+    "apply_default_assignee": (
+        "upstream dispatcher-tick helper (kanban_db_default_assignee): assigns "
         "kanban.default_assignee to unassigned ready cards; no CLI verb, tool or "
         "slash path calls it"),
     # Upstream extracted these bodies into private helpers (2026-10-01 sync).
@@ -881,7 +881,6 @@ EXECUTION_LANE = {
     "reconcile_orphaned_running": "reaper",
     "detect_crashed_workers": "reaper",
     "_record_task_failure": "dispatcher failure accounting",
-    "_dispatch_once_locked": "the dispatcher",
 }
 
 _STATIC_WRITE = _re.compile(

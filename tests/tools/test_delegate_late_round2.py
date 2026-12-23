@@ -19,7 +19,7 @@ returned ``timed_out_running``. One test (or test group) per finding:
    advertised ``late_result_path`` is where the file really is, and the
    correction turn runs with that profile and the subagent approval callback.
 
-Real imports of tools.delegate_tool against temp fleet homes; only the
+Real imports of agent.subagents.spawn against temp fleet homes; only the
 agents are stubs (shared with test_delegate_late_completion).
 """
 from __future__ import annotations
@@ -52,9 +52,9 @@ _SCHEMA = {
 def test_child_raising_timeout_error_is_delivered_not_polled_forever(
     fleet_home, monkeypatch
 ):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _raise(self):
@@ -81,9 +81,9 @@ def test_child_raising_timeout_error_is_delivered_not_polled_forever(
 
 # 1b --------------------------------------------------------------------------
 def test_progressing_child_is_bounded_by_absolute_wall_ceiling(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.2)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.2)
     monkeypatch.setattr(
         delegate_tool, "_get_child_max_wall_seconds", lambda ct: 0.8, raising=False
     )
@@ -119,10 +119,10 @@ def test_progressing_child_is_bounded_by_absolute_wall_ceiling(fleet_home, monke
 
 
 def test_child_max_wall_seconds_config_contract(monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     cfg = {}
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: cfg)
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: cfg)
     get = delegate_tool._get_child_max_wall_seconds
     assert get(None) is None  # no child_timeout -> no late path to bound
     assert get(60.0) == 240.0  # unset: 4x child_timeout
@@ -139,9 +139,9 @@ def test_child_max_wall_seconds_config_contract(monkeypatch):
 
 # 2 ---------------------------------------------------------------------------
 def test_stalled_late_schema_retry_is_supervised_and_bounded(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
     forever = threading.Event()
 
@@ -184,9 +184,9 @@ def test_stalled_retry_drains_the_correction_turn_and_keeps_first_turn_steer(
     """Prism #1549 r1: teardown waits on the RUNNING correction turn (not the
     finished first turn), and the first turn's finalizer-drained steer is
     still reported as missed_steer."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
     order = []
 
@@ -232,9 +232,9 @@ def test_straggler_late_result_from_another_root_is_not_listed(fleet_home, monke
     """#1579 merge-queue ejection: a wedged correction turn re-records its late
     result when it finally exits (deferred persistence teardown), after the
     registry was cleared. A different root agent must not list it as its own."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release, forever = threading.Event(), threading.Event()
 
     def _answers(self):
@@ -266,7 +266,7 @@ def test_straggler_late_result_from_another_root_is_not_listed(fleet_home, monke
 
 # 3 ---------------------------------------------------------------------------
 def test_owned_late_result_listed_despite_many_newer_foreign_results(fleet_home):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     d = delegate_tool._late_results_dir()
     d.mkdir(parents=True, exist_ok=True)
@@ -299,7 +299,7 @@ def test_late_result_persists_under_the_owning_profile_context(
     fleet_home, tmp_path, monkeypatch
 ):
     """Secondary profile via the context-local override, NOT the process env."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from tools import terminal_tool
     from hermes_constants import (
         get_hermes_home,
@@ -309,8 +309,8 @@ def test_late_result_persists_under_the_owning_profile_context(
 
     profile_home = tmp_path / "profiles" / "secondary"
     profile_home.mkdir(parents=True)
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {})
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {})
     release = threading.Event()
     seen = {}
 

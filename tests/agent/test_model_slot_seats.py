@@ -147,8 +147,8 @@ def _fb_agent(chain):
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
@@ -227,7 +227,7 @@ def test_resolve_provider_client_resolves_before_the_branch(home, monkeypatch):
 # ── delegation / delegate_task ─────────────────────────────────────────────────
 
 def test_delegation_credentials_resolve_a_slot(home):
-    from tools.delegate_tool_config import _credential_bundle
+    from agent.subagents.config import _credential_bundle
 
     assert _credential_bundle("sol", "cpa", None, None, None, None)["model"] == SOL_ID
     assert _credential_bundle("cpa/sol", "cpa", None, None, None, None)["model"] == f"cpa/{SOL_ID}"
@@ -249,7 +249,7 @@ def test_moa_member_slot_resolves(home):
 # ── x_search ───────────────────────────────────────────────────────────────────
 
 def test_x_search_model_slot_resolves(home, monkeypatch):
-    from tools import x_search_tool
+    from plugins.web.xai import x_search as x_search_tool
 
     _write_view(home, {"grok-search": "grok-4.20-reasoning"})
     captured = {}

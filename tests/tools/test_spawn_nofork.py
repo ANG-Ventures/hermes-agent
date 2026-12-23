@@ -23,7 +23,7 @@ import time
 import pytest
 
 import tools.spawn_nofork as nofork
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations_lint_shell import _parse_check, _parse_bash
 
 pytestmark = pytest.mark.platforms("posix")
@@ -324,9 +324,10 @@ def test_relative_executable_is_plain_popen(force_nofork):
 
 
 def test_ineligible_calls_keep_plain_popen_semantics(force_nofork, tmp_path):
-    assert not nofork.eligible(["/bin/sh"], {"pass_fds": ()})
+    assert not nofork.eligible(["/bin/sh"], {"close_fds": False})
+    assert nofork.eligible(["/bin/sh"], {"pass_fds": ()}) is (nofork._bindings() is not None)
     proc = nofork.spawn_popen(["/bin/sh", "-c", 'pwd -P; echo "$$ $(ps -o pgid= -p $$)"'], new_session=True,
-                              cwd=str(tmp_path), stdout=subprocess.PIPE, text=True, pass_fds=())
+                              cwd=str(tmp_path), stdout=subprocess.PIPE, text=True, close_fds=False)
     out = proc.communicate(timeout=10)[0].split("\n")
     assert out[0] == os.path.realpath(tmp_path)
     pid, pgid = (int(x) for x in out[1].split())
@@ -342,7 +343,7 @@ def test_legacy_env_switch_forces_plain_popen(force_nofork, monkeypatch):
 
 def test_popen_function_import_and_execute(monkeypatch, tmp_path):
     import importlib
-    import tools.environments.local as local
+    import terminal_backends.local as local
     real = subprocess.Popen
     calls = []
 

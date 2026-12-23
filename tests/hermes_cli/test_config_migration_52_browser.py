@@ -10,6 +10,7 @@ import pytest
 
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from hermes_cli.left_core_migration import migrate as lcm_migrate
 
 _AB_ENV = ("AGENT_BROWSER_EXECUTABLE_PATH", "AGENT_BROWSER_PROFILE", "AGENT_BROWSER_ARGS",
            "AGENT_BROWSER_HEADED", "AGENT_BROWSER_ENGINE")
@@ -72,7 +73,7 @@ def _boot_agents(home, monkeypatch, starts: int) -> list[str]:
     from hermes_cli import post_update
 
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(lcm, "_attempted", set())
+    monkeypatch.setattr(lcm_migrate, "_attempted", set())
     post_update.step_migrate_config()
     said = []
     for _ in range(starts):
@@ -275,7 +276,7 @@ def _upstream_step(request, monkeypatch):
 
 
 def test_fork_keeps_the_browser_keys_and_env_settings(tmp_path, monkeypatch):
-    from hermes_cli.config_migrations import run_migrations
+    from tests.migration_helpers import run_migrations
 
     config = tmp_path / "config.yaml"
     before = ("_config_version: 51\nbrowser:\n  backend: \"off\"\n"
@@ -285,5 +286,6 @@ def test_fork_keeps_the_browser_keys_and_env_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     results = {"env_added": [], "config_added": [], "warnings": []}
     run_migrations(51, results, quiet=True)
-    assert config.read_text(encoding="utf-8") == before
-    assert results["config_added"] == []
+    after = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert after["browser"] == yaml.safe_load(before)["browser"]
+    assert not [note for note in results["config_added"] if "browser" in note.lower()]

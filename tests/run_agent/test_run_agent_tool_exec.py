@@ -1056,55 +1056,58 @@ class TestMcpParallelToolBatch:
     def test_mcp_tools_parallel_when_server_opted_in(self):
         """MCP tools from a parallel-safe server can run concurrently."""
         from agent.tool_dispatch_helpers import _should_parallelize_tool_batch
-        from tools.mcp_tool import _mcp_tool_server_names, _parallel_safe_servers, _lock
-        with _lock:
-            _parallel_safe_servers.add("github")
-            _mcp_tool_server_names["mcp__github__list_repos"] = "github"
-            _mcp_tool_server_names["mcp__github__search_code"] = "github"
+        from tools.mcp.models import _resolve_server_key, get_runtime_store
+        store = get_runtime_store()
+        with store.lock:
+            store.parallel_safe.add(_resolve_server_key("github"))
+            store.tool_server_names["mcp__github__list_repos"] = "github"
+            store.tool_server_names["mcp__github__search_code"] = "github"
         try:
             tc1 = _mock_tool_call(name="mcp__github__list_repos", arguments='{"org":"openai"}', call_id="c1")
             tc2 = _mock_tool_call(name="mcp__github__search_code", arguments='{"q":"test"}', call_id="c2")
             assert _should_parallelize_tool_batch([tc1, tc2])
         finally:
-            with _lock:
-                _parallel_safe_servers.discard("github")
-                _mcp_tool_server_names.pop("mcp__github__list_repos", None)
-                _mcp_tool_server_names.pop("mcp__github__search_code", None)
+            with store.lock:
+                store.parallel_safe.discard(_resolve_server_key("github"))
+                store.tool_server_names.pop("mcp__github__list_repos", None)
+                store.tool_server_names.pop("mcp__github__search_code", None)
 
     def test_mixed_mcp_and_builtin_parallel(self):
         """MCP parallel tools mixed with built-in parallel-safe tools."""
         from run_agent import _should_parallelize_tool_batch
-        from tools.mcp_tool import _mcp_tool_server_names, _parallel_safe_servers, _lock
-        with _lock:
-            _parallel_safe_servers.add("docs")
-            _mcp_tool_server_names["mcp__docs__search"] = "docs"
+        from tools.mcp.models import _resolve_server_key, get_runtime_store
+        store = get_runtime_store()
+        with store.lock:
+            store.parallel_safe.add(_resolve_server_key("docs"))
+            store.tool_server_names["mcp__docs__search"] = "docs"
         try:
             tc1 = _mock_tool_call(name="mcp__docs__search", arguments='{"query":"api"}', call_id="c1")
             tc2 = _mock_tool_call(name="web_search", arguments='{"query":"test"}', call_id="c2")
             assert _should_parallelize_tool_batch([tc1, tc2])
         finally:
-            with _lock:
-                _parallel_safe_servers.discard("docs")
-                _mcp_tool_server_names.pop("mcp__docs__search", None)
+            with store.lock:
+                store.parallel_safe.discard(_resolve_server_key("docs"))
+                store.tool_server_names.pop("mcp__docs__search", None)
 
     def test_mixed_parallel_and_serial_mcp_servers(self):
         """One parallel MCP server + one non-parallel MCP server = sequential."""
         from run_agent import _should_parallelize_tool_batch
-        from tools.mcp_tool import _mcp_tool_server_names, _parallel_safe_servers, _lock
-        with _lock:
-            _parallel_safe_servers.add("docs")
-            # "github" is NOT in _parallel_safe_servers
-            _mcp_tool_server_names["mcp__docs__search"] = "docs"
-            _mcp_tool_server_names["mcp__github__list_repos"] = "github"
+        from tools.mcp.models import _resolve_server_key, get_runtime_store
+        store = get_runtime_store()
+        with store.lock:
+            store.parallel_safe.add(_resolve_server_key("docs"))
+            # "github" is NOT in store.parallel_safe
+            store.tool_server_names["mcp__docs__search"] = "docs"
+            store.tool_server_names["mcp__github__list_repos"] = "github"
         try:
             tc1 = _mock_tool_call(name="mcp__docs__search", arguments='{"query":"api"}', call_id="c1")
             tc2 = _mock_tool_call(name="mcp__github__list_repos", arguments='{"org":"openai"}', call_id="c2")
             assert not _should_parallelize_tool_batch([tc1, tc2])
         finally:
-            with _lock:
-                _parallel_safe_servers.discard("docs")
-                _mcp_tool_server_names.pop("mcp__docs__search", None)
-                _mcp_tool_server_names.pop("mcp__github__list_repos", None)
+            with store.lock:
+                store.parallel_safe.discard(_resolve_server_key("docs"))
+                store.tool_server_names.pop("mcp__docs__search", None)
+                store.tool_server_names.pop("mcp__github__list_repos", None)
 
 
 class TestNormalizeCodexDictArguments:

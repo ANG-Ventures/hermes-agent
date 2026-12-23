@@ -39,4 +39,9 @@ def build_backup_parser(subparsers, *, cmd_backup: Callable) -> None:
         "--census-gate", metavar="CMD",
         help="Full backup only (needs --census-out): run CMD (no shell) after the census and before the zip "
              "opens; a nonzero exit aborts with that exit status (75 = refused) and writes no archive")
+    backup_parser.add_argument(
+        "--routines-paused", action="store_true",
+        help="Every scheduled job in the archive is paused (this machine's own jobs keep running), so "
+        "the agent it is restored on never runs a routine this machine also runs. The Hermes Cloud "
+        "transfer passes it")
     backup_parser.set_defaults(func=cmd_backup)

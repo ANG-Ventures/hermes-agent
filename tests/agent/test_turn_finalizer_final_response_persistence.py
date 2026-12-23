@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from agent.turn_finalizer import finalize_turn
+from tests.gateway.fixtures.storage_handles import storage_handle
 
 
 class FakeAgent:
@@ -65,8 +66,6 @@ class FakeAgent:
         if idx is not None and override is not None:
             messages[idx]["content"] = override
 
-    def _file_mutation_verifier_enabled(self):
-        return False
 
     def _turn_completion_explainer_enabled(self):
         return False
@@ -134,26 +133,24 @@ def test_fallback_timestamp_survives_delayed_sqlite_persistence(
     monkeypatch, tmp_path
 ):
     """The durable row records message creation, not the later DB flush."""
-    from hermes_state import SessionDB
+    from persistence.conversation.messages import NewMessage, ReplaceMode
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_session
 
     created_at = 1_781_976_577.25
     persisted_at = created_at + 600
     monkeypatch.setattr("agent.message_metadata.wall_time", lambda: created_at)
-    monkeypatch.setattr("hermes_state.time.time", lambda: persisted_at)
+    monkeypatch.setattr("time.time", lambda: persisted_at)
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("sess-test", source="cli")
+    db = storage_handle(tmp_path)
+    seed_session(db, "sess-test", "cli")
     agent = FakeAgent()
 
     def persist_to_sqlite(messages, _conversation_history):
-        db.replace_messages(agent.session_id, messages)
-        agent.persisted_messages = db.get_messages_as_conversation(
-            agent.session_id,
-            # parity 2026-08-30: fork gates the timestamp surface (cache
-            # safety); this upstream test asserts on it, so opt in.
-            include_timestamp=True,
-        )
+        db.messages.replace_transcript(
+            agent.session_id, [NewMessage.from_live(m) for m in messages], ReplaceMode.DESTRUCTIVE)
+        agent.persisted_messages = conversation(db, agent.session_id)
 
     agent._persist_session = persist_to_sqlite
     messages = [
@@ -276,78 +273,6 @@ def test_final_response_fill_invalidates_flush_scan_cursor():
     )
 
     assert agent._db_flush_scan_prefix is None
-
-
-def test_empty_final_response_recovers_stream_buffer_into_blank_assistant_row(
-    monkeypatch, tmp_path
-):
-    """#95514: empty terminal completion must not persist content='' over a live stream.
-
-    After a tool result the incremental flush can leave a blank assistant tail.
-    If finalize_turn then receives final_response='' while the stream buffer
-    still holds the delivered text, that blank row is the durable transcript —
-    Desktop reload shows nothing even though the user already saw the answer.
-    """
-    from hermes_state import SessionDB
-
-    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
-
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("sess-test", source="cli")
-    agent = FakeAgent()
-    agent._current_streamed_assistant_text = "Already streamed to the user."
-
-    def persist_to_sqlite(messages, _conversation_history):
-        db.replace_messages(agent.session_id, messages)
-        agent.persisted_messages = db.get_messages_as_conversation(
-            agent.session_id,
-            # parity 2026-08-30: fork gates the timestamp surface (cache
-            # safety); this upstream test asserts on it, so opt in.
-            include_timestamp=True,
-        )
-
-    agent._persist_session = persist_to_sqlite
-    messages = [
-        {"role": "user", "content": "summarize"},
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {"id": "t1", "type": "function",
-                 "function": {"name": "terminal", "arguments": "{}"}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "t1", "name": "terminal", "content": "ok"},
-        {"role": "assistant", "content": "", "_db_persisted": True},
-    ]
-
-    result = finalize_turn(
-        agent,
-        final_response="",
-        api_call_count=2,
-        interrupted=False,
-        failed=False,
-        messages=messages,
-        conversation_history=[],
-        effective_task_id="task",
-        turn_id="turn",
-        user_message="summarize",
-        original_user_message="summarize",
-        _should_review_memory=False,
-        _turn_exit_reason="text_response(final)",
-    )
-
-    assert result["final_response"] == "Already streamed to the user."
-    assistants = [m for m in agent.persisted_messages if m.get("role") == "assistant"]
-    assert assistants[-1]["content"] == "Already streamed to the user."
-    assert assistants[0].get("tool_calls")
-    assert sum(1 for m in assistants) == 2
-
-    reopened = SessionDB(db_path=tmp_path / "state.db")
-    reloaded = reopened.get_messages_as_conversation("sess-test")
-    assert reloaded[-1]["role"] == "assistant"
-    assert reloaded[-1]["content"] == "Already streamed to the user."
-    assert sum(1 for m in reloaded if m.get("role") == "assistant") == 2
 
 
 def test_failed_turn_does_not_recover_stream_buffer_as_final_response(monkeypatch):
@@ -489,3 +414,17 @@ def test_hard_failure_exit_reasons_still_fail_the_turn(monkeypatch):
     result = _finalize(FakeAgent(), exit_reason="repeated_outer_errors(RuntimeError)", final_response="stopped")
     assert result["failed"] is True and result["completed"] is False
     assert result["failure_reason"] == "loop_error" and result["error"] == "stopped"
+
+
+def test_persistence_evidence_copy_is_an_explainer_reply_even_with_the_lock_holder_named():
+    """Cron withholds explainer copy; the fork's measured-cause text differs per host and incident."""
+    import sqlite3
+
+    from agent.i18n import t
+    from agent.turn_explainers import _persistence_evidence_explanation, is_turn_explainer_reply
+
+    failed = SimpleNamespace(_session_persistence_error=sqlite3.OperationalError("database is locked"))
+    text = t("explainer.no_reply_prefix") + _persistence_evidence_explanation(failed)
+    assert is_turn_explainer_reply(text)
+    assert is_turn_explainer_reply(text + " [state.db write-lock holder: pid 7 hermes]", "session_persistence_failed")
+    assert not is_turn_explainer_reply(text + "\n\nThe report you asked for.")

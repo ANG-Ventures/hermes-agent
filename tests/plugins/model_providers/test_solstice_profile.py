@@ -1,10 +1,13 @@
-"""A brokered OAuth row with an opaque bearer rotates on its stored expiry. (Upstream's pre-release ``solstice``
-provider is not shipped here: the fork's google-ai-ultra plugin replaced it and owns both of its names.)"""
+"""The ``solstice`` names belong to the fork's bundled google-ai-ultra, also beside the catalog ``google`` plugin
+(upstream's merge of gemini and solstice, ruling R3-3). A brokered OAuth row with an opaque bearer rotates on its
+stored expiry."""
 
 from __future__ import annotations
 
 import json
+import shutil
 import time
+from pathlib import Path
 
 import providers
 from hermes_cli import auth_oauth_pkce_plugin as pkce
@@ -72,3 +75,20 @@ def test_brokered_opaque_bearer_rotates_on_stored_expiry_and_keeps_the_refresh_t
     assert pool.try_refresh_current() is None
     pool.mark_exhausted_and_rotate(status_code=401, api_key_hint="ya29.revoked")
     assert json.loads((home / "auth.json").read_text())["credential_pool"][name][0]["last_status"] == STATUS_DEAD
+
+
+def test_installed_google_plugin_supplies_gemini_but_not_google_ai_ultra(monkeypatch, tmp_path):
+    """The catalog plugin registers ``gemini`` AND its own ``google-ai-ultra``. A home plugin normally shadows a
+    bundled one; here the bundled provider (family slots) keeps its name and aliases, the plugin adds ``gemini``."""
+    bundled = providers.get_provider_profile("google-ai-ultra")
+    official = Path(providers.__file__).resolve().parent.parent / "plugins" / "model-providers" / "_google_official"
+    home = tmp_path / "hermes"
+    shutil.copytree(official, home / "plugins" / "google", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    gemini = providers.get_provider_profile("gemini")
+    assert gemini is not None and providers.provider_source("gemini") == "user"  # the plugin did load
+    for name in ("google-ai-ultra", "google-account", "solstice", "solstice-oauth"):
+        assert providers.get_provider_profile(name) is bundled, name
+    assert type(bundled).__name__ == "GoogleAccountSlotProfile"
+    assert [p for p in providers.list_providers() if p.name == "google-ai-ultra"] == [bundled]

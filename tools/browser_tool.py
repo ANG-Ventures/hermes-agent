@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Dict, Any, Optional, Union
 from pathlib import Path
-from agent.redact import redact_cdp_url
+from agent.redaction.cdp_path import redact_cdp_url
 from hermes_constants import get_hermes_home, hermes_home_key
 from utils import env_int
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
@@ -50,7 +50,7 @@ def _build_browser_env() -> dict:
     profile's secret scope, never ``os.environ``: under multiplex that holds the LAUNCH profile's
     Browserbase/Firecrawl keys, and a served profile's browser must run on its own (or none)."""
     from agent.secret_scope import current_secret_scope, get_secret, serves_routed_profile
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
 
     from agent.proxy_bypass import add_loopback_no_proxy
 
@@ -69,10 +69,10 @@ def _build_browser_env() -> dict:
     # Headed Chromium opens on this profile's Bot Desktop when one is running (human can take it over). Pure: this
     # builder also serves the npx cache warmer, the Chromium auto-installer and the Lightpanda engine, none of which
     # may bring a screen up — the auto-start hook lives at the headed Chromium spawn sites (browser_tool_session).
-    from tools.bot_desktop.runtime import desktop_env as _bot_desktop_env, published_env as _published_screen_env
+    from bots.desktop.runtime import desktop_env as _bot_desktop_env, published_env as _published_screen_env
     env = _bot_desktop_env(env)
     if _published_screen_env():
-        from tools.bot_desktop.browser import env_for_agent
+        from browser.desktop_profile import env_for_agent
         env_for_agent(env)  # same binary + user-data-dir as the dock's Browser icon
     env = add_loopback_no_proxy(env)
     # Chrome puts its SingletonSocket under $TMPDIR; a deep scratch dir overflows the AF_UNIX
@@ -87,7 +87,7 @@ except Exception:
     check_website_access = lambda url: None  # noqa: E731 — fail-open if policy module unavailable
 
 try:
-    from tools.url_safety import (
+    from utils.url_safety import (
         _is_declared_fake_ip,
         is_safe_url as _is_safe_url,
         is_always_blocked_url as _is_always_blocked_url,
@@ -856,7 +856,7 @@ def browser_snapshot(
     # Merge supervisor state (pending dialogs + frame tree) when a CDP supervisor is
     # attached. See website/docs/developer-guide/browser-supervisor.md.
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         _supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
         if _supervisor is not None:
             _sv_snap = _supervisor.snapshot()
@@ -1090,7 +1090,7 @@ def _eval_supervisor_fast_path(effective_task_id: str, expression: str) -> Optio
     JS-side exception — NOT retried via subprocess, that would just reproduce it slower);
     None to fall through to the subprocess path."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
         if supervisor is None:
             return None

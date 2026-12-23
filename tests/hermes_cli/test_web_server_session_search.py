@@ -1,10 +1,50 @@
 import asyncio
+from dataclasses import fields as _fields
+from types import SimpleNamespace
 
 from hermes_cli import web_server
 import hermes_cli.web_routers.sessions as _rt_sessions
+from persistence.conversation.search import SearchHit
+from persistence.conversation.sessions import SessionListEntry, SessionRecord
 
 
-class _FakeSessionDB:
+def _record(**fields):
+    """A real ``SessionRecord`` with ``fields`` set and every other field unset."""
+    return SessionRecord(**{**{f.name: None for f in _fields(SessionRecord)}, **fields})
+
+
+def _entry(row):
+    """A real ``SessionListEntry`` carrying one fixture row."""
+    return SessionListEntry(
+        session=_record(session_id=row["id"], source=row.get("source"), model=row.get("model"),
+                        started_at=row.get("started_at"), title=row.get("title"),
+                        display_name=row.get("display_name"), ended_at=row.get("ended_at"),
+                        message_count=row.get("message_count"), tool_call_count=row.get("tool_call_count"),
+                        input_tokens=row.get("input_tokens"), output_tokens=row.get("output_tokens"),
+                        parent_session_id=row.get("parent_session_id"), archived=bool(row.get("archived")),
+                        end_reason=row.get("end_reason")),
+        preview=row.get("preview") or "", unread=False, last_active=row.get("last_active") or row.get("started_at"))
+
+
+def _store_of(db):
+    """The storage interface over one fake: the endpoint's verbs, each answered from the fake's rows."""
+    sessions = SimpleNamespace(
+        search_by_id=lambda text, **kw: tuple(_entry(r) for r in db.search_sessions_by_id(text, **kw)),
+        get=lambda sid: _record(**{("session_id" if k == "id" else k): v for k, v in db.get_session(sid).items()}))
+    if hasattr(db, "search_sessions_by_title"):  # the fork's title lane
+        sessions.search_by_title = lambda text, **kw: tuple(
+            _entry(r) for r in db.search_sessions_by_title(text, **kw))
+    if hasattr(db, "get_session_rich_row"):
+        sessions.summary = lambda sid: _entry(db.get_session_rich_row(sid))
+    return SimpleNamespace(
+        sessions=sessions,
+        lineage=SimpleNamespace(tip=db.get_compression_tip),
+        search=SimpleNamespace(search_messages=lambda query, **kw: tuple(
+            SearchHit(**row) for row in db.search_messages(query, **kw))),
+        close=db.close)
+
+
+class _FakeStore:
     """Fake backing the /api/sessions/search endpoint.
 
     The endpoint surfaces direct session-id matches first, then FTS message
@@ -36,7 +76,6 @@ class _FakeSessionDB:
         query,
         limit=20,
         include_archived=True,
-        source=None,
         sources=None,
         exclude_sources=None,
     ):
@@ -56,7 +95,7 @@ class _FakeSessionDB:
             row
             for row in rows
             if self._source_allowed(
-                row, source=source, sources=sources, exclude_sources=exclude_sources
+                row, sources=sources, exclude_sources=exclude_sources
             )
         ][:limit]
 
@@ -113,18 +152,20 @@ class _FakeSessionDB:
 
 
 def test_desktop_session_search_merges_id_matches_before_content_matches(monkeypatch):
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     # Search projection is mocked, but an owner must initialize the store.
-    SessionDB().close()
-    _FakeSessionDB.opened_read_only = None
-    _FakeSessionDB.requested_fields = None
-    monkeypatch.setattr("hermes_state.SessionDB", _FakeSessionDB)
+    with open_persistence(profile_scope()) as store:
+        store.ready()
+    _FakeStore.opened_read_only = None
+    _FakeStore.requested_fields = None
+    monkeypatch.setattr(_rt_sessions, "_open_session_db_for_profile",
+                        lambda profile, *, read_only: _store_of(_FakeStore(read_only=read_only)))
 
     response = asyncio.run(_rt_sessions.search_sessions(q="20260603", limit=2))
 
-    assert _FakeSessionDB.requested_fields is not None
-    assert "context" not in _FakeSessionDB.requested_fields
+    assert _FakeStore.requested_fields is not None
+    assert "context" not in _FakeStore.requested_fields
     # ID match surfaces first; the content hit on the SAME session is deduped
     # by lineage root (not double-listed); the unrelated content hit follows.
     assert response == {
@@ -159,18 +200,14 @@ def test_desktop_session_search_merges_id_matches_before_content_matches(monkeyp
             },
         ]
     }
+    assert _FakeStore.opened_read_only is True
 
 
-class _FakeTitleSessionDB:
+class _FakeTitleStore:
     """Fake proving title matches rank above content matches (and dedupe)."""
 
     opened_read_only = None
 
-    # fork-parity: upstream's _open_session_db_at_path bootstraps a missing
-    # store via SessionDB(db_path=..., read_only=False), and its search handler
-    # passes source/sources/exclude_sources (+ fields on search_messages). This
-    # fork-authored fake predates both, so it needs the permissive ctor its
-    # sibling _FakeSessionDB already has and the widened kwargs.
     def __init__(self, *args, **kwargs):
         type(self).opened_read_only = kwargs.get("read_only")
 
@@ -179,7 +216,6 @@ class _FakeTitleSessionDB:
         query,
         limit=20,
         include_archived=True,
-        source=None,
         sources=None,
         exclude_sources=None,
     ):
@@ -239,8 +275,10 @@ class _FakeTitleSessionDB:
 
 
 def test_desktop_session_search_ranks_title_matches_before_content_matches(monkeypatch):
-    _FakeTitleSessionDB.opened_read_only = None
-    monkeypatch.setattr("hermes_state.SessionDB", _FakeTitleSessionDB)
+    _FakeTitleStore.opened_read_only = None
+    monkeypatch.setattr(_rt_sessions, "_open_session_db_for_profile",
+                        lambda profile, *, read_only: _store_of(_FakeTitleStore(read_only=read_only)))
+    monkeypatch.setattr(_rt_sessions, "_session_db_path_for_profile", lambda profile: None)
 
     response = asyncio.run(_rt_sessions.search_sessions(q="portal", limit=5))
 
@@ -252,7 +290,7 @@ def test_desktop_session_search_ranks_title_matches_before_content_matches(monke
     assert results[0]["snippet"] == "first user message"
     # The duplicate content hit on titled_session did not double-list it.
     assert len(results) == 2
-    assert _FakeTitleSessionDB.opened_read_only is True
+    assert _FakeTitleStore.opened_read_only is True
 
 
 def test_desktop_session_search_stamps_the_requested_profile(monkeypatch):
@@ -262,8 +300,9 @@ def test_desktop_session_search_stamps_the_requested_profile(monkeypatch):
     monkeypatch.setattr(
         _rt_sessions,
         "_open_session_db_for_profile",
-        lambda profile, *, read_only: _FakeSessionDB(read_only=read_only),
+        lambda profile, *, read_only: _store_of(_FakeStore(read_only=read_only)),
     )
+    monkeypatch.setattr(_rt_sessions, "_session_db_path_for_profile", lambda profile: None)
 
     response = asyncio.run(
         _rt_sessions.search_sessions(q="20260603", limit=2, profile="worker")
@@ -276,7 +315,7 @@ def test_desktop_session_search_stamps_the_requested_profile(monkeypatch):
 
 
 def test_desktop_session_search_attaches_profile_to_rich_results(monkeypatch):
-    class _RichFakeSessionDB(_FakeSessionDB):
+    class _RichFakeStore(_FakeStore):
         def get_session_rich_row(self, session_id):
             return {
                 "id": session_id,
@@ -301,14 +340,15 @@ def test_desktop_session_search_attaches_profile_to_rich_results(monkeypatch):
     monkeypatch.setattr(
         _rt_sessions,
         "_open_session_db_for_profile",
-        lambda profile, *, read_only: _RichFakeSessionDB(read_only=read_only),
+        lambda profile, *, read_only: _store_of(_RichFakeStore(read_only=read_only)),
     )
+    monkeypatch.setattr(_rt_sessions, "_session_db_path_for_profile", lambda profile: None)
     response = asyncio.run(_rt_sessions.search_sessions(q="20260603", limit=1, profile="personal"))
     assert response["results"][0]["profile"] == "personal"
     assert response["results"][0]["title"] == "Custom Title"
 
 
-class _DeepLineageSessionDB(_FakeSessionDB):
+class _DeepLineageStore(_FakeStore):
     """A compression lineage deeper than the chain walk's defensive bound.
 
     Sessions s000..s178 form one in-place-compression lineage (each session's
@@ -323,7 +363,7 @@ class _DeepLineageSessionDB(_FakeSessionDB):
     MID = "s100"
 
     def search_sessions_by_id(self, query, limit=20, include_archived=True,
-                              source=None, sources=None, exclude_sources=None):
+                              sources=None, exclude_sources=None):
         return []  # pragma: no cover - content-hit path only in this test
 
     def search_sessions_by_title(self, query, limit=20, include_archived=True):
@@ -350,30 +390,79 @@ class _DeepLineageSessionDB(_FakeSessionDB):
                 "ended_at": n + 1, "started_at": n}
 
     def get_compression_tip(self, session_id):
-        # Faithful simulation of the REAL bounded forward walk in
-        # SessionDB.get_compression_chain: at most _CHAIN_CAP hops from the
+        # Faithful simulation of the REAL bounded forward walk behind
+        # ``lineage.tip``: at most _CHAIN_CAP hops from the
         # START id, so a lineage deeper than the cap truncates when the walk
         # starts far from the tip. Resolving from the MATCHED id keeps the
         # remaining distance under the cap; the raised bound lets even a
         # root-started walk terminate at the live tip (#125041).
-        from hermes_state_compression import _CHAIN_CAP
+        from persistence.sqlite.conversation._store.compression import _CHAIN_CAP
 
         idx = int(session_id[1:])
         return f"s{min(idx + _CHAIN_CAP, self.DEPTH - 1):03d}"
 
 
 def test_deep_lineage_search_resolves_tip_from_matched_id(monkeypatch):
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     # Search projection is mocked, but an owner must initialize the store.
-    SessionDB().close()
-    monkeypatch.setattr("hermes_state.SessionDB", _DeepLineageSessionDB)
+    with open_persistence(profile_scope()) as store:
+        store.ready()
+    monkeypatch.setattr(_rt_sessions, "_open_session_db_for_profile",
+                        lambda profile, *, read_only: _store_of(_DeepLineageStore()))
 
     response = asyncio.run(_rt_sessions.search_sessions(q="content", limit=2))
 
     [row] = response["results"]
     # The resume id MUST be the live tip — not a stale mid the bounded
     # root-started walk truncated to.
-    assert row["session_id"] == _DeepLineageSessionDB.TIP
+    assert row["session_id"] == _DeepLineageStore.TIP
     # Dedupe/lineage bookkeeping stays keyed by the root.
     assert row["lineage_root"] == "s000"
+
+
+def test_search_sessions_returns_empty_for_uninitialized_profile_store(monkeypatch, tmp_path):
+    """A profile that has never had a chat has no state.db yet; search returns [] instead of 503."""
+    from hermes_cli import web_server_sessions
+
+    missing_db = tmp_path / "fresh-profile" / "state.db"
+    monkeypatch.setattr(_rt_sessions, "_session_db_path_for_profile", lambda _profile: missing_db)
+    monkeypatch.setattr(web_server_sessions, "_session_db_path_for_profile", lambda _profile: missing_db)
+
+    response = asyncio.run(_rt_sessions.search_sessions(q="portal", profile=None))
+    assert response == {"results": []}
+
+
+def test_search_sessions_preserves_503_for_initialized_corrupt_or_busy_store(monkeypatch, tmp_path):
+    """A 503 against a non-empty state.db (e.g. corrupt or locked) must still propagate."""
+    import threading
+
+    import pytest
+    from fastapi import HTTPException
+
+    from hermes_cli import web_server_sessions
+
+    non_empty_db = tmp_path / "state.db"
+    non_empty_db.write_bytes(b"not-empty")
+    stat_threads: list[int] = []
+
+    def _track_db_path(_profile):
+        stat_threads.append(threading.get_ident())
+        return non_empty_db
+
+    monkeypatch.setattr(_rt_sessions, "_session_db_path_for_profile", _track_db_path)
+    monkeypatch.setattr(web_server_sessions, "_session_db_path_for_profile", _track_db_path)
+    monkeypatch.setattr(
+        _rt_sessions,
+        "_open_session_db_for_profile",
+        lambda _profile, *, read_only: (_ for _ in ()).throw(
+            HTTPException(status_code=503, detail="Session store is corrupt")
+        ),
+    )
+
+    main_thread = threading.get_ident()
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(_rt_sessions.search_sessions(q="portal", profile=None))
+
+    assert exc_info.value.status_code == 503
+    assert stat_threads and all(tid != main_thread for tid in stat_threads)

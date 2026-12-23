@@ -53,7 +53,7 @@ def _fleet(tmp_path, root_profile=False):
     _git(shared, "init", "-q")
     _git(shared, "-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
     _git(shared, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "seed")
-    with patch.object(smt, "HERMES_HOME", home), patch.object(smt, "SKILLS_DIR", local), \
+    with patch.object(smt, "HERMES_HOME", home), patch("tools.skills_tool.SKILLS_DIR", local), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[local, shared / "devops"]):
         yield root, local, shared
 

@@ -53,7 +53,7 @@ def test_additional_properties_true_opts_out_of_both():
 
 
 def test_delegate_task_is_registered_strict():
-    import tools.delegate_tool  # noqa: F401 — registers the tool
+    import tools.delegate_task_tool  # noqa: F401 — registers the tool
     from tools.registry import registry
     assert registry.get_entry("delegate_task").strict_args is True
 
@@ -61,10 +61,10 @@ def test_delegate_task_is_registered_strict():
 def test_delegate_task_legacy_single_goal_shape_is_not_rejected():
     """The schema omits goal/context/role on purpose (legacy shape); strict mode must
     still accept them — only a genuinely unknown key is rejected."""
-    import tools.delegate_tool  # noqa: F401
+    import tools.delegate_task_tool  # noqa: F401
     from tools.registry import registry
     entry = registry.get_entry("delegate_task")
-    props = set(entry.schema["parameters"]["properties"]) | set(entry.extra_accepted_args)
+    props = set(entry.schema["parameters"]["properties"]) | set(entry.compat_args)
     for k in ("goal", "context", "role", "tasks", "background", "skills"):
         assert k in props, k
     assert {"model", "provider", "allow_flagship_reason"} <= props
