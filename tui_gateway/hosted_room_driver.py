@@ -763,10 +763,11 @@ class HostedRoomRuntime:
         try:
             delay = self.poll_interval_seconds
             while not self._stop.is_set():
-                if anchor is None:
-                    anchor = self._open_wal_anchor()
                 # Clear before work so a write racing the cycle forces a follow-up pass.
                 self._wake.clear()
+                # After the clear: a stop() while the anchor opens must not lose its wake.
+                if anchor is None:
+                    anchor = self._open_wal_anchor()
                 self._idle_tick = False
                 try:
                     self._run_cycle()

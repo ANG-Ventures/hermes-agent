@@ -71,9 +71,9 @@ class TestOtherStatusesAreUnaffected:
         assert emitted[0][2]["kind"] == "lifecycle"
 
     def test_compaction_still_retags_to_compacting(self, emitted):
-        from agent.conversation_compression import COMPACTION_STATUS_MARKER
+        from agent.conversation_compression import COMPACTION_STATUS
 
-        server._status_update("sess-1", "lifecycle", f"{COMPACTION_STATUS_MARKER} now")
+        server._agent_status_update("sess-1", "lifecycle", COMPACTION_STATUS)
 
         assert emitted[0][2]["kind"] == "compacting"
 
