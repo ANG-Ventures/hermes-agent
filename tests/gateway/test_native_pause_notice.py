@@ -127,7 +127,7 @@ def test_crash_mid_turn_then_platform_message_gets_one_pause_notice_and_reset_un
         threading.Thread(target=peer.serve_forever, daemon=True).start()
     base = f'http://127.0.0.1:{model.server_port}/v1'
     cfg = {'model': {'provider': 'custom', 'default': 'local-wire-stub', 'base_url': base},
-           'gateway': {'multiplex_profiles': False},
+           'gateway': {'multiplex_profiles': False, 'chat_queue_in_process': False},  # the durable queue under test
            'platforms': {'telegram': {'enabled': True, 'extra': {
                'base_url': f'http://127.0.0.1:{bot.server_port}/bot', 'dm_policy': 'allowlist'}}},
            'auxiliary': {'title_generation': {'enabled': False}},

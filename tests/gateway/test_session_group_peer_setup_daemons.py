@@ -55,6 +55,7 @@ class _ToolModel(Model):
         self.wfile.write(encoded)
 
 
+@pytest.mark.slow_test(180, reason="boots four real gateways; the fork's boot preload adds seconds to each")
 def test_a_setup_stopped_between_its_steps_leaves_a_visible_member_that_running_it_again_seats(gateways):
     g = gateways('tool', handler=_ToolModel)
     config = json.loads((g.target / 'config.yaml').read_text())
