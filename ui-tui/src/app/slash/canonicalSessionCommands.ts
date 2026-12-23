@@ -6,14 +6,16 @@
 import type { SessionStats } from '@hermes/shared/gateway-events'
 import { JsonRpcGatewayError } from '@hermes/shared/json-rpc-channel'
 
+import { introMsg, toTranscriptMessages } from '../../domain/messages.js'
 import { CANONICAL_REASONING_EFFORTS } from '../../domain/slash.js'
 import { usageFromTick } from '../../domain/usage.js'
 import type { BillingStateResponse } from '../../gatewayTypes.js'
 import { t } from '../../i18n/runtime.js'
 import { asRpcResult } from '../../lib/rpc.js'
-import { patchUiState } from '../uiStore.js'
+import type { SessionInfo } from '../../types.js'
+import { getUiState, patchUiState } from '../uiStore.js'
 
-import { mutateCanonical, type MutationSnapshot } from './canonicalSessionControls.js'
+import { mutateCanonical, type MutationSnapshot, undoneOperations } from './canonicalSessionControls.js'
 import type { SlashRunCtx } from './types.js'
 import { planUsageLines, usageTotalsSections } from './usagePanel.js'
 
@@ -28,13 +30,6 @@ export const isUserTurn = (row: Record<string, unknown>) =>
   Number.isSafeInteger(row.row_id) &&
   !row.archived &&
   !(typeof row.content === 'string' && COMPACTION_MARKERS.some(marker => row.content!.toString().includes(marker)))
-
-/** The rewind payload for the newest user turn in the snapshot the CAS tuple came from. */
-export function lastTurnRewind(snapshot: MutationSnapshot): null | { target_message_id: number } {
-  const target = (snapshot.stored_messages ?? snapshot.messages ?? []).findLast(isUserTurn)
-
-  return target ? { target_message_id: target.row_id as number } : null
-}
 
 const TEXT_PARTS = new Set(['input_text', 'output_text', 'text'])
 
@@ -146,11 +141,117 @@ export function canonicalReasoning(payload: { scope?: string; value: string }, c
   return true
 }
 
-/** `/undo` and `/retry`: rewind to before the newest user turn; `/retry` then resubmits its text. */
-export function canonicalRewind(intent: 'retry' | 'undo', ctx: SlashRunCtx) {
+/** The `[N]` of `/undo` and `/redo` (default 1); null for anything but a positive whole number. */
+const stepCount = (arg: string) => (/^\d*$/.test(arg.trim()) ? Number(arg.trim() || 1) : 0) || null
+
+/** Repaint the transcript from the owner's rows after an /undo or /redo. Those are committed by now, so a
+ * failed read leaves the old picture and never hides their report. */
+async function repaint(sid: string, ctx: SlashRunCtx) {
+  const snapshot = asRpcResult<{ info?: SessionInfo; messages?: unknown[] }>(
+    await ctx.gateway.gw.request('session.resume', { session_id: sid }).catch(() => null)
+  )
+
+  if (!ctx.stale() && Array.isArray(snapshot?.messages)) {
+    const info = { ...getUiState().info, ...snapshot.info } as SessionInfo
+
+    ctx.transcript.setHistoryItems([introMsg(info), ...toTranscriptMessages(snapshot.messages)])
+    patchUiState({ info })
+  }
+}
+
+/** `/undo [N]` (fork): N half-turns, each one side of an exchange. The owner picks the cut. */
+export async function canonicalUndo(arg: string, ctx: SlashRunCtx) {
+  const sid = ctx.sid!
+  const count = stepCount(arg)
+
+  if (!count) {
+    return ctx.transcript.sys(t('slashCmd.core.undo.usage'))
+  }
+
+  try {
+    const mutation = await mutateCanonical(ctx.gateway.gw, sid, 'rewind', { half_turns: count }, ctx.stale)
+    const ids = (mutation?.result?.rewound_ids ?? []) as number[]
+
+    if (ids.length) {
+      await repaint(sid, ctx)
+    }
+
+    if (mutation && !ctx.stale()) {
+      ctx.transcript.sys(
+        ids.length
+          ? t(ids.length === 1 ? 'slashCmd.core.undo.undidOne' : 'slashCmd.core.undo.undidOther', String(ids.length))
+          : t('slashCmd.core.undo.nothing')
+      )
+    }
+  } catch (error) {
+    reportRewindError(error, 'undo', ctx)
+  }
+}
+
+/** `/redo [N]` (fork): put back what the last N rewinds took. One `restore` each, newest first: the owner
+ * restores nothing once a newer turn replaced an operation, and nothing older can come back past it. */
+export async function canonicalRedo(arg: string, ctx: SlashRunCtx) {
+  const sid = ctx.sid!
+  const count = stepCount(arg)
+  const operations = undoneOperations.get(sid) ?? []
+  let redone = 0
+  let restored = 0
+  let failure: unknown
+
+  if (!count) {
+    return ctx.transcript.sys(t('slashCmd.core.redo.usage'))
+  }
+
+  try {
+    while (operations.length && redone < count) {
+      const mutation = await mutateCanonical(
+        ctx.gateway.gw,
+        sid,
+        'restore',
+        { message_ids: operations.at(-1)! },
+        ctx.stale
+      )
+
+      if (!mutation) {
+        return // the view moved to another session: nothing was sent
+      }
+
+      const rows = Number(mutation.result?.restored_count ?? 0)
+
+      if (!rows) {
+        operations.length = 0
+
+        break
+      }
+
+      operations.pop()
+      redone += 1
+      restored += rows
+    }
+
+    if (redone) {
+      await repaint(sid, ctx)
+    }
+  } catch (error) {
+    failure = error // that operation stays banked; what came back before it is still reported
+  }
+
+  if (!ctx.stale() && (redone || !failure)) {
+    ctx.transcript.sys(
+      redone ? t('slashCmd.core.redo.redid', String(redone), String(restored)) : t('slashCmd.core.redo.nothing')
+    )
+  }
+
+  if (failure) {
+    reportRewindError(failure, 'redo', ctx)
+  }
+}
+
+/** `/retry`: rewind to before the newest user turn, then resubmit its text. */
+export function canonicalRetry(ctx: SlashRunCtx) {
   const sid = ctx.sid!
 
-  void mutateCanonical(ctx.gateway.gw, sid, 'rewind', intent === 'retry' ? retryTurnRewind : lastTurnRewind, ctx.stale)
+  void mutateCanonical(ctx.gateway.gw, sid, 'rewind', retryTurnRewind, ctx.stale)
     .then(mutation => {
       if (!mutation || ctx.stale()) {
         return
@@ -160,37 +261,33 @@ export function canonicalRewind(intent: 'retry' | 'undo', ctx: SlashRunCtx) {
       const removed = Number(result?.rewound_count ?? 0)
 
       if (!result || removed <= 0) {
-        return ctx.transcript.sys(t(intent === 'retry' ? 'slashCmd.core.retry.nothing' : 'slashCmd.core.undo.nothing'))
+        return ctx.transcript.sys(t('slashCmd.core.retry.nothing'))
       }
 
       ctx.transcript.setHistoryItems(prev => ctx.transcript.trimLastExchange(prev))
-
-      if (intent === 'undo') {
-        return ctx.transcript.sys(
-          t(removed === 1 ? 'slashCmd.core.undo.undidOne' : 'slashCmd.core.undo.undidOther', String(removed))
-        )
-      }
 
       // Main's /retry: the rewound user turn's own text, not whatever this view typed last.
       const text = retryText((result.target_message as undefined | { content?: unknown })?.content)
 
       return text ? ctx.transcript.send(text) : ctx.transcript.sys(t('slashCmd.core.retry.nothing'))
     })
-    .catch(error => {
-      const busy = rewindBusyText(error, intent)
+    .catch(error => reportRewindError(error, 'retry', ctx))
+}
 
-      if (!busy) {
-        return ctx.guardedErr(error)
-      }
+function reportRewindError(error: unknown, intent: 'redo' | 'retry' | 'undo', ctx: SlashRunCtx) {
+  const busy = rewindBusyText(error, intent)
 
-      if (!ctx.stale()) {
-        ctx.transcript.sys(busy)
-      }
-    })
+  if (!busy) {
+    return ctx.guardedErr(error)
+  }
+
+  if (!ctx.stale()) {
+    ctx.transcript.sys(busy)
+  }
 }
 
 /** Main's busy text for a refused rewind: wait for a running /compress, else stop the reply; null otherwise. */
-export function rewindBusyText(error: unknown, intent: 'retry' | 'rewind' | 'undo'): null | string {
+export function rewindBusyText(error: unknown, intent: 'redo' | 'retry' | 'rewind' | 'undo'): null | string {
   if (!(error instanceof JsonRpcGatewayError)) {
     return null
   }

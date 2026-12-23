@@ -297,22 +297,18 @@ def tail_preview(session_id: str, max_len: int = 240) -> Dict[str, Any]:
     }
 
 
-def undo(session_id: str, n: int) -> Dict[str, Any]:
-    db = _get_db()
-    state = get_state(session_id)
-    msgs = db.get_messages(session_id, include_inactive=False)
+def plan_undo(
+    msgs: list[dict[str, Any]], n: int
+) -> tuple[Optional[int], Optional[dict[str, Any]], bool]:
+    """Where undoing ``n`` half-turns of the active ``msgs`` cuts.
+
+    Returns ``(target_id, target_row, preserve_handoff)``; ``target_id`` is None
+    when there is nothing to undo. Shared by :func:`undo` and the gateway's
+    ``session.mutate rewind`` with ``half_turns``.
+    """
     target_id = compute_half_turn_target(msgs, n)
     if target_id is None:
-        # Genuine empty: no half-turn boundary to rewind to. Carry diagnostics
-        # so the caller's breadcrumb can record WHAT was seen (B2/RC2) — the
-        # flagship "said nothing but rows existed" case needs active-count+target.
-        return {
-            "rewound_ids": [],
-            "prefill_text": None,
-            "message": "nothing to undo",
-            "active_count": len(msgs),
-            "target_id": None,
-        }
+        return None, None, False
 
     tail = _tail_before_target(msgs, target_id)
     if (
@@ -327,6 +323,7 @@ def undo(session_id: str, n: int) -> Dict[str, Any]:
     # can archive the original row and insert the canonical hidden handoff as
     # the new head inside the same transaction (upstream carrier-rewind
     # contract; tests/tui_gateway/test_composite_carrier_rewind.py).
+    target_row = None
     preserve_handoff = False
     try:
         from agent.context_compressor import is_compaction_summary_message
@@ -339,6 +336,25 @@ def undo(session_id: str, n: int) -> Dict[str, Any]:
         )
     except Exception:  # pragma: no cover - defensive import guard
         preserve_handoff = False
+    return target_id, target_row, preserve_handoff
+
+
+def undo(session_id: str, n: int) -> Dict[str, Any]:
+    db = _get_db()
+    state = get_state(session_id)
+    msgs = db.get_messages(session_id, include_inactive=False)
+    target_id, target_row, preserve_handoff = plan_undo(msgs, n)
+    if target_id is None:
+        # Genuine empty: no half-turn boundary to rewind to. Carry diagnostics
+        # so the caller's breadcrumb can record WHAT was seen (B2/RC2) — the
+        # flagship "said nothing but rows existed" case needs active-count+target.
+        return {
+            "rewound_ids": [],
+            "prefill_text": None,
+            "message": "nothing to undo",
+            "active_count": len(msgs),
+            "target_id": None,
+        }
 
     result = db.rewind_to_message(
         session_id,

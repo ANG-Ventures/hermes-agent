@@ -7,6 +7,7 @@ from hermes_cli.gateway_client import COMPRESS_RPC_TIMEOUT, GatewayClientError
 class PreparedMutations:
     def __init__(self):
         self.pending = {}
+        self.undone = {}  # session id -> the ``rewound_ids`` of each rewind, newest last (/redo)
 
     async def apply(self, client, session_id, operation, payload, *, confirm=None):
         """The owner's answer for this prepared mutation (retained across ambiguous replies).

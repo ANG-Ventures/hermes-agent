@@ -92,3 +92,41 @@ def test_restore_refuses_queued_work(db):
 def test_restore_payload_is_closed(db, payload):
     with pytest.raises(rt.RuntimeStoreError, match='invalid_params'):
         _mutate(db, 'restore', payload)
+
+
+@pytest.mark.parametrize('count, kept, prefill', [
+    (1, ['q1', 'a1', 'q2'], 'q2'), (2, ['q1', 'a1'], None), (3, ['q1'], 'q1'), (9, [], None)])
+def test_half_turns_lets_the_owner_pick_the_cut(db, count, kept, prefill):
+    """The same cut, prefill and count as the shared core's ``undo`` on the same rows."""
+    import hermes_undo
+    before = db.get_messages('s')
+    undone = _mutate(db, 'rewind', {'half_turns': count})
+    assert (_live(db), undone['prefill_text'], undone['half_turns']) == (kept, prefill, min(count, 4))
+    assert _mutate(db, 'restore', {'message_ids': undone['rewound_ids']})['restored_count'] == 4 - len(kept)
+    assert db.get_messages('s') == before
+    hermes_undo.clear_state()
+    hermes_undo._session_db = db
+    core = hermes_undo.undo('s', count)
+    hermes_undo.clear_state()
+    hermes_undo._session_db = None
+    assert core == {key: undone[key] for key in ('rewound_ids', 'prefill_text', 'half_turns')}
+
+
+def test_half_turns_on_an_empty_transcript_removes_nothing(db):
+    _mutate(db, 'rewind', {'half_turns': 4})
+    assert _mutate(db, 'rewind', {'half_turns': 1})['rewound_count'] == 0
+
+
+def test_half_turns_keeps_a_compaction_handoff_and_prefills_the_live_ask(db):
+    carrier = f"{SUMMARY_PREFIX}\n{HISTORICAL_TASK_HEADING}\nold task\n\n{_SUMMARY_END_MARKER}\n\nREAL ASK"
+    db.append_message('s', 'user', carrier)
+    undone = _mutate(db, 'rewind', {'half_turns': 1})
+    assert undone['prefill_text'] == 'REAL ASK' and undone['rewound_count'] == 1
+    assert 'old task' in _live(db)[-1] and 'REAL ASK' not in _live(db)[-1]
+
+
+@pytest.mark.parametrize('payload', [{'half_turns': 0}, {'half_turns': True}, {'half_turns': '1'},
+                                     {'half_turns': 1, 'target_message_id': 1}])
+def test_half_turns_payload_is_closed(db, payload):
+    with pytest.raises(rt.RuntimeStoreError, match='invalid_params'):
+        _mutate(db, 'rewind', payload)

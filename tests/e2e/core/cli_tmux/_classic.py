@@ -171,7 +171,9 @@ class ClassicHome:
 
     def env(self) -> dict[str, str]:
         """Allowlisted child env: no inherited HERMES_*, provider keys, display or TMUX variables."""
-        keep = ("PATH", "LANG", "USER", "LOGNAME", "SHELL", "TMPDIR")
+        # TOKIO_WORKER_THREADS: test-gate's cap. Without it, on a 256-thread host, the first turn hung in
+        # the relay runtime's start (agent/relay_runtime.py).
+        keep = ("PATH", "LANG", "USER", "LOGNAME", "SHELL", "TMPDIR", "TOKIO_WORKER_THREADS")
         env = {k: os.environ[k] for k in keep if k in os.environ}
         env.update({
             "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "TERM": "xterm-256color", "TZ": "UTC",
