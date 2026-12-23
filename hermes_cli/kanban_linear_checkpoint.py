@@ -249,9 +249,25 @@ def _bound(conn):
     return db, list(opened)
 
 
-def _check_owner(obj, incarnation, expected_scope, file):
+def _same_file(obj, file):
+    """Is ``file`` ([st_dev, st_ino] now) the board file the witness was written for? The inode decides.
+
+    st_dev is assigned at mount: a reboot renumbers an unchanged volume (t_5f9ca23d), and statfs f_fsid is that same
+    number on macOS and on some Linux filesystems. A token stored in the file would add nothing: like the incarnation,
+    it travels with a copy. A copy put in the board's place has another inode. Where the number is equal anyway (an
+    overwrite in place, a reused number, another volume) the callers' scope, incarnation and generation checks remain.
+    """
+    return obj["file"][1] == file[1]
+
+
+def _check_owner(path, obj, incarnation, expected_scope, file):
+    """The owned witness, its st_dev rewritten when the volume was renumbered. Caller holds the witness lock.
+
+    The [st_dev, st_ino] shape stays: a process still on the old code compares both numbers.
+    """
     _require(obj is not None and obj["incarnation"] == incarnation and obj["scope"] == expected_scope
-             and obj["file"] == file, "checkpoint owner or board file does not match (missing, moved, or restored)")
+             and _same_file(obj, file), "checkpoint owner or board file does not match (missing, moved, or restored)")
+    return obj if obj["file"] == file else _changed(path, obj, obj["state"], file=file)
 
 
 def bind_writer(conn, db):
@@ -265,7 +281,7 @@ def bind_writer(conn, db):
         path = _path(db)
         with _lock(path):
             obj = read(path)
-            _check_owner(obj, incarnation, json.loads(scoped), list(opened))
+            obj = _check_owner(path, obj, incarnation, json.loads(scoped), list(opened))
             _require(obj["state"] != "retired", "checkpoint enrollment is retired")
             _mark_pending(path, obj)
         return 1
@@ -277,9 +293,17 @@ def bind_writer(conn, db):
             # SQLite refuses the statement but reports only "user-defined function raised exception". BaseException:
             # an interrupt delivered here (Ctrl-C, a test harness stop) is swallowed by SQLite the same way.
             _log.error("linear checkpoint refused a board write: %s: %s", type(exc).__name__, exc, exc_info=True)
+            conn._hermes_checkpoint_refusal = str(exc) or type(exc).__name__
             raise
 
     conn.create_function("hermes_linear_checkpoint_dirty", 2, dirty)
+
+
+def name_refusal(conn, exc):
+    """Add the reason to the generic error SQLite raises for a write this connection's witness refused."""
+    reason = getattr(conn, "_hermes_checkpoint_refusal", None)
+    if reason and str(exc) == "user-defined function raised exception":
+        exc.args = (f"{exc}: linear checkpoint refused the write: {reason}",)
 
 
 def _guard_intact(conn):
@@ -303,7 +327,7 @@ def prepare(conn, board, settings, enrollment):
         with _lock(path):
             obj = read(path)
             if (obj is not None and obj["state"] == "clean" and obj["scope"] == expected_scope
-                    and (obj["file"] != opened or obj["incarnation"] != now.enrollment_id
+                    and (not _same_file(obj, opened) or obj["incarnation"] != now.enrollment_id
                          or obj["generation"] != now.revision or not _present(conn))):
                 # A restored/replaced operational file cannot republish the
                 # old generation; once observed, cold recovery must refuse it too.
@@ -314,7 +338,7 @@ def prepare(conn, board, settings, enrollment):
                 _require(settings.get(KEY), "checkpoint is already active; unenrol before disabling it")
                 _require(tuple(conn.execute(f"SELECT incarnation, scope FROM {TABLE}").fetchone() or ()) ==
                          (now.enrollment_id, _json(expected_scope).decode()), "checkpoint scope or incarnation changed")
-                _check_owner(obj, now.enrollment_id, expected_scope, opened)
+                obj = _check_owner(path, obj, now.enrollment_id, expected_scope, opened)
                 _require(obj["state"] != "retired" and now.revision >= obj["generation"],
                          "checkpoint enrollment retired or local generation went backwards")
                 _require(obj["state"] != "clean" or now.revision == obj["generation"],
@@ -322,13 +346,13 @@ def prepare(conn, board, settings, enrollment):
                 return True
             if obj is not None and obj["state"] == "retired":
                 _require(obj["scope"] == expected_scope and obj["incarnation"] != now.enrollment_id
-                         and obj["file"] == opened and _archived_owner(conn, obj),
+                         and _same_file(obj, opened) and _archived_owner(conn, obj),
                          "checkpoint re-enrollment scope or file changed")
             if not settings.get(KEY) and (obj is None or obj["state"] == "retired"):
                 return False
             _require(settings.get(KEY), "checkpoint opt-in is required for this board file")
             if obj is not None and obj["state"] != "retired":
-                _check_owner(obj, now.enrollment_id, expected_scope, opened)
+                obj = _check_owner(path, obj, now.enrollment_id, expected_scope, opened)
                 _require(obj["state"] == "pending" and now.revision >= obj["generation"],
                          "checkpoint activation cannot adopt a clean or newer witness")
                 _mark_pending(path, obj)
@@ -426,7 +450,7 @@ def retire(conn, enrollment):
             if obj is None or obj["state"] == "retired":
                 return
             _require(obj["state"] == "pending" and obj["incarnation"] == enrollment.enrollment_id
-                     and obj["file"] == opened and obj["scope"][3] == enrollment.namespace,
+                     and _same_file(obj, opened) and obj["scope"][3] == enrollment.namespace,
                      "cannot retire an unrelated activation")
             if "previous" in obj:
                 # Restore the last committed archive pointer, not the aborted enrollment.
@@ -440,7 +464,7 @@ def retire(conn, enrollment):
         obj = read(path)
         row = conn.execute(f"SELECT scope FROM {TABLE} WHERE incarnation=?", (enrollment.enrollment_id,)).fetchone()
         _require(row is not None, "checkpoint incarnation changed")
-        _check_owner(obj, enrollment.enrollment_id, json.loads(row[0]), opened)
+        obj = _check_owner(path, obj, enrollment.enrollment_id, json.loads(row[0]), opened)
         # Retire before SQLite commits. If that commit fails, recovery
         # continues to refuse and the operator can retry unenrol.
         _changed(path, obj, "retired")
@@ -689,7 +713,7 @@ def _ready(conn, board, settings, enrollment):
     db, opened = _bound(conn)
     path, expected_scope = _path(db), scope(board, settings)
     obj = read(path)
-    _check_owner(obj, now.enrollment_id, expected_scope, opened)
+    obj = _check_owner(path, obj, now.enrollment_id, expected_scope, opened)
     _require(now.revision >= obj["generation"] and obj["state"] != "retired",
              "checkpoint enrollment retired or local generation went backwards")
     _require(not now.paused and not unconfirmed(conn, draining=True)
