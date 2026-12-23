@@ -66,7 +66,10 @@ async def _post_timeout_notice(
 
     from gateway.bot_peer_notices import automatic_notices_allowed
 
-    adapter = ctx._status_adapter
+    # Fork: resolved at SEND time. The approval wait is long enough for a reconnect to replace the
+    # adapter snapshotted at turn start, and sends through the old one are silently dropped.
+    current = getattr(ctx, "_current_status_adapter", None)
+    adapter = (current() if callable(current) else None) or ctx._status_adapter
     if not automatic_notices_allowed(getattr(ctx, "source", None)):
         return
     notice = format_approval_timed_out_notice(timeout_s)
