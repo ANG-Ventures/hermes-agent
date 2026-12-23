@@ -2953,11 +2953,14 @@
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_dedupe_keeps_a_full_output_whose_newer_copy_replays_truncated",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_persisted_corruption_marker_clears_the_stored_sidecar",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar"
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_a_replacement_that_reaches_no_row_is_logged_once",
+      "tests/tools/test_tool_result_storage.py::TestSpillover::test_a_reused_call_id_keeps_the_earlier_spill"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
-      "agent/session_persistence.py"
+      "agent/session_persistence.py",
+      "tools/tool_result_storage.py"
     ],
     "why": "A batch with one invalid call sent its results out of call order (relay 400), and steered or tool turns were stored with different bytes than were sent, so each next turn lost the prompt cache. Audit t_11272f83, id A35.",
     "lifecycle": "upstream-intended",
@@ -6754,9 +6757,16 @@
     "tests": [
       "tests/gateway/test_stop_zombie_turn_lease.py",
       "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py::test_event_loop_keeps_turning_while_the_hygiene_agent_builds",
-      "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def"
+      "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def",
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_event_loop_keeps_turning_while_an_api_run_builds_its_agent",
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_event_loop_keeps_turning_while_compress_builds_its_agent",
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_api_run_ended_during_the_build_starts_no_turn"
     ],
     "paths": [
+      "gateway/platforms/api_server_runs.py",
+      "gateway/run_shutdown.py",
+      "gateway/run_turn.py",
+      "gateway/slash_commands_session.py",
       "gateway/turn_lease.py"
     ],
     "why": "Building an agent took the global load lock on the event loop for 20-60 s and Discord dropped the connection. Audit t_11272f83, id G31.",
@@ -6765,8 +6775,7 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ],
-    "coverage_gap": "The manual /compress build (gateway/slash_commands_session.py, local closure _build_tmp_agent) has no test that drives it: calling the closure directly on the event loop stays green (lane manifest 10, 2026-12-22). ACTION: end-to-end canary."
+    ]
   },
   {
     "feature": "Terminal backend: execution identity kept out of the shared shell snapshot; output survives a high stdout fd",
@@ -7091,6 +7100,65 @@
       "hermes_cli/plugins_loader.py"
     ],
     "why": "Home Assistant leaves this repository for a plugin. The stub in the test registers tools only; the messaging adapter is not covered here.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "A hygiene or /compress agent that outlives its turn gives back only what it holds, and hygiene leaves a session alone that moved meanwhile",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_released_once_and_the_session_stays_open",
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_a_late_agent_takes_nothing_from_the_turn_that_followed",
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_cancelled_builds_leave_no_files_open",
+      "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_hygiene_leaves_a_session_that_moved_alone"
+    ],
+    "paths": [
+      "gateway/run_shutdown.py",
+      "gateway/run_turn.py",
+      "gateway/slash_commands_session.py"
+    ],
+    "why": "A late agent got a full close by session id, so the turn that followed lost its browser, its sandbox and the context engine binding; an entry that had moved to its compressed child was pointed back at the parent. hermes-agent 1244 (t_f8274214).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "Whoever rewrites a stored message also handles its api_content sidecar, so redactions, stubs, caps and recalls reach the model",
+    "tests": [
+      "tests/agent/test_tool_row_sidecar_hygiene.py::test_every_rewrite_of_a_message_handles_its_sidecar",
+      "tests/agent/test_tool_row_sidecar_hygiene.py::test_the_scan_goes_red_on_a_planted_rewrite",
+      "tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped",
+      "tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar",
+      "tests/gateway/test_api_server_responses_history_cap.py::test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar",
+      "tests/gateway/test_api_server_responses_history_cap.py::test_cap_keeps_the_path_of_a_spilled_output",
+      "tests/gateway/test_api_server_responses_history_cap.py::test_no_cap_leaves_a_wrong_spill_path",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_row_sends_no_unredacted_text",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_token_is_in_no_request_after_a_reload",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_stubbed_tool_result_sends_the_stub",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_an_ignored_row_sends_its_placeholder",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_an_externalized_raw_payload_sends_its_placeholder",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_bypass_truncation_reaches_the_wire",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_bypass_truncation_never_leaves_half_a_spill_path",
+      "tests/context_engine/test_lcm_api_content_sidecar.py::test_the_token_counter_prices_what_is_sent"
+    ],
+    "paths": [
+      "agent/conversation_compression.py",
+      "gateway/platforms/api_server_openai_routes.py",
+      "gateway/platforms/yuanbao.py",
+      "plugins/context_engine/lcm/bypass.py",
+      "plugins/context_engine/lcm/compaction.py",
+      "plugins/context_engine/lcm/engine.py",
+      "plugins/context_engine/lcm/tokens.py",
+      "tools/tool_result_storage.py"
+    ],
+    "why": "Tool rows replay the sidecar since hermes-agent 1229, so a rewrite that kept the old sidecar never reached the model: a redacted token was sent every turn. hermes-agent 1246 (t_f8274214).",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
