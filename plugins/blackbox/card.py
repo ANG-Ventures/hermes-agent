@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from agent.duet_receipt import has_derived
 from plugins.blackbox.record import TurnRecord, tools_summary, turn_output_split
 
 
@@ -204,11 +205,12 @@ def render_card(record: TurnRecord, threshold_usd: float) -> str:
     dt = datetime.fromtimestamp(record.ts_end or record.ts_start or 0, tz=_PT)
     session = _session_line(record.platform, record.chat_id, record.chat_name)
     latency = round(record.latency_s)
+    estimated = " (estimated)" if record.cost_usd is not None and has_derived(record.cost_receipts) else ""
 
     return "\n".join(
         [
             "💸 Spending Alert",
-            f"• Turn Cost: {_money(record.cost_usd)}",
+            f"• Turn Cost: {_money(record.cost_usd)}{estimated}",
             f"• Threshold: {_money(threshold_usd)}",
             f"• API Calls: {record.api_calls}",
             f"• Tool Calls: {len(record.tools)} ({tools_summary(record.tools)})",
@@ -246,6 +248,7 @@ def _record_from_row(row: dict) -> TurnRecord:
             data["tools"] = []
     elif tools is None:
         data["tools"] = []
+    data["cost_receipts"] = json.loads((row or {}).get("cost_receipts_json") or "null")
     # turn_id is the only required positional field on TurnRecord.
     data.setdefault("turn_id", str(row.get("turn_id", "")) if row else "")
     return TurnRecord(**data)

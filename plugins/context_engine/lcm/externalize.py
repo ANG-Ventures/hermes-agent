@@ -605,7 +605,7 @@ def load_externalized_payload(ref: str, *, config, hermes_home: str = "") -> Dic
     except (OSError, json.JSONDecodeError):
         return None
     summary = _externalized_summary(path, payload)
-    summary["content"] = payload.get("content", "")
+    summary["content"] = payload.get("content", "")  # sidecar-exempt: externalized payload record, not a message
     return summary
 
 

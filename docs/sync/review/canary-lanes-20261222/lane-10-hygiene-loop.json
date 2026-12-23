@@ -1,0 +1,52 @@
+[
+  {
+    "id": "NOTE",
+    "feature": "History only: docs/sync/fork-features.json is authoritative",
+    "nodeids": [],
+    "consumers": [],
+    "not_covered": [
+      "Every id of this manifest was put on its row of docs/sync/fork-features.json on 2026-12-22 (t_db9527c4). Register, move or drop a canary there, not here."
+    ]
+  },
+  {
+    "id": "HYGLOOP",
+    "feature": "The session-hygiene agent is built off the gateway event loop",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py::test_event_loop_keeps_turning_while_the_hygiene_agent_builds",
+        "existing": false
+      },
+      {
+        "id": "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_hygiene_build_agent",
+        "producer": "#976 (0883cf4a67)",
+        "removed": "asyncio.to_thread: _build_hyg_agent() called directly (main before this change)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py::test_event_loop_keeps_turning_while_the_hygiene_agent_builds"
+        ],
+        "failure": "AssertionError: the event loop stood still while the hygiene agent was built"
+      },
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_hygiene_build_agent",
+        "producer": "#976 (0883cf4a67)",
+        "removed": "the closure and asyncio.to_thread: AIAgent(...) built inline (upstream's shape)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py::test_event_loop_keeps_turning_while_the_hygiene_agent_builds",
+          "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def[run_turn.py]"
+        ],
+        "failure": "AssertionError: the event loop stood still while the hygiene agent was built; AssertionError: run_turn.py: heavy sync call(s) directly on the event loop"
+      }
+    ],
+    "not_covered": [
+      "The manual /compress build (gateway/slash_commands_session.py): no test here drives it, and calling its local _build_tmp_agent closure directly stays green."
+    ],
+    "note": "The existing source test read only run.py and slash_commands.py; this change makes it read every gateway/*.py. It sees an inline AIAgent(...) but not a direct call of a local closure, so only the canary goes red on the first shape."
+  }
+]

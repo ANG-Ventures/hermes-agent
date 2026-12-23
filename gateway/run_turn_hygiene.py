@@ -566,6 +566,10 @@ class GatewayTurnHygieneMixin:
         _hyg_new_sid = _hyg_agent.session_id
         _hyg_rotated = _hyg_new_sid != session_entry.session_id
         _hyg_in_place = bool(getattr(_hyg_agent, "_last_compaction_in_place", False))
+        # The entry left the session this agent was built for during the summary wait: an unmoved agent id
+        # is then no rotation, and adopting it would rewrite the old session and point the entry back at it.
+        if attempt.session_id and session_entry.session_id != attempt.session_id:
+            _hyg_rotated = _hyg_in_place = False
         # Anti-growth guard: refuse a compression that did not shrink the transcript (seen 427K→598K).
         _hyg_in_toks = estimate_messages_tokens_rough(history)
         _hyg_out_toks = estimate_messages_tokens_rough(_compressed)
@@ -774,7 +778,9 @@ class GatewayTurnHygieneMixin:
             _seed_hygiene_system_prompt(_a, _hyg_session_row)
             return _a
 
-        _hyg_agent = _build_hyg_agent()
+        # OFF the event loop (#976): AIAgent.__init__ waits on the process-global context-engine load lock
+        # (20-60 s measured). Upstream builds inline here; keep the off-loop build on a parity merge.
+        _hyg_agent = await self._build_agent_off_loop(_build_hyg_agent, context="session hygiene build")
         # The stamp only marks this agent as no real surface. Since #104414 Platform is not a
         # restore-identity field, so it no longer forces the next live turn to rebuild; the seed's
         # retain flag is what keeps the reduced-toolset build out of the session row (#122822).
@@ -789,17 +795,24 @@ class GatewayTurnHygieneMixin:
         continue with (compressed or original) on ``attempt.history``."""
         from gateway.run import HygieneTurnHoldExceeded
         from agent.conversation_compression import CompressionCommitFence
+        attempt.session_id = session_entry.session_id
         _hyg_agent, _hyg_session_db = await self._hmwa_hygiene_build_agent(_hyg_model, _hyg_runtime, session_entry)
         attempt.agent = _hyg_agent
         try:
+            # Never finalize on close() — that would end the live gateway session row.
+            _hyg_agent._end_session_on_close = False
+            # A late compression can advance the live entry onto its child during the build (/compress
+            # re-checks too): this agent holds the superseded session, so there is nothing to compress.
+            if session_entry.session_id != attempt.session_id:
+                logger.info("Session hygiene: session moved %s -> %s while the agent was built; skipping",
+                            attempt.session_id, session_entry.session_id)
+                return
             # Hygiene owns the session binding, so prefer in-place compaction over minting a
             # continuation child. Without a SessionDB this stays False.
             _hyg_agent.compression_in_place = True
             _bind_hyg_state = getattr(getattr(_hyg_agent, "context_compressor", None), "bind_session_state", None)
             if callable(_bind_hyg_state):
                 _bind_hyg_state(_hyg_session_db, session_entry.session_id)
-            # Never finalize on close() — that would end the live gateway session row.
-            _hyg_agent._end_session_on_close = False
             _hyg_agent._print_fn = lambda *a, **kw: None
 
             loop = asyncio.get_running_loop()

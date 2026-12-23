@@ -226,20 +226,21 @@ def test_goal_wait_barriers_mark_the_process(monkeypatch):
 
 
 def test_bot_dm_delivery_spawn_requires_completion(monkeypatch):
+    """The stand-in sits below the real ``terminal_tool`` and has the real signature. A ``**kwargs`` stand-in for
+    ``terminal_tool`` stood here, so a flag the spawn function did not accept (every bot DM refused) stayed green."""
     import json
+    from unittest.mock import create_autospec
     import tools.bot_mode_dm as bot_mode_dm
     import tools.terminal_tool as terminal_tool_module
 
-    calls = []
-
-    def fake_terminal_tool(command, **kwargs):
-        calls.append(kwargs)
-        return json.dumps({"output": "started", "session_id": "proc_dm1"})
-
-    monkeypatch.setattr(terminal_tool_module, "terminal_tool", fake_terminal_tool)
-    bot_mode_dm._spawn_delivery("true", "@peer", dm_file=None, task_id=None, agent=None)
-    assert calls and calls[0]["notify_on_complete"] is True
-    assert calls[0]["_completion_required"] is True
+    spawn = create_autospec(terminal_tool_module.spawn_background_process,
+                            return_value=json.dumps({"output": "started", "session_id": "proc_dm1"}))
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setattr(terminal_tool_module, "spawn_background_process", spawn)
+    ack = json.loads(bot_mode_dm._spawn_delivery("true", "@peer", dm_file=None, task_id=None, agent=None))
+    assert ack.get("process_id") == "proc_dm1", ack
+    assert spawn.call_args.kwargs["notify_on_complete"] is True
+    assert spawn.call_args.kwargs["completion_required"] is True
 
 
 # Prism round 2.

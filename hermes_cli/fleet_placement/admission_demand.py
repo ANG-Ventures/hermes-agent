@@ -1375,4 +1375,4 @@ def published_unified(workload: str, *, root=None, now: Optional[float] = None,
 
 def workload_of(consumer: str) -> str:
     """placement consumer -> admission workload class (the names in fleet/admission-priority.json)."""
-    return {"athena": "kanban"}.get(consumer, consumer)
+    return {"athena": "kanban", "factory": "kanban"}.get(consumer, consumer)

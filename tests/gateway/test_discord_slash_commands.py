@@ -155,6 +155,14 @@ async def test_registers_native_thread_slash_command(adapter):
     adapter._handle_thread_create_slash.assert_awaited_once_with(interaction, "Planning", "", 1440)
 
 
+def test_registration_applies_the_profiles_slash_scope(adapter):
+    adapter._slash_command_scope, adapter._slash_command_allowlist = "list", frozenset({"status"})
+    tree = adapter._client.tree
+    tree.remove_command = lambda name, **_kw: tree.commands.pop(name)
+    adapter._register_slash_commands()
+    assert set(tree.commands) == {"status"}
+
+
 @pytest.mark.asyncio
 async def test_registers_native_reasoning_descriptions_mention_max(adapter):
     adapter._run_simple_slash = AsyncMock()

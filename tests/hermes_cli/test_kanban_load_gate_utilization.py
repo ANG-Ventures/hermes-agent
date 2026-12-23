@@ -17,6 +17,8 @@ from hermes_cli import kanban_load_gate as klg
 INTERIM = {"pause_above": 64, "resume_below": 48, "cpu_busy_pause": 0.80, "cpu_spill": 0.90, "cpu_pause": 0.90,
            "cpu_spill_resume": 0.85, "spill_fraction": 1.0, "worker_cpu_cost": 1.0, "max_spawn_per_tick": 4}
 
+REAL_SAMPLE_PSI = klg.sample_psi      # the ctx fixture stubs it
+
 
 @pytest.fixture
 def ctx(monkeypatch):
@@ -114,9 +116,34 @@ def test_linux_sample_carries_psi_and_refuses_on_it(ctx, monkeypatch):
 
 def test_sample_psi_reads_proc_pressure(tmp_path):
     (tmp_path / "cpu").write_text("some avg10=3.10 avg60=2.00 avg300=1.00 total=1\n", encoding="utf-8")
-    (tmp_path / "memory").write_text("some avg10=21.50 avg60=0 avg300=0 total=1\nfull avg10=9.0 avg60=0 avg300=0 total=1\n",
+    (tmp_path / "memory").write_text("some avg10=21.50 avg60=7.25 avg300=0 total=1\nfull avg10=9.0 avg60=0 avg300=0 total=1\n",
                                      encoding="utf-8")
-    assert klg.sample_psi(str(tmp_path)) == {"psi_cpu_some10": 3.1, "psi_mem_some10": 21.5}   # io absent = unmeasured
+    assert klg.sample_psi(str(tmp_path)) == {"psi_cpu_some10": 3.1, "psi_mem_some10": 21.5,
+                                             "psi_mem_some60": 7.25}   # io absent = unmeasured
+
+
+@pytest.mark.parametrize("avg60", ["", " avg60=", " avg60=x"], ids=["absent", "empty", "garbage"])
+def test_sample_psi_without_a_readable_avg60_keeps_avg10(tmp_path, avg60):
+    (tmp_path / "memory").write_text(f"some avg10=5.00{avg60} total=1\n", encoding="utf-8")
+    assert klg.sample_psi(str(tmp_path)) == {"psi_mem_some10": 5.0}
+
+
+@pytest.mark.parametrize("avg60, refused", [(" avg60=40.00", True), (" avg60=4.00", False), ("", False)],
+                         ids=["stalled", "quiet", "not-reported"])
+def test_linux_gate_leaves_a_memory_stall_on_avg60(ctx, monkeypatch, tmp_path, avg60, refused):
+    """t_ea06b721 (Prism d33b79645937): sample_psi() dropped avg60, so the gate reopened on the first avg10 under
+    the line. No avg60 = the avg10 rule alone, as before."""
+    for res in ("cpu", "io"):
+        (tmp_path / res).write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n", encoding="utf-8")
+    (tmp_path / "memory").write_text(f"some avg10=5.00{avg60} avg300=0.00 total=1\n", encoding="utf-8")
+    psi = REAL_SAMPLE_PSI(str(tmp_path))
+    monkeypatch.setattr(klg, "sample_psi", lambda: psi)
+    monkeypatch.setattr(klg, "_os_name", lambda: "linux")
+    a, why = _gate("utilization").admit(1.0, now=1000.0, running=0, cpu_busy=0.05)
+    if refused:
+        assert a == 0 and "saturated:psi_mem_some60" in why
+    else:
+        assert (a, why) == (2, None)
 
 
 def test_slice_memory_is_a_second_memory_axis(ctx, monkeypatch):

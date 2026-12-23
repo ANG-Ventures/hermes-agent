@@ -1,4 +1,5 @@
-"""A cron run never ends on Fable (owner ruling 2026-12-22, t_b91d9547). Drives the real ``run_job``;
+"""A cron run never ends on a flagship model (owner rulings 2026-12-22: Fable t_b91d9547, Mythos and Astra
+t_3aba59ec). Drives the real ``run_job``;
 the stub agent walks the chain it was given, as the conversation loop does on a 503."""
 
 from unittest.mock import MagicMock, patch
@@ -69,19 +70,19 @@ def test_incident_2026_12_21_overloaded_opus_does_not_end_on_fable(tmp_path):
         tmp_path, {"provider": "claude-dtlr", "model": "claude-opus-5-5"}, overloaded={"claude-opus-5-5"})
     assert served == []
     assert success is False
-    assert "503" in error and "cron_fable_refused: claude-dtlr/claude-fable-5-2" in error
+    assert "503" in error and "cron_flagship_refused: claude-dtlr/claude-fable-5-2" in error
 
 
 def test_incident_2026_12_15_row_without_model_or_provider_does_not_take_the_fable_main_model(tmp_path):
     success, _error, served, alerts = _run(tmp_path, {"name": "mstr-dayplus-cron-tcc-test"})
     assert (success, served) == (True, [("claude-alr", "claude-opus-5-5")])
-    assert len(alerts) == 1 and "crons never run on Fable" in alerts[0]
+    assert len(alerts) == 1 and "crons never run on a flagship model" in alerts[0]
 
 
 def test_row_that_names_fable_falls_to_the_next_other_step(tmp_path):
     success, _error, served, alerts = _run(tmp_path, {"provider": "claude-alr", "model": "claude-fable-5-2"})
     assert (success, served) == (True, [("claude-alr", "claude-opus-5-5")])
-    assert len(alerts) == 1 and "crons never run on Fable" in alerts[0]
+    assert len(alerts) == 1 and "crons never run on a flagship model" in alerts[0]
 
 
 @pytest.mark.parametrize("key", ["api_mode", "transport"])
@@ -105,7 +106,7 @@ def test_declared_fable_step_is_skipped(tmp_path):
 def test_fable_with_no_other_step_fails_by_name(tmp_path):
     success, error, served, _ = _run(tmp_path, {}, config=_FABLE_ONLY)
     assert (success, served) == (False, [])
-    assert "CronFableRefused" in error and "crons never run on Fable" in error
+    assert "CronFlagshipRefused" in error and "crons never run on a flagship model" in error
 
 
 def test_a_route_without_fable_is_untouched():
@@ -113,3 +114,36 @@ def test_a_route_without_fable_is_untouched():
     chain = [{"provider": "cpa", "model": "gpt-6.2-sol"}]
     route = admit("j", "claude-opus-5-5", chain)
     assert route.chain is chain and route.failure_note() == ""
+
+
+_FLAGSHIPS = [("claude-dtlr", "claude-mythos-5-2"), ("claude-dtlr", "mythos"), ("cpa", "gpt-6.3-astra"),
+              ("cpa", "astra"), ("claude-dtlr", "claude-fable-5-2")]
+
+
+@pytest.mark.parametrize("provider,model", _FLAGSHIPS)
+def test_every_flagship_is_refused_as_primary_and_struck_as_fallback(tmp_path, provider, model):
+    flagship, sol = {"provider": provider, "model": model}, {"provider": "openai-codex", "model": "gpt-6.2-sol"}
+    # Primary: the run moves to the next step and says so.
+    success, _error, served, alerts = _run(tmp_path, {
+        **flagship, "allow_cross_provider_fallback": True, "fallback": [sol]})
+    assert (success, served) == (True, [("openai-codex", "gpt-6.2-sol")])
+    assert len(alerts) == 1 and "crons never run on a flagship model" in alerts[0]
+    # Primary with no other step: refused by name.
+    config = f"model: {{default: {model}, provider: {provider}}}\n"
+    success, error, served, _ = _run(tmp_path, {}, config=config)
+    assert (success, served) == (False, []) and "CronFlagshipRefused" in error
+    # Fallback step: struck, the rest of the chain kept.
+    _s, _e, served, _ = _run(tmp_path, {
+        "provider": "claude-dtlr", "model": "claude-opus-5-5", "allow_cross_provider_fallback": True,
+        "fallback": [flagship, sol]}, overloaded={"claude-opus-5-5"})
+    assert served == [("openai-codex", "gpt-6.2-sol")]
+
+
+def test_the_family_list_is_the_shared_one_and_kanban_config_cannot_narrow_it(tmp_path, monkeypatch):
+    from hermes_cli import model_policy
+    config = _FABLE_ONLY + "kanban: {banned_worker_model_substrings: [ultra-worker]}\n"
+    success, _error, served, _ = _run(tmp_path, {}, config=config)
+    assert (success, served) == (False, [])
+    monkeypatch.setattr(model_policy, "FLAGSHIP_MODEL_SUBSTRINGS", ("nextflag",))
+    success, _error, served, _ = _run(tmp_path, {}, config="model: {default: nextflag-1, provider: cpa}\n")
+    assert (success, served) == (False, [])

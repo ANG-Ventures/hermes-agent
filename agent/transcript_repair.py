@@ -178,7 +178,7 @@ def _same_as_stored(
         if serialized["content"] == encode_content_fn(
             SessionMessagesMixin._loaded_view_content(row["role"], decode_content_fn(row["content"]))
         ):
-            serialized["content"] = row["content"]
+            serialized["content"] = row["content"]  # sidecar-exempt: a compared copy, never sent
         if all(row[column] == serialized[column] for column in _REPLAY_COLUMNS):
             return True
     return False
@@ -314,6 +314,8 @@ def _rewrite_row(
 
     # Owned columns only: same-process metadata writes (a reaction, a backfill) stay as committed.
     assignments = ", ".join(f"{column} = ?" for column in _OWNED_COLUMNS)
+    if target_row["role"] == "tool" and target_row["content"] != serialized["content"]:
+        assignments += ", api_content = NULL"  # replay would send the old bytes instead of the rewrite
     conn.execute(
         f"UPDATE messages SET {assignments} WHERE id = ? AND session_id = ?",
         [*(serialized[column] for column in _OWNED_COLUMNS), int(target_row["id"]), session_id],
@@ -418,7 +420,7 @@ def sync_flushed_message_markers(batch_msgs: list[dict[str, Any]], batch_rows: l
                 if canonical.get(key) is not None and written.get(key) is None:
                     written[key] = canonical[key]
         elif isinstance(canonical, dict) and canonical.get(_CONTENT_ONLY):
-            written["content"] = canonical["content"]
+            written["content"] = canonical["content"]  # sidecar-exempt: assistant rows only (_CONTENT_ONLY)
         elif isinstance(canonical, dict):
             for key in _SYNC_FIELDS:
                 if key in canonical and canonical[key] is not None:

@@ -11,6 +11,8 @@ from typing import Any, Dict, List
 
 from agent.prompt_cache_boundary import find_stable_prefix
 
+# sidecar-exempt-module: cache markers on request copies, the sidecar was substituted before
+
 
 @dataclass(frozen=True)
 class PromptCachePlan:

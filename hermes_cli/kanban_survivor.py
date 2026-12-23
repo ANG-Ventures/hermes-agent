@@ -4045,12 +4045,22 @@ exec(_STRANDED_SRC)
 # all residue (R/F == _RESIDUE_DIRS/_RESIDUE_FILES, untracked or ignored, no hidden-edit flag) is clean.
 # HEAD durability (t_3af8cae9, t_f47e4e3f): the clone must have no alternates, grafts, refs/replace, shallow file
 # or partial-clone setting, and EVERY remote's effective url must be GitHub (G; never shallow, cannot borrow this
-# clone's objects), else held unsupported:<shape> before either answer. Then HEAD is durable when it is an
-# advertised tip, or an ancestor of one: first the advertised heads already in this clone (no fetch), then the
-# remote's HEAD, then the remaining heads (hermes-home advertises ~1,200; fetching them all cost 6 s of 12).
+# clone's objects), else held unsupported:<shape> before either answer. Then T, the tips of HEAD (every worktree's)
+# and of every ref but refs/remotes (branches, tags, stash), is durable when each tip is advertised NOW or an
+# ancestor of an advertised head on some remote (t_343105f1: a tracking ref outlives its deleted remote branch,
+# so stranded() alone read such a side branch as pushed). A commit only the reflog names may go. Order: the
+# advertised heads already in this clone (no fetch), then the remote's HEAD, then the remaining heads
+# (hermes-home advertises ~1,200; fetching them all cost 6 s of 12).
 # Refuse, don't model: those shapes change what rev-list calls an ancestor (Prism 4ad6b4e63f59, 051b2f1f71e3).
 # A refs/replace ref holds even at an exact tip: its target may live only here (Prism b6d2f9d152e3).
-_REMOTE_PROOF = r'''import os,sys,subprocess,shutil,fnmatch,re
+# Also held (t_343105f1): any submodule; a checkout whose linked worktree still exists; before the delete, a process
+# whose cwd is in the tree (/proc, else lsof; one another account owns is not visible; no cwd read at all = held).
+# Also held (t_e115e535): a rebase, am or autostash merge in progress (no ref names its autostash); a core.worktree
+# that points elsewhere (status then never looks at this tree); a ref to a blob or tree (N: rev-list skips it) that no
+# remote advertises; and, before the delete, a lender: a clone up to 3 levels below the boards' common root or
+# /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen). The
+# caller passes its board's root as argv[2]: a workspace can be nested, so the path alone does not say where that is.
+_REMOTE_PROOF = r'''import ast,os,sys,subprocess,shutil,fnmatch,re
 os.environ['GIT_NO_REPLACE_OBJECTS']='1'
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
 from pathlib import Path
@@ -4064,17 +4074,20 @@ def git(repo,*args,i=None):
  r=subprocess.run(['git','-C',str(repo),*args],capture_output=True,timeout=12,input=(i or '').encode())
  if r.returncode:raise E('git proof failed')
  return r.stdout.decode('utf-8','surrogateescape')
-'''+_STRANDED_SRC+r'''def durable(d,sha):
+'''+_STRANDED_SRC+r'''def durable(d):
  e=lambda x:(d/git(d,'rev-parse','--git-path',x).strip()).exists()
  for k,t in('alternates',e('objects/info/alternates')),('grafts',e('info/grafts')),('shallow',e('shallow')),('partial_clone',re.search(r'partialclone=.|\.promisor=(true|yes|on|1)$',git(d,'config','-l').lower(),re.M)):
   if t:raise E('unsupported:'+k)
  n=git(d,'remote').split();w=''
  for r in n:
   if not git(d,'ls-remote','--get-url',r).startswith(G):raise E('unsupported:remote_not_github')
+ T=set(git(d,'rev-list','--no-walk','--exclude=refs/remotes/*','--all').split());K=set()
+ N={x[2]for x in(l.split(' ',3)for l in git(d,'for-each-ref','--format=%(objecttype) %(*objecttype) %(objectname) %(refname)').split('\n')if l)if'commit'not in x[:2]and not x[3].startswith('refs/remotes/')}
  for r in n:
   try:
    a=[l.split('\t')for l in git(d,'ls-remote',r).splitlines()]
-   if any(s==sha for s,_ in a):return 1
+   K|=T&{s for s,_ in a};N-={s for s,_ in a}
+   if not N and T<=K:return 1
    m=[s for s,x in a if x.startswith('refs/heads/')]
    k={l.split()[0]for l in git(d,'cat-file','--batch-check',i=''.join(s+'\n'for s in m)).splitlines()if l.split()[1:2]==['commit']}
    c=0
@@ -4082,8 +4095,8 @@ def git(repo,*args,i=None):
     t=sorted(set(t)-k)
     if t:git(d,'fetch','-q','--no-tags','--no-write-fetch-head',r,*t);k|=set(t)
     elif c:continue
-    c=1
-    if k and git(d,'rev-list','--count','--stdin',i=sha+'\n'+''.join('^'+s+'\n'for s in k))=='0\n':return 1
+    c=1;K|=k
+    if K and git(d,'rev-list','--count','--stdin',i=''.join(s+'\n'for s in[*T,*('^'+s for s in K)]))=='0\n'and not N:return 1
   except Exception:w=U
  if w:raise E(w)
 def res(s):
@@ -4105,6 +4118,8 @@ def prove(d):
  g=d/'.git'
  if g.is_symlink() or g.exists():
   if g.is_symlink() or g.is_file():raise E('registered worktree or redirected .git requires git worktree remove')
+  if not os.path.samefile(git(d,'rev-parse','--show-toplevel')[:-1],d):raise E('unsupported:core_worktree')
+  if any((x/y).exists()for x in(g,*g.glob('worktrees/*'))for y in('rebase-merge','rebase-apply','MERGE_AUTOSTASH')):raise E('a rebase, am or autostash merge is in progress')
   st=[r for r in git(d,'status','--porcelain=v1','-z','--untracked-files=all','--ignored','--ignore-submodules=none').split('\0') if r]
   if st and not all(r[:2] in('??','!!') and res(r[3:]) and not h(d/r[3:]) for r in st):raise E('dirty, ignored or untracked work')
   if any(r[:1]=='S' or r[:1].islower() for r in git(d,'ls-files','-v','-z').split('\0') if len(r)>2):raise E('skip-worktree or assume-unchanged files')
@@ -4112,16 +4127,54 @@ def prove(d):
   if git(d,'for-each-ref','refs/replace'):raise E('unsupported:replace_refs')
   w=stranded(git,d)
   if w:raise E(w)
-  if not durable(d,git(d,'rev-parse','HEAD').strip()):raise E('HEAD has no independently durable ref')
+  if (g/'modules').is_dir() and os.listdir(g/'modules') or re.search('^160000 ',git(d,'ls-files','-s'),re.M):raise E('unsupported:submodules')
+  for x in g.glob('worktrees/*/gitdir'):
+   try:os.lstat(x.parent/x.read_text().strip())
+   except(FileNotFoundError,NotADirectoryError):continue
+   raise E('a linked worktree still uses this checkout')
+  git(d,'rev-parse','--verify','HEAD')
+  if not durable(d):raise E('HEAD has no independently durable ref, or a branch, tag or stash has none')
   return
  for f in d.iterdir():
   if f.is_symlink() or not f.is_dir():raise E('unpreserved scratch files')
   prove(f)
+def unq(l):
+ if l[:1]!=b'"':return l
+ try:return ast.literal_eval(l.decode('latin-1')).encode('latin-1')
+ except Exception:return l.strip(b'"')
+def lent(p):
+ for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
+  for s in('*/','*/*/','*/*/*/'):
+   A=[*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')]
+   for g in w.glob(s+'.git'):
+    if not g.is_file():continue
+    try:
+     D=g.parent/os.fsdecode(g.read_bytes())[8:].rstrip('\r\n')
+     if os.path.isfile(D/'commondir'):D/=os.fsdecode((D/'commondir').read_bytes()).rstrip('\r\n')
+    except FileNotFoundError:continue
+    a=D/'objects/info/alternates'
+    if os.path.exists(a):A.append(a)
+   for a in A:
+    try:L=[os.fsdecode(unq(l))for l in a.read_bytes().split(b'\n')]
+    except FileNotFoundError:continue
+    if any((os.path.realpath(a.parents[1]/l)+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
+def busy(p):
+ c=[]
+ if os.path.isdir('/proc/self'):
+  for x in os.listdir('/proc'):
+   try:
+    if x.isdigit():c.append(os.readlink('/proc/'+x+'/cwd'))
+   except OSError:pass
+ else:c=[l[1:] for l in os.fsdecode(subprocess.run(['lsof','-w','-d','cwd','-Fn'],capture_output=True,timeout=12).stdout).splitlines() if l[:2]=='n/']
+ if not c:raise E('live process check failed')
+ if any((x+'/').startswith(str(p)+'/') for x in c):raise E('a live process works in this tree')
 try:
  prove(p)
  if sys.argv[2:]==['check']:
   print(git(p,'rev-parse','HEAD').strip() if (p/'.git').is_dir() else '')
   sys.exit(0)
+ lent(p)
+ busy(p)
  shutil.rmtree(p)
  print('removed')
 except Exception as e:
@@ -4130,7 +4183,7 @@ except Exception as e:
 
 
 def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False, remote_host=None,
-                         reclaimed=None):
+                         remote_root=None, reclaimed=None):
     """The only Kanban directory deleter: inspect the exact target, then remove.
 
     Board hard-delete may remove only empty workspace/attachment storage. Archive
@@ -4161,7 +4214,8 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
             import shlex
             from hermes_cli.kanban_worker_pool import _ssh_argv
             proc = subprocess.run(
-                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_PROOF) + ' ' + shlex.quote(str(path))),
+                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_PROOF) + ' ' + shlex.quote(str(path))
+                          + (' ' + shlex.quote(remote_root) if remote_root else '')),
                 capture_output=True, text=True, encoding="utf-8", timeout=60, stdin=subprocess.DEVNULL,
                 cwd=_ext.neutral_cwd(),
             )
@@ -4240,6 +4294,9 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
         return True
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, SurvivorUnavailable) else "survivor_unavailable: removal failed"
+        if remote_host is not None and isinstance(exc, subprocess.TimeoutExpired):
+            # Only our ssh client died: the proof runs on there and still removes a tree it proves (t_e115e535).
+            reason = "survivor_unavailable: remote removal timed out, outcome unknown: the host may still remove it"
         if conn is not None and task_id is not None:
             _hold(conn, task_id, reason)
         else:

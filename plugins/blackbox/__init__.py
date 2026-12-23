@@ -157,6 +157,7 @@ def record_api_call(
     session_key: str | None = None,
     prefix_reset: str | None = None,
     prefix_compare_across_turns: bool = True,
+    served_by_receipt: str | None = None,
 ) -> None:
     """Persist one completion attempt when Blackbox is enabled.
 
@@ -199,6 +200,7 @@ def record_api_call(
         http_status=http_status,
         relay_synthetic=relay_synthetic,
         route_id=route_id,
+        served_by_receipt=served_by_receipt,
         cache_write_5m=tier_5m,
         cache_write_1h=tier_1h,
         cache_ttl_requested=cache_ttl_requested,

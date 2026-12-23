@@ -70,12 +70,14 @@ def test_child_handles_its_own_sigterm_after_reset():
     assert res["child"] == "signal:%d" % 15, res
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 12),
-                    reason="CPython 3.12+ resets the wakeup fd after fork itself; the leak only exists < 3.12")
+# CPython 3.12+ resets the wakeup fd after fork itself; the leak only exists before that.
+_CPYTHON_LEAKS_WAKEUP_FD = sys.version_info < (3, 12)
+
+
 def test_without_registration_child_sigterm_fires_parent_handler():
-    """The mutation: no registration reproduces the 2026-11-11 gateway shutdown."""
+    """The mutation: no registration reproduces the 2026-11-11 gateway shutdown (before CPython 3.12)."""
     res = _run(install=False)
-    assert res["parent_fired"] is True, res
+    assert res["parent_fired"] is _CPYTHON_LEAKS_WAKEUP_FD, res
 
 
 _WAKEUP_HARNESS = textwrap.dedent(r"""
@@ -112,10 +114,8 @@ def test_registration_clears_wakeup_fd_in_child():
     assert _child_wakeup_exit(install=True) == 0
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 12),
-                    reason="CPython 3.12+ resets the wakeup fd after fork itself; the leak only exists < 3.12")
 def test_without_registration_child_inherits_parent_wakeup_fd():
-    assert _child_wakeup_exit(install=False) == 3
+    assert _child_wakeup_exit(install=False) == (3 if _CPYTHON_LEAKS_WAKEUP_FD else 0)
 
 
 def test_start_gateway_installs_reset_before_add_signal_handler():

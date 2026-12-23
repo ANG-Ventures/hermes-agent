@@ -43,6 +43,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 from agent.i18n import t
+from agent.turn_context import drop_stale_api_content
 from gateway.platforms.base import (
     BasePlatformAdapter, SendResult,
     cache_document_from_bytes_async, cache_image_from_bytes_async, cache_video_from_bytes_async,
@@ -538,6 +539,7 @@ class RecallGuardMiddleware(InboundMiddleware):
     def _redact(cls, adapter, store, sid: str, transcript: list, entry: dict, ok_msg: str, fail_msg: str, *ok_args) -> None:
         """Blank *entry* in place and persist *transcript* (warns, never raises)."""
         entry["content"] = cls._REDACTED
+        drop_stale_api_content(entry)  # replay sends the sidecar: the recalled text would survive in it
         try:
             store.rewrite_transcript(sid, transcript, active_only=True)
             logger.info(ok_msg, adapter.name, *ok_args)

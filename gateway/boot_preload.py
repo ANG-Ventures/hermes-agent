@@ -61,16 +61,11 @@ PRELOAD_PACKAGES: tuple[str, ...] = (
 # ``is_excluded``): ``*.__main__`` (importing one runs that package's CLI) and
 # in-tree test modules (``tests``/``test_*``/``conftest``), which are not runtime
 # code and import their siblings through pytest's sys.path.
+# Never list a module the gateway itself imports: that does not avoid its side effects, it only moves
+# them to after the adapters connect, when the checkout may have moved.  tui_gateway.server was listed
+# while every gateway imported it for the Group Chat worker, and its agent builds import
+# tui_gateway.entry (t_4e094767).  entry installs signal handlers only when imported on the main thread.
 EXCLUDED_MODULES: dict[str, str] = {
-    "tui_gateway.server": (
-        "TUI JSON-RPC backend: at import it rebinds sys.stdout to sys.stderr, installs "
-        "signal handlers and starts its idle-reaper threads"
-    ),
-    "tui_gateway.entry": (
-        "TUI process entry point: at import it sets SIGINT to SIG_IGN, installs "
-        "SIGTERM/SIGHUP/SIGPIPE handlers and imports tui_gateway.server"
-    ),
-    "tui_gateway.ws": "imports tui_gateway.server at module level (see above)",
     "plugins.memory.mem0.live_e2e_capture": (
         "ad-hoc live E2E script: inserts a worktree path into sys.path at import, "
         "which makes its flat modules importable under a second name"
@@ -281,6 +276,7 @@ async def wait_for_turns() -> bool:
 def run_boot_preload() -> None:
     """Gateway boot entry point: preload unless switched off, then check the checkout held still.
 
+    Call it off the main thread: ``tui_gateway.entry`` replaces the signal handlers when imported there.
     The commit is compared with the one ``start_gateway`` recorded on entry. If it changed, this
     process already mixes two versions; that is one ERROR line and nothing else happens.
     """

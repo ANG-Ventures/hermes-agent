@@ -6,7 +6,9 @@ stubbed (the live proof runs after a gateway restart).
 from __future__ import annotations
 
 import contextvars
+import json
 import threading
+import time
 import types
 
 import pytest
@@ -31,7 +33,9 @@ def pool(monkeypatch):
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: [_HOST])
 
-    def _admit(child_task_id, hosts):
+    rec["real_admit"] = dpp._admit
+
+    def _admit(child_task_id, hosts, cancelled=None):
         rec["admit"].append(child_task_id)
         return _HOST, f"rid-{child_task_id}"
 
@@ -52,14 +56,14 @@ def pool(monkeypatch):
 
 
 def test_not_requested_is_a_no_op(pool):
-    assert dpp.acquire("sa-1", None) == (None, None)
-    assert dpp.acquire("sa-1", object()) == (None, None)  # a MagicMock attribute on a test double
+    assert dpp.acquire("sa-1", None)[:2] == (None, None)
+    assert dpp.acquire("sa-1", object())[:2] == (None, None)  # a MagicMock attribute on a test double
     assert pool["admit"] == [] and dpp.counters() == {}
 
 
 def test_knob_off_fails_open_loudly(pool, monkeypatch):
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)
-    lease, note = dpp.acquire("sa-1", "pool")
+    lease, note, _out = dpp.acquire("sa-1", "pool")
     assert lease is None and "LOCALLY" in note and "pool_placement is off" in note
     assert dpp.counters() == {"fallback:knob_off": 1}
     assert pool["admit"] == []
@@ -76,10 +80,10 @@ def test_mode_reads_the_delegation_knob(monkeypatch):
 
 
 def test_no_lease_fails_open(pool, monkeypatch):
-    monkeypatch.setattr(dpp, "_admit", lambda cid, hosts: (None, "no lease (no_headroom)"))
-    lease, note = dpp.acquire("sa-1", "pool")
+    monkeypatch.setattr(dpp, "_admit", lambda cid, hosts, cancelled: (None, dpp.Refusal("no_capacity", "no lease (no_headroom)")))
+    lease, note, _out = dpp.acquire("sa-1", "pool")
     assert lease is None and "no_headroom" in note
-    assert dpp.counters() == {"fallback:no_lease": 1}
+    assert dpp.counters() == {"fallback:no_capacity": 1}
 
 
 def test_probe_failure_releases_the_lease_and_fails_open(pool, monkeypatch):
@@ -89,14 +93,14 @@ def test_probe_failure_releases_the_lease_and_fails_open(pool, monkeypatch):
         raise RuntimeError("ssh: connect timed out")
 
     monkeypatch.setattr(kwh, "prepare_remote_workspace", _boom)
-    lease, note = dpp.acquire("sa-1", "pool")
+    lease, note, _out = dpp.acquire("sa-1", "pool")
     assert lease is None and "probe of ace-ai failed" in note
     assert pool["release"] == ["rid-sa-1"]
     assert dpp.counters() == {"fallback:probe_failed": 1}
 
 
 def test_placed_lease_carries_the_kwlb_ssh_values(pool):
-    lease, note = dpp.acquire("sa-1", "pool")
+    lease, note, _out = dpp.acquire("sa-1", "pool")
     assert lease is not None and "ace-ai" in note and "kanbanw@192.0.2.16" in note
     assert lease.env_key == "delegate-pool:sa-1"
     v = lease.values
@@ -112,9 +116,9 @@ def test_two_leases_for_one_child_id_share_no_key(pool, monkeypatch):
     # Prism 5a85f4228eb5: the child id is lossy (_safe_id) and short, and release() deletes the workspace on a
     # scratch root other gateways share, so every lease gets its own slug.
     monkeypatch.setattr(dpp, "_lease_slug", _REAL_LEASE_SLUG)
-    a, _ = dpp.acquire("sa/1", "pool")
-    b, _ = dpp.acquire("sa_1", "pool")  # same _safe_id
-    c, _ = dpp.acquire("", "pool")
+    a, _, _out = dpp.acquire("sa/1", "pool")
+    b, _, _out = dpp.acquire("sa_1", "pool")  # same _safe_id
+    c, _, _out = dpp.acquire("", "pool")
     leases = [a, b, c]
     for attr in ("env_key", "workspace"):
         assert len({getattr(x, attr) for x in leases}) == 3, attr
@@ -130,7 +134,7 @@ def test_bound_scope_and_env_key_are_the_childs_only(pool, monkeypatch):
     from tools.terminal_tool import _resolve_container_task_id
 
     monkeypatch.setenv("TERMINAL_ENV", "local")
-    lease, _ = dpp.acquire("sa-1", "pool")
+    lease, _, _out = dpp.acquire("sa-1", "pool")
     outside = _resolve_container_task_id("sa-1")
     seen = {}
 
@@ -169,7 +173,7 @@ def test_concurrent_children_each_run_in_their_own_workspace(pool, monkeypatch, 
     ids = ["sa-0-aaaa", "sa-1-bbbb", "sa-2-cccc"]
     leases = {}
     for cid in ids:
-        lease, _ = dpp.acquire(cid, "pool")
+        lease, _, _out = dpp.acquire(cid, "pool")
         (tmp_path / f"delegate-{cid}").mkdir()
         lease.values.update(TERMINAL_ENV="local")  # same scope shape, no ssh
         record_session_cwd(lease.env_key, lease.workspace)  # what _run_single_child seeds
@@ -207,7 +211,7 @@ def test_concurrent_children_each_run_in_their_own_workspace(pool, monkeypatch, 
 def test_refusal_scope_stays_refused(pool):
     from tools.terminal_scope import (TerminalPolicyRefusal, TerminalPolicyUnavailable, reset_terminal_scope,
                                       set_terminal_scope, terminal_env)
-    lease, _ = dpp.acquire("sa-1", "pool")
+    lease, _, _out = dpp.acquire("sa-1", "pool")
     tok = set_terminal_scope(TerminalPolicyRefusal("profile config unreadable"))
     try:
         with dpp.bound(lease):
@@ -218,7 +222,7 @@ def test_refusal_scope_stays_refused(pool):
 
 
 def test_release_is_idempotent(pool):
-    lease, _ = dpp.acquire("sa-1", "pool")
+    lease, _, _out = dpp.acquire("sa-1", "pool")
     dpp.release(lease)
     dpp.release(lease)
     dpp.release(None)
@@ -285,9 +289,118 @@ def test_run_single_child_without_placement_is_unchanged(fleet_home, pool):
 def test_schema_advertises_the_field():
     import tools.delegate_tool as dt
     prop = dt.DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]["placement"]
-    assert prop["enum"] == ["pool"] and "pool_placement" in prop["description"]
+    assert prop["enum"] == ["pool", "studio"] and "pool_placement" in prop["description"]
 
 
 def test_config_default_is_off():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     assert DEFAULT_CONFIG["delegation"]["pool_placement"] == "off"
+
+
+# ── admission under a burst, the fall-back episode and the receipts (t_8c9f70c0) ──────────────────────────
+
+
+@pytest.fixture
+def burst(pool, monkeypatch):
+    """The real admission lane at 1/20 of its clock; ``run(n)`` starts n children at once."""
+    from hermes_cli.fleet_placement import alloc_client
+
+    scale = 20.0
+    monkeypatch.setattr(dpp, "_admit", pool["real_admit"])
+    for name in ("ASK_BUDGET_S", "ASK_TIMEOUT_S", "ASK_SPACING_S", "_BACKOFF_FIRST_S", "_BACKOFF_MAX_S"):
+        monkeypatch.setattr(dpp, name, getattr(dpp, name) / scale)
+    pages, asks = [], []
+    monkeypatch.setattr(dpp, "_pager", lambda verb, *args: pages.append((verb, args)))
+
+    def run(n, answer):
+        def _admit(consumer, *, job_id, ttl_s, candidates, timeout):
+            asks.append(job_id)
+            host, reason = answer(len(asks), timeout * scale, lambda s: time.sleep(s / scale))
+            return types.SimpleNamespace(host=host, reservation_id=host and f"rid-{job_id}", reason=reason)
+
+        monkeypatch.setattr(alloc_client, "admit", _admit)
+        out, gate = {}, threading.Barrier(n)
+
+        def _child(i):
+            gate.wait()
+            out[i] = dpp.acquire(f"sa-{i}", "pool")
+
+        threads = [threading.Thread(target=_child, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        return [out[i] for i in range(n)]
+
+    return types.SimpleNamespace(run=run, pages=pages, asks=asks)
+
+
+def test_burst_of_12_is_placed_by_an_allocator_that_answers_in_3_to_8_s(burst):
+    def answer(n, timeout, sleep):
+        need = 3 + (n * 7) % 6  # 3..8 s
+        sleep(min(need, timeout))
+        return ("ace-ai", "") if need <= timeout else (None, "allocd_slow")
+
+    out = burst.run(12, answer)
+    assert [o.label for _l, _n, o in out] == ["ace-ai (pool)"] * 12
+    assert [verb for verb, _ in burst.pages] == ["clear"]
+
+
+def test_dead_allocator_falls_back_after_the_budget_with_one_episode_line(burst):
+    def answer(_n, timeout, sleep):
+        sleep(timeout)
+        return None, "allocd_slow"
+
+    began = time.monotonic()
+    out = burst.run(12, answer)
+    assert time.monotonic() - began >= dpp.ASK_BUDGET_S * 0.7
+    assert all(lease is None and o.reason in ("allocd_slow", "lane_busy") for lease, _n, o in out)
+    (verb, args), = burst.pages
+    assert verb == "page" and args[1].startswith("12 delegated children fell back to ")
+    assert "allocd_slow" in args[1]
+
+
+def test_a_refused_lease_is_asked_again_under_the_same_job_id(burst):
+    out = burst.run(1, lambda n, _t, _s: ("ace-ai", "") if n == 3 else (None, "no host with headroom"))
+    assert out[0][0] is not None and len(burst.asks) == 3 and len(set(burst.asks)) == 1
+
+
+def test_an_interrupted_child_stops_waiting_and_pages_nobody(burst):
+    lease, _note, outcome = dpp.acquire("sa-1", "pool", cancelled=lambda: True)
+    assert lease is None and outcome.reason == "cancelled" and burst.asks == [] and burst.pages == []
+
+
+def test_a_fall_back_onto_the_parents_own_pool_host_is_not_a_studio_page(burst, monkeypatch):
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setenv("TERMINAL_SSH_HOST", "192.0.2.7")
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)
+    _lease, note, outcome = dpp.acquire("sa-1", "pool")
+    assert outcome.host == "192.0.2.7" and "192.0.2.7" in note and burst.pages == []
+
+
+def test_pager_command_carries_one_key_and_no_exception_text(pool, monkeypatch, tmp_path):
+    import hermes_constants
+
+    script = tmp_path / "scripts" / "lib" / "episode_pager.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import json, pathlib, sys\n"
+                      "pathlib.Path(__file__).with_name('argv').write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+                      encoding="utf-8")
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
+    monkeypatch.setattr(dpp, "_pool_hosts", lambda: (_ for _ in ()).throw(RuntimeError("secret-looking text")))
+    done = threading.Event()
+    real = dpp._run_pager
+    monkeypatch.setattr(dpp, "_run_pager", lambda argv: (real(argv), done.set()))
+    dpp.acquire("sa-1", "pool")
+    assert done.wait(30)
+    argv = json.loads(script.with_name("argv").read_text(encoding="utf-8-sig"))
+    assert argv[:6] == ["page", "--producer", "delegate-pool-placement", "--key", "studio-fallback", "--text"]
+    assert "1 delegated child fell back" in argv[6] and "no_pool" in argv[6] and "secret-looking" not in argv[6]
+
+
+def test_dispatch_labels(pool, monkeypatch):
+    monkeypatch.setattr(dpp, "_unplaced_host", lambda: "mac-studio-m3u")
+    assert dpp.dispatch_label(None) == "studio (not requested)"
+    assert dpp.dispatch_label("pool").startswith("pool (requested")
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)
+    assert dpp.dispatch_label("pool") == "studio (pool requested, fell back: knob_off)"

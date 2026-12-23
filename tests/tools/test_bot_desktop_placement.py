@@ -391,3 +391,26 @@ def test_sandbox_cdp_endpoint_is_rewritten_to_the_forwarded_local_port(monkeypat
     assert info["cdp_url"] == "ws://127.0.0.1:45004/devtools/browser/abc"
     assert info["features"] == {"local": True, "sandbox": True}
     assert host_launches == []
+
+
+def test_another_processes_sandbox_marker_does_not_break_a_local_terminals_browser(monkeypatch, isolated_home):
+    """t_3c7b0ae4: a worker on an ssh pool host left its marker in the shared profile home; the local gateway then
+    failed every browser_navigate with "LocalEnvironment cannot exec argv"."""
+    from tools import browser_tool_session as bts
+    from tools.bot_desktop import sandbox_host
+    from tools.environments.local import LocalEnvironment
+    sandbox_host._marker().parent.mkdir(parents=True)
+    sandbox_host._marker().write_text('{"display": ":21", "dir": "/tmp/hermes-bot-desktop-ace/default", '
+                                      '"profile": "default", "backend": "SSHEnvironment"}')
+    local = LocalEnvironment(cwd=str(isolated_home))
+    monkeypatch.setattr(placement, "terminal_environment", lambda *, create=True: local)
+    ran = bts.run_fenced({"features": {"local": True}}, lambda: {"success": True})
+    assert ran == {"success": True}
+    assert sandbox_host._marker().exists(), "the marker belongs to the other process's screen"
+
+    # ... nor does it hide a screen this gateway runs itself
+    monkeypatch.setattr(placement, "_terminal_backend", lambda: "local")
+    monkeypatch.setattr(runtime, "_launcher_pid", lambda: 4242)
+    runtime.state_dir().mkdir(parents=True)
+    (runtime.state_dir() / "env").write_text("DISPLAY=:20\n")
+    assert runtime.published_env() == {"DISPLAY": ":20"}

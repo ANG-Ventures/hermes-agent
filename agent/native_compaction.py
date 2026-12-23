@@ -355,7 +355,7 @@ def prune_pre_checkpoint_items(
                 else:
                     keep = False
                 if keep:
-                    retained_reversed.append({**item, "content": head})
+                    retained_reversed.append({**item, "content": head})  # sidecar-exempt: native Responses item, not a message
                 # A non-truncatable boundary (e.g. text + image) must not let
                 # an older completed ask replace the newer oversized ask.
                 user_remaining = 0

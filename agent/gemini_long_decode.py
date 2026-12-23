@@ -76,7 +76,7 @@ def merge_hop_responses(hops: list[dict[str, Any]]) -> dict[str, Any]:
     """One generateContent response whose model turn joins every hop's parts, ending as the last hop did."""
     parts = [part for hop in hops for part in ((_candidate(hop).get("content") or {}).get("parts") or [])]
     last = _candidate(hops[-1])
-    candidate = {**last, "content": {**(last.get("content") or {}), "role": "model", "parts": parts}}
+    candidate = {**last, "content": {**(last.get("content") or {}), "role": "model", "parts": parts}}  # sidecar-exempt: a Gemini response candidate, not a message
     usage = merge_hop_usage([hop.get("usageMetadata") or {} for hop in hops])
     return {**hops[-1], "candidates": [candidate], "usageMetadata": usage}
 

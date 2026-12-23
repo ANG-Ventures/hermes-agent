@@ -136,6 +136,9 @@ async def test_child_finishing_while_gateway_down_is_still_delivered(registry):
     # child. Either way the next boot only has the pid, the log and exit file.
     assert _wait(lambda: not _alive(s)), "child did not finish"
     assert _wait(lambda: os.path.exists(s.exit_path))
+    assert _wait(lambda: s.exited)
+    registry._write_checkpoint()  # any other child's exit rewrites the file before the old process is gone
+    assert s.id in _checkpoint_ids()
 
     boot, recovered = _boot()
     assert recovered == 1

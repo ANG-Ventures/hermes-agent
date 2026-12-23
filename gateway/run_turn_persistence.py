@@ -624,7 +624,7 @@ class GatewayTurnPersistenceMixin:
             # When the agent doesn't own persistence, never reconstruct the rejected bytes
             # as model-view content in the gateway's fallback transcript write.
             _user_row.setdefault("display_metadata", {})[WITHHELD_PROMPT] = _user_row["content"]
-            _user_row["content"] = OVERSIZED_USER_PROMPT
+            _user_row["content"] = OVERSIZED_USER_PROMPT  # sidecar-exempt: a user row, written here for the first time
 
         if is_context_overflow_failure:
             pass  # Skip all transcript writes — don't grow a broken session

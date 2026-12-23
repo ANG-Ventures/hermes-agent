@@ -4830,6 +4830,7 @@ class GatewayRunner(
         wait_started: float = 0.0
         cleanup_deferred: bool = False
         history: Any = None
+        session_id: Optional[str] = None  # the session the agent was built for
 
     def _thread_metadata_for_source(
         self, source, reply_to_message_id: Optional[str] = None) -> Optional[dict[str, Any]]:

@@ -37,6 +37,12 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "api_key": _STR,
     "ca_bundle": _STR,
     "mode": _STR,
+    # store switch (README "Backends"); absent = mem0
+    "backend": _STR,
+    "recall_backend": _STR,  # absent = the same as backend
+    "hindsight_host": _STR,
+    "hindsight_api_key": _STR,
+    "hindsight_bank": _STR,  # absent = the user_id
     # identity
     "user_id": _STR,
     "agent_id": _STR,
@@ -150,6 +156,7 @@ def gbrain_block(cfg: Any) -> Tuple[str, Any]:
 RETIRED = {"mem0_qmd", "qmd", "qmd_total_deadline_s"}
 CAPTURE_VALUES = {"auto", "on", "true", "1", "off", "manual", "false", "0"}
 RERANK_VALUES = {"off", "builtin"}
+BACKEND_VALUES = {"mem0", "hindsight"}
 
 
 def _truthy(v: Any) -> bool:
@@ -204,8 +211,24 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
                 require(b, block, sk)
             except MissingConfigKey as e:
                 out.append(("error", e.key, "required when the block is enabled: no default"))
+    # The same verdicts as _resolve_backend (this file imports nothing outside the stdlib).
+    backend = str(cfg.get("backend") or "mem0").strip().lower()
+    recall = str(cfg.get("recall_backend") or backend).strip().lower()
+    hs_host = str(cfg.get("hindsight_host") or "").strip()
+    bad = [(k, v) for k, v in (("backend", backend), ("recall_backend", recall)) if v not in BACKEND_VALUES]
+    for key, _ in bad:
+        out.append(("error", key, f"want one of {sorted(BACKEND_VALUES)}: the provider stays on mem0"))
+    if not bad and backend == "hindsight" and recall == "mem0":
+        out.append(("error", "recall_backend", "mem0 would never see what backend hindsight writes: "
+                                               "the provider stays on mem0"))
+    elif not bad and recall == "hindsight" and not hs_host.startswith(("http://", "https://")):
+        out.append(("error", "hindsight_host", "must be an http:// or https:// URL: the provider stays on mem0"))
+    if cfg.get("hindsight_bank") and not _truthy(cfg.get("pin_user_id", False)):
+        out.append(("error", "hindsight_bank", "ignored without pin_user_id: the bank is each sender's user_id"))
     host = str(cfg.get("host") or "").strip()
-    if host:
+    if backend == "hindsight":
+        pass  # mem0 is not contacted: its connection keys may be absent
+    elif host:
         if not host.startswith(("http://", "https://")):
             out.append(("error", "host", "must start with http:// or https://"))
         if not (str(cfg.get("admin_api_key") or "").strip() or "MEM0_ADMIN_API_KEY" in env_keys):

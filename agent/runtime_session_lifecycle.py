@@ -75,6 +75,13 @@ class RuntimeSessionLifecycleMixin:
             payload['display_metadata_patch'] = display_metadata_patch
         return self._apply('session.message_api_content', payload)['value']
 
+    def set_tool_row_api_content(self, session_id, row_id, api_content, *,
+                                 turn_lease_holder=None, turn_lease_ttl_seconds=300.0):
+        self._session(session_id)
+        return self._apply('session.tool_api_content', {
+            'row_id': row_id, 'api_content': api_content, 'turn_lease_holder': turn_lease_holder,
+            'turn_lease_ttl_seconds': turn_lease_ttl_seconds})['value']
+
     def set_user_message_content(self, session_id, row_id, content, display_metadata=None, *,
                                  display_metadata_patch=None, clear_api_content=False):
         self._session(session_id)

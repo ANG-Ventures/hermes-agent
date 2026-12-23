@@ -1,6 +1,7 @@
 """The canonical shell must run tests and propagate a failing test's status."""
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 
@@ -50,5 +51,49 @@ def test_shell_runner_keeps_the_uv_link_mode_setup_pm_chose(tmp_path):
         cwd=tmp_path, capture_output=True, text=True, timeout=180,
         env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
              "UV_LINK_MODE": "hardlink"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.platforms("posix")
+def test_precompiled_bytecode_survives_the_first_cli_launch(tmp_path):
+    # A CLI launch deletes every __pycache__ when the checkout changed since the last launch. On a
+    # fresh CI checkout that threw away the runner's precompiled bytecode, and every process the e2e
+    # job booted compiled its imports from source (t_24614666).
+    root = Path(__file__).resolve().parents[2]
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "hermes_cli").mkdir()
+    for name in ("scripts/run_tests.sh", "scripts/_activation.sh", "scripts/persist_git_alternates.sh",
+                 "hermes_cli/main_web_build.py", "hermes_cli/checkout_bytecode.py"):
+        shutil.copy(root / name, repo / name)
+    (repo / "hermes_cli/__init__.py").write_text("", encoding="utf-8")
+    # Importing the real main restores an interrupted update's files, so the runner must not import it.
+    (repo / "hermes_cli/main.py").write_text(
+        "from pathlib import Path\n"
+        "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
+        "(PROJECT_ROOT / 'main-imported').touch()\n",
+        encoding="utf-8",
+    )
+    # Stands in for the suite: the first thing it does is what a launched CLI does.
+    (repo / "scripts/run_tests_parallel.py").write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "root = Path(__file__).resolve().parents[1]\n"
+        "sys.path.insert(0, str(root))\nsys.dont_write_bytecode = True\n"
+        "compiled = lambda: sorted(p.name for p in root.glob('hermes_cli/__pycache__/*.pyc'))\n"
+        "before = compiled()\n"
+        "assert not (root / 'main-imported').exists(), 'the runner imported hermes_cli.main'\n"
+        "from hermes_cli.main_web_build import _sweep_stale_bytecode_if_checkout_changed\n"
+        "_sweep_stale_bytecode_if_checkout_changed()\n"
+        "print('BEFORE', before)\nprint('AFTER', compiled())\n"
+        "sys.exit(0 if before and compiled() == before else 3)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    result = subprocess.run(
+        ["bash", str(repo / "scripts/run_tests.sh")],
+        cwd=repo, capture_output=True, text=True, timeout=60,
+        env={**os.environ, "HERMES_PYTHON": sys.executable},
     )
     assert result.returncode == 0, result.stdout + result.stderr

@@ -223,6 +223,7 @@ def _prepend_corruption_marker(tool_msg: dict, marker: str) -> None:
         except TypeError:
             existing = str(existing)
     tool_msg["content"] = f"{marker}\n{existing}" if existing else marker
+    drop_stale_api_content(tool_msg)  # replay would send the sidecar and hide the marker
     # The tool result was rewritten in place; a stamped dict's persisted row is now stale.
     from agent.context_compressor import _DB_PERSISTED_MARKER
     tool_msg.pop(_DB_PERSISTED_MARKER, None)
@@ -442,13 +443,13 @@ def _merge_assistant_into(prev: dict, msg: dict) -> bool:
     if isinstance(prev_content, str) and isinstance(new_content, str):
         text_kept = True
         joined = "\n".join(p for p in (prev_content.strip(), new_content.strip()) if p)
-        prev["content"] = joined
+        prev["content"] = joined  # sidecar-exempt: dropped below when the text changed
         # A falsy new_content leaves ``joined`` == prev_content; that is not a rewrite.
         # "") strips to nothing and ``joined`` collapses back to ``prev_content`` unchanged -- that must NOT
         # count as a rewrite (wz-heng, #78063 review).
         content_rewritten = joined != prev_content
     elif not prev_content and new_content is not None:
-        prev["content"] = new_content
+        prev["content"] = new_content  # sidecar-exempt: dropped below when the text changed
         content_rewritten = new_content != prev_content
         text_kept = True
     # Carry reasoning_content from the later turn only if the earlier lacks it (strict thinking
@@ -811,7 +812,7 @@ def _normalize_sentinel_encoded_content(messages: list[dict]) -> None:
         content = msg.get("content")
         decoded = SessionDB._decode_content(content)
         if decoded is not content:
-            msg["content"] = decoded
+            msg["content"] = decoded  # sidecar-exempt: the same content decoded; a sidecar still holds what was sent
             # Keep any `_db_persisted` marker: re-encoding reproduces the stored scalar, and dropping
             # it makes the append-only flush re-append this user turn as a duplicate (#125331).
 
@@ -1381,7 +1382,7 @@ def drop_thinking_only_and_merge_users(
             # alternation, but is safer than raising in a hot path).
             merged.append(m)
         else:
-            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated
+            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated  # sidecar-exempt: wire copy, the sidecar was substituted before
             merges += 1
     if dropped == 0 and merges == 0:
         return messages
@@ -3047,7 +3048,7 @@ def fill_empty_non_final_wire_payload(msg: dict[str, Any], *, is_final: bool) ->
         return False
     if _msg_has_payload(msg):
         return False
-    msg["content"] = _INTERRUPTED_PLACEHOLDER
+    msg["content"] = _INTERRUPTED_PLACEHOLDER  # sidecar-exempt: wire copy, the sidecar was substituted before
     return True
 
 
@@ -3157,7 +3158,7 @@ def repair_empty_non_final_messages(messages: list[dict[str, Any]]) -> list[dict
         # Tool results are checked by their own pairing pass; empty ones are a separate concern.
         if idx != last_idx and isinstance(msg, dict) and msg.get("role") in ("assistant", "user") and not _msg_has_payload(msg):
             # Shallow-copy so stored history / prompt caching stays byte-stable.
-            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})
+            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})  # sidecar-exempt: wire copy, the sidecar was substituted before
             healed += 1
         else:
             repaired.append(msg)

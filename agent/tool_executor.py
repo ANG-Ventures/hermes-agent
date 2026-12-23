@@ -45,7 +45,6 @@ from agent.inline_tool_executors import (
 )
 from agent.fork_ext.tool_gate import pre_tool_block_from_builtin_gate
 from agent.message_metadata import stamp_data_use
-from agent.session_persistence import sync_rewritten_tool_rows
 from agent.tool_dispatch_helpers import (
     mask_cards_for_tool,
     _NEVER_PARALLEL_TOOLS,
@@ -1374,7 +1373,7 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
         bounded_parts.append(part)
     if not changed:
         return result
-    bounded = {**result, "content": bounded_parts}
+    bounded = {**result, "content": bounded_parts}  # sidecar-exempt: tool-result envelope, not a message
     summary = bounded.get("text_summary")
     # The summary is a subset of the (already spilled) part text: reuse that bounded reference instead
     # of a second persist under the same id, which would overwrite the spill file with the summary.
@@ -1392,7 +1391,8 @@ def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tool
     contents_before = [message.get("content") for message in batch]
     enforce_turn_budget(batch, env=get_active_env(effective_task_id), config=budget)
     plugin_live_notes.keep_after_turn_budget(agent, batch)
-    sync_rewritten_tool_rows(agent, batch, contents_before)
+    # The next flush stamps the sent bytes on a replaced row as its ``api_content``. Upstream rewrites the row's
+    # ``content`` here instead; that loses the full output a reload reads the interrupted-command marker from.
     record_tool_batch(agent, batch, contents_before)
     agent._apply_pending_steer_to_tool_results(messages, num_tools)
 

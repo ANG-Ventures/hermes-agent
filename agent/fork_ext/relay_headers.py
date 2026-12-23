@@ -544,6 +544,42 @@ _AUX_ROUTE_PROVIDER_RE = re.compile(
 )
 
 
+def _registry_relay_origins() -> frozenset:
+    """Origins the registry entries of every fleet pool relay face dial (affinity, error-class-v2,
+    lane relays and the credit relay): the only origins whose ``x-pool-route-id`` is a receipt."""
+    return _relay_origins_of(_POOL_AFFINITY_PROVIDERS | _POOL_CAPABILITY_PROVIDERS
+                             | _POOL_LANE_PROVIDERS | frozenset({_CREDIT_LANE}))
+
+
+def direct_pinned_face(provider, base_url) -> bool:
+    """t_0f6922db: a lane-grammar pinned face (claude-alx-N / alxf-N / dtlx-N / dslx-N / btpx-N) that
+    dials its seat's box DIRECTLY, so no relay mints a route id and the harness must (like
+    claude-[ab]px-N). Registry authority, never the name alone: the face's own registry entry must
+    name an origin, the call must dial exactly that origin, and that origin must not be any fleet
+    relay's (a relay pin keeps the relay's own id). Unknown registry entry -> False."""
+    from agent.chat_completion_helpers import _PINNED_CLAUDE_PROVIDER_RE
+
+    p = str(provider or "").strip().lower()
+    if not p or not _PINNED_CLAUDE_PROVIDER_RE.fullmatch(p):
+        return False
+    origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
+    if not origin:
+        return False
+    own = _relay_origins_of(frozenset({p}))
+    return own == frozenset({origin}) and origin not in _registry_relay_origins()
+
+
+def registry_relay_receipt(provider, origin) -> bool:
+    """t_0f6922db: True when ``origin`` (the origin the served request was SENT to) is a fleet pool
+    relay per the registry AND is the origin ``provider``'s own registry entry dials. Only then is
+    that response's ``x-pool-route-id`` this call's receipt; a same-named header from any other
+    origin (external API, forged proxy, misrouted base URL) is not."""
+    p = str(provider or "").strip().lower()
+    if not p or not isinstance(origin, str) or not origin:
+        return False
+    return origin in _registry_relay_origins() and origin in _relay_origins_of(frozenset({p}))
+
+
 def mint_harness_route_id() -> str:
     return "h" + secrets.token_hex(16)
 
@@ -558,6 +594,16 @@ def route_id_origin(route_id):
 def _provider_of(agent) -> str:
     provider = getattr(agent, "provider", "")
     return provider.strip().lower() if isinstance(provider, str) else ""
+
+
+def _direct_face_of(agent, provider) -> bool:
+    try:
+        url = getattr(agent, "base_url", None)
+        if getattr(agent, "api_mode", None) == "anthropic_messages":
+            url = getattr(agent, "_anthropic_base_url", None) or url
+        return direct_pinned_face(provider, url)
+    except Exception:
+        return False
 
 
 def stamp_correlation_headers(agent, api_kwargs):
@@ -577,7 +623,8 @@ def stamp_correlation_headers(agent, api_kwargs):
     except (TypeError, ValueError):
         return None
     route_id = None
-    if _PINNED_ROUTE_PROVIDER_RE.fullmatch(provider):
+    if _PINNED_ROUTE_PROVIDER_RE.fullmatch(provider) or (
+            provider and _direct_face_of(agent, provider)):
         route_id = mint_harness_route_id()
         eh[ROUTE_ID_HEADER] = route_id
     else:
@@ -589,6 +636,95 @@ def stamp_correlation_headers(agent, api_kwargs):
     if eh or "extra_headers" in api_kwargs:
         api_kwargs["extra_headers"] = eh
     return route_id
+
+
+# t_10506713: which fleet relays' ``x-pool-served-by`` / ``x-pool-route-id`` are RECEIPTS. Any other
+# origin may send the same header names (an external API, a forged proxy); those are not trusted.
+# ``seat``: the claude-pool relays (by name, or by the relay origin their registry entries dial): the
+# value is a canonical sub key. ``opaque``: a fleet proxy lane (usage_pricing.NOTIONAL_PROXY_PROVIDERS)
+# on its registered provider profile's own endpoint: the value is the proxy's own credential token with
+# no safe sub-key mapping, kept as a separate raw receipt. ``""``: not a receipt.
+RECEIPT_SEAT, RECEIPT_OPAQUE = "seat", "opaque"
+OPAQUE_SERVED_BY_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _profile_origin(name) -> str:
+    try:
+        from providers import get_provider_profile
+
+        url = str(getattr(get_provider_profile(name), "base_url", "") or "")
+    except Exception:
+        return ""
+    return _relay_origin(url) if url.strip() else ""
+
+
+# t_9cf2cc83: the API-credit relays (claude-pool credit_lane_relay / openai_credit_relay /
+# gemini_credit_relay, shared relay_attempts.py) answer every turn with ``x-pool-route-id`` = 32
+# lowercase hex minted per attempt (no h/c prefix: always relay-minted), and on a dispatched attempt
+# ``x-pool-served-by`` = ``<role>:<key>``. The role is fixed per relay (credit_roles.CREDIT_ROLES), so a
+# seat is valid only on ITS lane: a ``gemini-credit:`` seat on openai-elr is a wrong-role receipt, NULL.
+# ``credit``: a receipt from one of these lanes on its REGISTERED endpoint only (exact lane names, no
+# ``custom:`` or alias guessing); the value is recorded verbatim as sub_key, as claude-elr always was.
+RECEIPT_CREDIT = "credit"
+_ELR_KEY = r"[a-z0-9][a-z0-9_-]{0,63}"
+_ELR_SEAT_RES = {
+    _CREDIT_LANE: _CREDIT_SEAT_RE,
+    "openai-elr": re.compile(rf"^openai-credit:{_ELR_KEY}$"),
+    "gemini-elr": re.compile(rf"^gemini-credit:{_ELR_KEY}$"),
+}
+ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _registered_origin(name) -> str:
+    """The origin the registry names for ``name``: its provider profile, else its auth registry entry."""
+    origin = _profile_origin(name)
+    if origin:
+        return origin
+    origins = _relay_origins_of(frozenset({name}))
+    return next(iter(origins)) if len(origins) == 1 else ""
+
+
+def credit_seat_ok(provider, seat) -> bool:
+    """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
+    rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
+    return bool(rx) and isinstance(seat, str) and bool(rx.fullmatch(seat))
+
+
+def credit_receipt_trusted(provider, base_url=None) -> bool:
+    """A credit lane dialing its registered relay endpoint. openai-elr / gemini-elr need BOTH a
+    registered endpoint and a matching origin. claude-elr keeps its name-based contract only where the
+    origin cannot be checked (no base_url, or no registry entry for it here); a known mismatch is untrusted."""
+    p = str(provider or "").strip().lower()
+    if p not in _ELR_SEAT_RES:
+        return False
+    origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
+    registered = _registered_origin(p)
+    if p == _CREDIT_LANE and (not origin or not registered):
+        return True
+    return bool(origin) and origin == registered
+
+
+def receipt_relay_class(provider, base_url=None) -> str:
+    """``seat`` / ``opaque`` / ``credit`` / ``""`` for a call on ``provider`` dialing ``base_url`` (see above)."""
+    from agent.chat_completion_helpers import _PINNED_CLAUDE_PROVIDER_RE
+
+    p = str(provider or "").strip().lower()
+    if p in _ELR_SEAT_RES:
+        return RECEIPT_CREDIT if credit_receipt_trusted(p, base_url) else ""
+    # Claude lanes keep today's contract: the pool relays, their pinned faces and the
+    # lane-grammar pinned boxes (plugins/model-providers/lane-names.json).
+    if (pool_capability_lane(p) or p in _POOL_AFFINITY_PROVIDERS or p == _CREDIT_LANE
+            or _PINNED_CLAUDE_PROVIDER_RE.fullmatch(p) or fork_seat_lane(p)):
+        return RECEIPT_SEAT
+    origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
+    if origin and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS | _POOL_LANE_PROVIDERS
+                                              | frozenset({_CREDIT_LANE})):
+        return RECEIPT_SEAT
+    from agent.usage_pricing import proxy_lane
+
+    if origin and proxy_lane(p) and origin == _profile_origin(p.split(":", 1)[-1].strip()):
+        return RECEIPT_OPAQUE
+    return ""
 
 
 def route_id_of(api_kwargs):
@@ -611,7 +747,7 @@ class _AuxRoute:
     relay answer with its own ``x-pool-route-id``.
     """
 
-    __slots__ = ("route_id", "offered_to", "wire", "served_by")
+    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin")
 
     def __init__(self):
         self.route_id = mint_harness_route_id()
@@ -620,6 +756,14 @@ class _AuxRoute:
         # The pooled relay's x-pool-served-by on the served response (the sub
         # that answered), same last-response-wins rule as ``wire``.
         self.served_by = None
+        # t_0f6922db: the origin the served request was SENT to (request URL), same rule.
+        self.origin = None
+
+    def _trusted_relay(self, provider):
+        p = str(provider or "").strip().lower()
+        if p in _ELR_SEAT_RES:
+            return bool(self.origin) and self.origin == _registered_origin(p)
+        return registry_relay_receipt(p, self.origin)
 
     def id_for(self, provider):
         """The id the served route's boundary record carries, else None.
@@ -632,20 +776,29 @@ class _AuxRoute:
         than a NULL.
         """
         p = provider.strip().lower() if isinstance(provider, str) else ""
-        if not p or p not in self.offered_to or not self.wire:
+        if not p or not self.wire:
             return None
         sent, relay_id = self.wire
+        if p not in self.offered_to:
+            # t_0f6922db: a pooled relay we never offered our id to (claude-alr, 4692 aux rows
+            # lost) still minted and returned its own: take it, but only from the relay the
+            # provider's registry entry dials (registry_relay_receipt), never by name.
+            return relay_id if relay_id and self._trusted_relay(p) else None
         if relay_id:
             return relay_id
         return self.route_id if sent else None
 
-    def pool_headers(self):
+    def pool_headers(self, provider):
         """``{x-pool-served-by: <sub>}`` the served response carried, else ``{}``.
 
         Evidence only: a relay that served nothing identifiable, or a
         non-relay provider, carries no header and the aux row stays NULL.
         """
-        return {_POOL_SERVED_BY_HEADER: self.served_by} if self.served_by else {}
+        if not self.served_by or not self.origin:
+            return {}
+        if not (self._trusted_relay(provider) or direct_pinned_face(provider, self.origin)):
+            return {}
+        return {_POOL_SERVED_BY_HEADER: self.served_by}
 
 
 _AUX_ROUTE: "ContextVar[_AuxRoute | None]" = ContextVar("aux_route_id", default=None)
@@ -666,7 +819,7 @@ def aux_route_scope():
         _AUX_ROUTE.reset(token)
 
 
-def aux_route_headers(provider) -> dict:
+def aux_route_headers(provider, base_url=None) -> dict:
     """``{x-hermes-route-id: <id>}`` for an aux request to a fleet lane inside
     an :func:`aux_route_scope`, else ``{}``. Never raises.
 
@@ -680,8 +833,9 @@ def aux_route_headers(provider) -> dict:
             return {}
         route.wire = None
         route.served_by = None
+        route.origin = None
         p = provider.strip().lower() if isinstance(provider, str) else ""
-        if not _AUX_ROUTE_PROVIDER_RE.fullmatch(p):
+        if not (_AUX_ROUTE_PROVIDER_RE.fullmatch(p) or direct_pinned_face(p, base_url)):
             return {}
         route.offered_to.add(p)
         return {ROUTE_ID_HEADER: route.route_id}
@@ -708,6 +862,7 @@ def note_aux_http_response(response) -> None:
         if not (isinstance(relay_id, str) and _RELAY_ROUTE_ID_RE.fullmatch(relay_id)):
             relay_id = None
         route.wire = (sent, relay_id)
+        route.origin = _relay_origin(getattr(request, "url", None)) if request is not None else None
         route.served_by = (getattr(response, "headers", None) or {}).get(_POOL_SERVED_BY_HEADER) or None
     except Exception:
         return

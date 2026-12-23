@@ -71,6 +71,7 @@ def keep_after_turn_budget(agent: Any, batch: list[dict]) -> None:
 
 def _append(message: dict, notes: str) -> None:
     content = message.get("content")
+    message.pop("api_content", None)  # replay would send the row without the notice; the flush stamps a new one
     if isinstance(content, list):
         message["content"] = [*content, {"type": "text", "text": notes}]
     else:

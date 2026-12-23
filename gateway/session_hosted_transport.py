@@ -348,7 +348,7 @@ class HostedRoomOwnerRPC(HostedRoomAuthorityRPC):
         except RuntimeStoreError as exc:
             if exc.reason != 'response_too_large':
                 raise
-        return [{**receipt, 'role': 'assistant', 'content': receipt['text']}
+        return [{**receipt, 'role': 'assistant', 'content': receipt['text']}  # sidecar-exempt: a receipt, not a message row
                 for receipt in self.results(profile=profile, session_id=session_id, source=source)]
 
     def _deliver(self, history):

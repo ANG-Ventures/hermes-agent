@@ -738,6 +738,7 @@ def _salvage_reduce_todo_snapshot(out: list[dict[str, Any]]) -> None:
         notice_idx = content.find(_PRUNED_SKILL_RELOAD_NOTICE_HEADER) if isinstance(content, str) else -1
         if notice_idx >= 0:
             msg["content"] = content[notice_idx:]
+            drop_stale_api_content(msg)
         else:
             del out[i]
         return
@@ -764,7 +765,7 @@ def salvage_grown_transcript(
         if msg.get("role") == "tool" and index not in keep_tools:
             content = msg.get("content")
             if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS:
-                msg["content"] = _PRUNED_TOOL_PLACEHOLDER
+                msg = out[index] = _rewritten(msg, _PRUNED_TOOL_PLACEHOLDER)
         content = msg.get("content")
         if (
             isinstance(content, str)
@@ -772,6 +773,7 @@ def salvage_grown_transcript(
             and _looks_like_compaction_summary(msg, content)
         ):
             msg["content"] = elide_keeping_skill_safety_rule(content, _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
+            drop_stale_api_content(msg)
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
@@ -1485,7 +1487,7 @@ def _estimate_msg_budget_tokens(msg: dict, charge_stale_thinking: bool = True) -
     ``charge_stale_thinking=False`` skips newest-turn-only thinking keys. Accounting only; never mutates."""
     # Charge the wire substitute, not both it and the clean display content.
     sidecar = msg.get("api_content")
-    content = sidecar if isinstance(sidecar, str) and sidecar and msg.get("role") in ("user", "assistant") else msg.get("content") or ""
+    content = sidecar if isinstance(sidecar, str) and sidecar and msg.get("role") in ("user", "assistant", "tool") else msg.get("content") or ""
     text_tokens = estimate_tokens_rough(content) if isinstance(content, str) else _content_length_for_budget(content) // _CHARS_PER_TOKEN
     tokens = text_tokens + 10  # +10 for role/key overhead
     tokens += sum(estimate_tokens_rough(str(tc)) for tc in msg.get("tool_calls") or [] if isinstance(tc, dict))
@@ -3462,13 +3464,15 @@ class ContextCompressor(
         content_hashes: set = set()
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
-            content = msg.get("content") or ""
+            # Compare what replays: equal stored outputs differ on the wire when one carries a sidecar.
+            sidecar = msg.get("api_content")
+            content = sidecar if isinstance(sidecar, str) and sidecar else msg.get("content") or ""
             # Non-string/multimodal-envelope shapes can't be hashed by text.
             if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
                 continue
             h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
             if h in content_hashes:
-                result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
+                result[i] = _rewritten(msg, "[Duplicate tool output — same content as a more recent call]")
                 pruned += 1
             content_hashes.add(h)
         return pruned
@@ -3501,7 +3505,7 @@ class ContextCompressor(
             _skill = _json_dict(tool_args).get("name", "")
             if isinstance(_skill, str) and _skill.lower() in protected_skills:
                 return False
-        result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content)}
+        result[idx] = _rewritten(msg, _summarize_tool_result(tool_name, tool_args, content))
         return True
 
     def _tail_soft_ceiling(self, token_budget: int) -> int:
@@ -4968,6 +4972,7 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         def _unwrapped(new_content: Any) -> dict[str, Any]:
             unwrapped = {**message, "content": new_content}
+            drop_stale_api_content(unwrapped)
             unwrapped.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
             return unwrapped
 
@@ -6235,7 +6240,7 @@ def history_before_user_originated_turn(
     handoff, live_view = split_user_originated_turn(messages[index])
     if live_view is None:
         raise ValueError("selected row is not a user-originated turn")
-    live_view["content"] = typed_prompt_content(live_view.get("content"), messages[index])  # never the placeholder
+    live_view["content"] = typed_prompt_content(live_view.get("content"), messages[index])  # sidecar-exempt: user row, split_user_originated_turn dropped it; never the placeholder
     return [message.copy() for message in messages[:index]] + ([handoff] if handoff is not None else []), live_view
 
 

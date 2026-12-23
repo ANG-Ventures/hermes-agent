@@ -324,7 +324,7 @@ def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
     projected = project_compaction_message_for_display(message)
     if projected is None:
         projected = {k: v for k, v in message.items() if k not in _COMPACTION_INTERNAL_FIELDS}
-        projected["content"] = ""
+        projected["content"] = ""  # sidecar-exempt: display projection for the client, never replayed
         projected["display_kind"] = "hidden"
     return projected
 

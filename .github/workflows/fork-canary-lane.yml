@@ -1,29 +1,89 @@
-# Fork-feature canary lane (t_f34a6e21): every nodeid registered in docs/sync/fork-features.json must
-# COLLECT and EXECUTE on this runner. Skipped here = not covered = RED; renamed/deleted = RED ("repoint
-# or record coverage_gap"); a red canary = RED. On a parity/upstream sync PR the full lane always runs
-# and parity-pr-check also requires every fork fix/restore commit on the branch to add or update a
-# registry row naming its test. Spec + rationale: scripts/hermes_parity/canary_lane.py,
-# scripts/hermes_parity/parity_pr_check.py. Merge enforcement lives in fleet-merge (see that card).
+# Fork canary lane (t_f34a6e21, t_786d87c4): every test id in docs/sync/fork-features.json and in the lane
+# manifests (docs/sync/review/canary-lanes-*/) must COLLECT and EXECUTE on this runner. A failure, an id that
+# does not collect, or a skip that docs/sync/fork-canary-skip-allow.txt does not name is RED.
+# Rules + rationale: scripts/hermes_parity/canary_lane.py. On a parity/upstream sync PR, parity-pr-check also
+# requires every fork fix/restore commit on the branch to add or update a registry row naming its test.
+#
+# ADVISORY until the operator sets the repository variable FORK_CANARY_GATE=required: a RED lane then prints a
+# warning and its JSON record, and the check stays green. With `required` a RED lane fails the check.
 name: fork-canary-lane
 
-# path-filter-exempt: a registry `paths` glob can match any file, so the scope decision is the lane's own
-# (`canary-lane --changed-file-list`, rc 0 "not affected"), never a static paths: filter.
-# t_868e850a: public mirror load guard -- self-triggers removed (pull_request, merge_group); dispatch-only until re-enabled on a card.
+# path-filter-exempt: a registry `paths` glob can match any file, so every pull request runs the whole lane.
+# Allowlisted in .github/ci/public-workflow-allowlist.txt (t_786d87c4).
 on:
   workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main, 'sync/**', 'parity/**']
 
 permissions:
   contents: read
 
+# main keeps one run per push; a newer push to a PR or a sync branch replaces the running one.
 concurrency:
-  group: fork-canary-lane-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: fork-canary-lane-${{ github.event_name == 'pull_request' && github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id || github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  FORK_CANARY_GATE: ${{ vars.FORK_CANARY_GATE || 'advisory' }}
+  # The matrix extra builds python-olm from source, and its 2023 CMake file is refused by CMake 4 without this.
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
-  scope:
+  canary-lane:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1' }}
+    name: fork canaries (${{ matrix.lane }})
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # dir = tests/fork_canaries, one pytest process; files K/N = part K of N of the other ids, one process per
+        # file; ptb = ids that need real python-telegram-bot, in the same environment as tests.yml ptb-tests
+        lane: [dir, files 1/6, files 2/6, files 3/6, files 4/6, files 5/6, files 6/6, ptb]
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - name: Install ripgrep (prebuilt binary)
+        run: bash .github/scripts/install-ci-tool.sh ripgrep
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: ${{ matrix.lane == 'ptb' && '["all", "telegram"]' || '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "matrix", "mem0"]' }}
+          test-environment: 'true'
+          prune-python-cache: true
+      # A canary that needs one of these would skip, and a skip is RED: tesseract reads card images, pdftotext reads
+      # PDFs, setproctitle (an optional package no extra names) renames the cron runner's process.
+      # A failed install does not stop the job: the lane then names each canary that skipped.
+      - name: Install the tools the canaries need
+        if: startsWith(matrix.lane, 'files')
+        continue-on-error: true
+        run: |
+          uv pip install --python "$HERMES_PYTHON" --only-binary :all: setproctitle==1.3.7
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq --no-install-recommends tesseract-ocr poppler-utils
+      - name: run the canaries
+        env:
+          LANE: ${{ matrix.lane }}
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+        run: |
+          rc=0
+          read -r group part <<< "$LANE"
+          "$HERMES_PYTHON" -m scripts.hermes_parity canary-lane --group "$group" ${part:+--part "$part"} --jobs 4 --json canary-lane.json || rc=$?
+          { echo "### fork canaries ($LANE), gate: $FORK_CANARY_GATE, exit $rc"; echo '```json'
+            cat canary-lane.json || echo "no record: the lane did not finish"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" != 0 ] && [ "$FORK_CANARY_GATE" != required ]; then
+            echo "::warning title=fork canaries ($LANE) RED::advisory; the failed ids are in this job's log and summary"
+            exit 0
+          fi
+          exit "$rc"
+
+  scope:
+    if: ${{ github.event_name == 'pull_request' && (!github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') }}
     name: canary scope
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       parity: ${{ steps.classify.outputs.parity }}
@@ -40,71 +100,19 @@ jobs:
           echo "parity=$parity" >> "$GITHUB_OUTPUT"
           echo "parity PR: $parity"
 
-  canary-lane:
-    name: fork canary lane
-    needs: scope
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Set up locked Python and test dependencies
-        uses: ./.github/actions/setup-pm
-        with:
-          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
-          test-environment: 'true'
-          prune-python-cache: true
-      - name: every registered nodeid outside *_ptb.py collects and executes
-        env:
-          PARITY: ${{ needs.scope.outputs.parity }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          OPENROUTER_API_KEY: ""
-          OPENAI_API_KEY: ""
-          NOUS_API_KEY: ""
-        run: |
-          # a parity PR, a merge group and a manual run always run the full lane; other PRs only when affected
-          scope=(--changed-from "$BASE_SHA")
-          if [ "$PARITY" = yes ] || [ -z "$BASE_SHA" ]; then scope=(); fi
-          "$HERMES_PYTHON" -m scripts.hermes_parity canary-lane --group plain --jobs 4 "${scope[@]}"
-
-  canary-lane-ptb:
-    name: fork canary lane (real PTB)
-    needs: scope
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Set up locked Python and test dependencies
-        uses: ./.github/actions/setup-pm
-        with:
-          extras: '["all", "telegram"]'
-          test-environment: 'true'
-          prune-python-cache: true
-      - name: every registered *_ptb.py nodeid collects and executes under real python-telegram-bot
-        env:
-          PARITY: ${{ needs.scope.outputs.parity }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        run: |
-          "$HERMES_PYTHON" -c "import telegram; print('python-telegram-bot', telegram.__version__)"
-          # a parity PR, a merge group and a manual run always run the full lane; other PRs only when affected
-          scope=(--changed-from "$BASE_SHA")
-          if [ "$PARITY" = yes ] || [ -z "$BASE_SHA" ]; then scope=(); fi
-          "$HERMES_PYTHON" -m scripts.hermes_parity canary-lane --group ptb --jobs 4 "${scope[@]}"
-
   parity-pr-check:
     name: parity PR registers its repairs
     needs: scope
     if: needs.scope.outputs.parity == 'yes' && github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           fetch-depth: 0
       - name: every fork fix/restore commit on the sync branch adds or updates a registry row naming its test
+        # step level, not job level: a failed job would still show a red check while advisory
+        continue-on-error: ${{ vars.FORK_CANARY_GATE != 'required' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
