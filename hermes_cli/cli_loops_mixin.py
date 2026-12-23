@@ -232,11 +232,9 @@ class CLILoopsMixin:
         if not self.conversation_history:
             print(t("cli.session.undo_no_messages"))
             return True
-        _undo_desc = (
-            t("cli.undo.removes_last_exchange")
-            if _undo_n == 1
-            else t("cli.undo.removes_last_turns", count=_undo_n))
-        if self._confirm_destructive_slash("undo", _undo_desc, cmd_original=cmd_original) is None:
+        from hermes_cli.cli_modal_mixin import undo_confirm_detail
+        if self._confirm_destructive_slash(
+                "undo", undo_confirm_detail(_undo_n), cmd_original=cmd_original) is None:
             return True  # confirmation cancelled — command handled, keep REPL alive
         turns_undone = self.undo_last(_undo_n)
         if turns_undone:  # None when nothing was rewound

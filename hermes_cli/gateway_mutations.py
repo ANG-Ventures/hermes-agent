@@ -70,6 +70,10 @@ class PreparedMutations:
                                'payload': {**entry['params']['payload'], 'confirm': refusal['confirm']}}
         return entry['result']
 
+    def retained(self, session_id, operation, payload):
+        """Whether this control's next ``apply`` replays a send whose reply (or refresh) was lost."""
+        return _key(session_id, operation, payload) in self.pending
+
     def acknowledge(self, session_id, operation, payload):
         self.pending.pop(_key(session_id, operation, payload), None)
 
