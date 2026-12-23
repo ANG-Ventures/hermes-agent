@@ -24,6 +24,13 @@ from agent import route_identity as ri
 LEGACY = "[Note: model was just switched"
 
 
+@pytest.fixture(autouse=True)
+def _in_process_agent(monkeypatch):
+    """Only a kanban worker still builds ``AIAgent`` in the CLI process (operator ruling, slice 2 lane 19);
+    any other classic CLI sends its turns to the shared gateway, whose agent writes the note."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_53ad66c4")
+
+
 def _make_cli():
     stubs = {name: MagicMock() for name in (
         "prompt_toolkit", "prompt_toolkit.history", "prompt_toolkit.styles", "prompt_toolkit.patch_stdout",
