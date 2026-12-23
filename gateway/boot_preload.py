@@ -53,6 +53,17 @@ PRELOAD_PACKAGES: tuple[str, ...] = (
     "providers",
     "hermes_platform",
     "pm",
+    "hermes_sdk",
+    "hermes_agent",
+    "hermes_secret_port",
+    "persistence",
+    "session_rules",
+    "utils",
+    "browser",
+    "speech",
+    "approval",
+    "bots",
+    "terminal_backends",
 )
 
 # Modules whose import has side effects that are unsafe inside a running

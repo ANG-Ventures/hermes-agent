@@ -65,7 +65,8 @@ def _runner(db, key):
 
     # The async facade (a read-only property) wraps this store, so stub the store itself.
     runner.session_store = SimpleNamespace(
-        _entries={key: SimpleNamespace(session_id="sess-big")}, mark_user_stopped=_mark)
+        _entries={key: SimpleNamespace(session_id="sess-big")}, mark_user_stopped=_mark,
+        snapshot_stop_targets=lambda *_a, **_k: [])
     runner._test_marks = marks
     runner.hooks = MagicMock()
     runner.hooks.emit = AsyncMock()

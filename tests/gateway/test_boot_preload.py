@@ -44,6 +44,10 @@ KNOWN_UNCOVERED_LAZY: dict[str, str] = {
         "imports tui_gateway.server at module level; lazily imported only by the "
         "dashboard/serve web server, never by gateway code"
     ),
+    "tui_gateway.entry": (
+        "TUI process entry point (signal handlers at import); lazily imported only by "
+        "tui_gateway.session_registry inside a TUI backend that already imported it at boot"
+    ),
 }
 
 
