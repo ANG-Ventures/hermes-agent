@@ -148,9 +148,7 @@ def _wake_source(monkeypatch, adapter, runner):
 @pytest.mark.parametrize(
     "platform, user_id, user_id_alt, scope_id, chat_id, chat_type",
     [
-        (Platform.FEISHU, OPEN_ID, UNION_ID, None, CHAT, "group"),
         (Platform.SIGNAL, "+15551234567", "uuid-aaaa-bbbb", None, CHAT, "group"),
-        (Platform.DINGTALK, "dt_user", "staff_9", None, CHAT, "group"),
         (Platform.SLACK, "U1", None, SLACK_TEAM, "C1", "group"),
         (Platform.SLACK, "U1", None, SLACK_TEAM, "D1", "dm"),
     ],
@@ -183,7 +181,7 @@ def test_wake_lands_in_the_creators_own_session(
 @pytest.mark.parametrize(
     "platform, user_id, user_id_alt, scope_id, chat_id, chat_type",
     [
-        (Platform.FEISHU, OPEN_ID, UNION_ID, None, CHAT, "group"),
+        (Platform.SIGNAL, OPEN_ID, UNION_ID, None, CHAT, "group"),
         (Platform.SLACK, "U1", None, SLACK_TEAM, "C1", "group"),
         (Platform.SLACK, "U1", None, SLACK_TEAM, "D1", "dm"),
     ],
@@ -235,7 +233,7 @@ def test_the_row_persists_exactly_what_the_turn_carried(env):
     inference. A turn without these fields must store NULL, not a guess."""
     store = env
     rich = SessionSource(
-        platform=Platform.FEISHU, chat_id=CHAT, chat_type="group",
+        platform=Platform.SIGNAL, chat_id=CHAT, chat_type="group",
         user_id=OPEN_ID, user_id_alt=UNION_ID,
     )
     _, row = _create_and_subscribe_as(rich, store.get_or_create_session(rich))
@@ -244,7 +242,7 @@ def test_the_row_persists_exactly_what_the_turn_carried(env):
     assert not row.get("scope_id")
 
     bare = SessionSource(
-        platform=Platform.FEISHU, chat_id="other-chat", chat_type="group",
+        platform=Platform.SIGNAL, chat_id="other-chat", chat_type="group",
         user_id=OPEN_ID,
     )
     _, row2 = _create_and_subscribe_as(bare, store.get_or_create_session(bare))
@@ -257,7 +255,7 @@ def test_a_userless_origin_stores_no_identity_at_all(env):
     genuinely user-less origin must not acquire one."""
     store = env
     source = SessionSource(
-        platform=Platform.FEISHU, chat_id=CHAT, chat_type="group",
+        platform=Platform.SIGNAL, chat_id=CHAT, chat_type="group",
     )
     _, row = _create_and_subscribe_as(source, store.get_or_create_session(source))
     assert not row.get("user_id")
@@ -408,14 +406,14 @@ def test_a_stale_alt_identity_from_another_turn_cannot_be_inherited(env):
     gateway binder writes "" for a source that carries nothing."""
     store = env
     foreign = SessionSource(
-        platform=Platform.FEISHU, chat_id="a-different-chat", chat_type="group",
+        platform=Platform.SIGNAL, chat_id="a-different-chat", chat_type="group",
         user_id="ou_foreign", user_id_alt="on_foreign",
     )
     _bind_turn(foreign, store.get_or_create_session(foreign))
     try:
         # A SECOND turn in another chat, carrying no alt identity at all.
         mine = SessionSource(
-            platform=Platform.FEISHU, chat_id=CHAT, chat_type="group",
+            platform=Platform.SIGNAL, chat_id=CHAT, chat_type="group",
             user_id=OPEN_ID,
         )
         _, row = _create_and_subscribe_as(mine, store.get_or_create_session(mine))

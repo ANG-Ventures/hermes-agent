@@ -11,6 +11,7 @@ from typing import Any
 from tui_gateway import git_probe
 
 from .method_ctx import bind_module
+from .store_handles import _persistence_for
 
 
 def _normalize_completion_path(path_part: str) -> str:

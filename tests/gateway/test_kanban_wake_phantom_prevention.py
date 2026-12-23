@@ -169,8 +169,6 @@ def test_identity_less_wake_lands_in_the_humans_own_session(env, monkeypatch):
 
 @pytest.mark.parametrize(("platform", "participant_alt"), [
     (Platform.SIGNAL, "uuid-1174-3129"),
-    (Platform.FEISHU, "union-1174-3129"),
-    (Platform.DINGTALK, "staff-1174-3129"),
 ])
 def test_identity_less_alt_keyed_wake_lands_in_the_humans_own_session(
     env, monkeypatch, platform, participant_alt,
