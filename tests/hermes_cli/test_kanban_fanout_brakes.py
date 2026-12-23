@@ -412,7 +412,7 @@ def test_dispatch_skips_spawn_over_ceiling_and_pages_once(
     )
     _install_notify(kanban_home)
     sent: list[list[str]] = []
-    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv: sent.append(argv))
+    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv, **kw: sent.append(argv))
 
     with kb.connect_closing() as conn:
         res1 = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns))
@@ -462,7 +462,7 @@ def test_dispatch_tick_reads_ledgers_once_across_boards(
         kanban_budget, "_load_config",
         lambda: {"kanban": {"budget": {"usd_per_24h": 100.0}}},
     )
-    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv: None)
+    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv, **kw: None)
 
     opened: list[str] = []
     real = kanban_budget._ledger_card_costs
@@ -505,7 +505,7 @@ def test_dispatch_spawns_under_ceiling(
         kanban_budget, "_load_config",
         lambda: {"kanban": {"budget": {"usd_per_24h": 10.0}}},
     )
-    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv: None)
+    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv, **kw: None)
     with kb.connect_closing() as conn:
         res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns))
     assert res.budget_paused is False
@@ -548,7 +548,7 @@ def test_recovery_clears_marker_and_reports_once(
     )
     _install_notify(kanban_home)
     sent: list[list[str]] = []
-    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv: sent.append(argv))
+    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv, **kw: sent.append(argv))
     with kb.connect_closing() as conn:
         res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns))
     assert res.budget_paused is False
@@ -581,7 +581,7 @@ def test_dry_run_never_writes_a_marker_or_pages(
     )
     _install_notify(kanban_home)
     sent: list[list[str]] = []
-    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv: sent.append(argv))
+    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv, **kw: sent.append(argv))
     with kb.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn, spawn_fn=_fake_spawn_factory(spawns), dry_run=True,
@@ -613,7 +613,7 @@ def test_pause_without_a_notify_script_is_a_silent_noop(
         lambda: {"kanban": {"budget": {"usd_per_24h": 10.0}}},
     )
     sent: list[list[str]] = []
-    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv: sent.append(argv))
+    monkeypatch.setattr(kanban_budget, "_run_notify", lambda argv, **kw: sent.append(argv))
     assert not (kanban_home / "scripts" / "notify.py").exists()
     with kb.connect_closing() as conn:
         res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn_factory(spawns))
