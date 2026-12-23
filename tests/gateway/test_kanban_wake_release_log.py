@@ -366,7 +366,7 @@ def _timer_wake(env, *, until_in, actor=None):
     assert asyncio.run(_deliver(env, env["owner"], card)) is True
     ev = env["adapter"].handled[-1]
     with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("UPDATE tasks SET status = 'scheduled' WHERE id = ?", (tid,))
+        conn.execute("UPDATE tasks SET status = 'scheduled', next_eligible_at = ? WHERE id = ?", (_enq(ev) + until_in, tid))
         kb._append_event(conn, tid, "scheduled", {"until": _enq(ev) + until_in})
         conn.execute("UPDATE task_events SET actor_session_id = ?, created_at = ? "
                      "WHERE id = (SELECT MAX(id) FROM task_events)", (actor or env["owner"].session_id, _enq(ev) + 5))

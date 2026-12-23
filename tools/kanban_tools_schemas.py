@@ -317,7 +317,7 @@ KANBAN_COMMENT_SCHEMA = _schema(
         "that should outlive this run (questions for the next worker, "
         "partial findings, rationale). Ephemeral reasoning doesn't "
         "belong here — use your normal response instead. "
-        "A comment states only what the next agent needs; never acknowledge or restate."
+        "A comment states only what the next agent needs; no ACK."
     ),
     {
         "task_id": _prop("string", (

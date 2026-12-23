@@ -71,6 +71,11 @@ def _breadcrumbs(tid) -> list:
                 if c.author == ah.AUTHOR and c.body.startswith("boomerang: ")]
 
 
+def _executor_comments(tid) -> list:
+    with kb.connect_closing() as conn:
+        return [c.body for c in kb.list_comments(conn, tid) if c.author == ah.AUTHOR]
+
+
 def _surface(env):
     tid = _card(env)
     _worker_close(tid)
@@ -84,7 +89,30 @@ def test_surfaced_turn_posts_no_handled_line(env, fleet_lib):
     tid = _surface(env)
     assert len(env["adapter"].handled) == 1
     assert _lines(env) == []
-    assert _breadcrumbs(tid), "the card's boomerang: comment is kept"
+    (comment,) = _executor_comments(tid)   # t_cf95bcf6: the read is on the card once, not twice
+    assert comment.startswith("[boomerang-wake] surfaced: needs the owner")
+
+
+def test_one_comment_kill_switch_restores_the_second_comment(env, fleet_lib):
+    from hermes_constants import get_hermes_home
+
+    flag = get_hermes_home() / "state" / ah.ONE_COMMENT_STOP_FILE
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.touch()
+    assert len(_executor_comments(_surface(env))) == 2
+
+
+def test_a_comment_that_says_something_else_does_not_hide_the_breadcrumb(env):
+    """Another delegation's comment, or this one's without the summary, never swallows the verdict."""
+    from types import SimpleNamespace as C
+
+    tag = "(delegation del-1)"
+    say = lambda body, author=ah.AUTHOR: ah._verdict_on_card([C(author=author, body=body)], "PR merged", tag)  # noqa: E731
+    assert say("[boomerang-wake] complete: PR merged (delegation del-1)")
+    assert say("[boomerang-wake] approve: PR merged (delegation del-1; head abc)")
+    assert not say("[boomerang-wake] complete: PR merged (delegation del-2)")
+    assert not say("[boomerang-wake] complete: other (delegation del-1)")
+    assert not say("[boomerang-wake] complete: PR merged (delegation del-1)", author="apollo")
 
 
 def test_complete_turn_posts_no_handled_line(env, fleet_lib):
@@ -95,7 +123,8 @@ def test_complete_turn_posts_no_handled_line(env, fleet_lib):
     _run(env, entry, "completed", _verdict(entry, "complete", summary="verified: PR merged"))
     assert len(env["adapter"].handled) == 1
     assert _lines(env) == []
-    assert _breadcrumbs(tid)
+    (comment,) = _executor_comments(tid)
+    assert comment.startswith("[boomerang-wake] complete: verified: PR merged")
     assert ah.BoomerangWakeState().handbacks() == {}
 
 

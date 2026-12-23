@@ -108,7 +108,7 @@ def test_short_last_line_and_unknown_session_still_wake(rig):
 
 
 @pytest.mark.parametrize("pr_wait, line, drop", [
-    (PR, f"MERGED {PR} b3fa2fc1aa", True),
+    (PR, f"queued\nMERGED {PR} b3fa2fc1aa", True),    # stored JSON-escaped: an `n` right before MERGED
     (PR, f"MERGED {PR}0 b3fa2fc1aa", False),            # another PR
     (PR, f"survivor PR open; closes on merged=true ({PR})", False),
     ("", f"MERGED {PR} b3fa2fc1aa", False),             # the job does more than wait for this PR

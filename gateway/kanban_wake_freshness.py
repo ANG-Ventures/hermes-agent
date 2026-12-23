@@ -482,7 +482,7 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
 
     last = _squash(job["last"])
     last = last[:60] if len(last) >= JOB_LAST_MIN else ""
-    merged = re.compile(r"\bMERGED %s [0-9a-f]{7,40}\b" % re.escape(job["pr_wait"])) if job["pr_wait"] else None
+    merged = re.compile(r"(?<![A-Z])MERGED %s [0-9a-f]{7,40}\b" % re.escape(job["pr_wait"])) if job["pr_wait"] else None
     if not last and merged is None:
         return None
     since = min(job["ended_at"], job["queued_at"]) if merged is not None else job["ended_at"]

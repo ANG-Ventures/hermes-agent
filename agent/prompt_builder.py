@@ -277,7 +277,7 @@ SKILLS_GUIDANCE = (
 
 #: t_cf95bcf6 (Ace 2026-12-23): the ONE comment rule. Part of the worker brief below and of the ``kanban_comment``
 #: tool description; tests/tools/test_kanban_comment_rule.py holds both to it.
-KANBAN_COMMENT_RULE = "A comment states only what the next agent needs; never acknowledge or restate."
+KANBAN_COMMENT_RULE = "A comment states only what the next agent needs; no ACK."
 
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
@@ -329,8 +329,8 @@ KANBAN_GUIDANCE = (
     "7. **Flag collision hotspots; don't pile on.** If your change keeps colliding with sibling branches in one file, "
     "or a file your diff touches shows up in other cards' recent comments, do not silently add more to it: leave a "
     "`kanban_comment` starting with `hotspot: <path> — <one-line reason>` on your card and repeat the flag in your "
-    "completion metadata, so the orchestrator can decompose that file before more work lands on it.\n"
-    f"8. **Comments.** {KANBAN_COMMENT_RULE}\n"
+    "completion metadata, so the orchestrator can decompose that file before more work lands on it. "
+    f"{KANBAN_COMMENT_RULE}\n"
     "\n"
     "## Orchestrator mode\n\n"
     "If your task is itself a decomposition task (e.g. a planner profile given a high-level goal), use `kanban_create` "
