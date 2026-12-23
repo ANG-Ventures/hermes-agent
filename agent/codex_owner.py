@@ -225,6 +225,15 @@ def _reserve(owner, entry):
     return path
 
 
+def _with_cleared_cooldowns(row, before, after):
+    """``row`` without the per-model cooldowns ``after`` cleared. ``to_dict()`` omits an empty cooldown map, so a
+    key-by-key update leaves the old one on disk: a reset or a fresh login would not lift the bench."""
+    for key in ("model_cooldowns", "model_cooldown_kinds"):
+        if before.get(key) and not after.get(key):
+            row.pop(key, None)
+    return row
+
+
 def load():
     from agent.credential_pool import CredentialPool, PooledCredential, label_from_token
 
@@ -292,7 +301,8 @@ def load():
             )
             if seeded:
                 by_id = {r["id"]: r for r in raw}
-                raw = [dict(by_id.get(e.id, {}), **e.to_dict()) for e in entries]
+                raw = [_with_cleared_cooldowns(dict(by_id.get(e.id, {}), **row), by_id.get(e.id, {}), row)
+                       for e in entries for row in (e.to_dict(),)]
                 changed = True
         if changed:
             store.setdefault("credential_pool", {})[PROVIDER] = raw
@@ -340,6 +350,7 @@ def persist(pool, removed_ids=None):
                 # Preserve unknown fields and concurrent unchanged metadata.
                 delta = {k: v for k, v in after.items() if v != before.get(k)}
                 item.update(delta)
+                _with_cleared_cooldowns(item, before, after)
                 if any(disk.get(k) != before.get(k) for k in auth._POOL_STATUS_FIELDS):
                     item = auth._merge_disk_cooldown_state(item, disk, PROVIDER)
             merged.append(item)
