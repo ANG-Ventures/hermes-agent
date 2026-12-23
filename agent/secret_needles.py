@@ -135,6 +135,18 @@ def _notes_needle(tok: str, note: str) -> bool:
     return len(tok) >= NOTES_MIN and bool(re.search(r"\d", tok)) and bool(re.search(r"[A-Za-z]", tok))
 
 
+def needle_tokens(value: str, cls: str):
+    """The tokens of a value of class ``cls`` that count as the value itself (length, noise and notes rules)."""
+    for tok in _tokens(value):
+        if "\x00" in tok or re.match(r"(?i)https?://", tok):
+            continue
+        if cls in PROSE and _noise(tok):
+            continue
+        if cls == "notes" and not _notes_needle(tok, value):
+            continue
+        yield tok
+
+
 def build_needles(cache_dir: Path, cfg: dict) -> tuple:
     """({token: class} of every never-print cached value, records that could not be read).
     Raises OSError when the cache dir cannot be listed."""
@@ -162,13 +174,7 @@ def build_needles(cache_dir: Path, cfg: dict) -> tuple:
         if cls == PRINTABLE or _key(field) in ignore:
             printable.update(_tokens(val))
             continue
-        for tok in _tokens(val):
-            if "\x00" in tok or re.match(r"(?i)https?://", tok):
-                continue
-            if cls in PROSE and _noise(tok):
-                continue
-            if cls == "notes" and not _notes_needle(tok, val):
-                continue
+        for tok in needle_tokens(val, cls):
             if tok not in secret or (cls in PAGED and secret[tok] not in PAGED):
                 secret[tok] = cls  # a paged class wins over one the mask leaves out (Prism 687883c02f85)
     return {t: c for t, c in secret.items() if t not in printable}, bad
