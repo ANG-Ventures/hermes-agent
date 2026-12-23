@@ -32,9 +32,9 @@ def world(tmp_path):
     state.executescript("CREATE TABLE sessions (id, started_at); CREATE TABLE messages (id, session_id, role, content);")
 
     class World:
-        def run(self, run_id, start, metadata=None, spawned=True):
+        def run(self, run_id, start, metadata=None, spawned=True, pid=None):
             history.append(SimpleNamespace(id=run_id, profile="coder", outcome="completed", started_at=start,
-                                           ended_at=start + 100, metadata=metadata))
+                                           ended_at=start + 100, metadata=metadata, worker_pid=pid))
             if spawned:
                 spawned_ids.add(run_id)
 
@@ -43,11 +43,11 @@ def world(tmp_path):
             state.execute("INSERT INTO messages VALUES (1,?,'user',?)", (sid, first))
             state.commit()
 
-        def turn(self, turn_id, ts, chat_id, model=SONNET, cost=None):
+        def turn(self, turn_id, ts, chat_id, model=SONNET, cost=None, status=None):
             turns.execute(
                 "INSERT INTO turns (turn_id, ts_start, chat_id, model, provider, input_tokens, output_tokens,"
-                " cache_read, cache_write, cost_usd) VALUES (?,?,?,?,'anthropic',1000,100,0,0,?)",
-                (turn_id, ts, chat_id, model, cost))
+                " cache_read, cache_write, cost_usd, cost_status) VALUES (?,?,?,?,'anthropic',1000,100,0,0,?,?)",
+                (turn_id, ts, chat_id, model, cost, status))
             turns.commit()
 
         def call(self, turn_id, seq, ts, model=SONNET, inp=1000, out=100, **extra):
@@ -119,6 +119,26 @@ def test_no_match_at_all_is_never_zero_dollars(world):
     text = kanban_cost.render(CARD, world.cost())
     assert "total  unmatched (1/1 runs)" in text
     assert "$" not in text
+
+
+def test_retry_keeps_its_recorded_session_and_boundary_turns_stay_in_their_run(world):
+    # no spawned events (GC'd): the pid and the session id still mark both as worker runs
+    world.run(1, 1000, spawned=False, pid=7)
+    world.run(2, 1105, spawned=False, metadata={"worker_session_id": "s2"})
+    world.session("s2", 1098, f"work kanban task {CARD}")  # inside run 1's trailing slack too
+    world.turn("s2:a:1", 1106, "")
+    world.call("s2:a:1", 1, 1106)
+    world.turn("s1:a:1", 1098, CARD)  # run 1 was live; only run 2's leading slack also holds it
+    world.call("s1:a:1", 1, 1098)
+
+    one = _usd(SONNET, 1000, 100)
+    assert [r["cost"]["usd"] for r in world.cost()["runs"]] == pytest.approx([one, one])
+
+
+def test_stored_partial_cost_marks_the_total_a_lower_bound(world):
+    world.run(1, 1000)
+    world.turn("s1:a:1", 1001, CARD, cost=1.0, status="partial")
+    assert "total is a lower bound" in kanban_cost.render(CARD, world.cost())
 
 
 def test_cost_verb_reads_the_card_from_the_board(tmp_path, monkeypatch):

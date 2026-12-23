@@ -83,14 +83,19 @@ def _session_ids(home: Path, card: str, start: float, end: float) -> set[str]:
 
 
 def _worker_runs(history: list, spawned: set[int], now: float) -> list[dict]:
-    """The runs that spawned a worker, each with its time window and recorded session id."""
-    workers = [r for r in history if r.id in spawned]
+    """The runs that had a worker, each with its time window and recorded session id.
+
+    Event GC drops old ``spawned`` events, so the run row's own pid or session id counts too.
+    """
+    def meta(run) -> dict:
+        return run.metadata if isinstance(run.metadata, dict) else {}
+
+    workers = [r for r in history if r.id in spawned or r.worker_pid or meta(r).get("worker_session_id")]
     runs = []
     for i, run in enumerate(workers):
         nxt = workers[i + 1].started_at if i + 1 < len(workers) else now
-        meta = run.metadata if isinstance(run.metadata, dict) else {}
         runs.append({"id": run.id, "profile": run.profile, "outcome": run.outcome,
-                     "session_id": meta.get("worker_session_id"),
+                     "session_id": meta(run).get("worker_session_id"), "start": run.started_at,
                      "window": (run.started_at - _SLACK_S, (run.ended_at or nxt) + _SLACK_S)})
     return runs
 
@@ -108,19 +113,26 @@ def card_cost(card: str, history: list, spawned: set[int], root: Path | None = N
     since = min(r["window"][0] for r in runs)
     homes = _stores(root)
 
-    sessions: dict[str, dict[str, dict]] = {}  # profile -> session id -> run
+    # profile -> session id -> run; None = several runs claim it, so each turn goes by its time
+    sessions: dict[str, dict[str, dict | None]] = {}
+    recorded = {(r["profile"] or "default", r["session_id"]) for r in runs if r["session_id"]}
     for run in runs:
         profile = run["profile"] or "default"
         home = homes.get(profile)
         if home is None:
             continue
-        ids = {run["session_id"]} if run["session_id"] else set()
+        ids = set()
         try:
-            ids |= _session_ids(home, card, *run["window"])
+            ids = _session_ids(home, card, *run["window"])
         except sqlite3.Error as exc:
             unreadable.append(f"{home / 'state.db'}: {exc}")
+        # a run's recorded session id beats another run's window search
+        ids = {sid for sid in ids if (profile, sid) not in recorded}
+        if run["session_id"]:
+            ids.add(run["session_id"])
         for sid in ids:
-            sessions.setdefault(profile, {}).setdefault(sid, run)
+            claims = sessions.setdefault(profile, {})
+            claims[sid] = None if sid in claims else run
 
     for profile, home in homes.items():
         path = home / "blackbox" / "turns.db"
@@ -128,7 +140,7 @@ def card_cost(card: str, history: list, spawned: set[int], root: Path | None = N
             continue
         try:
             with closing(_open_ledger(path)) as db:
-                turns: dict[str, dict | None] = {}  # turn_id -> run named by its session
+                turns: dict[str, dict | None] = {}  # turn_id -> run named by its session, else None
                 for sid, run in sessions.get(profile, {}).items():
                     for table in ("turns", "turn_api_calls"):
                         for r in db.execute(
@@ -157,7 +169,9 @@ def _add_turn(db: sqlite3.Connection, turn_id: str, run: dict | None, runs: list
     calls = [c for c in calls if c["seq"] not in parents]
     if run is None:
         ts = (row or {}).get("ts_start") or 0
-        run = next((r for r in reversed(runs) if r["window"][0] <= ts <= r["window"][1]), None)
+        held = [r for r in reversed(runs) if r["window"][0] <= ts <= r["window"][1]]
+        # a run already started at ``ts`` beats the next one's leading slack
+        run = next((r for r in held if r["start"] <= ts), held[0] if held else None)
     into = run["cost"] if run else outside
     for call in calls:
         if any(call.get(k) is None or call.get(k) for k in _TOKENS):
@@ -165,6 +179,8 @@ def _add_turn(db: sqlite3.Connection, turn_id: str, run: dict | None, runs: list
     if not calls and row and any(row.get(k) for k in _TOKENS):
         _add(into, row, row.get("cost_usd"))
         into["from_row"] += 1
+        if row.get("cost_status") == "partial" and row.get("cost_usd") is not None:
+            into["unpriced"] += 1  # the stored figure omits a call: the total is a lower bound
 
 
 def _money(bucket: dict) -> str:
