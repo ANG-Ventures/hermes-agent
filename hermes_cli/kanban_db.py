@@ -12389,13 +12389,14 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         _log.warning("pre-PR verifier did not run for %s: profile env for %r unresolvable: %s",
                      task_id, worker, env)
         return []
+    from agent import shell_hook_spawner
     out = []
     for ref in refs:
         argv = [sys.executable, script, "check", "--repo", ref.repo, "--pr", str(ref.number),
                 "--card", task_id, "--worker", worker or "worker", "--draft-ok"]
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
-                                  stdin=subprocess.DEVNULL, check=False, env=env)
+            # At normal priority even when this worker is deprioritised (t_c8c14453).
+            proc = shell_hook_spawner.run(argv, 180, env)
         except (OSError, subprocess.SubprocessError) as exc:
             _log.warning("pre-PR verifier %s#%s did not run: %s", ref.repo, ref.number, exc)
             continue

@@ -144,3 +144,71 @@ def test_spawner_and_server_exit_with_a_killed_agent(tmp_path):
 def test_no_spawner_when_the_worker_is_not_deprioritised(tmp_path):
     got = _run_worker(tmp_path, nice=0)
     assert got["spawners"] == [] and got["server_nice"] == NICE
+
+
+# --- the completion judge and the pre-PR check (t_c8c14453) ---------------------------------------
+
+CHECKS_WORKER = """import json, os, subprocess, sys, time
+import psutil
+from agent import shell_hook_spawner as spawner
+from hermes_cli import goal_judge_chain, kanban_db, kanban_open_pr
+out = {"agent_nice": os.getpriority(os.PRIO_PROCESS, 0), "judge": []}
+def look():
+    for p in psutil.Process().children(recursive=True):
+        try:
+            if "hermes_cli.goal_judge_chain" in p.cmdline():
+                out["judge"].append(os.getpriority(os.PRIO_PROCESS, p.pid))
+        except (psutil.Error, OSError):
+            pass
+    return False
+route = {"provider": "custom", "model": "m", "base_url": "http://127.0.0.1:9/v1", "api_key": "x", "timeout": 60}
+outcome = goal_judge_chain.run_attempt(route, [{"role": "user", "content": "x"}], 10, time.monotonic() + 60, look)
+out["judge_outcome"] = outcome["category"]
+os.environ["KANBAN_PRE_PR_SCRIPT"] = sys.argv[1]
+refs = kanban_open_pr.extract_pr_refs("https://github.com/o/r/pull/7")
+out["pre_pr"] = [json.loads(text) for _, text in kanban_db._pre_pr_refusals(refs, task_id="t_x", worker="")]
+r = spawner.run([sys.executable, "-c", "import sys;print('\\u00e9');print('e', file=sys.stderr);sys.exit(3)"], 30)
+out["run"] = [r.returncode, r.stdout, r.stderr]
+sleeper = "import subprocess,sys;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(300)']);" \\
+          "open(sys.argv[1],'w').write(str(p.pid));p.wait()"
+start = time.monotonic()
+try:
+    spawner.run([sys.executable, "-c", sleeper, sys.argv[2]], 3)
+except subprocess.TimeoutExpired:
+    out["timed_out_after"] = time.monotonic() - start
+print(json.dumps(out), flush=True)
+"""
+
+STUB_CHECK = """import json, os, sys
+idle = getattr(os, "SCHED_IDLE", None)
+print(json.dumps({"landable": False, "text": json.dumps({
+    "nice": os.getpriority(os.PRIO_PROCESS, 0), "stdin": sys.stdin.read(),
+    "sched_idle": idle is not None and os.sched_getscheduler(0) == idle,
+    "darwin_bg": os.getpriority(4, 0) if sys.platform == "darwin" else 0})}))
+sys.exit(1)
+"""
+
+
+@pytest.mark.parametrize("nice", [19, 0])
+def test_judge_and_pre_pr_check_run_at_normal_priority(tmp_path, nice):
+    """nice 0 is a worker with no spawner: the same calls take the plain-child path."""
+    from hermes_cli import kanban_db as kb
+
+    stub, worker, grandchild = tmp_path / "landable.py", tmp_path / "worker.py", tmp_path / "pid"
+    stub.write_text(STUB_CHECK, encoding="utf-8")
+    worker.write_text(CHECKS_WORKER, encoding="utf-8")
+    env = {**os.environ, "PYTHONPATH": str(REPO), "HERMES_HOME": str(tmp_path / "home")}
+    clamp = kb.worker_darwin_qos_prefix("idle") if nice and sys.platform == "darwin" else []
+    proc = subprocess.run([*kpb.worker_limits_launcher_argv(None, nice), *clamp,
+                           sys.executable, str(worker), str(stub), str(grandchild)],
+                          capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path)
+    assert proc.stdout.strip(), proc.stderr
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert got["agent_nice"] == max(nice, NICE)
+    assert got["judge"] and set(got["judge"]) == {NICE}
+    assert got["judge_outcome"] in {"unavailable", "request_error"}  # nothing listens there: it ran and answered
+    assert got["pre_pr"] == [{"nice": NICE, "stdin": "", "sched_idle": False, "darwin_bg": 0}]
+    assert got["run"] == [3, "\u00e9\n", "e\n"]
+    # A timeout ends what the check started, too.
+    assert 3 <= got["timed_out_after"] < 20
+    assert _gone(int(grandchild.read_text()))

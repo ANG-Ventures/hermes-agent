@@ -1,4 +1,5 @@
-"""Start hook servers at normal priority for a worker that runs deprioritised (t_132b3fdd).
+"""Start hook servers, the completion judge and the pre-PR check at normal priority for a worker that
+runs deprioritised (t_132b3fdd, t_c8c14453).
 
 A kanban worker started with ``kanban.worker_cpu_priority: background`` runs at nice 19, with a
 utility QoS clamp on macOS and SCHED_IDLE on Linux. All of it is inherited, so the hook servers the
@@ -10,7 +11,8 @@ was never lowered.
 That process is this file. The worker launcher (``kanban_proc_bounds``) starts it just BEFORE it
 lowers itself and leaves one end of a socketpair open across the exec; ``ENV`` names the owning pid
 and the descriptor. The worker sends (argv, env, cwd) plus the pipe ends over the socket and gets the
-server's pid back. Only the hook server goes through here: the agent and its commands stay lowered.
+server's pid back. Only the hook server and the two completion checks (``popen``/``run``) go through
+here: the agent and its commands stay lowered.
 The spawner exits when the worker's end closes, and each server exits on stdin EOF as before.
 
 Run as a script it is the spawner (stdlib only, ``-I -S``). Imported, it is the worker's side.
@@ -23,6 +25,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 ENV = "HERMES_HOOK_SPAWNER"
 # The spawner runs at normal priority, so an answer this late means it is stuck: spawn directly.
@@ -47,27 +50,58 @@ def _read_exact(sock, n):
 
 def claim():
     """Take the socket the launcher left for THIS process. The pid check makes the variable inert in
-    any child that inherited it. Called once, when ``shell_hooks_batch`` is imported."""
+    any child that inherited it. Called when ``shell_hooks_batch`` is imported and by ``popen``;
+    only the first call finds the variable."""
     global _sock
-    pid, _, fd = os.environ.pop(ENV, "").partition(":")
-    if pid != str(os.getpid()):
-        return
-    try:
-        sock = socket.socket(fileno=int(fd))
-    except (OSError, ValueError):
-        return
-    sock.set_inheritable(False)
-    sock.settimeout(_REPLY_TIMEOUT_S)
-    _sock = sock
+    with _lock:
+        pid, _, fd = os.environ.pop(ENV, "").partition(":")
+        if pid != str(os.getpid()):
+            return
+        try:
+            sock = socket.socket(fileno=int(fd))
+        except (OSError, ValueError):
+            return
+        sock.set_inheritable(False)
+        sock.settimeout(_REPLY_TIMEOUT_S)
+        _sock = sock
 
 
 class SpawnedProcess:
-    """The part of ``subprocess.Popen`` the hook-server pool uses, for a process the spawner owns."""
+    """The part of ``subprocess.Popen`` the callers here use, for a process the spawner owns."""
 
     def __init__(self, pid, stdin, stdout, status):
         self.pid, self.stdin, self.stdout, self.returncode = pid, stdin, stdout, None
         self._status = status  # carries the exit status, then EOF
         self._status_lock = threading.Lock()
+        self._reader, self._output = None, b""
+
+    def communicate(self, input=None, timeout=None):
+        """``Popen.communicate`` in bytes: after ``TimeoutExpired``, call again to keep waiting."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def left():
+            return None if deadline is None else max(0, deadline - time.monotonic())
+
+        def feed():
+            try:
+                with self.stdin:
+                    self.stdin.write(input or b"")
+            except OSError:
+                pass  # the child closed its stdin early; its exit status tells
+
+        def drain():
+            with self.stdout:
+                self._output = self.stdout.read()
+
+        if self._reader is None:
+            self._reader = threading.Thread(target=drain, daemon=True)
+            self._reader.start()
+            threading.Thread(target=feed, daemon=True).start()
+        self._reader.join(left())
+        if self._reader.is_alive():
+            raise subprocess.TimeoutExpired("spawned process", timeout)
+        self.wait(left())
+        return self._output, None
 
     def wait(self, timeout=None):
         import selectors
@@ -75,7 +109,7 @@ class SpawnedProcess:
             with selectors.DefaultSelector() as sel:
                 sel.register(self._status, selectors.EVENT_READ)
                 if not sel.select(timeout):
-                    raise subprocess.TimeoutExpired("hook server", timeout)
+                    raise subprocess.TimeoutExpired("spawned process", timeout)
             with self._status_lock:
                 if self.returncode is None:
                     # EOF with no status: the spawner died, so nobody can say. Count it as killed.
@@ -94,14 +128,14 @@ class SpawnedProcess:
             os.kill(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
 
 
-def spawn(argv, env, stderr):
+def spawn(argv, env, stderr, cwd=None):
     """``argv`` started by the spawner in its own process group, or ``None`` when there is no working
     spawner (the caller starts it directly). A spawner that fails to answer is not asked again."""
     global _sock
     with _lock:
         if _sock is None:
             return None
-        body = json.dumps({"argv": argv, "env": env, "cwd": os.getcwd()}).encode("utf-8", "surrogateescape")
+        body = json.dumps({"argv": argv, "env": env, "cwd": cwd or os.getcwd()}).encode("utf-8", "surrogateescape")
         fds = [*os.pipe(), *os.pipe(), *os.pipe()]
         in_r, in_w, out_r, out_w, status_r, status_w = fds
         pid = 0
@@ -118,6 +152,39 @@ def spawn(argv, env, stderr):
         if not pid:
             return None
         return SpawnedProcess(pid, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"), os.fdopen(status_r, "rb"))
+
+
+def popen(argv, stderr, env=None, cwd=None):
+    """``argv`` with binary pipes in its own process group, at normal priority when this worker has a
+    spawner, else as a plain child."""
+    claim()
+    return spawn(argv, dict(os.environ if env is None else env), stderr, cwd) or subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, cwd=cwd,
+        start_new_session=os.name == "posix")
+
+
+def run(argv, timeout, env=None):
+    """``subprocess.run(argv, capture_output=True, text=True, timeout=...)`` through ``popen``. A timeout
+    ends the whole process group."""
+    import tempfile
+    with tempfile.TemporaryFile() as err:
+        proc = popen(argv, err, env)
+        try:
+            out, _ = proc.communicate(b"", timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                import signal
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX branch
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            proc.wait()
+            raise
+        err.seek(0)
+        return subprocess.CompletedProcess(argv, proc.returncode, out.decode("utf-8", "replace"),
+                                           err.read().decode("utf-8", "replace"))
 
 
 # --- spawner side --------------------------------------------------------------------------------
