@@ -47,6 +47,7 @@ def test_archive_refuses_and_names_the_child_and_the_open_grandparent(conn, chai
     assert _cli("archive", parent) == 1
     err = capsys.readouterr().err
     assert child in err and "--release-children" in err and f"--reparent {grandparent}" in err
+    assert "would stop waiting" in err  # hermes-home machine_card.py and prism-findings-route.py match these words
     assert (_status(conn, parent), _status(conn, child)) == ("todo", "todo")
 
 
