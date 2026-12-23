@@ -114,3 +114,14 @@ def test_steer_refs_commit_only_where_the_steer_is_injected(tail_is_tool_result)
             patch("agent.voice_turn_route.spoken_steer_row", return_value={"role": "user", "content": "use staging"}):
         assert _deliver_pending_steer_at_tool_tail(agent, messages, 0) is tail_is_tool_result
     assert commit.called is noted.called is agent._drain_pending_steer.called is tail_is_tool_result
+
+
+@pytest.mark.parametrize("feature", ["prompt_suggestions", "voice.concise_responses"])
+def test_features_the_fork_ships_off_stay_off_when_the_config_has_no_key(feature):
+    """R6: upstream's fallback for an absent key is on for both."""
+    from agent import prompt_suggestion, voice_turn_route
+    with patch("hermes_cli.config.load_config_readonly", return_value={}):
+        if feature == "prompt_suggestions":
+            assert prompt_suggestion.enabled() is False
+        else:
+            assert voice_turn_route.VOICE_TURN_NOTE not in voice_turn_route._spoken_reply_note()
