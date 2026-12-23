@@ -43,6 +43,11 @@ def test_param(n):
 '''
 
 
+LANE_01 = "docs/sync/review/canary-lanes-20261222/lane-01.json"
+REGISTRY = "docs/sync/fork-features.json"
+DIR_TEST = "tests/fork_canaries/test_dir.py::test_d"
+
+
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(["git", "-C", str(repo), *args], text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, check=False)
@@ -75,6 +80,7 @@ def _lane(repo: Path, nodeids: list) -> None:
     path = repo / "docs/sync/review/canary-lanes-20261222/lane-01.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps([{"id": "A", "feature": "a", "nodeids": nodeids}]), encoding="utf-8")
+    (repo / canary_lane.MANIFEST_LIST).write_text(f"# why\n{LANE_01}\n", encoding="utf-8")
 
 
 def _run(repo: Path) -> canary_lane.LaneResult:
@@ -108,7 +114,7 @@ def test_skipped_member_of_a_running_file_registration_is_red_until_the_allow_li
                           encoding="utf-8")
     result = _run(repo)
     assert result.failed_ids == {f"{f}::test_skipped_here"}
-    _allow(repo, f"# why\n{f}::test_skipped_here | nonexistent-os | only runs there\n")
+    _allow(repo, f"# why\n{f}::test_skipped_here | fleet-host | only runs there\n")
     result = _run(repo)
     assert result.ok, result.failures
     assert result.skipped_allowed == {f"{f}::test_skipped_here": "only runs there"}
@@ -122,24 +128,79 @@ def test_allow_entry_does_not_excuse_a_skip_on_the_platform_it_names(tmp_path):
     assert _run(repo).failed_ids == {f"{f}::test_skipped_here"}
 
 
-@pytest.mark.parametrize("node", ["tests/test_mod.py", "tests/test_mod.py::test_a"])
-def test_allowed_module_level_skip_is_green_and_an_unlisted_one_is_red(tmp_path, node):
-    # Prism dfa607475e20: pytest exits 5/4 when the skip leaves nothing collected
+def test_allowed_module_level_skip_is_green_and_an_unlisted_one_is_red(tmp_path):
+    # Prism dfa607475e20: pytest exits 4 when the skip leaves the id nowhere to be found
+    node = "tests/test_mod.py::test_a"
     repo = _lane_repo(tmp_path, [node])
     (repo / "tests/test_mod.py").write_text(
         "import pytest\npytest.skip('x', allow_module_level=True)\ndef test_a():\n    pass\n", encoding="utf-8")
     assert node in _run(repo).failed_ids
-    _allow(repo, "".join(f"{i} | nonexistent-os | y\n" for i in ("tests/test_mod.py", "tests/test_mod.py::test_a")))
+    _allow(repo, f"{node} | fleet-host | y\n")
     result = _run(repo)
     assert result.ok, result.failures
     assert node in result.skipped_allowed
+    # a whole-file registration hides which tests the skip took away, so no entry can excuse it
+    _registry(repo, [{"feature": "x", "tests": ["tests/test_mod.py"]}])
+    assert "tests/test_mod.py" in _run(repo).failed_ids
+
+
+def test_a_usage_error_beside_an_allowed_module_level_skip_is_red(tmp_path):
+    # Prism dfa607475e20 (Masked Exit): a hook that refuses the run exits 4 like the skipped module's id does
+    node = "tests/test_mod.py::test_a"
+    repo = _lane_repo(tmp_path, [node])
+    (repo / "tests/test_mod.py").write_text("import pytest\npytest.skip('x', allow_module_level=True)\n", encoding="utf-8")
+    (repo / "tests/conftest.py").write_text(
+        "import pytest, sys\n\n@pytest.hookimpl(wrapper=True)\ndef pytest_collection(session):\n    try:\n        yield\n"
+        "    except pytest.UsageError:\n        raise pytest.UsageError('boom')\n", encoding="utf-8")
+    _allow(repo, f"{node} | fleet-host | y\n")
+    result = _run(repo)
+    assert [line.split(" with ")[0] for line in result.failures] == ["PYTEST EXIT tests/test_mod.py: rc 4"]
+
+
+@pytest.mark.parametrize("entry", [
+    "tests | fleet-host | y", "* | fleet-host | y", "tests/* | fleet-host | y", "tests/test_canary_x.py | fleet-host | y",
+    "tests/test_canary_x.py::TestAll | fleet-host | y", "tests/test_canary_x.py::test_* | fleet-host | y",
+    "tests/test_canary_x.py::test_skipped_here | any | y", "tests/test_canary_x.py::test_skipped_here | fleet-host",
+])
+def test_an_allow_entry_that_is_not_one_test_on_a_known_platform_is_refused(tmp_path, entry):
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_skipped_here"])
+    _allow(repo, entry + "\n")
+    result = canary_lane.LaneResult()
+    assert canary_lane.load_skip_allow(repo / canary_lane.SKIP_ALLOW, result) == {}
+    assert len(result.failures) == 1 and entry.split(" | ")[0] in result.failures[0]
+
+
+def test_allow_entry_for_one_parametrized_case_is_an_exact_id(tmp_path):
+    repo = _lane_repo(tmp_path, [])
+    _allow(repo, "tests/test_x.py::TestA::test_p[a/* b] | Windows | y\n")
+    result = canary_lane.LaneResult()
+    allow = canary_lane.load_skip_allow(repo / canary_lane.SKIP_ALLOW, result)
+    assert result.ok and allow == {"tests/test_x.py::TestA::test_p[a/* b]": ("windows", "y")}
+
+
+@pytest.mark.parametrize("registered", ["tests/test_canary_x.py::test_holds", "tests/test_canary_x.py"])
+def test_an_allow_entry_that_matches_no_test_is_red(tmp_path, registered):
+    repo = _lane_repo(tmp_path, [registered])
+    stale = "tests/test_canary_x.py::test_long_gone"
+    _allow(repo, f"{stale} | windows | y\n")
+    assert any("matches no registered test" in line and stale in line for line in _run(repo).failures)
+
+
+def test_sqlite_wal_entry_excuses_a_failure_only_where_sqlite_is_not_safe_for_wal():
+    node = "tests/test_db.py::test_a"
+    reports = [{"nodeid": node, "when": "call", "outcome": "failed", "reason": "E  gone"}]
+    for version, platform, green in (((3, 46, 1), "sqlite-wal", True), ((3, 53, 1), "sqlite-wal", False),
+                                     (None, "sqlite-wal", False), ((3, 46, 1), "fleet-host", False)):
+        result = canary_lane.LaneResult(allow={node: (platform, "why")})
+        canary_lane._classify_checked(node, [node], {"rc": 1, "collected": [node], "reports": reports, "sqlite": version}, result)
+        assert result.ok is green, (version, platform)
+        assert result.failed_allowed == ({node: "why"} if green else {})
 
 
 def test_allow_entry_without_a_reason_is_refused(tmp_path):
-    repo = _lane_repo(tmp_path, [])
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
     _allow(repo, "tests/test_canary_x.py::test_a | windows\n")
-    with pytest.raises(ValueError, match="test_a"):
-        _run(repo)
+    assert "tests/test_canary_x.py::test_a" in _run(repo).failed_ids
 
 
 def test_lane_manifest_ids_run_beside_the_registry_in_all_three_spellings(tmp_path):
@@ -152,16 +213,84 @@ def test_lane_manifest_ids_run_beside_the_registry_in_all_three_spellings(tmp_pa
     assert f"{f}::test_holds" in result.executed
 
 
-def test_missing_lane_manifests_are_an_error_not_an_empty_lane(tmp_path):
+def _registry(repo: Path, rows: list) -> None:
+    (repo / REGISTRY).write_text(json.dumps(rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("path, text, named", [
+    (LANE_01, "[]", LANE_01),
+    (LANE_01, '[{"id": "B", ', LANE_01),
+    (LANE_01, '{"id": "B"}', LANE_01),
+    (LANE_01, json.dumps([{"id": "A", "nodeids": [DIR_TEST]}, {"id": "B7", "nodeids": []}]), f"{LANE_01} row B7"),
+    (LANE_01, None, LANE_01),                                                  # deleted
+    ("docs/sync/review/canary-lanes-20270101/lane-09.json", '[{"id": "Z", "nodeids": ["tests/test_canary_x.py::test_holds"]}]',
+     "docs/sync/review/canary-lanes-20270101/lane-09.json"),                   # there, not listed
+    (canary_lane.MANIFEST_LIST, None, canary_lane.MANIFEST_LIST),
+    (REGISTRY, "[]", "fork-features.json"),
+    (REGISTRY, '[{"feature": ', "fork-features.json"),
+    (REGISTRY, '[{"feature": "beta", "tests": []}]', "fork-features.json row beta"),
+    (REGISTRY, '[{"feature": "beta"}]', "fork-features.json row beta"),
+])
+def test_an_input_that_names_no_test_is_red_and_named(tmp_path, path, text, named):
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
+    if text is None:
+        (repo / path).unlink()
+    else:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text, encoding="utf-8")
+    result = _run(repo)
+    assert named in result.failed_ids
+    assert any(line.startswith("BAD INPUT") and named.split(" row ")[-1] in line for line in result.failures)
+    assert DIR_TEST in result.executed   # the rest of the lane still ran
+
+
+def test_a_manifest_row_that_says_why_it_has_no_test_is_accepted(tmp_path):
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
+    (repo / LANE_01).write_text(json.dumps([{"id": "A", "nodeids": [DIR_TEST]}, {"id": "HA", "nodeids": [], "not_covered": "why"}]),
+                                encoding="utf-8")
+    result = _run(repo)
+    assert result.ok, result.failures
+
+
+def test_registering_the_canary_directory_does_not_hide_a_deleted_test_under_it(tmp_path):
+    # Prism 092956fec3a2
+    gone = "tests/fork_canaries/test_dir.py::test_gone"
+    result = _run(_lane_repo(tmp_path, [gone, canary_lane.CANARY_DIR]))
+    assert result.not_collected == {gone} and DIR_TEST in result.executed
+
+
+@pytest.mark.parametrize("marker, body", [("@pytest.mark.xfail", "assert False"), ("", "pytest.xfail('later')"),
+                                          ("@pytest.mark.xfail(strict=True)", "pytest.xfail('later')")])
+def test_non_strict_xfail_is_red(tmp_path, marker, body):
+    repo = _lane_repo(tmp_path, ["tests/test_soft.py::test_soft"])
+    (repo / "tests/test_soft.py").write_text(f"import pytest\n\n{marker}\ndef test_soft():\n    {body}\n", encoding="utf-8")
+    result = _run(repo)
+    assert result.failed_ids == {"tests/test_soft.py::test_soft"} and "non-strict xfail" in result.failures[0]
+
+
+def test_parts_cover_every_file_once_and_take_about_equal_time(tmp_path):
     repo = _lane_repo(tmp_path, [])
-    (repo / "docs/sync/review/canary-lanes-20261222/lane-01.json").unlink()
-    with pytest.raises(ValueError, match="lane manifests"):
-        _run(repo)
+    files = {f"tests/test_{i}.py": [f"tests/test_{i}.py::test_a"] for i in range(23)}
+    slow = {"tests/test_0.py": 90, "tests/test_1.py": 40}
+    (repo / canary_lane.SLOW_FILES).write_text("# s file\n" + "".join(f"{s} {f}\n" for f, s in slow.items()), encoding="utf-8")
+    parts = [canary_lane.select_part(repo, files, (k, 4)) for k in range(1, 5)]
+    assert sorted(f for part in parts for f in part) == sorted(files)
+    seconds = [sum(slow.get(f, canary_lane.OTHER_FILE_S) for f in part) for part in parts]
+    assert max(seconds) - min(seconds) <= canary_lane.OTHER_FILE_S
+
+
+def test_the_workflow_runs_every_part():
+    yaml = pytest.importorskip("yaml")
+    job = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]["canary-lane"]
+    lanes = job["strategy"]["matrix"]["lane"]
+    parts = [lane.split()[1] for lane in lanes if lane.startswith("files ")]
+    assert parts == [f"{k}/{len(parts)}" for k in range(1, len(parts) + 1)]
+    assert sorted(set(lanes) - {f"files {part}" for part in parts}) == ["dir", "ptb"]
 
 
 def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_path):
     # test_b passes alone and fails after test_a in the same interpreter: only the shared process sees it
-    repo = _lane_repo(tmp_path, [])
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
     d = repo / "tests/fork_canaries"
     (d / "test_a.py").write_text("import sys\n\ndef test_a():\n    sys.leaked = 1\n", encoding="utf-8")
     (d / "test_b.py").write_text("import sys\n\ndef test_b():\n    assert not hasattr(sys, 'leaked')\n", encoding="utf-8")
@@ -176,7 +305,7 @@ def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_p
 def test_json_record_counts_and_exit_code(tmp_path, capsys):
     f = "tests/test_canary_x.py"
     repo = _lane_repo(tmp_path, [f"{f}::test_holds", f"{f}::test_red", f"{f}::test_gone", f"{f}::test_skipped_here"])
-    _allow(repo, f"{f}::test_skipped_here | nonexistent-os | only runs there\n")
+    _allow(repo, f"{f}::test_skipped_here | fleet-host | only runs there\n")
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "x")
     out = tmp_path / "record.json"
@@ -184,7 +313,7 @@ def test_json_record_counts_and_exit_code(tmp_path, capsys):
     got = json.loads(out.read_text(encoding="utf-8"))
     assert got.pop("seconds") >= 0
     assert got == {"sha": _git(repo, "rev-parse", "HEAD"), "group": "all", "passed": 2, "failed": 1,
-                   "skipped_allowed": 1, "not_collected": 1, "failed_ids": [f"{f}::test_gone", f"{f}::test_red"]}
+                   "skipped_allowed": 1, "failed_allowed": 0, "not_collected": 1, "failed_ids": [f"{f}::test_gone", f"{f}::test_red"]}
 
 
 def test_renamed_or_deleted_nodeid_is_red_with_repoint_remedy(tmp_path):

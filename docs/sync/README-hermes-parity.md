@@ -32,11 +32,16 @@ timestamp) and show in the gate detail as "acknowledged".
 `python -m scripts.hermes_parity canary-lane --ptb-python <python with python-telegram-bot> [--json <file>]`
 runs every test id of `docs/sync/fork-features.json` and of the lane manifests
 (`docs/sync/review/canary-lanes-*/lane-*.json`) and reads each item's outcome.
-Passed or strict-xfailed = covered. Failed = RED. Not collected = RED ("repoint or
-record coverage_gap"). Skipped = RED unless `docs/sync/fork-canary-skip-allow.txt`
-names it with a platform and a reason. Two shapes: `tests/fork_canaries` as one
-pytest process (`--group dir`: a canary that only passes or fails beside its
-neighbours shows up there), every other id one process per file (`--group files`).
+Passed or strict-xfailed = covered. Failed, or a non-strict xfail = RED. Not
+collected = RED ("repoint or record coverage_gap"). Skipped = RED unless
+`docs/sync/fork-canary-skip-allow.txt` names that exact test with a known platform
+and a reason. An input that names no test is RED too: an empty or unreadable
+registry or lane manifest, a row without ids, or a lane manifest that is missing
+from the tree or from `docs/sync/fork-canary-manifests.txt` (add a new one there).
+Two shapes: `tests/fork_canaries` as one pytest process
+(`--group dir`: a canary that only passes or fails beside its neighbours shows up
+there), every other id one process per file (`--group files`, which CI splits with
+`--part K/N`).
 Files that need a real python-telegram-bot run under `--ptb-python` (`--group ptb`
 when the current interpreter has it). The last lines are a JSON record and
 GREEN/RED; exit 1 on RED.
