@@ -163,6 +163,9 @@ def verify_unchanged(workspace: Path, reclaimed: dict) -> None:
     """The deleter's last read: the tree must still be what the capture holds."""
     if plan(workspace).fingerprint != reclaimed["fingerprint"]:
         raise ks.SurvivorUnavailable("survivor_unavailable: reclaim held (workspace changed after its capture)")
+    held = ks.git_hold(workspace)   # last: the scan skips residue dirs, so a clone landing there changes no fingerprint
+    if held:
+        raise ks.SurvivorUnavailable(f"survivor_unavailable: reclaim held ({held})")
 
 
 def record(conn, task_id: str, reclaimed: dict) -> dict:

@@ -197,6 +197,21 @@ def test_a_clone_made_after_the_capture_is_held(board, monkeypatch):
     assert (ws / "late" / ".git").is_dir()
 
 
+def test_a_clone_that_lands_during_the_last_scan_is_held(board, monkeypatch):
+    """Prism 635ea6b1e863: under a residue dir it changes no fingerprint."""
+    tid, ws = held_done_card(board)
+    real, calls = kr._scan, []
+
+    def scan(workspace):
+        calls.append(workspace)
+        if len(calls) == 2:
+            git(ws, "init", "-q", "node_modules/late")
+        return real(workspace)
+    monkeypatch.setattr(kr, "_scan", scan)
+    assert kr.sweep(board, dry_run=False, min_age_days=0)[0]["outcome"] == "held"
+    assert len(calls) == 2 and (ws / "node_modules" / "late" / ".git").is_dir()
+
+
 def test_cli_apply_needs_the_operator_token(board, capsys, monkeypatch):
     tid, ws = held_done_card(board)
     monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
