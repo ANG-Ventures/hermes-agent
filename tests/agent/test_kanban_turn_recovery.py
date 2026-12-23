@@ -46,7 +46,7 @@ from agent.kanban_turn_recovery import (
 from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 KANBAN_ENV = (
     "HERMES_KANBAN_TASK",

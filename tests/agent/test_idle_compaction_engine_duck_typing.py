@@ -32,7 +32,7 @@ from tests.agent.test_idle_compaction_lock_and_guards import (
     _run_prologue,
 )
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _engine_like_compressor(*, target_ratio: float | None = 0.30) -> MagicMock:

@@ -7,7 +7,7 @@ user_msg dict → _flush_messages_to_session_db passes it to append_message),
 not a hand-built row — that's the test-honesty gate the spec's AC-14 requires.
 """
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def test_flush_persists_platform_message_id_when_stamped(tmp_path):
