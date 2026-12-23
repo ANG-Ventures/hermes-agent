@@ -105,12 +105,14 @@ def redact_registered_vault_values(text: str) -> str:
     """Exact-substring scrub of every vault secret / configured credential registered for the current profile,
     every value served this session, and every never-print op-cache value (t_68a28e58). Valid JSON in stays
     valid JSON out, and a value written with JSON escapes is still found (``_exact_json_guard``)."""
-    if not isinstance(text, str) or not text or _EXACT_OFF.get():
+    if not isinstance(text, str) or not text or _JUDGING.get():
         return text
     return _exact_json_guard(text)
 
 
-_EXACT_OFF = contextvars.ContextVar("redact_exact_off", default=False)  # set only by egress_rules (t_a8b33652)
+# Set only by egress_rules, which decides and never masks: the exact-value masks are off (t_a8b33652) and a match of a
+# harmless shape is spared (t_9ab6df44, "harmless shapes" below). Everywhere else every match is masked.
+_JUDGING = contextvars.ContextVar("redact_judging", default=False)
 
 
 def _registered_values(min_fill: int = 0) -> list:
@@ -704,6 +706,8 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # again only erases what the sentinel deliberately kept — the vendor label (``Digest ***`` →
     # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Same guard _redact_python_repr_fields uses.
     if value == "***" or value.startswith("«redacted"):
+        return False
+    if _JUDGING.get() and _is_no_credential(value, human_chosen=_has_word_bounded_keyword(key, _PASSWORD_KEY_RE)):
         return False
     if check_keyword and not _key_has_secret_keyword(key):
         return False
@@ -1327,7 +1331,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             if _bare in _GIT_IDENTITY_NAMES:
                 return m.group(0)
             # ``PASS=174 FAIL=0`` test summary, not a password (fork #1025).
-            if _is_test_pass_counter(m):
+            if _is_test_pass_counter(m) or (_JUDGING.get() and _is_pass_result(m)):
                 return m.group(0)
             if _bare in _PASS_WORD_ENV_NAMES:
                 return m.group(0)
@@ -1700,6 +1704,103 @@ def _json_words(value, acc: set) -> set:
     return acc
 
 
+# --- harmless shapes (t_9ab6df44) ---
+# A refused text holds its card until the operator releases it by hand, so a shape that recurs on the board and is never a
+# credential is a standing chore. While egress_rules judges a text, a match is spared when the WHOLE of it is one of these
+# shapes; a match with anything else in it counts as before. No other caller spares anything (:data:`_JUDGING`).
+_CLOSING = "`'\"])},;.:"
+_CLOSERS = f"[{re.escape(_CLOSING)}]*"
+# A mask and the punctuation that closes it: in backticks the rules take the closing backtick into the value, so it is no
+# longer the bare mask they leave alone.
+_MASKED_RE = re.compile(rf"\*{{3,}}{_CLOSERS}")
+# Words that say "not a real one", and the plain words seen beside them. A value is a placeholder only when EVERY word of
+# it is listed and one is a marker, so a word added here must be one that no generated key could spell.
+_PLACEHOLDER_MARKERS = frozenset("local test fixture example sample dummy fake synthetic placeholder".split())
+_PLACEHOLDER_WORDS = _PLACEHOLDER_MARKERS | frozenset("api dev eval higher key lower only role token value".split())
+_COUNT_RE = re.compile(rf"\d{{1,3}}(?:/\d{{1,3}})?{_CLOSERS}")
+_VERDICT_WORD_RE = re.compile(rf"[A-Za-z]{{1,5}}{_CLOSERS}")
+_LOGIN_WORD_RE = re.compile(r"(?<![a-z])(?:user(?:name)?|log[io]n|log in|ssh|root|toor|admin|guest|passwd|password)(?![a-z])",
+                            re.IGNORECASE)
+_VALUE_ENDS_RE = re.compile(rf"{_CLOSERS}(?:\s|\Z)")
+_AUTH_SCHEME_RE = re.compile(r"(?:bearer|basic|token|digest)\s+", re.IGNORECASE)
+_VENDOR_PREFIX_ONLY_RE = re.compile(r"sk-ant-[a-z]{2,6}\d{2}-")   # the public prefix with no key after it
+# A key wrapped or spaced after its prefix: the prefix is then all the vendor rule sees of it.
+_VENDOR_SPLIT_KEY_RE = re.compile(rf"{_VENDOR_PREFIX_ONLY_RE.pattern}[^A-Za-z0-9_-]{{1,40}}[A-Za-z0-9_-]{{12,}}")
+
+
+def _is_placeholder(value: str) -> bool:
+    words = re.split(r"[-_]", value)
+    return len(words) > 1 and _PLACEHOLDER_WORDS.issuperset(words) and not _PLACEHOLDER_MARKERS.isdisjoint(words)
+
+
+def _is_no_credential(value: str, *, human_chosen: bool = False) -> bool:
+    """An already-masked value, or a placeholder (``local-eval-key``). ``human_chosen``: the key is a password's, and people do
+    pick such words for one, so there a placeholder is not spared."""
+    return _MASKED_RE.fullmatch(value) is not None or (not human_chosen and _is_placeholder(value.rstrip(_CLOSING)))
+
+
+def _is_pass_result(m) -> bool:
+    """A test result under a ``pass`` key, not a password: a count of at most three digits (``sim_pass=12``, ``3/3``; a
+    PIN has four), or ``PASS = slot``, the meaning of a verdict in prose: the bare key, spaces around the ``=``, a word
+    of at most five letters and no login word near it."""
+    name, quote, value = m.group(1), m.group(2), m.group(3)
+    words = re.split(r"[^a-z]+", name.lower())
+    if quote or "pass" not in words:
+        return False
+    if _COUNT_RE.fullmatch(value):
+        return not _key_has_secret_keyword("_".join(w for w in words if w != "pass"))
+    return (re.match(r"PASS\s+=\s", m.group(0)) is not None
+            and _VERDICT_WORD_RE.fullmatch(value) is not None
+            and _LOGIN_WORD_RE.search(m.string, max(0, m.start() - 120), m.end() + 120) is None)
+
+
+def _is_inbox_episode(m) -> bool:
+    """``inbox-ack:<12 hex>:<epoch>:<sha256>``, the agent inbox's episode id: ``<digits>:<30+ chars>`` is a bot token's
+    shape, but its secret is 35 characters, never 64 hex behind this head."""
+    return (not m.group(1) and len(m.group(2)) == 10 and re.fullmatch(r"[0-9a-f]{64}", m.group(3)) is not None
+            and re.fullmatch(r"inbox-ack:[0-9a-f]{12}:", m.string[max(0, m.start() - 23):m.start()]) is not None)
+
+
+def _is_fake_vendor_key(token: str, text: str) -> bool:
+    """A placeholder with a vendor's prefix (``sk-`` + ``ant-fixture123456``), or the prefix alone with no key near it."""
+    if _VENDOR_PREFIX_ONLY_RE.fullmatch(token):
+        return _VENDOR_SPLIT_KEY_RE.search(text) is None
+    m = re.fullmatch(r"sk-(?:ant-)?([a-z_-]+?)[-_]?(\d*)", token)
+    return m is not None and "1234567890".startswith(m.group(2)) and (
+        m.group(1) in _PLACEHOLDER_MARKERS or _is_placeholder(m.group(1)))
+
+
+def _vendor_key_sub(mask, text: str):
+    """The mask of one vendor-key match in ``text``."""
+    return lambda token: token if _JUDGING.get() and _is_fake_vendor_key(token, text) else mask(token)
+
+
+def _auth_header_sub(m) -> str:
+    if _JUDGING.get() and _is_no_credential(m.group(3)) and (not m.group(2) or _AUTH_SCHEME_RE.fullmatch(m.group(2))):
+        return m.group(0)
+    return m.group(1) + (m.group(2) or "") + _mask_token(m.group(3))
+
+
+def _secret_header_sub(m) -> str:
+    if _JUDGING.get() and _is_no_credential(m.group(2)):
+        return m.group(0)
+    return m.group(1) + _mask_token(m.group(2))
+
+
+def _bot_token_sub(m) -> str:
+    if _JUDGING.get() and _is_inbox_episode(m):
+        return m.group(0)
+    return f"{m.group(1) or ''}{m.group(2)}:***"
+
+
+def _bearer_sub(m) -> str:
+    # The rule stops at the first character outside its class: spared only when the value ends there too.
+    if (_JUDGING.get() and _is_no_credential(m.group(0).split(None, 1)[1])
+            and _VALUE_ENDS_RE.match(m.string, m.end())):
+        return m.group(0)
+    return "Bearer [redacted]"
+
+
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False,
                           file_read: bool = False, secret_file: bool = False,
                           redact_url_credentials: bool = False) -> str:
@@ -1756,7 +1857,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
 
     # Control/zero-width chars can split a token body so _PREFIX_RE alone misses it.
     if _has_known_prefix_substring(text):
-        _prefix_sub = _mask_token_nonreusable if file_read else _mask_token
+        _prefix_sub = _vendor_key_sub(_mask_token_nonreusable if file_read else _mask_token, text)
         if "..." in text or "…" in text:  # runs first: on the raw text, never on our own masks
             text = _elided_token_re(_PREFIX_SUBSTRINGS).sub(_mask_elided, text)
         # Control/zero-width chars (\\n, \\r, ESC, U+200B, …) split a token body so _PREFIX_RE cannot match
@@ -1779,11 +1880,11 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         text = _redact_assignments(text, mask_nonreusable=file_read)
 
     if "uthorization" in text or "UTHORIZATION" in text:  # cheapest gate over every casing
-        text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + (m.group(2) or "") + _mask_token(m.group(3)), text)
+        text = _AUTH_HEADER_RE.sub(_auth_header_sub, text)
 
     if ":" in text:
-        text = _SECRET_HEADER_RE.sub(lambda m: m.group(1) + _mask_token(m.group(2)), text)
-        text = _TELEGRAM_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}:***", text)
+        text = _SECRET_HEADER_RE.sub(_secret_header_sub, text)
+        text = _TELEGRAM_RE.sub(_bot_token_sub, text)
 
     if "BEGIN" in text and "-----" in text:
         text = _PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
@@ -1814,7 +1915,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if "&" in text and "=" in text:
         text = _redact_form_body(text)
 
-    if "+" in text:
+    if "+" in text and not _JUDGING.get():   # a phone number is private, not a credential: no reason to refuse a text
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
 
     if file_read:  # file content keeps its bytes; a re-serialised document would be written back by an edit
@@ -1995,7 +2096,7 @@ def redact_for_egress(text: str) -> str:
     except Exception:
         return REDACTION_UNAVAILABLE
     if "earer" in text:
-        text = _BEARER_RESIDUE_RE.sub("Bearer [redacted]", text)
+        text = _BEARER_RESIDUE_RE.sub(_bearer_sub, text)
     return text
 
 
@@ -2040,21 +2141,25 @@ def known_secret_classes(text: str):
     return tuple(sorted(found))
 
 
+def _drop_vendor_keys(text: str) -> str:
+    mask = _vendor_key_sub(_mask_token, text)
+    text = _mask_control_split_tokens(_elided_token_re(_PREFIX_SUBSTRINGS).sub(_mask_elided, text), mask)
+    return _ZHIPU_API_KEY_RE.sub("", _PREFIX_RE.sub(lambda m: mask(m.group(1)), text))
+
+
 # The pattern passes of :func:`redact_for_egress` by name, each run on the raw text on its own. Names say the kind of
 # rule, never a part of the match (a vendor prefix is one).
 _EGRESS_RULES = (
-    ("vendor_key", lambda t: _ZHIPU_API_KEY_RE.sub("", _PREFIX_RE.sub("", _mask_control_split_tokens(
-        _elided_token_re(_PREFIX_SUBSTRINGS).sub(_mask_elided, t), _mask_token)))),
+    ("vendor_key", _drop_vendor_keys),
     ("ssn_or_otp_seed", _redact_ssn_and_otp_seeds),
     ("assignment", _redact_assignments),
-    ("auth_header", lambda t: _SECRET_HEADER_RE.sub("", _AUTH_HEADER_RE.sub("", t))),
-    ("bot_token", lambda t: _TELEGRAM_RE.sub("", t)),
+    ("auth_header", lambda t: _SECRET_HEADER_RE.sub(_secret_header_sub, _AUTH_HEADER_RE.sub(_auth_header_sub, t))),
+    ("bot_token", lambda t: _TELEGRAM_RE.sub(_bot_token_sub, t)),
     ("private_key", lambda t: _PRIVATE_KEY_RE.sub("", t)),
     ("url_credential", lambda t: _redact_url_credentials(t, False)),
     ("jwt", lambda t: _JWT_RE.sub("", t)),
     ("form_body", _redact_form_body),
-    ("phone_number", lambda t: _SIGNAL_PHONE_RE.sub("", t)),
-    ("bearer", lambda t: _BEARER_RESIDUE_RE.sub("", t)),
+    ("bearer", lambda t: _BEARER_RESIDUE_RE.sub(_bearer_sub, t)),
 )
 
 
@@ -2062,10 +2167,10 @@ REDACTOR_FAILED = ("redactor_failed",)
 
 
 def egress_rules(text: str) -> tuple:
-    """Which pattern rules make :func:`redact_for_egress` change ``text``, with the exact-value masks off: () when none
-    does, whatever this process knows or was served. ``other``: only the passes together do (the JSON structure pass).
-    :data:`REDACTOR_FAILED`: that cannot be told."""
-    off = _EXACT_OFF.set(True)
+    """Which pattern rules make :func:`redact_for_egress` change ``text``, with the exact-value masks off and the
+    harmless shapes and phone numbers spared: () when none does, whatever this process knows or was served. ``other``:
+    only the passes together do (the JSON structure pass). :data:`REDACTOR_FAILED`: that cannot be told."""
+    judging = _JUDGING.set(True)
     try:
         out = redact_for_egress(text)
         if out == text:
@@ -2076,7 +2181,7 @@ def egress_rules(text: str) -> tuple:
     except Exception:
         return REDACTOR_FAILED
     finally:
-        _EXACT_OFF.reset(off)
+        _JUDGING.reset(judging)
 
 
 _TRACKER_FIELD_HINT_RE = re.compile(r"passkey|torrent_pass|cookie|mam_?id|cf_clearance|\"pass\"", re.IGNORECASE)
