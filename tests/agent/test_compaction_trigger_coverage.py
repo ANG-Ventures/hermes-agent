@@ -97,7 +97,7 @@ def test_every_manual_surface_passes_the_manual_label():
     attribution fails here — its compressions would log trigger=UNATTRIBUTED."""
     core = REPO / "agent" / "conversation_compression_manual.py"
     core_text = core.read_text(errors="replace")
-    assert 'trigger_reason="manual_compress_command"' in core_text, (
+    assert 'trigger_reason=trigger or "manual_compress_command"' in core_text, (
         "shared manual-compress core (compress_now) does not pass "
         "trigger_reason=manual_compress_command"
     )

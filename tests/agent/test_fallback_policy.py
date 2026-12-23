@@ -1334,6 +1334,9 @@ _READ_ALLOW = {
     # announce's same-error backoff + cooldown rider are try_activate_fallback's own max()/read.
     ("agent/fallback_cooldown.py", "_fallback_chain_exhausted"),
     ("agent/chat_completion_helpers.py", "_announce_fallback_switch"),
+    # Not a restore decision: whether the gateway rebuilds the cached agent (upstream #167360). It must not follow the
+    # sticky gate, or a sticky fallback to another model would never be evicted.
+    ("agent/fallback_cooldown.py", "primary_still_benched"),
     ("agent/fallback_wiring.py", "restore_allowed"),                # the one restore predicate
     ("agent/fallback_policy.py", "restore_allowed"),
     ("agent/fallback_sticky_store.py", "get"),                     # the store accessor

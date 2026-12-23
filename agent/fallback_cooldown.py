@@ -160,8 +160,7 @@ def primary_still_benched(agent) -> bool:
     rt = getattr(agent, "_primary_runtime", None)
     if getattr(agent, "_fallback_activated", False) is not True or not isinstance(rt, dict):
         return False
-    from agent.fallback_wiring import restore_allowed
-    if not restore_allowed(agent, probe=False).allowed:  # the one reader of the cooldown and the sticky gate
+    if (getattr(agent, "_rate_limited_until", 0) or 0) > hermes_time.deadline_clock():
         return True
     provider, model = str(rt.get("provider") or "").strip().lower(), str(rt.get("model") or "").strip()
     from hermes_cli.chat_catalog import is_known_non_chat_model
