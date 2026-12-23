@@ -681,7 +681,7 @@ A7	card_prs readers outside kanban_db	hermes-agent	hermes_cli/kanban_open_pr.py,
 A8	card_prs readers in kanban_db and the dispatcher	hermes-agent	hermes_cli/kanban_db.py, hermes_cli/kanban_db_dispatch.py, +tests/hermes_cli/test_kanban_records_db_pr_readers.py	A7	test_kanban_records_db_pr_readers: with prs=read the respawn guard and the archive gate follow the row when branch and comments say otherwise	M	no
 A9	Review provenance from review_cycles	hermes-agent	hermes_cli/kanban_db.py, hermes_cli/kanban_db_dispatch.py, hermes_cli/kanban_lifecycle_guards.py, hermes_cli/kanban_lifecycle_repair.py, hermes_cli/kanban_continuation.py, hermes_cli/kanban_priority_door.py, hermes_cli/kanban_placement_failfast.py, hermes_cli/kanban_handback_new_head.py, gateway/kanban_boomerang_wake.py, plugins/kanban/dashboard/plugin_api.py, +tests/hermes_cli/test_kanban_records_review_readers.py	A2, A6, A8	test_kanban_records_review_readers: a send-back after two hand-overs and an unblock returns the card to its implementer with no event replay	L	no
 A10	Rulings, flagship and model-force readers from decisions	hermes-agent	hermes_cli/kanban_db.py, hermes_cli/kanban_db_dispatch.py, hermes_cli/kanban_worker_policy.py, hermes_cli/kanban_worker_route.py, hermes_cli/model_policy.py, +tests/hermes_cli/test_kanban_records_ruling_readers.py	A3, A6, A9	test_kanban_records_ruling_readers: with decisions=read a comment that only looks like a flagship override authorizes nothing	M	no
-A11	Delete the replaced text paths in hermes-agent	hermes-agent	hermes_cli/kanban_db.py, hermes_cli/kanban_db_dispatch.py, hermes_cli/kanban_open_pr.py, hermes_cli/kanban_pr_owner.py, hermes_cli/kanban_sign_grants.py, hermes_cli/kanban_lifecycle_repair.py, hermes_cli/kanban_worker_policy.py, +tests/hermes_cli/test_kanban_records_no_text_paths.py	A10	test_kanban_records_no_text_paths: none of the functions listed in sections 5, 6 and 8 exists	M	no
+A11	Delete the replaced text paths in hermes-agent	hermes-agent	hermes_cli/kanban_db.py, hermes_cli/kanban_db_dispatch.py, hermes_cli/kanban_open_pr.py, hermes_cli/kanban_pr_owner.py, hermes_cli/kanban_sign_grants.py, hermes_cli/kanban_lifecycle_repair.py, hermes_cli/kanban_worker_policy.py, +tests/hermes_cli/test_kanban_records_no_text_paths.py	A10	test_kanban_records_no_text_paths: none of the functions listed in section 18 exists	M	no
 H0	Read library and list of boards without the tables	hermes-home	+lib/card_records.py, +tests/test_card_records.py	A0	test_card_records: results equal the kernel's for the same fixture board; a locked or missing board raises Unreadable	M	no
 H1	Record a PR when it opens (webhook)	hermes-home	gh-webhook-consumer.py, +lib/pr_opened_record.py, +tests/test_pr_opened_record.py	A1, H0	test_pr_opened_record: an opened delivery with a card branch calls pr-opened once; a second delivery changes nothing	S	no
 H2	Holds: dual write, import, held() reads both; operator-read and label holds become rows	hermes-home	lib/pr_hold.py, lib/operator_read.py, hold-prs-by-card.py, hold-ready-page.py, operator-land.py, lib/operator_hold_gate.py, +tests/test_pr_hold_records.py	A4, H0	test_pr_hold_records: held() is true when either store holds, and true when the table is unreadable; import keeps every active hold	M	yes (OD4)
@@ -694,10 +694,10 @@ H8	Compute the change id once per head	hermes-home	+lib/pr_change.py, gh-webhook
 H9	Landing readers use the change id	hermes-home	lib/merge_policy.py, lib/land_on_approve.py, lib/merge_gate.py, lib/land_evaluator.py, lib/sendback.py, kanban-review-merge-pass.py, fr-auto-enqueue.py, +tests/test_change_carry_records.py	H6, H8	test_change_carry_records: an approval lands at a new head with the same change id without a second proof; no row means it does not carry	L	no
 H10	Prism readers use the change id	hermes-home	prism_soft_gate.py, +tests/test_prism_change_records.py	H7, H8	test_prism_change_records: merge-only, generated and patch carry give one answer from pr_changes	M	no
 H11	Retention for the new tables	hermes-home	kanban-events-retention.py, +tests/test_records_retention.py	A0	test_records_retention: archiving a card's comments keeps its verdict and hold rows; finding decisions go 90 days after the PR closes	S	no
-H12	Delete text paths: ownership, reviews, holds, landing carry	hermes-home	lib/pr_refs.py, lib/line_owner.py, session-overview.py, changes_hold.py, review_of_record.py, lib/review_records.py, lib/operator_verdict.py, lib/operator_identity.py, lib/pr_hold.py, lib/operator_read.py, ace_gate.py, lib/land_on_approve.py, lib/merge_policy.py, derived-approve-tick.py, lib/merge_gate.py, lib/land_evaluator.py, lib/sendback.py, kanban-review-merge-pass.py, +tests/test_no_text_paths_landing.py	H9	test_no_text_paths_landing: none of the functions listed in sections 5, 6, 7 and 9 for these files exists	L	no
-H13	Delete text paths: Prism verdicts, owners and carry	hermes-home	prism_soft_gate.py, prism-findings-route.py, lib/round_cap_override.py, +tests/test_no_text_paths_prism.py	H10	test_no_text_paths_prism: none of the functions listed in sections 5, 8 and 9 for these files exists; answers on GitHub PRs still count	M	no
+H12	Delete text paths: ownership, reviews, holds, landing carry	hermes-home	lib/pr_refs.py, lib/line_owner.py, session-overview.py, changes_hold.py, review_of_record.py, lib/review_records.py, lib/operator_verdict.py, lib/operator_identity.py, lib/pr_hold.py, lib/operator_read.py, ace_gate.py, lib/land_on_approve.py, lib/merge_policy.py, derived-approve-tick.py, lib/merge_gate.py, lib/land_evaluator.py, lib/sendback.py, kanban-review-merge-pass.py, +tests/test_no_text_paths_landing.py	H9	test_no_text_paths_landing: none of the functions listed in section 18 for these files exists	L	no
+H13	Delete text paths: Prism verdicts, owners and carry	hermes-home	prism_soft_gate.py, prism-findings-route.py, lib/round_cap_override.py, +tests/test_no_text_paths_prism.py	H10	test_no_text_paths_prism: none of the functions listed in section 18 for these files exists; answers on GitHub PRs still count	M	no
 H14	Close conditions decide the close	hermes-home	lib/close_on.py, close_contract.py, lib/closer_holds.py, lib/operator_approve.py, lib/merge_policy.py, kanban-review-merge-pass.py, lib/review_deadman_core.py, review-dwell-digest.py, review-backlog-reconcile.py, mq-review-card-closer.sh, factory-pr-cards.py, +tests/test_close_condition_records.py	A5, A6, H12	test_close_condition_records: a merged card with an open evidence condition stays open; one with no condition follows OD1	L	yes (OD1)
-H15	Delete the close-on predicate language and close prose parsing	hermes-home	lib/close_on.py, close_contract.py, lib/operator_approve.py, lib/merge_policy.py, kanban-review-merge-pass.py, +tests/test_no_text_paths_close.py	H14	test_no_text_paths_close: the functions listed in section 10 are gone; an old close-on: merged line still writes a row	M	yes (OD1)
+H15	Delete the close-on predicate language and close prose parsing	hermes-home	lib/close_on.py, close_contract.py, lib/operator_approve.py, lib/merge_policy.py, kanban-review-merge-pass.py, +tests/test_no_text_paths_close.py	H14	test_no_text_paths_close: the fault 6 functions listed in section 18 are gone; an old close-on: merged line still writes a row	M	yes (OD1)
 H16	Dependencies and base from pr_links and card_prs; restacking per OD2	hermes-home	kanban-review-merge-pass.py, lib/landable.py, restack-onto-main.py, +tests/test_pr_link_records.py	A4, H3, H15	test_pr_link_records: a lands_after row holds until the parent merges; "do not base on X" in prose changes nothing	M	yes (OD2)
 ```
 
@@ -706,3 +706,60 @@ H16	Dependencies and base from pr_links and card_prs; restacking per OD2	hermes-
 **First wave after A0, all in parallel:** A1, A2, A3, A4, A5, H0, H11.
 
 **Longest chain:** A0, A1, A6, H3, H5, H6, H9, H12, H14, H15, H16 (11 slices).
+
+## 18. Functions the deletion slices remove
+
+Measured spans. A slice that finds another live caller keeps that function and says so.
+
+| Fault | File | Lines | Names |
+|---|---|---|---|
+| 1 | VA hermes_cli/kanban_db.py | 68 | `_card_recorded_pr_refs`, `_routed_own_prs`, `_CARD_ID_OWNER_RE`, `_pr_belongs_to_other_card`, `_pr_owned_by_card` |
+| 1 | VA hermes_cli/kanban_db_dispatch.py | 65 | `timed_out_handback_pr`, `_card_repo` |
+| 1 | VA hermes_cli/kanban_open_pr.py | 96 | `recorded_pr_refs`, `authored_pr_refs`, `branch_names_other_card`, `branch_names_card`, `branch_is_operators`, `find_done_with_open_pr` |
+| 1 | VA hermes_cli/kanban_pr_owner.py | 67 | `targets_from`, `card_pr_targets`, `pr_cards` |
+| 1 | VA hermes_cli/kanban_sign_grants.py | 40 | `_run_meta_pr_keys`, `card_pr_keys`, `authored_pr_keys` |
+| 1 | VH lib/pr_refs.py | 154 | `REPO_HINTS`, `pr_card`, `handoff_text`, `own_pr_text`, `own_pr_text_of`, `handoff_prs`, `warn_unresolved`, `_retarget_rows`, `retarget_posted`, `apply_retargets`, `card_text`, `card_prs`, `closer_claims`, `release_prs`, `owned_prs` |
+| 1 | VH kanban-review-merge-pass.py | 8 | `merge_reason` |
+| 1 | VH lib/merge_policy.py | 33 | `implementing_card`, `owner_pr_card`, `operator_read_cards` |
+| 1 | VH lib/land_on_approve.py | 19 | `pr_named_cards`, `names_pr`, `pr_side_holds` |
+| 1 | VH changes_hold.py | 119 | `cards_for_pr`, `foreign` |
+| 1 | VH prism-findings-route.py | 255 | `_runs_naming_pr`, `_cards_naming_pr_text`, `card_records_pr`, `OwnerResolver` |
+| 1 | VH prism_soft_gate.py | 57 | `pr_cards`, `header_cards`, `rebind_own_keys` |
+| 1 | VH lib/line_owner.py | 59 | `_binding`, `_candidates`, `_rank` |
+| 1 | VH session-overview.py | 60 | `card_own_claims`, `card_pr_refs`, `pr_cards` |
+| 2 | VA hermes_cli/kanban_db.py | 157 | `_review_cycle_scan`, `_review_swaps`, `_REVIEW_EXIT_KINDS`, `_REVIEW_RESUME_KINDS`, `_latest_review_provenance`, `_review_handoff_implementer`, `_retry_status_for_run`, `_resume_status_from_events`, `_review_coverage_payload`, `_latest_review_coverage` |
+| 2 | VA hermes_cli/kanban_lifecycle_repair.py | 26 | `plan` |
+| 2 | VH review_of_record.py | 54 | `prose_index`, `parse` |
+| 2 | VH lib/operator_verdict.py | 64 | `coverage_verdict`, `close_verdict` |
+| 2 | VH lib/operator_identity.py | 42 | `prose_overrides_records`, `is_machine_comment`, `_records` |
+| 2 | VH lib/land_on_approve.py | 81 | `recent_approvals`, `sendback_refusal` |
+| 2 | VH derived-approve-tick.py | 123 | `sendback_reads`, `sendback_applies`, `_delegated_review_sendback` |
+| 2 | VH lib/review_records.py | 23 | `review_records` |
+| 2 | VH lib/merge_policy.py | 18 | `stamp_decision` |
+| 2 | VH changes_hold.py | 32 | `_coverage`, `_request_head` |
+| 3 | VH lib/land_on_approve.py | 80 | `MERGE_HOLD_RX`, `merge_hold_reason`, `card_holds`, `merge_holds`, `derived_merge_hold`, `operator_hold` |
+| 3 | VH ace_gate.py | 48 | `is_review_hold`, `_walk_holds`, `review_hold` |
+| 3 | VH lib/operator_read.py | 28 | `verified`, `comments`, `labeled_by`, `mark` |
+| 3 | VH lib/pr_hold.py | 124 | `_scan`, `rows`, `pr_rows`, `_la`, `repair`, `_walk`, `open_sets`, `_lifted_for`, `_moved`, `moved_hold` |
+| 4 | VA hermes_cli/kanban_db.py | 169 | `_HOME_RULING_COMMENT_RE`, `_RULING_MSG_RE`, `home_ruling_msg_id`, `_check_ruling_precedence`, `_is_ruling_answer`, `_ruled_since_block`, `_card_flagship_authorized`, `_check_flagship_override_body`, `model_force_comment_present` |
+| 4 | VA hermes_cli/kanban_worker_policy.py | 52 | `find_ruled_parent`, `_NEEDS_RULING_RE`, `RULING_AUTHORS` |
+| 4 | VH prism_soft_gate.py | 182 | `_answer_matches`, `_in_code`, `_answer_rows`, `_answer_stream`, `_answer_map`, `prose_answers` |
+| 4 | VH prism-findings-route.py | 45 | `_OVERRIDE_RE`, `OPERATOR_RULING_LINE`, `round_cap_override` |
+| 4 | VH lib/round_cap_override.py | 35 | `has_override`, `active_override` |
+| 5 | VH prism_soft_gate.py | 215 | `merge_only_source`, `merge_only_carried`, `generated_fold_match`, `carried_heads`, `collapse`, `_carried_refute`, `pending_carry` |
+| 5 | VH lib/merge_policy.py | 74 | `carry_record`, `carry_candidate`, `bound_base`, `retarget_base`, `retarget_source` |
+| 5 | VH lib/land_on_approve.py | 42 | `carry_to`, `_carry_or_moved` |
+| 5 | VH lib/merge_gate.py | 31 | `fold_carry` |
+| 5 | VH lib/land_evaluator.py | 13 | `_carried_from` |
+| 5 | VH lib/sendback.py | 22 | `_carried`, `stamp_head_carry` |
+| 5 | VH kanban-review-merge-pass.py | 33 | `carry_skipped_head` |
+| 5 | VH review_of_record.py | 6 | `sha_match` |
+| 6 | VH lib/close_on.py | 609 | `_pred`, `parse`, `statements`, `_cron_ok`, `_snapshot`, `_alerts_rows`, `_alerts_quiet`, `_relay_mark`, `_deployed`, `_pr_merged`, `_file_exists`, `_portal`, `evaluate`, `_hold_verdict`, `latest`, `parse_release`, `land_pr_hold`, `parse_land_pr_hold`, `_wall_epoch`, `cron_next`, `job_next`, `_record_gate`, `_approve_release`, `release` |
+| 6 | VH lib/operator_approve.py | 38 | `prior_release_decision`, `release_line` |
+| 6 | VH lib/merge_policy.py | 18 | `stamp_decision` |
+| 6 | VH close_contract.py | 129 | `_proven`, `_gate_in`, `readback_block`, `readback_gate`, `gate` |
+| 6 | VH kanban-review-merge-pass.py | 141 | `NEG_ACCEPT_RE`, `ACCEPTANCE_RE`, `land_pr_label_exempt`, `land_pr_release`, `close_gate_sendback` |
+| 7 | VH kanban-review-merge-pass.py | 156 | `DEP_RE`, `short_repo`, `unmerged_deps`, `STACKED_ON_RE`, `operator_label`, `stacked_on`, `RETARGET_RE`, `replay_pending`, `_stamped` |
+| 7 | VH lib/landable.py | 72 | `STACK_MARK`, `_negated`, `_declares`, `base_declared` |
+
+Sum: 4082 lines. `stamp_decision` (18 lines) is counted under faults 2 and 6.
