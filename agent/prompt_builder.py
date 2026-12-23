@@ -276,6 +276,10 @@ SKILLS_GUIDANCE = (
     "remaining `[SKILL_PRUNED]` markers for that same skill; they are historical artifacts of earlier compactions."
 )
 
+#: t_cf95bcf6 (Ace 2026-12-23): the ONE comment rule. Part of the worker brief below and of the ``kanban_comment``
+#: tool description; tests/tools/test_kanban_comment_rule.py holds both to it.
+KANBAN_COMMENT_RULE = "A comment states only what the next agent needs; no ACK."
+
 # Only a card that decomposes can use this block, so the dispatcher stamps every worker with
 # KANBAN_DECOMPOSES_ENV and kanban_guidance() drops it for the rest (t_1993506d).
 KANBAN_ORCHESTRATOR_GUIDANCE = (
@@ -345,7 +349,8 @@ KANBAN_GUIDANCE = (
     "7. **Flag collision hotspots; don't pile on.** If your change keeps colliding with sibling branches in one file, "
     "or a file your diff touches shows up in other cards' recent comments, do not silently add more to it: leave a "
     "`kanban_comment` starting with `hotspot: <path> — <one-line reason>` on your card and repeat the flag in your "
-    "completion metadata, so the orchestrator can decompose that file before more work lands on it.\n"
+    "completion metadata, so the orchestrator can decompose that file before more work lands on it. "
+    f"{KANBAN_COMMENT_RULE}\n"
     "\n"
     + KANBAN_ORCHESTRATOR_GUIDANCE +
     "## Reference details that change outcomes\n\n"

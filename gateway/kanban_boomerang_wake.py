@@ -2270,8 +2270,24 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "attempts": 0, "created_at": _time.time()}
 
 
+ONE_COMMENT_STOP_FILE = "boomerang-one-comment.disabled"
+
+
+def _verdict_on_card(comments: list, summary: str, tag: str) -> bool:
+    """t_cf95bcf6: the executor's own ``[boomerang-wake] <action>:`` comment of this delegation already says
+    ``summary``, so the ``boomerang:`` breadcrumb would repeat it (12-16..12-23: 6,079 of 13,133 comments by this
+    author were such repeats). Kill switch: ``<HERMES_HOME>/state/boomerang-one-comment.disabled``."""
+    from hermes_constants import get_hermes_home
+
+    if (get_hermes_home() / "state" / ONE_COMMENT_STOP_FILE).exists():
+        return False
+    return any(c.author == AUTHOR and c.body.startswith(f"{MARKER} ") and summary in c.body
+               and tag[:-1] in c.body for c in comments)
+
+
 def _breadcrumb(entry: dict, result: dict) -> None:
-    """The card's ``boomerang:`` comment, once per delegation. Best-effort: a failure logs and never
+    """The card's ``boomerang:`` comment, once per delegation and only when no executor comment of that delegation
+    carries the same summary. Best-effort: a failure logs and never
     raises past the handback (ruling t_e98f651e-handback-first-then-everything, Prism 9def48086ed1)."""
     from hermes_cli import kanban_db as kb
 
@@ -2281,8 +2297,10 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     try:
         conn = kb.connect(board=entry.get("board"))
         try:
-            if not any(c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
-                       for c in kb.list_comments(conn, entry["task_id"])):
+            comments = kb.list_comments(conn, entry["task_id"])
+            if not _verdict_on_card(comments, summary, tag) and not any(
+                    c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
+                    for c in comments):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
                     kb.add_comment(conn, entry["task_id"], AUTHOR, f"boomerang: {row} {summary} {tag}")
         finally:

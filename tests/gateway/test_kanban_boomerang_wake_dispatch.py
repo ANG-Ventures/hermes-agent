@@ -1848,7 +1848,7 @@ def test_proof_token_past_300_never_reaches_the_breadcrumb(env):
     assert summary.index("GATE-PROVEN") > 300
     _run(env, entry, "completed", _verdict(entry, "surface", summary=summary, evidence=["probe"]))
     comments, runs, events = _card_texts(tid)
-    assert any(b.startswith("boomerang: ") for b in comments), comments
+    assert any(b.startswith(f"{ah.MARKER} surfaced: Owner read") for b in comments), comments
     assert not [t for t in comments + runs + events if "GATE-PROVEN" in t]
 
 

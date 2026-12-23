@@ -316,7 +316,8 @@ KANBAN_COMMENT_SCHEMA = _schema(
         "Append a comment to a task's thread. Use for durable notes "
         "that should outlive this run (questions for the next worker, "
         "partial findings, rationale). Ephemeral reasoning doesn't "
-        "belong here — use your normal response instead."
+        "belong here — use your normal response instead. "
+        "A comment states only what the next agent needs; no ACK."
     ),
     {
         "task_id": _prop("string", (
