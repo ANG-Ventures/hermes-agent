@@ -1901,7 +1901,7 @@ class GatewayInboundMixin(
         # Fork: synthetic gateway events (boot auto-resume, queued continuations, internal re-prompts)
         # must never impersonate the user — stamping "[<user>] " onto an EMPTY internal event turned it
         # non-empty and skipped the reason-aware recovery note downstream (2026-07-10 live incident).
-        if not getattr(event, "internal", False):
+        if getattr(event, "internal", False) is not True:
             from gateway.config import session_isolation_flags
             group_per_user, thread_per_user = session_isolation_flags(self.config, source.platform)
             message_text = label_shared_sender(

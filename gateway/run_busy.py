@@ -2856,8 +2856,8 @@ class GatewayBusySessionMixin:
         self._revoke_slash_confirm_for_stop(event, quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # Hard-kill: a soft interrupt can't reach a truly hung executor thread.
         from gateway.run import _INTERRUPT_REASON_STOP
-        # /stop ends the TURN only: background units and background processes this chat started, in this
-        # turn or an earlier one, keep running (t_8c4608e6; upstream's wider sweep dccbdaf9263 is not taken).
+        # /stop ends the TURN: background units (t_8c4608e6) and jobs earlier turns started keep running.
+        # Upstream's sweep of every process this chat ever started (dccbdaf9263) is not taken (R3-5).
         await _busy_accepted()
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
