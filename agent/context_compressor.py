@@ -5316,7 +5316,6 @@ Write only the summary body. Do not include any preamble or prefix."""
             # Old tail content is kept as delimited reference BEFORE the summary; the end marker goes last.
             prefix = _MERGED_PRIOR_CONTEXT_HEADER + "\n"
             suffix = "\n\n" + _MERGED_SUMMARY_DELIMITER + "\n\n" + summary + "\n\n" + _SUMMARY_END_MARKER
-            drop_stale_api_content(msg)
             msg["content"] = _append_text_to_content(
                 _append_text_to_content(old_content, suffix, prepend=False), prefix, prepend=True,
             )
