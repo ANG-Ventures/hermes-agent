@@ -2332,6 +2332,7 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
             "is_batch": True, "results": result.get("results") or [],
             "live_transcripts": result.get("live_transcripts"), "error": result.get("error"),
             "total_duration_seconds": result.get("total_duration_seconds"),
+            **{k: result[k] for k in _store.PLACEMENT_KEYS if k in result},
             **({"group": result["group"]} if result.get("group") is not None else {})}
     else:
         payload = {

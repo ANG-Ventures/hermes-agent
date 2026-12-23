@@ -11015,7 +11015,8 @@ def _default_spawn(
     limits_prefix = _kpb.worker_limits_launcher_argv(nproc_limit, cpu_nice)
     # macOS: nice alone leaves the worker in the gateway's own QoS class and
     # I/O tier, so worker pytest/git storms still starve the resident gateway
-    # (t_14c130aa). Clamp QoS via exec-form taskpolicy; it keeps the pid.
+    # (t_14c130aa). Clamp QoS via exec-form taskpolicy; it keeps the pid. It
+    # follows the launcher, whose hook spawner must start unclamped (t_132b3fdd).
     darwin_prefix = _kb.worker_darwin_qos_prefix(cpu_priority_mode)
     # Module-form argv carries its import root to the worker (5392a83ccd) and
     # a Linux host wraps the worker in a restart-safe scope (eb28bc1bf7);
@@ -11025,7 +11026,7 @@ def _default_spawn(
     cmd = _restart_safe_worker_argv(task, cmd)
     from tools.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
-    spawn_cmd = [*darwin_prefix, *limits_prefix, *cmd]
+    spawn_cmd = [*limits_prefix, *darwin_prefix, *cmd]
     _kb._log.info(
         "PHASE=worker_spawn task=%s profile=%s cpu_priority=%s nice=%s darwin_policy=%s nproc=%s",
         task.id,

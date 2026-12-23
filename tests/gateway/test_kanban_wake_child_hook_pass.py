@@ -236,10 +236,11 @@ def test_allow_path_kwargs_equal_main(monkeypatch, route, mode):
     calls = _delegate(monkeypatch)
     parent = _parent()
     _with_route(route, lambda: ah._run_child_once(parent, "g", mode, route))
-    # main's call: delegate_task(goal=..., parent_agent=parent, **fresh, **delegate_kwargs(route, mode))
+    # main's call: delegate_task(goal=..., parent_agent=parent, **fresh, **delegate_kwargs(route, mode), studio_reason=...)
     main = {"goal": "g", "parent_agent": parent, **({"context": ah.FRESH_BRIEF} if mode != "fork" else {}),
-            **wcr.delegate_kwargs(route, mode)}
+            **wcr.delegate_kwargs(route, mode), "studio_reason": calls[0]["studio_reason"]}
     [kw] = calls
+    assert "live board" in kw["studio_reason"]  # t_4b6e6c7a: a pool host has neither the board nor the scripts
     assert list(kw) == list(main) and kw == main
 
 

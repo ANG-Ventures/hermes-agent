@@ -448,6 +448,13 @@ def _held_by_requires(res) -> int:
                if a.get("host") == "none" and str(waits.get(tid, "")).startswith("requires_unsatisfied"))
 
 
+def _held_by_start_line(res) -> bool:
+    """The agent start line held a ready card this tick (t_5cacdb6f): nothing starts on purpose, so a tick without a
+    spawn is neither starvation nor a stuck dispatcher."""
+    from hermes_cli.studio_agent_pause import is_load_wait
+    return any(is_load_wait(why) for why in (getattr(res, "placement_waits", None) or {}).values())
+
+
 def _dispatch_starvation_reasons(res) -> str:
     """Render the actual refusals, not inferred placement failures."""
     reasons = {}
@@ -515,8 +522,9 @@ def _resolve_dispatch_starvation(slug: str) -> bool:
 class _BoardStarvation:
     """Zero-spawn episodes per board. Only a spawn, or no ready card, ends one (t_2ce8f50b).
 
-    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause, an
-    unreadable board or only ``requires:``-held ready cards neither advances nor resets it. The marker file
+    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause, a hold
+    of the agent start line, an unreadable board or only ``requires:``-held ready cards neither advances nor resets
+    it. The marker file
     outlives the gateway, so a restart that cures the starvation still resolves the inbox item the old process opened.
     """
 
@@ -1621,6 +1629,8 @@ def _stall_streak_is_bad(ready_pending, any_spawned, results, *, guard_stuck=Fal
         for name in _BENIGN_DECLINE_FIELDS:
             if getattr(res, name, None):
                 declined_benign = True
+        if _held_by_start_line(res):
+            declined_benign = True
     return fault_seen or not declined_benign
 
 
@@ -4719,7 +4729,7 @@ class GatewayKanbanWatchersMixin:
                 _now = time.time()
                 if _total > 0 or (slug in _demand_read and _ready == 0):
                     _starvation.ended(slug)
-                elif _ready > _held_by_requires(res) and _allowance:
+                elif _ready > _held_by_requires(res) and _allowance and not _held_by_start_line(res):
                     _starvation.starved(slug, _now, (
                         f"allowance={_allowance}, quota={_quota}, ready={_ready}. Refusals: {reasons}"))
                 else:

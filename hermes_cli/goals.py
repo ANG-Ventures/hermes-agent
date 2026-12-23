@@ -1346,8 +1346,10 @@ def judge_goal(
     active_delegations: int = 0,
     completion_handoff: bool = False,
     cancel_check: Optional[Callable[[], bool]] = None,
+    max_total_s: Optional[float] = None,
 ) -> Tuple[str, str, bool, Optional[Dict[str, Any]], bool]:
-    """Ask the auxiliary model whether the goal is satisfied.
+    """Ask the auxiliary model whether the goal is satisfied. ``max_total_s`` caps this whole call
+    (every fallback route together) below the configured limits; None = the configured limits.
 
     Returns ``(verdict, reason, parse_failed, wait_directive, transport_failed)``; verdict is done /
     blocked / continue / wait / skipped. ``parse_failed`` means unusable output; transport errors
@@ -1402,6 +1404,10 @@ def judge_goal(
     try:
         from hermes_cli.goal_judge_chain import chain_config, judge_chain
         policy = chain_config(timeout)
+        if max_total_s is not None:
+            timeout = min(timeout, max_total_s)
+            if policy is not None:
+                policy = (policy[0], min(policy[1], max_total_s))
         if policy is not None:
             return judge_chain(policy, system_prompt, prompt, _goal_judge_max_tokens(), _parse_judge_response,
                                cancel_check=cancel_check)
@@ -1447,6 +1453,13 @@ def goal_judge_available() -> bool:
     return client is not None and bool(model)
 
 
+# Both judge passes of one handoff share this budget. It must stay under the 420 s tool deadline with room
+# for the block write: the 75+45+45+45 s fallback chain run twice is exactly 420 s, so the worker got a bare
+# "timed out" while its card was being blocked behind it (34 calls on 2026-12-23, t_a930ac05). 300 s still
+# gives the second pass a full primary-route attempt after a first pass that timed out on every route.
+_HANDOFF_JUDGE_BUDGET_S = 300.0
+
+
 def kanban_handoff_rejection(
     task: Any,
     evidence: str,
@@ -1470,8 +1483,9 @@ def kanban_handoff_rejection(
         kanban_complete receipt (that receipt cannot exist before this call).
       * A real verdict gates: ``done`` -> None, anything else -> the reason.
       * A judge ERROR (transport failure / exception / unparseable reply):
-          - the owning worker (resolver returns a run id) retries once, then
-            the card is blocked ``transient`` with the error named;
+          - the owning worker (resolver returns a run id) retries once inside
+            ``_HANDOFF_JUDGE_BUDGET_S``, then the card is blocked
+            ``transient`` with the error named;
           - an operator (no owned run) fails open, with a ``judge_error``
             event recorded on the caller's ``conn`` for audit.
     Uses the caller's ``conn``; never opens its own.
@@ -1484,12 +1498,17 @@ def kanban_handoff_rejection(
         judge = judge_goal
     worker_run_id = worker_run_id_for(task_id) if task_id else None
     reason = "judge unavailable"
-    for _ in range(2 if worker_run_id is not None else 1):
+    deadline = time.monotonic() + _HANDOFF_JUDGE_BUDGET_S
+    for attempt in range(2 if worker_run_id is not None else 1):
+        left = deadline - time.monotonic()
+        if attempt and left <= 0:
+            break
         try:
             verdict, reason, parse_failed, _, transport_failed = judge(
                 goal=f"{task.title}\n\n{task.body or ''}".strip(),
                 last_response=(evidence or "").strip(),
                 completion_handoff=True,
+                max_total_s=left,
             )
         except Exception as exc:
             verdict, reason, parse_failed, transport_failed = (
