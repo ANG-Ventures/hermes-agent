@@ -31,7 +31,6 @@ The assembler reads `lane-08.json`; a path not listed there was not changed.
 | persistence/core/errors.py | `RewindWouldOrphanError`, `TranscriptInvariantError` |
 | hermes_state_ext.py | trigram and session-list config gates |
 | hermes_test_context.py | nobody's file: takes upstream's new rule that `run_tests_parallel.py` is a test runner. The merge had put that rule in guard.py only, where the fork no longer defines the predicate |
-| hermes_undo.py | nobody's file: imports |
 | scripts/ci/check_backend_imports.py | nobody's file: `hermes_state_ext` and `hermes_state_roots` are pure helpers, not the stand-in |
 | new: persistence/sqlite/{_last_active,fork}.py, conversation/_store/{fork_undo,fork_reads,skew,resume_markers,session_list_denorm}.py, gateway/_route_validation.py | homes of the fork-only `SessionDB` methods |
 
@@ -91,6 +90,7 @@ NO-GUARD: `sweep_desktop_auto_resume_state` and `get_last_turn_usage` have no st
 FOLLOWUP: persistence/sqlite/_state/lockowners.py needs, in `_write_record` (line 234), `from persistence.sqlite._state.holders import describe_holder_pid` in place of `from hermes_state_holders import ...` (module is gone; the error is swallowed, so the lock-holder ledger stops silently). Lane 50's extra edit.
 FOLLOWUP: gateway/session_persistence.py line 760 (lane 34's branch at the time) calls `self._seed_chat_model_pins(entries)`; only `SessionStore._seed_chat_model_pins_locked(self)` exists, in gateway/session.py and in ours. Lane 34 has to settle the name and the argument.
 FOLLOWUP: agent/session_persistence.py (lane 33) needs the fork's `write_user_row_content` (agent/turn_context.py and agent/route_identity.py use it), `recompute_last_active=True` on the turn's batch append, and the skip of superseded rows. Without them test_hermes_state_standin.py (2) and test_session_list_denorm_reland.py (3) are red.
+FOLLOWUP: tests/agent/test_redact_served_replies_logs.py line 295 and tests/discord/test_restart_backfill_steered_message.py line 139 import the removed hermes_state_messages; new home persistence/sqlite/conversation/_store/messages.py (functions take `holder` first). No lane lists them.
 FOLLOWUP: scripts/ci/state_db_access_allowlist.tsv needs the fork files that open or query a state.db themselves (about 30: the LCM plugin, the kanban modules, a few gateway files and scripts). Run `python scripts/ci/check_backend_imports.py` on the assembled tree and list what it prints. Nobody's file; the list depends on the other lanes, so I left it.
 
 No OPERATOR-DECISION.
@@ -107,7 +107,7 @@ MISSING-vs-ours tests/hermes_cli/test_session_system_prompt_dedup.py 14 _prompt_
 MISSING-vs-ours tests/test_state_db_recover_hint_pasteable.py 1 test_every_sqlite3_recover_remedy_in_hermes_state_is_escaped
 MISSING-vs-theirs tests/persistence_sqlite/core/test_writer_conn_thread_safety.py 1 TestSystemErrorTransactionBoundary.test_matching_error_inside_callback_is_not_replayed
 MISSING-vs-ours tests/state/test_writer_conn_thread_safety.py 6 TestConcurrentReadersDoNotRaceTheWriter TestConcurrentReadersDoNotRaceTheWriter._run_race TestConcurrentReadersDoNotRaceTheWriter.test_activity_label_noop_fast_path_race_free TestConcurrentReadersDoNotRaceTheWriter.test_compression_lock_holder_reads_race_free TestConcurrentReadersDoNotRaceTheWriter.test_pending_handoff_reads_race_free TestConcurrentReadersDoNotRaceTheWriter.test_unlocked_writer_conn_use_is_enumerated
-files 45 marker lines 0 all compile
+files 44 marker lines 0 all compile
 ```
 
 No DUP line: no function or test name is defined twice in a file. The missing names are explained above; for the tests they are upstream's own removals, except the two moved prompt cases, the renamed `..._in_the_repair_module_is_escaped` and the three hammering cases.
