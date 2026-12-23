@@ -201,7 +201,7 @@ def waiting_counts() -> dict:
     out: dict = {}
     for path in (_state_dir() / WAITING_DIR_NAME).glob("*.json"):
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc = json.loads(path.read_text(encoding="utf-8-sig"))
             if psutil.pid_exists(int(doc["pid"])):
                 out[str(doc["kind"])] = out.get(str(doc["kind"]), 0) + len(doc["ids"])
         except (OSError, ValueError, KeyError, TypeError):

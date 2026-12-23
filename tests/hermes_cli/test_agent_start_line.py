@@ -34,7 +34,7 @@ def load(home, monkeypatch):
 
 def _starts(home):
     p = home / admission.START_STATE_REL
-    return len(json.loads(p.read_text())["starts"]) if p.exists() else 0
+    return len(json.loads(p.read_text(encoding="utf-8-sig"))["starts"]) if p.exists() else 0
 
 
 def _cards(conn, n, body="do the thing"):
