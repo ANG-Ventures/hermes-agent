@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db as kb
+from tests.hermes_cli.linear_fake import MeteredLinear
 
 pytestmark = pytest.mark.platforms("posix")   # the board sync lock is fcntl
 REPO = Path(__file__).resolve().parents[2]
@@ -59,12 +61,22 @@ def home(tmp_path, monkeypatch):
     return home
 
 
-def _rehearse(home, *argv):
-    report = home.parent / "report.json"
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {"PYTHONDONTWRITEBYTECODE": "1"}
-    done = subprocess.run([sys.executable, str(SCRIPT), str(home), "--json", str(report), *argv], cwd=home.parent, env=env,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
+def _run(home, *argv, **launch):
+    """The script in a shell whose own home is not the copy, unless ``launch`` says so."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {
+        "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": str(home.parent / "operator")} | launch
+    return subprocess.run([sys.executable, str(SCRIPT), str(home), "--json", str(home.parent / "report.json"), *argv],
+                          cwd=home.parent, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
+
+
+def _rehearse(home, *argv, **launch):
+    done, report = _run(home, *argv, **launch), home.parent / "report.json"
     return done, json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
+
+
+def _enrolled(db):
+    with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_checkpoint_local'").fetchone())
 
 
 def _clean_board(board, *, comments=30):
@@ -157,6 +169,59 @@ def test_refuses_an_enrolled_copy_and_a_linked_file(home):
     assert linked.returncode == 2 and "rehearse on a copy" in linked.stderr
 
 
+def test_refuses_a_board_file_that_links_out_of_the_home(home):
+    outside = home.parent / "custom-live"
+    outside.mkdir()
+    (home / "kanban.db").rename(outside / "kanban.db")
+    (home / "kanban.db").symlink_to(outside / "kanban.db")
+    done, report = _rehearse(home, "--board", "default")
+    assert done.returncode == 2 and "rehearse on a copy" in done.stderr and report is None, done.stdout + done.stderr
+    assert not _enrolled(outside / "kanban.db")
+
+
+@pytest.mark.parametrize("var, below", [
+    ("HERMES_HOME", "."), ("HERMES_HOME", "profiles/coder"), ("HERMES_KANBAN_HOME", ".")])
+def test_refuses_the_home_its_own_shell_uses(home, var, below):
+    done, report = _rehearse(home, "--board", "side-board", **{var: str(home / below)})
+    assert done.returncode == 2 and "live Hermes home" in done.stderr and report is None, done.stdout + done.stderr
+    assert not _enrolled(kb.kanban_db_path("side-board"))
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_the_report_replaces_no_file(home, linked):
+    live, report = home.parent / "live.db", home.parent / "report.json"
+    live.write_bytes(b"a live board")
+    if linked:
+        report.symlink_to(live)
+    else:
+        live.rename(report)
+    done = _run(home, "--board", "side-board")
+    assert report.read_bytes() == b"a live board"
+    assert done.returncode == 2 and "report.json" in done.stderr, done.stdout + done.stderr
+    assert not _enrolled(kb.kanban_db_path("side-board"))
+
+
+def test_two_teams_may_share_a_namespace(home):
+    (home / "config.yaml").write_text(CONFIG.replace("rehearsal-side", "rehearsal-default").replace(
+        "team_id: team-one", "team_id: team-two", 1), encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        kb.create_task(conn, title=f"{MARK} alone")
+    _clean_board("side-board", comments=1)
+    done, report = _rehearse(home)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [board["sent"]["card"] for board in report["boards"]] == [1, 2]
+
+
+def test_a_rejected_request_is_in_both_logs():
+    fake = MeteredLinear()
+    body = json.dumps({"operationName": "Viewer", "query": "", "variables": {}}).encode()
+    fake.request_cap = len(body) - 1
+    assert fake.post("", body, {}, 1)[0] == 413
+    fake.hourly = 1
+    assert fake.post("", body, {}, 1)[0] == 400
+    assert fake.http == ["Viewer"] * 2 and len(fake.sizes) == 2
+
+
 def test_no_connection_lookup_or_child_process_is_possible():
     probe = """
 import importlib.util, socket, subprocess, sys, urllib.request
@@ -166,7 +231,8 @@ sys.modules["linear_rehearse"] = script
 spec.loader.exec_module(script)
 tried = script.deny_network()
 for call in (lambda: socket.create_connection(("127.0.0.1", 9)), lambda: socket.socket().connect_ex(("127.0.0.1", 9)),
-             lambda: urllib.request.urlopen("http://127.0.0.1:9"), lambda: subprocess.run(["true"])):
+             lambda: socket.getnameinfo(("127.0.0.1", 9), 0), lambda: urllib.request.urlopen("http://127.0.0.1:9"),
+             lambda: subprocess.run(["true"])):
     try:
         call()
     except (PermissionError, urllib.error.URLError) as exc:
@@ -177,4 +243,4 @@ print(sum(tried.values()))
 """
     done = subprocess.run([sys.executable, "-c", probe, str(SCRIPT)], stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, timeout=60)
-    assert done.returncode == 0 and int(done.stdout) >= 4, done.stdout + done.stderr
+    assert done.returncode == 0 and int(done.stdout) >= 5, done.stdout + done.stderr

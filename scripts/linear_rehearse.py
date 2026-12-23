@@ -5,7 +5,8 @@
 HOME is a throwaway ``HERMES_HOME``: copied board files that were never enrolled, a ``config.yaml`` that routes them to
 ``linear`` (each with ``recovery_checkpoint: true``), and the host's secret stores (``secrets/op-cache``,
 ``state/secret-served``, ``config/secret-classes.json``; links are fine, they are only read). The copies are enrolled
-and written to; a home or board file that is, or is linked to, a live one is refused.
+and written to. Refused: a home that is live or the shell's own ``HERMES_HOME``, a board file that is a hard link or
+lies outside HOME, and a report path that exists.
 
 Per board, through the real CLI parser and the registered tool: ``linear-sync`` until nothing more is sent, a cold
 ``linear-sync --rebuild`` in a blank home that holds only the config and the checkpoint, then ``show`` of every included
@@ -41,7 +42,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 DENIED = frozenset({
     "socket.connect", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo", "socket.gethostbyname",
-    "socket.gethostbyaddr", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.fork", "os.forkpty"})
+    "socket.gethostbyaddr", "socket.getnameinfo", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+    "os.fork", "os.forkpty"})
+MAX_SYNCS = 6   # per board; the loop ends earlier when nothing is pending or a run moved nothing more
 _CODE = re.compile(r"egress:[a-z_]+(?::[a-z_]+)?|[a-z]+(?:_[a-z]+)+|[A-Z][A-Za-z]*(?:Error|Refused)")
 # A refused field, and the harmless value that takes its place so the next refused field of the same record shows.
 NEUTRAL = {"title": ("title", "card"), "body": ("body", ""), "status": ("status", "todo"),
@@ -114,6 +117,13 @@ class Probe:
         return call
 
 
+def launch_roots() -> list:
+    """The board roots this shell itself uses, read before :func:`isolate`: no list of live roots has a custom home."""
+    from hermes_constants import get_default_hermes_root
+    pinned = os.environ.get("HERMES_KANBAN_HOME", "").strip()
+    return [root.expanduser().resolve() for root in (get_default_hermes_root(), *([Path(pinned)] if pinned else []))]
+
+
 def isolate(home: Path) -> None:
     """Point this process at ``home`` only, with no board pin, worker identity or Linear credential."""
     for name in list(os.environ):
@@ -154,13 +164,13 @@ def said(text: str) -> str:
     return next((line[:300] for line in text.splitlines() if line.startswith("kanban: ")), "")
 
 
-def boards_of(home: Path, wanted: list) -> dict:
+def boards_of(home: Path, wanted: list, launched: list) -> dict:
     """``{board: settings}`` of the copies to rehearse; :class:`Refused` for anything live, enrolled or unrouted."""
     from hermes_cli import kanban_backend_setting as kbs, kanban_db as kb, kanban_db_connect as kbc
     from hermes_cli import kanban_linear_out as lo
-    live = [root.resolve() for root in kb._production_kanban_roots()]
+    live = [*launched, *(root.resolve() for root in kb._production_kanban_roots())]
     if any(home == root or root in home.parents for root in live):
-        raise Refused(f"{home} is a live Hermes home; rehearse on copies")
+        raise Refused(f"{home} is, or is inside, a live Hermes home (or this shell's HERMES_HOME); rehearse on copies")
     found = {}
     for board in wanted or sorted(kb.linear_backend_boards()):
         try:
@@ -173,7 +183,8 @@ def boards_of(home: Path, wanted: list) -> dict:
         db = kb.kanban_db_path(board)
         if not db.is_file():
             raise Refused(f"{board}: no copied board file at {db}")
-        if any(root in db.resolve().parents for root in live) or db.stat().st_nlink != 1:
+        real = db.resolve()
+        if home not in real.parents or any(root in real.parents for root in live) or real.stat().st_nlink != 1:
             raise Refused(f"{board}: {db} is linked to another file; rehearse on a copy")
         with kbc.connect_closing(board=board, readonly=True) as conn:
             if lo._owner_row(conn) is not None or lo._unenrolled_boards(conn):
@@ -201,15 +212,18 @@ def local_records(conn) -> dict:
     return records
 
 
-def provider_records(fake, namespace: str) -> dict:
-    """The same shape, read from the fake's store and not through the transport. A stored text that is not what Linear
-    makes of the source text is no match."""
+def provider_records(fake, settings: dict) -> dict:
+    """The same shape, read from the fake's store and not through the transport. The boards share one fake: a board's
+    records are those of its team and namespace. A stored text that is not what Linear makes of the source text is no
+    match."""
     from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_transport as lt
     from tests.hermes_cli.linear_fake import linear_markdown
     records = {}
     for issue in fake.issues.values():
+        if issue["team"] != settings["team_id"]:
+            continue
         for url, attachment in issue["attachments"].items():
-            if not url.startswith(f"{lt.URL_ROOT}{namespace}/"):
+            if not url.startswith(f"{lt.URL_ROOT}{settings['namespace']}/"):
                 continue
             meta = attachment["metadata"]
             card, tid, index = meta.get("card") or {}, meta["task_id"], meta["comments"]
@@ -323,14 +337,14 @@ def check_shows(board: str, blank: Path, local: dict) -> dict:
     return {**result, "seconds": time.perf_counter() - start}
 
 
-def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, max_syncs: int) -> dict:
+def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path) -> dict:
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
     from hermes_cli import kanban_linear_out as lo
     probe.reset()
     first = len(fake.http)
     report: dict = {"board": board, "syncs": [], "error": ""}
     pending: dict = {}
-    for n in range(1, max_syncs + 1):
+    for n in range(1, MAX_SYNCS + 1):
         step(board, f"sync {n}")
         start, requests, busy, before = time.perf_counter(), len(fake.http), fake.seconds, set(pending)
         rc, _out, err = verb("--board", board, "linear-sync")
@@ -354,7 +368,7 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
                            if kind == "card" and value[2] not in ("done", "archived", "cancelled"))
     report["claims_refused"] = {code: n for code, n in sorted(refusals.items()) if code}
     witness = cp.read(cp._path(cp.operational_path(kb.kanban_db_path(board))))
-    remote = provider_records(fake, settings["namespace"])
+    remote = provider_records(fake, settings)
     differ = sorted(f"{kind} {key}" for kind, key in local.keys() | remote.keys()
                     if (kind, key) not in pending and local.get((kind, key)) != remote.get((kind, key)))
     codes = Counter(code for _, found in pending.values() for _, code in found)
@@ -437,20 +451,22 @@ def main(argv: list | None = None) -> int:
     ap = argparse.ArgumentParser(description="Rehearse a Linear enrolment of copied boards, offline.")
     ap.add_argument("home", type=Path, help="throwaway HERMES_HOME with the copied boards; it is written to")
     ap.add_argument("--board", action="append", default=[], help="only this board (repeatable; default: every linear one)")
-    ap.add_argument("--max-syncs", type=int, default=6, help="stop after this many linear-sync runs per board")
-    ap.add_argument("--json", type=Path, help="also write the report here")
+    ap.add_argument("--json", type=Path, help="also write the report here; the file must not exist")
     args = ap.parse_args(argv)
     home = args.home.resolve()
+    sys.path.insert(0, str(REPO))
+    launched = launch_roots()
     isolate(home)
     logs = LogCount()
     logging.getLogger().addHandler(logs)
-    sys.path.insert(0, str(REPO))
     from hermes_cli import kanban_linear_transport as lt, linear_client as lc
     from tests.hermes_cli.linear_fake import MeteredLinear
     tried = deny_network()
     try:
-        boards = boards_of(home, args.board)
-    except Refused as exc:
+        boards = boards_of(home, args.board, launched)
+        # A new file, made before the run: an existing path may be, or link to, a live board.
+        report_file = args.json.open("x", encoding="utf-8") if args.json else None
+    except (Refused, OSError) as exc:
         print(f"linear_rehearse: refused: {exc}", file=sys.stderr)
         return 2
     fake, probe, build = MeteredLinear(), Probe(), lt.build
@@ -462,7 +478,7 @@ def main(argv: list | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="linear-rehearse-", dir=home.parent) as tmp:
         for board, settings in boards.items():
             try:
-                reports.append(rehearse(board, settings, fake, probe, home, Path(tmp).resolve(), args.max_syncs))
+                reports.append(rehearse(board, settings, fake, probe, home, Path(tmp).resolve()))
             except Exception as exc:   # its message could quote a card: name the type and the place only
                 frame = exc.__traceback__
                 while frame.tb_next:
@@ -482,8 +498,9 @@ def main(argv: list | None = None) -> int:
           f"network attempts refused: {sum(network.values())}; child processes refused: {children}\n"
           f"log lines (warning or worse): {dict(logs.seen) or 'none'}\n"
           f"{'PASS' if ok else 'FAIL'}  rehearsal")
-    if args.json:
-        args.json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if report_file:
+        with report_file:
+            report_file.write(json.dumps(summary, indent=2) + "\n")
     return 0 if ok else 1
 
 

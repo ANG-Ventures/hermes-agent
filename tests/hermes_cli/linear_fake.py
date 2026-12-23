@@ -407,11 +407,13 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
                 self._sent_at.popleft()
             if len(self._sent_at) >= self.hourly:
                 self.limited += 1
+                self.http.append(json.loads(body)["operationName"])
                 return 400, {}, json.dumps({"errors": [{"message": "Rate limit exceeded",
                                                        "extensions": {"code": "RATELIMITED"}}]}).encode()
             self._sent_at.append(start)
             if len(body) > self.request_cap:
                 self.over_cap += 1
+                self.http.append(json.loads(body)["operationName"])
                 return 413, {}, b"{}"
             return super().post(url, body, headers, timeout)
         finally:
