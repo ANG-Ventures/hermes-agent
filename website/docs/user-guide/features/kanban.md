@@ -289,6 +289,7 @@ hermes kanban --board atm10-server create "Restart ATM server" --assignee ops
 # A verb on a card finds the card's board itself.
 hermes kanban show t_abc123
 hermes kanban locate t_abc123         # prints <slug><TAB><db path>
+hermes kanban cost t_abc123           # per-run tokens and list-price dollars (read-only)
 
 # Rename the display name (the slug is immutable — it's the directory name).
 hermes kanban boards rename atm10-server "ATM10 (Prod)"
