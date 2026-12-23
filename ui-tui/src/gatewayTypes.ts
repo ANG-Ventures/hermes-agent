@@ -297,6 +297,10 @@ export interface SessionUndoResponse {
   removed?: number
 }
 
+export interface SessionRedoResponse {
+  reactivated_count?: number
+}
+
 export interface SessionUsageResponse {
   active_subagents?: number
   avg_latency_s?: number

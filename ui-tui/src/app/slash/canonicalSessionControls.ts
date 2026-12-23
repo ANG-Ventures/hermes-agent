@@ -17,6 +17,9 @@ interface MutationGateway {
 // must query that receipt, not silently authorize another write at a new revision.
 const pending = new WeakMap<MutationGateway, Map<string, Record<string, unknown>>>()
 
+/** sid → the `rewound_ids` of each rewind sent from here (/undo, /retry, /rewind), newest last: /redo's stack. */
+export const undoneOperations = new Map<string, number[][]>()
+
 function modelPayload(arg: string) {
   const parts = arg.trim().split(/\s+/)
   const model = parts.shift()!
@@ -53,7 +56,8 @@ function modelPayload(arg: string) {
   return payload
 }
 
-export type CanonicalOperation = 'model' | 'branch' | 'compress' | 'delete' | 'rename' | 'rewind' | 'reasoning'
+export type CanonicalOperation =
+  'model' | 'branch' | 'compress' | 'delete' | 'rename' | 'rewind' | 'restore' | 'reasoning'
 
 /** The snapshot a mutation's CAS tuple was read from; `payload` may derive its target from it. */
 export interface MutationSnapshot {
@@ -153,6 +157,10 @@ export async function mutateCanonical(
     }
 
     requests.delete(key)
+
+    if (operation === 'rewind' && Array.isArray(result.rewound_ids) && result.rewound_ids.length) {
+      undoneOperations.set(sid, [...(undoneOperations.get(sid) ?? []), result.rewound_ids])
+    }
   } catch (error) {
     // A structured authority refusal is definitive; transport errors are not.
     if ((error as { data?: { reason?: string } })?.data?.reason) {

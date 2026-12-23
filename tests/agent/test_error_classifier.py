@@ -80,6 +80,7 @@ class TestFailoverReason:
             # 2026-10-01 parity sync — upstream members the merge adopted:
             "role_alternation",       # strict chat-template 400, merge-and-retry (agent/moa_alternation.py)
             "reasoning_mandatory", "incomplete_response", "model_entitlement", "upstream_blocked",
+            "data_policy_denied",  # v0.23.0: ends the turn, no fallback (parity slice 2, lane 20 ruling 2)
             "unknown",
         }
         actual = {r.value for r in FailoverReason}

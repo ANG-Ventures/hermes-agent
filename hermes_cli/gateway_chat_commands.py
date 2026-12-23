@@ -6,8 +6,10 @@ CLI ran in-process, mapped onto what the owner serves -- the mapping Ink uses
 (``ui-tui/src/app/slash/canonicalSessionCommands.ts``):
 
 - ``/title <name>`` -> ``session.mutate rename``; bare ``/title`` -> the owner's report
-- ``/undo [N]`` / ``/retry`` -> ``session.mutate rewind`` to the Nth-newest user turn
-  (``/undo`` puts the removed text back in the composer, ``/retry`` resubmits it)
+- ``/undo`` / ``/retry`` -> ``session.mutate rewind`` to the newest user turn (``/undo`` puts the
+  removed text back in the composer, ``/retry`` resubmits it); ``/undo N`` from 2 up counts
+  half-turns, as ``hermes chat`` does (fork)
+- ``/redo [N]`` -> ``session.mutate restore`` of what this view's last N rewinds removed (fork)
 - ``/new [title]`` / ``/reset`` -> ``session.create`` with this session's frozen launch request
 - ``/usage`` -> the owner's session report plus this view's last committed turn
 - ``/tools`` -> the toolsets frozen at launch
@@ -29,7 +31,8 @@ VIEW_ROUTES = {
     "quit": "detach", "stop": "session.interrupt", "approve": "approval.respond (prompt id)",
     "branch": "session.mutate branch", "model": "session.mutate model", "compress": "session.mutate compress",
     "yolo": "config.set yolo", "help": "local",
-    "title": "session.mutate rename", "undo": "session.mutate rewind", "retry": "session.mutate rewind + resubmit",
+    "title": "session.mutate rename", "undo": "session.mutate rewind",
+    "redo": "session.mutate restore", "retry": "session.mutate rewind + resubmit",
     "new": "session.create", "clear": "session.create", "usage": "slash.exec + last-turn receipt",
     "tools": "session.info launch toolsets",
 }
@@ -73,25 +76,32 @@ async def _mutate(view, operation, payload):
     return result
 
 
-async def _rewind(view, turns_back, *, retry=False):
-    """The rewound user turn's text (``/retry``: its lossless resend text), or None when there was
-    nothing to rewind."""
-    payload = _rewind_to(turns_back, retry=retry)
+async def _rewind(view, payload):
+    """The rewind's receipt, banked for /redo, or None when there was nothing to rewind."""
     result = await view.mutations.apply(view.client, view.session_id, "rewind", payload)
     if result.get("status") == "nothing" or not result.get("rewound_count"):
         view.mutations.acknowledge(view.session_id, "rewind", payload)
         return None
+    undone = view.mutations.undone.setdefault(view.session_id, [])
+    if result.get("rewound_ids") and result["rewound_ids"] not in undone[-1:]:  # a replayed receipt is banked once
+        undone.append(result["rewound_ids"])
     # Retained until the refresh lands: a repeat after a lost refresh replays this rewind instead of
     # deriving a new target from the already-shortened transcript (which would drop the turn before).
     snapshot = await view.client.rpc("session.resume", session_id=view.session_id)
     view.mutations.acknowledge(view.session_id, "rewind", payload)
     view.generation = snapshot["execution_generation"]
+    return result
+
+
+def _removed_text(result):
     content = (result.get("target_message") or {}).get("content")
-    if retry:
-        from agent.context_compressor import retryable_user_text
-        with contextlib.suppress(ValueError):
-            return retryable_user_text(content), result["rewound_count"]
-    return content if isinstance(content, str) else "", result["rewound_count"]
+    return content if isinstance(content, str) else ""
+
+
+def _count(name, rest):
+    if rest and not (rest.isdigit() and int(rest) > 0):
+        raise GatewayClientError(f"Usage: /{name} [N]")
+    return int(rest or 1)
 
 
 async def _title(view, rest):
@@ -103,26 +113,53 @@ async def _title(view, rest):
 
 async def _undo(view, rest):
     from agent.i18n import t
-    if rest and not (rest.isdigit() and int(rest) > 0):
-        raise GatewayClientError("Usage: /undo [N]")
-    turns = int(rest or 1)
-    rewound = await _rewind(view, turns)
-    if rewound is None:
+    count = _count("undo", rest)
+    result = await _rewind(view, _rewind_to(1) if count == 1 else {"half_turns": count})
+    if result is None:
         print(t("cli.session.undo_no_user_message"))
-        return
-    text, count = rewound
-    print(f"Undid {turns} turn{'s' if turns != 1 else ''} ({count} message(s)); the removed message is in the composer.")
-    view.prefill = text
+    elif count == 1:
+        print(f"Undid 1 turn ({result['rewound_count']} message(s)); the removed message is in the composer.")
+        view.prefill = _removed_text(result)
+    else:
+        print(f"Undid {result['half_turns']} half-turn(s) ({result['rewound_count']} message(s)).")
+        view.prefill = result.get("prefill_text") or ""
+
+
+async def _redo(view, rest):
+    """One ``restore`` per undone operation, newest first: the owner refuses (0 rows) an operation a
+    newer turn has replaced, and nothing older can come back past it."""
+    count, undone = _count("redo", rest), view.mutations.undone.get(view.session_id, [])
+    redone = restored = 0
+    try:
+        while undone and redone < count:
+            result = await _mutate(view, "restore", {"message_ids": undone[-1]})
+            if not result["restored_count"]:
+                undone.clear()
+                break
+            undone.pop()
+            view.generation = result["execution_generation"]
+            redone, restored = redone + 1, restored + result["restored_count"]
+    finally:  # an operation that failed stays banked; what came back before it is still reported
+        if redone:
+            print(f"Redid {redone} undo operation(s) ({restored} message(s) restored).")
+    if not redone:
+        print("Nothing to redo.")
 
 
 async def _retry(view, rest):
     from agent.i18n import t
-    rewound = await _rewind(view, 1, retry=True)
-    if rewound is None or not rewound[0].strip():
+    result = await _rewind(view, _rewind_to(1, retry=True))
+    text = ""
+    if result is not None:
+        from agent.context_compressor import retryable_user_text
+        text = _removed_text(result)
+        with contextlib.suppress(ValueError):
+            text = retryable_user_text((result.get("target_message") or {}).get("content"))
+    if not text.strip():
         print(t("cli.session.retry_no_user_message"))
         return
-    print(f"\n{'─' * 40}\n● {rewound[0]}", flush=True)
-    await view.submit(rewound[0])
+    print(f"\n{'─' * 40}\n● {text}", flush=True)
+    await view.submit(text)
 
 
 async def _new(view, rest):
@@ -205,8 +242,8 @@ async def forward(view, name, rest):
 
 _VIEW_CONTROLS = frozenset({"quit", "stop", "approve", "branch", "model", "compress", "yolo", "help"})
 # /clear is main's "new session + clear screen"; the gateway view keeps scrollback and starts fresh.
-_HANDLERS = {"title": _title, "undo": _undo, "retry": _retry, "new": _new, "clear": _new, "usage": _usage,
-             "tools": _tools}
+_HANDLERS = {"title": _title, "undo": _undo, "redo": _redo, "retry": _retry, "new": _new, "clear": _new,
+             "usage": _usage, "tools": _tools}
 
 
 async def run_command(view, command, rest):
@@ -231,5 +268,5 @@ def help_text():
     reports = " ".join(f"/{name}" for name in sorted(_READ_COMMANDS - {"help"}))
     return ("/stop, /approve <id> <choice>, /answer <id> <text>, /discard <admission_id> (turn lost during "
             "restart), /yolo [on|off], /quit (detach). /branch [title], /model <model> [--provider name], "
-            "/compress [here [N] | <focus>] [--preview]. /title [name], /undo [N], /retry, /new [title] "
+            "/compress [here [N] | <focus>] [--preview]. /title [name], /undo [N], /redo [N], /retry, /new [title] "
             f"(/reset), /usage, /tools.\nReports run by the gateway: {reports}.\nParity table: {PARITY_DOC}")

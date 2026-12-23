@@ -47,6 +47,10 @@ def validate_action(operation, payload):
             and type(payload.get('preserve_compaction_handoff', False)) is bool
             and type(payload.get('half_turn', False)) is bool):
         return
+    # Fork /undo N from a client without the stored rows: the owner picks the cut (``hermes_undo``).
+    if (operation == 'rewind' and set(payload) == {'half_turns'}
+            and type(payload['half_turns']) is int and payload['half_turns'] > 0):
+        return
     # Fork /redo: the ``rewound_ids`` one rewind receipt reported.
     if (operation == 'restore' and set(payload) == {'message_ids'} and isinstance(payload['message_ids'], list)
             and payload['message_ids'] and all(type(i) is int and i > 0 for i in payload['message_ids'])):
@@ -134,6 +138,8 @@ def _rewind(db, conn, session_id, payload):
     from hermes_state_local_lineage import local_physical_target
     physical = local_physical_target(conn, session_id)
     require_idle(db, conn, list({session_id, physical}))
+    if 'half_turns' in payload:
+        return _undo_half_turns(db, conn, session_id, physical, payload['half_turns'])
     # The client names the row: like a branch boundary it must be an active row of the physical
     # target. A row compaction archived (still shown, still carrying its id) would deactivate the
     # summary and every later turn, since both have larger ids. That refusal says so (``compacted:``
@@ -169,6 +175,24 @@ def _rewind(db, conn, session_id, payload):
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     return {session_id, physical}, {'rewound_count': len(ids), 'rewound_ids': ids, 'target_message': target,
         'new_head_id': head, 'replacement_message_id': replacement}
+
+
+def _undo_half_turns(db, conn, session_id, physical, count):
+    """Fork /undo N: the shared undo core picks the cut, the ``half_turn`` rewind makes it."""
+    import hermes_undo
+    from agent.message_content import flatten_message_text
+    rows = [db._row_to_message_dict(row, warn_context='undo', summary_flag=True) for row in conn.execute(
+        'SELECT * FROM messages WHERE session_id=? AND active=1 ORDER BY id', (physical,)).fetchall()]
+    target_id, _target, preserve_handoff = hermes_undo.plan_undo(rows, count)
+    if target_id is None:
+        return {session_id, physical}, {'rewound_count': 0, 'rewound_ids': []}
+    affected, result = _rewind(db, conn, session_id, {
+        'target_message_id': target_id, 'half_turn': True, 'preserve_compaction_handoff': preserve_handoff})
+    # What the composer gets: a compaction carrier's live ask, else the prompt the cut left unanswered.
+    prefill = (flatten_message_text(result['target_message'].get('content')) if preserve_handoff
+               else hermes_undo._prefill_from_tail(hermes_undo._tail_before_target(rows, target_id)))
+    return affected, {**result, 'prefill_text': prefill or None,
+                      'half_turns': min(count, len(hermes_undo._half_turn_group_starts(rows)))}
 
 
 def _restore(db, conn, session_id, payload):

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 
-import { lastTurnRewind } from '../app/slash/canonicalSessionCommands.js'
+import { retryTurnRewind } from '../app/slash/canonicalSessionCommands.js'
 import { canonicalRequest, canonicalResult } from '../canonicalGateway.js'
 import { toTranscriptMessages } from '../domain/messages.js'
 
@@ -44,6 +44,6 @@ it('renders display_messages and keeps the stored rows for rewind targeting', ()
   expect(text).not.toContain('OUT-OF-BAND')
   expect(rendered.filter(row => row.role === 'user').map(row => row.text)).toEqual(['run the tool', 'focus on the numbers'])
   expect(text).toContain('notes.txt')
-  // Controls still see the stored rows: /undo targets the steer row by its durable id.
-  expect(lastTurnRewind(snapshot)).toEqual({ target_message_id: 5 })
+  // Controls still see the stored rows: /retry targets the steer row by its durable id.
+  expect(retryTurnRewind(snapshot)).toEqual({ target_message_id: 5 })
 })

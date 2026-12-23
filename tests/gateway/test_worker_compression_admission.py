@@ -88,7 +88,8 @@ def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, end
         'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'context_length': 64000},
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},
-        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 12000, 'threshold': 0.5, 'in_place': False},
+        # 14000: the fork's rebuilt request is ~12.5K tokens, and this case pins exactly ONE rotation.
+        'compression': {'protect_first_n': 1, 'protect_last_n': 2, 'threshold_tokens': 14000, 'threshold': 0.5, 'in_place': False},
         'platform_toolsets': {'cli': []}}))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 64000 if name == 'original' else 1000000,

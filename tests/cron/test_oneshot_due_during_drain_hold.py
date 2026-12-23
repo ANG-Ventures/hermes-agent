@@ -66,8 +66,9 @@ def test_oneshot_due_during_a_drain_fires_once_the_next_gateway_ticks(cron_store
 
 
 @pytest.mark.parametrize("hold_ticks_ago,due_ago", [
-    ((3 * 3600 + 60, 3 * 3600), 3 * 3600 + 30),  # the drain's gateway never came back
-    (tuple(range(5 * 3600, 89, -60)), 5 * 3600),  # a live hold (external drain) ticking for hours
+    # Past the fork's 6 h restart catch-up window (parity slice 2, lane 22 ruling 2).
+    ((7 * 3600 + 60, 7 * 3600), 7 * 3600 + 30),  # the drain's gateway never came back
+    (tuple(range(9 * 3600, 89, -60)), 9 * 3600),  # a live hold (external drain) ticking for hours
 ], ids=["gateway-never-returned", "hours-long-live-hold"])
 def test_stale_oneshot_is_retired_despite_a_hold(cron_store, monkeypatch, hold_ticks_ago, due_ago):
     t0 = time.time()
