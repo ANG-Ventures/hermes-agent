@@ -33,5 +33,7 @@ async def test_transcription_start_is_logged_at_info_before_stt_runs(tmp_path, c
         result, transcripts = await runner._enrich_message_with_transcription("", [str(clip)])
 
     assert transcripts == ["hola"]
-    assert seen_before_stt == [[f"Transcribing user voice: {clip}"]]
+    [[started]] = seen_before_stt
+    assert started.startswith("stt: chat=") and started.endswith("transcription started")
+    assert clip.name not in started  # fork: INFO carries no path
     assert '"hola"' in result
