@@ -18218,15 +18218,21 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
 
 
 @_home_session_guarded("archive")
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
+                 release_children: bool = False, reparent: Optional[str] = None) -> bool:
     """Archive ``task_id``. Raises :class:`kanban_open_pr.ClosedUnmergedPrError` (no state change) when
-    the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189).
+    the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189), and
+    :class:`kanban_archive_guard.WaitingChildrenError` when open cards wait on it and neither
+    ``release_children`` nor ``reparent`` (an open card they wait on instead) was given (t_6b639ece).
 
     A *running* task's host-local worker is terminated after commit (#76196):
     the kill is contingent on THIS caller winning the archive transition, and
     ``archived`` is terminal so no dispatcher can spawn a duplicate off the
     released claim. ``signal_fn`` is the test seam for the termination signal."""
+    from hermes_cli import kanban_archive_guard as _kag
     _archive_closed_pr_gate(conn, task_id)
+    if reparent:
+        _kag.reparent_children(conn, task_id, reparent)
     # Capture the live worker BEFORE the UPDATE nulls worker_pid (t_89dfa2c9).
     # Archive used to drop the pid, end the run and rmtree the workspace while
     # the worker process kept running: t_cfbbf9a9's worker ran 12 more minutes
@@ -18241,6 +18247,8 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
     with write_txn(conn):
+        if not release_children:
+            _kag.refuse_if_waiting(conn, task_id, reparent)
         prior = conn.execute(
             "SELECT worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),

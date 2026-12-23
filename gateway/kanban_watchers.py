@@ -1933,7 +1933,7 @@ class GatewayKanbanWatchersMixin:
         )
         return source, identity
 
-    async def _deliver_control_wake(self, params: dict) -> dict:
+    async def _deliver_control_wake(self, params: dict, *, gated: bool = True) -> dict:
         """Run one cross-process wake (control-socket ``wake`` verb).
 
         ``params``: platform, chat_id, chat_type, text (required); thread_id,
@@ -1941,7 +1941,14 @@ class GatewayKanbanWatchersMixin:
         notifier's (``_build_wake_source``: live-routing identity fill,
         phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
+
+        ``defer: true`` (t_6b639ece): a wake the contention gate downgrades is
+        parked in ``kanban_wake_defer`` and delivered once when the gate clears
+        (or at its ceiling); the answer then carries ``deferred: true`` beside
+        ``downgraded``. Without that key nobody holds the message but the
+        caller. ``gated=False`` is that later delivery.
         """
+        from gateway import kanban_wake_defer as _defer
         from gateway.config import Platform as _Platform
         from gateway.wake import adapter_supports_push, deliver_wake
 
@@ -1988,11 +1995,24 @@ class GatewayKanbanWatchersMixin:
         # wakes a human:* owner's operator session (the review deadman), weighed
         # like the notifier's human-owned wakes (t_b7b31563): host load1 alone
         # never downgrades it, dispatcher proc_paused and the lane still do.
+        # Only a running notifier loop drains the deferred rows.
+        defer = gated and params.get("defer") is True and getattr(self, "_kanban_defer_ticking", False)
+        waiting = _defer.control_pending(self, params) if defer else None
+        if waiting:
+            return {"delivered": False, "error": f"deferred: {waiting}", "downgraded": waiting, "deferred": True}
         downgrade = await _to_thread_process_service(
             _wake_downgrade_reason, self,
             self._wake_gate_profile(plat, sub, profile or None),
             params.get("human_owner") is True,
-        )
+        ) if gated else None
+        if downgrade and defer:
+            try:
+                self._build_wake_source(plat, adapter, sub, profile=profile or None)
+            except Exception as exc:  # it could never be delivered: say so now
+                return _fail(f"{type(exc).__name__}: {exc}")
+            if await _defer.record_control(self, params=params, sub=sub, profile=profile, reason=downgrade):
+                return {"delivered": False, "error": f"deferred: {downgrade}",
+                        "downgraded": downgrade, "deferred": True}
         if downgrade:
             logger.info(
                 "control wake downgraded to notify on %s/%s: %s",
@@ -2205,6 +2225,7 @@ class GatewayKanbanWatchersMixin:
         # config change applies without a restart.
         _GC_INTERVAL_SECONDS = 3600.0
         _gc_next_at = 0.0  # 0 → sweep on the first tick after startup
+        self._kanban_defer_ticking = True  # from here on kanban_wake_defer.tick runs every poll
 
         while self._running:
             try:

@@ -4772,6 +4772,7 @@ def _cmd_triage_resolve(args: argparse.Namespace) -> int:
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_archive_guard import children_first
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
     if ids and purge_ids:
@@ -4787,12 +4788,14 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                                lambda tid: f"cannot delete {tid} (must already be archived)")
 
         failed = False
-        for tid in ids:
+        for tid in children_first(conn, ids):
             try:
-                archived = kb.SqliteRecordStore(conn).archive_task(tid)
-            except ClosedUnmergedPrError as closed_err:
+                archived = kb.SqliteRecordStore(conn).archive_task(
+                    tid, release_children=getattr(args, "release_children", False),
+                    reparent=getattr(args, "reparent", None))
+            except ValueError as refusal:  # ClosedUnmergedPrError, WaitingChildrenError, a refused link
                 failed = True
-                print(f"cannot archive {tid}: {closed_err}", file=sys.stderr)
+                print(f"cannot archive {tid}: {refusal}", file=sys.stderr)
                 continue
             if not archived:
                 failed = True
