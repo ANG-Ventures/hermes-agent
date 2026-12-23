@@ -125,7 +125,7 @@ def _turn(runner, *, first=False):
     runner._service_tier = runner._resolve_session_service_tier(source=_source(), session_key=session_key)
     turn_route = runner._resolve_turn_agent_config("hi", "gpt-6.2-sol", dict(RUNTIME), service_tier=runner._service_tier)
     ctx = SimpleNamespace(session_key=session_key, session_id=None, user_config={}, enabled_toolsets=[],
-                          source=_source(), _interrupt_depth=0)
+                          source=_source(), _interrupt_depth=0, interim_assistant_messages_enabled=False)
     tr = TurnRunner(runner, ctx)
     built = []
     tr._build_fresh_agent = lambda route, *_a: built.append(_build(route)) or built[-1]
@@ -249,7 +249,7 @@ def _wired_turn(runner, rungs, served="gpt-6.3-astra"):
 
     ctx = SimpleNamespace(
         session_key=session_key, session_id="sess-sticky-1", user_config={}, enabled_toolsets=[],
-        disabled_toolsets=[], source=_source(), _interrupt_depth=0, AIAgent=build,
+        disabled_toolsets=[], source=_source(), _interrupt_depth=0, AIAgent=build, interim_assistant_messages_enabled=False,
         progress_callback=None, native_tool_start_callback=None, voice_ack_callback=None,
         _voice_ack_guild=[None], _native_slack_task_cards=False, native_tool_complete_callback=None,
         _step_callback_sync=None, _hooks_ref=SimpleNamespace(loaded_hooks=[]), _status_callback_sync=None,

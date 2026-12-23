@@ -41,6 +41,7 @@ class _Runner(GatewayTurnMixin):
         return silence_allowed(display_kind, reply_expected)
 
     def __init__(self):
+        self._footer_reasoning_label = lambda **_kwargs: ""
         self.async_session_store = SimpleNamespace(clear_resume_pending=self._noop)
 
     async def _noop(self, *_a, **_k):

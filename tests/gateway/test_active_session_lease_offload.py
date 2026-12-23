@@ -1,5 +1,6 @@
 """Real inbound boundary with an isolated registry and deterministic I/O barriers."""
 import asyncio
+import json
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
@@ -45,6 +46,11 @@ async def test_registry_write_does_not_block_inbound_heartbeat(tmp_path, monkeyp
         await turn
         await runner._drain_active_session_releases()
     assert not active_sessions._read_entries(tmp_path / "runtime" / "active_sessions.json")
+
+
+def _durable_entries(path):
+    """The registry file itself: ``_read_entries`` hides a lease as soon as its release is queued (upstream v0.23)."""
+    return json.loads(path.read_text(encoding="utf-8"))["entries"]
 
 
 @pytest.fixture
@@ -281,7 +287,7 @@ async def test_release_error_does_not_replace_turn_result(rig, monkeypatch, capl
     await runner._drain_active_session_releases()
     assert "Failed to release active session slot" in caplog.text
     # Failed durable cleanup is observable, not falsely reported as removed.
-    assert len(active_sessions._read_entries(path)) == 1
+    assert len(_durable_entries(path)) == 1
 
 
 @pytest.mark.asyncio
@@ -400,7 +406,7 @@ async def test_completed_reply_handoff_precedes_held_release_and_shutdown(rig, m
         await asyncio.wait_for(delivered.wait(), 2)
         assert replies == ["ok"]
         assert not turn.cancelled()
-        assert len(active_sessions._read_entries(path)) == 1
+        assert len(_durable_entries(path)) == 1
         assert runner._active_session_release_tasks
     finally:
         proceed.set()

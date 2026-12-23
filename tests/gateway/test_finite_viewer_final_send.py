@@ -21,6 +21,9 @@ from gateway.session_finite import finite_turn_scope
 class _Harness(GatewayTurnMixin):
     """Only the delivery decision under test; the real confirmation predicate runs."""
 
+    def _footer_reasoning_label(self, **_kwargs):
+        return ""
+
 
 def _consumer():
     # The local route's reality after a finalized stream: transport-confirmed flags
