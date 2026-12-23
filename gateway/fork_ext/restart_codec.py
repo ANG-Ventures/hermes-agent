@@ -23,12 +23,16 @@ def decode_restart_failure_entry(value: Any) -> dict:
         request_ids = value.get("replay_request_ids", [])
         if not isinstance(request_ids, list):
             request_ids = []
-        return {
+        entry = {
             "count": max(0, count),
             "replay_marks": clean_marks,
             "replay_request_ids": [str(item) for item in request_ids if item],
             "armed": bool(value.get("armed", False)),
         }
+        strike = value.get("strike")  # the last counted turn (gateway/stuck_loop_counts.py)
+        if isinstance(strike, list) and len(strike) == 2:
+            entry["strike"] = strike
+        return entry
     try:
         count = int(value or 0)
     except (TypeError, ValueError):
@@ -46,11 +50,15 @@ def encode_restart_failure_entry(entry: dict) -> Any:
     replay_marks = entry.get("replay_marks") or []
     replay_request_ids = entry.get("replay_request_ids") or []
     armed = bool(entry.get("armed", False))
-    if replay_marks or replay_request_ids or armed:
-        return {
+    strike = entry.get("strike") if count > 0 else None
+    if replay_marks or replay_request_ids or armed or strike:
+        encoded = {
             "count": count,
             "replay_marks": replay_marks,
             "replay_request_ids": replay_request_ids,
             "armed": armed,
         }
+        if strike:
+            encoded["strike"] = list(strike)
+        return encoded
     return count
