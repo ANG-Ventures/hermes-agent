@@ -448,8 +448,27 @@ def test_remote_removal_refuses_a_directory_named_for_an_unfinished_card(pool_ho
         assert (pool_host.disk / named / "build").is_dir() and pool_host.calls == []
         assert f"named-for-unfinished-card owner={named}" in kb.workspace_deletion_log_path().read_text(
             encoding="utf-8-sig")
-        _set(conn, named, status="done")
+        # t_e115e535: done, but a claim is still held: not finished
+        _set(conn, named, status="done", claim_lock="x", claim_expires=int(time.time()) + 900)
+        assert _rm(conn, pool_host, tid, ws) is False and pool_host.calls == []
+        _set(conn, named, claim_expires=1)
         assert _rm(conn, pool_host, tid, ws) is True
+
+
+def test_remote_removal_of_a_nested_workspace_finds_a_borrower_on_the_board(pool_host):
+    """Prism d4450c00bea9: from <root>/<card>/project/repo the path alone put the scan inside the card's own tree."""
+    with kb.connect_closing() as conn:
+        tid, top = _stranded(conn, pool_host)
+        ws = top / "project" / "repo"
+        _set(conn, tid, workspace_path=str(ws))
+        tree = pool_host.disk / tid / "project" / "repo"
+        (tree / "build").mkdir(parents=True)
+        link = pool_host.disk / "t_22222222" / "repo" / ".git" / "objects" / "info" / "alternates"
+        link.parent.mkdir(parents=True)
+        link.write_text(f"{tree}/.git/objects\n", encoding="utf-8")
+        assert _rm(conn, pool_host, tid, ws) is False and tree.is_dir()
+        link.unlink()
+        assert _rm(conn, pool_host, tid, ws) is True and not tree.exists()
 
 
 def test_remote_removal_still_refuses_outside_a_workspace(pool_host):
