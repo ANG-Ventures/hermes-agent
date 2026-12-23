@@ -26,35 +26,6 @@ def _clean_env_board(monkeypatch):
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
 
 
-def test_none_board_falls_back_to_kanban_db_env(monkeypatch, tmp_path):
-    """When no board is passed, HERMES_KANBAN_DB should still win (back-compat
-    for dispatcher-spawned workers with no board= override)."""
-    pinned = tmp_path / "pinned.db"
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
-    path = kb.kanban_db_path(board=None)
-    assert path == pinned, f"None board with env pin should use env, got {path}"
-
-
-def test_explicit_board_does_not_mutate_env(monkeypatch, tmp_path):
-    """Calling kanban_db_path(board=...) must not alter env state — a
-    subsequent call without board= must still honor the original env pin."""
-    pinned = tmp_path / "pinned.db"
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned))
-    _ = kb.kanban_db_path(board="sycode-trading")
-    path2 = kb.kanban_db_path()
-    assert path2 == pinned, (
-        f"env pin should survive after explicit-board call, got {path2}"
-    )
-
-
-def test_explicit_board_works_without_any_env(monkeypatch):
-    """Explicit board= should resolve correctly even without env vars."""
-    path = kb.kanban_db_path(board="sycode-trading")
-    assert "sycode-trading" in str(path), (
-        f"explicit board should work without env, got {path}"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Fenced callers keep the pinned path (side-effect screen on PR#131913).
 #

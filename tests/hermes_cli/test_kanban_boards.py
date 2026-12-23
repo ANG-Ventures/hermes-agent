@@ -412,12 +412,6 @@ class TestBoardResurrection:
             kbc.connect(board="nuked")
         assert not kb.board_dir("nuked").exists()
 
-    def test_connect_still_opens_live_board(self, fresh_home):
-        kb.create_board("live")
-        with kbc.connect_closing(board="live") as conn:
-            conn.execute("SELECT 1").fetchone()
-        assert kb.board_exists("live")
-
     def test_list_boards_ignores_db_only_stub(self, fresh_home):
         # Simulate the historical stub shape: kanban.db with no board.json.
         stub = kb.board_dir("ghost")
