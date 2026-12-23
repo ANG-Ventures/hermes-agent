@@ -72,7 +72,8 @@ def test_home_keyed_caches_serve_each_profile_its_own_config(tmp_path, monkeypat
     """One mechanism (dict keyed by home / override bypass) across the sites that read per-profile
     config or per-home files: aux-vision routing, learned image cost table, aux
     semaphore, MCP lock."""
-    main = {"model": {"provider": "openai", "model": "gpt-4o"}}
+    # The tests' catalog is offline, so the config states what it would: this model reads images.
+    main = {"model": {"provider": "openai", "model": "gpt-4o", "supports_vision": True}}
     a = _make_home(tmp_path / "A", {**main,
                                     "auxiliary": {"vision": {"provider": "auto"}, "summary": {"max_concurrency": 2}}})
     b = _make_home(tmp_path / "A" / "profiles" / "B", {**main,
@@ -110,6 +111,19 @@ def test_home_keyed_caches_serve_each_profile_its_own_config(tmp_path, monkeypat
         # B's differently-sized lookup must not have rebuilt the semaphore A is holding.
         assert ac._acquire_sync_aux_semaphore("summary") is sem_a
     sem_a.release()
+
+
+@pytest.mark.parametrize("known, to_aux", [(True, False), (False, True), (None, True)])
+def test_a_screenshot_goes_to_the_main_model_only_when_it_is_known_to_read_images(tmp_path, monkeypatch, known, to_aux):
+    """Upstream's rule since v0.21.6 (operator ruling, t_84e93d5a): a model nobody knows to accept images gets the
+    vision helper's text, the same gate ``vision_analyze`` uses. The fork used to send the pixels when unknown."""
+    import tools.computer_use.tool as cu
+
+    model = {"provider": "openai", "model": "nobody-knows-this-model"}
+    home = _make_home(tmp_path / "H", {"model": {**model, **({} if known is None else {"supports_vision": known})}})
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with _scoped(home):
+        assert cu._should_route_through_aux_vision() is to_aux
 
 
 def test_endpoint_model_catalog_memo_is_keyed_by_credential(two_homes, monkeypatch):
