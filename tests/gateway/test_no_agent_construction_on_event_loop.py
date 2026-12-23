@@ -28,9 +28,10 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 # Every gateway module: the 2026-10-01 parity split moved the async bodies out of run.py / slash_commands.py
-# and a two-file list here stayed green while #976's fix was reverted. A direct call of a local builder
-# closure is invisible to this walk; tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py drives it.
-FILES = sorted((REPO / "gateway").glob("*.py"))
+# and a two-file list here stayed green while #976's fix was reverted. The platforms tree is in too:
+# /v1/runs built its agent on the loop from gateway/platforms/api_server_runs.py (t_f8274214).
+GATEWAY = REPO / "gateway"
+FILES = sorted(GATEWAY.glob("*.py")) + sorted((GATEWAY / "platforms").rglob("*.py"))
 # Constructors / helpers measured blocking the loop.  Extend when a new
 # ``PHASE=event_loop_blocked`` site is root-caused to a direct call.
 BLOCKING_CALLEES = {
@@ -56,7 +57,27 @@ def _callee_name(node: ast.Call) -> str | None:
     return None
 
 
-def _direct_calls_in_async_bodies(tree: ast.AST):
+def _agent_builders(trees) -> set[str]:
+    """Names of sync functions whose own body calls ``AIAgent(...)``: calling one IS the construction.
+
+    One hop, matched by name across the scanned files, because a method and its caller can sit in
+    different modules (``APIServerAdapter._create_agent`` called from ``api_server_runs``)."""
+    def constructs(fn):
+        todo = list(fn.body)
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Call) and _callee_name(node) == "AIAgent":
+                return True
+            todo.extend(ast.iter_child_nodes(node))
+        return False
+
+    return {fn.name for tree in trees for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef) and constructs(fn)}
+
+
+def _direct_calls_in_async_bodies(tree: ast.AST, callees=frozenset(BLOCKING_CALLEES)):
     """Yield (async_fn_name, lineno, callee) for direct calls in async bodies.
 
     Nested ``def``/``async def``/``lambda`` scopes are not descended: a call
@@ -81,7 +102,7 @@ def _direct_calls_in_async_bodies(tree: ast.AST):
                 return
             if isinstance(node, ast.Call):
                 name = _callee_name(node)
-                if name in BLOCKING_CALLEES:
+                if name in callees:
                     self.hits.append((self._async_stack[-1], node.lineno, name))
             for child in ast.iter_child_nodes(node):
                 self._scan(child)
@@ -91,10 +112,19 @@ def _direct_calls_in_async_bodies(tree: ast.AST):
     return w.hits
 
 
-@pytest.mark.parametrize("path", FILES, ids=[p.name for p in FILES])
-def test_no_blocking_construction_directly_in_async_def(path: Path):
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    hits = _direct_calls_in_async_bodies(tree)
+@pytest.fixture(scope="module")
+def trees():
+    return {p: ast.parse(p.read_text(encoding="utf-8"), filename=str(p)) for p in FILES}
+
+
+@pytest.fixture(scope="module")
+def builders(trees):
+    return _agent_builders(trees.values())
+
+
+@pytest.mark.parametrize("path", FILES, ids=[p.relative_to(GATEWAY).as_posix() for p in FILES])
+def test_no_blocking_construction_directly_in_async_def(path: Path, trees, builders):
+    hits = _direct_calls_in_async_bodies(trees[path], BLOCKING_CALLEES | builders)
     assert not hits, (
         f"{path.name}: heavy sync call(s) directly on the event loop — wrap in "
         f"asyncio.to_thread (see module docstring): "
@@ -114,6 +144,26 @@ def test_walker_catches_a_direct_call_and_ignores_to_thread_payload():
     )
     hits = _direct_calls_in_async_bodies(bad)
     assert hits == [("h", 2, "AIAgent")]
+
+
+def test_walker_sees_an_indirect_constructor_call(builders):
+    """Negative control: a builder method or local closure called on the loop is a construction."""
+    bad = ast.parse(
+        "class A:\n"
+        "    def _create(self):\n"
+        "        return AIAgent()\n"
+        "    async def h(self):\n"
+        "        def _build():\n"
+        "            return AIAgent()\n"
+        "        a = self._create()\n"
+        "        b = await asyncio.to_thread(_build)\n"
+        "        return a, b, _build()\n"
+    )
+    assert _agent_builders([bad]) == {"_create", "_build"}
+    assert [(ln, name) for _, ln, name in _direct_calls_in_async_bodies(bad, _agent_builders([bad]))] == [
+        (7, "_create"), (9, "_build")]
+    # The real builders are found, so the scan above is not blind.
+    assert {"_create_agent", "_build_hyg_agent", "_build_tmp_agent"} <= builders
 
 
 # ---------------------------------------------------------------------------
