@@ -247,11 +247,6 @@
    "why": "lane-KIND check: the fold is compared only to the sentinel `human` / `human:` prefix (the placeholder lane namespace, folded the same way in kanban_worker_policy.is_placeholder_assignee); profile existence is then checked on the unfolded assignee.",
    "where": "hermes_cli/kanban_db_dispatch.py:7388 _drop_human_lane_rows"
   },
-  "hermes_cli/kanban_db_dispatch.py::check_respawn_guard::fold::repo::health = _kb._PR_MERGE_HEALTH_CACHE.get((repo.lower(), int(number))) or {}": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_db_dispatch.py:3377 check_respawn_guard"
-  },
   "hermes_cli/kanban_db_notify.py::_notify_sub_admission::sql::LOWER(platform) =::\"SELECT * FROM kanban_notify_subs WHERE task_id = ?\"": {
    "verdict": "kept",
    "why": "messaging-platform names (discord/telegram/...) are an enum written by the gateway; LOWER on both sides is the canonical compare for a value users also type.",
@@ -681,6 +676,16 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive: `Repo: kyzcreig/Hermes-Agent` names the same retired repo as the registry's `Kyzcreig/hermes-agent`, so the folded slug IS the lookup key into the lower-cased retired-alias map (t_40cfe0c3).",
    "where": "hermes_cli/kanban_retired_repo.py:63 _all_repo_line_slugs"
+  },
+  "hermes_cli/kanban_db_respawn_guard.py::check_respawn_guard::fold::repo::health = _kb._PR_MERGE_HEALTH_CACHE.get((repo.lower(), int(number))) or {}": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
+   "where": "hermes_cli/kanban_db_respawn_guard.py:408 check_respawn_guard"
+  },
+  "hermes_cli/kanban_worker_preflight.py::_route_base_url::fold::provider::if str(held.get('provider') or '').strip().lower() in LLAMACPP_ALIASES:": {
+   "verdict": "kept",
+   "why": "membership in the closed alias set of the managed llama.cpp provider (upstream's typed config value, not a stored id): `LlamaCPP` in config.yaml names the same local server.",
+   "where": "hermes_cli/kanban_worker_preflight.py:68 _route_base_url"
   }
  }
 }

@@ -45,6 +45,8 @@ def generate(monkeypatch, capsys, *, slots=2, arm="0", x64_min="2", bs=None,
     if same_repo is not None:
         args.append(f"--same-repo={same_repo}")
     monkeypatch.setattr(sys, "argv", args)
+    # The test environment lease lives in the real home (pm.operations.hold_generation); planning slices needs none.
+    monkeypatch.setattr(mod, "_prepare_process", lambda: None)
     assert mod.main() == 0
     return [s["runs_on"] for s in json.loads(capsys.readouterr().out)["slice"]]
 

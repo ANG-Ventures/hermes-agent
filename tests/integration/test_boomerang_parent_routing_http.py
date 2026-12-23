@@ -95,9 +95,10 @@ def hermetic_http_runtime(monkeypatch):
     monkeypatch.setattr(relay._ProcessRelayPluginConfiguration, "_activate",
                         lambda *a, **kw: relay._RelayPluginConfigurationState.DISABLED)
     import agent.turn_api_error as api_error
-    sleep = recovery.interruptible_backoff_sleep
+    import agent.turn_interrupt_exit as interrupt_exit
+    sleep = interrupt_exit.interruptible_backoff_sleep
     short_sleep = lambda agent, wait_time, *a, **kw: sleep(agent, min(wait_time, 0.001), *a, **kw)
-    monkeypatch.setattr(recovery, "interruptible_backoff_sleep", short_sleep)
+    monkeypatch.setattr(interrupt_exit, "interruptible_backoff_sleep", short_sleep)
     monkeypatch.setattr(api_error, "interruptible_backoff_sleep", short_sleep)
 
 

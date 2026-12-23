@@ -18,6 +18,7 @@ import tomllib
 import pytest
 
 from pm.store import current_target
+from tests._fixtures.bounds import uncapped_argv
 from tests.pm._fixtures import _wheel, served as served  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -63,7 +64,8 @@ def test_current_installer_publishes_real_dependencies_and_warm_path(tmp_path, s
             env[key] = os.environ[key]
 
     def run(argv, *, cwd=tmp_path, expected=0):
-        result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=180, check=False)
+        # uv's worker threads do not fit the harness's 6 GiB address-space cap on a 32-thread host.
+        result = subprocess.run(uncapped_argv(argv), cwd=cwd, env=env, capture_output=True, text=True, timeout=180, check=False)
         assert result.returncode == expected, result.stdout + result.stderr
         return result
 

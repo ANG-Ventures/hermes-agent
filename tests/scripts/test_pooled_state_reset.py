@@ -244,6 +244,8 @@ def test_cross_file_teardown_forgets_a_failed_endpoint_probe(monkeypatch):
     client = MagicMock()
     response = client.return_value.__enter__.return_value.get.return_value
     response.status_code = 404
+    # Fork: a bare 200 is not LM Studio; the listing must carry its native fields.
+    response.json.return_value = {"models": [{"key": "a/b", "type": "llm", "loaded_instances": []}]}
     monkeypatch.setattr("httpx.Client", client)
     assert model_metadata.detect_local_server_type(url) is None
     response.status_code = 200

@@ -79,7 +79,13 @@ def test_killing_an_own_group_whose_leader_is_reaped_mid_check_is_not_blocked(mo
 
     from tests.waiting import wait_until
 
-    leader = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    # The fork's guard answers from its records (children at the first signal, guarded Popens) before it
+    # walks the ancestry. Take the snapshot first and spawn through the class under the guarded one, so
+    # the leader is in neither record and the walk this race is in decides.
+    first = subprocess.Popen(["sleep", "60"])
+    os.kill(first.pid, signal.SIGKILL)
+    first.wait()
+    leader = subprocess.Popen.__mro__[1](["sleep", "60"], start_new_session=True)
     os.kill(leader.pid, signal.SIGKILL)
     wait_until(lambda: psutil.Process(leader.pid).status() == psutil.STATUS_ZOMBIE,
                what="the killed leader to become a zombie")

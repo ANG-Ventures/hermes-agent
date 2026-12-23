@@ -1,3 +1,33 @@
 # Files outside persistence/ allowed to keep raw state.db access: path<TAB>reason.
 # A new line needs a persistence-owner review (see Making storage changes in the session storage guide).
 hermes_cli/backup_sqlite.py	integrity check of the emergency snapshot copy; stdlib-only so Desktop runs it without app imports
+# Fork files (parity slice 3, lane 08 FOLLOWUP); moving them to the storage interface is a follow-up (R3-1).
+gateway/dead_home_wake.py	read-only origin lookup on a retired home's state.db, opened by file
+gateway/kanban_wake_defer.py	read-only busy probe of one session row, opened by file from the dispatcher side
+gateway/kanban_watchers_home.py	read-only home-session lookup, opened by file from the notifier thread
+hermes_cli/kanban_db.py	the kanban store's own database, plus a read-only session lookup by file
+hermes_cli/kanban_db_notify.py	the kanban store's own database, plus a read-only session lookup by file
+hermes_cli/kanban_evidence_bundle.py	read-only message lookup by file for the evidence bundle
+hermes_cli/kanban_session_closeout.py	read-only session rows for the closeout report
+hermes_cli/kanban_work_obligations.py	read-only session lookup by file
+plugins/context_engine/lcm/assertion_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/aux_session.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/command.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/dag.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/db_bootstrap.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/engine.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/ingest_protection.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/lifecycle_state.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/query_view_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/retrieval_core.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/tools.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/vector_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/kanban-home-cards/__init__.py	read-only session lookup by file
+plugins/kanban/dashboard/plugin_api.py	read-only session lookup by file for the dashboard
+scripts/e2e_internal_silence.py	operator probe: read-only check of a scratch gateway store
+scripts/lcm_arm_b_node_recovery.py	operator script over lcm.db, not state.db
+scripts/lcm_live_recovery.py	operator script over lcm.db, not state.db
+scripts/lcm_scrub_stored_keys.py	operator script over lcm.db, not state.db
+scripts/route_notes_e2e_probe.py	operator probe: read-only check of a scratch gateway store
+tui_gateway/hosted_room_driver.py	read-only lookup by file in the hosted room process

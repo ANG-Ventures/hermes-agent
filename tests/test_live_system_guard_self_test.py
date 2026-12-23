@@ -418,7 +418,12 @@ def test_a_kill_whose_target_is_reaped_mid_check_answers_like_the_real_kill(monk
 
     from tests.waiting import wait_until
 
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # In neither of the fork guard's records (the snapshot at the first signal, guarded Popens), so the
+    # subtree walk decides.
+    first = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    os.kill(first.pid, signal.SIGKILL)
+    first.wait()
+    child = subprocess.Popen.__mro__[1]([sys.executable, "-c", "import time; time.sleep(60)"])
     os.kill(child.pid, signal.SIGKILL)
     wait_until(lambda: psutil.Process(child.pid).status() == psutil.STATUS_ZOMBIE,
                what="the killed child to become a zombie")

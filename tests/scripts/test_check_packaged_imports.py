@@ -1,6 +1,7 @@
 """scripts/check_packaged_imports.py: a package that packaged code imports but the wheel drops is flagged."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 from scripts.check_packaged_imports import unshipped_imports
@@ -111,3 +112,16 @@ def test_an_import_of_a_package_with_a_non_ascii_name_is_flagged(tmp_path):
         "caf\u00e9/__init__.py": "",
     })
     assert unshipped_imports(repo) == ["caf\u00e9"]
+
+
+def test_this_tree_packages_what_it_imports():
+    assert unshipped_imports(Path(__file__).resolve().parents[2]) == []
+
+
+def test_the_parity_shim_imports_without_scripts(tmp_path):
+    # An installed wheel has the root shim and no scripts/ package.
+    shim = Path(__file__).resolve().parents[2] / "hermes_parity.py"
+    (tmp_path / "hermes_parity.py").write_text(shim.read_text(encoding="utf-8"), encoding="utf-8")
+    ran = subprocess.run([sys.executable, "-S", "-m", "hermes_parity"], cwd=tmp_path, capture_output=True, text=True,
+                         env={"PATH": ""}, timeout=60)
+    assert ran.returncode == 1 and ran.stderr.strip().startswith("hermes_parity runs from a source checkout"), ran.stderr

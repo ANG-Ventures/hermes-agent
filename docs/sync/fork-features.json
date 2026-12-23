@@ -43,6 +43,7 @@
       "gateway/run_notifications.py",
       "gateway/run_notifications_*.py",
       "gateway/run_startup.py",
+      "gateway/run_startup_*.py",
       "locales/*.yaml",
       "gateway/run_plugin_injection.py"
     ],
@@ -479,6 +480,7 @@
     "paths": [
       "agent/fork_ext/tool_gate.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "model_tools.py",
       "tests/golden/tool_gate/"
     ],
@@ -1016,6 +1018,7 @@
     ],
     "paths": [
       "agent/error_classifier.py",
+      "agent/error_classifier_*.py",
       "agent/agent_runtime_helpers.py",
       "agent/agent_runtime_helpers_*.py",
       "agent/chat_completion_helpers.py",
@@ -1149,6 +1152,7 @@
       "agent/chat_completion_helpers_*.py",
       "agent/chat_completion_stream_monitor.py",
       "agent/error_classifier.py",
+      "agent/error_classifier_*.py",
       "agent/turn_api_request.py",
       "agent/turn_context.py",
       "agent/turn_context_*.py",
@@ -1410,7 +1414,8 @@
       "plugins/platforms/whatsapp/adapter.py",
       "gateway/status.py",
       "gateway/status_*.py",
-      "gateway/run_startup.py"
+      "gateway/run_startup.py",
+      "gateway/run_startup_*.py"
     ],
     "why": "Measured 2026-10-18: 7 gateways (aegis, argus, athena, cadmus, daedalus, daedalus-opus, momus) booted DEGRADED with whatsapp: fatal whatsapp_not_paired since >=2026-09-26 although none ever had WhatsApp. Their config carried only whatsapp: {gateway_restart_notification: false}. config_env._plugin_is_configured probes is_connected with a transient enabled=True, and whatsapp's _is_connected returned True for 'enabled and any extra', so the probe defeated the #31116 gate. _is_connected now means opt-in: WHATSAPP_ENABLED truthy; an explicit YAML enabled: true is already enabled and never probed; a leftover paired creds.json is not an opt-in (removing WHATSAPP_ENABLED is the documented disable, Prism #2069 r1). Swept every registered plugin's is_connected with the same transient view + behaviour keys: only whatsapp hit. Second half: the startup status write reloaded gateway_state.json and kept bare-key platform entries from the previous pid, so whatsapp: fatal outlived the disable; write_runtime_status(drop_stale_platforms=True) at startup drops entries whose writer (writer_pid + writer_start_time) is no longer running; a live writer keeps its entries (Prism #2069 r1). Parity-merge risk: upstream's whatsapp _is_connected carries the same 'enabled and extra' shape; a merge taking it brings the DEGRADED boot back with every upstream test green.",
     "lifecycle": "upstream-intended",
@@ -2202,6 +2207,7 @@
       "agent/redact_cards.py",
       "agent/tool_dispatch_helpers.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "agent/transports/codex_event_projector.py",
       "agent/transports/hermes_tools_mcp_server.py",
       "agent/turn_context.py",
@@ -2403,6 +2409,7 @@
       "agent/chat_completion_helpers_*.py",
       "agent/context_ceilings.py",
       "agent/error_classifier.py",
+      "agent/error_classifier_*.py",
       "agent/fallback_capability.py",
       "agent/turn_api_request.py",
       "agent/turn_overflow.py"
@@ -3262,6 +3269,7 @@
       "agent/session_persistence.py",
       "tools/results.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "session_rules/tool_outcomes.py"
     ],
     "why": "A batch with one invalid call sent its results out of call order (relay 400), and steered or tool turns were stored with different bytes than were sent, so each next turn lost the prompt cache. Audit t_11272f83, id A35.",
@@ -3322,6 +3330,7 @@
       "agent/session_persistence.py",
       "agent/tool_dispatch_helpers.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "agent/turn_context.py",
       "agent/turn_context_*.py",
       "agent/turn_iteration_prep.py"
@@ -3479,7 +3488,8 @@
     "paths": [
       "agent/turn_recovery.py",
       "agent/turn_recovery_*.py",
-      "agent/error_classifier.py"
+      "agent/error_classifier.py",
+      "agent/error_classifier_*.py"
     ],
     "why": "One malformed message array failed on every provider in the chain, and a relay's 503 with Retry-After was retried at once instead of waited out. Audit t_11272f83, id A42.",
     "lifecycle": "upstream-intended",
@@ -4370,6 +4380,7 @@
     "paths": [
       "agent/session_persistence.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/run_startup.py",
@@ -4786,6 +4797,7 @@
       "gateway/session.py",
       "gateway/session_*.py",
       "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py"
     ],
@@ -5952,6 +5964,7 @@
     ],
     "paths": [
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "agent/turn_tool_round.py",
       "hermes_cli/kanban_browser_gate.py",
       "hermes_cli/kanban_browser_lease.py",
@@ -6639,6 +6652,7 @@
       "persistence/sqlite/gateway/*.py",
       "persistence/sqlite/_state/*.py",
       "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
       "persistence/sqlite/conversation/_store/portability.py",
       "persistence/sqlite/_state/repair.py",
       "persistence/sqlite/_schema*.py",
@@ -6961,7 +6975,8 @@
     "paths": [
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
-      "agent/error_classifier.py"
+      "agent/error_classifier.py",
+      "agent/error_classifier_*.py"
     ],
     "why": "A pool box that accepted a request and stalled cost three full retries before failover, and lane errors were classed from their HTTP status alone. Audit t_11272f83, id A49.",
     "lifecycle": "fork-permanent",
@@ -7343,11 +7358,13 @@
       "agent/conversation_compression_*.py",
       "agent/fallback_events.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "gateway/auto_resume.py",
       "gateway/platforms/api_server.py",
       "gateway/platforms/api_server_*.py",
       "gateway/platforms/api_server_openai_routes.py",
       "gateway/session_transcript.py",
+      "gateway/session_transcript_*.py",
       "hermes_cli/cli_agent_setup_mixin.py",
       "hermes_cli/cli_session_mixin.py",
       "hermes_cli/goal_turn_effects.py",
@@ -7518,6 +7535,7 @@
     "paths": [
       "gateway/run_busy.py",
       "gateway/run_runtime.py",
+      "gateway/run_runtime_*.py",
       "gateway/run_runtime_init.py",
       "gateway/run_config_loaders.py",
       "gateway/run_plugin_injection.py",

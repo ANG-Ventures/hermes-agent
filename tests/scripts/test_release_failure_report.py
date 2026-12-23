@@ -12,7 +12,7 @@ import pytest
 from scripts.releases import failure_report, lanes as lane_set, stable, waiver
 from scripts.releases.sequencer import infra_red, plan
 
-LEG = "Full CI pipeline / Python tests / Run tests (1/6)"
+LEG = "Full CI pipeline / Python tests / e2e-upgrade (1)"  # fork: "Run tests" jobs feed save-durations, so they are no waivable leg
 SHARD = "Full CI pipeline / Desktop core E2E / Desktop core E2E (Linux, 4/6)"
 BUILD = "Build signed release candidates (win32-x64) / bundled win32-x64 (win32-x64, windows)"
 PLANNER = "Full CI pipeline / Python tests / e2e-upgrade-plan"
@@ -250,11 +250,11 @@ def test_a_slow_log_service_leaves_an_empty_excerpt_instead_of_holding_the_gate(
 
 
 def test_verdicts_separate_auto_waived_legs_from_blocking_jobs():
-    jobs = {LEG: "failure", SHARD: "failure", BUILD: "failure", "Full CI pipeline / All required checks pass (v2)":
+    jobs = {LEG: "failure", SHARD: "failure", BUILD: "failure", "Full CI pipeline / All required checks pass":
             "failure", "All release acceptance checks pass": "failure"}
     verdict = waiver.verdicts(jobs, [], RUN_ID)
     assert verdict[LEG] == verdict[SHARD] == AUTO
-    assert verdict["Full CI pipeline / All required checks pass (v2)"].verdict is waiver.Verdict.AGGREGATOR
+    assert verdict["Full CI pipeline / All required checks pass"].verdict is waiver.Verdict.AGGREGATOR
     assert verdict[BUILD].verdict is waiver.Verdict.BLOCKING
     assert "All release acceptance checks pass" not in verdict  # summary gates only repeat upstream
     # A red planner means the tests never ran: its caller blocks, nothing under it is auto-waived.
@@ -284,7 +284,7 @@ def _listing(rows):
 
 def test_the_acceptance_gate_passes_a_red_test_leg_and_writes_the_failure_report(tmp_path):
     env = _gate_env(tmp_path)
-    rows = [_row(LEG, job_id=5), _row("Full CI pipeline / All required checks pass (v2)", "Evaluate", 6)]
+    rows = [_row(LEG, job_id=5), _row("Full CI pipeline / All required checks pass", "Evaluate", 6)]
     stable.gate(["admit", "ci", "candidates-win32-x64"], env, run=_listing(rows),
                 read_log=lambda job_id: PYTEST_LOG if job_id == 5 else "")
     report = json.loads((tmp_path / "report" / "failure-report.json").read_text())

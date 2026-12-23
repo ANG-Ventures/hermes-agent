@@ -602,8 +602,9 @@ def cmd_run(a):
             print(json.dumps({"turn": i, "error": "no captured request carrying the tag"}), flush=True)
             continue
         direct = [rep.replay(rec["rid"], p["bodies"]) for _ in range(a.replays)]
+        loadavg = os.getloadavg()[0]  # admission-lint: not-a-decider recorded beside a measurement, gates nothing
         row = {"label": a.label, "surface": a.surface, "load_sessions": load, "turn": i, "warmup": i < a.warmup,
-               "loadavg": os.getloadavg()[0], "tag": tag, "hermes": rec, "direct": direct}
+               "loadavg": loadavg, "tag": tag, "hermes": rec, "direct": direct}
         with open(out, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
         d = [x["first_output_ms"] for x in direct if x.get("first_output_ms")]

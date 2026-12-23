@@ -4,6 +4,7 @@ import contextlib
 import errno
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -320,20 +321,13 @@ class TestParseReasoningEffort:
 
 
     def test_web_reasoning_contract_matches_python_source_of_truth(self):
-        """The Web dashboard must not drift from the generic Python contract."""
-        contract_path = (
-            Path(__file__).parents[1]
-            / "web"
-            / "src"
-            / "lib"
-            / "reasoning-effort-values.json"
-        )
-        web_efforts = json.loads(contract_path.read_text(encoding="utf-8"))
+        """The Web dashboard (via ``@hermes/shared``) must not drift from the generic Python contract."""
+        shared = Path(__file__).parents[1] / "apps" / "shared" / "src" / "reasoning-effort.ts"
+        listed = re.search(r"export const REASONING_EFFORTS = \[(.*?)\] as const", shared.read_text(encoding="utf-8"), re.S)
+        assert listed is not None
 
         assert isinstance(VALID_REASONING_EFFORTS, tuple)
-        assert web_efforts == list(VALID_REASONING_EFFORTS)
-        # 2026-07-15 parity merge: upstream #62650 made ultra a valid effort.
-        assert "ultra" in web_efforts
+        assert re.findall(r"'([^']+)'", listed.group(1)) == list(VALID_REASONING_EFFORTS)
 
 
 class TestResolvePerModelReasoningEffort:

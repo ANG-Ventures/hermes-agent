@@ -22,6 +22,7 @@ def _write(path: Path, text: str = "") -> None:
     path.write_text(text, encoding="utf-8")
 
 
+@pytest.mark.slow_test(180, reason="parses every core and plugin file of the fork's tree; ran past 60 s beside 3 busy workers (t_a43c7aea)")
 def test_boundary_violations_do_not_rise_above_the_baseline():
     lint = _load()
     assert not (rises := lint.regressions(lint.tally(lint.collect()), lint.read_baseline())), (

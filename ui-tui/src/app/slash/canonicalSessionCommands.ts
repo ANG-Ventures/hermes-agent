@@ -4,14 +4,14 @@
 // result (`prompt.receipt include_result`) and the frozen launch policy (`session.info`).
 
 import type { SessionAccountUsage, SessionStats } from '@hermes/shared/gateway-events'
-import type { RollbackListResponse } from '@hermes/shared/gateway-types'
+import type { RollbackListResponse, SessionInfo } from '@hermes/shared/gateway-types'
 import { JsonRpcGatewayError } from '@hermes/shared/json-rpc-channel'
 import { CANONICAL_REASONING_EFFORTS } from '@hermes/shared/slash-input'
 
+import { introMsg, toTranscriptMessages } from '../../domain/messages.js'
 import { usageFromTick } from '../../domain/usage.js'
 import { t } from '../../i18n/runtime.js'
 import { asRpcResult } from '../../lib/rpc.js'
-import type { SessionInfo } from '../../types.js'
 import { getUiState, patchUiState } from '../uiStore.js'
 
 import { mutateCanonical, type MutationSnapshot, undoneOperations } from './canonicalSessionControls.js'
