@@ -88,7 +88,9 @@ def test_headless_terminal_result_survives_cli_exit(tmp_path, request):
     (home / "config.yaml").write_text(
         "model:\n  provider: custom\n  api_mode: chat_completions\n"
         "terminal:\n  env: local\n  oneshot_completion_wait_seconds: 10\n"
-        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n",
+        "memory:\n  memory_enabled: false\n  user_profile_enabled: false\n"
+        # The fork's default ("off") drops a model-requested completion notice; this test is about its delivery.
+        "display:\n  background_process_agent_notify: 'on'\n",
         encoding="utf-8",
     )
     release = tmp_path / "release"

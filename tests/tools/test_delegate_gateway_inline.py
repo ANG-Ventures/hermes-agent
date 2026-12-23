@@ -151,6 +151,8 @@ def fast_children(monkeypatch):
 def test_dispatch_follows_the_schema_the_session_carries(fast_children, monkeypatch):
     from tools import async_delegation
 
+    # The fork's restart-durable spec needs a real parent route; this test is about the schema switch only.
+    monkeypatch.setattr(fast_children, "_durable_intent_expected", lambda cfg: False)
     dispatched = []
     monkeypatch.setattr(async_delegation, "dispatch_async_delegation_batch",
                         lambda **kw: dispatched.append(kw) or {"status": "dispatched", "delegation_id": "d1"})
@@ -162,7 +164,7 @@ def test_dispatch_follows_the_schema_the_session_carries(fast_children, monkeypa
 
     detached = json.loads(fast_children.delegate_task(
         goal="audit", background=True, parent_agent=_parent(_built(inline=False).tools)))
-    assert detached["status"] == "dispatched" and "END YOUR TURN" in detached["note"]
+    assert detached["status"] == "dispatched" and "Do not wait or poll" in detached["note"]
     assert len(dispatched) == 1
 
 
