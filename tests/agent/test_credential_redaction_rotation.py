@@ -7,14 +7,14 @@ non-evictable slot.
 
 import pytest
 
-from agent import redact
+from agent import redact, redact_vault_values
 
 
 @pytest.fixture(autouse=True)
 def _isolated_registry(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(redact, "_VAULT_REDACTION_VALUES", {})
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    monkeypatch.setattr(redact_vault_values, "_VAULT_REDACTION_VALUES", {})
+    monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})
 
 
 OLD = "old-admin-" + "5c1e" * 10
@@ -68,7 +68,7 @@ def test_crlf_only_credential_does_not_corrupt_unrelated_output():
 def test_current_value_survives_vault_eviction_after_rotation():
     redact.register_credential_redaction_value("mcp:x.token", OLD)
     redact.register_credential_redaction_value("mcp:x.token", NEW)
-    for i in range(redact._VAULT_REDACTION_MAX_PER_PROFILE * 2):
+    for i in range(redact_vault_values._VAULT_REDACTION_MAX_PER_PROFILE * 2):
         redact.register_vault_redaction_value(f"otp-{i:06d}")
 
     # The displaced value is bounded (it ages out like any vault fill); the current one never does.
@@ -80,14 +80,14 @@ def test_reregistering_same_value_does_not_consume_vault_bucket():
     for _ in range(3):
         redact.register_credential_redaction_value("mem0.admin_api_key", NEW)
 
-    assert not redact._VAULT_REDACTION_VALUES.get(redact._vault_scope())
+    assert not redact_vault_values._VAULT_REDACTION_VALUES.get(redact_vault_values.vault_scope())
     assert NEW not in redact.redact_registered_vault_values(NEW)
 
 
 def test_repeated_rotation_stays_bounded():
-    for i in range(redact._VAULT_REDACTION_MAX_PER_PROFILE * 3):
+    for i in range(redact_vault_values._VAULT_REDACTION_MAX_PER_PROFILE * 3):
         redact.register_credential_redaction_value("mem0.admin_api_key", f"rot-{i:04d}-" + "a" * 20)
 
-    scope = redact._vault_scope()
-    assert len(redact._CREDENTIAL_REDACTION_VALUES[scope]) == 1
-    assert len(redact._VAULT_REDACTION_VALUES[scope]) <= redact._VAULT_REDACTION_MAX_PER_PROFILE
+    scope = redact_vault_values.vault_scope()
+    assert len(redact_vault_values._CREDENTIAL_REDACTION_VALUES[scope]) == 1
+    assert len(redact_vault_values._VAULT_REDACTION_VALUES[scope]) <= redact_vault_values._VAULT_REDACTION_MAX_PER_PROFILE

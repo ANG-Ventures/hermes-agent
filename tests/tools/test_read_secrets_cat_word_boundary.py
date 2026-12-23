@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.threat_patterns import scan_for_threats
+from approval.threat_patterns import scan_for_threats
 
 
 def _hits(text: str, scope: str = "all") -> list[str]:

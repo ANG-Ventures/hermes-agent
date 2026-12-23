@@ -15,7 +15,7 @@ plus the real threats in the same shapes that must still block.
 import pytest
 
 from cron.lifecycle_guard import contains_host_interpreter_kill, scan_gateway_lifecycle_detail
-from tools.approval import detect_hardline_command
+from approval.gate import detect_hardline_command
 
 FS = "mk" + "fs"  # keep this file's own text from tripping any guard that greps for the word
 
@@ -87,7 +87,7 @@ def test_executable_python_heredoc_body_is_never_masked():
     """Prism 4dfd8f02b909 / 2a668f325ee0: a python body that can reach a process call is code. The
     masker must leave it byte-identical, so the hardline floor judges it exactly as it does on main
     (the floor does not parse Python string payloads, before or after this change)."""
-    from tools.approval_detection import _mask_data_heredoc_bodies
+    from approval.detection.patterns import _mask_data_heredoc_bodies
     for body in ("import os\nos.system('" + FS + ".ext4 /dev/sda')\n",
                  "import subprocess\nsubprocess.run('" + FS + ".ext4 /dev/sda', shell=True)\n",
                  "exec('print(1)')\n"):

@@ -183,7 +183,7 @@ def test_mutation_without_masking_the_prose_case_would_block(monkeypatch):
     allowed and executable heredocs still block (asserted above and below).
     """
     import cron.lifecycle_guard as G
-    import tools.shell_heredoc as SH
+    import approval.detection.shell_heredoc as SH
 
     unquoted = "cat <<EOF > /tmp/notes.md\nRun hermes gateway %s from a separate shell.\nEOF" % R
     double_q = 'cat <<"EOF" > /tmp/n.md\nhermes gateway %s is documented here\nEOF' % R
