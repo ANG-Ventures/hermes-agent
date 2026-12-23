@@ -267,7 +267,13 @@ const DESKTOP_COMMAND_SPECS: readonly DesktopCommandSpec[] = [
   },
 
   // Overlay pickers
-  { name: '/model', description: 'Switch the model for this session', surface: picker('model'), hidden: true },
+  {
+    name: '/model',
+    description: 'Switch the model for this session',
+    aliases: ['/m'],
+    surface: picker('model'),
+    hidden: true
+  },
   {
     name: '/resume',
     description: 'Resume a saved session',
@@ -321,7 +327,7 @@ const DESKTOP_COMMAND_SPECS: readonly DesktopCommandSpec[] = [
   {
     name: '/steer',
     description: 'Inject a message after the next tool call without interrupting',
-    aliases: ['/s'],
+    aliases: ['/s', '/st'],
     surface: action('steer'),
     argumentMode: 'text'
   },
