@@ -1,10 +1,11 @@
 # Fork canary lane: the only skips that do not turn it red (scripts/hermes_parity/canary_lane.py).
 # <exact id of one test> | <platform it needs> | <why it cannot run elsewhere>
 # Platforms: linux, macos, windows (no excuse for a skip on that system itself), fleet-host, sqlite-wal.
-# sqlite-wal: a Python whose SQLite is safe for WAL. Where it is not, the entry also excuses a FAILURE of the test.
+# sqlite-wal: a Python whose SQLite is safe for WAL. <id> | sqlite-wal | <error text> | <why>: where it is not, the
+# entry also excuses a FAILURE whose assertion error holds that text. Any other failure of the test stays red.
 tests/cron/test_cron_script.py::TestRunJobScript::test_windows_uv_venv_python_script_bypasses_launcher | windows | marked platforms("windows"): the uv venv launcher shim exists only there
 tests/gateway/test_restart_cascade.py::test_roundtrip_real_script_writes_breadcrumb_gate_marks | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
 tests/gateway/test_restart_cascade.py::test_roundtrip_script_boot_id_matches_real_producer | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
 tests/gateway/test_restart_cascade.py::test_roundtrip_script_dead_pid_writes_no_breadcrumb | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
 tests/gateway/test_restart_cascade.py::test_no_spawn_without_write_flag_plants_no_breadcrumb | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
-tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return | sqlite-wal | the pool hosts' Python links SQLite 3.46.1 (WAL-reset bug), so Hermes uses journal_mode=DELETE and the lock wait is not booked in the wait_s field this test reads
+tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return | sqlite-wal | 'wait_s') | the pool hosts' Python links SQLite 3.46.1 (WAL-reset bug), so Hermes uses journal_mode=DELETE and the lock wait is not booked in the wait_s field this test reads

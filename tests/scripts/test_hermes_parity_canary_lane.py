@@ -160,7 +160,7 @@ def test_a_usage_error_beside_an_allowed_module_level_skip_is_red(tmp_path):
 @pytest.mark.parametrize("entry", [
     "tests | fleet-host | y", "* | fleet-host | y", "tests/* | fleet-host | y", "tests/test_canary_x.py | fleet-host | y",
     "tests/test_canary_x.py::TestAll | fleet-host | y", "tests/test_canary_x.py::test_* | fleet-host | y",
-    "tests/test_canary_x.py::test_skipped_here | any | y", "tests/test_canary_x.py::test_skipped_here | fleet-host",
+    "tests/test_canary_x.py::test_skipped_here | sqlite-wal | no error text", "tests/test_canary_x.py::test_skipped_here | any | y", "tests/test_canary_x.py::test_skipped_here | fleet-host",
 ])
 def test_an_allow_entry_that_is_not_one_test_on_a_known_platform_is_refused(tmp_path, entry):
     repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_skipped_here"])
@@ -175,7 +175,7 @@ def test_allow_entry_for_one_parametrized_case_is_an_exact_id(tmp_path):
     _allow(repo, "tests/test_x.py::TestA::test_p[a/* b] | Windows | y\n")
     result = canary_lane.LaneResult()
     allow = canary_lane.load_skip_allow(repo / canary_lane.SKIP_ALLOW, result)
-    assert result.ok and allow == {"tests/test_x.py::TestA::test_p[a/* b]": ("windows", "y")}
+    assert result.ok and allow == {"tests/test_x.py::TestA::test_p[a/* b]": ("windows", "y", "")}
 
 
 @pytest.mark.parametrize("registered", ["tests/test_canary_x.py::test_holds", "tests/test_canary_x.py"])
@@ -186,14 +186,25 @@ def test_an_allow_entry_that_matches_no_test_is_red(tmp_path, registered):
     assert any("matches no registered test" in line and stale in line for line in _run(repo).failures)
 
 
-def test_sqlite_wal_entry_excuses_a_failure_only_where_sqlite_is_not_safe_for_wal():
+def test_an_allow_entry_for_the_function_of_a_registered_case_is_not_stale(tmp_path):
+    # Prism b18eab1c4618
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_param[1]"])
+    _allow(repo, "tests/test_canary_x.py::test_param | windows | y\n")
+    result = _run(repo)
+    assert result.ok, result.failures
+
+
+def test_sqlite_wal_entry_excuses_only_its_known_failure_and_only_where_sqlite_is_not_safe_for_wal():
+    # Prism b5608939e927 / ea74fd2d2966: a lost marker must stay red on the pool hosts
     node = "tests/test_db.py::test_a"
-    reports = [{"nodeid": node, "when": "call", "outcome": "failed", "reason": "E  gone"}]
-    for version, platform, green in (((3, 46, 1), "sqlite-wal", True), ((3, 53, 1), "sqlite-wal", False),
-                                     (None, "sqlite-wal", False), ((3, 46, 1), "fleet-host", False)):
-        result = canary_lane.LaneResult(allow={node: (platform, "why")})
+    reports = [{"nodeid": node, "when": "call", "outcome": "failed", "reason": ">  assert wait_s\nE  assert 0.0 >= 2.0"}]
+    for version, platform, error, green in (
+            ((3, 46, 1), "sqlite-wal", "0.0 >= 2.0", True), ((3, 46, 1), "sqlite-wal", "wait_s", False),
+            ((3, 53, 1), "sqlite-wal", "0.0 >= 2.0", False), (None, "sqlite-wal", "0.0 >= 2.0", False),
+            ((3, 46, 1), "fleet-host", "", False)):
+        result = canary_lane.LaneResult(allow={node: (platform, "why", error)})
         canary_lane._classify_checked(node, [node], {"rc": 1, "collected": [node], "reports": reports, "sqlite": version}, result)
-        assert result.ok is green, (version, platform)
+        assert result.ok is green, (version, platform, error)
         assert result.failed_allowed == ({node: "why"} if green else {})
 
 

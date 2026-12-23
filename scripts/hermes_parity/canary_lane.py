@@ -29,7 +29,8 @@ Files that need real python-telegram-bot (``*_ptb.py``, or an ``importorskip("te
 Skip allow list (``docs/sync/fork-canary-skip-allow.txt``): ``<test id> | <platform it needs> | <why>``.
 The id is one test function (or one parametrized case). An entry does not excuse a skip on the operating system
 it names, and one that matches no registered test is RED. ``sqlite-wal`` means a Python whose SQLite is safe for
-WAL; without it Hermes runs its databases in another journal mode, so there the entry also excuses a failure.
+WAL; without it Hermes runs its databases in another journal mode. Such an entry has one more field, a text of the
+known assertion error (``<id> | sqlite-wal | <error text> | <why>``), and there it also excuses that one failure.
 
 ``--changed-file-list`` / ``--changed-from`` make the lane a no-op (rc 0, ``not affected``) when a
 change touches nothing the registry guards. CI does not use them: it runs the whole lane every time.
@@ -85,7 +86,7 @@ class LaneResult:
     skipped_allowed: dict[str, str] = field(default_factory=dict)   # item -> why
     failed_allowed: dict[str, str] = field(default_factory=dict)    # item -> why (sqlite-wal entries only)
     seen: set[str] = field(default_factory=set)                     # every item judged, whatever its outcome
-    allow: dict[str, tuple[str, str]] = field(default_factory=dict) # id -> (platform, why)
+    allow: dict[str, tuple[str, str, str]] = field(default_factory=dict)   # id -> (platform, why, error text)
     affected: bool = True
     reason: str = ""
 
@@ -98,12 +99,13 @@ class LaneResult:
             self.failures.append(line)
         (self.not_collected if missing else self.failed_ids).update(ids)
 
-    def excuse(self, item: str, sqlite: Sequence[int], *, failed: bool = False) -> str:
+    def excuse(self, item: str, sqlite: Sequence[int], *, failure: str | None = None) -> str:
         """The allow list's reason when its entry covers this outcome on this host, else ''."""
-        platform, why = self.allow.get(item) or self.allow.get(item.split("[", 1)[0]) or ("", "")
+        platform, why, error = self.allow.get(item) or self.allow.get(item.split("[", 1)[0]) or ("", "", "")
         if platform == SQLITE_WAL:
-            return why if is_sqlite_wal_reset_vulnerable(tuple(sqlite[:3])) else ""
-        return "" if failed or _OS_NAMES.get(platform) == sys.platform else why
+            known = failure is None or error in _error(failure, limit=None)
+            return why if known and is_sqlite_wal_reset_vulnerable(tuple(sqlite[:3])) else ""
+        return "" if failure is not None or _OS_NAMES.get(platform) == sys.platform else why
 
     def skip(self, item: str, reason: str, sqlite: Sequence[int]) -> None:
         self.seen.add(item)
@@ -163,7 +165,7 @@ def lane_manifest_nodeids(repo: Path, result: LaneResult) -> list[str]:
     return out
 
 
-def load_skip_allow(path: Path, result: LaneResult) -> dict[str, tuple[str, str]]:
+def load_skip_allow(path: Path, result: LaneResult) -> dict[str, tuple[str, str, str]]:
     """Usable entries; a refused one is a failure and excuses nothing."""
     allow = {}
     for line in _data_lines(path):
@@ -176,7 +178,11 @@ def load_skip_allow(path: Path, result: LaneResult) -> dict[str, tuple[str, str]
             result.fail(f"BAD INPUT {path.name}: unknown platform {parts[1]!r} (want {' / '.join(PLATFORMS)}) "
                         f"for {parts[0]}", parts[0])
         else:
-            allow[parts[0]] = (parts[1].lower(), parts[2])
+            error, bar, why = parts[2].partition(" | ") if parts[1].lower() == SQLITE_WAL else ("", " | ", parts[2])
+            if not bar or not why.strip():
+                result.fail(f"BAD INPUT {path.name}: want '<test id> | {SQLITE_WAL} | <error text> | <why>', got: {line}", parts[0])
+            else:
+                allow[parts[0]] = (parts[1].lower(), why.strip(), error.strip())
     return allow
 
 
@@ -367,16 +373,16 @@ def classify(nodeids: Sequence[str], data: dict, result: LaneResult) -> None:
                 result.skip(item, reason, sqlite)
             elif state == "not run":
                 result.fail(f"NOT RUN {item} (collected but no outcome; did the session crash?)", item)
-            elif state == "failed" and result.excuse(item, sqlite, failed=True):
-                result.failed_allowed[item] = result.excuse(item, sqlite, failed=True)
+            elif state == "failed" and result.excuse(item, sqlite, failure=reason):
+                result.failed_allowed[item] = result.excuse(item, sqlite, failure=reason)
             else:
                 result.fail(f"RED {item}: {state}: {_error(reason)}", item)
 
 
-def _error(longrepr: str) -> str:
+def _error(longrepr: str, limit: int | None = 500) -> str:
     """The assertion lines of a pytest traceback (its tail when there are none)."""
     lines = [line[1:].strip() for line in longrepr.splitlines() if line.startswith("E ")]
-    return " / ".join(lines)[:500] or longrepr.strip()[-300:]
+    return " / ".join(lines)[:limit] or longrepr.strip()[-300:]
 
 
 def _last_line(text: str) -> str:
@@ -404,7 +410,9 @@ def run_lane(repo: Path, *, python: str, ptb_python: str | None, manifest: Path 
             directory[CANARY_DIR].append(node)
         else:
             (ptb if needs_ptb(repo, file) else files).setdefault(file, []).append(node)
-    unmatched = {entry for entry in result.allow if not any(_expand(node, [entry]) for node in nodeids)}
+    # an entry names a registered test, a member of a registered file, or the function of a registered case
+    unmatched = {entry for entry in result.allow
+                 if not any(_expand(node, [entry]) or _expand(entry, [node]) for node in nodeids)}
     if part:
         files = select_part(repo, files, part)
     if group in ("all", "dir", "files"):
