@@ -304,16 +304,17 @@ class TestFallbackChain:
         )
 
 
-    def test_get_catalog_asks_the_cdn_first_and_falls_back_to_the_docs_url(self, isolated_home):
-        """End-to-end with the shipped default URL: the CDN mirror is asked first,
-        and when it is down the docs URL answers."""
+    def test_get_catalog_asks_the_shipped_docs_url_first_and_falls_back(self, isolated_home):
+        """End-to-end with the shipped config: the fork keeps ``model_catalog.url`` on the docs
+        URL (same bytes as the CDN mirror; ledger-20261222-s3/lane-03.md), and when it is down
+        the raw copy answers without the dead docs URL being asked twice."""
         from hermes_cli import model_catalog
         manifest = _valid_manifest()
         calls: list[str] = []
 
         def fake_fetch(url, timeout):
             calls.append(url)
-            if url == self.PRIMARY:
+            if url == self.DOCS:
                 return None
             return manifest
 
@@ -321,7 +322,7 @@ class TestFallbackChain:
             result = model_catalog.get_catalog(force_refresh=True)
 
         assert result == manifest
-        assert calls == [self.PRIMARY, self.DOCS], (
+        assert calls == [self.DOCS, self.NEW_RAW], (
             "get_catalog must serve the first working fallback, not stop at the primary failure"
         )
 
