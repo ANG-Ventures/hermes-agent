@@ -53,8 +53,8 @@ def _continue_now(parent, sid, tree):
 def test_a_sweep_planned_before_a_continue_keeps_the_tree_the_continue_pinned(tmp_path, mode):
     from hermes_cli import worktree_ops, worktree_sweep
     from hermes_constants import get_hermes_home
-    if mode == "classic":
-        (get_hermes_home() / "config.yaml").write_text(json.dumps({"worktrees": {"archive_dirty": False}}))
+    # Both spelled out: the fork ships archive_dirty off (R6).
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"worktrees": {"archive_dirty": mode == "archive"}}))
     parent = _parent()
     repo = _repo(tmp_path / "repo")
     dirty = mode == "archive"  # classic removes only clean merged trees; the archive sweep takes dirty ones
