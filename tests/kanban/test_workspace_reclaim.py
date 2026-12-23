@@ -185,7 +185,8 @@ def test_a_branch_deleted_on_the_remote_keeps_the_tree(board, tmp_path, monkeypa
     assert "a branch, tag or stash has none" in held and kr.reclaimable(held), held
 
 
-def test_an_edit_made_while_the_last_proof_waits_on_the_network_keeps_the_tree(board, tmp_path, monkeypatch):
+@pytest.mark.parametrize("late", ["edit", "commit", "branch"])
+def test_work_that_lands_while_the_last_proof_runs_keeps_the_tree(board, tmp_path, monkeypatch, late):
     """Prism 9d754ab203e9: the deleter must read the tree after that wait, not before it."""
     tid, ws = held_done_card(board)
     _pushed_repo(ws, tmp_path)
@@ -199,11 +200,16 @@ def test_an_edit_made_while_the_last_proof_waits_on_the_network_keeps_the_tree(b
         real(*a)
         calls.append(a)
         if len(calls) == 2:
-            (ws / "repo" / "code.py").write_text("ONLY COPY\n")
+            if late == "edit":
+                (ws / "repo" / "code.py").write_text("ONLY COPY\n")
+            elif late == "commit":
+                git(ws / "repo", "commit", "-q", "--allow-empty", "-m", "ONLY COPY")
+            else:
+                git(ws / "repo", "branch", "late", git(ws / "repo", "commit-tree", "HEAD^{tree}", "-m", "ONLY COPY"))
     monkeypatch.setattr(ks, "prove_local", prove)
     rows = kr.sweep(board, dry_run=False, min_age_days=0)
     assert [a[1] for a in calls] == ["dirt", "dirt"] and [r["outcome"] for r in rows] == ["held"], rows
-    assert (ws / "repo" / "code.py").read_text() == "ONLY COPY\n"
+    assert ws.is_dir()
 
 
 def test_card_in_review_is_not_touched(board):

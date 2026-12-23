@@ -517,11 +517,16 @@ def _status_fingerprint(repo, recs):
     return out
 
 
+def _refs(repo):
+    """HEAD and every ref but the tracking ones, each with the object it names (an annotated tag, not its commit)."""
+    out = _git(repo, "show-ref", "--head", check=False).stdout.splitlines()
+    return [ln for ln in out if b" refs/remotes/" not in ln]
+
+
 def _repo_state(repo):
-    """HEAD, status and dirty-file stats of ``repo``, read now: what a deletion compares before and after."""
+    """Refs, status and dirty-file stats of ``repo``, read now: what a deletion compares before and after."""
     _STATUS_CACHE.pop(os.fspath(repo), None)
-    head = _git(repo, "rev-parse", "HEAD", check=False).stdout
-    return head, list(_status_records(repo)), _STAT_CACHE[os.fspath(repo)]
+    return _refs(repo), list(_status_records(repo)), _STAT_CACHE[os.fspath(repo)]
 
 
 def _residue_only(repo):
@@ -4070,7 +4075,7 @@ def stranded(git,d,extra=()):
 # A refs/replace ref holds even at an exact tip: its target may live only here (Prism b6d2f9d152e3).
 # Also held (t_343105f1): any submodule; a checkout whose linked worktree still exists; before the delete, a process
 # whose cwd is in the tree (/proc, else lsof; one another account owns is not visible; no cwd read at all = held).
-# Also held (t_e115e535): a rebase, am or autostash merge in progress (no ref names its autostash); a core.worktree
+# Also held (t_e115e535): a rebase, am, merge or pick in progress (no ref names its autostash or MERGE_HEAD); a core.worktree
 # that points elsewhere (status then never looks at this tree); an annotated tag, or a ref to a blob or tree (N: rev-list
 # sees only commits), that no remote advertises; and, before the delete, a lender: a clone up to 3 levels below the
 # boards' common root or /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable
@@ -4079,8 +4084,8 @@ def stranded(git,d,extra=()):
 # Local callers run this same text on the Studio (t_75cd16e1, :func:`prove_local`); it then deletes nothing. A mode word
 # before the roots says what the caller has already saved, for the repositories (X) named on stdin: `clean` nothing,
 # `dirt` every changed, untracked and ignored file (kanban_reclaim), `saved` HEAD and the files a patch holds, so not
-# the ignored ones (`preserve`). Every other question is asked in full. `config` asks only what is asked before git
-# runs in a repository. A repository not in X (under build output, say) is held before git runs in it. Loose files are
+# the ignored ones (`preserve`). Every other question is asked in full. `config` asks only what is asked before `git
+# status` runs in a repository (or, for a submodule, below it). A repository not in X (under build output, say) is held before git runs in it. Loose files are
 # the caller's business there, and so is a live process: a worker completes its card from inside its own tree.
 # Nothing in the tree may run (Prism 531934c54477): a repository's config can name a program for almost any git command
 # (fsmonitor, filters, ssh, credential helpers, includes), and no list of those stays complete. So OK lists the inert
@@ -4088,7 +4093,7 @@ def stranded(git,d,extra=()):
 # git() helper switches off what a listed setting or .git/hooks could still start. The account's own config stays: it
 # is not the tree's, GitHub needs its credentials, and its excludes decide what the capture called ignored.
 # Order (Prism 9d754ab203e9): walk() asks every local question of every repository, then come the network calls, then
-# walk() asks them again and any difference holds. Local callers re-read files and HEAD after that.
+# walk() asks them again and any difference holds. Local callers re-read files and refs after that.
 _REMOTE_PROOF = r'''import ast,os,sys,subprocess,shutil,fnmatch,re
 os.environ.update(GIT_NO_REPLACE_OBJECTS='1',GIT_OPTIONAL_LOCKS='0')
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
@@ -4155,10 +4160,10 @@ def look(d):
  if g.is_symlink() or g.is_file():raise E('registered worktree or redirected .git requires git worktree remove')
  if X and str(d)not in X:raise E('a repository the capture does not look at')
  if(g/'commondir').exists()or not all(OK(k)for f in(g/'config',g/'config.worktree')if f.exists()for k in git('/','config','-f',f,'--no-includes','-z','--name-only','-l').split('\0')if k):raise E('unsupported:config')
- if S=='config':return
  if not os.path.samefile(git(d,'rev-parse','--show-toplevel')[:-1],d):raise E('unsupported:core_worktree')
- if any((x/y).exists()for x in(g,*g.glob('worktrees/*'))for y in('rebase-merge','rebase-apply','MERGE_AUTOSTASH')):raise E('a rebase, am or autostash merge is in progress')
+ if any((x/y).exists()for x in(g,*g.glob('worktrees/*'))for y in('rebase-merge','rebase-apply','MERGE_AUTOSTASH','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','sequencer')):raise E('a rebase, am, merge or pick is in progress')
  if (g/'modules').is_dir() and os.listdir(g/'modules') or re.search('^160000 ',git(d,'ls-files','-s'),re.M):raise E('unsupported:submodules')
+ if S=='config':return
  st=[r for r in git(d,'status','--porcelain=v1','-z','--untracked-files=all','--ignored','--ignore-submodules=none').split('\0') if r and s!='dirt'and(not s or r[:2]=='!!')]
  if st and not all(r[:2] in('??','!!') and res(r[3:]) and not h(d/r[3:]) for r in st):raise E('dirty, ignored or untracked work')
  if any(r[:1]=='S' or r[:1].islower() for r in git(d,'ls-files','-v','-z').split('\0') if len(r)>2):raise E('skip-worktree or assume-unchanged files')

@@ -176,7 +176,9 @@ def _side(ws, *, push=False):
     ("stash", "stashes"), ("rebase", "is in progress"), ("borrower", "another clone borrows objects"),
     ("worktree", "a linked worktree still uses"), ("ignored", "ignored or untracked work"),
     ("remote_gone", "HEAD durability unknown"), ("bare", "bare repository"),
-    ("filter", "unsupported:config"), ("annotated_tag", "a branch, tag or stash has none"), ("uncaptured", "a repository the capture does not look at")])
+    ("filter", "unsupported:config"), ("annotated_tag", "a branch, tag or stash has none"),
+    ("merge", "is in progress"), ("derived_submodule", "unsupported:submodules"),
+    ("uncaptured", "a repository the capture does not look at")])
 def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monkeypatch, shape, why):
     """HEAD is pushed and the tree is clean, so `_capture` is satisfied; the rest was deleted unseen."""
     proof_accepts(monkeypatch, tmp_path)
@@ -203,6 +205,21 @@ def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monk
         git(ws, "tag", "keep", git(ws, "hash-object", "-w", str(tmp_path / "only")))
     elif shape == "filter":
         git(ws, "config", "filter.x.clean", "cat")
+    elif shape == "merge":  # only MERGE_HEAD names the other commit
+        other = git(ws, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "ONLY COPY")
+        git(ws, "merge", "-q", "--no-ff", "--no-commit", other)
+    elif shape == "derived_submodule":  # `git status` in the parent runs git in it, under its own config
+        hook = tmp_path / "hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch {tmp_path / 'ran'}\ncat\n")
+        hook.chmod(0o755)
+        sub = ws / "node_modules" / "sub"
+        make_repo(sub, tmp_path / "sub.git")
+        git(ws, "add", "node_modules/sub")
+        git(ws, "commit", "-qm", "gitlink")
+        git(ws, "push", "-q", "origin", "HEAD:main")
+        (sub / ".git" / "info" / "attributes").write_text("* filter=x\n")
+        git(sub, "config", "filter.x.clean", str(hook))
+        os.utime(sub / "code.py", (1, 1))
     elif shape == "annotated_tag":  # on the pushed HEAD: only the tag object is unpublished
         git(ws, "tag", "-a", "-m", "ONLY COPY", "keep")
     elif shape == "stash":
@@ -264,7 +281,7 @@ def test_completion_still_removes_a_tree_with_nothing_unsaved(board, tmp_path, m
     assert bool(patches) is (shape == "unpushed_head")
 
 
-@pytest.mark.parametrize("late", ["commit", "repository", "ignored", "edit"])
+@pytest.mark.parametrize("late", ["commit", "branch", "repository", "ignored", "edit"])
 def test_completion_rereads_the_tree_after_the_proof(board, tmp_path, monkeypatch, late):
     """Whatever lands while the proof waits on the network is seen by the last local read."""
     proof_accepts(monkeypatch, tmp_path)
@@ -278,6 +295,8 @@ def test_completion_rereads_the_tree_after_the_proof(board, tmp_path, monkeypatc
             return
         if late == "commit":
             _commit(ws)
+        elif late == "branch":
+            git(ws, "branch", "late", git(ws, "commit-tree", "HEAD^{tree}", "-m", "ONLY COPY"))
         elif late == "repository":
             make_repo(ws / "late", tmp_path / "late.git")
         else:

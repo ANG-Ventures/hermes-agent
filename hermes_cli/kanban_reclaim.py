@@ -207,6 +207,8 @@ def plan(workspace: Path) -> Plan:
     for key in sorted(out.diffs):
         sha, diff = out.diffs[key]
         h.update(f"d\0{key}\0{sha}\0{hashlib.sha256(diff).hexdigest()}\n".encode())
+    for repo in ks._repos(workspace):  # a commit or repository newer than the proof changes the fingerprint too
+        h.update(b"\n".join([b"r", os.fsencode(repo), *ks._refs(repo)]))
     out.fingerprint = h.hexdigest()
     out.total_bytes = _tree_bytes(workspace)
     return out
