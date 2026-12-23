@@ -188,7 +188,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("resume", "Browse previous sessions or resume one", "Session",
                args_hint="[name|id|number | all | full | search <query>]", argument_mode="mixed"),
     CommandDef("resume-handoff",
-               "Resume work from a turn cut by a provider failure", "Session"),
+               "Resume work from a turn cut by a provider failure", "Session", gateway_only=True),
 
     # Configuration
     CommandDef("config", "Show current configuration", "Configuration",

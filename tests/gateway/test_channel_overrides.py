@@ -160,7 +160,7 @@ def test_chat_pin_beats_wildcard(tmp_path, monkeypatch):
     assert runtime["provider"] == "claude-alr"
 
 
-def test_multiplex_wildcard_stays_in_runtime_profile():
+def test_multiplex_wildcard_stays_in_runtime_profile(tmp_path, monkeypatch):
     """Under multiplex the routed profile's own ``channel_overrides`` apply: the launch profile's '*'
     never reaches a secondary profile's rooms, and the secondary's own '*' is honoured (Prism ba9e433fba77)."""
     runner = object.__new__(GatewayRunner)
@@ -171,6 +171,14 @@ def test_multiplex_wildcard_stays_in_runtime_profile():
         "ops": GatewayConfig(platforms={Platform.MATRIX: PlatformConfig(enabled=True)}),
         "lab": _matrix_config({"*": ChannelOverride(model="lab-model")}),
     }
+    # A routed turn reads the serving profile's own config.yaml (``_serving_channel_config``).
+    for name, text in {
+        "ops": "platforms:\n  matrix:\n    enabled: true\n",
+        "lab": "platforms:\n  matrix:\n    enabled: true\n    channel_overrides:\n      '*': {model: lab-model}\n",
+    }.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(runner, "_resolve_profile_home_for_source", lambda src: tmp_path / src.profile, raising=False)
     ops = SessionSource(platform=Platform.MATRIX, chat_id="!room:x", user_id="u1", profile="ops")
     lab = SessionSource(platform=Platform.MATRIX, chat_id="!room:x", user_id="u1", profile="lab")
     dflt = SessionSource(platform=Platform.MATRIX, chat_id="!room:x", user_id="u1", profile="default")

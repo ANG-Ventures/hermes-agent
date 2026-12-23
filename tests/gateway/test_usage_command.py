@@ -163,11 +163,11 @@ class TestUsageAccountSection:
         # persisted-provider fetch path under test is exercised deterministically.
         monkeypatch.setattr(runner, "_compact_account_limit_lines", lambda: [])
         monkeypatch.setattr(
-            "gateway.slash_commands.fetch_account_usage",
+            "gateway.slash_commands_status.fetch_account_usage",
             lambda provider, base_url=None, api_key=None: object(),
         )
         monkeypatch.setattr(
-            "gateway.slash_commands.render_account_usage_lines",
+            "gateway.slash_commands_status.render_account_usage_lines",
             lambda snapshot, markdown=False: [
                 "📈 **Account limits**",
                 "Provider: openai-codex (Pro)",
@@ -273,11 +273,11 @@ class TestUsageAccountSection:
         # The route the session's first turn resolves (a profile on Codex).
         runner._resolve_session_agent_runtime = lambda **kw: ("gpt-5.5", {"provider": "openai-codex"})
         monkeypatch.setattr(
-            "gateway.slash_commands.fetch_account_usage",
+            "gateway.slash_commands_status.fetch_account_usage",
             lambda provider, base_url=None, api_key=None: object(),
         )
         monkeypatch.setattr(
-            "gateway.slash_commands.render_account_usage_lines",
+            "gateway.slash_commands_status.render_account_usage_lines",
             lambda snapshot, markdown=False: ["📈 **Account limits**", "Provider: openai-codex (Plus)",
                                               "Weekly: 91% remaining (9% used)"],
         )
@@ -314,11 +314,11 @@ class TestUsageAccountSection:
 
         monkeypatch.setattr("gateway.run.asyncio.to_thread", _fake_to_thread)
         monkeypatch.setattr(
-            "gateway.slash_commands.fetch_account_usage",
+            "gateway.slash_commands_status.fetch_account_usage",
             lambda provider, base_url=None, api_key=None: object(),
         )
         monkeypatch.setattr(
-            "gateway.slash_commands.render_account_usage_lines",
+            "gateway.slash_commands_status.render_account_usage_lines",
             lambda snapshot, markdown=False: ["account limits"],
         )
         monkeypatch.setattr("agent.account_usage_nous.nous_credits_lines", lambda **_kw: [])
@@ -579,7 +579,7 @@ async def test_private_account_usage_withholds_account_detail_outside_a_private_
     runner, event, fetched, redeemed = _private_usage_runner(monkeypatch, tmp_path, "group")
 
     result = await runner._handle_usage_command(event())
-    assert "50,000" in result and "Session Token Usage" in result  # session token stats stay
+    assert "session totals" in result and "Tokens in: 42,000" in result  # session token stats stay (fork card)
     assert fetched == [] and "Plan: Plus" not in result and "Nous credits" not in result
     assert "RPM: 50/60" not in result  # cached account rate limits are account detail too
     assert "direct message" in result

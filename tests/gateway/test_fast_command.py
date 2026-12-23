@@ -792,7 +792,7 @@ def test_pure_route_identity_matches_runtime_exhaustive_precedence_matrix(
     monkeypatch.setattr(
         gateway_run,
         "_resolve_runtime_agent_kwargs",
-        lambda: {
+        lambda _primary_model=None: {
             "provider": "openai-api",
             "api_mode": "codex_responses",
             "api_key": "global-secret",

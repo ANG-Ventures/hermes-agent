@@ -66,6 +66,7 @@ NOT_CARRIED_FIELDS = {
     "raw_message": "platform SDK object; dies with the process",
     "suppress_public_echo": "bound to an open platform interaction that dies with the process",
     "deferred_reply_text": "bound to an open platform interaction that dies with the process",
+    "_stop_revoked_confirm_keys": "one /stop command's own bookkeeping (a set); a followup never needs it",
 }
 
 

@@ -44,6 +44,8 @@ from gateway.slash_commands_login import GatewayLoginCommandsMixin
 from gateway.slash_commands_status import (
     GatewayStatusCommandsMixin,
     _AccountView,
+    _clean_str,
+    _fallback_suffix,
     _quiet,
     history_unreadable,
 )
@@ -3264,6 +3266,9 @@ class GatewaySlashCommandsMixin(
 
         if agent and hasattr(agent, "session_total_tokens") and agent.session_api_calls > 0:
             lines = []
+            # The card below names the model that served; say so when that is a fallback (#133993).
+            if fallback := _fallback_suffix(agent, _clean_str(agent.model)):
+                lines += [t("gateway.usage.label_model", model=agent.model) + fallback, ""]
 
             # Rate limits (provider throttling headroom) are surfaced DOWN next to
             # the Account-limits section (both are "how close am I to a ceiling"),
