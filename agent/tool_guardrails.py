@@ -4,10 +4,10 @@ The controller is side-effect free: it tracks per-turn tool-call observations
 and returns decisions. Runtime code decides whether a decision becomes warning
 guidance, a synthetic tool result, or a controlled turn halt.
 
-A repeated IDENTICAL call never ends the turn on any surface: past the threshold the
+A repeated IDENTICAL call never ends the turn where somebody can answer or stop it: past the threshold the
 decision is a ``steer`` that tells the model, inside the tool result, how many times it
 made the call and that it must change approach or answer. The iteration budget is the
-backstop for a model that ignores it (#96247).
+backstop for a model that ignores it (#96247). A finite one-shot turn halts there instead.
 """
 
 from __future__ import annotations
@@ -128,7 +128,8 @@ class ToolCallGuardrailConfig:
     """Thresholds for per-turn tool-call loop detection. Warnings never prevent execution; the
     identical-call steer (``*_block_after`` / ``no_progress_block_after``) fires on every platform;
     ``hard_stop_enabled`` governs only the ``same_tool_failure`` turn halt (opt-in on interactive
-    platforms, default on for unattended gateway/cron platforms)."""
+    platforms, default on for unattended gateway/cron platforms). ``halt_identical_calls`` (fork,
+    t_6ff00b49; set for finite one-shot turns only) ends the turn where the steer would fire."""
 
     warnings_enabled: bool = True
     hard_stop_enabled: bool = False
@@ -141,6 +142,7 @@ class ToolCallGuardrailConfig:
     no_progress_block_after: int = 5
     idempotent_tools: frozenset[str] = field(default_factory=lambda: IDEMPOTENT_TOOL_NAMES)
     loop_caps: LoopCapConfig = field(default_factory=LoopCapConfig)
+    halt_identical_calls: bool = False
 
     @classmethod
     def from_mapping(
@@ -162,7 +164,8 @@ class ToolCallGuardrailConfig:
             return _int_at_least(nested, getattr(d, name), 1)
 
         thresholds = {name: threshold(name, *src) for name, src in _THRESHOLD_SOURCES.items()}
-        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds)
+        return cls(loop_caps=LoopCapConfig.from_mapping(data.get("loop_caps")), **flags, **thresholds,
+                   halt_identical_calls=unattended and flags["non_interactive_hard_stop_enabled"])
 
 
 @dataclass(frozen=True)
@@ -444,7 +447,10 @@ class ToolCallGuardrailController:
         return self._check_loop_cap(tool_name, args, signature) or allow
 
     def _steer(self, code: str, tool_name: str, count: int, signature: ToolCallSignature, **fmt: Any) -> ToolGuardrailDecision:
-        return self._decide("steer", code, tool_name, count, signature, **fmt)
+        # Fork (t_6ff00b49): a one-shot turn (``-z`` / ``-q``, kanban worker) whose model ignored the steer
+        # made 830 calls in 240 s and was killed with no reply. It halts with an answer instead.
+        action = "halt" if self.config.halt_identical_calls else "steer"
+        return self._decide(action, code, tool_name, count, signature, **fmt)
 
     def after_call(
         self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,
