@@ -12,7 +12,6 @@ import logging
 import re
 import threading
 import time
-import hermes_time
 from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple

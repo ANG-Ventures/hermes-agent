@@ -121,7 +121,7 @@ def _make_agent(statuses: list, *, fallback: bool = True) -> AIAgent:
     chain = [{"provider": "openrouter", "model": "fallback/model",
               "base_url": "https://fallback.example/v1"}] if fallback else None
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):

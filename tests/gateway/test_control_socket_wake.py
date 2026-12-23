@@ -139,8 +139,8 @@ def test_capped_primary_admits_completion_and_executes_configured_fallback(
         chain = get_fallback_chain(load_config())
     finally:
         reset_hermes_home_override(token)
-    with (patch("model_tools.get_tool_definitions", return_value=[]),
-          patch("model_tools.check_toolset_requirements", return_value={}),
+    with (patch("tools.schemas.get_tool_definitions", return_value=[]),
+          patch("tools.schemas.check_toolset_requirements", return_value={}),
           patch("agent.process_bootstrap.OpenAI", return_value=MagicMock())):
         agent = AIAgent(api_key="fixture-primary", base_url="https://primary.invalid/v1",
                         provider="zai", model="glm-5.1", quiet_mode=True,

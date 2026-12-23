@@ -29,7 +29,7 @@ with (patch("hermes_cli.plugins.discover_plugins", lambda *a, **kw: None),
       patch.object(relay._ProcessRelayPluginConfiguration, "_activate", lambda *a, **kw: relay._RelayPluginConfigurationState.DISABLED),
       patch("hermes_cli.mcp_startup._discover_mcp_tools_without_interactive_oauth", lambda: None),
       patch("gateway.run_startup.GatewayStartupMixin._register_config_hooks", lambda *a, **kw: None),
-      patch("model_tools.get_tool_definitions", lambda **kw: []),
-      patch("model_tools.check_toolset_requirements", lambda **kw: {}),
+      patch("tools.schemas.get_tool_definitions", lambda **kw: []),
+      patch("tools.schemas.check_toolset_requirements", lambda **kw: {}),
       patch.object(recovery, "interruptible_backoff_sleep", lambda agent, wait, *a, **kw: sleep(agent, min(wait, 0.001), *a, **kw))):
     raise SystemExit(_child_main(Path(sys.argv[1])))

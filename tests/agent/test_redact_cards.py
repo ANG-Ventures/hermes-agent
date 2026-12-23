@@ -899,7 +899,7 @@ def test_codex_mcp_tool_results_are_masked():
     fake_server = types.ModuleType("mcp.server")
     fake_server.MCPServer = _FakeMCP
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
             patch("model_tools.handle_function_call", return_value=json.dumps({"analysis": f"card {DISC}"})), _cfg():
         srv._build_server()
         out = handlers["vision_analyze"](question="what card?")
@@ -981,7 +981,7 @@ def test_codex_mcp_exception_response_is_masked():
     fake_server = types.ModuleType("mcp.server")
     fake_server.MCPServer = _FakeMCP
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
             patch("model_tools.handle_function_call", side_effect=RuntimeError(f"vision echoed card {DISC}")), _cfg():
         srv._build_server()
         out = handlers["vision_analyze"](question="what card?")
@@ -1053,7 +1053,7 @@ def test_codex_mcp_native_vision_envelope_is_masked():
     fake_server.MCPServer = _FakeMCP
     envelope = _build_native_vision_tool_result("x.png", f"is {DISC} on it?", "data:image/png;base64,AA", 2)
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
             patch("model_tools.handle_function_call", return_value=envelope), _cfg():
         srv._build_server()
         out = handlers["vision_analyze"](question="what card?")
@@ -1182,7 +1182,7 @@ def test_codex_mcp_native_vision_meta_is_masked():
                                                 "data:image/png;base64,AA", 2)
     envelope["meta"]["annotations"] = [{"id": 1, "label": "Card %s" % DISC}]
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
             patch("model_tools.handle_function_call", return_value=envelope), _cfg():
         srv._build_server()
         out = handlers["browser_vision"](question="what is on the page?")

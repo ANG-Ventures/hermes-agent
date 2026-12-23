@@ -48,7 +48,7 @@ class RecordingAdapter:
 
 
 def make_agent(monkeypatch):
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda **kw: [])
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda **kw: [])
     monkeypatch.setattr("run_agent.check_toolset_requirements", lambda *a, **kw: {})
     monkeypatch.setattr("run_agent.OpenAI", MagicMock())
     monkeypatch.setattr(
