@@ -435,6 +435,23 @@ def test_remote_removal_ignores_a_finished_row_at_the_workspaces_root(pool_host,
     assert not (pool_host.disk / tid).exists()
 
 
+@pytest.mark.parametrize("status", ["running", "ready", "blocked", "review"])
+def test_remote_removal_refuses_a_directory_named_for_an_unfinished_card(pool_host, status):
+    """t_343105f1: the named card's row stores no path, so the owner scan does not see it."""
+    with kb.connect_closing() as conn:
+        named, ws = _stranded(conn, pool_host)
+        _set(conn, named, status=status, workspace_path=None)
+        tid, _ = _stranded(conn, pool_host, on_disk=False)
+        _set(conn, tid, workspace_path=str(ws))
+        assert _rm(conn, pool_host, tid, ws) is False
+        assert _rm(conn, pool_host, tid, ws / "build") is False
+        assert (pool_host.disk / named / "build").is_dir() and pool_host.calls == []
+        assert f"named-for-unfinished-card owner={named}" in kb.workspace_deletion_log_path().read_text(
+            encoding="utf-8-sig")
+        _set(conn, named, status="done")
+        assert _rm(conn, pool_host, tid, ws) is True
+
+
 def test_remote_removal_still_refuses_outside_a_workspace(pool_host):
     with kb.connect_closing() as conn:
         tid, ws = _stranded(conn, pool_host)

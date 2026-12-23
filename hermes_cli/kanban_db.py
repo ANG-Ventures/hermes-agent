@@ -14913,6 +14913,14 @@ def safe_remove_workspace_dir(
             return False
         if _task_has_live_run(conn, task_id):
             return False
+        # A directory named after another unfinished card is that card's, even
+        # when its row stores no path for the owner scan below (t_343105f1).
+        for named in os.path.relpath(os.path.normpath(str(path)), remote_root).split(os.sep):
+            if named != task_id and conn.execute(
+                    "SELECT 1 FROM tasks WHERE id = ? AND status NOT IN ('done', 'archived')", (named,)).fetchone():
+                _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason, allowed=False,
+                                          detail=f"named-for-unfinished-card owner={named} remote={remote_host.name}")
+                return False
         # The same retention decision as the local branch, shadow included
         # (Prism 4ea5f2217fd9): a ready reader or child still needs the dir.
         if _retention_defers(conn, task_id):

@@ -17,6 +17,7 @@ target mark, no section, the raw column, no remote host).
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import subprocess
@@ -120,16 +121,20 @@ def pool_host(home, tmp_path, monkeypatch):
         assert "worker@pool-a" in argv, argv
         assert root in argv[-1], f"the payload names no workspace, so it is not run: {argv[-1]}"
         remote = argv[-1].replace(root, str(disk))
-        return real_run(["sh", "-c", remote], env={**os.environ, "FLEET_WORKER_SESSION": "1"}, **kwargs)
+        proc = real_run(["sh", "-c", remote], env={**os.environ, "FLEET_WORKER_SESSION": "1"}, **kwargs)
+        proc.stdout = proc.stdout.replace(str(disk), root)  # gc's probe answers by path
+        return proc
 
     monkeypatch.setattr(subprocess, "run", run)
+    # gc's probe binds its default runner at import, so the patch above does not reach it
+    monkeypatch.setattr(kwp, "probe_host", functools.partial(kwp.probe_host, runner=run))
     return disk, root
 
 
 def _ran_on_pool_host(card: str, pool_host) -> Path:
     disk, root = pool_host
     there = disk / card
-    there.mkdir(parents=True)
+    (there / "build").mkdir(parents=True)  # gc asks the host first and skips a tree with nothing in it
     (Path(root) / card).mkdir(parents=True)  # the dispatcher host's empty placeholder
     with kb.connect_closing(board="default") as conn:
         claimed = kb.claim_task(conn, card)

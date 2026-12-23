@@ -9,6 +9,7 @@ import ast
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -213,6 +214,91 @@ def test_remote_real_dirt_beside_residue_holds(db, tmp_path, dirt):
         git(ws, "stash", "-q")
     assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
     assert (ws / "code.py").exists()
+
+
+def _commit(repo):
+    (repo / "code.py").write_text("only = 1\n")
+    git(repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qam", "only copy")
+
+
+@pytest.mark.parametrize("shape,why", [
+    ("branch", "a branch, tag or stash has none"), ("tag", "a branch, tag or stash has none"),
+    ("stash_ref", "a branch, tag or stash has none"), ("submodule", "unsupported:submodules"),
+    ("embedded_repo", "unsupported:submodules"), ("worktree", "linked worktree"),
+    ("relative_worktree", "linked worktree")])
+def test_remote_only_copy_of_a_commit_holds(db, tmp_path, shape, why):
+    """t_343105f1: a clean tree whose HEAD is pushed can still hold the only copy of other commits."""
+    ws, bare = remote_ws(tmp_path), tmp_path / "origin.git"
+    if shape in ("branch", "tag", "stash_ref"):
+        # pushed once, then the remote branch was deleted: the tracking ref here is stale
+        git(ws, "checkout", "-q", "-b", "side")
+        _commit(ws)
+        git(ws, "push", "-q", "origin", "side")
+        git(ws, "checkout", "-q", "main")
+        git(bare, "update-ref", "-d", "refs/heads/side")
+        if shape != "branch":
+            git(ws, "update-ref", "refs/tags/keep" if shape == "tag" else "refs/stash", "side")
+            git(ws, "branch", "-qD", "side")
+        assert git(ws, "rev-parse", "origin/side").strip()
+    elif shape == "submodule":
+        make_repo(tmp_path / "lib", tmp_path / "lib.git")
+        git(tmp_path / "lib.git", "symbolic-ref", "HEAD", "refs/heads/main")
+        git(ws, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(tmp_path / "lib.git"), "sub")
+        _commit(ws / "sub")
+    elif shape == "embedded_repo":  # a gitlink with no .gitmodules and no .git/modules
+        make_repo(ws / "sub", tmp_path / "lib.git")
+        _commit(ws / "sub")
+    else:
+        other = tmp_path / "elsewhere"
+        git(ws, "worktree", "add", "-q", "--detach", str(other))
+        if shape == "relative_worktree":  # git worktree.useRelativePaths
+            link = ws / ".git" / "worktrees" / "elsewhere"
+            (link / "gitdir").write_text(os.path.relpath(other / ".git", link) + "\n")
+    if (ws / "sub").exists():
+        git(ws, "add", ".")
+        git(ws, "commit", "-qm", "sub")
+        git(ws, "push", "-q", "origin", "HEAD:main")
+    assert git(ws, "status", "--porcelain").strip() == ""
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "code.py").exists()
+    held = db.execute("SELECT held_reason FROM task_workspace_survivors").fetchone()[0]
+    assert why in held, held
+
+
+def test_remote_clean_side_refs_and_gone_worktree_are_deleted(db, tmp_path):
+    """Control for the keep rule: live side branch, tag, pruned worktree and a reflog-only commit do not hold."""
+    ws = remote_ws(tmp_path)
+    _commit(ws)
+    git(ws, "reset", "-q", "--hard", "HEAD~1")
+    git(ws, "checkout", "-q", "-b", "side")
+    git(ws, "commit", "-q", "--allow-empty", "-m", "side")
+    git(ws, "push", "-q", "origin", "side")
+    git(ws, "tag", "-a", "-m", "x", "local-tag", "side")
+    git(ws, "checkout", "-q", "main")
+    git(ws, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
+    shutil.rmtree(tmp_path / "elsewhere")
+    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not ws.exists()
+
+
+def test_remote_live_process_in_the_tree_holds(db, tmp_path, monkeypatch):
+    """t_343105f1: a clean pushed tree a process still works in is kept; so is one whose check cannot run."""
+    ws = remote_ws(tmp_path)
+    (ws / "__pycache__").mkdir()
+    proc = subprocess.Popen(["sleep", "60"], cwd=ws / "__pycache__")
+    try:
+        assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert (ws / "code.py").exists()
+    shipped = ks._REMOTE_PROOF
+    broken = shipped.replace("'/proc/self'", "'/nonexistent'").replace("'lsof'", "'no-such-lsof'")
+    assert broken != shipped
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", broken)
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", shipped)
+    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
 
 
 def test_remote_skip_worktree_edit_with_clean_status_holds(db, tmp_path):
