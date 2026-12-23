@@ -274,10 +274,14 @@ def test_fold_promotion_guards(case):
 
 @pytest.mark.asyncio
 async def test_promoted_reply_cannot_silently_disappear():
+    from gateway.run_config_loaders import GatewayConfigLoadersMixin
     from gateway.run_turn import GatewayTurnMixin
     from gateway.config import Platform
 
-    runner = GatewayTurnMixin()
+    class Runner(GatewayTurnMixin, GatewayConfigLoadersMixin):  # the silence rule lives in the config mixin
+        pass
+
+    runner = Runner()
     runner.async_session_store = SimpleNamespace(clear_resume_pending=AsyncMock())
     runner._clear_restart_failure_count = AsyncMock()
     result = {"final_response": "NO_REPLY", "effective_display_kind": None, "messages": []}

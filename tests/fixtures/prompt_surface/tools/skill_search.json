@@ -1,0 +1,20 @@
+{
+  "description": "Search the skills you can load by keywords. Local full-text search over names, descriptions and skill content. Returns skill names with a short description; load one with skill_view(name).",
+  "name": "skill_search",
+  "parameters": {
+    "properties": {
+      "limit": {
+        "description": "Max results (default 5, max 20).",
+        "type": "integer"
+      },
+      "query": {
+        "description": "Words describing the task or topic.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  }
+}

@@ -95,10 +95,11 @@ def is_camofox_mode() -> bool:
 
     Selection is ``browser.cloud_provider: camofox``; ``CAMOFOX_URL`` is only the address
     and never overrides a different stored selection (legacy: with no selection ever
-    written, a set ``CAMOFOX_URL`` still activates Camofox). A CDP override (``BROWSER_CDP_URL``
-    env or ``browser.cdp_url``, same precedence as ``browser_tool_cdp._get_cdp_override()``) wins.
+    written, a set ``CAMOFOX_URL`` still activates Camofox). A CDP override (a live
+    ``/browser connect``, the ``BROWSER_CDP_URL`` env or ``browser.cdp_url``, same precedence as ``browser_tool_cdp._get_cdp_override()``) wins.
     """
-    if os.getenv("BROWSER_CDP_URL", "").strip() or _config_cdp_url():
+    from tools.browser_session_cdp import live_cdp_override  # /browser connect no longer writes the env
+    if live_cdp_override() or os.getenv("BROWSER_CDP_URL", "").strip() or _config_cdp_url():
         return False
     from tools import browser_lease
     if browser_lease.selected() is not None:   # a selected identity lease is a CDP override too (t_ce9bd5a3)

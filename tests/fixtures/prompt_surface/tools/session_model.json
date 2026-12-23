@@ -1,0 +1,31 @@
+{
+  "description": "Read or change this chat session's model, reasoning effort and speed tier. Change it only when the user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', 'priority speed', 'ultra fast'). 'set' takes effect after your current reply, through the same path as the user's /model, /reasoning and /fast, for this session only; your current turn keeps its model. Report the resolved provider/model/effort/speed from the result, or its refusal text verbatim; a refused part changes nothing. 'get' returns the effective route and where each part comes from. Effort xhigh/max/ultra and any speed only when the user asked for it in this message.",
+  "name": "session_model",
+  "parameters": {
+    "properties": {
+      "action": {
+        "enum": [
+          "get",
+          "set"
+        ],
+        "type": "string"
+      },
+      "effort": {
+        "description": "For set: anything /reasoning accepts (minimal, low, medium, high, xhigh, max). 'none' maps to minimal.",
+        "type": "string"
+      },
+      "model": {
+        "description": "For set: anything /model accepts (alias like neon, opus, sol; a model id; 'provider:model'; or 'model --provider <slug>').",
+        "type": "string"
+      },
+      "speed": {
+        "description": "For set: fast (alias priority), ultrafast (alias 'ultra fast'), normal, or auto. Refused when this session's route (or the model being switched to) does not support the tier; never substitute another tier.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  }
+}

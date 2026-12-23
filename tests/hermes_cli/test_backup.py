@@ -2238,6 +2238,7 @@ class TestSafeCopyDb:
         dst = tmp_path / "copy.db"
         # 3 GB, the real state.db size — sparse so the test stays cheap.
         with open(src, "wb") as fh:
+            fh.write(b"SQLite format 3\0" + b"\x10\x00\x02\x02")  # a WAL header: the one-step copy
             fh.truncate(3 * 1024 ** 3)
 
         budget = backup_mod._safe_copy_budget_s(src)
@@ -2417,6 +2418,7 @@ class TestSafeCopyDb:
         src = tmp_path / "churning.db"
         dst = tmp_path / "copy.db"
         with open(src, "wb") as fh:
+            fh.write(b"SQLite format 3\0" + b"\x10\x00\x02\x02")  # a WAL header: the one-step copy
             fh.truncate(3 * 1024 ** 3)
 
         budget = backup_mod._safe_copy_budget_s(src)

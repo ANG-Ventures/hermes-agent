@@ -196,7 +196,7 @@ def _patch_codex_runtime(monkeypatch):
     )
 
 
-def test_cron_per_job_api_max_retries_override(monkeypatch):
+def test_cron_per_job_api_max_retries_override(monkeypatch, cron_owner):
     """A job that sets ``api_max_retries`` raises the agent's retry budget so
     transient backend hangs are retried more times on the requested model
     before the fallback chain swaps models."""
@@ -219,7 +219,7 @@ def test_cron_per_job_api_max_retries_override(monkeypatch):
     assert _RetryCaptureAgent.captured_retries == 6
 
 
-def test_cron_without_override_inherits_agent_default(monkeypatch):
+def test_cron_without_override_inherits_agent_default(monkeypatch, cron_owner):
     """Without a per-job ``api_max_retries`` the agent keeps its configured
     default (no global behavior change for other jobs)."""
     _patch_agent_bootstrap(monkeypatch)

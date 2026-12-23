@@ -93,6 +93,10 @@ def _model(child_reply):
     return respond, aux
 
 
+# Upstream's default. The fork leaves an unset key at ``background`` (parity slice 2, R6), so these tests set it.
+AUTO = {"delegation": {"gateway_mode": "auto"}}
+
+
 def _delegate_def(request: dict) -> dict:
     return next(t["function"] for t in request["tools"] if t["function"]["name"] == "delegate_task")
 
@@ -127,6 +131,7 @@ async def _turn(monkeypatch, config: dict, *, platform=Platform.WHATSAPP, model=
     base = {
         "tools": {"tool_search": {"enabled": "off"}},
         "platform_toolsets": {platform.value: ["delegation", "todo"]},
+        **AUTO,
     }
     # Tool progress lines are their own operator knob (display.tool_progress); a quiet chat turns them off.
     merged = {**base, **config, "display": {"tool_progress": "off", **config.get("display", {})}}
@@ -157,7 +162,7 @@ async def _turn(monkeypatch, config: dict, *, platform=Platform.WHATSAPP, model=
 
 
 def _interim(value) -> dict:
-    return {"display": {"interim_assistant_messages": value}}
+    return {**AUTO, "display": {"interim_assistant_messages": value}}
 
 
 @pytest.mark.asyncio
@@ -402,3 +407,13 @@ def test_auto_never_joins_on_a_surface_that_is_not_a_chat(platform_key):
 
     assert gateway_delegation_inline(_interim(False), platform_key, interim_enabled=False) is False
     assert gateway_delegation_inline({"delegation": {"gateway_mode": "inline"}}, platform_key, interim_enabled=True)
+
+
+def test_the_unset_mode_keeps_every_chat_on_background_delegation():
+    """Fork default (R6): a chat with interim messages off still gets the status line, then the answer."""
+    from tools.delegate_tool_config import gateway_delegation_inline
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert DEFAULT_CONFIG["delegation"]["gateway_mode"] == "background"
+    for config in ({}, {"delegation": {}}, DEFAULT_CONFIG):
+        assert gateway_delegation_inline(config, "telegram", interim_enabled=False) is False

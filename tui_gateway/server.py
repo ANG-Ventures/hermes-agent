@@ -2708,12 +2708,14 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
         mm = getattr(agent, "_memory_manager", None)
         if mm is not None:
             try:
-                mm.on_session_switch(
-                    session["session_key"],
-                    parent_session_id="",
-                    reset=False,
-                    rewound=True,
-                )
+                # Under the session's own home: a provider refuses a caller from another profile.
+                with _session_profile_runtime_scope(session, hydrate_secrets=False):
+                    mm.on_session_switch(
+                        session["session_key"],
+                        parent_session_id="",
+                        reset=False,
+                        rewound=True,
+                    )
             except Exception:
                 pass
         if hasattr(agent, "_invalidate_system_prompt"):

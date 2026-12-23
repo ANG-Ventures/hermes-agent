@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-10-26T19:00:43Z",
+  "updated_at": "2026-12-23T03:40:58Z",
   "metadata": {
     "source": "hermes-agent repo",
     "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
@@ -13,6 +13,10 @@
       },
       "models": [
         {
+          "id": "anthropic/claude-fable-5.2",
+          "description": ""
+        },
+        {
           "id": "anthropic/claude-fable-5.1",
           "description": ""
         },
@@ -21,8 +25,16 @@
           "description": ""
         },
         {
+          "id": "anthropic/claude-opus-5.6",
+          "description": ""
+        },
+        {
           "id": "anthropic/claude-opus-5.5",
           "description": ""
+        },
+        {
+          "id": "anthropic/claude-opus-5.5-fast",
+          "description": "2x price, higher output speed"
         },
         {
           "id": "anthropic/claude-opus-5",
@@ -39,6 +51,10 @@
         {
           "id": "anthropic/claude-opus-4.8-fast",
           "description": "2x price, higher output speed"
+        },
+        {
+          "id": "anthropic/claude-sonnet-5.6",
+          "description": ""
         },
         {
           "id": "anthropic/claude-sonnet-5.5",
@@ -182,8 +198,7 @@
         },
         {
           "id": "z-ai/glm-5.3",
-          "description": "default",
-          "default": true
+          "description": ""
         },
         {
           "id": "z-ai/glm-5.3-flash",
@@ -195,7 +210,8 @@
         },
         {
           "id": "z-ai/glm-5.2",
-          "description": ""
+          "description": "default",
+          "default": true
         },
         {
           "id": "xiaomi/mimo-v2.6-pro",
@@ -318,6 +334,9 @@
       },
       "models": [
         {
+          "id": "anthropic/claude-fable-5.2"
+        },
+        {
           "id": "anthropic/claude-fable-5.1"
         },
         {
@@ -438,8 +457,7 @@
           "id": "minimax/minimax-m3"
         },
         {
-          "id": "z-ai/glm-5.3",
-          "default": true
+          "id": "z-ai/glm-5.3"
         },
         {
           "id": "z-ai/glm-5.3-flash"
@@ -448,7 +466,8 @@
           "id": "z-ai/glm-5.3-flashx"
         },
         {
-          "id": "z-ai/glm-5.2"
+          "id": "z-ai/glm-5.2",
+          "default": true
         },
         {
           "id": "xiaomi/mimo-v2.6-pro"

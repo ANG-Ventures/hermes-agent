@@ -559,7 +559,7 @@ def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
         kb.init_db()
         path = kb.kanban_db_path()
         with connect_closing(path) as conn:
-            task_id = kb.create_task(conn, title="recover", assignee="default")
+            task_id = kb.create_task(conn, title="recover", assignee="coder")
             task = kb.claim_task(conn, task_id, claimer="private-host:owner")
             assert task is not None
             with kb.write_txn(conn):

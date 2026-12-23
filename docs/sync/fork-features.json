@@ -1924,5 +1924,117 @@
     "surfaces": [
       "tui"
     ]
+  },
+  {
+    "feature": "chats keep the fork's in-process queue while upstream's session authority runs: gateway.chat_queue_in_process, on unless set to false",
+    "tests": [
+      "tests/gateway/test_chat_queue_in_process_switch.py"
+    ],
+    "paths": [
+      "gateway/run_busy.py",
+      "gateway/run_runtime.py",
+      "gateway/run_runtime_init.py",
+      "gateway/run_config_loaders.py",
+      "gateway/run_plugin_injection.py",
+      "gateway/wake.py",
+      "gateway/platforms/base.py"
+    ],
+    "why": "Upstream v0.23.0's shared runtime takes every busy message before the fork's handler, with no conflict and no config key. Queue verbs, /stop hold, steer placement, person-first order and the restart spool work on the in-process queue only (operator ruling, parity slice 2, lanes 09, 11 and 13).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a dispatcher-spawned kanban worker runs its turn in its own process, with the placement, browser lease and capability modes of its spawn, and registers its own shell hooks",
+    "tests": [
+      "tests/hermes_cli/test_kanban_worker_real_spawn_env.py",
+      "tests/hermes_cli/test_agent_host_shell_hook_coverage.py"
+    ],
+    "paths": [
+      "hermes_cli/kanban_db_dispatch.py",
+      "hermes_cli/cli_agent_setup_mixin.py",
+      "hermes_cli/main.py"
+    ],
+    "why": "Upstream v0.23.0 makes the classic CLI a viewer of the shared gateway and launches workers through a gateway client: the spawn environment and the worker's pre_tool_call policy hooks would be dropped (operator ruling, parity slice 2, lane 19).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a background terminal command started for a bot DM carries completion_required",
+    "tests": [
+      "tests/tools/test_terminal_background_real_local.py"
+    ],
+    "paths": [
+      "tools/terminal_tool.py",
+      "tools/terminal_tool_background.py",
+      "tools/process_registry.py",
+      "tools/bot_mode_dm.py"
+    ],
+    "why": "terminal_tool passed completion_required to a function that did not take it, so bot DM delivery of a background command raised TypeError. Found and repaired in parity slice 2 (lane 08).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tools",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "gh credential probes skip a gh binary that is fronted by the fleet gh-shim, which refuses `gh auth token`",
+    "tests": [
+      "tests/hermes_cli/test_gh_shim.py"
+    ],
+    "paths": [
+      "hermes_cli/gh_shim.py",
+      "hermes_cli/git_credentials.py",
+      "hermes_cli/github_api.py"
+    ],
+    "why": "The check lived in hermes_cli/copilot_auth.py, which upstream deleted with the Copilot provider in v0.23.0; it moved to gh_shim.py in parity slice 2 (lane 01).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "an ACP agent that stops with a refusal returns text that carries the refusal marker",
+    "tests": [
+      "tests/agent/test_acp_refusal_marker.py"
+    ],
+    "paths": [
+      "agent/acp_client.py"
+    ],
+    "why": "Upstream v0.23.0 replaced agent/copilot_acp_client.py with agent/acp_client.py; the fork change was carried to the new file by hand in parity slice 2 (lane 01).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "agent"
+    ]
+  },
+  {
+    "feature": "language servers are capped per host, not per session",
+    "tests": [
+      "tests/agent/lsp/test_host_cap.py"
+    ],
+    "paths": [
+      "agent/lsp/*.py"
+    ],
+    "why": "Had no registry row (parity slice 2, lane 01).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "agent"
+    ]
   }
 ]
