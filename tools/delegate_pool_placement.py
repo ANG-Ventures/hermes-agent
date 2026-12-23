@@ -556,6 +556,7 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
             + (f" Hosts: {last.hosts}." if last.hosts else "")
             + " It never runs on this host instead; dispatch it again later, or, only if it needs this host, with "
               "placement \"studio\" and a studio_reason.")
+    line = " ".join(line.split())  # an exception's text may span lines
     logger.warning("delegate pool placement: child %s: %s", child_task_id, line)
     return None, line, Outcome(NOT_STARTED, True, last.code)
 

@@ -508,7 +508,7 @@ def _refuse(monkeypatch, until=None):
         asks.append(cid)
         if until is not None and len(asks) > until:
             return _HOST, f"rid-{cid}"
-        return None, dpp.Refusal("no_capacity", "no lease (no_headroom)", "ace-ai closed:cpu_hot; nas-fleet stale")
+        return None, dpp.Refusal("no_capacity", "no lease\n(no_headroom)", "ace-ai closed:cpu_hot; nas-fleet stale")
 
     monkeypatch.setattr(dpp, "_admit", admit)
     return asks
