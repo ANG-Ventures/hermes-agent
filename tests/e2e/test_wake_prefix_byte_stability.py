@@ -60,7 +60,7 @@ def _cache_view(value, *, strip_markers: bool = True):
     block and does not hash the ``cache_control`` marker, so both spellings are
     the same cached prefix. Every other byte (text included) must match.
 
-    Only MESSAGE markers roll. ``system`` / ``tools`` breakpoints are fixed
+    MESSAGE markers roll. The outer ``system`` and the ``tools`` breakpoints are fixed
     and part of the prefix, so those views keep them (``strip_markers=False``;
     FleetReview #11: stripping them hid a moved or dropped system marker).
     """
@@ -281,7 +281,13 @@ async def _drive_human_wake_human(runner):
 def _prefix_parts(api_mode: str, body: dict) -> dict:
     """The parts of a request that must never change once sent."""
     if api_mode == "anthropic_messages":
-        system = body.get("system")
+        system = [dict(block) for block in body.get("system")]
+        # The static prefix and the end of the prompt keep their breakpoint on every request. A first call has a
+        # single message to mark and spends the spare one on the session-prompt boundary between them (upstream,
+        # agent/prompt_caching.py); like a message marker it rolls, and the cached bytes are the same without it.
+        assert "cache_control" in system[0] and "cache_control" in system[-1], "a fixed system marker moved"
+        for block in system[1:-1]:
+            block.pop("cache_control", None)
     else:
         assert body["messages"][0]["role"] == "system"
         system = body["messages"][0]
