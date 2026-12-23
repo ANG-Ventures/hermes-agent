@@ -54,8 +54,8 @@ def _ensure_discord_mock():
 
 _ensure_discord_mock()
 
-from gateway.platforms.base import mark_commentary_send  # noqa: E402
-from plugins.platforms.discord.adapter import DiscordAdapter  # noqa: E402
+from gateway.platforms.base import mark_commentary_send
+from plugins.platforms.discord.adapter import DiscordAdapter
 
 
 MAX = DiscordAdapter.MAX_MESSAGE_LENGTH

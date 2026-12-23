@@ -1,6 +1,6 @@
 """The Weixin adapter's durable JSON writes must not block the event loop.
 
-Three writes in ``gateway/platforms/weixin.py`` end in the mkstemp + fsync +
+Three writes in ``plugins/platforms/weixin/adapter.py`` end in the mkstemp + fsync +
 ``os.replace`` tail of ``utils.atomic_json_write``, whose duration is unbounded
 under filesystem pressure, and all three are driven from coroutines:
 
@@ -16,7 +16,7 @@ Note the first one is INVISIBLE to the reachability ratchet and always was:
 ``(file, function_name)``, so ``ContextTokenStore.set`` (line ~333) and
 ``TypingTicketCache.set`` (line ~364) collapse onto one entry and the DFS reads
 the second one's call set.  Measured on the pre-fix tree: the index entry for
-``('gateway/platforms/weixin.py', 'set')`` reports ``calls={'time.time','time'}``
+``('plugins/platforms/weixin/adapter.py', 'set')`` reports ``calls={'time.time','time'}``
 -- the typing cache's body, not the token store's.  That is why this file
 asserts on the hot path directly instead of trusting the ratchet to have
 frozen it.
@@ -45,7 +45,7 @@ import threading
 
 import pytest
 
-from gateway.platforms import weixin
+from plugins.platforms.weixin import adapter as weixin
 
 
 @pytest.fixture()
@@ -385,7 +385,7 @@ def test_non_loop_callers_keep_the_synchronous_contract(weixin_home):
 def test_non_loop_callers_still_see_write_failures(weixin_home, monkeypatch):
     """Error propagation for sync callers must survive the refactor.
 
-    ``test_weixin.py::test_save_weixin_account_preserves_existing_file_on_replace_failure``
+    ``test_weixin_plugin.py::test_save_weixin_account_preserves_existing_file_on_replace_failure``
     depends on this: off the loop, an ``OSError`` from the rename must still
     reach the caller rather than being swallowed by a lane.
     """
@@ -450,7 +450,7 @@ out = Path(sys.argv[1])
 hold = float(sys.argv[2])
 arm = sys.argv[3]
 
-from gateway.platforms import weixin
+from plugins.platforms.weixin import adapter as weixin
 
 release = threading.Event()
 occupied = threading.Event()
