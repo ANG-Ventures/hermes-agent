@@ -10,7 +10,7 @@ Before the fix, both gateway agent paths zeroed ``_last_activity_ts`` before
 
 So ``idle_compact_after_seconds`` never fired in the gateway (Blackbox: 0 fires
 over 46 eligible turns in 23h). These tests drive the real gateway helpers
-against a real ``SessionDB`` transcript and a real ``AIAgent`` prologue and
+against a real stored transcript and a real ``AIAgent`` prologue and
 assert the idle predicate receives the real gap and compaction runs.
 """
 
@@ -20,31 +20,30 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from hermes_state import SessionDB
+from persistence.conversation.messages import ConversationRequest
 
 import agent.turn_context as turn_context
 from tests.agent.test_idle_compaction_lock_and_guards import (
+    _assert_fired_once,
     _prep_idle_agent,
     _run_prologue,
 )
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import storage_handle
 
 IDLE_AFTER = 3600
 GAP = 7200.0
 
 
-def _seed_transcript(db: SessionDB, sid: str, last_ts: float) -> list:
+def _seed_transcript(db, sid: str, last_ts: float) -> list:
     """Persist a transcript whose newest row is at ``last_ts``; load it the
     way ``SessionStore.load_transcript`` does."""
-    db.create_session(sid, source="discord")
+    seed_session(db, sid, "discord")
     for i in range(10):
         role = "user" if i % 2 == 0 else "assistant"
-        db.append_message(
-            session_id=sid, role=role, content=f"m{i}",
-            timestamp=last_ts - (9 - i) * 5,
-        )
-    history = db.get_messages_as_conversation(
-        sid, include_timestamp=True, repair_alternation=True
-    )
+        seed_messages(db, sid, {"role": role, "content": f"m{i}", "timestamp": last_ts - (9 - i) * 5})
+    history = [m.as_openai_message() for m in db.messages.read_conversation(
+        sid, ConversationRequest(repair_alternation=True))]
     assert history and max(m.get("timestamp") or 0 for m in history) == last_ts
     return history
 
@@ -66,7 +65,7 @@ def _run_and_capture_gap(agent, history):
 def test_cached_agent_sees_true_idle_gap(tmp_path: Path) -> None:
     from gateway.run import GatewayRunner
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     sid = "IDLE_CACHED"
     last = time.time() - GAP
     history = _seed_transcript(db, sid, last)
@@ -82,7 +81,7 @@ def test_cached_agent_sees_true_idle_gap(tmp_path: Path) -> None:
     gap = _run_and_capture_gap(agent, history)
 
     assert gap is not None and gap >= GAP - 5, f"idle gap not reached: {gap}"
-    agent.context_compressor.compress.assert_called_once()
+    _assert_fired_once(agent.context_compressor.compress)
     assert agent._blackbox_compaction.get("idle_compaction_fired") is True
     # Anchor is one-shot: consumed by the prologue.
     assert agent._idle_gap_anchor_ts is None
@@ -91,7 +90,7 @@ def test_cached_agent_sees_true_idle_gap(tmp_path: Path) -> None:
 def test_evicted_rebuilt_agent_sees_true_idle_gap(tmp_path: Path) -> None:
     from gateway.run import GatewayRunner
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     sid = "IDLE_EVICTED"
     last = time.time() - GAP
     history = _seed_transcript(db, sid, last)
@@ -104,7 +103,7 @@ def test_evicted_rebuilt_agent_sees_true_idle_gap(tmp_path: Path) -> None:
     gap = _run_and_capture_gap(agent, history)
 
     assert gap is not None and gap >= GAP - 5, f"idle gap not reached: {gap}"
-    agent.context_compressor.compress.assert_called_once()
+    _assert_fired_once(agent.context_compressor.compress)
     assert agent._blackbox_compaction.get("idle_compaction_fired") is True
 
 
@@ -112,7 +111,7 @@ def test_recent_activity_does_not_fire(tmp_path: Path) -> None:
     """Control: a session active 60s ago must not idle-compact."""
     from gateway.run import GatewayRunner
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     sid = "IDLE_RECENT"
     last = time.time() - 60
     history = _seed_transcript(db, sid, last)

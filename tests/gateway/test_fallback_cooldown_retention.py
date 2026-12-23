@@ -30,7 +30,9 @@ def _fallback_agent(**kw):
 
 @pytest.mark.parametrize("cooldown_s, pre_agent, evicted", [(60, False, False), (0, True, False), (0, False, True)])
 def test_agent_holding_the_primary_cooldown_is_kept(cooldown_s, pre_agent, evicted):
-    runner = SimpleNamespace(_evict_cached_agent=MagicMock())
+    runner = SimpleNamespace(_evict_cached_agent=MagicMock(), _adapter_for_source=lambda source: None,
+                             _fallback_baseline_model=lambda *_a, **_k: PRIMARY["model"],
+                             _is_intentional_model_switch=lambda *_a: False)
     ctx = TurnContext(source=SessionSource(platform=Platform.LOCAL, chat_id="c"), session_key="k")
     ctx.agent_holder[0] = _fallback_agent(_pre_agent_fallback=pre_agent)
     ctx.agent_holder[0]._rate_limited_until = hermes_time.deadline_clock() + cooldown_s if cooldown_s else 0

@@ -296,8 +296,8 @@ async def test_kanban_artifact_upload_sends_the_approved_file(workspace, monkeyp
         return SendResult(success=True)
     monkeypatch.setattr(adapter, "send_document", send_document)
 
-    await GatewayKanbanWatchersMixin._deliver_kanban_artifacts(
-        None, adapter=adapter, chat_id="c", metadata={}, event_payload={"artifacts": [_approved()]}, task=None)
+    await object.__new__(GatewayKanbanWatchersMixin)._deliver_kanban_artifacts(
+        adapter=adapter, chat_id="c", metadata={}, event_payload={"artifacts": [_approved()]}, task=None)
     assert uploaded == ["workspace-copy"]
 
 

@@ -134,7 +134,8 @@ def test_start_gateway_installs_reset_before_add_signal_handler():
     installs, adds = call_lines("install_fork_signal_reset"), call_lines("add_signal_handler")
     assert installs, "the signal setup no longer calls install_fork_signal_reset()"
     assert adds, "the signal setup no longer calls add_signal_handler"
-    assert call_lines(setup, fns["start_gateway"]), "start_gateway no longer installs its signal handlers"
+    assert call_lines("_start_gateway_runtime", fns["start_gateway"])
+    assert call_lines(setup, fns["_start_gateway_runtime"]), "start_gateway no longer installs its signal handlers"
     assert installs[0] < adds[0], (installs, adds)
 
 

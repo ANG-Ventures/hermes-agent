@@ -72,7 +72,7 @@ def _stub_turn(runner, monkeypatch, ctx, result):
 
     monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=object))
     monkeypatch.setattr(run_turn, "register_bubble_cleanup", lambda response, turn_ctx: None)
-    disp = SimpleNamespace(needs_progress_queue=False, log_mode_enabled=False, _native_slack_task_cards=False)
+    disp = SimpleNamespace(user_config={}, needs_progress_queue=False, log_mode_enabled=False, _native_slack_task_cards=False)
     runner._get_proxy_url = lambda: None
     runner._run_agent_display_settings = lambda source: disp
     runner._run_agent_build_turn_context = MagicMock(return_value=(ctx, SimpleNamespace(run_sync=lambda: None), None))
@@ -235,7 +235,7 @@ async def test_drain_invalidated_during_voice_transcription_returns_nothing():
     runner._enqueue_fifo(key, voice, adapter)
     barrier = _Barrier()
 
-    async def _transcribe(event, adapter_, source_, text, *, log_context, metadata=None):
+    async def _transcribe(event, adapter_, source_, text, *, log_context, metadata=None, **_persist):
         await barrier.wait_complete(timeout=5)
         return ("stale transcript", [])
 

@@ -60,6 +60,7 @@ async def test_a_text_batch_never_spans_a_mute_toggle():
     from tests.waiting import async_wait_until
 
     adapter = object.__new__(DiscordAdapter)
+    adapter._client = None
     adapter._platform = adapter.platform = Platform.DISCORD
     adapter.config = PlatformConfig(enabled=True, token="***")
     adapter._pending_text_batches, adapter._pending_text_batch_tasks = {}, {}
@@ -91,6 +92,7 @@ async def test_mute_from_one_member_splits_every_members_text_batch():
     from tests.waiting import async_wait_until
 
     adapter = object.__new__(DiscordAdapter)
+    adapter._client = None
     adapter._platform = adapter.platform = Platform.DISCORD
     adapter.config = PlatformConfig(enabled=True, token="***", extra={"group_sessions_per_user": False})
     adapter._pending_text_batches, adapter._pending_text_batch_tasks = {}, {}

@@ -222,10 +222,10 @@ class TestChannelScopedFinalReasoning:
         from gateway.run_turn import GatewayTurnMixin
 
         monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda *a, **k: cfg)
-        runner = types.SimpleNamespace(_show_reasoning=False,
-                                       _REASONING_QUOTE_STYLES=GatewayTurnMixin._REASONING_QUOTE_STYLES)
-        return GatewayTurnMixin._hmwa_prepend_reasoning(
-            runner, {"last_reasoning": "private notes"}, "answer", source, False)
+        runner = object.__new__(GatewayTurnMixin)
+        runner._show_reasoning = False
+        return runner._hmwa_prepend_reasoning(
+            {"last_reasoning": "private notes"}, "answer", source, False)
 
     def test_channel_suppresses_platform_reasoning(self, monkeypatch):
         cfg = {"display": {"platforms": {"discord": {"show_reasoning": True}},

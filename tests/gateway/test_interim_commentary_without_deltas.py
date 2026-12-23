@@ -54,10 +54,11 @@ def _turn_runner(
     runner = SimpleNamespace(
         config=SimpleNamespace(streaming=scfg),
         _delivery_adapter_for=lambda _source: adapter,
-        _build_stream_consumer_config=lambda *_a, **_kw: (object(), None),
+        _build_stream_consumer_config=lambda *_a, **_kw: (SimpleNamespace(), None),
     )
     ctx = SimpleNamespace(
         mute_notification_reply=False,
+        mute_interim_messages=False,
         streaming_tts_consumer_holder=[None],
         stream_consumer_holder=[None],
         user_config={},
@@ -68,6 +69,8 @@ def _turn_runner(
         _status_thread_metadata=None,
         progress_queue=None,
         event_message_id=None,
+        persist_user_display_kind=None,
+        human_engaged=False,
         _run_still_current=lambda: True,
     )
     turn = object.__new__(TurnRunner)
