@@ -757,6 +757,9 @@ def _apply_launch_overrides(params, config):
         pin_reasoning_effort(config, params['reasoning'])
 
 
+_OPT_IN_TOOLS = frozenset({'mem0_remember', 'session_model'})
+
+
 def _resolve_toolsets(params, config, source, safe_mode, coding_posture=False, bypass=False):
     """Validate explicit toolsets and return the session's enabled toolset set. Without a pick, a
     *coding_posture* session runs ``focus_toolsets`` instead of the profile default while the profile
@@ -801,7 +804,9 @@ def _resolve_toolsets(params, config, source, safe_mode, coding_posture=False, b
         missing = requested - {t for name in enabled for t in resolve_toolset(name)}
         static = {n: set(resolve_toolset(n, include_registry=False)) for n in dropped & set(TOOLSETS)}
         enabled |= {n for n, tools in static.items() if tools & missing and tools <= requested}
-        effective = {t for name in enabled for t in resolve_toolset(name)}
+        # Fork: a composite (``hermes-api-server``) also lists two opt-in tools no platform grants by itself;
+        # picking the composite does not ask for them, picking one by name does.
+        effective = {t for name in enabled for t in resolve_toolset(name)} | (_OPT_IN_TOOLS - set(explicit))
         if not requested <= effective:
             _refuse('toolsets', f"not available on this surface: {', '.join(sorted(requested - effective))}")
     if explicit is None and source in {'tui', 'gui'}:
