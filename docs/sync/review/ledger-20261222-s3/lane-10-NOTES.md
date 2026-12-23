@@ -37,3 +37,16 @@ Draft OPERATOR-DECISION: /reasoning persistent. The fork's session-only App Serv
 4. Final lane-10.md, lane-10.json, then branch parity/s3/lane-10 as one commit on 3307790714c3 without this file.
 
 Scaffold tip: the brief's scaffold.sh gives whole upstream files, and tests/hermes_cli/conftest.py then fails on kanban_db._worker_processes. Re-merge hermes_cli/kanban_db*.py, model_switch*.py, providers.py, cron.py, agent/{usage_pricing,turn_finalizer,delegation_context}.py and gateway/run_config_loaders.py with `git merge-file --ours`, keep upstream's tests/conftest.py, and repoint kanban_db's toolsets import. On ci-box and gpu-box pin runs to 16 cores with TOKIO_WORKER_THREADS=8.
+
+## Run 2 (2026-12-23, msa2-1), parked by the operator before finishing
+No lane file changed in this run; the 19 files and the extra edits above stand as they were. Merge fingerprint matched again.
+Files left to resolve: none. Left: tests, lane-10.md, lane-10.json, the final branch.
+
+Test results in a better scaffold (other lanes' wip branches laid over the staged merge, `t92-scaffold.tgz` on the card):
+- test_cli_prefix_matching 15 passed; test_cli_force_redraw 27 passed; test_cli_init 51 passed, 1 skipped (Windows only); test_cli_retired_model_rewrite 12 passed; test_oneshot_reasoning_and_tier 6 passed.
+- test_cli_hint 134 passed, 1 failed. All 8 session-title cases pass, so lane 08's note about chat_launch.py is answered by this branch. The red one, test_the_live_checkout_block_message_names_a_clonable_path, imports tools.self_repo_guard, which moved to approval.detection.self_repo_guard: repoint it (lane 08 edits this test file, lane 13 owns the module).
+- test_cli_interrupt_ack_race 4 passed, 2 failed (test_chat_multimodal_note_persists_clean_input_once, test_close_waits_for_atomic_cli_staging_before_snapshot). NOT classed. The first log shows NameError `suppressed_superseded_rows` and `keep_phones`; I did not trace either name. They may come from the scaffold's mechanical fill.
+- Not run: test_cpa_fast_command_wire_agree, test_pre_agent_rung_tier, the 204-file wider run, the six unclassed reds of run 1, the kanban worker proof (item 3 of Left).
+
+Seen while scaffolding, to check with the owner, not proved faults: lane 06's wip persistence/sqlite/_backend.py lacks the "fork" attribute that lane 08's wip has in the same file (both lanes list the file), and persistence/sqlite/_schema_ddl.py had none of the fork's session columns (effective_last_active and others) in the wip branches read at 00:50 PST.
+Scaffold order: stage.sh, scaffold.sh 10, overlay.py, fill2.py theirs, fix.py, then the hand fixes listed in its README.
