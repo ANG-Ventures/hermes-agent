@@ -49,7 +49,10 @@ class Model(BaseHTTPRequestHandler):
 
 # Windows children need the system environment (Winsock, temp, PATHEXT); POSIX uses the first three.
 CHILD_ENV_KEYS = ('PATH', 'LANG', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT',
-                  'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE')
+                  'LOCALAPPDATA', 'APPDATA', 'PROGRAMDATA', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+                  # The harness's 6 GiB address-space cap is inherited; without its arena limit a daemon on a
+                  # host with many cores runs out ("can't start new thread").
+                  'MALLOC_ARENA_MAX')
 
 
 def child_env():
