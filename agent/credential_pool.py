@@ -2822,6 +2822,8 @@ class CredentialPool(CredentialPoolAdminMixin, CredentialPoolModelCooldownMixin)
             if (
                 entry is not None
                 and api_key_hint
+                # Nous compares its store with the failed bearer in _refresh_entry_impl; this row may be the OLDER key.
+                and self.provider != "nous"
                 and entry.runtime_api_key != api_key_hint
                 and self._find(lambda e: e.runtime_api_key == api_key_hint) is None
             ):

@@ -1127,7 +1127,7 @@ class TestBedrockContextLength:
         with caplog.at_level("WARNING", logger="agent.bedrock_adapter"):
             assert get_bedrock_context_length("openai.gpt-99", probe=False) == BEDROCK_DEFAULT_CONTEXT_LENGTH
             assert get_bedrock_context_length("openai.gpt-99", probe=False) == BEDROCK_DEFAULT_CONTEXT_LENGTH
-        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and r.name == "agent.bedrock_adapter"]
         assert len(warnings) == 1, warnings
         assert "openai.gpt-99" in warnings[0]
         assert "model.context_length" in warnings[0]
@@ -1137,7 +1137,7 @@ class TestBedrockContextLength:
         from agent.bedrock_adapter import get_bedrock_context_length
         with caplog.at_level("WARNING", logger="agent.bedrock_adapter"):
             get_bedrock_context_length("us.anthropic.claude-sonnet-4-6", probe=False)
-        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        assert not [r for r in caplog.records if r.levelname == "WARNING" and r.name == "agent.bedrock_adapter"]
 
     @pytest.mark.parametrize("model_id", _openai_bedrock_id_forms())
     def test_profile_prefixed_openai_ids_resolve_like_the_bare_id(self, model_id):

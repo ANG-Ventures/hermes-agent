@@ -22,6 +22,8 @@ async def _gateway(monkeypatch):
 
     monkeypatch.setenv('DISCORD_ALLOWED_USERS', '42')
     runner = GatewayRunner(GatewayConfig())
+    # These cases are the session authority's; the fork default keeps chats off it (gateway.chat_queue_in_process).
+    runner.chat_queue_in_process = False
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token='fixture-token', typing_indicator=False))
     adapter.gateway_runner = runner
     runner.adapters = {Platform.DISCORD: adapter}
@@ -149,7 +151,7 @@ async def test_refused_notice_backs_off_and_only_a_permanent_refusal_drops(monke
     proven-permanent refusal (``not_found``: the route holds no session) drops it at the cap. A
     notice pinned to another chat's live session (``admission_conflict``) or refused by a restart's
     after-turn wait (``runtime_draining``) is never dropped: it waits however long it takes."""
-    from gateway import run_notifications
+    from gateway import run_notifications, session_automation
     from gateway.run_notifications import _MAX_COMPLETION_INJECTION_ATTEMPTS
     runner, authority, entry = await _gateway(monkeypatch)
     try:
@@ -161,6 +163,12 @@ async def test_refused_notice_backs_off_and_only_a_permanent_refusal_drops(monke
         pending = queue.Queue()
         pending.put(_notice(entry, pinned))
         clock = install_module_clock(monkeypatch, run_notifications)
+        attempts, admit = [], session_automation.admit_process_notice
+
+        async def counting_admit(*args):
+            attempts.append(1)
+            return await admit(*args)
+        monkeypatch.setattr(session_automation, 'admit_process_notice', counting_admit)
 
         with caplog.at_level(logging.WARNING, logger='gateway.run'):
             for _ in range(2000):  # ~33 simulated minutes of drain ticks
@@ -170,7 +178,7 @@ async def test_refused_notice_backs_off_and_only_a_permanent_refusal_drops(monke
                 clock.now += 1
 
         messages = [r.getMessage() for r in caplog.records]
-        refused = sum('not admitted' in m for m in messages)
+        refused = len(attempts)  # the fork logs a refusal once per window (t_b3a7666c), so count the tries
         if refusal == 'permanent':
             assert pending.empty()
             assert refused == _MAX_COMPLETION_INJECTION_ATTEMPTS
