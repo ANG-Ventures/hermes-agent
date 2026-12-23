@@ -624,6 +624,14 @@ def bounded_call(item):
             raise
         exc_type, message = dog.fired
         raise pytest.fail.Exception(message, pytrace=False) from None
+    except Exception as exc:
+        # C code that calls back into Python can replace the injected stop with its own error:
+        # SQLite turns it into OperationalError("user-defined function raised exception"), which
+        # reads as a product fault (t_746b4ef1). A fired watchdog names the failure.
+        if dog.fired is None:
+            raise
+        raise pytest.fail.Exception(
+            f"{dog.fired[1]} The test raised {type(exc).__name__}: {exc}", pytrace=False) from exc
     finally:
         dog.stop()
         if dog.fired is not None:

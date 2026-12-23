@@ -303,6 +303,21 @@ def test_a_test_that_catches_the_harness_stop_and_returns_still_fails(tmp_path):
     assert "test_swallows_once ran past 2s" in out.stdout and "1 failed" in out.stdout
 
 
+def test_a_stop_replaced_by_a_c_callers_own_error_is_still_named(tmp_path):
+    """t_746b4ef1: the stop landed inside a SQLite user function, and the run reported only
+    ``OperationalError: user-defined function raised exception``, a product fault by its look."""
+    out = _run_child(tmp_path, '''
+        import sqlite3, time
+        def test_hangs_in_udf():
+            conn = sqlite3.connect(":memory:")
+            conn.create_function("hang", 0, lambda: time.sleep(60))
+            conn.execute("SELECT hang()")
+    ''', "-o", "bounds_wall_seconds=2")
+    assert out.returncode == 1, out.stdout + out.stderr
+    assert "test_hangs_in_udf ran past 2s of wall clock" in out.stdout
+    assert "OperationalError: user-defined function raised exception" in out.stdout
+
+
 def test_cgroup_room_counts_the_whole_cgroup_not_just_this_process(monkeypatch):
     """Prism 69b22e334665: 1 GiB cgroup, 0.8 GiB already used by siblings, this process 0.1 GiB.
     The room is what the cgroup has left, not ``limit - own RSS``."""

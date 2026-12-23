@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
 import tempfile
 import uuid
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 
 def _lock(path):
@@ -257,7 +260,7 @@ def bind_writer(conn, db):
     conn._hermes_checkpoint_path = db
     opened = getattr(conn, "_hermes_open_identity", None)
 
-    def dirty(incarnation, scoped):
+    def mark(incarnation, scoped):
         _require(opened is not None and _file(db) == list(opened), "checkpoint board file changed or writer is unbound")
         path = _path(db)
         with _lock(path):
@@ -266,6 +269,15 @@ def bind_writer(conn, db):
             _require(obj["state"] != "retired", "checkpoint enrollment is retired")
             _mark_pending(path, obj)
         return 1
+
+    def dirty(incarnation, scoped):
+        try:
+            return mark(incarnation, scoped)
+        except BaseException as exc:
+            # SQLite refuses the statement but reports only "user-defined function raised exception". BaseException:
+            # an interrupt delivered here (Ctrl-C, a test harness stop) is swallowed by SQLite the same way.
+            _log.error("linear checkpoint refused a board write: %s: %s", type(exc).__name__, exc, exc_info=True)
+            raise
 
     conn.create_function("hermes_linear_checkpoint_dirty", 2, dirty)
 
