@@ -32,7 +32,6 @@ def fleet(tmp_path, monkeypatch):
     monkeypatch.setattr(hermes_constants, "_hermes_home_cache", None, raising=False)
     monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None, raising=False)
     from agent import skill_utils as su
-    su._raw_config_cache_clear()
     su._external_dirs_cache_clear()
     import tools.skills_tool as skills_tool
     monkeypatch.setattr(skills_tool, "SKILLS_DIR", home / "skills")
