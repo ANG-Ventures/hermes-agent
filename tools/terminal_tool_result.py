@@ -197,7 +197,8 @@ def _redact_spill_file(path, total_chars, command, env=None) -> list[tuple[str, 
     path = agent_readable_spill_path(str(path), env)
     if path is None:
         note = (f"Output exceeded the capture window (head+tail shown of {total_chars:,} chars). The full output is "
-                "not readable from this host. To page it, re-run with `> /tmp/<name>.txt 2>&1` and use read_file on that.")
+                "not readable from this host. To page it, re-run as `f=$(mktemp); (<command>) > \"$f\" 2>&1; echo \"$f\"` "
+                "and use read_file on the path it prints.")
         return [("output_total_chars", total_chars), ("truncation_note", note)]
     note = ("Output exceeded the capture window (head+tail shown). "
             f"Full output ({total_chars:,} chars) saved to {path} — search it with "
