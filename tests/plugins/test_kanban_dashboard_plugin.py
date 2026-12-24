@@ -1335,7 +1335,7 @@ def test_board_read_cost_does_not_grow_with_heartbeat_history(client, monkeypatc
         instructions = 0
         data = client.get("/api/plugins/kanban/board").json()
         done = next(col for col in data["columns"] if col["name"] == "done")
-        assert done["tasks"][0]["diagnostics"][0]["data"]["phantom_refs"] == ["t_ffff00001234"]
+        assert done["tasks"][0]["warnings"]["kinds"] == {"prose_phantom_refs": 1}
         return data["latest_event_id"], instructions
 
     tail_before, steps_before = read_card()
@@ -1374,7 +1374,9 @@ def test_board_clears_only_warnings_that_arrived_before_an_edit(client):
     response = client.get("/api/plugins/kanban/board")
     assert response.status_code == 200
     card = next(card for col in response.json()["columns"] for card in col["tasks"] if card["id"] == task_id)
-    warnings = [d["data"]["phantom_ids"] for d in card["diagnostics"] if d["kind"] == "hallucinated_cards"]
+    assert card["warnings"]["kinds"] == {"hallucinated_cards": 1}
+    detail = client.get(f"/api/plugins/kanban/tasks/{task_id}").json()["task"]
+    warnings = [d["data"]["phantom_ids"] for d in detail["diagnostics"] if d["kind"] == "hallucinated_cards"]
     assert warnings == [[new_phantom]]
 
 
@@ -1563,7 +1565,7 @@ def test_task_link_helpers_open_and_clear_the_drawer_query():
         pytest.skip("node not available")
     bundle = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "dist" / "index.js"
     probe = Path(__file__).parent / "fixtures" / "kanban_task_link_probe.js"
-    result = subprocess.run([node, str(probe), str(bundle)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([node, str(probe), str(bundle)], capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert "PASS" in result.stdout
 
