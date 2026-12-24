@@ -6,9 +6,13 @@ from typing import Any
 from hermes_cli.goals.manager import is_goal_synthetic_text, last_user_message_content
 
 
-def turn_was_real_event(history: Any) -> bool:
-    """True when the turn that just ended was opened by something other than the goal loop (CLI and TUI, which
-    hold a history instead of the gateway's event)."""
+def turn_was_real_event(history: Any, agent: Any = None) -> bool:
+    """True when the turn that just ended was opened by something other than the goal loop, or a message joined
+    it (CLI and TUI, which hold a history instead of the gateway's event). ``agent`` ran the turn: a message
+    steered into a Codex app-server turn has no row of its own."""
+    joined_at = getattr(agent, "_turn_input_joined_at", None)
+    if isinstance(joined_at, (int, float)) and joined_at > 0:
+        return True
     text = last_user_message_content(history)
     return bool(text) and not is_goal_synthetic_text(text)
 

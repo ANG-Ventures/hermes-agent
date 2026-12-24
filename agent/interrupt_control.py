@@ -54,9 +54,10 @@ def _note_input_joined(agent) -> None:
 
 def reset_intervention(agent) -> None:
     """Turn start. A steer accepted before the loop started is still buffered: it joined this turn."""
-    agent._turn_user_intervened = False
-    if not getattr(agent, "_pending_steer", None):
-        agent._turn_input_joined_at = 0.0
+    with _ic_lock(agent, "_pending_steer_lock"):
+        agent._turn_user_intervened = False
+        if not getattr(agent, "_pending_steer", None):
+            agent._turn_input_joined_at = 0.0
 
 
 def export_intervention(agent, result) -> None:
@@ -760,8 +761,9 @@ class InterruptControlMixin:
                             getattr(self, "session_id", None), len(cleaned))
                 return False  # the turn has returned; the surface queues it as the next turn
             _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice)])
-        # The turn no longer ran on its own (first-task-done detection reads this off the result).
-        _note_input_joined(self)
+            # The turn no longer ran on its own (first-task-done detection reads this off the result).
+            # Under the lock: the turn's end closes steering with it, then reads the stamp.
+            _note_input_joined(self)
         return True
 
     def redirect(self, text: str, *, ticket=None, voice: Optional[str] = None) -> bool:

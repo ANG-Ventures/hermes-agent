@@ -12,6 +12,14 @@ def droppable_goal_turn(runner: Any, event: Any) -> bool:
     return runner._is_goal_continuation_event(event) and not getattr(event, "_absorbed_person_input", False)
 
 
+def shed_goal_prompt(event: Any) -> None:
+    """Cut the ended goal's prompt from a turn kept for the person's message merged into it."""
+    prompt = getattr(event, "_goal_prompt", None)
+    if prompt and event.text.startswith(prompt):  # a /queue edit may have replaced the whole text
+        event.text = event.text[len(prompt):].lstrip("\n")
+        event._goal_prompt = event._goal_round = None
+
+
 def mark_goal_chain(runner: Any, merged: Any, result: Any, pending_event: Any, started_at: float) -> Any:
     """``merged`` (the result of the turn drained behind ``result``'s) with what the judge reads of the chain."""
     if not isinstance(merged, dict):

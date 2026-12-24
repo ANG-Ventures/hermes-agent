@@ -27,7 +27,7 @@ from gateway import inbound_record
 from gateway import inbox_log
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
-from gateway.goal_chain import droppable_goal_turn, mark_goal_chain
+from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent, MessageType, abandon_processing, closing_turn
@@ -2185,11 +2185,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         next_reply_expected = pending_event.reply_expected if pending_event is not None else None
         if pending_event is not None:
             next_source = getattr(pending_event, "source", None) or source
-            if droppable_goal_turn(self, pending_event) and not self._goal_still_active_for_session(
+            if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(
                 session_id, getattr(pending_event, "_goal_round", None),
             ):
-                logger.info("Discarding stale goal continuation for session %s", session_key or "?")
-                return result
+                if droppable_goal_turn(self, pending_event):
+                    logger.info("Discarding stale goal continuation for session %s", session_key or "?")
+                    return result
+                shed_goal_prompt(pending_event)
             # Resolve the follow-up's session key BEFORE preparing the inbound text: native image
             # paths are buffered under the key given and consumed under next_session_key.
             try:

@@ -439,7 +439,8 @@ def _goal_followup_after_turn(
                 decision = goal_mgr.evaluate_after_turn(
                     raw, user_initiated=bool(user_message), user_message=user_message,
                     active_delegations=count_active_delegations(getattr(session.get("agent"), "session_id", None)),
-                    real_event=turn_was_real_event(result.get("messages") if isinstance(result, dict) else None),
+                    real_event=turn_was_real_event(result.get("messages") if isinstance(result, dict) else None,
+                                                   session.get("agent")),
                     turn_started_at=newest_turn_event_at(session.get("agent")))
                 if goal_mgr.superseded:
                     decision = goal_mgr.continue_after_edit(decision) or decision

@@ -552,7 +552,7 @@ async def test_a_person_message_merged_into_a_goal_turn_outlives_the_goal(hermes
     assert runner._clear_goal_pending_continuations(key, adapter) == 1      # the plain one still goes
     assert [*adapter._pending_messages.values(), *queue.queued_events] == [goal]
     assert await runner._goal_continuation_is_current(goal, entry)          # nor dropped as it starts
-    assert "deploy to staging" in goal.text
+    assert goal.text == "please also deploy to staging"                     # without the cleared goal's prompt
 
     GatewayRunner, chain, turn_ctx, _ = _chain_runner_and_ctx({"final_response": "ok", "messages": []})
     del chain._is_goal_continuation_event                                   # the real classifier
@@ -562,6 +562,74 @@ async def test_a_person_message_merged_into_a_goal_turn_outlives_the_goal(hermes
         chain, turn_ctx, adapter=None, pending=goal.text, pending_event=goal,
         response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
     assert chain._run_agent.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seam", ["drained", "started"])
+@pytest.mark.parametrize("goal_is", ["active", "paused", "replaced"])
+async def test_a_merged_goal_turn_runs_without_the_prompt_of_a_goal_that_ended(hermes_home, goal_is, seam):
+    """The goal can end with no /goal verb clearing the queue: each check before the run sheds the prompt."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.queue_mgmt import mark_inflight
+    from gateway.run_goals import goal_round_key
+    from tests.gateway.test_queued_final_ledger import _chain_runner_and_ctx
+    from hermes_cli.goals import GoalManager
+
+    runner, _adapter, entry, src = _runner()
+    mgr = await asyncio.to_thread(_set_goal, entry.session_id)
+    prompt = await asyncio.to_thread(lambda: GoalManager(entry.session_id).next_continuation_prompt())
+    goal = runner._synthetic_prompt_event(src, prompt, internal=True)
+    goal._goal_round = goal_round_key(mgr.state)
+    merge_pending_message_event({"k": goal}, "k", MessageEvent(
+        text="please also deploy to staging", message_type=MessageType.TEXT, source=src), merge_text=True)
+    if goal_is == "paused":
+        await asyncio.to_thread(lambda: GoalManager(entry.session_id).pause("user-paused"))
+    elif goal_is == "replaced":
+        await asyncio.to_thread(lambda: GoalManager(entry.session_id).set("something else"))
+
+    if seam == "started":
+        assert await runner._goal_continuation_is_current(goal, entry)
+    else:
+        GatewayRunner, chain, turn_ctx, _ = _chain_runner_and_ctx({"final_response": "ok", "messages": []})
+        del chain._is_goal_continuation_event
+        chain._goal_still_active_for_session = runner._goal_still_active_for_session
+        turn_ctx.channel_prompt, turn_ctx.session_id = None, entry.session_id
+        mark_inflight(chain, turn_ctx.session_key, goal)
+        await GatewayRunner._run_agent_queued_followup(
+            chain, turn_ctx, adapter=None, pending=goal.text, pending_event=goal,
+            response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
+        assert chain._run_agent.await_count == 1
+    assert goal.text.startswith(prompt) is (goal_is == "active")
+    assert goal.text.endswith("please also deploy to staging")
+    assert goal_is == "active" or goal.text == "please also deploy to staging"
+
+
+def test_an_edited_merged_goal_turn_keeps_the_edit():
+    """/queue edit rewrites the whole text: there is no goal prompt left to cut."""
+    from gateway.goal_chain import shed_goal_prompt
+    from gateway.platforms.base import merge_pending_message_event
+
+    goal = _event("[Continuing toward your standing goal]\nGoal: x")
+    merge_pending_message_event({"k": goal}, "k", _event("also this", internal=False), merge_text=True)
+    goal.text = "only this now"
+    shed_goal_prompt(goal)
+    assert goal.text == "only this now"
+
+
+def test_a_merged_goal_turn_can_still_shed_its_prompt_after_a_restart():
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs, restore_carried_flags
+    from gateway.goal_chain import shed_goal_prompt
+    from gateway.platforms.base import merge_pending_message_event
+
+    goal = _event("[Continuing toward your standing goal]\nGoal: x")
+    for text in ("also this", "and that"):
+        merge_pending_message_event({"k": goal}, "k", _event(text, internal=False), merge_text=True)
+    fields, refused = event_fields(goal)
+    assert refused is None
+    back = MessageEvent(text=goal.text, source=goal.source, **event_kwargs(fields))
+    restore_carried_flags(back, fields)
+    shed_goal_prompt(back)
+    assert back.text == "also this\nand that" and back._absorbed_person_input
 
 
 @pytest.mark.asyncio

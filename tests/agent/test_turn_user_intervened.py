@@ -116,3 +116,21 @@ def test_a_steer_accepted_before_the_loop_starts_joined_this_turn():
     assert agent.steer("one more thing")
     result = _run(agent, _tool_then_reply(agent, None))
     assert result["input_joined_at"] > 0
+
+
+def test_a_steer_is_buffered_and_stamped_as_one_step():
+    """A turn ending between the two would hand the steer back without saying it had joined."""
+    agent = _loop_agent()
+    lock, seen = agent._pending_steer_lock, []
+
+    class Lock:
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            seen.append((bool(agent._pending_steer), getattr(agent, "_turn_input_joined_at", 0.0) > 0))
+            return lock.__exit__(*exc)
+
+    agent._pending_steer_lock = Lock()
+    assert agent.steer("one more thing")
+    assert (True, False) not in seen and (True, True) in seen

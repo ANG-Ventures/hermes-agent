@@ -753,7 +753,12 @@ class GatewayGoalsMixin:
         backlog collapses to the one now running; user input and other producers are untouched."""
         from gateway.session_automation import goal_wake_round
         if getattr(event, "_absorbed_person_input", False):
-            return True  # carries a person's message: never dropped, nor its text rebuilt over it
+            # Carries a person's message: never dropped, nor its text rebuilt over it.
+            if getattr(event, "_goal_prompt", None) and not await cast("GatewayRunner", self)._run_in_executor_with_context(
+                    self._goal_still_active_for_session, session_entry.session_id, event._goal_round):  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+                from gateway.goal_chain import shed_goal_prompt
+                shed_goal_prompt(event)
+            return True
         row_round = getattr(event, "_goal_round", None)
         if not row_round:
             if not getattr(event, "internal", False):
