@@ -8095,5 +8095,23 @@
       "cron",
       "desktop"
     ]
+  },
+  {
+    "feature": "gateway_state.json active_agents returns to 0 when the last counted unit (delegation, cron job, deferred worker) ends with no turn after it",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_work_count_published.py"
+    ],
+    "paths": [
+      "gateway/run.py",
+      "gateway/run_*.py"
+    ],
+    "why": "2026-12-24 01:17: the live Aegis gateway published active_agents=1 with no session keys for 25+ minutes after its last work ended, while the live count was 0. The count was written at turn boundaries only. The idle restart window, fleet-gateway-restart and other readers wait for 0 in that file. The 1 s drain watcher now republishes a fallen count. Card t_5bb60a48.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_work_count_published.py (RED-proven t_5bb60a48: drop the _republish_dropped_work_count() call in _drain_control_watcher)"
   }
 ]

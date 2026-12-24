@@ -750,6 +750,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         )
         self._update_runtime_status(self._serving_state())
 
+    def _republish_dropped_work_count(self) -> None:
+        """Publish the in-flight count when it fell below the last one written. Cron jobs, delegations,
+        compactions, API runs and deferred workers end with no turn boundary after them, so without this
+        ``gateway_state.json`` keeps their count until the next turn (25+ min on 2026-12-24). Starts are
+        left to the turn boundaries."""
+        if self._active_work_count() < getattr(self, "_published_work_count", 0):
+            self._persist_active_agents()
+
     async def _drain_control_watcher(self, interval: float = 1.0) -> None:
         """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""
         from gateway.drain_control import drain_requested
@@ -764,6 +772,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     self._persist_active_agents()
                 else:
                     self._exit_external_drain()
+                    self._republish_dropped_work_count()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
