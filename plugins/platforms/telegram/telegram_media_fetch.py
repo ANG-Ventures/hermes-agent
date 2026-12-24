@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from gateway import inbound_record
+
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
 # Backoff (seconds) before each further attempt of one inbound file fetch.
@@ -121,6 +123,7 @@ async def cache_replied_media(adapter: Any, msg: Any, event: Any) -> None:
     event.__dict__.setdefault(TYPED_ATTR, (event.text or "").strip())
     status, cached = await adapter._download_observed_media(reply_msg, "replied-to media")
     if status == "ok":
+        event._said = inbound_record.said_in_record(event)   # before the file joins media_urls: it is not his
         spoken = getattr(reply_msg, "voice", None) is not None and not getattr(
             getattr(reply_msg, "from_user", None), "is_bot", False)
         # Keep the attachment identity until the receiving profile rehomes the event.

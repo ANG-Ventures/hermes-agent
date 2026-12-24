@@ -378,20 +378,19 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent and row is not None else None,
-                                said=inbound_record.steer_said(event, internal))
+                                consent=(row, *consent) if consent else None)   # no row: for the leftover alone
     return accepted
 
 
 def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
-    """``(sender id, raw typed text)`` of a person's plain text message, or with his own transcribed voice clip
-    ``(sender id, inbound_record.sender_words)``, else None: no other attachment or inlined file text counts for
-    session_model. A batch that merged several messages is refused: its text need not all be the sender's. With an
+    """``(sender id, inbound_record.sender_words)`` of a message whose adapter recorded them ('' when none are his),
+    else ``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment or inlined file
+    text counts for session_model. A merged batch is refused: its text need not all be the sender's. With an
     inbound record (Telegram) a forward is refused and the text is the raw one, not the expanded (hidden links)."""
     try:
-        if not internal and (getattr(event, "_own_transcripts", None) or getattr(event, "_forwarded", False) is True):
-            sender, words = event.source.user_id, inbound_record.sender_words(event)
-            return (str(sender), words) if sender and words else None
+        if not internal and (said := inbound_record.sender_words(event)) is not None:   # '' when none are his
+            words = "" if getattr(event, "inbound_merged", False) else "\n".join(said)
+            return (str(event.source.user_id), words) if event.source.user_id else None
         if (internal or event is None or getattr(event, "internal", False)
                 or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
                 or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
@@ -475,7 +474,7 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None, said: Optional[tuple] = None) -> None:
+                        consent: Optional[tuple] = None) -> None:
     cleaned = (text or "").strip()
     if not cleaned:
         return
@@ -483,7 +482,7 @@ def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, r
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, said))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:
@@ -2997,7 +2996,7 @@ class GatewayBusySessionMixin:
             internal=event.internal, timestamp=event.timestamp,
             edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=inbound_record.retyped(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):

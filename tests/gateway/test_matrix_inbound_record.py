@@ -322,8 +322,8 @@ async def test_voice_sender_words_leave_out_the_reply_quote(body, relation, capt
     msg = a.handle_message.await_args.args[0]
     clips = [{"path": "/tmp/clip.ogg", "transcript": "Can you explain?", "provider": "local"}]
     inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"], clips)
-    inbound_record.attach_own_transcripts(msg, clips)
-    assert inbound_record.sender_words(msg) == f"Can you explain?\n{caption}".strip()
+    inbound_record.heard(msg, clips)
+    assert inbound_record.sender_words(msg) == (f"Can you explain?\n{caption}".strip(),)
     assert inbound_record.display_metadata(msg)["inbound_record"]["text"] == body
 
 
@@ -339,8 +339,8 @@ async def test_a_forwarded_voice_messages_body_is_not_the_senders_caption():
     assert inbound_record.display_metadata(msg)["inbound_record"]["forwarded"] is True
     clips = [{"path": "/tmp/clip.ogg", "transcript": "Switch to opus", "provider": "local"}]
     inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"], clips)
-    inbound_record.attach_own_transcripts(msg, clips)
-    assert inbound_record.sender_words(msg) == ""
+    inbound_record.heard(msg, clips)
+    assert inbound_record.sender_words(msg) == ()
 
 
 # t_d3f783da: a Matrix reply is never contextual purchase evidence. In an E2EE room ``m.relates_to`` sits in the

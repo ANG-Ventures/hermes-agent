@@ -373,7 +373,7 @@ class GatewayInboundTranscriptionMixin:
         event._voice_diag = _voice_diag_summary(_clips, _n, stt_enabled_for_turn(self))
         _voice_diag("transcribed", event, **event._voice_diag)
         inbound_record.attach_transcript(event, audio_paths, _clips)
-        inbound_record.attach_own_transcripts(event, _clips)
+        inbound_record.heard(event, _clips)
         if handed:  # ``memo`` holds each clip once (enrichment dedupes repeated paths and bytes)
             _successful_transcripts = [transcript for path, (transcript, _note) in memo.items()
                                        if transcript is not None and path not in shown]
@@ -469,7 +469,7 @@ class GatewayInboundTranscriptionMixin:
         event._voice_diag = _voice_diag_summary(_clips, _n, stt_enabled_for_turn(self))
         _voice_diag("transcribed", event, **event._voice_diag)
         inbound_record.attach_transcript(event, audio_paths, _clips)
-        inbound_record.attach_own_transcripts(event, _clips)
+        inbound_record.heard(event, _clips)
         event._gateway_pending_stt_text = enriched_text
         event._gateway_pending_stt_transcripts = list(successful_transcripts)
         return enriched_text, successful_transcripts

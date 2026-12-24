@@ -93,9 +93,9 @@ def test_a_dropped_attachment_does_not_shift_whose_clip_is_whose(two_homes):
     Path(own).unlink()
     event = MessageEvent(text="", message_type=MessageType.VOICE, source=None, media_urls=[own, other],
                          media_types=["audio/ogg"] * 2)
-    event._sender_media_count = 1
+    event._said = inbound_record.said("", [own])
     with _profile_runtime_scope(b):
         rehome_inbound_media(event)
     assert len(event.media_urls) == 1 and event.media_urls[0].endswith("other.ogg")
-    inbound_record.attach_own_transcripts(event, [{"path": event.media_urls[0], "transcript": "switch to opus"}])
-    assert inbound_record.sender_words(event) == ""
+    inbound_record.heard(event, [{"path": event.media_urls[0], "transcript": "switch to opus"}])
+    assert inbound_record.sender_words(event) == ("",)

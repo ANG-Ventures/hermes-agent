@@ -505,7 +505,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
             ev.text = op.text  # D19: text only; attachments stay
-            ev._sender_caption, ev._sender_words = op.text, None   # session_model consent reads the edit
+            ev._said = inbound_record.retyped(ev, op.text)   # session_model consent reads the edit
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):
@@ -580,7 +580,7 @@ def merge_user_events(events: List[Any]) -> Any:
     texts = [str(getattr(e, "text", "") or "").strip() for e in events]
     head.text = MERGE_SEPARATOR.join(t for t in texts if t)
     if len(events) > 1:
-        inbound_record.mark_merged(head)   # t_118d31b1 / Prism 7fb14e749eb2: no longer one message
+        inbound_record.mark_merged(head, *events[1:])   # t_118d31b1 / Prism 7fb14e749eb2: no longer one message
         head._leftover_steer = False       # a merged copy is prepared like any message (F1, #698)
         if any(getattr(e, _AHEAD_OF_STEER, False) for e in events):
             setattr(head, _AHEAD_OF_STEER, True)   # one merged item came before the steer: the copy did
@@ -592,7 +592,6 @@ def merge_user_events(events: List[Any]) -> Any:
                 head.media_text_inlined.extend(getattr(e, "media_text_inlined", []) or [])
         if hasattr(head, "absorb_reply_expected"):
             try:
-                head.absorb_forward(e)
                 head.absorb_reply_expected(e)
             except Exception:
                 pass

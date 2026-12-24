@@ -304,6 +304,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if event._goal_round:
             envelope['event']['_goal_round'] = event._goal_round
     envelope['event'].update({name: True for name in _VOICE_FIELDS if getattr(event, name) is True})
+    if event._said is not None:   # whose words the message holds (inbound_record.Said): absent = not recorded
+        envelope['event']['_said'] = [[typed, list(clips), list(heard)] for typed, clips, heard in event._said]
     if metadata := _native_metadata(event):
         envelope['event']['metadata'] = metadata
     # COMMAND that passed admission is path text (``/Users/x is broken``): replay it as text.

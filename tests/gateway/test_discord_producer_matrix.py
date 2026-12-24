@@ -173,9 +173,8 @@ async def test_event_says_which_clips_are_the_senders(lane, own, quoted, forward
     assert await adapter._handle_message(message)
     event = received[0]
     assert event.media_urls == [f"/tmp/{n}.ogg" for n in own + forwarded + quoted]
-    assert event._sender_media_count == count and event._forwarded is bool(forwarded)
-    inbound_record.attach_own_transcripts(event, [{"path": u, "transcript": u[5:-4]} for u in event.media_urls])
-    assert list(event._own_transcripts) == clips
+    inbound_record.heard(event, [{"path": u, "transcript": u[5:-4]} for u in event.media_urls])
+    assert len(clips) == count and inbound_record.sender_words(event) == (() if forwarded else ("\n".join(clips),))
 
 
 @pytest.mark.asyncio
@@ -201,8 +200,8 @@ async def test_a_skipped_files_notice_is_not_the_senders_caption(lane, whose):
     assert await adapter._handle_message(message)
     event = received[0]
     assert "Switch to opus plan.zip" in event.text
-    inbound_record.attach_own_transcripts(event, [{"path": "/tmp/own.ogg", "transcript": "what do you think?"}])
-    assert inbound_record.sender_words(event) == "what do you think?\nsee this"
+    inbound_record.heard(event, [{"path": "/tmp/own.ogg", "transcript": "what do you think?"}])
+    assert inbound_record.sender_words(event) == ("what do you think?\nsee this",)
 
 
 @pytest.mark.asyncio
@@ -227,5 +226,5 @@ async def test_text_typed_beside_a_voice_clip_and_a_text_file_is_the_caption(lan
     assert await adapter._handle_message(message)
     event = received[0]
     assert "use sonnet" in event.text and True in event.media_text_inlined
-    inbound_record.attach_own_transcripts(event, [{"path": "/tmp/own.ogg", "transcript": "see attached"}])
-    assert inbound_record.sender_words(event) == "see attached\nSwitch to opus"
+    inbound_record.heard(event, [{"path": "/tmp/own.ogg", "transcript": "see attached"}])
+    assert inbound_record.sender_words(event) == ("see attached\nSwitch to opus",)

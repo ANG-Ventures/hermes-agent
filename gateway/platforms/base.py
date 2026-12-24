@@ -2082,7 +2082,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
-            inbound_record.mark_merged(existing)   # t_118d31b1 / Prism 7fb14e749eb2
+            inbound_record.mark_merged(existing, event)   # t_118d31b1 / Prism 7fb14e749eb2
             _note_absorbed_person_input(existing, event)
             existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if both_photo or incoming_has_media:
@@ -2100,7 +2100,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
-            inbound_record.mark_merged(existing)
+            inbound_record.mark_merged(existing, event)
             _note_absorbed_person_input(existing, event)
             existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if event.text:
@@ -3167,7 +3167,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if existing is None:
             existing = self._pending_text_batches[key] = event
         else:
-            inbound_record.mark_merged(existing)   # t_118d31b1: no longer one message
+            inbound_record.mark_merged(existing, event)   # t_118d31b1: no longer one message
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             if event.media_urls:
@@ -4769,7 +4769,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     return
                 # Neither slot nor buffer can take it without a wrong quote: it waits as its own turn.
                 if state.queued and self._can_merge_text_debounce_events(state.queued[-1], event):
-                    inbound_record.mark_merged(state.queued[-1])
+                    inbound_record.mark_merged(state.queued[-1], event)
                     state.queued[-1].absorb_debounced_text(event)
                 else:
                     state.queued.append(event)
@@ -4779,7 +4779,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             state = TextDebounceState(event=event, task=None, first_ts=now, last_ts=now)
             store[session_key] = state
         else:
-            inbound_record.mark_merged(state.event)
+            inbound_record.mark_merged(state.event, event)
             state.event.absorb_debounced_text(event)
             state.last_ts = now
         state.cancel_timer()

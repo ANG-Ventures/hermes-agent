@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from gateway import inbound_record
 from gateway.config import GatewayConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry
@@ -417,10 +418,9 @@ def _voice(text=_PLACEHOLDER, *, user="ace", own=1, clips=(_CLIP,), forwarded=Fa
     """A Discord voice message as the adapter builds it (tests/gateway/test_discord_producer_matrix.py)."""
     event = MessageEvent(text=text, message_type=MessageType.VOICE, source=_source("901", user_id=user),
                          message_id="m9", media_urls=list(clips), media_types=["audio/ogg"] * len(clips), **kw)
-    event._sender_media_count = own
-    event._forwarded = forwarded
-    if own is not None:
-        event._sender_caption = typed if typed is not None else "" if text == _PLACEHOLDER else text
+    if own is not None:   # as the adapter records it: his caption and his own clips, nothing for a forward
+        event._said = inbound_record.said(typed if typed is not None else "" if text == _PLACEHOLDER else text,
+                                          [c for c in clips[:own] if c not in clips[own:]], forwarded=forwarded)
     return event
 
 
@@ -611,7 +611,12 @@ async def test_merged_voice_steer_does_not_count(tmp_path, monkeypatch):
 async def test_telegram_voice_steer_reads_its_record(tmp_path, monkeypatch, record, counts):
     rig = _voice_rig(tmp_path, monkeypatch, _ASK)
     _r, agent = _turn(rig, "check the tablets")
-    await _voice_steer(rig, agent, _voice("", own=None, metadata=_tg(None, message_id="m9", **{"kind": "voice", **record})))
+    event = _voice("", own=None, metadata=_tg(None, message_id="m9", **{"kind": "voice", **record}))
+    if record.get("kind") != "text":   # the adapter: his voice message; a typed reply records before the clip joins
+        event._said = inbound_record.said_in_record(event)
+    else:
+        event._said = inbound_record.said(None)
+    await _voice_steer(rig, agent, event)
     out = await rig.call(action="set", model=_MODEL)
     assert (out.get("status") == "queued") if counts else _model_refused(out), out
 
@@ -673,7 +678,7 @@ async def test_adapter_text_around_a_caption_is_not_the_caption(tmp_path, monkey
 def _forward(text):
     """A Discord forward of a text message: no clip, the forwarded text is ``event.text``."""
     event = MessageEvent(text=text, message_type=MessageType.TEXT, source=_source("901", user_id="ace"), message_id="m9")
-    event._forwarded = True
+    event._said = inbound_record.said(text, forwarded=True)
     return event
 
 
@@ -745,7 +750,7 @@ async def test_a_typed_message_that_absorbs_an_unread_voice_steer_does_not_count
     from gateway import queue_mgmt
     rig = _voice_rig(tmp_path, monkeypatch, None)
     typed = MessageEvent(text="look", message_type=MessageType.TEXT, source=rig.a, message_id="m8")
-    left = MessageEvent(text=f"he said: {_ASK}", message_type=MessageType.TEXT, source=rig.a, _sender_words="")
+    left = MessageEvent(text=f"he said: {_ASK}", message_type=MessageType.TEXT, source=rig.a, _said=())
     out, seen = await _open(rig, queue_mgmt.merge_user_events([typed, left]), followup=True, model=_MODEL)
     assert _MODEL in seen and _model_refused(out) and rig.nothing_queued(), (out, seen)
 
@@ -800,7 +805,6 @@ async def test_auto_loaded_skill_text_does_not_count_for_a_voice_opener(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="on main too: _steer_consent reads the record's sent text, not the edit (t_73b5f25b)")
 async def test_an_edited_typed_telegram_message_steers_with_the_edit(tmp_path, monkeypatch):
     from gateway import queue_mgmt
     rig = _voice_rig(tmp_path, monkeypatch, None)

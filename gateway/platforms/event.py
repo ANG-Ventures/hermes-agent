@@ -256,19 +256,9 @@ class MessageEvent:
     # (``base_delivery_ledger.reply_is_private``); None asks the adapter. An init field, so a copy
     # (``dataclasses.replace``) keeps it.
     _reply_private: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
-    # What the sender himself said, for session_model's consent (``inbound_record.sender_words``, t_73b5f25b).
-    # Init fields, so a plugin rewrite and a restart replay keep them. The first N of ``media_urls`` came with his
-    # own message, the rest from the message replied to or forwarded; None = the adapter does not say.
-    _sender_media_count: Optional[int] = field(default=None, kw_only=True, repr=False, compare=False)
-    # The message is, or absorbed, a forward: only ``_sender_caption`` is his.
-    _forwarded: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    # His typed text, before attachment text and notices (Discord), without the reply quote (Matrix), or the
-    # ``/queue edit`` text. None = the inbound record's text.
-    _sender_caption: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
-    # STT of his OWN clips (``attach_own_transcripts``); None = no clip went through STT, or its owner is unknown.
-    _own_transcripts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
-    # His words in the voice or forwarded steer this leftover event was; None = any other event.
-    _sender_words: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
+    # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
+    # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
+    _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # Restart recovery skips this turn (``GatewayBusySessionMixin._rotate_durable_active_turn``).
     _no_restart_resume: bool = field(default=False, init=False, repr=False, compare=False)
     _interrupt_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -364,15 +354,6 @@ class MessageEvent:
         if self.reply_expected is not True and other.reply_expected is not False:
             self.reply_expected = other.reply_expected
 
-    def absorb_forward(self, other: "MessageEvent") -> None:
-        """One turn now holds a forward: only what its one sender typed beside it is his (``_sender_caption``)."""
-        if self._forwarded or other._forwarded:
-            same = self.sender_id() == other.sender_id()
-            self._sender_caption = "\n".join(filter(None, (self._sender_caption, other._sender_caption))) if same else ""
-            self._forwarded = True
-        if other._sender_words is not None:   # a leftover steer's text joined: it need not all be his
-            self._sender_words = ""
-
     def _burst_sender(self) -> Optional[tuple[str, ...]]:
         source = self.source  # duck-typed sources (relay, tests) may omit fields: getattr throughout
         if source is None:
@@ -419,7 +400,6 @@ class MessageEvent:
             self.text = f"{self.text}\n{other.text}" if self.text else other.text
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control
         self.absorb_reply_expected(other)
-        self.absorb_forward(other)
         self.absorb_reply_context(other)  # reply_to_* stays the quote; answers anchor on message_id
         if (latest_message_id := getattr(other, "message_id", None)) is not None:
             self.message_id = str(latest_message_id)
@@ -430,7 +410,6 @@ class MessageEvent:
         instead of to the first sender while it carries the second sender's text. Literal text from
         either input (``allow_gateway_control`` off) keeps the merged turn literal."""
         self.absorb_reply_expected(other)
-        self.absorb_forward(other)
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control
         if self.sender_id() != other.sender_id():
             self.user_id = self.user_name = ""
