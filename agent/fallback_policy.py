@@ -157,6 +157,16 @@ def has_seat_signal(provider: Optional[str]) -> bool:
     return p in RELAY_PROVIDERS or is_direct_pin(p)
 
 
+def capacity_pin_on_relay(provider: Optional[str], endpoint: Optional[str]) -> bool:
+    """A pin whose capacity refusal (pool_pressure) ends with its cooldown: it has no seat signal,
+    or it is a box-pin name whose ``endpoint`` (the resolved URL; None: the registry default) is a
+    pool relay. A box pin on its own box is False: the warm-seat rule decides (t_07f2b98b)."""
+    from agent.fork_ext.relay_headers import pool_capability_lane
+
+    return is_relay_pinned(provider) and (
+        not has_seat_signal(provider) or pool_capability_lane(provider, endpoint))
+
+
 # ── direct-pin seat + hop (§4.8; t_246ce7d6) ──────────────────────────────
 # A direct pin carries no x-relay headers (#1260), but both fields are knowable
 # locally: the seat is the box the pin names, the hop follows from whether the
@@ -933,6 +943,7 @@ def _compacted_since_fallback(state: StickyState, live_session_id: Optional[str]
 def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = False,
                     live_session_id: Optional[str] = None,
                     primary_provider: str = "",
+                    primary_endpoint: Optional[str] = None,
                     eligibility: Optional[EligibilityFn] = None,
                     direct_pin_benched: Optional[BenchFn] = None,
                     sticky_policy: bool = True,
@@ -959,9 +970,8 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
                         "primary has no seat signal")
     _pin = primary_provider or state.primary_provider
     if state.cls in PIN_COOLDOWN_CLASSES and is_relay_pinned(_pin):
-        from agent.fork_ext.relay_headers import pool_capability_lane
-
-        if not has_seat_signal(_pin) or (state.cls == "pool_pressure" and pool_capability_lane(_pin)):
+        if not has_seat_signal(_pin) or (state.cls == "pool_pressure"
+                                         and capacity_pin_on_relay(_pin, primary_endpoint)):
             return Decision(True, PIN_COOLDOWN_BRANCH,
                             f"pinned seat refused ({state.cls}); cooldown elapsed")
     if state.cls in CREDIT_COOLDOWN_CLASSES and state.credit_code:
@@ -1110,6 +1120,7 @@ class RebuildDecision(NamedTuple):
 
 def decide_rebuild(store: StickyStore, key: StickyKey, now: float, *,
                    live_session_id: Optional[str],
+                   primary_endpoint: Optional[str] = None,
                    capacity_hold: Optional[Callable[[], Optional[str]]] = None,
                    eligibility: Optional[EligibilityFn] = None,
                    direct_pin_benched: Optional[BenchFn] = None,
@@ -1139,7 +1150,8 @@ def decide_rebuild(store: StickyStore, key: StickyKey, now: float, *,
                      f"transient cause ({state.cls}); restart resumes on primary")
         return RebuildDecision("return", record_return(store, key, now, TRANSIENT_BRANCH), d)
     d = restore_allowed(state, now, probe=True, live_session_id=live_session_id,
-                        primary_provider=key.primary_provider, eligibility=eligibility,
+                        primary_provider=key.primary_provider,
+                        primary_endpoint=primary_endpoint, eligibility=eligibility,
                         direct_pin_benched=direct_pin_benched, refusal_arm=refusal_arm)
     if d.allowed:
         return RebuildDecision("return", record_return(store, key, now, d.branch or ""), d)

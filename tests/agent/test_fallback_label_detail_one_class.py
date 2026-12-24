@@ -255,6 +255,89 @@ def test_lane_pin_repeated_capacity_refusal_keeps_the_sticky_cooldown(wired, mon
     assert len({r["err_hash"] for r in failovers}) == 1
 
 
+RELAY_URL, BOX_URL = "http://127.0.0.1:18811/v1", "http://10.0.0.9:18801/v1"
+
+
+@pytest.fixture
+def box_pin_registry(monkeypatch):
+    """Point the registry default of ``claude-bpx-3`` at a URL; the pooled relay stays on 18811."""
+    from agent.fork_ext import relay_headers as rh
+
+    urls = {"claude-bpr": RELAY_URL}
+    monkeypatch.setattr(rh, "_provider_base_url", urls.get)
+    rh.reset_affinity_relay_origins()
+
+    def _set(url):
+        urls["claude-bpx-3"] = url
+        rh.reset_affinity_relay_origins()
+
+    yield _set
+    rh.reset_affinity_relay_origins()
+
+
+def _box_pin_agent(resolved, api_mode="chat_completions"):
+    from tests.agent.test_fallback_policy import _wired_agent
+
+    a = _wired_agent(provider="claude-bpx-3", model="claude-opus-5-5")
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    a._primary_runtime.update(base_url=resolved, api_mode=api_mode)
+    if api_mode == "anthropic_messages":
+        a._primary_runtime.update(base_url="", anthropic_base_url=resolved)
+    return a
+
+
+@pytest.mark.usefixtures("no_endpoint_probes")
+@pytest.mark.parametrize("api_mode", ["chat_completions", "anthropic_messages"])
+@pytest.mark.parametrize("registry,resolved,returns", [
+    (BOX_URL, RELAY_URL, True),    # model.base_url sends the box pin through the relay
+    (RELAY_URL, BOX_URL, False),   # the inverse: a real direct box keeps its warm-seat gate
+])
+def test_pin_return_is_decided_by_the_resolved_endpoint(
+        wired, box_pin_registry, registry, resolved, returns, api_mode):
+    """c78b24cda815: the live and the rebuild decision both classify the endpoint the primary
+    dials (the runtime snapshot), not the registry default of its name."""
+    import time
+
+    from agent import fallback_wiring as fw
+
+    box_pin_registry(registry)
+    a = _box_pin_agent(resolved, api_mode)
+    key, now = fw.key_for(a), time.time()
+    armed = fp.arm_sticky(fw.store(), key, cls="pool_pressure", now=now - 1200,
+                          failing=("claude-bpx-3", "claude-opus-5-5"),
+                          fallback=("claude-dtlr", "claude-opus-5-5"))
+    fp.note_fallback_success(fw.store(), key, now - 30, a.session_id)
+    assert armed.until_epoch < now
+
+    assert fw.restore_allowed(a, probe=True, now=armed.until_epoch - 1).allowed is False
+    live = fw.restore_allowed(a, probe=True, now=now)
+    want = (True, fp.PIN_COOLDOWN_BRANCH) if returns else (False, None)
+    assert (live.allowed, live.branch) == want, live
+    if not returns:
+        assert "warm_seat" in live.reason, live
+    assert fw.decide_rebuild_for_agent(a) == ("return" if returns else "resume")
+
+
+@pytest.mark.parametrize("registry,resolved,benched", [
+    (BOX_URL, BOX_URL, True), (RELAY_URL, BOX_URL, True), (BOX_URL, RELAY_URL, False)])
+def test_same_error_backoff_spares_only_a_pin_the_relay_serves(
+        wired, box_pin_registry, registry, resolved, benched):
+    """A pin on its own box keeps the same-error backoff on pool_pressure; the relay's refusal of
+    a pinned request is left to the sticky cooldown."""
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    from agent import fallback_wiring as fw
+
+    box_pin_registry(registry)
+    a = _box_pin_agent(resolved)
+    route, now, out = ("claude-bpx-3", "claude-opus-5-5"), 1_800_000_000.0, None
+    for ts in (now, now + 60):
+        fbe.stash_api_error(a, _Err({"error": "at capacity"}, 503, {}), 503, {})
+        out = fw.same_error_on_failover(a, failing=route, cls="pool_pressure", now=ts)
+        fw.note_primary_return(a, now=ts + 30)
+    assert bool(out.get("same_err_backoff_s")) is benched, out
+
+
 # ── Prism round 2 on #697 (dfe854f8a1f9) ─────────────────────────────────────
 
 SAFETY_MESSAGE = ("This request was blocked by our safety systems. "
