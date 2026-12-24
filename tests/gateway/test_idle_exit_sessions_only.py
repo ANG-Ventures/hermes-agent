@@ -366,6 +366,46 @@ def test_full_idle_exit_gateway_is_still_held_by_configured_bots_and_scheduled_j
     assert str(run_idle_exit.busy_reason(runner, window=60.0)).startswith("cron jobs scheduled in")
 
 
+def _shared_board_with_another_profiles_due_card(tmp_path, monkeypatch):
+    """A profile home under a shared root whose board holds a ready card assigned to another profile."""
+    from hermes_cli import kanban_db
+    root = tmp_path / "root"
+    home = root / "profiles" / "momus"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
+    for pin in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+        monkeypatch.delenv(pin, raising=False)
+    conn = kanban_db.connect()
+    try:
+        kanban_db.create_task(conn, title="someone else's work", assignee="worker")
+        assert conn.execute("SELECT status FROM tasks").fetchall()[0][0] == "ready"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("sessions_only, dispatcher, held", [
+    (True, False, False),  # the one-shot's gateway: another gateway dispatches the board
+    (True, True, True),    # it holds the dispatcher lock: nothing else would run the card
+    (False, False, True),  # a full on-demand gateway keeps counting the board
+])
+def test_due_work_on_a_shared_board_holds_only_a_gateway_that_answers_for_it(
+        tmp_path, monkeypatch, sessions_only, dispatcher, held):
+    from cron import scheduler
+    from gateway import run_idle_exit
+    _shared_board_with_another_profiles_due_card(tmp_path, monkeypatch)
+    monkeypatch.setattr(run_idle_exit, "_served_homes", lambda r: [])
+    monkeypatch.setattr(run_idle_exit, "_ledger_busy", lambda r: None)
+    monkeypatch.setattr(scheduler, "get_running_job_ids", lambda: set())
+    runner = _idle_runner(tmp_path)
+    runner.config.platforms = {}
+    runner._kanban_dispatcher_lock_handle = object() if dispatcher else None
+    if sessions_only:
+        run_sessions_only.enable_sessions_only(runner)
+    reason = run_idle_exit.busy_reason(runner, window=60.0)
+    assert (reason or "").startswith("kanban work on board") if held else reason is None, reason
+
+
 def test_sessions_only_boot_skips_platform_plugin_recovery(monkeypatch):
     from gateway import run_platform_reconcile as reconcile
 

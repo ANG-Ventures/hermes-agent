@@ -8,7 +8,8 @@ it has served nobody and has nothing to do for ``gateway.unmanaged_idle_exit_sec
 
 - no attached client (live ticketed WebSocket, outstanding ticket, or recent HTTP/WS activity);
 - no messaging adapter configured, connected or reconnecting (any profile);
-- no runnable cron job and no kanban task the dispatcher must act on;
+- no runnable cron job and no kanban task the dispatcher must act on (a ``--sessions-only`` gateway
+  counts the shared boards only while it holds the dispatcher lock);
 - no queued/started admission, live managed worker, in-flight agent/cron/API run, background
   process or async delegation, active heartbeat/loop, pending handoff or hosted-room task.
 
@@ -127,6 +128,13 @@ def _kanban_busy() -> str | None:
     return None
 
 
+def _answers_for_boards(runner) -> bool:
+    """Boards are shared by every profile, so their due cards hold a ``--sessions-only`` gateway only
+    while it is the dispatcher; otherwise another gateway runs them and this one would never go idle."""
+    from gateway.run_sessions_only import runner_sessions_only
+    return not runner_sessions_only(runner) or getattr(runner, "_kanban_dispatcher_lock_handle", None) is not None
+
+
 def _ledger_busy(runner) -> str | None:
     from gateway.session_authorities import all_authorities
     from gateway.session_persistence import authority_persistence
@@ -205,8 +213,8 @@ def busy_reason(runner, *, window: float, count_clients: bool = True) -> str | N
         homes = _served_homes(runner)
         from gateway.run_sessions_only import runner_sessions_only
         return (_messaging_busy(runner) or _ledger_busy(runner) or _profile_start_busy(runner)
-                or _cron_busy(() if runner_sessions_only(runner) else homes) or _kanban_busy()
-                or _store_gates_busy(homes))
+                or _cron_busy(() if runner_sessions_only(runner) else homes)
+                or (_kanban_busy() if _answers_for_boards(runner) else None) or _store_gates_busy(homes))
     except Exception as exc:
         from storage_user_copy import error_type_name
         logger.debug("idle-exit probe failed; staying up", exc_info=True)
