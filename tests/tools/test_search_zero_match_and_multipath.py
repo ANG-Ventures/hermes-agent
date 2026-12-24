@@ -271,7 +271,7 @@ class TestIgnoredMatchNote:
                 paths, _code = ops._rg_hint_paths(words, limit, timeout=30)
                 assert len(paths) == kept and {str(p) for p in (catch_all / "dark").iterdir()} >= set(paths)
 
-    @pytest.mark.parametrize("prefix", ["echo motd", "set -x"])
+    @pytest.mark.parametrize("prefix", ["echo motd", "set -x", "BASH_XTRACEFD=1; set -x"])
     def test_what_the_backends_shell_prints_does_not_join_a_refused_path(self, catch_all, monkeypatch, prefix):
         from tools.environments.local import LocalEnvironment
         from tools.file_operations import ShellFileOperations

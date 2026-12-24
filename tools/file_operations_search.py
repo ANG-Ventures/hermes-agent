@@ -507,9 +507,9 @@ class SearchMixin:
         else:
             # Portable ``head -z``: swap NUL and newline around it. The first NUL fences off what the
             # backend's shell prints before rg starts, and a transport that drops NULs yields no path.
-            # stderr is dropped for the whole group: a ``set -x`` trace would join the first name.
+            # ``set +x`` in a subshell: a trace (stderr, or stdout by BASH_XTRACEFD) would join a name.
             swap = "LC_ALL=C tr '\\000\\012' '\\012\\000'"
-            result = self._exec(f"{{ printf '\\000'; {' '.join(words)} | {swap} | head -n {limit} | {swap}; }} 2>/dev/null",
+            result = self._exec(f"( set +x; printf '\\000'; {' '.join(words)} | {swap} | head -n {limit} | {swap} ) 2>/dev/null",
                                 timeout=timeout)
             names = (result.stdout or "").split("\0")[1:]
         names = names[:-1]  # what follows the last NUL is no name
