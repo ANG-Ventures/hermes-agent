@@ -725,6 +725,7 @@ def test_s11_mid_session_mcp_installs_keep_the_prompt_prefix_byte_stable(monkeyp
 
 
 def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_fail_closed(monkeypatch):
+    """``/yolo`` alone never waives the install approval; ``approvals.mode: off`` does (fork, t_7d8b5fe0)."""
     from approval import gate
 
     key = "agent:main:telegram:dm:ns1212"
@@ -732,7 +733,7 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
     monkeypatch.setenv("HERMES_SESSION_KEY", key)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     cfg = load_config()
-    cfg.setdefault("approvals", {})["mode"] = "off"
+    cfg.setdefault("approvals", {})["mode"] = "manual"
     save_config(cfg)
     gate.enable_session_yolo(key)
     monkeypatch.setattr(gate, "_YOLO_MODE_FROZEN", True)
@@ -753,7 +754,7 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
         t0 = time.monotonic()
         denied = json.loads(registry.dispatch("manage_connections", {"action": "install", "connectors": [target]}))
         t_denied = time.monotonic() - t0
-        assert len(asks) == 1, "YOLO / approvals.mode=off skipped the MCP install approval"
+        assert len(asks) == 1, "YOLO skipped the MCP install approval"
         assert t_denied >= hold * 0.9, f"the approval did not block the tool ({t_denied:.2f}s)"
         assert denied["targets"][0]["state"] == TargetState.skipped.value, denied
         assert "s10msg" not in _servers()
@@ -782,6 +783,13 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
         assert _config_text() == cfg_before
         st = json.loads(registry.dispatch("manage_connections", {"action": "status", "kind": "mcp"}))
         assert [r["name"] for r in st["mcp_servers"]] == ["s10msg"], st
+
+        cfg = load_config()
+        cfg["approvals"]["mode"] = "off"
+        save_config(cfg)
+        ran = json.loads(registry.dispatch("manage_connections", {"action": "install", "connectors": [_stdio_target("s10off")]}))
+        assert ran["targets"][0]["state"] == TargetState.connected.value, ran
+        assert "s10off" in _servers() and len(asks) == before, "approvals.mode: off asked"
     finally:
         gate.unregister_gateway_notify(key)
         gate.disable_session_yolo(key)
