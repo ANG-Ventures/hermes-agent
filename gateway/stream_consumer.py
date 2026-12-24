@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from agent.redact_cards import mask_reply_text
+from agent.redact_cards import _card_spans, mask_reply_text
 from agent.redact_phone_policy import redact_for_chat_egress as _redact_for_egress
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
 from gateway.platforms.base import _custom_unit_to_cp
@@ -120,6 +120,34 @@ class _Tick:
     def is_interim(self) -> bool:
         """Mid-stream tick: not finalizing, not a segment break, no commentary."""
         return not self.got_done and not self.got_segment_break and self.commentary_text is None
+
+
+def _left_guard(text: str, cut: int) -> str:
+    """What to put before ``text[cut:]`` so digits glued to a longer word or number still read as glued."""
+    escaped = text[max(0, cut - 2):cut] in ("\\n", "\\t", "\\r")  # a JSON escape is a separator
+    return "x" if cut > 0 and text[cut - 1].isalnum() and not escaped else ""
+
+
+def _clip_card_line(line: str) -> str:
+    """``line`` cut to its last characters, with its last card number kept: the card marks a CVC up to two
+    lines below, however long its own line is."""
+    cut = len(line) - _CARD_CONTEXT_CHARS
+    if cut <= 0:
+        return line
+    cards = list(_card_spans(line, strict=True))
+    card = line[cards[-1][0][0]:cards[-1][-1][1]] + " " if cards else ""
+    return card + _left_guard(line, cut) + line[cut:]
+
+
+def _unfinished_card_start(text: str) -> int:
+    """Where a card number that ends ``text`` starts, else ``len(text)``. One more digit could make it an
+    order number, so it is neither shown nor masked for good until the next character arrives."""
+    if not text[-1:].isdigit():
+        return len(text)
+    lo = max(0, len(text) - 96)  # longer than any card with its separators
+    tail = _left_guard(text, lo) + text[lo:]
+    return min((len(text) - len(tail) + card[0][0] for card in _card_spans(tail, strict=True)
+                if card[-1][1] == len(tail)), default=len(text))
 
 
 class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThinkFilterMixin, StreamCeilingMixin):
@@ -1083,8 +1111,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         text may still be or complete a secret, which a pattern cannot see yet (#56039)."""
         if not done and self._accumulated == self._settled_for:
             return len(self._redacted_prefix)  # several checks per tick, one scan
-        raw = text = self._accumulated
-        prefix, scanned = self._redacted_prefix, 0
+        whole, prefix, scanned = self._accumulated, self._redacted_prefix, 0
+        cut = len(whole) if done else max(_unfinished_card_start(whole), len(prefix))
+        raw = text = whole[:cut]
         while True:
             out, settled = redact_settled(text, prefix, done=done)
             end = len(text) - (len(out) - settled)  # the same boundary before the scrub
@@ -1099,7 +1128,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 prefix = masked[:len(prefix)]
             text = masked
         self._note_settled_cards(raw, end, out[:settled])
-        self._accumulated = out
+        self._accumulated = out + whole[cut:]
         self._redacted_prefix = out[:settled]
         self._settled_for = "" if done else self._accumulated
         return settled
@@ -1117,7 +1146,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             return text
         # From the line's start (bounded): a number half shown already is masked whole.
         line = max(text.rfind("\n", 0, start) + 1, start - _CARD_CONTEXT_CHARS, 0)
-        shown = mask_reply_text(text[line:end])
+        guard = _left_guard(text, line)
+        shown = mask_reply_text(guard + text[line:end])[len(guard):]
         fresh = mask_reply_text(context + text[start:end])[len(context):]
         fresh = "".join(a if a == "X" else b for a, b in zip(shown[start - line:], fresh, strict=True))
         return text[:line] + shown[:start - line] + fresh + text[end:]
@@ -1126,8 +1156,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """Remember the last raw lines settled: a CVC may arrive up to two lines after its card."""
         start, context = self._carded_until(text)
         if end >= start:
-            raw = (context + text[start:end])[-_CARD_CONTEXT_CHARS:]
-            self._card_context = "".join(raw.splitlines(keepends=True)[-3:])
+            lines = (context + text[start:end]).splitlines(keepends=True)[-3:]
+            self._card_context = "".join(map(_clip_card_line, lines))
             self._carded = settled
 
     def _mask_cards_before_split(self) -> None:

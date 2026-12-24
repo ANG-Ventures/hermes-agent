@@ -82,13 +82,36 @@ async def test_first_send_split_masks_the_cvc_beside_a_phone_shaped_card():
     ["hello there\n", _FILL + _BLOCK],
     ["hello there\n", _FILL, f"Card: +{_CARD}\n", _CVC, _EXPIRY],
     [_FILL[:3900], f"Card: +{_CARD}\n", _CVC, _EXPIRY, _FILL],
-], ids=["one_batch", "cvc_after_the_card_was_scrubbed", "card_block_in_the_sealed_head"])
+    [f"Card: +{_CARD}" + " note" * 220 + "\n", _CVC + _EXPIRY + _FILL],
+    [f"Card: +{_CARD}" + " note" * 220, " note" * 220 + "\n", _CVC, _EXPIRY + _FILL],
+], ids=["one_batch", "cvc_after_the_card_was_scrubbed", "card_block_in_the_sealed_head", "card_early_on_a_long_line",
+        "card_early_on_a_long_line_in_pieces"])
 async def test_sealing_an_existing_message_masks_the_cvc_beside_a_phone_shaped_card(deltas):
     frames = []
     consumer = _consumer(frames)
     await _stream(consumer, deltas)
     assert consumer._turn_split_delivery
     _assert_masked(frames)
+
+
+@pytest.mark.asyncio
+async def test_a_longer_id_that_starts_like_a_card_is_delivered_whole():
+    frames = []
+    consumer = _consumer(frames)
+    number = f"{_CARD[:4]} {_CARD[4:10]} {_CARD[10:]}"
+    await _stream(consumer, ["hello there\n", f"ID: {number}", "8\n" + _FILL])
+    assert consumer._turn_split_delivery
+    assert f"ID: {number}8\n" in "\n".join(frames)
+    assert not any(frame.rstrip().endswith(number) for frame in frames)
+
+
+def test_digits_inside_an_identifier_stay_when_its_line_is_clipped():
+    consumer = _consumer([])
+    text = f"id{_CARD} " + "a " * 504
+    for piece in (text, "more words "):
+        consumer._accumulated += piece
+        consumer._redact_settled_text(done=False)
+    assert consumer._accumulated == text + "more words "
 
 
 @pytest.mark.asyncio
