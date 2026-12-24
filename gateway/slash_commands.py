@@ -3746,13 +3746,12 @@ class GatewaySlashCommandsMixin(
                 # gateway doesn't freeze on a stale-cache HTTP fetch. See #41289.
                 providers = await asyncio.to_thread(
                     list_authenticated_providers,
-                    current_provider=display_provider,
-                    current_base_url=current_base_url,
-                    current_model=current_model,
-                    user_providers=user_provs,
-                    custom_providers=custom_provs,
-                    max_models=5,
-                    excluded_providers=excluded_provs,
+                    current_provider=display_provider, current_base_url=current_base_url,
+                    current_model=current_model, user_providers=user_provs, custom_providers=custom_provs,
+                    max_models=5, excluded_providers=excluded_provs,
+                    # A read path like the picker above (#74003); only an explicit --refresh waits on probes.
+                    non_blocking_catalogs=not force_refresh, probe_custom_providers=force_refresh,
+                    probe_current_custom_provider=True,
                 )
                 for p in providers:
                     tag = t("gateway.model.current_tag") if p["is_current"] else ""

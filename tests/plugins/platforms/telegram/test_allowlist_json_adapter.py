@@ -63,3 +63,19 @@ def test_runner_side_allow_set_decodes_json_string(monkeypatch):
     assert _coerce_allow_set(platform_gate_env("TELEGRAM_GROUP_ALLOWED_CHATS")) == {"-100", "-200"}
     assert _coerce_allow_set("-100, -200") == {"-100", "-200"}
     assert _coerce_allow_set(["-100"]) == {"-100"}
+
+
+def test_chat_refusal_names_the_gate_that_excludes_the_chat():
+    """session_model ``target`` asks the message path's own chat and topic gates."""
+    import asyncio
+
+    adapter = _adapter({"allowed_chats": "-100", "ignored_threads": "7"})
+
+    def ask(chat_id, thread_id=None, chat_type="group"):
+        return asyncio.run(adapter.chat_refusal(
+            SimpleNamespace(chat_id=chat_id, thread_id=thread_id, chat_type=chat_type)))
+
+    assert ask("-100") is None and ask("-100", "8") is None
+    assert "allowed_chats" in ask("-200")
+    assert "ignored_threads" in ask("-100", "7")
+    assert ask("111", chat_type="dm") is None

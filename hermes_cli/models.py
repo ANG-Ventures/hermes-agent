@@ -2573,25 +2573,16 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         live = provider_model_ids(cache_key, force_refresh=True)
         if live or (cache_key == "ollama" and _ollama_native_probe_reachable()):
             fp = _credential_fingerprint(cache_key)
-            return _live_result_entry(fp, live or [], _load_provider_models_cache().get(cache_key))
+            # The write re-reads the row under its lock and keeps a real catalog over a fallback.
+            return _live_result_entry(fp, live or [], None)
         return None
 
-    def _refresh() -> None:
-        try:
-            entry = (refresh_fn or _default_refresh)()
-            if entry:
-                # _store_cache_entry re-reads under the write lock: the GUI read path spawns one of these
-                # per stale provider, so a plain load-modify-save would let concurrent warms drop rows.
-                _store_cache_entry(cache_key, entry)
-        except Exception:
-            logger.debug("SWR refresh failed for %s", cache_key, exc_info=True)
-        finally:
-            with _swr_refresh_lock:
-                _swr_refresh_inflight.discard(inflight_key)
+    def _done() -> None:
+        with _swr_refresh_lock:
+            _swr_refresh_inflight.discard(inflight_key)
 
-    # copy_context: the refresh must read the calling profile's credentials and write ITS disk cache.
-    ctx = contextvars.copy_context()
-    threading.Thread(target=lambda: ctx.run(_refresh), daemon=True, name=f"model-cache-swr-{cache_key}").start()
+    from hermes_cli.models_cache_lock import start_refresh
+    start_refresh(cache_key, refresh_fn or _default_refresh, _done)
 
 
 def _provider_models_cache_path() -> Path:
@@ -2742,20 +2733,9 @@ def _save_provider_models_cache(data: dict) -> None:
 
 
 def _store_cache_entry(cache_key: str, entry: dict) -> None:
-    """Write one row into the disk cache, re-reading it under the thread + cross-process locks: a slow
-    fetch worker or another process must never write back the snapshot it loaded before fetching.
-    A curated ``fallback`` row never replaces a live row for the same credentials that landed meanwhile."""
-    from hermes_cli.models_cache_lock import write_under_cache_lock
-
-    def write_row() -> None:
-        cache = _load_provider_models_cache()
-        current = cache.get(cache_key)
-        if entry.get("fallback") and _cache_entry_valid(current, entry["fp"]) and not current.get("fallback"):
-            return
-        cache[cache_key] = entry
-        _save_provider_models_cache(cache)
-
-    write_under_cache_lock(_provider_models_cache_path(), write_row)
+    """Write one row into the disk cache under its lock (``models_cache_lock.store_entries``)."""
+    from hermes_cli.models_cache_lock import store_entries
+    store_entries({cache_key: entry})
 
 
 def _normalized_cache_slug(provider: Optional[str]) -> str:
@@ -2784,7 +2764,8 @@ def cached_provider_model_ids(
         return []
     is_ollama = normalized == "ollama"
 
-    cache = _load_provider_models_cache()
+    from hermes_cli.models_cache_lock import listing_cache
+    cache = listing_cache(_load_provider_models_cache)
     fp = _credential_fingerprint(normalized)
     entry = cache.get(normalized)
     now = time.time()
@@ -3481,7 +3462,8 @@ def cached_fetch_api_models(
     # vanished from the no-probe pickers.
     fp = _custom_endpoint_fingerprint(api_key, api_mode, headers)
     cache_key = f"custom:{normalized_url}#{fp}"
-    cache = _load_provider_models_cache()
+    from hermes_cli.models_cache_lock import listing_cache
+    cache = listing_cache(_load_provider_models_cache)
     entry = cache.get(cache_key)
     now = time.time()
     native_row = isinstance(entry, dict) and entry.get("native_catalog") is True

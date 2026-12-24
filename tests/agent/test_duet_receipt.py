@@ -394,6 +394,34 @@ def test_accepted_and_rejected_responses_carry_their_receipts(tmp_path, monkeypa
     assert compute_turn_cost("duet", "claude-duet", None, calls)[:2] == (pytest.approx(2.2864), "actual")
 
 
+def _session_usage(**over):
+    return {"input_tokens": 2, "output_tokens": 85, "cache_read_tokens": 112412, "cache_write_tokens": 209919,
+            "cost_usd": 1.703542, **over}
+
+
+def test_session_counts_ride_the_receipt_and_change_no_price():
+    """t_c3c8b86f: the shim's usage.duet_session reaches turns.cost_receipts_json through the SDK's own type."""
+    from openai._models import construct_type
+    from openai.types.chat import ChatCompletion
+
+    doc = _completion().model_dump()
+    doc["usage"]["duet_session"] = _session_usage()
+    resp = dr.stamp(construct_type(type_=ChatCompletion, value=doc), _headers())
+    rec = dr.receipt_for_response(resp, "claude-duet", "opus-t")
+    assert rec["session"] == {"input_tokens": 2, "cache_read_tokens": 112412, "cache_write_tokens": 209919}
+    assert dr.turn_receipts([_call(rec)], "opus-t", "claude-duet")[0]["session"] == rec["session"]
+    plain = dr.receipt_for_response(dr.stamp(_completion(), _headers()), "claude-duet", "opus-t")
+    assert "session" not in plain and plain == {k: v for k, v in rec.items() if k != "session"}
+    assert compute_turn_cost("opus-t", "claude-duet", None, [_call(rec)]) == \
+        compute_turn_cost("opus-t", "claude-duet", None, [_call(plain)])
+
+
+@pytest.mark.parametrize("raw", [None, "x", {}, _session_usage(cache_read_tokens=None), _session_usage(input_tokens=-1),
+                                 _session_usage(cache_write_tokens=True)])
+def test_malformed_session_counts_are_absent_never_zero(raw):
+    assert dr.session_counts({"duet_session": raw}) is None
+
+
 @pytest.mark.parametrize("model", ["fable-t", "opus-t"])
 def test_seat_pick_models_record_their_receipt(tmp_path, monkeypatch, model):
     """t_6c5b3efc: the four 2026-12-21 fable-t / opus-t turns recorded no receipt; the call row must carry it."""

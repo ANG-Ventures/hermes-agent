@@ -184,6 +184,7 @@ _SDK_DOC_SOURCES = frozenset({
     "cron/execution_identity.py",
     "gateway/platform_adapter.py",
     "gateway/platforms/base.py",
+    "gateway/platforms/base_owner_intake.py",
     "gateway/platforms/plugin.py",
     "gateway/platforms/session_model.py",
     "hermes_cli/data/plugin_api.json",

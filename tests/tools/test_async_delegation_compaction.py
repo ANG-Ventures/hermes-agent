@@ -260,7 +260,9 @@ def test_compaction_shrinks_registry_and_preserves_pending_and_integrity():
     pending_before = _pending_events(json.loads(path.read_text()))
     assert len(pending_before) == 2
     with store.locked_registry() as registry:
-        store._prune(registry, now, path)
+        # Each prune offloads a few oversized records and leaves the rest whole; drain them all.
+        for _ in range(N_RECORDS // store.MAX_OFFLOADS_PER_WRITE + 1):
+            store._prune(registry, now, path)
     compacted_size = path.stat().st_size
     assert compacted_size <= 0.30 * original_size, (compacted_size, original_size)
     backups = list(path.parent.glob(f"{path.name}.pre-compact-*"))

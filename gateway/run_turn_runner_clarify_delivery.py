@@ -16,6 +16,8 @@ import logging
 import time
 from typing import Any, Callable, Optional
 
+from gateway.owner_reach import Asked
+
 logger = logging.getLogger(__name__)
 
 UNDELIVERED = "[clarify prompt could not be delivered]"
@@ -243,6 +245,21 @@ def withdrawn_result():
                       raw_response={WITHDRAWN: True})
 
 
+def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
+    """The post-delivery callback that puts ``clarify(wait=false)`` questions under the turn's final message."""
+    asked, ctx = Asked(questions), runner._ctx
+
+    async def post() -> None:
+        result = await (runner._status_adapter_now() or adapter).send_ask(
+            ctx._status_chat_id, questions, source=ctx.source, session_key=ctx.session_key,
+            metadata=ctx._status_thread_metadata)
+        if not result.success:
+            logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
+        # Discord puts questions with and without buttons in two messages and names only one: no link then.
+        await asked.posted(ctx.source, result, exact=len({q.get("irreversible") for q in questions}) == 1)
+    return post
+
+
 async def deliver_clarify(runner, entry, send):
     """Await one clarify send (the native card or its numbered-text fallback); a delivered question
     opens its record for viewers and a later owner. Module-level so a turn stand-in needs only
@@ -251,6 +268,9 @@ async def deliver_clarify(runner, entry, send):
     if result.success and (text := getattr(runner, "_clarify_context_text", "")):
         runner._clarify_context_text = ""
         runner._publish_execution("message.interim", {"text": text, "already_streamed": False})
+    asked = getattr(runner, "_asked", None)
+    if asked is not None and asked.questions:
+        await asked.posted(runner._ctx.source, result)
     if runner._approval_owner is not None and result.success:
         authority, session_id, generation = runner._approval_owner
         from gateway import local_viewer_events

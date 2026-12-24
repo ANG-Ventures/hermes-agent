@@ -38,6 +38,19 @@ class Adapter:
         event._gateway_accepted = True
 
 
+def test_receipt_names_the_suppressed_events_reviewer(board):
+    """t_9fc68c9f: a hold hand-back's receipt must not read as the later hand-off to the operator."""
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="a")
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "review_requested", {"reviewer": "_review-hold"})
+            kb._append_event(conn, tid, "completed", {"summary": "s"})
+        for ev in [e for e in kb.list_events(conn, tid) if e.kind in ("review_requested", "completed")]:
+            assert ns.record_suppressed(None, tid, ev, "review-hold", "notifier-wake")
+        got = {e.payload["kind"]: e.payload["reviewer"] for e in kb.list_events(conn, tid) if e.kind == ns.EVENT_KIND}
+    assert got == {"review_requested": "_review-hold", "completed": None}
+
+
 def _cfg(**kanban):
     path = get_hermes_home() / "config.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -76,7 +76,8 @@ function page(board, routes) {
   const s = { error: cell(null), notice: cell(null), boardData: cell(null), loading: cell(true) };
   const SDK = { fetchJSON: fakeFetch(routes) };
   const env = {
-    SDK, API, board, t: i18n, tenantFilter: "", includeArchived: false, viewerSession: null,
+    SDK, API, board, t: i18n, boardUrl: H.withBoard(API + "/board", board),
+    boardUrlRef: { current: H.withBoard(API + "/board", board) }, viewerSession: null,
     selectedIds: new Set(), cursorRef: { current: 0 }, window: {},
     setError: s.error.set, setLinearNotice: s.notice.set, setBoardData: s.boardData.set, setLoading: s.loading.set,
     loadBoardList: () => Promise.resolve(),

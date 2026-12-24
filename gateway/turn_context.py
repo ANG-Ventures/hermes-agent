@@ -87,7 +87,7 @@ class TurnContext:
     inbound_message_id: Optional[str] = None
     title_user_message: Optional[str] = None
     persist_user_message: Optional[Any] = None
-    # inbound_record.sender_words of the event that opened the turn (None: its adapter recorded none).
+    # inbound_record.sender_words of the event that opened the turn (none recorded: no consent).
     # The runner hands it to the session_model tool's consent as ``agent._turn_sender_words``.
     sender_words: Optional[tuple] = None
     persist_user_timestamp: Optional[float] = None

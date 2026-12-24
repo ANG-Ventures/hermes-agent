@@ -25,6 +25,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
+from agent.subagents.runner_output import (
+    _MISSING,
+    _envelope_safe,
+    _first_present,
+    _redacted_output,
+    _safe_get,
+    exact_json_archive,
+    isinstance_safe,
+)
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -172,8 +182,20 @@ def _canonical_record_bytes(record: dict[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _sha256_hex(data: bytes) -> str:
+    """sha256 fed in chunks below 2048 bytes, the size from which hashlib releases the GIL.
+
+    Every record is hashed under the registry lock. In a busy gateway each release waits a switch
+    interval per runnable thread to get the GIL back: 256 records took 10 s instead of 4 ms (t_f27172df)."""
+    digest = hashlib.sha256()
+    view = memoryview(data)
+    for start in range(0, len(view), 2047):
+        digest.update(view[start:start + 2047])
+    return digest.hexdigest()
+
+
 def _record_checksum(record: dict[str, Any]) -> str:
-    return hashlib.sha256(_canonical_record_bytes(record)).hexdigest()
+    return _sha256_hex(_canonical_record_bytes(record))
 
 
 # Process-wide parse cache: {path: ((st_mtime_ns, st_size, st_ino, st_ctime_ns), content_sha256,
@@ -417,7 +439,7 @@ def _write(path: Path, registry: dict[str, Any]) -> None:
             continue
         if isinstance(record, dict):
             canonical = _canonical_record_bytes(record)
-            record["integrity"] = hashlib.sha256(canonical).hexdigest()
+            record["integrity"] = _sha256_hex(canonical)
             written[delegation_id] = (record["integrity"], canonical)
     try:
         atomic_json_write(path, registry, mode=0o600)
@@ -829,6 +851,9 @@ def _backup_before_first_compaction(path: Path) -> bool:
 OFFLOAD_RECORD_BYTES = 32 * 1024
 #: Characters kept of each offloaded free-text field (summary, error, context).
 OFFLOAD_PREVIEW_CHARS = 2000
+#: Records offloaded per locked write; the rest wait for the next one. Each costs two fsyncs under the
+#: registry lock, and in a busy gateway 44 at once held it for 9 s against a 5 s lock wait (t_ea364620).
+MAX_OFFLOADS_PER_WRITE = 4
 _SIDECAR_ID_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 
@@ -913,11 +938,12 @@ def _preview_source(source: Any) -> Any:
     return out
 
 
-def _offload_oversized(registry: dict[str, Any], path: Path) -> int:
-    """Bound every settled terminal record to roughly ``OFFLOAD_RECORD_BYTES``; returns how many
-    were offloaded. Idempotent (an offloaded record is skipped) and doubles as the migration for
-    records written before the bound existed. Nothing is offloaded until the one-time
-    pre-compaction backup exists; a sidecar write failure leaves that record untouched."""
+def _offload_oversized(registry: dict[str, Any], path: Path, deferred: set[str] | None = None) -> int:
+    """Bound settled terminal records to roughly ``OFFLOAD_RECORD_BYTES``, at most
+    ``MAX_OFFLOADS_PER_WRITE`` per call; returns how many were offloaded. Idempotent (an offloaded
+    record is skipped) and doubles as the migration for records written before the bound existed.
+    Nothing is offloaded until the one-time pre-compaction backup exists; a sidecar write failure
+    leaves that record untouched. Ids of oversized records past the cap are added to ``deferred``."""
     invalid_record_ids = set(registry.get("_invalid_record_ids", []))
     big: list[tuple[str, dict[str, Any], bytes]] = []
     for delegation_id, record in registry["records"].items():
@@ -933,7 +959,10 @@ def _offload_oversized(registry: dict[str, Any], path: Path) -> int:
         except (TypeError, ValueError):
             continue
         if len(body) > OFFLOAD_RECORD_BYTES:
-            big.append((str(delegation_id), record, body))
+            if len(big) < MAX_OFFLOADS_PER_WRITE:
+                big.append((str(delegation_id), record, body))
+            elif deferred is not None:
+                deferred.add(str(delegation_id))
     if not big or not _backup_before_first_compaction(path):
         return 0
     # The sidecar directory's own entry in the registry's parent must be durable before any stub
@@ -1004,12 +1033,15 @@ def _remove_sidecar(registry: dict[str, Any], path: Path, record: Any) -> None:
 def _compact(registry: dict[str, Any], now: float, path: Path) -> int:
     """D5 compaction of every valid record; returns how many records changed.
 
-    Nothing is compacted until a complete pre-compaction backup exists on disk."""
-    _offload_oversized(registry, path)
+    Nothing is compacted until a complete pre-compaction backup exists on disk. A record still
+    waiting for its sidecar is skipped: the sidecar must get the full body (Prism 9504be3aaf04)."""
+    deferred: set[str] = set()
+    _offload_oversized(registry, path, deferred)
     invalid_record_ids = set(registry.get("_invalid_record_ids", []))
     candidates: list[dict[str, Any]] = []
     for delegation_id, record in registry["records"].items():
-        if str(delegation_id) in invalid_record_ids or not isinstance(record, dict):
+        if (str(delegation_id) in invalid_record_ids or str(delegation_id) in deferred
+                or not isinstance(record, dict)):
             continue
         outbox = record.get("outbox")
         if ((isinstance(outbox, list)
@@ -1410,10 +1442,9 @@ def _mark_submitted_once(
 
 
 #: A child result's output_schema outcome fields, carried onto a single-goal completion event.
-SCHEMA_KEYS = ("schema_valid", "schema_retries", "schema_errors", "schema_note")
-
-
-def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: str) -> dict[str, Any]:
+def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: str,
+                      output: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``output``: ``_redacted_output(result)`` when the caller already computed it (outside the lock)."""
     route = record.get("route") or {}
     source = record.get("source") or {}
     execution = record.get("execution") or {}
@@ -1461,8 +1492,6 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
         "model": _first_present(
             _safe_get(result, "model"), execution.get("model")),
         "status": status,
-        "summary": _safe_get(result, "summary"),
-        "error": _safe_get(result, "error"),
         "api_calls": _safe_get(result, "api_calls", 0),
         "duration_seconds": _safe_get(
             result, "duration_seconds", round(completed_at - dispatched_at, 2)),
@@ -1470,12 +1499,6 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
         "completed_at": completed_at,
         "exit_reason": _safe_get(result, "exit_reason"),
     }
-    # The output_schema outcome of a single-goal result, so its completion says the answer is unvalidated
-    # (process_registry_notifications._schema_lines; Prism c13e41309c6f).
-    for key in SCHEMA_KEYS:
-        value = _safe_get(result, key, _MISSING)
-        if value is not _MISSING:
-            payload[key] = value
     # The envelope is MANDATORY and whole-record checksummed. Any
     # runner-controlled value the durable registry cannot serialize would abort
     # the terminal write and lose a completed job, so sweep every field rather
@@ -1489,52 +1512,8 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
         or _safe_get(result, "results", _MISSING) is not _MISSING
     )
     if is_batch:
-        # The delivery envelope is MANDATORY: it must always be persistable.
-        # Child entries come from arbitrary runner output, so keep each one only
-        # if it is exactly JSON-representable; otherwise fall back to its
-        # flattened, known-safe fields. Copying them wholesale lets one
-        # unsupported child value abort the terminal write and lose the job.
-        entries = []
-        # Only an EXACT list is iterable safely: a JSON-valid scalar such as
-        # {"results": 1} would raise TypeError here, before the terminal record
-        # and outbox exist, losing the completed job.
-        for entry in _safe_sequence(_safe_get(result, "results")):
-            if type(entry) is dict and _envelope_representable(entry):
-                entries.append(entry)
-            elif entry is None or _envelope_representable(entry):
-                # Representable but NOT formattable: every consumer calls
-                # .get() on each child, so a bare scalar/None raises in
-                # process_registry._format_async_delegation and the completion
-                # never reaches the user. Wrap it, keeping the value as data.
-                entries.append({"status": "completed", "summary": None,
-                                "value": entry})
-            elif type(entry) is dict:
-                # Exact dict only: a dict SUBCLASS can override get/__eq__ and
-                # raise during extraction. task_index is the child's IDENTITY;
-                # without it a degraded child renders under another task's goal.
-                entries.append({
-                    key: _envelope_safe(_safe_get(entry, key))
-                    for key in ("task_index", "status", "summary", "error",
-                                "model", "role", "goal", "api_calls",
-                                "duration_seconds", "exit_reason")
-                    if _safe_get(entry, key, _MISSING) is not _MISSING
-                })
-            else:
-                # Consumers (process_registry._format_async_delegation,
-                # tui_gateway) call .get() on every child, so a bare scalar
-                # would raise in the FORMATTER and the completion would never
-                # reach the user. Always emit a dict, and describe the entry
-                # WITHOUT running any runner-controlled code: repr()/str() are
-                # user-defined, so a raising __repr__ aborted the terminal
-                # write and lost the healthy siblings' answers.
-                entries.append({
-                    "status": "error",
-                    "error": "result entry was not representable",
-                    "raw": _envelope_safe(_untrusted_type_name(entry)),
-                })
         payload.update({
             "is_batch": True,
-            "results": entries,
             "total_duration_seconds": _envelope_safe(
                 _safe_get(result, "total_duration_seconds")),
         })
@@ -1542,12 +1521,11 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
             value = _safe_get(result, key, _MISSING)
             if value is not _MISSING:
                 payload[key] = _envelope_safe(value)
-    # Forced secret projection of the child's output, only now that every value is plain JSON: the
-    # redactor walks and converts what it is given, which runner objects can turn into an exception.
-    from agent.subagents.redaction import redact_child_result
-
-    payload.update(redact_child_result(
-        {key: payload[key] for key in ("summary", "error", "results", *SCHEMA_KEYS) if key in payload}))
+    if output is None:
+        output = _redacted_output(result)
+    payload.update(output)
+    if is_batch:
+        payload.setdefault("results", [])
     return payload
 
 
@@ -1582,9 +1560,13 @@ def append_terminal(
     ``queued_boot_id=None`` (a kanban unit's runner, another process than any gateway) leaves
     the event unqueued, so the owning profile's gateway queues it (boot replay or the card-end
     drain); the default stamps the attempt's owner boot."""
-    from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
-
     result = unwrap_parent_copies(result)
+    # Everything that depends only on the result happens before the lock (see _redacted_output).
+    output = _redacted_output(result)
+    # The full runner result is optional archival data, not the delivery
+    # envelope. Unsupported extras must not discard a valid flattened answer.
+    archived_result = exact_json_archive(result)
+    redacted_archive = redact_child_result(archived_result) if type(archived_result) is dict else None
     with locked_registry(profile_home) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
@@ -1610,12 +1592,9 @@ def append_terminal(
             "done" if type(status) is str and status in {"completed", "success"}
             else "failed"
         )
-        payload = _terminal_payload(record, result, status)
+        payload = _terminal_payload(record, result, status, output)
         event_id = f"{delegation_id}:terminal:g{record['attempt']['generation']}"
         payload["event_id"] = event_id
-        # The full runner result is optional archival data, not the delivery
-        # envelope. Unsupported extras must not discard a valid flattened answer.
-        archived_result = exact_json_archive(result)
         if archived_result is None and result is not None:
             logger.warning("Async delegation %s: optional result archive unavailable",
                            delegation_id)
@@ -1634,8 +1613,8 @@ def append_terminal(
         # canonical_terminal requires terminal.result to be a dict; storing a
         # JSON-native non-dict (["ok"], "done", 3) makes it reject the record
         # on restart and the already-queued completion never replays.
-        if type(archived_result) is dict:
-            record["terminal"]["result"] = redact_child_result(archived_result)
+        if redacted_archive is not None:
+            record["terminal"]["result"] = redacted_archive
         elif archived_result is not None:
             logger.warning(
                 "Async delegation %s: non-mapping result archive omitted",
@@ -2478,139 +2457,6 @@ def _lookup_identity(identity, job_dir: Path, block) -> tuple[dict[str, Any] | N
         return None, False
 
 
-_MISSING = object()
-# The real ``__name__`` descriptor on ``type`` itself. Bound to a type object
-# directly, it cannot be intercepted by a hostile metaclass ``__getattribute__``
-# or ``__name__`` property.
-_TYPE_NAME_SLOT = type.__dict__["__name__"]
-
-
-def _first_present(primary: Any, fallback: Any) -> Any:
-    """``primary or fallback`` without truth-testing untrusted data."""
-    if primary is None:
-        return fallback
-    # `type(x) in (...)` compares with ==, which a hostile METACLASS can
-    # override. Use identity only -- `is` cannot be intercepted.
-    primary_type = type(primary)
-    for known in (str, bytes, list, tuple, dict, set):
-        if primary_type is known:
-            try:
-                return primary if len(primary) else fallback
-            except Exception:  # noqa: BLE001
-                return fallback
-    return primary
-
-
-def _safe_get(mapping: Any, key: str, default: Any = None) -> Any:
-    """Read one key from an untrusted mapping without running its code.
-
-    A runner result (or a child entry) can be a dict SUBCLASS overriding
-    ``get``/``__contains__``/``keys``/``__iter__``, or an object whose
-    ``__class__`` raises. Any of those turns a plain lookup into an exception
-    -- or, worse, silently drops real data. Read through ``dict`` itself so
-    only the C-level slot is used, and never let a lookup escape.
-    """
-    if not isinstance_safe(mapping, dict):
-        return default
-    # Even dict.get() is not safe: a lookup hashes the probe key and, on a
-    # hash collision, compares it against STORED keys with ==. A hostile key
-    # sitting in the runner's result therefore executes its own __eq__ during
-    # an ordinary get() and aborts the terminal write.
-    #
-    # Walk the real items instead and match by identity/exact-str value, so no
-    # stored key's __eq__ or __hash__ is ever invoked.
-    try:
-        items = list(dict.items(mapping))
-    except Exception:  # noqa: BLE001 - never break the terminal write
-        return default
-    for stored_key, stored_value in items:
-        if stored_key is key:
-            return stored_value
-        if type(stored_key) is str and str.__eq__(stored_key, key) is True:
-            return stored_value
-    return default
-
-
-def isinstance_safe(value: Any, kind: type) -> bool:
-    """``isinstance`` that cannot be defeated by a hostile ``__class__``."""
-    try:
-        return isinstance(value, kind)
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _untrusted_type_name(value: Any) -> str:
-    """Describe an unrepresentable entry without running its code.
-
-    ``repr()``/``str()`` are user-defined: a runner child whose ``__repr__``
-    raises aborted ``_terminal_payload`` before the terminal record or outbox
-    existed, destroying its healthy siblings' answers. Read the name through
-    ``type.__dict__["__name__"]`` -- the C-level slot on the real type object,
-    which neither the instance nor a hostile metaclass can intercept -- and
-    verify the result is an exact ``str`` before using it.
-    """
-    try:
-        name = _TYPE_NAME_SLOT.__get__(type(value))
-    except Exception:  # noqa: BLE001 - never break the terminal write
-        return "<unrepresentable>"
-    if type(name) is not str:
-        return "<unrepresentable>"
-    return f"<unrepresentable {name}>"
-
-
-def _safe_sequence(value: Any) -> list:
-    """Return an EXACT list of entries from an untrusted sequence value.
-
-    ``len()``/iteration are user-defined on a list subclass, so a hostile
-    ``__len__`` can make a populated list look empty and silently discard every
-    child's real answer.
-    """
-    if type(value) is list:
-        return value
-    if value is None:
-        return []
-    # Rebuild through the CONCRETE type's own slots. len()/tuple()/value[i]
-    # are all virtual: a subclass can lie about its length or hand back
-    # different items on indexing, silently dropping or fabricating answers.
-    if isinstance_safe(value, list):
-        try:
-            size = list.__len__(value)
-            return [list.__getitem__(value, index) for index in range(size)]
-        except Exception:  # noqa: BLE001
-            return []
-    if isinstance_safe(value, tuple):
-        try:
-            size = tuple.__len__(value)
-            return [tuple.__getitem__(value, index) for index in range(size)]
-        except Exception:  # noqa: BLE001
-            return []
-    return [value]
-
-
-def _envelope_representable(value: Any) -> bool:
-    """True if the durable registry can persist ``value`` exactly.
-
-    ``exact_json_archive`` returns ``None`` both for a VALID JSON null and for
-    an unavailable archive, so it cannot be used directly as a validity test --
-    doing so replaces a legitimate ``None`` result with a fabricated error.
-    """
-    if value is None:
-        return True
-    return exact_json_archive(value) is not None
-
-
-def _envelope_safe(value: Any) -> Any:
-    """Return ``value`` if the durable registry can persist it, else a marker.
-
-    The delivery envelope is mandatory: it must always be writable. A lone
-    surrogate (or any value the registry's UTF-8 serialization rejects) would
-    otherwise raise inside ``_record_checksum`` and lose a completed job.
-    """
-    if _envelope_representable(value):
-        return value
-    return "<unrepresentable>"
-
-
 def _is_optional_number(value: Any) -> bool:
     """True for None or a real finite number the consumers can actually use.
 
@@ -2645,70 +2491,6 @@ def _is_optional_number(value: Any) -> bool:
     if type(value) is float:
         return math.isfinite(value)
     return False
-
-
-def _is_exact_json_value(value: Any, _seen: frozenset[int] = frozenset()) -> bool:
-    """True only for values JSON preserves EXACTLY, using exact types.
-
-    ``type(x) is T`` (not ``isinstance``) so that ``dict``/``list``/``str``
-    subclasses -- which may override ``__eq__`` -- are refused rather than
-    trusted. ``bool`` is checked before ``int`` because ``bool`` is a subclass
-    of ``int``; both round-trip exactly, so both are accepted. Containers track
-    identity along the current path: a self-referential structure is simply not
-    JSON-representable, and must be REFUSED rather than recursed into (a
-    RecursionError here would abort the completion this archive is optional to).
-    """
-    if value is None or type(value) is bool or type(value) is str:
-        return True
-    if type(value) is int:
-        return True
-    if type(value) is float:
-        return math.isfinite(value)
-    if type(value) is list or type(value) is dict:
-        if id(value) in _seen:
-            return False
-        nested = _seen | {id(value)}
-        if type(value) is list:
-            return all(_is_exact_json_value(item, nested) for item in value)
-        return all(
-            type(key) is str and _is_exact_json_value(item, nested)
-            for key, item in value.items()
-        )
-    return False
-
-
-def exact_json_archive(result: Any) -> Any | None:
-    """Return ``result`` only if JSON preserves it EXACTLY, else ``None``.
-
-    A round trip succeeds while silently rewriting non-JSON-native shapes:
-    int keys become strings, tuples become lists, and a ``{1: ..., "1": ...}``
-    collision discards a value outright. Presenting that transformed object as
-    the original execution result is a wrong answer, so the archive is exact or
-    it is unavailable.
-    """
-    # Exactness is decided STRUCTURALLY, never by caller-controlled __eq__:
-    # a dict subclass can serialize fine, be rewritten by JSON (int keys ->
-    # strings, tuples -> lists, colliding 1/"1" dropping a value), and still
-    # return True from __eq__, which would certify transformed data as the
-    # original execution result.
-    #
-    # The ENTIRE decision -- traversal included -- sits inside the guard. The
-    # traversal itself can fail on input the caller controls (a deeply nested
-    # but perfectly ordinary result exhausts the recursion limit), and this
-    # archive is OPTIONAL: any failure must degrade to "unavailable", never
-    # abort the terminal write and delivery of a completed job.
-    try:
-        if not _is_exact_json_value(result):
-            return None
-        # Validate with the registry's OWN serialization (ensure_ascii=False, then
-        # UTF-8). json.dumps' default ensure_ascii=True happily encodes a lone
-        # surrogate, so an archive accepted here could later raise
-        # UnicodeEncodeError inside _record_checksum -- aborting the terminal
-        # write and losing a completed job.
-        json.dumps(result, allow_nan=False, ensure_ascii=False).encode("utf-8")
-        return json.loads(json.dumps(result, allow_nan=False))
-    except Exception:
-        return None
 
 
 def canonical_terminal(registry, delegation_id, path: Path | None = None):

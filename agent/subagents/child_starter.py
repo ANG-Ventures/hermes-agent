@@ -7,6 +7,7 @@ they run on, which of them already started, and what a call that fails after som
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import logging
@@ -15,8 +16,8 @@ from concurrent.futures import Future
 from typing import Any, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
-from agent.subagents import config
-from agent.subagents.background import _new_delegation_id
+from agent.subagents import background, config
+from agent.subagents.background import _max_async, _new_delegation_id, registered_batch
 from agent.subagents.batch import _resolve_async_session_key
 from agent.subagents.child_run import _register_child, _signal_child_stop
 from agent.subagents.dispatch_state import FailureNotices, child_state, drop_queued_child
@@ -36,7 +37,8 @@ class ChildStarter:
                  run: Callable[..., dict[str, Any]], reap: Callable[[Any, str], Any],
                  discard: Callable[[list[tuple], Any], None], owner: tuple[str, Any, Any], max_workers: int,
                  live_deleg_id: Optional[str], admission: Any, batch_owned: bool, joined_event: bool,
-                 durable: bool, detached: Callable[[], bool]) -> None:
+                 durable: bool, detached: Callable[[], bool], model: Optional[str],
+                 task_transcripts: dict[str, str], **call: Any) -> None:
         self.children, self.parent_agent, self._ui_session_id = children, parent_agent, owner[0]
         self._owner = {"owner_session_id": owner[0] or None, "owner_transport": owner[1],
                        "owner_session_record": owner[2]}
@@ -55,6 +57,13 @@ class ChildStarter:
         self.executor = DaemonThreadPoolExecutor(max_workers=max_workers)
         self.started: dict[int, Future] = {}
         self._lease: Any = None
+        # The background unit's ledger row exists before its first child starts, so startup recovery reports the batch
+        # if this process dies while later children are being built (t_47022b50). ``call``: its context, role, origin.
+        self._model, self._transcripts, self._call = model, task_transcripts, call
+        self._registration = contextlib.ExitStack()
+        self._submit: Optional[Callable[..., dict[str, Any]]] = None
+        self._stop_requested = False
+        self._goals = [t["goal"] for t in task_list]
         self._left = False
         self.notices: FailureNotices  # early failure reports, set by the caller before the first build
         self._n_tasks = len(task_list)
@@ -79,11 +88,11 @@ class ChildStarter:
             # A running sibling may have re-resolved the process-global tool names this build saved as the parent's.
             self.children[-1][2]._delegate_saved_tool_names = getattr(
                 self.children[0][2], "_delegate_saved_tool_names", None)
-        if not self._early or may_leave:
-            return
-        if not self.started and not self._admit():
+        if not self._early or may_leave or self._stop_requested:
             return
         try:
+            if not self.started and not self._admit():
+                return
             for i, task, child in self.children:
                 if i not in self.started:
                     self._start(i, task, child)
@@ -100,10 +109,67 @@ class ChildStarter:
                 logger.debug("delegate_task: receipt unwritable; not starting children early", exc_info=True)
                 return False
         if self.batch_owned:
+            key, ui_session_id = _resolve_async_session_key(self.parent_agent, self._ui_session_id)
+            if not self._register(key, ui_session_id):
+                return False
             # The approval transport a background unit gets at dispatch: these children outlive the turn.
-            key, _ = _resolve_async_session_key(self.parent_agent, self._ui_session_id)
             self._lease = notify_lease.acquire(key)
         return True
+
+    def _register(self, session_key: str, ui_session_id: str) -> bool:
+        """Record the unit. Refused (a full pool, an unwritable ledger): no early start, and the dispatch answers."""
+        model = self._model or getattr(self.children[0][2], "model", None)
+        submit = self._registration.enter_context(registered_batch(
+            [{"delegation_id": self.unit_id, "task_indexes": None, "progress_fn": None, "interrupt_fn": self._interrupt,
+              "model": model if isinstance(model, str) else None, "task_transcripts": self._transcripts}],
+            goals=self._goals, session_key=session_key, origin_ui_session_id=ui_session_id,
+            parent_session_id=getattr(self.parent_agent, "session_id", None), max_async_children=_max_async(None),
+            **self._call))
+        with background._records_lock:  # another call may hold the ID: ours carries this interrupt
+            registered = (background._records.get(self.unit_id) or {}).get("interrupt_fn") == self._interrupt
+        if not registered:
+            self._registration.close()
+            return False
+        self._submit = submit
+        return True
+
+    def _interrupt(self) -> None:
+        """A session stop reached the unit while its children were being built: stop them and start no more."""
+        self._stop_requested = True
+        for _, _, child in list(self.children):
+            _signal_child_stop(child, "Async delegation cancelled")
+            self._reap(child, "async_cancelled")
+
+    @property
+    def registration(self) -> Optional[Callable[..., dict[str, Any]]]:
+        """The hand-off of the unit registered here, for ``dispatch_async_delegation_batch``; None when it is not."""
+        return self._hand_off if self._submit is not None else None
+
+    def _hand_off(self, delegation_id: str, runner: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        assert self._submit is not None
+        handle = self._submit(delegation_id, runner)
+        if handle["status"] == "dispatched":
+            self._registration.close()
+        return handle
+
+    def complete(self, unit: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Add to the unit's record what was unknown before its children were built: its restart intent and its live
+        callbacks. The refusal when its session was stopped or closed meanwhile, or the intent was refused; None when
+        the dispatch may go on. A refused unit is withdrawn by ``stop``."""
+        if self._submit is None:
+            return None
+        with background._records_lock:
+            if self._stop_requested:
+                return {"status": "rejected", "reason": "stopped",
+                        "error": "This session was stopped while the subagents were being built."}
+            record = background._records[self.unit_id]
+            if any((field, record[field]) in background._refused_by for field in background._FENCED_FIELDS):
+                return background.SESSION_CLOSED
+            record.update({key: unit[key] for key in ("model", "interrupt_fn", "progress_fn")})
+            if unit["durable_spec"] is None:
+                return None
+            record.update(_durable_spec=unit["durable_spec"], owner_boot_id=unit["current_boot_id"] or "")
+            return background._persist_durable_intents([record])
 
     def _start(self, i: int, task: dict[str, Any], child: Any) -> None:
         child._delegate_may_leave = False
@@ -142,6 +208,7 @@ class ChildStarter:
     def stop(self) -> None:
         """The call fails after some children started: stop them. Each one's teardown runs when its run ends."""
         self.notices.mute()  # the call's own reply reports the failure
+        self._registration.close()  # so does it for the unit: withdrawn, recovery must not report it again
         if not self.started:
             return
         logger.warning("delegate_task: stopping %d child(ren) of %s started before the call failed",
