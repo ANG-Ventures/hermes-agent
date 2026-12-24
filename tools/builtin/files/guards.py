@@ -310,7 +310,9 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
         return refusal
     if (unasked := _approval.unasked_answer()) is not None:
         return None if unasked else blocked.format(why=_NO_HUMAN)
-    notify_cb = _approval._gateway_notify_cb(session_key)
+    # A webhook turn has a notifier too, but nobody there can answer: refuse below instead of waiting.
+    notify_cb = (None if _approval._unattended_platform_without_approver()
+                 else _approval._gateway_notify_cb(session_key))
 
     if notify_cb is not None:
         approval_data = {

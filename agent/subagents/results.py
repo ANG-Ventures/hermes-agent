@@ -7,7 +7,7 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
-from tools.results import spill_session_text
+from tools.results import agent_readable_spill_path, spill_session_text
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.receipts import mark_shared_workspace
 from agent.subagents.redaction import (
@@ -208,8 +208,7 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
     spill_path = _spill_summary_to_file(task_index, forced)
     if spill_path:
         # Agent-visible path: the parent's read_file runs inside the active backend (#81984, #77015).
-        from terminal_backends.credential_files import to_agent_visible_cache_path
-        spill_path = to_agent_visible_cache_path(spill_path)
+        spill_path = agent_readable_spill_path(spill_path)
     model_text = _head_tail_with_footer(str(summary), cap, spill_path)
     return parent_copy(model_text, _head_tail_with_footer(forced, cap, spill_path)), spill_path
 

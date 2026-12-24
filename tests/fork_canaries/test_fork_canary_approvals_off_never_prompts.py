@@ -554,6 +554,7 @@ CALL_SITES = {
     ("approval/gate.py", "_is_local_viewer_turn"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_presence"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_run_approval_gate"): "plugin_rule",
+    ("approval/gate.py", "_unattended_platform_without_approver"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "unasked_answer"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "check_execute_code_guard"): "script",
     ("approval/gate.py", "request_tool_approval"): "plugin_rule",
@@ -602,7 +603,6 @@ CALL_SITES = {
 # More than one use of a gate in a function that had one is a new prompt too.
 USES = {
     ("approval/gate.py", "_ask_human"): 4,
-    ("approval/gate.py", "_presence"): 2,
     ("approval/gate.py", "unasked_answer"): 2,
     ("approval/prompt.py", "_present_with_selected_transport"): 2,
     ("approval/prompt.py", "prompt_dangerous_approval"): 2,
