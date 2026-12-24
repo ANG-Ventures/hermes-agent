@@ -20,7 +20,8 @@ pytestmark = pytest.mark.platforms("linux")
 _BLOCKED = (
     "#!/bin/sh\n"
     "echo 'FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox!' >&2\n"
-    "kill -TRAP $$\n"
+    # 128 + SIGTRAP: a real fatal signal here files a crash report with the host's core handler.
+    "exit 133\n"
 )
 _ALLOWED = "#!/bin/sh\nexit 0\n"
 

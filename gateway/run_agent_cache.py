@@ -400,7 +400,7 @@ class GatewayAgentCacheMixin:
             model = pin_model_for_route(provider, primary.get("base_url", getattr(agent, "base_url", None)), model)
         return model
 
-    def _persist_active_agents(self) -> None:
+    def _persist_active_agents(self, work_count: Optional[int] = None) -> None:
         """Persist the live in-flight agent count to ``gateway_state.json`` at every turn boundary.
         Passes ONLY ``active_agents`` so the read-merge-write keeps lifecycle state (gateway_state=None
         would clobber it). Best-effort: a failed write must never disrupt a turn. The running-turn
@@ -411,7 +411,7 @@ class GatewayAgentCacheMixin:
         MainThread top frame on a live gateway, once per inbound message (2026-09-20)."""
         try:
             self._dispatch_runtime_status_write(
-                active_agents=self._active_work_count(),
+                active_agents=self._active_work_count() if work_count is None else work_count,
                 # The live running-session keys (excl. the pending sentinel): the safe-restart watcher
                 # waits on ITS session's quiescence, not on the whole fleet going idle.
                 active_agent_keys=list(self._snapshot_running_agents().keys()),
@@ -419,6 +419,22 @@ class GatewayAgentCacheMixin:
             observe_running_chats(key for key, _ in self._running_agent_items())
         except Exception:
             logger.debug("active-agent status publication failed", exc_info=True)
+
+    async def _republish_dropped_work_count(self) -> None:
+        """Publish the in-flight count when it fell below the last one written. Cron jobs, delegations,
+        compactions, API runs and deferred workers end with no turn boundary after them, so without this
+        ``gateway_state.json`` keeps their count until the next turn (25+ min on 2026-12-24). Starts are
+        left to the turn boundaries."""
+        from gateway.run_shutdown import _active_async_delegation_count
+        # Off-thread: a dispatch holds the delegation registry's lock across its durable file write. The
+        # other sources are loop-owned maps and in-memory locks, so they are read here.
+        publishes = getattr(self, "_work_count_publishes", 0)
+        delegations = await asyncio.to_thread(_active_async_delegation_count)
+        count = self._active_work_count(delegations)  # ty: ignore[missing-attribute]  # GatewayShutdownMixin
+        if publishes != getattr(self, "_work_count_publishes", 0):
+            return  # a turn published meanwhile: this read may be older than its count, the next tick compares again
+        if count < getattr(self, "_published_work_count", 0):
+            self._persist_active_agents(count)
 
     def _release_running_agent_state(
         self, session_key: str, *, run_generation: Optional[int] = None,

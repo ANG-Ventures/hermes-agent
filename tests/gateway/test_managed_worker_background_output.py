@@ -29,10 +29,12 @@ COMMAND = 'sleep 2; echo FIRST_$((40+2)); sleep 1; echo SECOND_$((6*7)); (exit 7
 
 @pytest.mark.platforms("posix")
 def test_worker_spawned_process_output_and_exit_survive_the_spawner(tmp_path):
-    home = tmp_path / 'home'
+    home, user = tmp_path / 'home', tmp_path / 'user'
     home.mkdir()
+    user.mkdir()
+    (user / '.hushlogin').touch()  # Ubuntu's bash.bashrc sudo hint on stdout, see the managed-turn test below
     env = {k: v for k, v in os.environ.items() if k not in ('HERMES_HOME', 'PYTHONPATH')}
-    env.update(HERMES_HOME=str(home), PYTHONPATH=str(ROOT))
+    env.update(HOME=str(user), HERMES_HOME=str(home), PYTHONPATH=str(ROOT))
     # The spawner marks itself a registered worker, starts the process and dies at once.
     spawner = textwrap.dedent(f'''
         import json, os
