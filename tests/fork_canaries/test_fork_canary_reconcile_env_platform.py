@@ -8,6 +8,7 @@ with no scope, ``is_connected`` raised, the raise read as "not configured", and 
 RED: in ``gateway/run_platform_reconcile.py`` ``_read_primary_platforms``, drop ``_process_env_secrets()``.
 """
 import asyncio
+import os
 
 import pytest
 
@@ -108,3 +109,32 @@ def test_removing_the_token_still_stops_the_platform(gateway):
     (home / ".env").write_text("ENVHOUSE_URL=http://127.0.0.1:9\n", encoding="utf-8")
     _edit_and_reconcile(home, runner, "watcher")
     assert platform not in runner.adapters
+
+
+@pytest.fixture
+def interpolated_gateway(gateway, monkeypatch):
+    """The gateway booted from ``ENVHOUSE_TOKEN=${ENVHOUSE_SOURCE}``: the launch published the expanded value."""
+    from gateway.run_platform_reconcile import boot_platform_baseline
+
+    home, runner, platform = gateway
+    monkeypatch.setenv("ENVHOUSE_SOURCE", "tok")
+    (home / ".env").write_text(f"{_TOKEN}=${{ENVHOUSE_SOURCE}}\nENVHOUSE_URL=http://127.0.0.1:9\n", encoding="utf-8")
+    runner._boot_platform_baseline = boot_platform_baseline(home)
+    asyncio.run(runner._note_boot_platform_signature())
+    return home, runner, platform
+
+
+def test_removing_an_interpolated_token_stops_the_platform(interpolated_gateway):
+    home, runner, platform = interpolated_gateway
+    (home / ".env").write_text("ENVHOUSE_URL=http://127.0.0.1:9\n", encoding="utf-8")
+    _edit_and_reconcile(home, runner, "watcher")
+    assert _TOKEN not in os.environ
+    assert platform not in runner.adapters
+
+
+def test_reconcile_keeps_the_expanded_value_of_an_interpolated_token(interpolated_gateway):
+    home, runner, platform = interpolated_gateway
+    adapter = runner.adapters[platform]
+    _edit_and_reconcile(home, runner, "watcher")
+    assert os.environ[_TOKEN] == "tok"
+    assert runner.adapters.get(platform) is adapter

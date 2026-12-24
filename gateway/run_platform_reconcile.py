@@ -284,7 +284,12 @@ def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -
 
 
 def _read_dotenv(home: Path) -> dict:
-    return load_env_file(home / ".env")
+    """The launch ``home``'s ``.env`` as the launch loader publishes it into ``os.environ``: ``${VAR}``
+    expanded, credentials ASCII-only. Compared with the literal line, a removed token never matched and
+    stayed, and an unchanged one was overwritten with its template."""
+    from hermes_cli.env_loader import cleaned_credential, resolve_home_dotenv
+    resolved = resolve_home_dotenv(home, include_managed=False, process_home=True)
+    return {k: cleaned_credential(k, v) for k, v in resolved.items()}
 
 
 def _credential_print(home: Path) -> str:
