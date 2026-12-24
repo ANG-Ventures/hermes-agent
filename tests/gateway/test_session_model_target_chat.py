@@ -65,7 +65,12 @@ class _Rig(_Harness):
             return f"answer {event.text}"
 
         self.adapter.set_message_handler(handler)
-        self.adapter.gateway_runner = runner  # as start() wires it: the adapter drains kept settings through it
+        self.adapter.gateway_runner = runner  # as start() wires it
+
+        async def admitted(source):  # the real answers: test_chat_refusal_* (Discord, Telegram)
+            return None
+
+        self.adapter.chat_refusal = admitted
 
     def _tool(self, key, user_id):
         from gateway.session_context import clear_session_vars, set_session_vars
@@ -107,7 +112,8 @@ async def test_target_is_pinned_its_timer_turn_uses_it_and_the_caller_is_unchang
     looper = await h.chat(_src(LOOPER))
     out = await h.ask(target=looper if by_key else f"telegram:{LOOPER}")
     assert out["status"] == "applied" and out["target"] == looper, out
-    assert out["model"] == {"requested": "gpt-5.5", "provider": "openrouter", "model": "gpt-5.5"}
+    assert out["model"] == {"requested": "gpt-5.5", "provider": "openrouter", "model": "gpt-5.5", "landed": True}
+    assert out["effort"]["landed"] is True
     assert out["now"]["model"]["model"] == "gpt-5.5" and out["now"]["effort"]["effort"] == "high"
     await _drained(h, 60.0)
     caller = h.runner._session_key_for_source(_src())
@@ -162,21 +168,24 @@ async def test_a_sender_who_could_not_type_it_there_is_refused(tmp_path, monkeyp
     looper = await h.chat(_src(LOOPER))
     assert "could not type /model" in (await h.ask(target=other_dm))["error"]            # someone else's DM
     assert "could not type /model" in (await h.ask(target=looper, user_id="u2"))["error"]  # someone else's session
-    h.runner._check_slash_access = lambda source, cmd: "admin only" if source.chat_id == LOOPER else None
-    assert "admin only" in (await h.ask(target=looper))["error"]                          # the target's own policy
-    h.runner._check_slash_access = lambda source, cmd: None
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "u2")                                    # not admitted any more
     assert "could not type /model" in (await h.ask(target=looper))["error"]
     await _drained(h, 60.0)
     h.assert_nothing_written(looper, other_dm)
 
 
-@pytest.mark.asyncio
-async def test_a_busy_target_keeps_its_turn_and_switches_at_its_next_idle_moment(tmp_path, monkeypatch):
-    h = _Rig(tmp_path, monkeypatch)
-    looper = await h.chat(_src(LOOPER))
+async def _busy(h, looper):
+    """A running turn in the target, its generation bound as the real turn start does."""
     await h.adapter.handle_message(_event("long turn", _src(LOOPER), internal=True))
     await _wait_for(lambda: h.hold is not None, "the target's running turn")
+    h.adapter._active_sessions[looper]._hermes_run_generation = 1
+
+
+@pytest.mark.asyncio
+async def test_a_busy_target_keeps_its_turn_and_switches_when_it_ends(tmp_path, monkeypatch):
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+    await _busy(h, looper)
     out = await h.ask(target=looper)
     assert out["status"] == "queued" and "mid-turn" in out["applies"], out
     assert out["now"]["queued_for_next_turn"] == ["/model gpt-5.5 --session", "/reasoning high"]
@@ -188,3 +197,131 @@ async def test_a_busy_target_keeps_its_turn_and_switches_at_its_next_idle_moment
     await h.adapter.handle_message(_event("tick", _src(LOOPER), internal=True))
     await _wait_for(lambda: h.turns[-1][0] == "tick", "the timer turn")
     assert h.turns[-1] == ("tick", "gpt-5.5", "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_effort_never_lands_without_the_model_it_was_asked_with(tmp_path, monkeypatch, busy):
+    """The switch waits for a confirmation: /reasoning must not change the old route, idle or replayed."""
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+
+    async def confirm(_event):
+        return "confirm this switch?"
+
+    h.runner._handle_model_command = confirm
+    if busy:
+        await _busy(h, looper)
+    out = await h.ask(target=looper)
+    if busy:
+        assert out["status"] == "queued", out
+        h.hold.set()
+    else:
+        assert "nothing landed" in out["error"] and "confirm this switch?" in out["error"]
+    await _wait_for(lambda: h.sent_with("Not applied: /reasoning"), "the stop line")
+    await _drained(h, 60.0)
+    state = h.runner._peek_session_state(looper)
+    assert state is None or state.conversation.reasoning_override is None
+    h.assert_nothing_written(looper)
+
+
+@pytest.mark.asyncio
+async def test_a_message_during_the_switch_waits_and_runs_on_the_new_model(tmp_path, monkeypatch):
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+    real, entered, release = h.runner._handle_model_command, asyncio.Event(), asyncio.Event()
+
+    async def slow(event):
+        entered.set()
+        await release.wait()
+        return await real(event)
+
+    h.runner._handle_model_command = slow
+    from gateway.session_ingress import executing_admission
+    seen, handle = [], h.adapter._message_handler
+
+    async def spy(event):
+        seen.append((event.text, executing_admission.get()))
+        return await handle(event)
+
+    h.adapter.set_message_handler(spy)
+    token = executing_admission.set(True)  # the caller's turn is an admission the authority is executing
+    asking = asyncio.create_task(h.ask(target=looper))
+    await asyncio.sleep(0)
+    executing_admission.reset(token)
+    await asyncio.wait_for(entered.wait(), 60)
+    await h.adapter.handle_message(_event("tick", _src(LOOPER), internal=True))
+    release.set()
+    assert (await asking)["status"] == "applied"
+    await _wait_for(lambda: any(t[0] == "tick" for t in h.turns), "the held turn")
+    assert next(t for t in h.turns if t[0] == "tick") == ("tick", "gpt-5.5", "high")
+    assert (ASK, True) in seen and ("tick", False) in seen
+    await _drained(h, 60.0)
+    assert looper not in h.adapter._active_sessions
+
+
+@pytest.mark.asyncio
+async def test_each_setting_reports_whether_it_landed(tmp_path, monkeypatch):
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+
+    async def broken(_event):
+        raise RuntimeError("no")
+
+    h.runner._handle_reasoning_command = broken
+    out = await h.ask(target=looper)
+    assert out["status"] == "partly applied" and out["model"]["landed"] is True, out
+    assert out["effort"]["landed"] is False and any("/reasoning failed" in r for r in out["replies"])
+    await _drained(h, 60.0)
+
+
+@pytest.mark.asyncio
+async def test_speed_is_not_set_from_another_chat(tmp_path, monkeypatch):
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+    out = await h.ask(text=ASK + " and ultrafast speed", target=looper, speed="ultrafast")
+    assert "speed is set in that chat" in out["error"]
+    await _drained(h, 60.0)
+    h.assert_nothing_written(looper)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["get", "set"])
+async def test_get_and_set_share_the_targets_own_admission(tmp_path, monkeypatch, action):
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+    h.runner._check_slash_access = lambda source, cmd: "admin only" if source.chat_id == LOOPER else None
+    assert "admin only" in (await h.ask(target=looper, action=action))["error"]
+    h.runner._check_slash_access = lambda source, cmd: None
+
+    async def ignored(source):
+        return "channel in DISCORD_IGNORED_CHANNELS"
+
+    h.adapter.chat_refusal = ignored
+    out = await h.ask(target=looper, action=action)
+    assert "DISCORD_IGNORED_CHANNELS" in out["error"] and "now" not in out
+    h.adapter.chat_refusal = None  # an adapter that cannot answer
+    assert "cannot be switched from another chat" in (await h.ask(target=looper, action=action))["error"]
+    await _drained(h, 60.0)
+    h.assert_nothing_written(looper)
+
+
+@pytest.mark.asyncio
+async def test_the_short_form_is_the_exact_chat_address(tmp_path, monkeypatch):
+    h = _Rig(tmp_path, monkeypatch)
+    topic = await h.chat(_src(LOOPER, thread_id="42"))
+    assert "no session for it" in (await h.ask(target="telegram:42"))["error"]        # a topic id is no chat id
+    assert "no session for it" in (await h.ask(target=f"telegram:{LOOPER}"))["error"]  # nor is the chat its topic
+    await _drained(h, 60.0)
+    h.assert_nothing_written(topic)
+    assert (await h.ask(target=topic))["status"] == "applied"
+    await _drained(h, 60.0)
+
+    def resolve(target):
+        return h.runner._agent_route_target("agent:main:discord:group:1:u1", target, platform="discord", user_id=OWNER)
+
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", OWNER)
+    thread = await h.chat(SessionSource(platform=Platform.DISCORD, chat_id="777", thread_id="777", chat_type="thread",
+                                        parent_chat_id="555", user_id=OWNER))
+    assert resolve("discord:777")[0] == thread
+    assert "no session for it" in resolve("discord:555")[2]

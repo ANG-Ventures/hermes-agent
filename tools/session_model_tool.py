@@ -364,19 +364,14 @@ def _call_on_loop(runner, fn):
 
 
 def _target_status(runner, target_key: str) -> dict:
-    """``_agent_route_status`` of another chat, its saved pin loaded and its kept mid-turn settings shown."""
+    """``_agent_route_status`` of another chat, its saved pin loaded first."""
     with contextlib.suppress(Exception):  # an unreadable pin: the status shows what is in memory
         runner._rehydrate_session_model_override(target_key)
-    status = runner._agent_route_status(target_key)
-    state = runner._peek_session_state(target_key)
-    kept = [e.text for e in state.conversation.deferred_settings] if state is not None else []
-    if kept:
-        status["queued_for_next_turn"] = status.get("queued_for_next_turn", []) + kept
-    return status
+    return runner._agent_route_status(target_key)
 
 
 def _switch_target(runner, target_key: str, source, commands: list, out: dict) -> str:
-    """Run the validated ``commands`` in another chat and report what that chat now runs."""
+    """Run the validated ``commands`` in another chat and report, per setting, what that chat now runs."""
     import asyncio
 
     async def _go():  # shielded: a slow switch finishes even when this call stops waiting for it
@@ -392,18 +387,24 @@ def _switch_target(runner, target_key: str, source, commands: list, out: dict) -
         return tool_error(f"could not switch {target_key}: {type(exc).__name__}: {exc}")
     if done.get("refused"):
         return tool_error(f"{target_key}: {done['refused']}")
-    status = _target_status(runner, target_key)
-    out["now"] = status
+    status = out["now"] = _target_status(runner, target_key)
     if done.get("queued"):
-        out["applies"] = ("that chat is mid-turn: applied when it is next idle (after messages already waiting "
-                          "there), without a restart")
+        out["applies"] = ("that chat is mid-turn: applied when that turn ends, without a restart; read it back "
+                          "then with action=get and this target")
         return json.dumps(out, ensure_ascii=False)
-    wanted = out.get("model")
-    if wanted and (status["model"]["provider"], status["model"]["model"]) != (wanted["provider"], wanted["model"]):
-        return tool_error(f"the model switch did not land in {target_key}: " + " ".join(done["replies"]))
+    landed = {}
+    if wanted := out.get("model"):
+        landed["model"] = (status["model"]["provider"], status["model"]["model"]) == (
+            wanted["provider"], wanted["model"])
+    if wanted := out.get("effort"):
+        landed["effort"] = status["effort"]["effort"] == wanted["level"]
+    if not any(landed.values()):
+        return tool_error(f"nothing landed in {target_key}: " + " ".join(done["replies"]))
+    for name, ok in landed.items():
+        out[name]["landed"] = ok
     out.update(status="applied", applies="from that chat's next turn, timer and wake turns included")
-    if status.get("queued_for_next_turn"):
-        out["status"] = "partly applied"  # a turn began there between two commands: the rest wait for its end
+    if not all(landed.values()):
+        out.update(status="partly applied", replies=done["replies"])
     return json.dumps(out, ensure_ascii=False)
 
 
@@ -429,6 +430,13 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error(refused)
         if target_key == session_key:
             target_key = None  # this chat, named explicitly
+        else:
+            try:
+                refused = _run_coro(runner, lambda: runner._agent_route_target_refusal(target_source))
+            except Exception as exc:
+                return tool_error(f"could not check access to target '{target}': {type(exc).__name__}: {exc}")
+            if refused:
+                return tool_error(f"target '{target}' refused: {refused}")
     if action == "get" and target_key:
         return json.dumps({"success": True, "target": target_key, **_target_status(runner, target_key)},
                           ensure_ascii=False)
@@ -439,6 +447,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     model, effort, speed = (model or "").strip(), (effort or "").strip(), (speed or "").strip()
     if not model and not effort and not speed:
         return tool_error("set needs a model, an effort, a speed, or any of them.")
+    if target_key and speed:
+        return tool_error("speed is set in that chat; with target, give only model and effort. Nothing changed.")
     model_result = None
     texts = _turn_texts(runner, session_key)
 
@@ -488,7 +498,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error(error)
         try:  # the route the tier will run on: the queued model's when one is, else the session's
             refused = _run_coro(runner, lambda: runner._preview_agent_speed_switch(
-                route_key, tier, model_result=model_result))
+                session_key, tier, model_result=model_result))
         except Exception as exc:
             return tool_error(f"could not check the speed tier on this route: {type(exc).__name__}: {exc}")
         if refused:
@@ -550,7 +560,8 @@ SESSION_MODEL_SCHEMA = {
                 "type": "string",
                 "description": "Another chat of this gateway to read or change instead of this one: "
                                "'<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its "
-                               "session key. Omit for this chat. Only a chat where the user could type /model.",
+                               "session key (a Telegram topic: only its session key). Omit for this chat. Only a chat "
+                               "where the user could type /model; model and effort only, not speed.",
             },
         },
         "required": ["action"],

@@ -594,3 +594,33 @@ async def test_skill_handler_known_and_unknown_produce_same_rejection(
     assert known_kwargs == unknown_kwargs
 
 
+# ---------------------------------------------------------------------------
+# chat_refusal: the same gate asked for another chat (session_model target)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_refusal_is_the_slash_gate_for_that_channel(adapter, monkeypatch):
+    import discord
+
+    thread = discord.Thread()
+    thread.id, thread.parent_id = 777, 555
+    channels = {777: thread, 888: SimpleNamespace(id=888, name="looper")}
+
+    async def fetch(_channel_id):
+        raise RuntimeError("404")
+
+    adapter._client.get_channel, adapter._client.fetch_channel = channels.get, fetch
+    adapter._allowed_user_ids = {"100200300"}
+
+    async def ask(chat_id, user_id="100200300"):
+        return await adapter.chat_refusal(SimpleNamespace(chat_id=chat_id, user_id=user_id))
+
+    assert await ask("888") is None and await ask("777") is None
+    assert "DISCORD_ALLOWED_USERS" in await ask("888", user_id="5")
+    monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "555,#looper")  # by a thread's parent, and by name
+    assert "IGNORED" in await ask("777") and "IGNORED" in await ask("888")
+    monkeypatch.delenv("DISCORD_IGNORED_CHANNELS")
+    monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", "555")
+    assert await ask("777") is None and "ALLOWED_CHANNELS" in await ask("888")
+    assert "could not be read" in await ask("999")

@@ -1,7 +1,8 @@
 """Slash-command authorization verdict for the Discord adapter: the on_message gates, side-effect free."""
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Awaitable, Callable, Optional, Tuple
 
 try:
     import discord
@@ -17,6 +18,7 @@ class DiscordSlashAuthMixin:
     _is_allowed_user: Callable[..., bool]
     _role_grants: Callable[..., bool]
     _refresh_live_gates: Callable[[], None]
+    _resolve_channel: Callable[[Any], Awaitable[Any]]
 
     # ── Slash command authorization ─────────────────────────────────────
     # ``_check_slash_authorization`` mirrors the on_message gates one-for-one. No allowlist =>
@@ -85,6 +87,18 @@ class DiscordSlashAuthMixin:
         ):
             return (False, "user not in DISCORD_ALLOWED_USERS / DISCORD_ALLOWED_ROLES")
         return (True, None)
+
+    async def chat_refusal(self, source) -> Optional[str]:
+        """Why a slash command from ``source``'s user in ``source``'s chat would be refused now, or None
+        (session_model ``target``): the slash gate itself, asked about the channel as Discord has it."""
+        try:
+            channel = await self._resolve_channel(source.chat_id)
+        except Exception as exc:  # deleted, or no longer visible to the bot
+            return f"Discord channel {source.chat_id} could not be read ({type(exc).__name__})"
+        allowed, reason = self._evaluate_slash_authorization(SimpleNamespace(  # type: ignore[arg-type]
+            channel=channel, channel_id=source.chat_id, guild=getattr(channel, "guild", None),
+            user=SimpleNamespace(id=source.user_id)))
+        return None if allowed else reason
 
     def _slash_role_grant(self, interaction: discord.Interaction) -> bool:
         """``role_authorized`` for an event built from ``interaction``, with the message path's
