@@ -109,8 +109,8 @@ def test_parallel_picker_warmup_keeps_the_placeholder_marker(cpa_lane, monkeypat
 
 def test_locked_writer_never_replaces_a_live_row_with_a_placeholder(cpa_lane):
     cpa_lane["cpa"] = {"fp": "fp", "at": time.time() - 5, "models": list(LIVE)}
-    models.update_provider_cache_entry("cpa", models.CuratedFallbackModels(SNAPSHOT))
+    models._store_cache_entry("cpa", {"fp": "fp", "at": time.time(), "models": list(SNAPSHOT), "fallback": True})
     assert cpa_lane["cpa"]["models"] == LIVE and not cpa_lane["cpa"].get("fallback")
 
-    models.update_provider_cache_entry("cpa", list(LIVE[:2]))
+    models._store_cache_entry("cpa", {"fp": "fp", "at": time.time(), "models": list(LIVE[:2])})
     assert cpa_lane["cpa"]["models"] == LIVE[:2] and not cpa_lane["cpa"].get("fallback")

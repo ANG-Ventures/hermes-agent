@@ -89,7 +89,7 @@ def _is_pdf_content_type(value: Optional[str]) -> bool:
 
 
 def _client(timeout: float):
-    from tools.url_safety import create_ssrf_safe_async_client
+    from utils.url_safety import create_ssrf_safe_async_client
 
     return create_ssrf_safe_async_client(
         timeout=timeout,
@@ -100,7 +100,7 @@ def _client(timeout: float):
 
 async def _check_hop(url: str) -> Optional[Dict[str, Any]]:
     """SSRF + website-policy gate for one redirect hop. Returns an error result or None."""
-    from tools.url_safety import async_is_safe_url
+    from utils.url_safety import async_is_safe_url
     from tools.website_policy import check_website_access
 
     if not await async_is_safe_url(url):
@@ -245,6 +245,7 @@ def _extract_pdftotext(data: bytes) -> Optional[Tuple[List[str], str]]:
         proc = subprocess.run(
             ["pdftotext", "-layout", path, "-"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             timeout=PDFTOTEXT_TIMEOUT_SECONDS,
         )
     finally:

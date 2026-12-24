@@ -20,7 +20,9 @@ from tests.gateway.test_completion_delivery import (
     _seed_json_outbox,
     isolated_registry,  # noqa: F401 — autouse fixture for real temp storage
 )
-from tools import async_delegation as ad
+from agent.subagents import background as ad
+from persistence.core.errors import StoreContention
+from persistence.sqlite.authority.delegation_mirror import SQLiteDelegationMirror
 
 KEY = "agent:main:telegram:dm:12345:678"
 
@@ -36,6 +38,7 @@ def _admitted(tmp_path, isolated_registry, *, parent="parent-sess"):
     runner = _runner(adapter)
     runner._session_db = None
     runner._classify_completion_target = AsyncMock(return_value="deliver")
+    runner._classify_completion_owner = AsyncMock(return_value=("deliver", "", ""))
     runner._gateway_started_at = 0.0
     runner._is_session_running = lambda key: False
     runner._peek_session_state = lambda key: None
@@ -296,20 +299,19 @@ def test_admitted_row_under_the_ceiling_is_kept(tmp_path, isolated_registry):
 
 def test_failed_legacy_reset_leaves_the_wake_retryable_as_admitted(tmp_path, isolated_registry, monkeypatch):
     """Prism 56af331e5986: a SQLite mirror reset that raises must not strand the JSON event as pending."""
-    import sqlite3
     runner, _adapter, _event = _admitted(tmp_path, isolated_registry)
-    real = ad._update_delivery
+    real = SQLiteDelegationMirror.reset_event_delivery
 
     def locked(*a, **k):
-        raise sqlite3.OperationalError("database is locked")
+        raise StoreContention("database is locked")
 
-    monkeypatch.setattr(ad, "_update_delivery", locked)
+    monkeypatch.setattr(SQLiteDelegationMirror, "reset_event_delivery", locked)
     later = time.time() + 600
     _run(runner, later)
     assert _run(runner, later + 60) == 0
     assert _json_outbox_states(tmp_path) == ["admitted"]
     assert isolated_registry.completion_queue.empty()
-    monkeypatch.setattr(ad, "_update_delivery", real)
+    monkeypatch.setattr(SQLiteDelegationMirror, "reset_event_delivery", real)
     _run(runner, later + 120)
     assert _run(runner, later + 180) == 1
     assert _json_outbox_states(tmp_path) == ["pending"]
@@ -340,6 +342,7 @@ def test_crash_between_mirror_reset_and_json_reopen_still_delivers_exactly_once(
     runner = _runner(adapter)
     runner._session_db = None
     runner._classify_completion_target = AsyncMock(return_value="deliver")
+    runner._classify_completion_owner = AsyncMock(return_value=("deliver", "", ""))
     runner._gateway_started_at = 0.0
     runner._is_session_running = lambda key: False
     runner._peek_session_state = lambda key: None
@@ -351,7 +354,7 @@ def test_crash_between_mirror_reset_and_json_reopen_still_delivers_exactly_once(
 
     # Crash after whichever of the two writes comes first, before the second one runs.
     writes = []
-    real_write, real_update = store._write, ad._update_delivery
+    real_write, real_update = store._write, SQLiteDelegationMirror.reset_event_delivery
 
     def crash_on_second(kind, real):
         def wrapped(*a, **k):
@@ -363,12 +366,12 @@ def test_crash_between_mirror_reset_and_json_reopen_still_delivers_exactly_once(
         return wrapped
 
     monkeypatch.setattr(store, "_write", crash_on_second("json", real_write))
-    monkeypatch.setattr(ad, "_update_delivery", crash_on_second("mirror", real_update))
+    monkeypatch.setattr(SQLiteDelegationMirror, "reset_event_delivery", crash_on_second("mirror", real_update))
     with pytest.raises(_Crash):
         ad.reopen_admitted_event(event["event_id"], tmp_path, reason="admitted_not_in_transcript")
     assert len(writes) == 1
     monkeypatch.setattr(store, "_write", real_write)
-    monkeypatch.setattr(ad, "_update_delivery", real_update)
+    monkeypatch.setattr(SQLiteDelegationMirror, "reset_event_delivery", real_update)
 
     # Restart: fresh in-memory dedupe, then both boot replays.
     runner._completion_deliveries_delivered.clear()
@@ -399,7 +402,7 @@ def _batch_wake_event(event_id):
 
 
 def test_rendered_BATCH_wake_is_confirmed(tmp_path):
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     from hermes_state import SessionDB
     evt = _batch_wake_event("deleg_x:terminal:g1")
     text = _format_async_delegation(evt)
@@ -412,7 +415,7 @@ def test_rendered_BATCH_wake_is_confirmed(tmp_path):
 
 
 def test_parked_batch_wake_is_seen():
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     evt = _batch_wake_event("deleg_x:terminal:g1")
     ev = SimpleNamespace(text=_format_async_delegation(evt))
     runner = SimpleNamespace(
@@ -426,7 +429,7 @@ def test_parked_batch_wake_is_seen():
 def test_consumed_batch_wake_is_delivered_with_zero_reinjects(tmp_path, isolated_registry):
     """Sweep level: an admitted batch wake whose rendered text is in the transcript is confirmed, never
     re-injected, across two sweeps (the second sweep is where a miss would re-queue it)."""
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     runner, _adapter, event = _admitted(tmp_path, isolated_registry)
     rendered = _format_async_delegation(dict(_batch_wake_event(event["event_id"]),
                                              delegation_id=event["delegation_id"]))

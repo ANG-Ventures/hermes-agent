@@ -213,7 +213,7 @@ def _run_turn(raise_on_primary):
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -249,6 +249,7 @@ def _run_turn(raise_on_primary):
         patch.object(agent, "_cleanup_task_resources"),
         patch("run_agent.OpenAI", return_value=MagicMock()),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
         patch("agent.retry_utils.jittered_backoff", return_value=0.05),
         patch("agent.auxiliary_client.resolve_provider_client", side_effect=_resolve),
         patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),

@@ -268,6 +268,7 @@ def _run_child(script, args, in_fd, out_fd, err_fd, code=None):
     """In the forked child: become ``python <script> <args>``; never returns."""
     status = 1
     try:
+        # detached-spawn: ok — awaited hook; its own timeout kills the whole group
         os.setpgid(0, 0)
         os.dup2(in_fd, 0)
         os.dup2(out_fd, 1)

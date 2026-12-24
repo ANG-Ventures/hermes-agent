@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Dict, Any, Optional, Union
 from pathlib import Path
-from agent.redact import redact_cdp_url
+from agent.redaction.cdp_path import redact_cdp_url
 from hermes_constants import get_hermes_home, hermes_home_key
 from utils import env_int
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
@@ -50,7 +50,7 @@ def _build_browser_env() -> dict:
     profile's secret scope, never ``os.environ``: under multiplex that holds the LAUNCH profile's
     Browserbase/Firecrawl keys, and a served profile's browser must run on its own (or none)."""
     from agent.secret_scope import current_secret_scope, get_secret, serves_routed_profile
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
 
     from agent.proxy_bypass import add_loopback_no_proxy
 
@@ -69,8 +69,12 @@ def _build_browser_env() -> dict:
     # Headed Chromium opens on this profile's Bot Desktop when one is running (human can take it over). Pure: this
     # builder also serves the npx cache warmer, the Chromium auto-installer and the Lightpanda engine, none of which
     # may bring a screen up — the auto-start hook lives at the headed Chromium spawn sites (browser_tool_session).
-    from tools.bot_desktop.runtime import desktop_env as _bot_desktop_env
-    env = add_loopback_no_proxy(_bot_desktop_env(env))
+    from bots.desktop.runtime import desktop_env as _bot_desktop_env, published_env as _published_screen_env
+    env = _bot_desktop_env(env)
+    if _published_screen_env():
+        from browser.desktop_profile import env_for_agent
+        env_for_agent(env)  # same binary + user-data-dir as the dock's Browser icon
+    env = add_loopback_no_proxy(env)
     # Chrome puts its SingletonSocket under $TMPDIR; a deep scratch dir overflows the AF_UNIX
     # path cap and Chrome dies at startup ("Socket path too long"), so browsers get the short root.
     env["TMPDIR"] = _socket_safe_tmpdir()
@@ -83,7 +87,7 @@ except Exception:
     check_website_access = lambda url: None  # noqa: E731 — fail-open if policy module unavailable
 
 try:
-    from tools.url_safety import (
+    from utils.url_safety import (
         _is_declared_fake_ip,
         is_safe_url as _is_safe_url,
         is_always_blocked_url as _is_always_blocked_url,
@@ -265,6 +269,9 @@ from tools import browser_tool_lightpanda_fallback as _lp
 # Single shared real-profile copy-browser session: concurrent tasks reuse it
 # instead of each launching a rival Chromium on the same copied user-data-dir.
 _REAL_PROFILE_SESSION = "hermes-real-profile"
+# Keep lock contention well inside the agent's 420-second outer tool deadline.
+# The holder may be an abandoned daemon worker that Python cannot terminate.
+_REAL_PROFILE_CDP_LOCK_TIMEOUT_S = 30.0
 _real_profile_cdp_lock = threading.Lock()
 _real_profile_cdp_cache: dict = {}
 _real_profile_chrome_procs: list = []  # Popen handles of directly-launched real browsers
@@ -494,7 +501,7 @@ BROWSER_TOOL_SCHEMAS = [
     },
     {
         "name": "browser_lease_release",
-        "description": "Kanban workers only: release the browser identity lease this run took with browser_navigate(lease_identity=...). Releases this run's own lease and nothing else; the lease is also released when the run exits. Returns the lease id and the release answer, with one of three outcomes: released (released true); not sent, because the lease client had already exited (released null, success false); or attempted, outcome unknown, because no answer was read (released null, outcome \"unknown\", success true: do not read it as released). For the last two check egress-status --lease <id>, do not retry; the lease also ends at its expiry once this run's client is gone. Browser calls after it fail closed until browser_navigate leases again.",
+        "description": "Kanban workers only: release this run's browser identity lease. It is the one browser_navigate(lease_identity=...) took. Releases this run's own lease and nothing else; the lease is also released when the run exits. Returns the lease id and the release answer, with one of three outcomes: released (released true); not sent, because the lease client had already exited (released null, success false); or attempted, outcome unknown, because no answer was read (released null, outcome \"unknown\", success true: do not read it as released). For the last two check egress-status --lease <id>, do not retry; the lease also ends at its expiry once this run's client is gone. Browser calls after it fail closed until browser_navigate leases again.",
         "parameters": {"type": "object", "properties": {}, "required": []}
     },
     {
@@ -849,7 +856,7 @@ def browser_snapshot(
     # Merge supervisor state (pending dialogs + frame tree) when a CDP supervisor is
     # attached. See website/docs/developer-guide/browser-supervisor.md.
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         _supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
         if _supervisor is not None:
             _sv_snap = _supervisor.snapshot()
@@ -906,6 +913,30 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
     return _guarded_action(task_id, "click", "click", [ref], {"clicked": ref}, f"Failed to click {ref}")
 
 
+def redact_browser_typed_text_for_display(value: Any, typed_text: Any) -> Any:
+    """Replace every occurrence of a secret-looking browser_type value with its redacted form.
+
+    Backends echo the attempted input in error strings/metadata, so it is swapped before
+    reaching logs, callbacks, the model, or chat history. Forced regardless of
+    ``security.redact_secrets``: a leaked typed credential is a security boundary.
+    """
+    from agent.redact import redact_sensitive_text
+
+    needle = "" if typed_text is None else str(typed_text)
+    redacted = redact_sensitive_text(needle, force=True) if needle else needle
+    if redacted == needle:
+        return value
+    if isinstance(value, str):
+        return value.replace(needle, redacted)
+    if isinstance(value, dict):
+        return {key: redact_browser_typed_text_for_display(item, typed_text) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_browser_typed_text_for_display(item, typed_text) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_browser_typed_text_for_display(item, typed_text) for item in value)
+    return value
+
+
 def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
     """Type ``text`` into the element ``ref`` (fill: clears, then types)."""
     if _is_camofox_mode():
@@ -916,7 +947,7 @@ def browser_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
         return blocked
     ref = _at_ref(ref)
     result = _session._run_browser_command(effective_task_id, "fill", [ref, text])
-    from agent.display import redact_browser_typed_text_for_display, redact_tool_args_for_display
+    from agent.display import redact_tool_args_for_display
     # Typed text goes through the secret-pattern redactor so API keys / tokens don't
     # leak into tool progress or chat history (the raw value already went to the browser).
     display_text = (redact_tool_args_for_display("browser_type", {"text": text}) or {})["text"]
@@ -1059,7 +1090,7 @@ def _eval_supervisor_fast_path(effective_task_id: str, expression: str) -> Optio
     JS-side exception — NOT retried via subprocess, that would just reproduce it slower);
     None to fall through to the subprocess path."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
         if supervisor is None:
             return None
@@ -1322,14 +1353,13 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
 # Registry
 # ---------------------------------------------------------------------------
 from tools.registry import registry, tool_error
-from tools.browser_extension_router import extension_controller_available, routed_browser_handler
 
 _BROWSER_SCHEMA_MAP = {s["name"]: s for s in BROWSER_TOOL_SCHEMAS}
 
 
 def check_browser_routed_requirements(action: str = "browser_snapshot") -> bool:
-    """Availability gate for tools that can use either browser backend."""
-    return _install.check_browser_requirements() or extension_controller_available(action)
+    """Availability gate of the ``browser_*`` tools that need no vision backend."""
+    return _install.check_browser_requirements()
 
 
 def _connect_lease(identity: Any, klass: Any = None) -> Optional[str]:
@@ -1402,8 +1432,8 @@ def check_browser_lease_release_requirements() -> bool:
 
 
 # (tool name, emoji, availability gate, schema-arg defaults[, extra kw names]); the tool
-# function is the module global of the same name. Routed-through-extension tools (gate None)
-# use the per-action gate; get_images/console/vision keep the plain requirement checks.
+# function is the module global of the same name. Gate None binds the per-action
+# ``check_browser_<x>_requirements`` name; get_images/console/vision keep the plain requirement checks.
 _BROWSER_TOOL_TABLE = (
     ("browser_navigate", "🌐", None, {"url": ""}),
     ("browser_snapshot", "📸", None, {"full": False}, ("user_task",)),
@@ -1428,10 +1458,7 @@ def _routed_check_fn(name: str):
 
 def _routed_handler(name: str, fallback):
     def handler(args, **kw):
-        return record_browser_call(lambda legacy: routed_browser_handler(
-            name, args, fallback=lambda: legacy(lambda: fallback(args, kw)),
-            task_id=kw.get("task_id"), session_id=kw.get("session_id"),
-        ), _cloud.browser_backend_name)
+        return record_browser_call(lambda: fallback(args, kw), _cloud.browser_backend_name)
     return handler
 
 

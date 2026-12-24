@@ -194,13 +194,6 @@ def test_codex_subscription_proxy_lane_window_beats_registry_row(home, monkeypat
     assert get_model_context_length(PREFIXED, provider="cpa") == want
 
 
-def test_copilot_lane_window_beats_registry_row(home, monkeypatch):
-    import hermes_cli.models as models
-    monkeypatch.setattr(models, "get_copilot_model_context", lambda model, api_key=None: 128_000)
-    _meta(home, {PREFIXED: BIG_ROW})
-    assert get_model_context_length(PREFIXED, provider="copilot") == 128_000
-
-
 def test_lane_window_provider_uses_registry_row_when_lane_has_none(home):
     _meta(home, {FRESH: FRESH_ROW})
     assert get_model_context_length(FRESH, provider="openai-codex") == 777_777

@@ -7,7 +7,9 @@ from agent.message_metadata import ROUTE_NOTE_PREFIX
 from agent.route_identity import ROUTE_NOTE_DISPLAY_KIND
 from agent.turn_context import _relabel_replay_row
 from gateway.run import _build_gateway_agent_history
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.fixtures.storage_read import conversation
 
 NOTE = "[Route note: fell back to fable-5-1 (provider overloaded).]"
 
@@ -15,9 +17,9 @@ NOTE = "[Route note: fell back to fable-5-1 (provider overloaded).]"
 @pytest.mark.parametrize("timestamps", [False, True])
 @pytest.mark.parametrize("standalone", [False, True])
 def test_route_note_db_gateway_wire_roundtrip(tmp_path, timestamps, standalone):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session("route-replay", source="test", model="test")
+        seed_session(db, "route-replay", "test", model="test")
         row = {"role": "user", "content": NOTE if standalone else "question",
                "timestamp": 1793541545.0}
         if standalone:
@@ -32,8 +34,8 @@ def test_route_note_db_gateway_wire_roundtrip(tmp_path, timestamps, standalone):
             row["api_content"] = NOTE + "\n\n" + render_user_content_with_timestamp(
                 "question", row["timestamp"], tz=get_timezone())
         sent = row.get("api_content", row["content"])
-        db.append_message("route-replay", **row)
-        restored = db.get_messages_as_conversation("route-replay", include_timestamp=True)
+        seed_messages(db, "route-replay", row)
+        restored = conversation(db, "route-replay")
         replay, _ = _build_gateway_agent_history(restored, inject_timestamps=timestamps)
         wire = deepcopy(replay[0])
         wire["content"] = wire.pop("api_content", wire["content"])

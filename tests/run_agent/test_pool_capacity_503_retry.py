@@ -146,7 +146,7 @@ def _make_agent(statuses: list[tuple[str, str]]) -> AIAgent:
         }
     ]
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -271,6 +271,7 @@ def _run(agent, outcomes, sleeps: list[float], call_seconds: float = 0.0):
         # agent.turn_recovery (interruptible_backoff_sleep + the capacity budget's
         # monotonic reads); patch the clock where it is read.
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
     ):
         result = agent.run_conversation("hello")
     return result, activate, call
@@ -440,7 +441,7 @@ def test_config_knobs_are_read_from_the_agent_section():
     land on the agent; garbage falls back to the defaults; negatives clamp."""
     def _build(agent_section):
         with (
-            patch("model_tools.get_tool_definitions", return_value=[]),
+            patch("tools.schemas.get_tool_definitions", return_value=[]),
             patch("run_agent.check_toolset_requirements", return_value={}),
             patch("run_agent.OpenAI", return_value=MagicMock()),
             patch("hermes_cli.config.load_config_readonly", return_value={"agent": agent_section}),

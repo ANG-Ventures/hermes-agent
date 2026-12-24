@@ -19,7 +19,7 @@ import pytest
 
 from tools import delegate_detached as dd
 from tools import macos_spawn
-from tools import process_registry as pr
+from gateway import systemd_scope as pr
 
 # conftest's autouse guard replaces spawn_child (a real one would boot an agent). These tests spawn
 # a probe argv, not the agent worker, so they call the function captured at import.

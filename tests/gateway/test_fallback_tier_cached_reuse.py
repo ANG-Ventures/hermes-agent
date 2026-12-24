@@ -11,7 +11,6 @@ the wire body is read from a real OpenAI client over an ``httpx.MockTransport``.
 from __future__ import annotations
 
 import json
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +18,7 @@ import httpx
 import openai
 import pytest
 
+import hermes_time
 import providers
 from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_runner import TurnRunner
@@ -56,8 +56,8 @@ def _agent(rung_tier):
     if rung_tier is not None:
         rungs[0]["service_tier"] = rung_tier
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
     ):
@@ -108,7 +108,7 @@ def _wire_body(agent) -> dict:
 
 
 def _cool_down(agent, on: bool):
-    agent._rate_limited_until = time.monotonic() + 600 if on else 0
+    agent._rate_limited_until = hermes_time.deadline_clock() + 600 if on else 0
 
 
 def test_priority_rung_keeps_priority_on_cached_followups_then_primary_resumes_ultrafast():

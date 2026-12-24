@@ -5,16 +5,22 @@ it. The 2026-10-03 parity sync took upstream's ``gateway/run.py`` and dropped th
 its tests stayed green because they call it directly. On 2026-12-21 the unprotected gateway refused
 every automatic kanban claim on one board for 5 h 50 min. These tests drive the real ``start_gateway``.
 
-RED: in ``gateway/run.py::start_gateway`` delete the ``run_boot_preload`` try block (what upstream's
+RED: in ``gateway/run_bootstrap.py::start_gateway`` delete the ``run_boot_preload`` try block (what upstream's
 copy of the file looks like), or move it below ``_discover_gateway_mcp_tools``.
+
+Turns wait for the preload (t_3d23aaf7): ``hold_turns()`` before ``initialize_gateway_runtime``, ``release_turns()``
+after the preload and in the ``finally``. RED: delete ``hold_turns()``, move ``release_turns()`` above the preload or
+below MCP discovery, or delete the one in the ``finally``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 import threading
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -54,6 +60,11 @@ def boot(monkeypatch, tmp_path):
     monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
     monkeypatch.setattr("hermes_logging._add_rotating_handler", lambda *a, **k: None)
     monkeypatch.setattr(gateway_run, "GatewayRunner", _Runner)
+    # The stub runner has no store, so the profile authorities (upstream v0.23.0) are not built here.
+    monkeypatch.setattr("gateway.run_runtime.initialize_gateway_runtime", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.run_runtime_listener.start_gateway_runtime_api", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.run_bootstrap._start_gateway_start_control_socket",
+                        AsyncMock(return_value=SimpleNamespace(stop=AsyncMock(), cleanup_files=lambda: None)))
     monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", _mcp)
     monkeypatch.setattr(boot_preload, "preload_first_party_modules", lambda: events.append(
         # On the main thread tui_gateway.entry would replace the gateway's signal handlers.
@@ -127,3 +138,65 @@ async def test_a_checkout_that_moves_during_boot_is_one_error_line_naming_both_c
     assert boot == ["preload", "mcp", "runner.start"]
     (line,) = _errors(caplog)
     assert BOOT in line and MOVED in line
+
+
+@pytest.fixture
+def recovered_turn(boot, monkeypatch):
+    """The session authority schedules a recovered turn while it is built; ``boot`` records when that turn starts."""
+    started, state = threading.Event(), SimpleNamespace(error=None, task=None)
+
+    async def _turn():
+        await boot_preload.wait_for_turns()
+        started.set()
+        boot.append("turn")
+
+    async def _let_a_free_turn_start():
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    async def _initialize(_runner):
+        state.task = asyncio.create_task(_turn())
+        await _let_a_free_turn_start()
+        boot.append("runtime")
+        if state.error:
+            raise state.error
+
+    def _preload():
+        started.wait(0.3)  # only a turn that is not held starts in here
+        boot.append("preload")
+
+    async def _mcp(_config):
+        await _let_a_free_turn_start()
+        boot.append("mcp")
+
+    monkeypatch.setattr("gateway.run_runtime.initialize_gateway_runtime", _initialize)
+    monkeypatch.setattr(boot_preload, "preload_first_party_modules", _preload)
+    monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", _mcp)
+    yield state
+    boot_preload.release_turns()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_recovered_at_boot_starts_after_the_preload_and_before_mcp_discovery(boot, recovered_turn):
+    assert await gateway_run.start_gateway() is True
+    assert boot == ["runtime", "preload", "turn", "mcp", "runner.start"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["raises", "off"])
+async def test_held_turns_start_when_the_preload_raises_or_is_off(boot, recovered_turn, monkeypatch, how):
+    if how == "off":
+        monkeypatch.setenv(boot_preload.PRELOAD_ENV, "0")
+    else:
+        monkeypatch.setattr(boot_preload, "preload_first_party_modules", lambda: 1 / 0)
+    assert await gateway_run.start_gateway() is True
+    assert boot == ["runtime", "turn", "mcp", "runner.start"]
+
+
+@pytest.mark.asyncio
+async def test_held_turns_are_let_go_when_the_runtime_does_not_initialize(boot, recovered_turn):
+    recovered_turn.error = RuntimeError("no authority")
+    with pytest.raises(RuntimeError, match="no authority"):
+        await gateway_run.start_gateway()
+    await asyncio.wait_for(recovered_turn.task, 5)
+    assert boot == ["runtime", "turn"]

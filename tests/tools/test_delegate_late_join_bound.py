@@ -35,7 +35,7 @@ _SCHEMA = {
 
 def _join_in_thread(entry, timeout):
     """Run the join off-thread; return (late entry or None, monotonic time it returned)."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     out = {}
 
@@ -50,16 +50,16 @@ def _join_in_thread(entry, timeout):
 
 
 def _handle(entry):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     with delegate_tool._late_results_lock:
         return delegate_tool._late_handles[entry["late_result_id"]]
 
 
 def test_child_raising_systemexit_after_its_budget_is_published(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     # Wall far past the test's work: only the join bound is under test here.
     monkeypatch.setattr(delegate_tool, "_get_child_max_wall_seconds", lambda _t: 60.0)
     monkeypatch.setattr(delegate_tool, "_LATE_JOIN_MARGIN_SECONDS", 1.0)
@@ -88,7 +88,7 @@ def test_child_raising_systemexit_after_its_budget_is_published(fleet_home, monk
 
 
 def test_join_returns_an_unpublished_note_at_the_bound(fleet_home):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     handle = delegate_tool._LateCompletion("late-sa-never-0001", absorbed=True)
     handle.join_deadline = time.monotonic() + 0.5  # never set done: a thread that died silently
@@ -114,7 +114,7 @@ def test_join_returns_an_unpublished_note_at_the_bound(fleet_home):
 
 def test_join_deadline_past_timeout_max_waits_in_chunks(fleet_home):
     """A huge join_deadline must not raise OverflowError out of Event.wait (Prism 6e129f6f63b4)."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     handle = delegate_tool._LateCompletion("late-sa-huge-0001", absorbed=True)
     handle.join_deadline = time.monotonic() + threading.TIMEOUT_MAX * 10
@@ -147,18 +147,18 @@ def test_join_deadline_past_timeout_max_waits_in_chunks(fleet_home):
 
 @pytest.mark.parametrize("val", ["inf", "nan", float("inf"), "1e400"])
 def test_non_finite_child_max_wall_seconds_uses_the_default(monkeypatch, val):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {"child_max_wall_seconds": val})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"child_max_wall_seconds": val})
     default = max(60.0, delegate_tool._CHILD_TIMEOUT_FLOOR_S) * delegate_tool.DEFAULT_CHILD_MAX_WALL_MULTIPLIER
     assert delegate_tool._get_child_max_wall_seconds(60.0) == default
 
 
 def test_systemexit_in_the_correction_turn_tears_the_child_down(fleet_home, monkeypatch):
     """Prism 7973505ed1fa: the fallback must release the lease and close through the door."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     monkeypatch.setattr(delegate_tool, "_get_child_max_wall_seconds", lambda _t: 60.0)
     release = threading.Event()
     closed = threading.Event()
@@ -197,9 +197,9 @@ def test_systemexit_in_the_correction_turn_tears_the_child_down(fleet_home, monk
 
 def test_systemexit_in_the_correction_turn_keeps_the_accepted_steer(fleet_home, monkeypatch):
     """Prism 2138d65fa1cf: a steer accepted before the fallback is reported as missed_steer."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     monkeypatch.setattr(delegate_tool, "_get_child_max_wall_seconds", lambda _t: 60.0)
     release = threading.Event()
     in_correction = threading.Event()

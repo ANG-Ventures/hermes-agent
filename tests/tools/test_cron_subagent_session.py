@@ -24,8 +24,8 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 import gateway.session_context as sc
-import tools.approval as approval_module
-import tools.delegate_tool as delegate_tool
+import approval.gate as approval_module
+import agent.subagents.spawn as delegate_tool
 
 
 @pytest.fixture(autouse=True)

@@ -73,10 +73,10 @@ class GatewayBoot:
     def replies(self):
         return [text for _chat, text in self.adapter.sent]
 
-    async def deliver(self, text, *, message_id, update_id=None):
+    async def deliver(self, text, *, message_id, update_id=None, timeout=8):
         """One inbound message through the adapter, until its session task is done."""
         await self.adapter.handle_message(MessageEvent(
             text=text, message_type=MessageType.TEXT, message_id=message_id, platform_update_id=update_id,
             source=SessionSource(platform=Platform.TELEGRAM, chat_id=CHAT, chat_type="dm", user_id="u1")))
         while pending := [t for t in self.adapter._session_tasks.values() if not t.done()]:
-            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 8)
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout)

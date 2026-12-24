@@ -4,23 +4,39 @@ name: JS Tests
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       # desktop-ci: skipped on the fork by default (Ace 2026-10-03); flip CI_DESKTOP_JOBS=on to run; revisit at the next parity sync or when the desktop app is in use
       desktop:
         description: Run the apps/desktop checks (UI test shards + desktop check units). A caller that passes nothing gets them.
         type: boolean
         required: false
         default: true
+      base_sha:
+        description: Pre-push base SHA for diff-scoped lint checks on multi-commit pushes. Empty keeps HEAD^1.
+        type: string
+        default: ''
 
 jobs:
   check:
-    name: JS & TS checks
-    # One 32-core job replaces a 14-leg matrix. The matrix spread about 612s
-    # of check payload over 4-core runners. It paid about 371s of repeated
-    # setup to do it: 14 checkouts, 14 node installs, 14 node_modules
-    # restores.
+    name: JS & TS checks (${{ matrix.shard }}/${{ strategy.job-total }})
+    # Sharded by run-workspace-checks.mjs --shard: it splits the desktop UI suite with
+    # vitest --shard and places every other check in one shard, balanced by measured
+    # cost. A shard repeats the setup outside the check step (40-50s).
     #
-    # One larger runner installs one time. vitest, tsc and eslint each size
-    # their own worker pool from the core count.
+    # fail-fast is off: a failing shard must not cancel the other, or the run
+    # loses the full failure list. Branch protection requires only the
+    # aggregate check in ci.yaml, which sees one result for the whole matrix.
+    #
+    # fork: three shards while the desktop jobs are on (the UI suite alone was 656 s
+    # on the 4-vCPU runner, merge_group run 36217656078); one when they are off,
+    # because what is left fits one runner.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.desktop && '[1, 2, 3]' || '[1]') }}
     #
     # fork 2026-09-16: NOT routed through CI_RUNNER_LABELS. Pinned after the
     # `apps/desktop :: check:test:ui` leg died twice on merge_group refs with no
@@ -61,6 +77,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          # Parent commit (HEAD^1) lets diff-scoped oxlint warning checks compare PR/push diffs.
+          fetch-depth: 2
       - name: Set up the locked JS build toolchain
         id: node
         uses: ./.github/actions/setup-pm
@@ -74,43 +94,75 @@ jobs:
 
       - name: Install zsh and a virtual display for Electron
         if: runner.os == 'Linux'
+        # Refresh the package index first, like every other apt step here: a
+        # runner image without a populated list can't resolve zsh/libnotify4.
         run: |
+          sudo apt-get update -qq
           sudo apt-get install -y zsh xvfb \
             libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
             xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
 
-      # setup-pm caches npm downloads, not the installed workspace tree.
-      # The job then extracts the full workspace node_modules
-      # again and runs the postinstalls again, which includes the Electron
-      # binary fetch. This caches the installed tree itself, keyed on the
-      # lockfile, and skips ``npm ci`` on an exact hit. There are no
+      # setup-pm caches pnpm's store, not the installed workspace tree.
+      # The job then links the full workspace node_modules
+      # again and runs the native postinstalls again. Electron's binary is
+      # prepared explicitly below. This caches the installed tree itself, keyed on the
+      # lockfile, and skips ``pnpm install`` on an exact hit. There are no
       # restore-keys: a partial hit leaves a stale tree, so anything other
       # than an exact lockfile match reinstalls from the start.
       #
-      # This install runs WITH scripts, so the tree holds the postinstall
-      # artifacts. The postinstall of electron unpacks its binary into
-      # node_modules/electron/dist, which is inside the cached tree.
+      # This install runs WITH scripts, so the tree holds native lifecycle
+      # artifacts and the explicitly prepared Electron dist, both inside the cached tree.
       #
       # The ~/.cache/electron download cache stays out of the key on purpose.
-      # ``npm ci`` is skipped on a hit, so nothing reads that cache. It only
+      # ``pnpm install`` is skipped on a hit, so nothing reads that cache. It only
       # makes the archive larger.
+      #
+      # Restore here, save right after the install below: a pull request only
+      # restores (its tree would land in its own scope, where nothing but that
+      # PR reads it), and the saved tree is the install's, before any check
+      # writes into it.
       - name: Restore node_modules
         id: node-modules-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
+          path: &node-modules-trees |
             node_modules
             apps/*/node_modules
             ui-tui/node_modules
             ui-tui/packages/*/node_modules
             tests-js/node_modules
             web/node_modules
-          key: node-modules-scripts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-npm${{ steps.node.outputs.npm-version }}-${{ hashFiles('package-lock.json') }}
+          key: node-modules-scripts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-pnpm${{ steps.node.outputs.pnpm-version }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml') }}
 
+      # Vitest records each file's duration and result under
+      # node_modules/.vite/vitest and orders the next run from it, longest first.
+      # A tree saved after the checks would replay that one run's order on every
+      # hit until the next lockfile change: the slowest jsdom suites all start
+      # cold together and starve the rest past their 15s timeout. The save below
+      # runs before the checks; this drops history from trees saved earlier.
+      - name: Drop vitest run history from the restored tree
+        run: rm -rf node_modules/.vite/vitest apps/*/node_modules/.vite/vitest ui-tui/node_modules/.vite/vitest ui-tui/packages/*/node_modules/.vite/vitest tests-js/node_modules/.vite/vitest web/node_modules/.vite/vitest
+
+      # No --trust-lockfile: this install is the gate that checks every locked
+      # version against pnpm-workspace.yaml's release-age policy.
       - uses: ./.github/actions/retry
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         with:
-          command: npm ci
+          command: just js-install
+
+      # The cached tree is keyed on the lockfile alone, so an exact hit proves
+      # nothing about the manifests. This checks the lockfile still matches
+      # every package.json and passes the release-age policy, without
+      # touching node_modules.
+      - name: Check the lockfile against the manifests and policy
+        if: steps.node-modules-cache.outputs.cache-hit == 'true'
+        run: pnpm install --frozen-lockfile --lockfile-only
+
+      # tests-js/pnpm-workspace-policy.test.mjs reads pnpm-workspace.yaml after the install above; an
+      # install that rewrites it (an exclude prune, say) would hide what was committed, and the
+      # clean-checkout step at the end only warns.
+      - name: Check the install kept pnpm-workspace.yaml as committed
+        run: git diff --exit-code -- pnpm-workspace.yaml
 
       # A tsc on a solution-style tsconfig ("files": [] plus references) with
       # -p and no -b checks no file and exits 0. web's typecheck did that and
@@ -119,10 +171,82 @@ jobs:
       - name: Every typecheck command checks at least one file
         run: node .github/scripts/check-typecheck-files.mjs
 
+      - name: Prepare locked Electron runtime before parallel checks
+        if: inputs.desktop  # fork: only the apps/desktop units launch it (CI_DESKTOP_JOBS off by default)
+        run: just electron-runtime
+
+      - name: Save node_modules
+        if: github.event_name != 'pull_request' && steps.node-modules-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *node-modules-trees
+          key: ${{ steps.node-modules-cache.outputs.cache-primary-key }}
+
+      # The WhatsApp bridge is a standalone npm package, outside the root
+      # workspaces, so run-workspace-checks never sees it. Two of its suites
+      # import @whiskeysockets/baileys, so install its own lockfile first;
+      # --ignore-scripts because the tests need no native build. One shard
+      # runs it: the last one (fork: with the desktop jobs off there is only one).
+      - name: Install WhatsApp bridge dependencies
+        if: matrix.shard == strategy.job-total
+        uses: ./.github/actions/retry
+        with:
+          command: just js-install-whatsapp-bridge
+      - name: Run WhatsApp bridge node tests
+        if: matrix.shard == strategy.job-total
+        run: just test-whatsapp-bridge
+
+      - name: Fetch push base commit for diff-scoped lint checks
+        id: lint-base
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            if git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+              echo "base=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::Could not fetch push base commit ${BASE_SHA}; falling back to HEAD^1"
+              echo "base=" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "base=" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Fork: a parity sync brings upstream's own lint warnings in as added lines. The ratchet skips a
+      # warning that the merged upstream commit already has; each sync updates the pin file. If the
+      # fetch fails the step says so and the ratchet stays strict.
+      - name: Fetch the merged upstream commit for diff-scoped lint checks
+        id: lint-upstream
+        run: |
+          sha=$(tr -d '[:space:]' < .github/ci/oxlint-upstream-commit.txt)
+          if git cat-file -e "${sha}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$sha"; then
+            echo "commit=${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not fetch upstream commit ${sha}; its warnings count as new"
+          fi
+
+      # Typechecks are incremental (scripts/build/run-tsrs.mjs `withIncremental`): the checker's
+      # build info for each project lives under node_modules/.cache/hermes-tsbuildinfo (web's
+      # `-b` build under web/node_modules/.tmp). Restoring the newest one main saved lets a run
+      # re-check only the files that differ from it; the checker hashes every input, so a stale
+      # file costs time, never a verdict. One key per shard: each shard typechecks its own set.
+      - name: Restore TypeScript build info
+        id: tsbuildinfo-cache
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &tsbuildinfo |
+            node_modules/.cache/hermes-tsbuildinfo
+            web/node_modules/.tmp
+          key: tsbuildinfo-${{ runner.os }}-${{ runner.arch }}-shard${{ matrix.shard }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            tsbuildinfo-${{ runner.os }}-${{ runner.arch }}-shard${{ matrix.shard }}-${{ hashFiles('pnpm-lock.yaml') }}-
+
       # Every check runs at the same time. The step fails only after all of
-      # them finish. There are two reasons this is not ``npm run --ws check``.
+      # them finish. There are two reasons this is not ``pnpm -r run check``.
       #
-      #   * ``--ws`` is serial and stops at the first workspace that fails. A
+      #   * ``-r`` stops at the first workspace that fails. A
       #     run then reports one failure, where the matrix this replaced
       #     reported every failure together.
       #   * The unit of work is a CHECK, and not a workspace. apps/desktop is
@@ -132,100 +256,39 @@ jobs:
       #     its lint, ui, electron and plugin suites all run together. That
       #     is the same selection rule the old matrix job used.
       #
-      # Discovery is ``npm query .workspace``. A new package or a new
-      # ``check:*`` script needs no change here. An empty list is an error and
-      # not an empty run, because an empty run reports green after it checks
-      # nothing.
-      #
-      # ``--skip`` removes the one unit the ``ui-tests`` job below runs
-      # sharded. The script errors if a skip matches no unit, so a rename of
-      # that script cannot silently drop the suite from both jobs.
+      # Discovery is ``pnpm ls -r --depth -1 --json``. A new package or a new
+      # ``check:*`` script needs no change here: --shard places it in one
+      # shard. An empty list (or an empty shard) is an error and not an empty
+      # run, because an empty run reports green after it checks nothing.
       - name: Run all workspace checks
         env:
+          OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}
+          OXLINT_WARN_UPSTREAM: ${{ steps.lint-upstream.outputs.commit }}
           DESKTOP: ${{ inputs.desktop }}
         run: |
-          skips=(--skip 'apps/desktop::check:test:ui')
+          skips=()
           if [ "$DESKTOP" != true ]; then
-            # desktop-ci: the remaining apps/desktop units (CI_DESKTOP_JOBS off).
-            skips+=(--skip 'apps/desktop::check:lint' --skip 'apps/desktop::check:test:desktop:platforms' --skip 'apps/desktop::check:test:desktop:all')
+            # desktop-ci: every apps/desktop unit is left out (CI_DESKTOP_JOBS off).
+            # The script errors if a skip matches no unit, so a renamed check cannot
+            # drop out unnoticed.
+            for unit in check:lint check:test:ui check:test:ui-node check:test:desktop:platforms check:test:desktop:all; do
+              skips+=(--skip "apps/desktop::$unit")
+            done
           fi
-          node .github/scripts/run-workspace-checks.mjs "${skips[@]}"
+          just check-js-ci --shard "${{ matrix.shard }}/${{ strategy.job-total }}" "${skips[@]}"
 
-  ui-tests:
-    # apps/desktop ``check:test:ui`` was the whole critical path of this
-    # workflow and of the merge group: merge_group run 36217656078 spent
-    # 656.7s in it (685 files / 6774 tests) while the other 9 checks were done
-    # by 04:27, and it pushed the run to 11m26s. vitest's own breakdown was
-    # import 747s + environment 644s + tests 329s of worker time — per-file
-    # jsdom/import cost across 3 workers, so it splits linearly across
-    # runners. ``--shard`` partitions the FILE list deterministically; every
-    # file runs in exactly one shard, each shard in its own jsdom workers as
-    # before. Same command as ``check:test:ui`` (``npm run test:ui``) plus the
-    # shard flag.
-    name: UI tests (shard ${{ matrix.shard }}/3)
-    # desktop-ci: skipped on the fork by default (Ace 2026-10-03); flip CI_DESKTOP_JOBS=on to run; revisit at the next parity sync or when the desktop app is in use
-    if: inputs.desktop
-    # ci-priv (t_df855b2a): on the private CI mirror, CI_PRIV_ENABLED + CI_PRIV_RUNNER move this job to the
-    # ci-priv class (a fresh KVM guest per job: real sudo + its own docker daemon; fleet-ops-scripts
-    # ci-runners/ci-priv). Trusted events only. Both vars unset (the fork) -> ubuntu-latest.
-    runs-on: ${{ vars.CI_PRIV_ENABLED == 'true' && vars.CI_PRIV_RUNNER && (github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_PRIV_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-      - name: Set up the locked JS build toolchain
-        id: node
-        uses: ./.github/actions/setup-pm
+      # Pull requests only read it: a PR's cache is visible to that PR alone.
+      - name: Save TypeScript build info
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Desktop checks also run Python payload and icon build helpers, and
-          # the electron contracts drive real hermes_cli/pm code through
-          # HERMES_PYTHON, which needs the application dependencies.
-          toolchain: all
-          extras: '[]'
-          test-environment: 'true'
-
-      - name: Install zsh and a virtual display for Electron
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y zsh xvfb \
-            libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
-            xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
-
-      # setup-pm caches npm downloads, not the installed workspace tree.
-      # The job then extracts the full workspace node_modules
-      # again and runs the postinstalls again, which includes the Electron
-      # binary fetch. This caches the installed tree itself, keyed on the
-      # lockfile, and skips ``npm ci`` on an exact hit. There are no
-      # restore-keys: a partial hit leaves a stale tree, so anything other
-      # than an exact lockfile match reinstalls from the start.
-      #
-      # This install runs WITH scripts, so the tree holds the postinstall
-      # artifacts. The postinstall of electron unpacks its binary into
-      # node_modules/electron/dist, which is inside the cached tree.
-      #
-      # The ~/.cache/electron download cache stays out of the key on purpose.
-      # ``npm ci`` is skipped on a hit, so nothing reads that cache. It only
-      # makes the archive larger.
-      - name: Restore node_modules
-        id: node-modules-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            node_modules
-            apps/*/node_modules
-            ui-tui/node_modules
-            ui-tui/packages/*/node_modules
-            tests-js/node_modules
-            web/node_modules
-          key: node-modules-scripts-${{ runner.os }}-${{ runner.arch }}-node${{ steps.node.outputs.node-version }}-npm${{ steps.node.outputs.npm-version }}-${{ hashFiles('package-lock.json') }}
-
-      - uses: ./.github/actions/retry
-        if: steps.node-modules-cache.outputs.cache-hit != 'true'
-        with:
-          command: npm ci
-
-      - name: vitest ui project, shard ${{ matrix.shard }}/3
-        run: npm run --prefix apps/desktop test:ui -- --shard=${{ matrix.shard }}/3
+          path: *tsbuildinfo
+          key: ${{ steps.tsbuildinfo-cache.outputs.cache-primary-key }}
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree

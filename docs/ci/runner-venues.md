@@ -13,7 +13,7 @@ of three repo-variable paths:
 
 | Path | Where | Parked value |
 |---|---|---|
-| `vars.CI_RUNNER_LABELS` | `runs-on` of the pool workflows (deploy-site, docker-lint, fleet-ci-fail-alert, history-check, js-autofix, lockfile-diff, publish-e2e-evidence, skills-index, supply-chain-audit) and `tests.yml` `e2e` | `["ubuntu-latest"]` |
+| `vars.CI_RUNNER_LABELS` | `runs-on` of the pool workflows (deploy-site, e2e-desktop-core, fleet-ci-fail-alert, js-autofix, publish-e2e-evidence, skills-index) and `tests.yml` `e2e` | `["ubuntu-latest"]` |
 | `tests.yml` slice matrix | `run_tests_parallel.py --generate-slices --self-hosted-labels "$CI_RUNNER_LABELS" --self-hosted-slots "$CI_SELF_HOSTED_SLOTS"` stamps `matrix.slice.runs_on`. The paid Blacksmith rung is the last `CI_BLACKSMITH_SLICES` hosted slices. | slices get `ubuntu-latest` / ARM / Blacksmith |
 | merge_group placement | Only with `CI_OVERFLOW_PLACEMENT_ENABLED=true`. With no validated plan, `merge_group` falls back to the static split above (#1177), never to an all-local matrix. | same as the static split |
 

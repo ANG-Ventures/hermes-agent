@@ -21,6 +21,26 @@ from pathlib import Path
 
 DECLINED_FILENAME = "declined-packages.json"
 
+# A retired default whose opt-out carries over to the package that took its
+# place. Empty on the fork: agent-browser is still a package here (ruling R1).
+RETIRED_DEFAULTS: dict[str, str] = {}
+
+# Packages the user accepts or declines as one choice. The browser is
+# agent-browser plus the Chromium it drives: `--without agent-browser` (what
+# `--skip-browser` passes) or `--without chromium` skips both, and installing
+# either one by name brings both back. Read through on every load, so a record
+# that names only one of them still skips the browser.
+ONE_CHOICE = (frozenset({"agent-browser", "chromium"}),)
+
+
+def _whole_choice(names: Iterable[str]) -> frozenset[str]:
+    names = frozenset(names)
+    return names.union(*(group for group in ONE_CHOICE if group & names))
+
+
+def canonical_default_name(name: str) -> str:
+    return RETIRED_DEFAULTS.get(name, name)
+
 
 def declined_path(project_root: Path | None = None) -> Path:
     from pm.environments import install_state_dir
@@ -42,7 +62,7 @@ def declined(project_root: Path | None = None) -> frozenset[str]:
         raise InstallError("defaults", f"cannot read {declined_path(project_root)}: {exc}",
                            "fix or delete the file, then retry") from exc
     names = data.get("declined") if isinstance(data, dict) else None
-    return frozenset(name for name in names or () if isinstance(name, str))
+    return _whole_choice(canonical_default_name(name) for name in names or () if isinstance(name, str))
 
 
 def record_declined(*, add: Iterable[str] = (), remove: Iterable[str] = (),
@@ -51,7 +71,7 @@ def record_declined(*, add: Iterable[str] = (), remove: Iterable[str] = (),
     from pm.filesystem import durable_write_bytes
 
     current = declined(project_root)
-    updated = (current | set(add)) - set(remove)
+    updated = (current | _whole_choice(canonical_default_name(name) for name in add)) - _whole_choice(remove)
     if updated != current:
         body = json.dumps({"schema": 1, "declined": sorted(updated)}, indent=2) + "\n"
         durable_write_bytes(declined_path(project_root), body.encode("utf-8"))

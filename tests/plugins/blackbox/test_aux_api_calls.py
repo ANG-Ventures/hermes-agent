@@ -162,7 +162,7 @@ def test_title_thread_inherits_the_turn_binding(monkeypatch):
 
     monkeypatch.setattr(title_generator, "auto_title_session", fake_auto_title)
     monkeypatch.setattr(title_generator, "_auto_title_enabled", lambda: True)
-    monkeypatch.setattr(title_generator, "is_titleable_user_message", lambda m: True)
+    monkeypatch.setattr(title_generator, "is_titleable_user_message", lambda *a: True)
     monkeypatch.setattr(title_generator, "apply_instant_title", lambda *a, **k: None)
     agent = _agent()
     token = aux_accounting.set_blackbox_turn(agent, "turn-t")

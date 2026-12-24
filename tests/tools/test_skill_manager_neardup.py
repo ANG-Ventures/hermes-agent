@@ -121,7 +121,7 @@ def _fleet_home(tmp_path, *, scorer=True, config=None, existing_group="devops"):
     d.mkdir()
     (d / "SKILL.md").write_text(EXISTING)
     with patch.object(smt, "HERMES_HOME", home), \
-         patch.object(smt, "SKILLS_DIR", local), \
+         patch("tools.skills_tool.SKILLS_DIR", local), \
          patch.object(smt, "_author_to_shared_setting", return_value=None), \
          patch("agent.skill_utils.get_all_skills_dirs",
                return_value=[local, shared / "devops", shared / "general"]), \
@@ -430,7 +430,7 @@ def test_scorer_message_helpers_fail_open(tmp_path, broken):
 def test_pending_diff_renders_the_justified_content(tmp_path):
     """d879f184cd83: with skills.write_approval on, the staged create preview is what approve will write:
     the justification's distinct_from rows included, in a batch too (later ops diff against it)."""
-    from tools.write_approval import skill_pending_diff
+    from approval.write_approval import skill_pending_diff
     with _fleet_home(tmp_path) as (home, shared):
         op = {"action": "create", "name": "pg-autovacuum", "content": NEAR, "category": "general",
               "justification": "ops runbook"}
@@ -467,7 +467,7 @@ def test_batch_create_preview_scores_against_the_earlier_ops_staged_tree(tmp_pat
     """a4cf78828e81 / e485146dd10e: approve scores op 2 after op 1 has rewritten the only near match, so the
     preview must too: no distinct_from for a skill that will no longer be near. And a skill an earlier op
     CREATES is a near match the preview must see."""
-    from tools.write_approval import skill_pending_diff
+    from approval.write_approval import skill_pending_diff
     rewritten = DISTINCT.replace("garage-door-lockout", "postgres-vacuum-tuning")
     create = {"action": "create", "name": "pg-autovacuum", "content": NEAR, "category": "general",
               "justification": "ops runbook"}
@@ -489,7 +489,7 @@ def test_batch_create_preview_does_not_score_a_skill_an_earlier_op_deletes(tmp_p
     """8377c7154a79 / aaa4ebf59b72: approve deletes postgres-vacuum-tuning before it scores the create, so the
     preview must not annotate distinct_from against it. Control: the same create after deleting an unrelated name
     IS annotated (the exclusion did not just make the gate fail open)."""
-    from tools.write_approval import skill_pending_diff
+    from approval.write_approval import skill_pending_diff
     create = {"action": "create", "name": "pg-autovacuum", "content": NEAR, "category": "general",
               "justification": "ops runbook"}
     with _fleet_home(tmp_path) as (home, shared):
@@ -505,7 +505,7 @@ def test_batch_create_preview_does_not_score_a_skill_an_earlier_op_deletes(tmp_p
 
 def test_create_preview_never_writes_outside_its_overlay(tmp_path):
     """92bc336dabf3: a staged name that is not a valid skill name (absolute, `..`) is never a path."""
-    from tools.write_approval import _create_preview
+    from approval.write_approval import _create_preview
     escape = tmp_path / "preview-escape"
     with _fleet_home(tmp_path):
         out = _create_preview({"name": "next", "content": NEAR, "justification": "reason"},
@@ -536,7 +536,7 @@ def test_scorer_without_corpus_kwarg_still_gates(tmp_path):
 def test_scorer_without_corpus_kwarg_still_gates_a_batch_preview_with_a_delete(tmp_path):
     """370d9676504e, exclude_names path: an older scorer cannot take the filtered corpus, so the preview scores the
     on-disk tree (stricter) instead of failing open; the justified create is still annotated."""
-    from tools.write_approval import skill_pending_diff
+    from approval.write_approval import skill_pending_diff
     create = {"action": "create", "name": "pg-autovacuum", "content": NEAR, "category": "general",
               "justification": "ops runbook"}
     with _fleet_home(tmp_path) as (home, shared):

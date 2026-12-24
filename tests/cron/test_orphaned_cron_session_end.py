@@ -6,23 +6,24 @@ ledger row as ``unknown`` now ends that session row too, bounded to the attempt'
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import cron.executions as executions_mod
-import hermes_state
+from persistence_assembly import profile_scope, store_location
 from hermes_state import SessionDB
 
 
 @pytest.fixture()
 def env(monkeypatch, tmp_path):
     monkeypatch.setattr(executions_mod, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
-    db_path = tmp_path / "state.db"
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", db_path)
-    db = SessionDB(db_path=db_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # the ledger's cleanup opens the current profile's store
+    db = SessionDB()
     yield db
     db.close()
 
@@ -46,12 +47,12 @@ def _attempt(job_id: str, *, age_s: float, owner: str = "dead") -> dict:
 
 def _session(db: SessionDB, sid: str, *, started_at: float) -> None:
     db.create_session(sid, "cron", model="claude-haiku-4-5")
-    db._execute_write(lambda conn: conn.execute(
-        "UPDATE sessions SET started_at=? WHERE id=?", (started_at, sid)))
+    with closing(sqlite3.connect(store_location(profile_scope()))) as conn, conn:
+        conn.execute("UPDATE sessions SET started_at=? WHERE id=?", (started_at, sid))
 
 
 def _ended(db: SessionDB, sid: str):
-    row = db._read_one("SELECT ended_at, end_reason FROM sessions WHERE id=?", (sid,))
+    row = db.get_session(sid)
     return row["ended_at"], row["end_reason"]
 
 

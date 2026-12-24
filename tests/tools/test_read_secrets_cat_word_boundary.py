@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.threat_patterns import scan_for_threats
+from approval.threat_patterns import scan_for_threats
 
 
 def _hits(text: str, scope: str = "all") -> list[str]:
@@ -133,7 +133,7 @@ def test_cron_pattern_has_the_same_fix():
     """Both copies must agree, or one surface stays vulnerable/broken."""
     import re
 
-    from tools.cronjob_tools import _CRON_THREAT_PATTERNS
+    from cron.prompt_scan import _CRON_THREAT_PATTERNS
 
     pat = next(p for p, name in _CRON_THREAT_PATTERNS if name == "read_secrets")
     rx = re.compile(pat, re.IGNORECASE)

@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts import run_tests_parallel as rtp
 from scripts.ci_overflow_placement import (PlanInvalid, gate, poll, summary_markdown, validate_record,
                                            write_outputs)
 from scripts.ci_overflow_plan import ARM, POOL, X64, parse_request
@@ -500,7 +501,7 @@ def test_static_merge_group_summary_reports_legacy_policy(tmp_path):
 
 
 def test_matrices_never_travel_through_env():
-    """A full matrix is ~350 KB; one env string over 128 KB fails the step with E2BIG
+    """A full matrix is ~180 KB packed; one env string over 128 KB fails the step with E2BIG
     (measured: PR run 35892008853, `Argument list too long`)."""
     for job in _tests_yml()["jobs"].values():
         for step in job.get("steps", []):
@@ -631,6 +632,25 @@ def _generate(scope: str) -> dict:
                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=ROOT)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
+
+
+def test_full_matrix_fits_githubs_job_output_cap():
+    """GitHub fails a job whose outputs pass 1 MiB counted as UTF-16, after every step passed: PR 1312's
+    first pass ran no test slice at all (job 159051394289, "Job outputs exceed 1,048,576 bytes")."""
+    matrix = _generate("full")
+    assert len(json.dumps(matrix).encode("utf-16-le")) < 700 * 1024  # a third of the cap left to grow into
+    sliced = [f for row in matrix["slice"] for f in rtp._split_pathspec(row["files"])]
+    assert len(sliced) == len(set(sliced)) > 5000
+    assert set(sliced) == {rtp._format_file(f, ROOT) for f in rtp._discover_files([ROOT / "tests"])
+                           if not rtp._is_dedicated_lane_file(f)}
+
+
+def test_only_the_slice_running_the_frozen_differential_fetches_its_history():
+    matrix = _generate("full")
+    flagged = [row for row in matrix["slice"] if row.get("kanban_history")]
+    assert [rtp._KANBAN_HISTORY_TEST in rtp._split_pathspec(row["files"]) for row in flagged] == [True]
+    step = next(s for s in _tests_yml()["jobs"]["test"]["steps"] if "frozen differential" in s.get("name", ""))
+    assert step["if"] == "matrix.slice.kanban_history"
 
 
 def _file_set(matrix):

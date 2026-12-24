@@ -370,7 +370,7 @@ def test_owner_login_pins_the_worker_key_on_every_ssh_path(tmp_path):
     the probe/carry argv, the worker's terminal backend (TERMINAL_SSH_KEY) and the custody probe.
     A login with no key is not placed (t_f55126b1)."""
     from hermes_cli import kanban_worker_hosts as kwh
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     side = _write_pool(tmp_path)
     side["hosts"]["ace-ai"]["ssh_user"] = "ace"
     side["hosts"]["ace-ai"]["ssh_identity"] = "/Users/x/.ssh/kanban_worker"
@@ -410,7 +410,7 @@ def test_pinned_worker_key_never_shares_a_control_master(tmp_path, monkeypatch):
     with no key keep today's argv byte for byte."""
     import tempfile
     from hermes_cli import kanban_worker_hosts as kwh
-    from tools.environments.ssh import control_socket_path
+    from terminal_backends.ssh import control_socket_path
     side = _write_pool(tmp_path)
     side["hosts"]["ace-ai"]["ssh_user"] = "ace"
     side["hosts"]["ace-ai"]["ssh_identity"] = "/Users/x/.ssh/kanban_worker"
@@ -436,7 +436,7 @@ def test_pinned_worker_key_never_shares_a_control_master(tmp_path, monkeypatch):
     assert exits and exits[0][:3] == ["ssh", "-O", "exit"]
     # an unreadable key turns auth off: ssh would warn and log in with the ssh_config IdentityFile,
     # the owner's own key (Prism e74bdeef952b; measured on the Studio)
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     off = ["-o", "PubkeyAuthentication=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no"]
     key = tmp_path / "kanban_worker"
     key.write_text("k")
@@ -468,8 +468,8 @@ def test_pinned_worker_key_fails_closed_on_both_ends(tmp_path, monkeypatch):
     import os
     import subprocess as sp
     from hermes_cli import kanban_worker_hosts as kwh
-    from tools.environments import ssh as ssh_mod
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends import ssh as ssh_mod
+    from terminal_backends.ssh import SSHEnvironment
     assert ssh_mod.WORKER_SESSION_GUARD == kwp.WORKER_SESSION_GUARD
     # the guard itself, in a real shell
     for shell in ("sh", "bash"):
@@ -1448,7 +1448,8 @@ def test_placement_turns_ssh_file_sync_off(monkeypatch):
     """One kanbanw login serves every profile: a placed worker's ssh backend
     syncs nothing up (credentials) and nothing back down (other profiles)."""
     from hermes_cli import kanban_worker_hosts as kwh
-    from tools import terminal_tool, terminal_tool_backends as tb
+    from tools import terminal_tool
+    from terminal_backends import backends as tb
 
     env: dict = {}
     kwh.apply_placement(env, _host(), "/tmp/ws")

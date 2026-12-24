@@ -59,7 +59,7 @@ def _response(content: str):
 def _make_agent(statuses: list) -> AIAgent:
     fallback = [{"provider": "openrouter", "model": "fallback/model", "base_url": "https://fallback.example/v1"}]
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -135,6 +135,7 @@ def _run(agent, outcomes, sleeps: list, backoff=None, providers: list | None = N
         patch("hermes_cli.config.read_raw_config", return_value={"model": {"announce_route_change": True}}),
         patch("agent.retry_utils.jittered_backoff", side_effect=backoff or (lambda *_a, **_k: 2.0)),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
     ):
         result = agent.run_conversation("hello")
     return result, activate, call

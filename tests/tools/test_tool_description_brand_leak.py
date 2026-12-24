@@ -52,11 +52,9 @@ CORPUS_SHA256 = "9f4d8d635f035d4355543319bb9857eeb2cc7b277e246e68ff2e33e1a21b4c2
 # Enumerated adjudicated exclusions (tool name -> why its descriptions may
 # name a provider). An entry here is a hole in the gate; keep it short.
 # NOT a glob: a new vendor tool must be added by hand, with the reason.
-EXCLUDED_TOOLS = {
-    "x_search": "xAI-only tool; the tool name and function ARE the vendor",
-    "xai_video_edit": "xAI-only tool; the tool name and function ARE the vendor",
-    "xai_video_extend": "xAI-only tool; the tool name and function ARE the vendor",
-}
+# x_search, xai_video_edit and xai_video_extend were listed here; they are plugin tools now (plugins/web/xai,
+# plugins/video_gen/xai) and no longer register with the built-in tools this gate reads.
+EXCLUDED_TOOLS: dict[str, str] = {}
 
 
 def _load_corpus():
@@ -148,7 +146,7 @@ def test_core_toolset_has_no_brand_tokens():
     tokens, phrases, allowed = _load_corpus()
     needles = tokens + phrases
 
-    from toolsets import _HERMES_CORE_TOOLS
+    from tools.toolsets import _HERMES_CORE_TOOLS
     from tools.registry import registry, discover_builtin_tools
 
     discover_builtin_tools()
@@ -174,6 +172,7 @@ def test_core_toolset_has_no_brand_tokens():
 NON_ENV_IDENTIFIERS = {
     "LINE_NUM": "read_file output-format placeholder ('LINE_NUM|CONTENT')",
     "MANAGE_ROLES": "Discord permission name, not a process env var",
+    "SCHEDULED_UNTIL": "kanban_schedule marker inside its reason text (SCHEDULED_UNTIL=<time>)",
 }
 
 _ENV_SHAPED = re.compile(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]{2,}\b")

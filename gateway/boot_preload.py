@@ -26,6 +26,7 @@ and logged once at INFO per (first-party package, missing dependency).
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import os
@@ -53,6 +54,17 @@ PRELOAD_PACKAGES: tuple[str, ...] = (
     "providers",
     "hermes_platform",
     "pm",
+    "approval",
+    "bots",
+    "browser",
+    "hermes_agent",
+    "hermes_sdk",
+    "hermes_secret_port",
+    "persistence",
+    "session_rules",
+    "speech",
+    "terminal_backends",
+    "utils",
 )
 
 # Modules whose import has side effects that are unsafe inside a running
@@ -81,9 +93,6 @@ EXCLUDED_MODULES: dict[str, str] = {
         "repro script: runs `git show` in a subprocess and executes the result at import"
     ),
     "repro_executor_slot_leak": "repro script: mutates sys.path at import and is run standalone",
-    "mini_swe_runner": (
-        "standalone benchmark runner: calls load_dotenv() at import, mutating os.environ"
-    ),
 }
 
 
@@ -237,6 +246,39 @@ def preload_first_party_modules(project_root: Path = _PROJECT_ROOT) -> dict:
         "skipped": skipped,
         "elapsed_ms": elapsed_ms,
     }
+
+
+# Set while this process boots, from before the session authority exists until the preload is over.
+_turns_held: asyncio.Event | None = None
+
+
+def hold_turns() -> None:
+    """From here until ``release_turns``, no session drain claims a turn.
+
+    A turn imports lazily in its own thread. Two threads inside one import cycle end in
+    ``_DeadlockError`` (or a half-initialized module), so a turn that overlaps the preload can fail on
+    any module. One order for all of them: the preload finishes, then turns start. Turns that do not go
+    through a session drain start from ``runner.start()``, which already runs after the preload.
+    """
+    global _turns_held
+    _turns_held = asyncio.Event()
+
+
+def release_turns() -> None:
+    """End the hold (idempotent). Called on the loop that called ``hold_turns``."""
+    global _turns_held
+    held, _turns_held = _turns_held, None
+    if held is not None:
+        held.set()
+
+
+async def wait_for_turns() -> bool:
+    """Wait out the hold; True when there was one."""
+    held = _turns_held
+    if held is None:
+        return False
+    await held.wait()
+    return True
 
 
 def run_boot_preload() -> None:

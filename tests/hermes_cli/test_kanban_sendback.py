@@ -17,6 +17,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_respawn_guard as kbrg
 
 PR = "https://github.com/example/repo/pull/44"
 
@@ -81,7 +82,7 @@ def test_kernel_sendback_is_handoff_kind(kanban_home: SimpleNamespace) -> None:
     """``sendback`` sits in both handoff kind sets ``changes_requested`` is in,
     and lifts ``active_pr`` on a ready card with an open PR for one spawn."""
     assert "sendback" in kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS
-    assert kbd._is_handoff_event("sendback", None) is True
+    assert kbrg._is_handoff_event("sendback", None) is True
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="ready with PR", assignee="dev")
         kb.add_comment(conn, tid, author="dev", body=f"Opened {PR}")

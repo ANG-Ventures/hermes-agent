@@ -1,3 +1,5 @@
+from agent.agent_init_session import stand_in_interface
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.message_sanitization import close_interrupted_tool_sequence
 from gateway.run import _is_interrupt_close_tail
 from hermes_state import SessionDB
@@ -36,6 +38,7 @@ def test_interrupt_close_flag_survives_session_db_roundtrip(tmp_path, monkeypatc
 
     agent = object.__new__(AIAgent)
     agent._session_db = db
+    agent.persistence = stand_in_interface(db)  # as the constructor does for a caller's SessionDB
     agent._session_db_created = True
     agent.session_id = session_id
     agent.platform = "discord"
@@ -49,7 +52,7 @@ def test_interrupt_close_flag_survives_session_db_roundtrip(tmp_path, monkeypatc
     assert reloaded[-1]["role"] == "assistant"
     assert reloaded[-1]["content"] == ""
     assert reloaded[-1]["display_kind"] == "hidden"
-    assert reloaded[-1]["api_content"] == "[response interrupted]"
+    assert reloaded[-1]["api_content"] == _INTERRUPTED_PLACEHOLDER
     assert reloaded[-1]["finish_reason"] == "interrupt_close"
     assert _is_interrupt_close_tail(reloaded) is True
 
@@ -103,6 +106,7 @@ def test_interrupt_close_flag_survives_INPLACE_assistant_tail_roundtrip(tmp_path
 
     agent = object.__new__(AIAgent)
     agent._session_db = db
+    agent.persistence = stand_in_interface(db)  # as the constructor does for a caller's SessionDB
     agent._session_db_created = True
     agent.session_id = session_id
     agent.platform = "discord"
@@ -153,6 +157,7 @@ def test_interrupt_close_inplace_appended_with_flag_not_double_written(tmp_path,
 
     agent = object.__new__(AIAgent)
     agent._session_db = db
+    agent.persistence = stand_in_interface(db)  # as the constructor does for a caller's SessionDB
     agent._session_db_created = True
     agent.session_id = session_id
     agent.platform = "discord"

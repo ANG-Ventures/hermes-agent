@@ -25,7 +25,7 @@ def _getattr_fallbacks(rel: str, name: str) -> list:
 
 # ── 1. async delegation pool: delegation.max_concurrent_children, no literal 3 ─────────────────
 def test_async_pool_has_no_literal_default():
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
     assert not hasattr(ad, "_DEFAULT_MAX_ASYNC_CHILDREN")
     for fn in (ad.dispatch_async_delegation, ad.dispatch_async_delegation_batch, ad.recover_async_delegations):
         assert inspect.signature(fn).parameters["max_async_children"].default is None, fn.__name__
@@ -33,8 +33,8 @@ def test_async_pool_has_no_literal_default():
 
 def test_async_pool_default_is_the_config_bound(monkeypatch):
     """A caller that omits the argument gets the same number the production callers pass."""
-    from tools import async_delegation as ad
-    from tools import delegate_tool as dt
+    from agent.subagents import background as ad
+    from agent.subagents import spawn as dt
     assert ad._max_async(None) == dt._get_max_async_children()
     monkeypatch.setattr(dt, "_get_max_async_children", lambda: 1)
     ad._reset_for_tests()
@@ -80,19 +80,18 @@ def test_warm_cache_ratio_has_one_copy():
 
 # ── 4. spawn depth in the child prompt: delegation.max_spawn_depth, no literal 2 ───────────────
 def test_child_prompt_spawn_depth_has_no_literal_default(monkeypatch):
-    from tools import delegate_tool_config as cfg
-    from tools.delegate_tool_progress import _build_child_system_prompt
+    from agent.subagents import config as cfg
+    from agent.subagents.progress import _build_child_system_prompt
     assert inspect.signature(_build_child_system_prompt).parameters["max_spawn_depth"].default is None
     monkeypatch.setattr(cfg, "_get_max_spawn_depth", lambda: 7)
-    assert "max_spawn_depth=7" in _build_child_system_prompt("g", role="orchestrator")
-    assert "max_spawn_depth=3" in _build_child_system_prompt("g", role="orchestrator", max_spawn_depth=3)
+    assert "max_spawn_depth=7" in _build_child_system_prompt(role="orchestrator")
+    assert "max_spawn_depth=3" in _build_child_system_prompt(role="orchestrator", max_spawn_depth=3)
 
 
 @pytest.mark.parametrize("rel,callee,kw", [
-    ("tools/delegate_tool.py", "_build_child_system_prompt", "max_spawn_depth"),
-    ("tools/delegate_tool.py", "_build_child_system_prompt", "max_iterations"),
-    ("tools/delegate_tool.py", "dispatch_async_delegation_batch", "max_async_children"),
-    ("tools/delegate_tool_dispatch.py", "dispatch_async_delegation_batch", "max_async_children"),
+    ("agent/subagents/spawn.py", "_build_child_system_prompt", "max_spawn_depth"),
+    ("agent/subagents/spawn.py", "_build_child_system_prompt", "max_iterations"),
+    ("agent/subagents/spawn.py", "dispatch_async_delegation_batch", "max_async_children"),
     ("tools/cronjob_tools.py", "dispatch_async_delegation", "max_async_children"),
     ("gateway/run.py", "recover_async_delegations", "max_async_children"),
 ])
@@ -110,7 +109,7 @@ def _calls(rel: str, callee: str) -> list:
 
 def _kw_value(rel: str, call: ast.Call, kw: str):
     """The value *call* passes for *kw*: a direct keyword, or that key in the ``dict(...)`` a ``**name``
-    splat unpacks (``name = dict(...)`` in the same file, delegate_tool_dispatch.py's ``routing``)."""
+    splat unpacks (``name = dict(...)`` in the same file, batch.py's ``routing``)."""
     for k in call.keywords:
         if k.arg == kw:
             return k.value
@@ -152,18 +151,18 @@ def test_cron_cap_lookup_failure_runs_the_claimed_job_inline(monkeypatch):
     """Prism 07c0619a4362: a failing cap lookup runs the claimed job inline; the claim is never stranded."""
     from unittest.mock import patch
     from tools import cronjob_tools as ct
-    from tools import delegate_tool as dt
-    from tools.approval_context import _approval_session_key
+    from agent.subagents import spawn as dt
+    from approval.context import _approval_session_key
 
     def _boom():
         raise OverflowError("cannot convert float infinity to integer")
 
-    monkeypatch.setattr(dt, "_get_max_async_children", _boom)
+    monkeypatch.setattr(ct, "_get_max_async_children", _boom)
     job = {"id": "job-cap-fail", "name": "cap fail", "prompt": "hi", "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
     token = _approval_session_key.set("agent:main:telegram:dm:123")
     try:
         with patch.object(ct, "claim_job_for_fire", side_effect=lambda jid, **kw: {**job, "fire_claim": {"by": "o"}}), \
-             patch("tools.async_delegation.dispatch_async_delegation") as m_disp, \
+             patch("agent.subagents.background.dispatch_async_delegation") as m_disp, \
              patch("cron.scheduler.run_one_job", return_value=True) as m_run, \
              patch.object(ct, "get_job", return_value={"last_status": "ok", "last_error": None}):
             res = ct._try_dispatch_background_run(job)
@@ -179,7 +178,7 @@ def test_recovery_limit_equals_dispatch_limit_for_falsy_config(tmp_path, monkeyp
     """Operator ruling on #847: for 0 and null, recovery runs at dispatch's number (main ran recovery at 3)."""
     from unittest.mock import MagicMock, patch
     from gateway.run import GatewayRunner
-    from tools.delegate_tool import _get_max_async_children
+    from agent.subagents.spawn import _get_max_async_children
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("DELEGATION_MAX_CONCURRENT_CHILDREN", raising=False)
@@ -189,9 +188,9 @@ def test_recovery_limit_equals_dispatch_limit_for_falsy_config(tmp_path, monkeyp
     runner._current_boot_id = MagicMock(return_value="200:2.0")
     seen = {}
     with patch("hermes_cli.profiles.profiles_to_serve", return_value=[("default", tmp_path)]), \
-         patch("tools.async_delegation.recover_async_delegations",
+         patch("agent.subagents.background.recover_async_delegations",
                side_effect=lambda **kw: seen.update(kw) or {"claimed": 0}), \
-         patch("tools.async_delegation.enqueue_pending_outbox", return_value=0), \
+         patch("agent.subagents.background.enqueue_pending_outbox", return_value=0), \
          patch("tools.async_delegation_kanban.observe_running"):
         runner._recover_async_delegations_once()
         dispatch_limit = _get_max_async_children()

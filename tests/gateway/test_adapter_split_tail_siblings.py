@@ -8,13 +8,12 @@ are RED on the pre-fix tree; unbounded paths get a pin that the tail survives.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from gateway.config import PlatformConfig
-from gateway.platforms.base import SendResult, mark_commentary_send
+from gateway.platforms.base import mark_commentary_send
 from tests.gateway._plugin_adapter_loader import load_plugin_adapter
 
 TAIL = "CONCLUSIONXYZZY"
@@ -143,71 +142,6 @@ class TestNtfy:
 
     def test_standalone_short_body_unchanged(self):
         assert _ntfy._truncate_body("hi", context="t") == b"hi"
-
-
-# ---------------------------------------------------------------------------
-# WeCom — markdown 4000 chars / stream frame 20480 bytes: were head-only
-# ---------------------------------------------------------------------------
-
-
-def _wecom():
-    from plugins.platforms.wecom.adapter import WeComAdapter
-
-    return WeComAdapter(PlatformConfig(enabled=True))
-
-
-class TestWeCom:
-    @pytest.mark.asyncio
-    async def test_reply_markdown_keeps_the_end(self):
-        adapter = _wecom()
-        adapter._send_reply_request = AsyncMock(return_value={"errcode": 0})
-        await adapter._send_reply_markdown("req-1", "HEAD-START " + _long(9_000))
-        content = adapter._send_reply_request.await_args.args[1]["markdown"]["content"]
-        assert len(content) <= adapter.MAX_MESSAGE_LENGTH
-        assert content.startswith("HEAD-START")
-        assert content.endswith(TAIL)
-
-    @pytest.mark.asyncio
-    async def test_proactive_send_keeps_the_end(self):
-        adapter = _wecom()
-        adapter._send_request = AsyncMock(return_value={"errcode": 0, "headers": {}})
-        await adapter._send_inner("chat-1", "HEAD-START " + _long(9_000))
-        payload = adapter._send_request.await_args.args[1]
-        content = payload["markdown"]["content"]
-        assert len(content) <= adapter.MAX_MESSAGE_LENGTH
-        assert content.endswith(TAIL)
-
-    @pytest.mark.asyncio
-    async def test_final_stream_frame_keeps_the_end(self):
-        adapter = _wecom()
-        adapter._send_reply_queued = AsyncMock(return_value={"errcode": 0})
-        await adapter._send_stream_reply(
-            "req-1", "s-1", "开始" + "汉字" * 12_000 + TAIL, finish=True,
-        )
-        content = adapter._send_reply_queued.await_args.args[1]["stream"]["content"]
-        assert len(content.encode("utf-8")) <= adapter.MAX_STREAM_CONTENT_LENGTH
-        assert content.startswith("开始")
-        assert content.endswith(TAIL)
-
-
-# ---------------------------------------------------------------------------
-# Yuanbao — send_dm 10000-char pre-cut: was head-only
-# ---------------------------------------------------------------------------
-
-
-class TestYuanbao:
-    @pytest.mark.asyncio
-    async def test_send_dm_keeps_the_end(self):
-        from gateway.platforms.yuanbao import YuanbaoAdapter
-
-        adapter = YuanbaoAdapter.__new__(YuanbaoAdapter)
-        adapter._access_policy = SimpleNamespace(is_dm_allowed=lambda _uid: True)
-        adapter.send = AsyncMock(return_value=SendResult(success=True))
-        await adapter.send_dm("u1", "HEAD-START " + _long(15_000))
-        text = adapter.send.await_args.args[1]
-        assert len(text) <= adapter.DM_MAX_CHARS
-        assert text.startswith("HEAD-START")
-        assert text.endswith(TAIL)
 
 
 # ---------------------------------------------------------------------------

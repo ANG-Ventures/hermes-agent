@@ -6,45 +6,39 @@ These tests exercise the REAL persistence path (build_turn_context stamps the
 user_msg dict → _flush_messages_to_session_db passes it to append_message),
 not a hand-built row — that's the test-honesty gate the spec's AC-14 requires.
 """
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def test_flush_persists_platform_message_id_when_stamped(tmp_path):
     """A user message appended with platform_message_id is queryable via
     has_platform_message_id (the authority backfill dedups against). Core D-10."""
-    from hermes_state import SessionDB
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "20260701_d10_flush"
-    db.create_session(session_id, "cli")
+    seed_session(db, session_id, "cli")
 
-    row_id = db.append_message(
-        session_id=session_id,
-        role="user",
-        content="hello during restart",
-        platform_message_id="discord-msg-12345",
-    )
+    [row_id] = seed_messages(db, session_id, {
+        "role": "user", "content": "hello during restart", "platform_message_id": "discord-msg-12345"})
     assert isinstance(row_id, int)
 
     # The authority the backfill path queries must now answer True.
-    assert db.has_platform_message_id(session_id, "discord-msg-12345") is True
+    assert db.messages.has_platform_message_id(session_id, "discord-msg-12345") is True
     # And a message that was never processed answers False.
-    assert db.has_platform_message_id(session_id, "discord-msg-99999") is False
+    assert db.messages.has_platform_message_id(session_id, "discord-msg-99999") is False
 
 
 def test_append_without_platform_id_leaves_it_null(tmp_path):
     """A user turn appended with no platform id (CLI / no-message-id caller)
     stays NULL — NULL-safe, no regression; has_platform_message_id can't be
     spoofed by a NULL match."""
-    from hermes_state import SessionDB
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "20260701_d10_null"
-    db.create_session(session_id, "cli")
+    seed_session(db, session_id, "cli")
 
-    db.append_message(session_id=session_id, role="user", content="hi")
+    seed_messages(db, session_id, {"role": "user", "content": "hi"})
 
     # No id was stamped; the lookup for any id returns False.
-    assert db.has_platform_message_id(session_id, "anything") is False
+    assert db.messages.has_platform_message_id(session_id, "anything") is False
 
 
 def test_apply_persist_override_stamps_platform_id():
@@ -91,7 +85,7 @@ def test_apply_persist_override_platform_id_null_safe():
 
 def test_flush_method_persists_platform_id_end_to_end(tmp_path):
     """AC-14 integration: drive the REAL _flush_messages_to_session_db against a
-    real SessionDB and prove a user turn stamped with platform_message_id lands
+    real store and prove a user turn stamped with platform_message_id lands
     in the transcript queryable via has_platform_message_id.
 
     This is the load-bearing test the spec's test-honesty gate requires: the id
@@ -100,15 +94,15 @@ def test_flush_method_persists_platform_id_end_to_end(tmp_path):
     stub exposing exactly the attrs the flush loop reads, wired to a real DB, so
     it doesn't need a fully-configured AIAgent.
     """
-    from hermes_state import SessionDB
     from run_agent import AIAgent
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "20260701_d10_flush_e2e"
-    db.create_session(session_id, "discord")
+    seed_session(db, session_id, "discord")
 
     class _StubAgent:
         _session_db = db
+        persistence = db
         _session_db_created = True
         _last_flushed_db_idx = 0
         _flushed_db_message_session_id = None
@@ -134,5 +128,5 @@ def test_flush_method_persists_platform_id_end_to_end(tmp_path):
 
     # The interrupted turn is now in the transcript WITH its platform id — so
     # backfill's has_platform_message_id will skip it (no double-process).
-    assert db.has_platform_message_id(session_id, "discord-interrupted-turn-555") is True
+    assert db.messages.has_platform_message_id(session_id, "discord-interrupted-turn-555") is True
 

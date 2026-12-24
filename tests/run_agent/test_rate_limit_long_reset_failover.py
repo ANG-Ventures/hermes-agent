@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import hermes_time
 from agent.error_classifier import FailoverReason
 from run_agent import AIAgent
 
@@ -78,7 +79,9 @@ class RateLimitError(Exception):
 
 
 class _Entry(SimpleNamespace):
-    pass
+    model_cooldowns: dict = {}
+    auth_type = "api_key"
+    access_token = ""
 
 
 class _Pool:
@@ -121,7 +124,7 @@ def _make_agent(statuses: list, *, fallback: bool = True) -> AIAgent:
     chain = [{"provider": "openrouter", "model": "fallback/model",
               "base_url": "https://fallback.example/v1"}] if fallback else None
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -200,6 +203,7 @@ def _run(agent, outcomes, sleeps: list, providers: list):
               return_value={"model": {"announce_route_change": True}}),
         patch("agent.retry_utils.jittered_backoff", side_effect=lambda *_a, **_k: 2.0),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
         patch("agent.turn_api_error.time", clock),
     ):
         t0 = time.monotonic()
@@ -238,7 +242,7 @@ def test_primary_is_benched_until_the_stated_reset_and_next_turn_skips_it():
     _run(agent, [err, _response("turn 1")], [], providers)
     assert providers == [PRIMARY, "openrouter"]
     # Bench length is the stated reset (4.3 days), not the 6 h unattributed ceiling.
-    assert agent._rate_limited_until - time.monotonic() > 375875 - 120
+    assert agent._rate_limited_until - hermes_time.deadline_clock() > 375875 - 120
     from agent import fallback_wiring as _fw
 
     decision = _fw.restore_allowed(agent, probe=False)
@@ -366,7 +370,8 @@ def test_pool_rotates_on_the_first_long_reset_429_instead_of_retrying_the_entry(
     ctx = {"reset_at": time.time() + 375875, "unified_reset": time.time() + 375875, "message": MSG}
     recovered, retried = _recover_rate_limit(
         pool, has_retried_429=False, error_context=ctx, api_key_hint="k1",
-        credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True)
+        credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True,
+        model="m", base_url="")
     assert (recovered, retried) == (True, False)
     assert rotated == [(429, "rate limit")]
     # Control: a short reset keeps the retry-once step.
@@ -374,7 +379,8 @@ def test_pool_rotates_on_the_first_long_reset_429_instead_of_retrying_the_entry(
     recovered, retried = _recover_rate_limit(
         pool, has_retried_429=False,
         error_context={"reset_at": time.time() + 30, "unified_reset": time.time() + 30, "message": MSG},
-        api_key_hint="k1", credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True)
+        api_key_hint="k1", credential_id="a", rotate_and_swap=lambda *a: rotated.append(a) or True,
+        model="m", base_url="")
     assert (recovered, retried, rotated) == (False, True, [])
 
 

@@ -11,7 +11,8 @@ import json
 from types import SimpleNamespace
 
 from tests.tools._browser_use_daemon_fake import FakeDaemon, install
-from tools import browser_supervisor, browser_tool, browser_use_target
+from tools import browser_tool, browser_use_target
+from browser import supervisor as browser_supervisor
 from tools import browser_use_cli as bu
 from tools import browser_vault_tool as vault
 

@@ -27,7 +27,8 @@ import sys
 
 import pytest
 
-from tools.environments.base import BaseEnvironment, _BoundedOutputCollector
+from terminal_backends.environment import BaseEnvironment
+from terminal_backends.environment_output import _BoundedOutputCollector
 
 FD_SETSIZE = 1024
 

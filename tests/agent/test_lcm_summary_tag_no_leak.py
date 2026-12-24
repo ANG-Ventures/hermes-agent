@@ -90,7 +90,9 @@ def test_anthropic_request_byte_identical_tagged_vs_untagged():
 # ── Gemini Native (allowlist rebuild) ───────────────────────────────────────
 
 def test_gemini_native_drops_lcm_summary():
-    from agent.gemini_native_adapter import _build_gemini_contents
+    import providers
+    providers.list_providers()  # google-ai-ultra puts the vendored package on the import path
+    from _hermes_google_official.native_adapter import _build_gemini_contents
     contents, _system = _build_gemini_contents(_tagged_summary_messages())
     _assert_no_lcm_summary_anywhere(contents)
 

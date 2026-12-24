@@ -1,12 +1,17 @@
 """Unit tests for agent.turn_facade_lease (admission + lease bracket)."""
+import sqlite3
 import threading
+import time
 from types import SimpleNamespace
+
+import pytest
 
 from agent.turn_facade_lease import (
     LEASE_TTL_SECONDS,
     DurableTurnLease,
     admit_durable_turn_lease,
 )
+from tests.fixtures.storage_holder import raw_holder
 
 
 class _Db:
@@ -29,9 +34,40 @@ class _Db:
         self.events.append(("release", session_id, holder))
 
 
+class _Unused:
+    """An owner's legacy store: the owner path must not call it."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"legacy store called on the owner path: {name}")
+
+
+def _handle(db):
+    """A writer's interface handle whose verbs land on ``db``'s fakes."""
+    return SimpleNamespace(
+        read_only=False,
+        coordination=SimpleNamespace(
+            try_acquire_turn_lease=lambda *, session_id, holder, **kw: db.acquire_session_turn_lease(
+                session_id, holder),
+            refresh_turn_lease=lambda *, session_id, holder, **kw: db.refresh_session_turn_lease(
+                session_id, holder, **kw),
+            release_turn_lease=lambda *, session_id, holder: db.release_session_turn_lease(session_id, holder),
+            turn_lease_expires_at=lambda *, session_id, holder: None,
+        ),
+        sessions=SimpleNamespace(get=db.get_session),
+    )
+
+
+def _wired(db, kind, **overrides):
+    """``client``: ``db`` is the agent's client store. ``owner``: ``db`` backs the agent's handle."""
+    if kind == "client":
+        return _agent(db, **overrides)
+    return _agent(_Unused(), persistence=_handle(db), **overrides)
+
+
 def _agent(db, **overrides):
     agent = SimpleNamespace(
         _session_db=db,
+        _adopted_turn=None,
         session_id="s1",
         _persist_disabled=False,
         _interrupt_requested=False,
@@ -76,12 +112,13 @@ def test_fresh_row_leases_with_seed_kept_and_persist_disabled_skips(monkeypatch)
     assert admission.lease is None and db.events == []
 
 
-def test_admission_sets_holder_attrs_and_release_clears_them(monkeypatch):
+@pytest.mark.parametrize("kind", ["client", "owner"])
+def test_admission_sets_holder_attrs_and_release_clears_them(monkeypatch, kind):
     monkeypatch.setattr(
         "agent.turn_liveness.resolve_turn_liveness_settings", lambda cfg: (None, 1.0)
     )
     db = _Db()
-    agent = _agent(db)
+    agent = _wired(db, kind)
     admission = _admit(agent)
     lease = admission.lease
     assert isinstance(lease, DurableTurnLease)
@@ -101,8 +138,11 @@ def test_admission_sets_holder_attrs_and_release_clears_them(monkeypatch):
     assert agent._active_session_turn_lease_ttl_seconds is None
 
 
-def test_timeout_and_interrupt_early_results():
-    agent = _agent(_Db(acquired=False))
+@pytest.mark.parametrize("kind", ["client", "owner"])
+def test_timeout_and_interrupt_early_results(monkeypatch, kind):
+    # The owner's wait loop runs here; a zero wait makes the first miss its timeout.
+    monkeypatch.setattr("agent.turn_facade_lease.LEASE_WAIT_SECONDS", 0.0)
+    agent = _wired(_Db(acquired=False), kind)
     admission = _admit(agent, [{"role": "user", "content": "x"}])
     assert admission.lease is None
     assert admission.early_result["failed"] is True
@@ -112,11 +152,213 @@ def test_timeout_and_interrupt_early_results():
     assert admission.early_result["failure_retryable"] is True
     assert admission.early_result["messages"] == [{"role": "user", "content": "x"}]
 
-    agent = _agent(_Db(acquired=False), _interrupt_requested=True, _interrupt_message="stop")
+    agent = _wired(_Db(acquired=False), kind, _interrupt_requested=True, _interrupt_message="stop")
     agent.clear_interrupt = lambda: None
     admission = _admit(agent)
     assert admission.early_result["interrupted"] is True
     assert admission.early_result["interrupt_message"] == "stop"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_unadmitted_retry_preserves_original_row(monkeypatch, interrupted):
+    from agent.session_persistence import adopt_unanswered_turn
+
+    monkeypatch.setattr("agent.turn_facade_lease.LEASE_WAIT_SECONDS", 0.0)
+    agent = _wired(_Db(acquired=False), "owner", _interrupt_requested=interrupted)
+    row = {"role": "user", "content": "question", "message_uid": "original"}
+    history = [row]
+    assert adopt_unanswered_turn(history, "question", agent)
+    admission = _admit(agent, history)
+    assert admission.input_already_stored
+    assert admission.early_result["messages"] == [row]
+    assert not admission.early_result.get("failure_retryable")
+    assert agent._pending_cli_user_message is None and agent._adopted_turn is None
+
+
+def test_interrupt_before_any_wait_does_not_blame_another_process():
+    """Ctrl+C right after submit lands before the first lease attempt (tracker #134889 N4): nothing
+    else held the session, so the reply must not say it stopped waiting for another process."""
+    agent = _agent(_Db(acquired=False), _interrupt_requested=True)
+    agent.clear_interrupt = lambda: None
+    reply = _admit(agent).early_result["final_response"]
+    assert "another Hermes process" not in reply and "not processed" in reply
+
+    class _HeldDb(_Db):
+        def acquire_session_turn_lease(self, session_id, holder, **kwargs):
+            kwargs["on_wait"](0.5)  # another holder seen, then the user interrupted the wait
+            return False
+
+    agent = _agent(_HeldDb(), _interrupt_requested=True)
+    agent.clear_interrupt = lambda: None
+    assert "another Hermes process" in _admit(agent).early_result["final_response"]
+
+
+def test_owner_interrupt_before_any_wait_does_not_blame_another_process():
+    agent = _wired(_Db(acquired=False), "owner", _interrupt_requested=True)
+    agent.clear_interrupt = lambda: None
+    reply = _admit(agent).early_result["final_response"]
+    assert "another Hermes process" not in reply and "not processed" in reply
+
+    class _HeldDb(_Db):
+        def acquire_session_turn_lease(self, session_id, holder, **kwargs):
+            agent._interrupt_requested = True  # another holder seen, then the user interrupted the wait
+            return False
+
+    agent = _wired(_HeldDb(), "owner")
+    agent.clear_interrupt = lambda: None
+    assert "another Hermes process" in _admit(agent).early_result["final_response"]
+
+
+def _active_lease(db, kind="client"):
+    agent = _wired(db, kind)
+    calls = []
+    agent.interrupt = lambda msg, **kw: calls.append(msg)
+    lease = DurableTurnLease(agent, agent._session_db, "s1", "h", persistence=getattr(agent, "persistence", None))
+    lease.turn_active = True
+    return lease, calls
+
+
+@pytest.mark.parametrize("kind", ["client", "owner"])
+def test_refresh_tick_sqlite_lock_keeps_the_turn(kind):
+    from persistence.core.errors import StoreContention
+
+    db = _Db()
+
+    def locked(session_id, holder, **kwargs):
+        # The client store raises sqlite3's lock error; the owner's handle raises the contract's.
+        if kind == "client":
+            raise sqlite3.OperationalError("database is locked")
+        raise StoreContention("database is locked")
+
+    attempts = [locked, locked, lambda *a, **k: True]
+    db.refresh_session_turn_lease = lambda *a, **k: attempts.pop(0)(*a, **k)
+    lease, calls = _active_lease(db, kind)
+    # Fork: the tick retries inside itself; the backoff is stubbed so the test never sleeps.
+    lease._backoff_wait = lambda seconds: False
+
+    # False would cancel the refresher; a lock is a retried write, not a lost lease.
+    assert lease.refresh_tick() is None
+    assert attempts == []
+    assert calls == []
+    assert lease.interrupt_message is None
+    assert lease.stop.is_set() is False
+
+
+class _MovingClock:
+    """Wall clock that runs at real speed from a chosen instant, so the store's expiry stamps and
+    the lease's deadline arithmetic see the same time while real lock waits elapse."""
+
+    def __init__(self, at):
+        self._at, self._anchor = at, time.monotonic()
+
+    def time(self):
+        return self._at + (time.monotonic() - self._anchor)
+
+    def set(self, at):
+        self._at, self._anchor = at, time.monotonic()
+
+
+def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkeypatch):
+    """Real store handle + a real second-connection write lock. The local deadline never runs past the
+    row's committed expiry (a renewal that waited for the lock). Fork (operator ruling 2026-12-22):
+    a renewal still locked near expiry keeps the turn while the row names this holder, stops it once
+    the row names a successor, and stops it BEFORE expiry when ownership cannot be read."""
+    from agent import turn_facade_lease
+    from persistence.sqlite.authority import coordination as sqlite_coordination
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+
+    clock = _MovingClock(1000.0)
+    fake_time = SimpleNamespace(time=clock.time, monotonic=time.monotonic, sleep=time.sleep)
+    monkeypatch.setattr(turn_facade_lease, "time", fake_time)
+    monkeypatch.setattr(sqlite_coordination, "time", fake_time)
+
+    path = tmp_path / "state.db"
+    handle = open_persistence(profile_scope(home=tmp_path))
+    seed_session(handle, "s1", "test")
+    coordination = handle.coordination
+    assert coordination.try_acquire_turn_lease(session_id="s1", holder="h")
+    events = []
+    agent = SimpleNamespace(session_id="s1", interrupt=lambda msg, **kw: events.append((clock.time(), msg)))
+    lease = DurableTurnLease(agent, _Unused(), "s1", "h",
+                             expires_at=coordination.turn_lease_expires_at(session_id="s1", holder="h"),
+                             persistence=handle)
+    lease.turn_active = True
+
+    def row_expiry() -> float:
+        committed = coordination.turn_lease_expires_at(session_id="s1", holder="h")
+        assert committed is not None, "the turn lost its lease row"
+        return committed
+
+    def write_lock():
+        conn = sqlite3.connect(path, timeout=0)
+        conn.execute("BEGIN IMMEDIATE")
+        return conn
+
+    # A renewal that waits on the lock still succeeds, and the deadline it adopts is not later than
+    # the expiry the store committed (stamped before the wait). The lock is released only once the
+    # renewal has provably been refused by it (its first retry sleep), never on a timer.
+    clock.set(1060.0)
+    admitted_expiry = row_expiry()
+    blocker = write_lock()
+    refused = threading.Event()
+    holder = raw_holder(handle)
+    real_retry_sleep = holder._sleep_before_write_retry
+
+    def retry_sleep(deadline, patience_s):
+        refused.set()
+        return real_retry_sleep(deadline, patience_s)
+
+    monkeypatch.setattr(holder, "_sleep_before_write_retry", retry_sleep)
+    worker = threading.Thread(target=lease.refresh_tick)
+    worker.start()
+    assert refused.wait(10), "renewal never reached the locked write"
+    blocker.rollback()
+    blocker.close()
+    worker.join(10)
+    assert not worker.is_alive()
+    assert events == []
+    assert row_expiry() > admitted_expiry, "the delayed renewal must have renewed the row"
+    assert lease._authority_deadline <= row_expiry()
+
+    # Near expiry with the lock held throughout. Backoffs are stubbed and capped, so a tick that never
+    # returns fails here instead of stalling the run.
+    real_owner = lease._row_owner_while_locked
+    waits = []
+
+    def backoff(seconds):
+        waits.append(seconds)
+        assert len(waits) < 5, "refresh_tick kept retrying"
+        return False
+
+    def locked_tick(owner_reads):
+        """One tick near expiry under the write lock; ownership reads follow ``owner_reads``."""
+        events.clear()
+        waits.clear()
+        monkeypatch.setattr(lease, "_backoff_wait", backoff)
+        monkeypatch.setattr(lease, "_row_owner_while_locked", lambda: owner_reads.pop(0)())
+        clock.set(row_expiry() - 3.0)
+        blocker = write_lock()
+        try:
+            return lease.refresh_tick()
+        finally:
+            blocker.rollback()
+            blocker.close()
+
+    # The row still names this holder (real WAL read): retried, not interrupted. Then a successor.
+    assert locked_tick([real_owner, lambda: False]) is False
+    assert len(waits) == 1
+    assert [msg for _, msg in events] == ["Session turn lease lost; stopping to protect the transcript."]
+
+    # Ownership unreadable: stop while the row is still unexpired.
+    lease.interrupt_message = None
+    assert locked_tick([lambda: None]) is False
+    assert waits == []
+    assert [msg for _, msg in events] == [
+        "Session turn lease could not be refreshed; stopping to protect the transcript."
+    ]
+    assert events[0][0] < row_expiry()
+    handle.close()
 
 
 def test_interrupt_turn_only_while_active():
@@ -177,7 +419,7 @@ def _refresh_lease(monkeypatch, outcomes):
 def test_refresh_locked_once_then_ok_does_not_interrupt(monkeypatch):
     import sqlite3
 
-    lease, clock, calls, interrupts, waits = _refresh_lease(
+    lease, _clock, calls, interrupts, waits = _refresh_lease(
         monkeypatch, [sqlite3.OperationalError("database is locked"), True]
     )
     assert lease.refresh_tick() is None  # timer keeps running
@@ -225,7 +467,7 @@ def test_refresh_locked_then_row_taken_over_interrupts_once(monkeypatch):
     import sqlite3
 
     locked = [sqlite3.OperationalError("database is locked")] * 20
-    lease, clock, calls, interrupts, waits = _refresh_lease(monkeypatch, locked + [False])
+    lease, _clock, calls, interrupts, _waits = _refresh_lease(monkeypatch, locked + [False])
     _with_owner_db(lease, lambda reads: "h")
     assert lease.refresh_tick() is False
     assert interrupts == ["Session turn lease lost; stopping to protect the transcript."]
@@ -262,7 +504,7 @@ def test_refresh_locked_successor_claims_expired_row_interrupts_within_one_step(
     import sqlite3
 
     locked = [sqlite3.OperationalError("database is locked")] * 40
-    lease, clock, calls, interrupts, waits = _refresh_lease(monkeypatch, locked)
+    lease, clock, _calls, interrupts, waits = _refresh_lease(monkeypatch, locked)
     acquired_at = clock[0] - 60.0
     takeover_at = acquired_at + LEASE_TTL_SECONDS + 1.0
     db = _with_owner_db(lease, lambda reads: "succ" if clock[0] >= takeover_at else "h")
@@ -279,7 +521,7 @@ def test_refresh_locked_and_owner_read_fails_keeps_ttl_margin_give_up(monkeypatc
     from agent import turn_facade_lease as mod
 
     locked = [sqlite3.OperationalError("database is locked")] * 40
-    lease, clock, calls, interrupts, waits = _refresh_lease(monkeypatch, locked)
+    lease, clock, _calls, interrupts, _waits = _refresh_lease(monkeypatch, locked)
     acquired_at = clock[0] - 60.0
     _with_owner_db(lease, lambda reads: sqlite3.OperationalError("disk I/O error"))
     assert lease.refresh_tick() is False
@@ -289,7 +531,7 @@ def test_refresh_locked_and_owner_read_fails_keeps_ttl_margin_give_up(monkeypatc
 
 
 def test_refresh_returning_false_interrupts_immediately(monkeypatch):
-    lease, clock, calls, interrupts, waits = _refresh_lease(monkeypatch, [False])
+    lease, _clock, calls, interrupts, waits = _refresh_lease(monkeypatch, [False])
     assert lease.refresh_tick() is False
     assert interrupts == ["Session turn lease lost; stopping to protect the transcript."]
     assert len(calls) == 1 and waits == []
@@ -297,7 +539,7 @@ def test_refresh_returning_false_interrupts_immediately(monkeypatch):
 
 def test_real_state_db_write_lock_past_busy_timeout_kills_no_turn(tmp_path, monkeypatch):
     """2026-10-18 04:18: a VACUUM held the state.db writer past the write patience and every live
-    turn's refresh raised "database is locked". Against a REAL SessionDB, a foreign writer holding
+    turn's refresh raised "database is locked". Against a REAL store handle, a foreign writer holding
     the lock for several write-patience windows must kill zero turns, and the row is renewed once
     the lock clears. Time is scaled down (patience 0.2 s, TTL 8 s, lock 3 s > the writer's
     1 s busy timeout); the shape is the incident's."""
@@ -305,21 +547,22 @@ def test_real_state_db_write_lock_past_busy_timeout_kills_no_turn(tmp_path, monk
     import time
 
     from agent import turn_facade_lease as mod
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    monkeypatch.setattr(SessionDB, "_WRITE_PATIENCE_S", 0.2)
+    monkeypatch.setattr(mod, "_REFRESH_WRITE_PATIENCE_S", 0.2)
     monkeypatch.setattr(mod, "LEASE_TTL_SECONDS", 8.0)
     monkeypatch.setattr(mod, "LEASE_REFRESH_SAFETY_MARGIN_SECONDS", 2.0)
     monkeypatch.setattr(mod, "_REFRESH_RETRY_BACKOFF_SECONDS", (0.1, 0.2))
     path = tmp_path / "state.db"
-    db = SessionDB(path)
-    db.create_session("s1", source="test")
+    handle = open_persistence(profile_scope(home=tmp_path))
+    seed_session(handle, "s1", "test")
     holder = "pid=0:turn=live"
-    assert db.try_acquire_session_turn_lease("s1", holder, ttl_seconds=8.0)
-    agent = _agent(db)
+    assert handle.coordination.try_acquire_turn_lease(session_id="s1", holder=holder, ttl_seconds=8.0)
+    agent = _agent(_Unused(), persistence=handle)
     interrupts = []
     agent.interrupt = lambda msg, **kw: interrupts.append(msg)
-    lease = DurableTurnLease(agent, db, "s1", holder)
+    lease = DurableTurnLease(agent, agent._session_db, "s1", holder, persistence=handle)
     lease.turn_active = True
 
     def expires_at():
@@ -342,13 +585,14 @@ def test_real_state_db_write_lock_past_busy_timeout_kills_no_turn(tmp_path, monk
     assert time.monotonic() - started >= 3.0  # it really waited out the lock
     assert interrupts == [] and lease.interrupt_message is None
     assert expires_at() > before
-    db.release_session_turn_lease("s1", holder)
+    handle.coordination.release_turn_lease(session_id="s1", holder=holder)
+    handle.close()
 
 
 def test_refresh_retry_stops_quietly_when_turn_ends(monkeypatch):
     import sqlite3
 
-    lease, clock, calls, interrupts, waits = _refresh_lease(
+    lease, _clock, calls, interrupts, _waits = _refresh_lease(
         monkeypatch, [sqlite3.OperationalError("database is locked")]
     )
 

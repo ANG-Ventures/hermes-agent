@@ -422,10 +422,12 @@ def test_busy_home_at_queue_cap_leaves_the_turn_pending_until_the_queue_drains(t
         release.set()
         while adapter._background_tasks:
             await asyncio.gather(*list(adapter._background_tasks))
+            await asyncio.sleep(0)  # gather() of finished tasks does not yield, so their discard callbacks never run
         await bw.reconcile(runner, state=state)                       # drained: admitted
         await bw.reconcile(runner, state=state)
         while adapter._background_tasks:
             await asyncio.gather(*list(adapter._background_tasks))
+            await asyncio.sleep(0)  # gather() of finished tasks does not yield, so their discard callbacks never run
         return received
 
     received = asyncio.run(go())

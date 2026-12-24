@@ -64,7 +64,7 @@ def _best_effort(label: str, fn) -> None:
 
 
 def _stop_all_lightpanda() -> None:
-    from tools.browser_lightpanda import stop_all_lightpanda
+    from browser.lightpanda import stop_all_lightpanda
     stop_all_lightpanda()
 
 
@@ -309,7 +309,7 @@ def _terminate_verified_daemon(daemon_pid: int, session_name: str, log) -> bool:
     between check and kill is refused); False (logged via ``log``) when no fingerprint.
     Raises on OS errors."""
     from gateway.status import get_process_start_time
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     daemon_start = get_process_start_time(daemon_pid)
     if daemon_start is None:
         log("Refusing to reap browser daemon PID %d (session %s): no start-time fingerprint available",
@@ -382,7 +382,7 @@ def _reap_orphaned_browser_sessions():
     # Lightpanda servers keep their own records (no socket dir); sweep them with the
     # same owner-liveness rule BEFORE the daemon scan, which may return early.
     def _reap_lp():
-        from tools.browser_lightpanda import reap_orphaned_lightpanda
+        from browser.lightpanda import reap_orphaned_lightpanda
         reap_orphaned_lightpanda()
     _best_effort("Lightpanda orphan reap", _reap_lp)
 
@@ -505,8 +505,11 @@ def _kill_process_tree(proc: "subprocess.Popen") -> None:
 
 
 def _legacy_kill_process_tree(proc: "subprocess.Popen") -> None:
-    """Local tree-kill (SIGTERM then SIGKILL to the process group) — fallback when
-    agent.deadline is unavailable; tests pin this signal sequence."""
+    """Local tree-kill (fallback when agent.deadline is unavailable; tests pin
+    the signal sequence). A child leading its own group gets SIGTERM then
+    SIGKILL via killpg; a shared-group child can never be killpg'd (that is OUR
+    group), so it and its psutil-snapshotted descendants are killed
+    individually."""
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
@@ -526,12 +529,38 @@ def _legacy_kill_process_tree(proc: "subprocess.Popen") -> None:
     try:
         pgid = os.getpgid(proc.pid)
     except (ProcessLookupError, OSError):
-        return
-    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        pgid = None
+    # Signal the group only when the child leads it (start_new_session / process_group=0):
+    # a child spawned into our group resolves pgid to OUR process group and killpg would
+    # take the whole Hermes tree down with it, and a recycled PID can resolve to a foreign
+    # group. The direct child still gets proc.kill() either way. Same ownership check as
+    # hermes_cli/_subprocess_compat._legacy_kill_process_tree.
+    descendants = []
+    if pgid is not None and pgid == proc.pid:
+        for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+            try:
+                killpg(pgid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                break
+    else:
+        # No group signal is safe, so descendants are killed individually;
+        # a bare proc.kill() would leave them holding the capture pipe's write
+        # end open (the #68915 communicate() hang). The snapshot must precede
+        # the parent kill: once the parent exits, children reparent and psutil
+        # can no longer find them (process_registry._terminate_host_pid).
         try:
-            killpg(pgid, sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            return
+            import psutil
+
+            descendants = psutil.Process(proc.pid).children(recursive=True)
+        except Exception:
+            descendants = []
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    for child in descendants:
+        with contextlib.suppress(Exception):
+            child.kill()
 
 
 def _pid_exists(pid: int) -> bool:
@@ -696,7 +725,7 @@ def _cleanup_single_browser_session(task_id: str) -> None:
     # accept one and would make _get_session_info() renew the session mid-cleanup.
     if (session_info.get("features") or {}).get("lightpanda"):
         try:
-            from tools.browser_lightpanda import stop_lightpanda
+            from browser.lightpanda import stop_lightpanda
             stop_lightpanda(session_info.get("session_name", ""))
         except Exception as e:
             _bt.logger.warning("lightpanda stop failed for task %s: %s", task_id, e)
@@ -723,10 +752,15 @@ def cleanup_all_browsers() -> None:
         cleanup_browser(task_id)
 
     try:  # tear down CDP supervisors so background threads exit
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop_all()
     except Exception:
         pass
+
+    def _stop_harness():
+        from tools.browser_use_cli import stop_harness_daemons
+        stop_harness_daemons()
+    _best_effort("Browser Use harness daemon stop", _stop_harness)
 
     _install._discover_homebrew_node_dirs.cache_clear()
     _bt._chromium_autoinstall_attempted = False

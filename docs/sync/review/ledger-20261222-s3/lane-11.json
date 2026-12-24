@@ -1,0 +1,45 @@
+{
+ "lane": "11",
+ "card": "t_0f21b34f",
+ "resolved": [
+  "hermes_cli/gateway.py",
+  "hermes_cli/gateway_launchd.py",
+  "hermes_cli/gateway_migrate.py",
+  "hermes_cli/profiles.py",
+  "hermes_cli/gateway_service_owner.py",
+  "hermes_cli/version_info.py",
+  "hermes_cli/web_routers/files.py",
+  "hermes_cli/web_server_app.py",
+  "hermes_cli/worktree_ops.py",
+  "tests/hermes_cli/test_gateway.py",
+  "tests/hermes_cli/test_gateway_migrate_multiplex.py",
+  "hermes_cli/_subprocess_compat.py",
+  "hermes_cli/profile_distribution.py",
+  "hermes_cli/psutil_android.py",
+  "hermes_cli/update_cmd_fleet.py",
+  "hermes_cli/update_cmd_git.py",
+  "hermes_cli/web_git.py",
+  "hermes_cli/web_routers/sessions.py",
+  "hermes_cli/web_server.py",
+  "hermes_cli/web_server_config.py",
+  "tests/hermes_cli/test_version_info.py",
+  "tests/hermes_cli/test_web_server_files.py",
+  "tests/hermes_cli/test_web_server_session_search.py",
+  "tests/hermes_cli/test_web_server_sessiondb_eventloop.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "persistence/sqlite/conversation/_store/title_search.py",
+  "persistence/sqlite/conversation/sessions.py",
+  "tests/hermes_cli/test_gateway_remove_legacy_units.py",
+  "tests/hermes_cli/test_worktree_selfheal.py",
+  "tests/persistence_sqlite/conversation_store/test_title_search.py"
+ ],
+ "followups": [
+  "persistence/sqlite/conversation/sessions.py is changed by lane 44 too (static_prefix_len on update_system_prompt). The copy on this branch already holds BOTH changes (git merge-file, 0 conflicts, against s3/lane-44 2f1792a5bf3c). Take this lane's copy whole, together with lane 44's _store/sessions.py; do not take lane 44's copy after it, that drops search_by_title.",
+  "gateway/run_config_loaders.py (lane 32) must keep the fork's provider_routing_agent_kwargs: gateway/kanban_boomerang_wake.py, cron/scheduler.py, gateway/run_background.py, gateway/session_execution.py and tools/delegation_unit_worker.py use it. lane-32-wip has it.",
+  "tui_gateway/server.py (lane 43) must keep enable_checkout_admission: hermes_cli/web_server_app.py imports it inside a try, so a loss only logs and the serve admission hold is gone. lane-43-wip has it.",
+  "hermes_state_ext.py (no lane, fork only) must stay with _session_title_search_like, _session_title_search_platform_sources and _session_title_search_score: _store/title_search.py imports them. Do not delete it with the old session store.",
+  "hermes_cli/web_server_files.py (no lane, merges clean) must keep the fork's _managed_broken_entry; gateway/config_env.py (no lane, merges clean) must keep the fork's inspect_only_load. Both are imported by this lane's files."
+ ]
+}

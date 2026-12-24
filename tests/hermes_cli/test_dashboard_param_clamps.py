@@ -9,12 +9,12 @@ unbounded/inverted ``days`` forces full-history InsightsEngine work.
 
 from __future__ import annotations
 
-import threading
+from contextlib import closing
 
 import pytest
 
 fastapi = pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
 
 @pytest.fixture()
@@ -22,19 +22,15 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "clamp-test-token")
     from hermes_cli import web_server
+    monkeypatch.setattr(web_server, "_SESSION_TOKEN", "clamp-test-token")
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    with TestClient(web_server.app, raise_server_exceptions=False) as c:
-        # The lifespan starts a daemon ``statedb-eager-reconcile`` thread that
-        # creates this fresh state.db with a writable open.  On SQLite builds
-        # that keep a new store in journal_mode=DELETE (CI's 3.50.4) each of
-        # its schema commits locks readers out; a descheduled commit outlasts
-        # the read-only open's 1.0 s busy timeout and the in-range requests
-        # 500 with "database is locked" (run 36069213079).  These tests are
-        # about query-param clamps, not startup contention: wait for it.
-        for t in threading.enumerate():
-            if t.name == "statedb-eager-reconcile":
-                t.join(timeout=30)
-                assert not t.is_alive(), "statedb-eager-reconcile never finished"
+    # The owner initializes storage, not GET requests or an unrelated lifespan.
+    with open_persistence(profile_scope()) as store:
+        seed_session(store, "clamp-session", "cli")
+
+    with closing(TestClient(web_server.app, raise_server_exceptions=False)) as c:
         c.headers["Authorization"] = "Bearer clamp-test-token"
         yield c
 
@@ -59,6 +55,8 @@ class TestSessionPaginationClamps:
     def test_in_range_limit_accepted(self, client):
         r = client.get("/api/sessions", params={"limit": 50})
         assert r.status_code == 200
+        assert r.json()["limit"] == 50
+        assert [row["id"] for row in r.json()["sessions"]] == ["clamp-session"]
 
 
 class TestAnalyticsDaysClamps:

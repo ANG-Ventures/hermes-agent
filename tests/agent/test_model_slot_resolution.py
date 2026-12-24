@@ -151,8 +151,8 @@ def _make_agent(model, provider="cpa"):
     with (
         patch("hermes_cli.config.load_config", return_value=cfg),
         patch("hermes_cli.config.load_config_readonly", return_value=cfg),
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         return AIAgent(
@@ -309,8 +309,9 @@ def _evict_probe(cfg_model, agent, override=None):
         _session_model_override=lambda _k: override,
     )
     from gateway.run_agent_cache import GatewayAgentCacheMixin as _Cache
+    runner._fallback_baseline_model = lambda k, s, a, **kw: _Cache._fallback_baseline_model(runner, k, s, a, **kw)
     runner._is_intentional_model_switch = lambda k, a, c: _Cache._is_intentional_model_switch(runner, k, a, c)
-    turn_ctx = SimpleNamespace(session_key="s1", agent_holder=[agent], result_holder=[{"failed": False}])
+    turn_ctx = SimpleNamespace(session_key="s1", source=None, agent_holder=[agent], result_holder=[{"failed": False}])
     with patch("gateway.run._resolve_gateway_model", return_value=cfg_model):
         GatewayTurnMixin._run_agent_evict_on_fallback(runner, turn_ctx)
     return evicted
@@ -333,8 +334,8 @@ def test_configured_context_ceiling_kept_for_a_slot_default(home):
     with (
         patch("hermes_cli.config.load_config", return_value=cfg),
         patch("hermes_cli.config.load_config_readonly", return_value=cfg),
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         seat = AIAgent(

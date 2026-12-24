@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import agent.chat_completion_helpers  # noqa: F401 -- the stream imports it lazily, and that import reads the clock
 from agent.codex_runtime import run_codex_stream
 
 

@@ -1,0 +1,52 @@
+{
+ "lane": "10",
+ "branch": "parity/s1/lane-10",
+ "base": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+ "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+ "resolved": [
+  "agent/command_token_source.py",
+  "hermes_cli/model_switch_providers.py",
+  "hermes_cli/provider_catalog.py",
+  "agent/bedrock_adapter.py",
+  "agent/codex_responses_adapter.py",
+  "hermes_cli/auth_nous.py",
+  "plugins/web/firecrawl/provider.py",
+  "agent/credential_pool.py",
+  "tests/agent/test_anthropic_thinking_disable.py",
+  "providers/base.py",
+  "tests/hermes_cli/test_gpt6_tiers_registration.py",
+  "tests/agent/test_run_agent_codex_responses.py",
+  "agent/credential_pool_plugin.py",
+  "tests/agent/test_model_metadata.py",
+  "tests/agent/test_usage_pricing.py",
+  "tests/hermes_cli/test_inventory_pricing.py",
+  "agent/retry_utils.py",
+  "tests/agent/transports/test_chat_completions.py",
+  "hermes_cli/models.py",
+  "hermes_cli/auth_codex.py",
+  "hermes_cli/models_catalog_static.py",
+  "agent/transports/codex_app_server_session.py",
+  "agent/anthropic_message_convert.py",
+  "agent/reasoning_effort.py",
+  "agent/usage_pricing.py",
+  "agent/codex_runtime.py",
+  "agent/anthropic_adapter.py",
+  "hermes_cli/auth_oauth_pkce_plugin.py",
+  "agent/model_metadata.py",
+  "agent/auxiliary_client.py",
+  "agent/transports/chat_completions.py",
+  "hermes_cli/inventory.py",
+  "agent/chat_completion_helpers.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "agent/auxiliary_task_config.py"
+ ],
+ "followups": [
+  "tests/agent/test_preserved_thinking_flag.py needs `test_direct_anthropic_unchanged_by_flag` (line 83) to expect `[\"sig-1\", \"sig-2\"]`. The test pins the contract upstream replaced.",
+  "tests/agent/test_thinking_cache_prefix_stability.py needs a new `_GOLDEN[\"direct\"]` hash. The probe gave 7a389e8ccb0d950e05d72f1743bd65bf78302dba3b06690ecc1057be1151490d; recompute it on the assembled tree. The `flag-off` hash still matches.",
+  "tests/agent/test_claude_opus_sonnet_5_6_rollout.py needs the `claude-sonnet-5-5` row of `BASE` changed: first value False, last value `{\"thinking\": {\"type\": \"between_tools\"}}`.",
+  "agent/route_binding.py needs the fork's lane-door check and service-tier re-gate if voice turns should follow the same rules as fallback. Today only the inline fallback swap has them.",
+  "hermes_cli/main_provider_setup.py line 906 could pass a `provider_seam` snapshot to `listed_canonical_providers()`. It works without it."
+ ]
+}

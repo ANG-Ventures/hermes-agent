@@ -1,0 +1,106 @@
+{
+ "lane": "20",
+ "card": "t_688669c6",
+ "branch": "parity/s3/lane-20",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+ "resolved": [
+  "providers/__init__.py",
+  "hermes_cli/models.py",
+  "hermes_cli/models_catalog_static.py",
+  "agent/gemini_model_family.py",
+  "agent/gemini_urls.py",
+  "hermes_cli/inventory.py",
+  "hermes_cli/runtime_provider.py",
+  "tests/hermes_cli/test_inventory_pricing.py",
+  "providers/base.py",
+  "hermes_cli/config_providers.py",
+  "hermes_cli/context_switch_guard.py",
+  "hermes_cli/fallback_config.py",
+  "hermes_cli/model_catalog.py",
+  "hermes_cli/providers.py",
+  "hermes_cli/web_routers/models.py",
+  "plugins/model-providers/anthropic/__init__.py",
+  "tests/hermes_cli/test_gpt6_tiers_registration.py",
+  "tests/hermes_cli/test_list_picker_providers.py",
+  "tests/hermes_cli/test_ollama_cloud_auth.py",
+  "tests/hermes_cli/test_runtime_provider_resolution.py",
+  "tests/plugins/model_providers/test_solstice_profile.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tests/_fixtures/pooled_state_reset.py",
+  "tests/_fixtures/provider_registry_isolation.py",
+  "tests/agent/subagents/test_delegation_provider_selection.py",
+  "tests/agent/test_account_usage_policy.py",
+  "tests/agent/test_auxiliary_max_tokens_profile_optin.py",
+  "tests/agent/test_credential_pool_logins.py",
+  "tests/agent/test_init_fallback_on_client_error.py",
+  "tests/agent/test_model_http_client_creation.py",
+  "tests/agent/test_prompt_cache_clock_process_route.py",
+  "tests/gateway/test_session_oauth_override.py",
+  "tests/hermes_cli/test_auth_oauth_pkce_plugin.py",
+  "tests/hermes_cli/test_codex_leftover_vendor_base_url.py",
+  "tests/hermes_cli/test_context_switch_guard.py",
+  "tests/hermes_cli/test_external_process_override_fallback.py",
+  "tests/hermes_cli/test_external_process_picker_auth.py",
+  "tests/hermes_cli/test_inventory.py",
+  "tests/hermes_cli/test_model_switch_overlay_provider_id.py",
+  "tests/hermes_cli/test_models_process_fingerprint.py",
+  "tests/hermes_cli/test_models_relay_base_url.py",
+  "tests/hermes_cli/test_oauth_core_seams.py",
+  "tests/hermes_cli/test_plugin_host_mixed_profiles.py",
+  "tests/hermes_cli/test_sdk_lifecycle.py",
+  "tests/hermes_cli/test_status_report_contract.py",
+  "tests/hermes_cli/test_web_oauth_cli_login.py",
+  "tests/hermes_cli/test_web_oauth_pkce_router.py",
+  "tests/plugins/model_providers/test_google_ai_ultra.py",
+  "tests/provider_generation.py",
+  "tests/providers/test_missing_credentials_hints.py",
+  "tests/providers/test_provider_plugin_concurrent_scan.py",
+  "tests/providers/test_provider_plugin_update.py",
+  "tests/providers/test_recalled_provider_plugins.py"
+ ],
+ "followups": [
+  {
+   "file": "tests/providers/test_registry_home_scope.py",
+   "where": "the registry reset",
+   "change": "lane 02: drop `_PROVIDER_LIST_CACHE` and the `.clear()` calls (the fork's provider tables are additive facades without a list cache). Use `keep_generation(monkeypatch, empty=(\"_REGISTRY\", \"_ALIASES\"))` from tests/provider_generation.py."
+  },
+  {
+   "file": "tests/_fixtures/provider_registry_isolation.py",
+   "where": "whole file",
+   "change": "lane 02 (branch parity/s3/lane-02-wip) edits this file too. Both versions only skip `_PROVIDER_LIST_CACHE`; on the fork they do the same thing. Take either one, not a union."
+  },
+  {
+   "file": "tests/conftest.py",
+   "where": "_pin_codex_context_policy_advertised",
+   "change": "lane 02: keep this fork autouse fixture (it is in parity/s3/lane-02-wip). Without it tests/hermes_cli/test_gpt6_tiers_registration.py has 3 red tests, because the runtime default policy `large` hides the -900k picker rows."
+  },
+  {
+   "file": "agent/models_dev.py",
+   "where": "the models-dev-refresh thread start",
+   "change": "lane 36: keep the fork's `target=contextvars.copy_context().run` (it is in parity/s3/lane-36-wip). Test: tests/hermes_cli/test_inventory_pricing.py::test_cold_models_dev_background_warm_keeps_the_callers_profile."
+  },
+  {
+   "file": "agent/reasoning_effort.py",
+   "where": "ASTRA_BASE_IDS",
+   "change": "lane 36: keep the fork's name (it is in parity/s3/lane-36-wip). agent/model_identity.py imports it, and the slot names of the Codex tier table do not resolve without it. Test: tests/cli/test_codex_service_tier_table.py."
+  },
+  {
+   "file": "agent/model_metadata.py",
+   "where": "_CODEX_OAUTH_CONTEXT_FALLBACK",
+   "change": "lane 36: gpt-6.1-sol must be 500_000 (upstream #155735; it is in parity/s3/lane-36-wip). Test: test_gpt6_tiers_registration.py::test_gpt61_tier_mates_share_the_codex_offline_default."
+  },
+  {
+   "file": "acp_adapter/gateway_session_meta.py",
+   "where": "line 107, the speed picker",
+   "change": "lane 43 or 50 (no lane owns the file): replace `model_supports_fast_mode(info.get('model'), provider=..., base_url=...)` with the route verdict, as agent/fast_mode.py does: `resolve_fast_mode_capability(model=..., provider=..., api_mode=info.get('api_mode') or infer_api_mode_from_provider(info.get('provider')), base_url=...).supported`. tests/cli/test_fast_route_capability.py::test_request_enforcement_call_sites_do_not_use_model_only_wrapper forbids the model-only wrapper."
+  },
+  {
+   "file": "website or apps/docs static model catalog JSON",
+   "where": "generated manifest",
+   "change": "assembler: rebuild it with the repo's model catalog build script after all lanes are in. 2 tests of tests/hermes_cli/test_model_catalog.py compare it with the curated lists."
+  }
+ ]
+}

@@ -9,6 +9,7 @@ import json
 
 import pytest
 
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.message_sanitization import close_interrupted_tool_sequence, is_interrupt_close_row
 from agent.replay_cleanup import canonicalize_replay_history
 from agent.transports.chat_completions import ChatCompletionsTransport
@@ -36,7 +37,7 @@ class _SendAgent:
 def _send(history):
     request, _ = build_api_messages(
         _SendAgent(), history, current_turn_user_idx=len(history) - 1,
-        ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="",
+        ext_prefetch_cache="", plugin_user_context="", active_system_prompt="",
     )
     return json.dumps(ChatCompletionsTransport().convert_messages(list(request)))
 
@@ -61,7 +62,7 @@ def test_provider_never_sees_a_stored_interrupt_close_placeholder_row():
     ]
     wire = _send(history)
     assert "Operation interrupted" not in wire
-    assert "[response interrupted]" in wire
+    assert _INTERRUPTED_PLACEHOLDER in wire
     # the durable rows are untouched (resume/boot sweep still read them)
     assert history[3]["content"] == _WAIT and is_interrupt_close_row(history[3])
 
@@ -88,7 +89,7 @@ def test_canonicalize_keeps_interrupt_close_flags_for_resume():
     rows = [{"role": "user", "content": "q"},
             {"role": "assistant", "content": _WAIT, "finish_reason": "interrupt_close", "_interrupt_close": True}]
     out = canonicalize_replay_history(rows)
-    assert out[-1]["content"] == "[response interrupted]"
+    assert out[-1]["content"] == _INTERRUPTED_PLACEHOLDER
     assert out[-1]["finish_reason"] == "interrupt_close" and out[-1]["_interrupt_close"] is True
     assert rows[-1]["content"] == _WAIT  # input never modified
 
@@ -99,7 +100,7 @@ def test_new_close_row_stores_hidden_shape_not_the_placeholder():
     row = msgs[-1]
     assert row["content"] == ""
     assert row["display_kind"] == "hidden"
-    assert row["api_content"] == "[response interrupted]"
+    assert row["api_content"] == _INTERRUPTED_PLACEHOLDER
     assert row["finish_reason"] == "interrupt_close" and row["_interrupt_close"] is True
     assert is_interrupt_close_row(row)
     msgs.append({"role": "user", "content": "next"})
@@ -191,5 +192,5 @@ def test_responses_replay_does_not_send_the_placeholder_from_native_message_item
     ]
     wire = json.dumps(_chat_messages_to_responses_input(canonicalize_replay_history(history)))
     assert "Operation interrupted" not in wire
-    assert "[response interrupted]" in wire and "kept" in wire
+    assert _INTERRUPTED_PLACEHOLDER in wire and "kept" in wire
     assert history[1]["codex_message_items"][0]["content"][0]["text"] == "Operation interrupted."

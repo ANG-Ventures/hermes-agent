@@ -26,6 +26,7 @@ isolated homes, the real config loader and real opened board handles:
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import os
 import re
@@ -184,9 +185,15 @@ def _check_delegation(kb, conn, monkeypatch) -> None:
     # return annotations match the delegated function's
     trees = {}
     for name, module in records.items():
-        path = REPO / (module.replace(".", "/") + ".py")
-        tree = trees.setdefault(path, ast.parse(path.read_text(encoding="utf-8")))
-        target = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+        # kanban_db re-exports schedule_task from its split module; look in the module it names first
+        homes = [module, getattr(importlib.import_module(module), name).__module__]
+        for home in homes:
+            path = REPO / (home.replace(".", "/") + ".py")
+            tree = trees.setdefault(path, ast.parse(path.read_text(encoding="utf-8")))
+            target = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name), None)
+            if target is not None:
+                break
+        assert target is not None, f"{name} is defined in none of {homes}"
         if target.returns is not None:
             assert store_cls.__dict__[name].__annotations__["return"] == ast.unparse(target.returns), name
 

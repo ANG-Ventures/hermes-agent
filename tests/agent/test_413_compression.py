@@ -22,9 +22,12 @@ import pytest
 
 from agent.context_compressor import SUMMARY_PREFIX, _DB_PERSISTED_MARKER
 from agent.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_STATUS
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 import run_agent
+from hermes_state import SessionDB
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
 # ---------------------------------------------------------------------------
@@ -34,13 +37,10 @@ import run_agent
 
 @pytest.fixture(autouse=True)
 def _no_compression_sleep(monkeypatch):
-    """Short-circuit the 2s time.sleep between compression retries.
-
-    Production code has ``time.sleep(2)`` in multiple places after a 413/context
-    compression, for rate-limit smoothing. Tests assert behavior, not timing.
-    """
+    """Zero every sleep and the compression-retry pause; tests assert behavior, not timing."""
     import time as _time
     monkeypatch.setattr(_time, "sleep", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent.turn_interrupt_exit.COMPRESSION_RETRY_PAUSE_S", 0)
     from agent import retry_utils as _retry_utils
     monkeypatch.setattr(_retry_utils, "jittered_backoff", lambda *a, **k: 0.0)
 
@@ -107,8 +107,8 @@ def _noisy_png_data_url(seed: int, *, dimension: int = 256) -> str:
 
 def _new_test_agent(**kwargs):
     with (
-        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         a = AIAgent(
@@ -1562,7 +1562,7 @@ class TestPreflightCompression:
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
         ):
-            result = agent.run_conversation("hello", conversation_history=big_history)
+            agent.run_conversation("hello", conversation_history=big_history)
 
         mock_compress.assert_not_called()
 
@@ -1948,27 +1948,27 @@ class TestPreflightCompression:
         idle or threshold preflight can summarize the opaque checkpoint using its
         ciphertext-sized rough estimate.
         """
-        db_path = tmp_path / "state.db"
         session_id = "restored-native-checkpoint"
         checkpoint = {
             "type": "compaction",
             "encrypted_content": "opaque-checkpoint",
             "_issuer_kind": "codex_backend",
         }
-        db = SessionDB(db_path=db_path)
-        db.create_session(session_id, source="test")
-        db.append_message(session_id, "user", "before restart")
-        db.append_message(
-            session_id,
-            "assistant",
-            "checkpoint captured",
-            codex_reasoning_items=[checkpoint],
-        )
-        db.close()
+        with open_persistence(profile_scope(home=tmp_path)) as store:
+            seed_session(store, session_id, "test")
+            seed_messages(
+                store,
+                session_id,
+                {"role": "user", "content": "before restart"},
+                {
+                    "role": "assistant",
+                    "content": "checkpoint captured",
+                    "codex_reasoning_items": [checkpoint],
+                },
+            )
 
-        reopened = SessionDB(db_path=db_path)
-        history = reopened.get_messages_as_conversation(session_id)
-        reopened.close()
+        with open_persistence(profile_scope(home=tmp_path)) as reopened:
+            history = conversation(reopened, session_id)
         assert history[-1]["codex_reasoning_items"] == [checkpoint]
 
         agent: Any = _new_test_agent()
@@ -2058,7 +2058,7 @@ class TestToolResultPreflightCompression:
         large_result = "x" * 100_000
 
         with (
-            patch("model_tools.handle_function_call", return_value=large_result),
+            patch("tools.calls.handle_function_call", return_value=large_result),
             patch.object(agent, "_compress_context") as mock_compress,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
@@ -2112,7 +2112,7 @@ class TestToolResultPreflightCompression:
                 "agent.model_metadata.estimate_messages_tokens_rough",
                 side_effect=lambda *_a, **_k: next(assembled_estimates),
             ),
-            patch("model_tools.handle_function_call", return_value="x" * 100_000),
+            patch("tools.calls.handle_function_call", return_value="x" * 100_000),
             patch.object(
                 agent,
                 "_compress_context",

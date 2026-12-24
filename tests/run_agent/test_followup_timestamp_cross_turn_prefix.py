@@ -27,8 +27,8 @@ import pytest
 import gateway.run as gateway_run
 from gateway.run import _build_gateway_agent_history
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
+from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
-    SessionDB,
     _attach_real_session_db,
     _make_agent,
     _mock_response,
@@ -50,7 +50,7 @@ def _reload_replay(db_path, session_id):
     db = SessionDB(db_path=db_path)
     try:
         rows = db.get_messages_as_conversation(
-            session_id, include_timestamp=True, repair_alternation=True
+            session_id, repair_alternation=True
         )
     finally:
         db.close()

@@ -97,7 +97,7 @@ def test_every_manual_surface_passes_the_manual_label():
     attribution fails here — its compressions would log trigger=UNATTRIBUTED."""
     core = REPO / "agent" / "conversation_compression_manual.py"
     core_text = core.read_text(errors="replace")
-    assert 'trigger_reason="manual_compress_command"' in core_text, (
+    assert 'trigger_reason=trigger or "manual_compress_command"' in core_text, (
         "shared manual-compress core (compress_now) does not pass "
         "trigger_reason=manual_compress_command"
     )
@@ -105,7 +105,8 @@ def test_every_manual_surface_passes_the_manual_label():
         "gateway": REPO / "gateway" / "slash_commands.py",
         "tui": REPO / "tui_gateway" / "server.py",
         "cli": REPO / "hermes_cli" / "cli_session_mixin.py",
-        "acp": REPO / "acp_adapter" / "commands.py",
+        # An editor (ACP) compresses through the gateway's ``session.mutate compress``, which runs this handler.
+        "acp": REPO / "gateway" / "slash_commands_session.py",
     }
     for name, path in surfaces.items():
         text = path.read_text(errors="replace")

@@ -3,18 +3,46 @@
 import concurrent.futures
 import contextlib
 import contextvars
+import logging
 import time
 
+from cron import store_health
+from cron.constants import is_recurring
 
-def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None, lane="all",
-         report=None, scan_report=None):
+logger = logging.getLogger("cron.scheduler")
+
+# Log the yield at most once per episode (reset when the skew changes) to avoid per-interval spam.
+_YIELD_LOG_INTERVAL_SECONDS = 3600.0
+_last_yield_log: dict[str, object] = {}
+
+
+def _log_tick_yield_once(reason: str) -> None:
+    """Log the yield at error level once per episode (skew signature)."""
+    global _last_yield_log
+    now = time.monotonic()
+    last_reason = _last_yield_log.get("reason")
+    last_at = _last_yield_log.get("at", 0.0)
+    if last_reason != reason or (now - float(last_at)) >= _YIELD_LOG_INTERVAL_SECONDS:
+        logger.error(
+            "Cron tick yielded: this process is running stale code (%s) and a "
+            "fresher gateway owns the runtime lock — jobs will fire from that "
+            "process. Restart this one to reclaim its ticks.",
+            reason)
+    _last_yield_log = {"reason": reason, "at": now}
+
+
+def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None,
+         headless: bool = False, lane="all", report=None, scan_report=None):
     """``lane`` (cron/lanes.py): ``"all"`` (default, both lanes), ``"agent"`` or ``"script"``.
     ``report``: optional callable that receives exactly one ``cron.lanes.TickOutcome`` per call
     that returns. ``scan_report``: optional callable that receives the lane this tick holds the
     locks for, once the locks are taken (``"agent"`` for an ``"all"`` tick whose
-    ``.tick-script.lock`` was busy). The int return is unchanged."""
+    ``.tick-script.lock`` was busy). The int return is unchanged. ``headless``: see
+    ``_tick_admitted``."""
     from hermes_cli.backend_retirement import retirement
     from cron.lanes import LANES, TickOutcome, record_lock_wait
+    from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
+    from hermes_constants import get_hermes_home
 
     if lane not in LANES:
         raise ValueError(f"unknown cron lane {lane!r}")
@@ -23,6 +51,13 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
         if report is not None:
             with contextlib.suppress(Exception):
                 report(outcome)
+
+    # A plugin runs this profile's backend elsewhere, and that backend ticks this store: leave the
+    # lock, the due scan and every job (``no_agent`` scripts build no agent) to it. Checked here
+    # because every in-process ticker ends in this call, whatever gate its caller applied.
+    if run_elsewhere_for_home(get_hermes_home()) is not None:
+        _report(TickOutcome.DISPATCH_PAUSED)
+        return 0
 
     started = time.monotonic()
     try:
@@ -33,8 +68,8 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
                 _report(TickOutcome.REFUSED_RETIREMENT)
                 return 0
             return _tick_admitted(
-                verbose, adapters, loop, sync, can_dispatch=can_dispatch, lane=lane,
-                report=_report, scan_report=scan_report)
+                verbose, adapters, loop, sync, can_dispatch=can_dispatch, headless=headless,
+                lane=lane, report=_report, scan_report=scan_report)
     finally:
         record_lock_wait(f"tick:{lane}", time.monotonic() - started)
 
@@ -81,12 +116,60 @@ def _submit_missed_oneshot_notices(_sched, adapters, loop, lane: str):
         return None
 
 
+def _acquire_lane_locks_or_degrade(_sched, lane: str) -> "dict | None":
+    """``_acquire_lane_locks``, or ``None`` when the store cannot be written (read-only/full/denied:
+    a lock file cannot even be created): the store is then marked degraded and, except on a script
+    tick, the MCP orphan sweep still runs."""
+    try:
+        return _acquire_lane_locks(_sched, lane)
+    except OSError as exc:
+        if exc.errno not in store_health.UNWRITABLE_ERRNOS:
+            raise  # EMFILE/ENFILE etc. stay a FAILED tick (#87644)
+        lock_dir, _lock_file = _sched._get_lock_paths("script" if lane == "script" else "agent")
+        store_health.note_unwritable(exc, "tick lock unavailable", "lock", cron_dir=lock_dir)
+        if lane != "script":
+            _sched._sweep_mcp_orphans()
+        return None
+
+
+def _advance_or_drop_recurring(_sched, due_jobs: list) -> list:
+    """Persist the recurring jobs' advance before any runs; when the store refuses it, drop them
+    (no durable advance -> a crash mid-run would re-fire them, so skipping is the at-most-once
+    side). One-shots still go through their own fire claim."""
+    try:
+        _sched.advance_next_runs([job["id"] for job in due_jobs])
+        return due_jobs
+    except OSError as exc:
+        skipped = [j for j in due_jobs if is_recurring(j)]
+        store_health.note_unwritable(exc, f"skipped {len(skipped)} recurring job(s)", "advance", skipped)
+        return [j for j in due_jobs if not is_recurring(j)]
+
+
+def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
+    """Admission reconcile, legacy upgrade drain and dead-owner reap, run under the tick lock
+    before due jobs are read."""
+    from cron.scheduler_authority import reconcile_pending
+    if headless:
+        reconcile_pending(allow_connect=False)
+    else:
+        reconcile_pending()
+    # Upgrade drain for the retired CLI lane's records: never let it stop due jobs below.
+    try:
+        from cron.bot_chat_legacy import drain_legacy_pending
+        drain_legacy_pending()
+    except Exception as _legacy_exc:
+        _sched.logger.warning("Legacy Bot Chat pending drain failed: %s", _legacy_exc, exc_info=True)
+    _sched._maybe_reap_dead_owners()
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
-    lane: str = "all", report=lambda _outcome: None, scan_report=None):
+    headless: bool = False, lane: str = "all", report=lambda _outcome: None, scan_report=None):
     """Check and run all due jobs. File-locked so only one tick runs at a time (gateway ticker vs
     standalone daemon / manual tick). ``can_dispatch``: optional gate; false leaves due jobs for the
-    next allowed tick. Returns the number of jobs executed (0 if another tick holds the lock)."""
+    next allowed tick. ``headless``: the tick runs outside any gateway (system crontab, ``hermes
+    cron tick``) and must refuse agent jobs rather than spawn one. Returns the number of jobs
+    executed (0 if another tick holds the lock)."""
     from cron import scheduler as _sched
     from cron.lanes import TickOutcome
 
@@ -95,13 +178,13 @@ def _tick_admitted(
     # lock, ITS ticker dispatches. With no fresh holder (desktop-standalone) the tick proceeds.
     _skew = _sched._should_yield_tick_to_fresh_gateway()
     if _skew is not None:
-        _sched._log_tick_yield_once(f"boot={_skew[0]} disk={_skew[1]}")
+        _log_tick_yield_once(f"boot={_skew[0]} disk={_skew[1]}")
         raise _sched.CronTickYielded(_skew[0], _skew[1])
 
     # One lock per lane (.tick.lock / .tick-script.lock); "all" ticks the lanes it acquired.
-    held = _acquire_lane_locks(_sched, lane)
+    held = _acquire_lane_locks_or_degrade(_sched, lane)
     if not held:
-        report(TickOutcome.LOCK_BUSY)
+        report(TickOutcome.STORE_UNWRITABLE if held is None else TickOutcome.LOCK_BUSY)
         return 0
     scan_lane = lane if lane != "all" or len(held) == 2 else next(iter(held))
     if scan_report is not None:
@@ -143,15 +226,10 @@ def _tick_admitted(
                 report(TickOutcome.ADMISSION_HOLD)
                 return 0
 
-        # Bot-chat drain and dead-owner reap were serialized by the one .tick.lock before lanes;
-        # they run only on ticks that hold it (agent, all), never on the script lane.
+        # Admission reconcile, legacy drain and dead-owner reap are serialized by .tick.lock; they
+        # run only on ticks that hold it (agent, all), never on the script lane.
         if "agent" in held:
-            from cron.bot_chat_delivery import drain, drain_in_background
-            if sync:
-                drain()
-            else:
-                drain_in_background()
-            _sched._maybe_reap_dead_owners()
+            _pre_dispatch_housekeeping(_sched, headless)
         # Periodic worktree GC (6h, threaded) — the only sweep gateway-only boxes get.
         if agent_chores:
             try:
@@ -174,6 +252,9 @@ def _tick_admitted(
         if sync and notice_fut is not None:
             concurrent.futures.wait([notice_fut])
         _sched._sweep_stale_inflight_for_tick(due_jobs)
+        if headless:
+            from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
+            due_jobs = refuse_agent_jobs_without_gateway(due_jobs)
 
         if not due_jobs:
             # Idle tick: skip config load + pool setup, but still reap crashed jobs' MCP orphans.
@@ -184,6 +265,14 @@ def _tick_admitted(
                 # idle ticks so orphaned stdio children from crashed jobs are reaped even when nothing is
                 # due.
                 _sched.logger.info("%s - No jobs due", _sched._hermes_now().strftime('%H:%M:%S'))
+            store_health.recheck_idle()
+            if agent_chores:
+                _sched._sweep_mcp_orphans()
+            return 0
+
+        if store_health.dispatch_blocked(due_jobs):
+            # Known-unwritable store, re-probed at most once a minute: every advance/claim would
+            # fail, so skip them (the skip is recorded) and keep the tick's housekeeping alive.
             if agent_chores:
                 _sched._sweep_mcp_orphans()
             return 0
@@ -194,7 +283,11 @@ def _tick_admitted(
         # Advance next_run_at for recurring jobs FIRST, under the lock, before any execution
         # (at-most-once). Re-advancing running jobs keeps the grace window alive; mark_job_run
         # overwrites it on completion. Composes with the claim-time advance in claim_job_for_fire.
-        _sched.advance_next_runs([job["id"] for job in due_jobs])
+        due_jobs = _advance_or_drop_recurring(_sched, due_jobs)
+        if not due_jobs:
+            if agent_chores:
+                _sched._sweep_mcp_orphans()
+            return 0
 
         _max_workers = _sched._resolve_max_parallel_workers()
         if verbose:

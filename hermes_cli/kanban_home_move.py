@@ -42,7 +42,7 @@ def send_pointer(sub: dict, line: str) -> tuple[bool, str]:
     chat, thread = str(sub["chat_id"]), str(sub.get("thread_id") or "")
     target = f"{sub['platform']}:{chat}" + (f":{thread}" if thread and thread != chat else "")
     try:
-        from tools.send_message_tool import send_message_tool
+        from gateway.outbound.send import send_message_tool
 
         res = json.loads(send_message_tool({"action": "send", "target": target, "message": line}))
     except Exception as exc:  # a missing pointer must never fail the re-home

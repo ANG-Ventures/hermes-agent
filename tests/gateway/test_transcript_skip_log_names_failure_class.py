@@ -25,8 +25,14 @@ def test_safeguard_refusal_skip_log_says_refusal_not_overflow(caplog):
     }
     with caplog.at_level(logging.INFO, logger="gateway.run"):
         verdict = _classify(refusal, history_len=120)
-    # Persistence behaviour is unchanged: the overflow verdict still skips the transcript write.
-    assert verdict == (True, False, True)
+    # A stamped refusal is no overflow (upstream #134261): the user's turn is kept, and nothing calls it one.
+    assert verdict == (True, False, False)
+    assert not any("context-overflow failure" in r.getMessage() for r in caplog.records)
+
+    # An unstamped one still meets the bare-400 guess on a long session; the log names the real class.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="gateway.run"):
+        assert _classify({**refusal, "failure_reason": ""}, history_len=120) == (True, False, True)
     lines = [r.getMessage() for r in caplog.records if "Skipping transcript persistence" in r.getMessage()]
     assert len(lines) == 1
     assert "safeguard-refusal" in lines[0] and "context-overflow failure" not in lines[0]

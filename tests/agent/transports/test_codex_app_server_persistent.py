@@ -435,7 +435,7 @@ def test_runtime_passes_persistent_effort_deadline_and_ticker(monkeypatch):
     assert out["api_calls"] == 0 and out["final_response"].startswith("Persistent reasoning refused")
 
 
-def test_runtime_normal_turn_carries_only_the_restore_effort(monkeypatch):
+def test_runtime_normal_turn_carries_the_session_selection_and_the_restore_effort(monkeypatch):
     import agent.codex_runtime as rt
 
     seen: dict = {}
@@ -451,7 +451,9 @@ def test_runtime_normal_turn_carries_only_the_restore_effort(monkeypatch):
     monkeypatch.setattr(rt, "_close_codex_session", lambda *a: None)
     monkeypatch.setattr(rt, "_consume_user_interrupt", lambda agent, *a: (False, None))
     rt.run_codex_app_server_turn(agent, user_message="x", original_user_message="x", messages=[], effective_task_id="t")
-    assert seen == {"user_input": "x", "restore_effort": "medium", "restore_model": agent.model}
+    # model / reasoning_effort / service_tier: upstream v0.21.6 sends the session's selection every turn.
+    assert seen == {"user_input": "x", "restore_effort": "medium", "restore_model": agent.model,
+                    "model": agent.model, "reasoning_effort": "medium", "service_tier": None}
 
 
 # ---- route verdicts ------------------------------------------------------------------------------
@@ -657,7 +659,7 @@ def test_aiagent_end_to_end_persistent_then_medium_through_the_subprocess(fake_c
     assert any("codex persistent turn: waiting" in t for t in touches)
     starts = [m["params"] for m in _wire(fake_codex.log) if m.get("method") == "turn/start"]
     assert starts[0]["effort"] == "persistent" and starts[0]["model"] == ASTRA
-    assert starts[1]["effort"] == "medium" and starts[1]["model"] == "gpt-6.2-sol"
+    assert starts[1]["effort"] == "medium" and starts[1]["model"] == ASTRA  # the session's own model
 
 
 @pytest.mark.parametrize("persistent", [True, False])
@@ -758,7 +760,7 @@ def test_persistent_turn_failure_never_activates_a_fallback():
 
     tried: list = []
     agent = _agent(_has_pending_fallback=lambda: True, _try_activate_fallback=lambda **kw: tried.append(kw) or True,
-                   _buffer_diagnostic_status=lambda *a: None)
+                   _buffer_diagnostic_status=lambda *a: None, log_prefix="")
     assert activate_codex_app_server_fallback(agent, {"error": "rate limit exceeded"}) is False
     assert tried == []
     agent.reasoning_config = {"enabled": True, "effort": "medium"}

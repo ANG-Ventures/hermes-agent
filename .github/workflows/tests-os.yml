@@ -12,23 +12,27 @@ name: OS-specific tests
 # is where those markers actually execute:
 #
 #   macos    → ``-m platforms``    on macos-latest
-#   windows  → ``-m platforms``    on windows-latest-32-core and windows-latest-32-arm-core
+#   windows  → ``-m platforms``    on windows-latest
 #
 # (tests/conftest.py's ``pytest_collection_modifyitems`` hook skips
 # foreign-OS ``platforms(...)`` markers on each host, so one shared ``-m
 # platforms`` expression selects "this host's own marked tests" on either
 # lane — the helper narrows WHICH FILES get imported first.)
 #
-# Deliberately NOT sliced. The marked set is small (tens of tests, not
-# thousands), so one plain ``pytest`` process per OS is both faster and far
-# less machinery than the per-file parallel runner the Linux lane uses.
-# Each lane FAILS when it selects zero tests (pytest exit code 5) — a
+# The marked set is small next to the Linux suite, so one runner per OS is enough,
+# except on macOS, where the free 3-core runner takes two slices. Upstream's Windows
+# arm64 lane needs a larger runner this org does not have, so it is not here. Each lane
+# FAILS when it selects zero tests (pytest exit code 5) — a
 # renamed marker or bad selector can never report a green job that ran
 # nothing.
 
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       desktop_updater:
         description: >-
           Run the Windows desktop-update hand-off integration tests
@@ -64,6 +68,12 @@ on:
         type: boolean
         required: false
         default: true
+      strict_acceptance:
+        description: >-
+          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -71,8 +81,8 @@ permissions:
 # push:main keys by run_id and never cancels: under CI_MAIN_GROUP_PER_SHA two
 # main runs are live at once and a shared ref group would cancel one's child.
 concurrency:
-  group: tests-os-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+  group: tests-os-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
   os-tests:
@@ -84,9 +94,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS-only tests
+          # Two slices on the free standard runner (3 cores, 3 workers): one lane ran
+          # ~7.5 min and became the slowest required job once the Linux suite split.
+          - name: macOS-only tests (1/2)
             runner: macos-latest
             marker: macos
+            slice: 1/2
+            workers: ''
+          - name: macOS-only tests (2/2)
+            runner: macos-latest
+            marker: macos
+            slice: 2/2
+            workers: ''
           - name: Windows-only tests
             # fork 2026-08-30: 32-core Windows pool absent in this org (queues forever).
             # Upstream's windows-latest-32-arm-core lane is not added for the same reason.
@@ -96,14 +115,101 @@ jobs:
             # workflow validator fails the whole CI graph (startup_failure, 0 jobs) when no
             # matrix entry defines the property. Upstream's dropped arm lane was the only one.
             timeout: 30
+            # These files spawn nested PowerShell trees. CPU-count parallelism
+            # starves cold child startup before the fixture's idle deadline.
+            workers: '16'
     steps:
+      # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
+      # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
+      # the workspace with a pack of a recent main commit first lets the checkout's
+      # fetch name that commit as a "have" and download only the difference (measured
+      # 22-28 s -> ~12.5 s with a day-old seed, ~4 s with a seed of the same commit).
+      # The seed is a bare pack plus the shallow list, never a config, so no
+      # credential can ride in it. index-pack re-hashes every object, so a tampered
+      # pack cannot pass off other content under a real object id; on top of that,
+      # only main pushes write it. A missing or broken seed only means a full fetch.
+      - name: Restore the git seed
+        if: runner.os == 'macOS'
+        id: git-seed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-seed
+          key: git-seed-never-exact
+          restore-keys: |
+            git-seed-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Seed the workspace repository
+        if: steps.git-seed.outputs.cache-matched-key != ''
+        shell: bash
+        run: |
+          set -uo pipefail
+          seed="$RUNNER_TEMP/git-seed"
+          # The checkout keeps an existing repository only with a detached HEAD and
+          # origin's exact URL, and offers every ref as a "have": refs/seed/base is
+          # one no checkout refspec writes.
+          if ! {
+            base="$(cat "$seed/commit")" &&
+            git init -q . &&
+            git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" &&
+            git index-pack --stdin < "$seed"/pack/pack-*.pack > /dev/null &&
+            cp "$seed/shallow" .git/shallow &&
+            git update-ref refs/seed/base "$base" &&
+            git update-ref --no-deref HEAD "$base" &&
+            git read-tree "$base"
+          }; then
+            echo "::warning::could not seed the repository; the checkout fetches everything"
+            rm -rf .git
+          fi
+          rm -rf "$seed"
+
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
-      # No arm64 wheels for some of the extras below: PM builds them from sdist.
-      - name: Set up native ARM64 build dependencies
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        uses: ./.github/actions/setup-windows-build-deps
+      - name: Drop the git seed's ref
+        # Leaves the refs a plain checkout has; the seed's objects stay in the pack.
+        if: steps.git-seed.outputs.cache-matched-key != ''
+        shell: bash
+        run: git update-ref -d refs/seed/base
+
+      - name: Name today's git seed (main only)
+        if: runner.os == 'macOS' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: git-seed-today
+        shell: bash
+        run: echo "key=git-seed-${RUNNER_OS}-${RUNNER_ARCH}-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Look up today's git seed (main only)
+        if: steps.git-seed-today.outputs.key != ''
+        id: git-seed-probe
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-seed
+          key: ${{ steps.git-seed-today.outputs.key }}
+          lookup-only: true
+
+      - name: Build today's git seed (main only)
+        # One seed a day: a day of main commits is a ~10 MB fetch on top of it.
+        if: steps.git-seed-today.outputs.key != '' && steps.git-seed-probe.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          seed="$RUNNER_TEMP/git-seed"
+          rm -rf "$seed"
+          mkdir -p "$seed/pack"
+          git rev-parse HEAD > "$seed/commit"
+          git rev-parse HEAD > "$seed/shallow"
+          git rev-list --objects HEAD | git pack-objects -q "$seed/pack/pack" > /dev/null
+          # Restores rebuild the index from the pack itself (index-pack above).
+          rm -f "$seed"/pack/pack-*.idx "$seed"/pack/pack-*.rev
+          du -sh "$seed"
+
+      - name: Save today's git seed (main only)
+        if: steps.git-seed-today.outputs.key != '' && steps.git-seed-probe.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/git-seed
+          key: ${{ steps.git-seed-today.outputs.key }}
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -111,10 +217,44 @@ jobs:
           # Installer stage tests inherit setup-pm's HERMES_RUNTIME_DIR. Prepare
           # the verified Git pin once, before per-file parallelism; otherwise
           # each isolated PowerShell stage races to download/extract the archive.
-          packages: ${{ matrix.marker == 'windows' && 'git,ripgrep' || 'ripgrep' }}
-          extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          # pnpm (and with it PM's Node): tests that drive the real
+          # scripts/build/node-deps.mjs and source builds need it on PATH.
+          packages: ${{ matrix.marker == 'windows' && 'git,ripgrep,pnpm' || 'ripgrep,pnpm' }}
+          # keychain: the vault-key tests run against the host's real Keychain / Credential Manager.
+          extras: '["all", "telegram", "anthropic", "mistral", "fal", "modal", "daytona", "parallel-web", "keychain"]'
           test-environment: 'true'
           prune-python-cache: true
+
+      - name: Warm PowerShell's module analysis cache
+        # Every PowerShell child a test spawns reads this cache (run_tests.sh forwards
+        # PSModuleAnalysisCachePath); cold, each launch costs ~22s on arm64. Started
+        # from cmd: a PowerShell step's own shell would pay the cold analysis too.
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: cmd
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts\ci\warm_powershell_module_cache.ps1
+
+      - name: Restore per-file duration cache
+        # Same mechanism as tests.yml's duration cache, in separate per-lane entries
+        # (``os-`` prefix, below). run_tests_parallel.py submits files
+        # longest-first only when test_durations.json exists; without it they start in
+        # path order, so the slowest Windows files (tests/scripts/desktop_update,
+        # tests/scripts/install) start last and run alone for the job's final 30-50 s.
+        # It also arms the per-file timeout scaler (_effective_file_timeout), which only
+        # ever raises a file's bound. Exact key never matches (run_id differs);
+        # restore-keys picks the newest main save for this marker and architecture.
+        # The ``os-`` prefix keeps tests.yml's ``test-durations-`` restore-key from
+        # matching these entries and this one from matching tests.yml's. PRs read, only
+        # main writes; no cache means today's path order.
+        # Fork: not on the two macOS slices. They share one marker, so each would
+        # overwrite the other's half in the cache.
+        if: ${{ !matrix.slice }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test_durations.json
+          key: os-test-durations-never-exact
+          restore-keys: |
+            os-test-durations-${{ matrix.marker }}-${{ runner.arch }}-
 
       - name: Run ${{ matrix.marker }} tests
         # scripts/run_tests.sh — the canonical runner, same as every other
@@ -145,8 +285,21 @@ jobs:
           LIST="${RUNNER_TEMP:-.}/selected-tests.txt"
 
           # Process substitution would hide the helper's exit status, so write
-          # to a file and check it explicitly.
-          if ! python scripts/ci/list_os_marked_tests.py \
+          # to a file and check it explicitly. --skip-integration-modules: a file
+          # whose module-level pytestmark carries ``integration`` has no test that
+          # ``-m "platforms and not integration"`` below can select (e2e-windows and
+          # install-update-e2e run tests/e2e/core/windows{,_update}, windows-venv-e2e.yml
+          # runs tests/pm/test_long_paths_windows_live.py); listing it only paid a
+          # 2-7 s pytest import per file on Windows. tests/ci collects the dropped
+          # files on Linux so a PR still sees their collection errors. Passed only
+          # where the selector has it: Stable Release and Canary E2E run this
+          # workflow from main against an admitted commit that can predate the
+          # flag, and that commit's selector exits 2 on it.
+          SKIP_ARGS=()
+          if grep -q -e '--skip-integration-modules' scripts/ci/list_os_marked_tests.py; then
+            SKIP_ARGS+=(--skip-integration-modules)
+          fi
+          if ! python scripts/ci/list_os_marked_tests.py ${SKIP_ARGS[@]+"${SKIP_ARGS[@]}"} \
                  "${{ matrix.marker }}" > "$LIST"; then
             echo "::error::could not enumerate ${{ matrix.marker }} test files"
             exit 1
@@ -186,9 +339,9 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          # These files spawn nested PowerShell trees. CPU-count parallelism
-          # starves cold child startup before the fixture's idle deadline.
-          HERMES_TEST_WORKERS: ${{ matrix.marker == 'windows' && (runner.arch == 'ARM64' && '16' || '16') || '' }}
+          # Per row: see the matrix comments.
+          HERMES_TEST_WORKERS: ${{ matrix.workers }}
+          HERMES_TEST_SLICE: ${{ matrix.slice || '' }}
           # Belt-and-suspenders with tests/conftest.py's env blanking: no
           # test may reach a real provider API.
           OPENROUTER_API_KEY: ''
@@ -206,6 +359,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Save per-file duration cache (main only)
+        # As in tests.yml: the runner writes only green first-attempt durations, and a
+        # red test step skips this, so a hang on main cannot ratchet its own bound.
+        if: ${{ !matrix.slice && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('test_durations.json') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test_durations.json
+          key: os-test-durations-${{ matrix.marker }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
+
   install-update-e2e:
     # The real scripts/install.ps1 -> `hermes update` HEAD -> NEXT journey on a real Windows
     # host (tests/e2e/core/windows_update): fresh install, gateway across the update,
@@ -214,6 +383,9 @@ jobs:
     name: Windows install + update E2E
     if: inputs.e2e_upgrade
     uses: ./.github/workflows/windows-install-update-e2e.yml
+    with:
+      commit: ${{ inputs.commit }}
+      strict_acceptance: ${{ inputs.strict_acceptance }}
 
   e2e-windows:
     # Real Hermes processes on a real Windows host (tests/e2e/core/windows): hermes.exe,
@@ -239,6 +411,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -254,6 +428,7 @@ jobs:
           scripts/run_tests.sh tests/e2e/core/windows/ -- \
             -m "platforms and integration" -v --tb=short -rA
         env:
+          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           HERMES_TEST_WORKERS: '6'
           HERMES_TEST_FILE_TIMEOUT: '900'
           HERMES_TEST_FILE_RETRIES: '0'
@@ -280,3 +455,10 @@ jobs:
             "::error::leftover pid=$($p.ProcessId) ppid=$($p.ParentProcessId): $($p.CommandLine)"
           }
           exit 1
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree

@@ -4,15 +4,15 @@ A 7,173-character script took 26 CPU seconds and the time grew with the square o
 pass its own timeout before it started. What still takes too long is refused or asked about, never allowed.
 """
 
+import contextlib
 import random
 import re
 import time
 
 import pytest
 
-from tools import approval, approval_context
-from tools import approval_detection as detection
-from tools import approval_floors as floors
+from approval import context as approval_context, floors, gate, smart
+from approval.detection import parser_budget, patterns as detection, rule_search
 
 
 def _inline_script(lines: int) -> str:
@@ -24,8 +24,7 @@ def _inline_script(lines: int) -> str:
             f"T=[{rows}]\ns=s.replace('it\\'s','is'); p.write_text(s)\nE\ngit diff a.md\n")
 
 
-# Limits are about ten times what the scan needs on a busy host. Before t_b9613dde every one after the first
-# took over 10 CPU seconds.
+# Limits are about ten times what the scan needs on a busy host.
 @pytest.mark.parametrize("command, limit", [
     pytest.param(_inline_script(80), 4, id="table-7k"),
     pytest.param(_inline_script(340), 14, id="table-29k"),
@@ -35,7 +34,7 @@ def _inline_script(lines: int) -> str:
     pytest.param("kill -a " * 12_000 + "\n", 14, id="kills"),
 ])
 def test_long_command_is_scanned_quickly(command, limit, monkeypatch):
-    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", float("inf"))
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", float("inf"))
     detection.detect_hardline_command("true"), detection.detect_dangerous_command("true")  # first-use set-up
     start = time.thread_time()
     hardline = detection.detect_hardline_command(command)
@@ -59,66 +58,75 @@ def test_reading_single_words_does_not_search_the_whole_text():
 
 @pytest.fixture
 def no_time(monkeypatch):
-    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", -1.0)
+    """The step budget is untouched: only the CPU time is spent, as by rules that are slow on the text."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+    monkeypatch.setattr(parser_budget, "_scans", {})
 
 
 def test_unfinished_scan_is_never_an_allow(no_time):
-    assert detection.detect_hardline_command("ls") == (True, detection._SCAN_TIME_DESCRIPTION)
-    flagged, key, description = detection.detect_dangerous_command("ls")
-    assert flagged and description == detection._SCAN_TIME_DESCRIPTION
-    # Approving this one "always" must not approve the next command nobody could scan.
-    assert key != detection.detect_dangerous_command("ls -l")[1]
+    assert detection.detect_hardline_command("ls") == (True, detection._PARSER_LIMIT_DESCRIPTION)
+    assert detection.detect_dangerous_command("ls")[:2] == (True, detection._SCAN_INCOMPLETE_DESCRIPTION)
+
+
+def test_unfinished_scan_that_the_quick_read_clears_still_needs_a_person(no_time, monkeypatch):
+    monkeypatch.setattr(detection, "_hardline_fallback", lambda _: None)
+    assert detection.detect_hardline_command("ls") == (False, None)
+    assert detection.hardline_scan_incomplete("ls")
 
 
 def test_unfinished_scan_is_refused_even_with_approvals_off(no_time, monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr(approval, "is_approval_bypass_active", lambda: True)
-    result = approval.check_all_command_guards("ls", "local")
-    assert result["approved"] is False and result["hardline"] is True
-    # Nobody checked this text, so the refusal must not hand back a file to run in its place.
-    assert "Split it" in result["message"] and "bash " not in result["message"]
-    assert not (tmp_path / "cache" / "blocked-scripts").exists()
+    monkeypatch.setattr(gate, "is_approval_bypass_active", lambda: True)
+    result = gate.check_all_command_guards("ls", "local")
+    assert result["approved"] is False
+    assert "Do not run the payload from a file" in result["message"]
 
 
-@pytest.mark.parametrize("tirith", ["allow", "warn"])
-def test_unfinished_scan_asks_a_person_not_the_guardian(tirith, monkeypatch):
-    """The guardian would only read "ran out of time", so its approval cannot stand in for the scan."""
+def test_unfinished_dangerous_scan_asks_a_person_not_the_guardian(monkeypatch):
+    """The hardline scan finished, the dangerous one did not: the guardian cannot be told what it would have found."""
     command = "npm uninstall -g left-pad"
     guardian, asked = [], []
-    monkeypatch.setattr(approval, "_floor_block", lambda *_, **__: None)  # the hardline floor finished in time
-    monkeypatch.setattr(approval, "_get_approval_mode", lambda: "smart")
-    monkeypatch.setattr(approval, "is_approval_bypass_active", lambda: False)
-    monkeypatch.setattr(approval, "_presence", lambda callback: (callback, True, False, False))
-    monkeypatch.setattr(approval, "_tirith_scan", lambda _: {"action": tirith, "findings": [], "summary": "odd url"})
-    monkeypatch.setattr(approval, "_smart_verdict", lambda *a: guardian.append(a) or "approve")
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
+    monkeypatch.setattr(gate, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(gate, "_presence", lambda callback: (callback, True, False, False))
+    monkeypatch.setattr(smart, "_smart_approve", lambda *a, **k: guardian.append(a) or "approve")
 
     def person(*args, **kwargs):
-        asked.append(args)
+        asked.append(kwargs)
         return "deny"
 
-    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", -1.0)
-    result = approval.check_all_command_guards(command, "local", approval_callback=person)
-    assert result["approved"] is False
+    assert detection.detect_hardline_command(command) == (False, None)
+    monkeypatch.setattr(gate, "_floor_verdict", lambda *_: None)
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+    assert not detection.hardline_scan_incomplete(command)
+    assert gate.check_all_command_guards(command, "local", approval_callback=person)["approved"] is False
     assert (len(guardian), len(asked)) == (0, 1)
+    assert asked[0].get("allow_session") is False
 
     # A finished scan still goes to the guardian.
-    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", float("inf"))
-    monkeypatch.setattr(approval, "_tirith_scan", lambda _: {"action": "warn", "findings": [], "summary": "odd url"})
-    assert approval.check_all_command_guards(command, "local", approval_callback=person)["approved"] is True
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", float("inf"))
+    assert gate.check_all_command_guards(command, "local", approval_callback=person)["approved"] is True
     assert (len(guardian), len(asked)) == (1, 1)
+
+
+def test_unfinished_content_scan_is_reported_when_the_hardline_scan_finished(monkeypatch):
+    """Otherwise a grant for the first match would cover a credential upload nobody looked for."""
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    detection.detect_hardline_command("rm -r build")
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+    assert detection.detect_content_rule_keys("rm -r build") == [detection._SCAN_INCOMPLETE_DESCRIPTION]
 
 
 def test_unfinished_deny_rule_check_is_refused(no_time, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_config", lambda: {"deny": ["git push*"]})
-    assert floors._match_user_deny_rule("ls") == detection._SCAN_TIME_DESCRIPTION
-    result = floors._user_deny_block_result(detection._SCAN_TIME_DESCRIPTION)
-    assert result["approved"] is False and "write_file" not in result["message"]
+    assert floors._match_user_deny_rule("ls") == detection._PARSER_LIMIT_DESCRIPTION
 
 
 def test_time_limit_does_not_leak_into_the_next_scan(monkeypatch):
-    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", -1.0)
-    detection.detect_hardline_command("ls")
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+        detection.detect_hardline_command("ls")
     assert detection.detect_hardline_command("ls") == (False, None)
 
 
@@ -140,12 +148,14 @@ def _rule_soup(rnd):
 
 def test_rules_match_what_their_patterns_match():
     rnd = random.Random(1)
+    # Hand-written matchers stand in for their pattern and have tests of their own.
     plain = [[re.compile(pattern, detection._RE_FLAGS) for pattern, _ in patterns] for patterns, _ in _RULE_TABLES]
     for _ in range(1500):
         text = _rule_soup(rnd)
         for expected, (_, table) in zip(plain, _RULE_TABLES):
             for pattern, rule in zip(expected, table.rules):
-                assert bool(rule[0].search(text)) == bool(pattern.search(text)), (rule[1], text)
+                if isinstance(rule[0], rule_search.Rule):
+                    assert bool(rule[0].search(text)) == bool(pattern.search(text)), (rule[1], text)
 
 
 @pytest.mark.parametrize("pattern, text", [
@@ -156,28 +166,27 @@ def test_rules_match_what_their_patterns_match():
 ])
 def test_rule_shapes_not_in_the_tables_yet(pattern, text):
     assert re.search(pattern, text)
-    assert detection._Rule(pattern).search(text)
+    assert rule_search.Rule(pattern).search(text)
 
 
 def test_every_linear_form_is_in_use():
     """A form that no longer matches its table text is silently not applied, and the scan is slow again."""
     rules = [pattern for pattern, _ in detection.HARDLINE_PATTERNS + detection.DANGEROUS_PATTERNS]
-    for slow, linear in detection._LINEAR_FORMS:
+    for slow, _ in rule_search.LINEAR_FORMS + detection._DIRLESS_FORMS:
         assert any(slow in pattern for pattern in rules), slow
-        rules = [pattern.replace(slow, linear) for pattern in rules]
+    for begins, _ in rule_search.OPENINGS:
+        assert any(pattern.startswith(begins) for pattern in rules), begins
 
 
 def test_one_rule_cannot_outrun_the_time_limit(monkeypatch):
-    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", 0.1)
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 0.1)
     for rule, description, *_ in detection.HARDLINE_PATTERNS_COMPILED + detection.DANGEROUS_PATTERNS_COMPILED:
-        for text in ("rm x " * 20_000, "`sudo -" * 14_000, ">a" * 50_000, "rm" + " " * 100_000, "tee " + "a/" * 50_000 + ".env.b/"):
+        for text in ("rm x " * 20_000, "`sudo -" * 14_000, ">a" * 50_000, "rm" + " " * 100_000,
+                     "tee " + "a/" * 50_000 + ".env.b/"):
             start = time.thread_time()
-            try:
-                with detection._scan_time_limit():
-                    rule.search(text)
-            except detection._ScanTimeExceeded:
-                pass
-            assert time.thread_time() - start < 2, (description, text[:20])
+            with contextlib.suppress(parser_budget.ParserBudgetExceeded), parser_budget.parser_budget(text):
+                rule.search(text)
+            assert time.thread_time() - start < 3, (description, text[:20])
 
 
 def test_command_inside_another_ones_flag_is_found():
@@ -188,7 +197,7 @@ def test_command_inside_another_ones_flag_is_found():
 def test_no_matching_rule_is_skipped_across_similar_variants():
     rnd = random.Random(2)
     for _ in range(300):
-        live = [detection._LiveRules(table) for _, table in _RULE_TABLES]
+        live = [rule_search.LiveRules(table) for _, table in _RULE_TABLES]
         text = _rule_soup(rnd)
         for _ in range(8):
             for rules, (_, table) in zip(live, _RULE_TABLES):

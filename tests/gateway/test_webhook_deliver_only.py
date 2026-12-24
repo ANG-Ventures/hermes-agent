@@ -14,6 +14,8 @@ Covers:
 
 import asyncio
 import json
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -188,7 +190,7 @@ class TestDeliverOnlySecurityInvariants:
                 json={},
                 headers={"X-GitHub-Delivery": "d-noauth-1"},
             )
-            assert resp.status == 401
+            assert resp.status == 404  # the uniform refusal: a bad signature does not confirm the route exists
 
         # Target never called
         mock_target.send.assert_not_awaited()
@@ -202,6 +204,22 @@ import hashlib
 import hmac
 
 import gateway.platforms.webhook as webhook_mod
+
+
+def _body(delivery_id: str) -> bytes:
+    """One provider delivery: GitHub signs only the body, so the body is what makes it distinct."""
+    return json.dumps({"n": 1, "delivery": delivery_id}).encode()
+
+
+def _signed_id(delivery_id: str) -> str:
+    """The replay identity of a signed GitHub delivery: the digest of its body, never the unsigned id header."""
+    return "sha256:" + hashlib.sha256(_body(delivery_id)).hexdigest()
+
+
+def _ident(delivery_id, route="r"):
+    """The scoped key both stores use: (profile, route, delivery id)."""
+    return webhook_mod._WebhookDeliveryIdentity.from_parts(None, route, delivery_id)
+
 
 _SECRET = "deliver-only-secret"
 
@@ -217,7 +235,7 @@ def _signed_headers(body: bytes, delivery_id: str, *, secret: str = _SECRET) -> 
 
 
 async def _post(cli, delivery_id: str, *, secret: str = _SECRET):
-    body = json.dumps({"n": 1}).encode()
+    body = _body(delivery_id)
     resp = await cli.post("/webhooks/r", data=body, headers=_signed_headers(body, delivery_id, secret=secret))
     return resp.status, await resp.json()
 
@@ -285,6 +303,17 @@ class TestDeliverOnlyIdempotency:
         target.send.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_two_routes_may_share_a_delivery_id(self):
+        adapter = _make_adapter({**_signed_route(), "s": _signed_route()["r"]})
+        target = _wire_mock_target(adapter)
+        body = json.dumps({"n": 1}).encode()
+        async with TestClient(TestServer(_create_app(adapter))) as cli:
+            for route in ("r", "s"):
+                resp = await cli.post(f"/webhooks/{route}", data=body, headers=_signed_headers(body, "d-shared"))
+                assert (await resp.json())["status"] == "delivered", route
+        assert target.send.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_concurrent_duplicate_waits_for_success_then_reports_duplicate(self):
         adapter = _make_adapter(_signed_route())
         target = _wire_mock_target(adapter)
@@ -298,7 +327,7 @@ class TestDeliverOnlyIdempotency:
             assert not first.done() and not second.done()
             gated.release.set()
             assert (await first) == (200, {"status": "delivered", "route": "r", "target": "telegram",
-                                           "delivery_id": "d-cc"})
+                                           "delivery_id": _signed_id("d-cc")})
             status, data = await second
             assert (status, data["status"]) == (200, "duplicate")
         assert gated.calls == 1
@@ -344,9 +373,9 @@ class TestDeliverOnlyIdempotency:
         async with TestClient(TestServer(_create_app(adapter))) as cli:
             first = asyncio.create_task(_post(cli, "d-cancel"))
             await asyncio.wait_for(gated.started.wait(), 2)
-            adapter._deliver_only_in_flight["d-cancel"].cancel()
+            adapter._deliver_only_in_flight[_ident(_signed_id("d-cancel"))].cancel()
             assert (await first)[0] == 502
-            assert "d-cancel" not in adapter._deliver_only_in_flight
+            assert _ident(_signed_id("d-cancel")) not in adapter._deliver_only_in_flight
             gated.release.set()
             status, data = await _post(cli, "d-cancel")
             assert (status, data["status"]) == (200, "delivered")
@@ -359,12 +388,12 @@ class TestDeliverOnlyIdempotency:
         target = _wire_mock_target(adapter)
         target.send = gated = _GatedSend(SendResult(success=True))
         handler = asyncio.create_task(adapter._handle_deliver_only(
-            "hi", {}, adapter._routes["r"], "r", "push", "d-hangup"))
+            "hi", {}, adapter._routes["r"], "r", "push", _signed_id("d-hangup")))
         await asyncio.wait_for(gated.started.wait(), 2)
         handler.cancel()
         with pytest.raises(asyncio.CancelledError):
             await handler
-        send_task = adapter._deliver_only_in_flight["d-hangup"]
+        send_task = adapter._deliver_only_in_flight[_ident(_signed_id("d-hangup"))]
         assert not send_task.done()
         gated.release.set()
         assert await send_task is True
@@ -374,12 +403,14 @@ class TestDeliverOnlyIdempotency:
         assert gated.calls == 1
 
     @pytest.mark.asyncio
-    async def test_confirmed_id_expires_after_ttl(self):
+    async def test_confirmed_id_expires_after_ttl(self, monkeypatch):
         adapter = _make_adapter(_signed_route())
         target = _wire_mock_target(adapter)
         async with TestClient(TestServer(_create_app(adapter))) as cli:
             assert (await _post(cli, "d-ttl"))[0] == 200
-            adapter._seen_deliveries["d-ttl"] -= adapter._idempotency_ttl + 1
+            # Past the window for both stores: the in-memory id and the on-disk replay receipt.
+            later = time.time() + adapter._idempotency_ttl + 1
+            monkeypatch.setattr(webhook_mod, "time", SimpleNamespace(time=lambda: later, monotonic=time.monotonic))
             status, data = await _post(cli, "d-ttl")
             assert (status, data["status"]) == (200, "delivered")
         assert target.send.await_count == 2
@@ -392,7 +423,7 @@ class TestDeliverOnlyIdempotency:
         target.send = AsyncMock(side_effect=[SendResult(success=False, error="x"), SendResult(success=True)])
         async with TestClient(TestServer(_create_app(adapter))) as cli:
             assert (await _post(cli, "d-sig"))[0] == 502
-            assert (await _post(cli, "d-sig", secret="wrong"))[0] == 401
+            assert (await _post(cli, "d-sig", secret="wrong"))[0] == 404
             assert target.send.await_count == 1
             assert (await _post(cli, "d-sig"))[0] == 200
         assert target.send.await_count == 2
@@ -405,12 +436,12 @@ class TestDeliverOnlyIdempotency:
         route = adapter._routes["r"]
         handler = asyncio.create_task(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-pre"))
         await asyncio.sleep(0)  # handler has created the send task; the send's first step is still queued
-        send = adapter._deliver_only_in_flight["d-pre"]
+        send = adapter._deliver_only_in_flight[_ident("d-pre")]
         assert not send.done()
         send.cancel()
         assert (await asyncio.wait_for(handler, 2)).status == 502
-        assert "d-pre" not in adapter._deliver_only_in_flight
-        assert "d-pre" not in adapter._seen_deliveries
+        assert _ident("d-pre") not in adapter._deliver_only_in_flight
+        assert _ident("d-pre") not in adapter._seen_deliveries
         retry = await asyncio.wait_for(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-pre"), 2)
         assert retry.status == 200
         target.send.assert_awaited_once()
@@ -423,8 +454,8 @@ class TestDeliverOnlyIdempotency:
         target = _wire_mock_target(adapter)
         stale = asyncio.get_running_loop().create_future()
         stale.cancel()  # done, never had a done-callback
-        adapter._deliver_only_in_flight["d-stale"] = stale
-        adapter._seen_deliveries["d-stale"] = 0.0
+        adapter._deliver_only_in_flight[_ident("d-stale")] = stale
+        adapter._seen_deliveries[_ident("d-stale")] = 0.0
         resp = await asyncio.wait_for(
             adapter._handle_deliver_only("m", {}, adapter._routes["r"], "r", "push", "d-stale"), 2)
         assert resp.status == 200
@@ -439,16 +470,16 @@ class TestDeliverOnlyIdempotency:
         route = adapter._routes["r"]
         first = asyncio.create_task(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-id"))
         await asyncio.sleep(0)
-        old = adapter._deliver_only_in_flight["d-id"]
+        old = adapter._deliver_only_in_flight[_ident("d-id")]
         assert (await first).status == 502
         target.send = gated = _GatedSend(SendResult(success=True))
         second = asyncio.create_task(adapter._handle_deliver_only("m", {}, route, "r", "push", "d-id"))
         await asyncio.wait_for(gated.started.wait(), 2)
-        replacement = adapter._deliver_only_in_flight["d-id"]
+        replacement = adapter._deliver_only_in_flight[_ident("d-id")]
         assert replacement is not old
-        adapter._deliver_only_settle("d-id", old)  # late/duplicate settle of the failed send
-        assert adapter._deliver_only_in_flight["d-id"] is replacement
-        assert "d-id" in adapter._seen_deliveries
+        adapter._deliver_only_settle(_ident("d-id"), old)  # late/duplicate settle of the failed send
+        assert adapter._deliver_only_in_flight[_ident("d-id")] is replacement
+        assert _ident("d-id") in adapter._seen_deliveries
         gated.release.set()
         assert (await second).status == 200
-        assert "d-id" in adapter._seen_deliveries and not adapter._deliver_only_in_flight
+        assert _ident("d-id") in adapter._seen_deliveries and not adapter._deliver_only_in_flight

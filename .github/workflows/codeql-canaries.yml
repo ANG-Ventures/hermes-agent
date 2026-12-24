@@ -1,0 +1,35 @@
+name: CodeQL canaries
+
+# Tests the CodeQL setup itself. Runs the same scan as codeql.yml with the detection
+# canaries in .github/codeql/canaries included, fails if any canary gives the wrong result,
+# and shows how alert counts differ from main. Uploads nothing, so canaries never appear as
+# alerts. One full scan per language (about ten minutes for Python), so it runs weekly and
+# when the CodeQL setup changes, not on every pull request.
+
+on:
+  # Fork (ruling R5, parity 2026-12-22): started by hand only. Upstream: weekly, and on pull requests that change the CodeQL setup.
+  workflow_dispatch:
+    inputs:
+      notify:
+        description: Report a failure of this run in the maintenance issue, as a scheduled run does. For testing the notification.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: codeql-canaries-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  canaries:
+    name: Canaries
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+    with:
+      canaries: true
+      notify: ${{ inputs.notify || false }}

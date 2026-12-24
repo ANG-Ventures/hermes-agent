@@ -10,7 +10,7 @@ test per finding, then the invariants I1-I3 as properties:
   thread, asserting I2 and at-most-one-record (I3) at every step and I1 plus
   exactly-one-record (I3) at the terminal state.
 
-Real imports of tools.delegate_tool against temp fleet homes; only the
+Real imports of agent.subagents.spawn against temp fleet homes; only the
 agents are stubs (shared with test_delegate_late_completion).
 """
 from __future__ import annotations
@@ -43,9 +43,9 @@ _SCHEMA = {
 
 @pytest.fixture
 def fast_late(monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     # Bounded stop drain (production 5 s). raising=False: the head this
     # file is RED on has no such knob and drains its flat 5 s.
     monkeypatch.setattr(
@@ -460,7 +460,7 @@ def test_exit_callback_runs_in_the_owner_context(fleet_home, fast_late, exit_pat
 
 # Edge table ------------------------------------------------------------------
 def test_lifecycle_edge_table_is_exactly_the_documented_one():
-    from tools.delegate_tool import IllegalTransition, _ChildLifecycle
+    from agent.subagents.spawn import IllegalTransition, _ChildLifecycle
 
     legal = {
         ("running", "timeout"): "timed_out_running",
@@ -492,7 +492,7 @@ def test_teardown_door_defers_while_held_and_closes_exactly_once(fleet_home):
     shut; the deferred close runs once, when the last hold goes."""
     from concurrent.futures import ThreadPoolExecutor
 
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     class _C:
         def __init__(self):
@@ -528,7 +528,7 @@ def test_teardown_door_defers_while_held_and_closes_exactly_once(fleet_home):
 
 
 def test_teardown_door_closes_an_unheld_child_immediately(fleet_home):
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     closes = []
     c = types.SimpleNamespace(close=lambda: closes.append(1))
@@ -537,7 +537,7 @@ def test_teardown_door_closes_an_unheld_child_immediately(fleet_home):
 
 
 def test_steer_ledger_counts_duplicates_and_settles_only_on_delivery(tmp_path):
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     path = tmp_path / "steer.jsonl"
     led = _SteerLedger(path)
@@ -575,7 +575,7 @@ def _real_agent_methods(agent):
     for name in (
         "shutdown_memory_provider", "_close_task_resources", "_drop_shared_client",
         "_close_request_clients", "_close_codex_session", "_trim_process_memory",
-        "_finalize_owned_session_row", "_shutdown_context_engine",
+        "_finalize_owned_session_row", "_shutdown_context_engine", "_release_token_memo",
     ):
         setattr(agent, name, lambda *a, **k: None)
     return agent
@@ -691,7 +691,7 @@ def test_interleavings_preserve_i1_i2_i3(fleet_home, fast_late, monkeypatch, see
 
     dt = fast_late
     rng = random.Random(seed)
-    monkeypatch.setattr(dt, "_get_child_timeout", lambda: 0.2)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.2)
     monkeypatch.setattr(dt, "_LATE_STOP_DRAIN_SECONDS", 0.3)
     monkeypatch.setattr(dt, "_get_child_max_wall_seconds", lambda ct: 4.0)
 
