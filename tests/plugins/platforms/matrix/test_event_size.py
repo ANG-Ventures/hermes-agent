@@ -40,6 +40,7 @@ def _make_adapter():
         "homeserver": "https://matrix.example.org", "user_id": "@bot:example.org"}))
 
 
+@pytest.mark.slow_test(240, reason="markdown renders 40,000-char texts: 26 s of CPU on an idle host")
 @pytest.mark.asyncio
 async def test_sends_and_budget_sized_edits_fit_one_event():
     from gateway.platforms.base import SendResult, _custom_unit_to_cp

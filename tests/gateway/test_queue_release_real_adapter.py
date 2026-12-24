@@ -196,7 +196,8 @@ class _Rig:
         raise AssertionError("first turn never started")
 
     async def settle(self, expect):
-        for _ in range(500):
+        deadline = time.monotonic() + 45  # only a lost item waits this long; a loaded host needs more than 5 s
+        while time.monotonic() < deadline:
             if len(self.calls) >= expect and not any(
                     not t.done() for t in list(self.adapter._session_tasks.values())):
                 return

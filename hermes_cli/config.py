@@ -3035,12 +3035,18 @@ def _print_unknown_key_notice(key: str, suggestion: Optional[str]) -> None:
         print(color("  (Use --force to skip this notice.)", Colors.DIM))
 
 
+# ``- key: 'value'`` up to the closing quote. Anything else (quotes inside a plain scalar, flow
+# collections, quoted keys) does not match, so its `` #`` still counts as a comment.
+_YAML_COMMENT_START = re.compile(r"\s#")
+_YAML_LEADING_QUOTED_SCALAR = re.compile(
+    r"""\s*(?:-\s+)*(?:[^\s'"#\[{][^#:]*:\s+)?(?:'(?:[^']|'')*'|"(?:\\.|[^"\\])*")(?=\s|$)""")
+
+
 def _yaml_comment_lines(text: str) -> dict[str, int]:
     """Multiset of comment texts in a YAML document (full-line and inline).
 
-    Heuristic on purpose: a ``#`` preceded by whitespace (or at line start)
-    begins a comment. A quoted value containing `` #`` is counted too, which
-    only matters if a rewrite drops it -- and then refusing is correct.
+    A ``#`` preceded by whitespace (or at line start) begins a comment, except inside a
+    single-line quoted scalar: replacing the value ``'a # b'`` drops no comment.
     """
     from collections import Counter
 
@@ -3050,7 +3056,8 @@ def _yaml_comment_lines(text: str) -> dict[str, int]:
         if stripped.startswith("#"):
             found[stripped] += 1
             continue
-        match = re.search(r"\s#", line)
+        quoted = _YAML_LEADING_QUOTED_SCALAR.match(line)
+        match = _YAML_COMMENT_START.search(line, quoted.end() if quoted else 0)
         if match:
             found[line[match.start():].strip()] += 1
     return found

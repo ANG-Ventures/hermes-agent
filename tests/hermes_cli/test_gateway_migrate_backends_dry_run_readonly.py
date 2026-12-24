@@ -28,8 +28,13 @@ import pytest
 from gateway.status import get_process_start_time
 from tests.hermes_cli.live_gateway import REPO_ROOT, free_port, home_env, write_config
 from tests.waiting import wait_until
+from hermes_cli._startup_fast import is_container_startup_environment
 
-pytestmark = pytest.mark.platforms("linux")  # a scratch POSIX account with a systemd user unit dir
+pytestmark = [
+    pytest.mark.platforms("linux"),  # a scratch POSIX account with a systemd user unit dir
+    # Inside a container every backend is rightly reported as the container's, never as started by hand.
+    pytest.mark.skipif(is_container_startup_environment(), reason="needs a host: this runner is a container"),
+]
 
 _UNIT = """[Unit]
 Description=Hermes backend (written by hand from the docs)
