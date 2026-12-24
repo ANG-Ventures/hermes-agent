@@ -1710,13 +1710,6 @@ def last_user_message_content(history: Any) -> Any:
     return ""
 
 
-def turn_was_real_event(history: Any) -> bool:
-    """True when the turn that just ended was opened by something other than the goal loop (CLI and TUI, which
-    hold a history instead of the gateway's event)."""
-    text = last_user_message_content(history)
-    return bool(text) and not is_goal_synthetic_text(text)
-
-
 def last_user_message_from_db(session_id: Optional[str]) -> Any:
     """Newest user message of ``session_id`` from the session store (gateway/TUI surfaces have no live
     history object at slash-command time); ``""`` on any error."""
@@ -2660,8 +2653,8 @@ class GoalManager:
         own continuations increment ``turns_used`` — both consume model budget.
 
         ``real_event``: the turn was NOT started by the goal loop (user message, worker/process result);
-        it re-arms the idle check-ins, and the reports unless ``quiet_reports()`` ran after that event's
-        turn began (``turn_started_at``; 0 = unknown, re-arm).
+        it re-arms the idle check-ins, and the reports unless ``quiet_reports()`` ran after the turn's newest
+        real event (``turn_started_at``: the turn's start, or a later message that joined it; 0 = unknown, re-arm).
         ``made_tool_calls``: whether the turn called any tool (None = unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
         the goal (0 disables).
 
@@ -2954,7 +2947,10 @@ class GoalManager:
         if won:
             self._stored = raw
         else:
+            token = getattr(self._state, "idle_wake_attempt", None)
             self._state, self._stored = _load_goal_raw(self.session_id)
+            # The write may have committed before it raised: our own token in the row means this wake owns it.
+            won = bool(token) and getattr(self._state, "idle_wake_attempt", None) == token
         return won
 
     def _checkin_wake_prompt(self, now: float, *, checkin_minutes: float, max_checkins: int) -> Optional[str]:
@@ -3130,6 +3126,5 @@ __all__ = [
     "run_gate",
     "same_active_goal",
     "save_goal",
-    "turn_was_real_event",
     "undo_idle_wake",
 ]
