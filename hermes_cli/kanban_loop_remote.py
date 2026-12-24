@@ -1,0 +1,200 @@
+"""Pool-host side of a worker whose agent loop runs on its card's host (``hermes_cli.kanban_loop_stub`` starts it).
+
+stdin and stdout are the connection to the stub, one JSON line per message; the loop's own output goes to stderr, which
+ssh carries into the card's run log. The first line holds the commit, the per-run home and the environment. After
+that the loop asks and the stub answers, one request at a time. A board write either went down this live connection or
+the run is over: nothing is buffered or sent twice. When the input closes, this process group ends.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import io
+import json
+import os
+import queue
+import signal
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+TICK_SECONDS = 20.0         # one request for the operator's new comments and the heartbeat
+END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
+NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and creates nothing
+
+
+class LinkClosed(Exception):
+    """The connection is gone (or busy past the caller's wait): the request was not answered."""
+
+
+class Link:
+    def __init__(self, rfd: int, wfd: int):
+        self._in, self._out = os.fdopen(rfd, "rb"), os.fdopen(wfd, "wb")
+        self._lock, self._answers = threading.Lock(), queue.SimpleQueue()
+        self.closed = False
+
+    def read_start(self) -> dict:
+        return json.loads(self._in.readline())
+
+    def watch(self, on_close=None) -> None:
+        threading.Thread(target=self._read, args=(on_close or end_process_group,), daemon=True).start()
+
+    def _read(self, on_close) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            for line in self._in:
+                self._answers.put(json.loads(line))
+        self.closed = True
+        self._answers.put(None)
+        on_close()
+
+    def request(self, op: str, *, wait: float = -1, **fields: Any) -> Any:
+        """Send one request and block for its answer. ``wait`` bounds only the wait for another request in flight."""
+        if self.closed or not self._lock.acquire(timeout=wait):
+            raise LinkClosed(op)
+        try:
+            self._out.write(json.dumps({"op": op, **fields}, default=str).encode() + b"\n")
+            self._out.flush()
+            reply = self._answers.get()
+        except (OSError, ValueError) as exc:
+            raise LinkClosed(op) from exc
+        finally:
+            self._lock.release()
+        if reply is None:
+            self._answers.put(None)     # every later caller sees the end too
+            raise LinkClosed(op)
+        return reply["answer"]
+
+
+def end_process_group() -> None:
+    os.killpg(0, signal.SIGTERM)
+    time.sleep(END_GRACE_SECONDS)
+    os.killpg(0, signal.SIGKILL)
+
+
+def forward_board(link: Link) -> None:
+    """Point every board call this process makes at the stub: the kanban toolset as registered (no list of verbs), the
+    heartbeat and comment poll as one tick, and the four writes the turn code makes without a tool."""
+    from agent import turn_finalizer
+    from gateway.session_context import resolve_current_session_id
+    from hermes_cli import kanban_worker_exit
+    from tools import kanban_tools as kt
+    from tools.registry import registry, tool_error
+
+    def forwarder(name: str):
+        def handler(args: dict, **kw: Any) -> str:
+            if not kt._is_dispatcher_owned_worker():     # the stub cannot see a delegate child's context
+                return tool_error(f"{name} refused: only the card's own worker reaches the board")
+            try:
+                return link.request("tool", name=name, args=args, session=resolve_current_session_id(),
+                                    task_id=kw.get("task_id"))
+            except LinkClosed:
+                return tool_error(f"{name}: the board connection ended, so this run is over. Not retried.")
+        return handler
+
+    for entry in registry.get_all_entries():
+        if entry.toolset == "kanban":
+            entry.handler = forwarder(entry.name)
+
+    state: dict[str, Any] = {"due": 0.0, "progress_at": None}
+    notes: list[str] = []
+
+    def heartbeat(progress_at: Optional[float] = None) -> bool:
+        state["progress_at"] = progress_at
+        return False
+
+    def tick(agent: Any) -> bool:
+        if not hasattr(agent, "steer") or not kt._is_dispatcher_owned_worker():
+            return False
+        now = time.monotonic()
+        if now >= state["due"]:
+            state["due"] = now + TICK_SECONDS
+            with contextlib.suppress(LinkClosed):
+                notes.extend(link.request("tick", wait=0, progress_at=state["progress_at"]))
+        if not notes or not agent.steer("\n\n".join(notes)):
+            return False                                 # refused between turns: offered again at the next activity
+        notes.clear()
+        return True
+
+    kt.heartbeat_current_worker_from_env, kt.inject_new_comments_from_env = heartbeat, tick
+
+    def quiet(op: str, **fields: Any) -> Any:
+        with contextlib.suppress(LinkClosed):
+            return link.request(op, wait=3, **fields)    # may run in a signal handler that interrupted a request
+
+    def exit_status(code, failure_reason=None, exit_class=None, model_turn_completed=False) -> None:
+        link.receipt = True
+        quiet("exit", code=code, failure_reason=failure_reason, exit_class=exit_class,
+              model_turn_completed=model_turn_completed)
+
+    def refusal(result: Any) -> bool:
+        if not (isinstance(result, dict) and result.get("failed")):
+            return False
+        return bool(quiet("refusal", result={k: result.get(k) for k in ("failed", "error_code", "error")}))
+
+    kanban_worker_exit.write_exit_status = exit_status
+    kanban_worker_exit.block_on_safeguard_refusal = refusal
+    kanban_worker_exit.block_on_rail_absent = lambda message: bool(quiet("absent", message=str(message or "")))
+    turn_finalizer._record_kanban_budget_exhausted = (
+        lambda _task, used, limit, _logger: quiet("budget", used=used, max=limit))
+
+
+def send_transcript_home(link: Link, home: Path) -> None:
+    """NEXT CARD (spec phase 5): send ``home/state.db`` over ``link`` for the stub to import. Not built: the store stays
+    on this host, at the path in the card's ``loop_host_started`` event."""
+
+
+def make_home(start: dict, runs: Path) -> Path:
+    """The per-run home, mode 700, as ``<run dir>/profiles/<profile>`` so the profile keeps its name. The directory is
+    named for the card plus a random tail, not for the run id, which never leaves the Studio."""
+    runs.mkdir(parents=True, exist_ok=True)
+    home = Path(tempfile.mkdtemp(prefix=f"{start['task']}-", dir=runs)) / "profiles" / start["profile"]
+    home.mkdir(parents=True, mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"])), mode="r:gz") as tar:
+        tar.extractall(home, filter="data")
+    return home
+
+
+def check_ready(start: dict) -> None:
+    """Raise unless this tree is the named commit and its environment is whole; the stub reads that as a refusal."""
+    from hermes_cli.kanban_loop_stub import runtime_commit
+    if not start["commit"] or runtime_commit() != start["commit"]:
+        raise SystemExit(f"loop host: this tree is {runtime_commit()}, not {start['commit']}")
+    import aiohttp, anthropic, mcp, yaml  # noqa: E401,F401
+
+
+def main() -> None:
+    link = Link(os.dup(0), os.dup(1))       # dup'd descriptors are not inherited by children
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+    os.dup2(2, 1)
+    with contextlib.suppress(PermissionError):
+        os.setsid()                         # already a group leader under sshd
+    start = link.read_start()
+    check_ready(start)
+    home = make_home(start, Path.home() / ".hermes-worker" / "runs")
+    os.environ.update(start["env"])
+    # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.
+    os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=NO_BOARD,
+                      HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub")
+    os.chdir(os.environ["HERMES_KANBAN_WORKSPACE"])
+    link.watch()
+    link.receipt = False
+    link.request("hello", home=str(home), transcript=str(home / "state.db"))
+    sys.argv = ["hermes", *start["argv"]]
+    ended: Optional[BaseException] = None
+    try:
+        from hermes_cli import main as cli
+        forward_board(link)
+        cli.main()
+    except BaseException as exc:
+        ended = exc
+        raise
+    finally:
+        send_transcript_home(link, home)
+        if not link.receipt:
+            from hermes_cli import kanban_worker_exit
+            kanban_worker_exit.report_exit(ended)
