@@ -375,32 +375,21 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
-            consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
+            consent = _steer_consent(event, internal)   # bound to the turn it arrived in
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
                                 consent=(row, *consent) if consent else None)   # no row: for the leftover alone
     return accepted
 
 
-def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
-    """``(sender id, inbound_record.sender_words)`` of a message whose adapter recorded them ('' when none are his),
-    else ``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment or inlined file
-    text counts for session_model. A merged batch is refused: its text need not all be the sender's. With an
-    inbound record (Telegram) a forward is refused and the text is the raw one, not the expanded (hidden links)."""
+def _steer_consent(event: Any, internal: bool) -> Optional[tuple]:
+    """``(sender id, his words)`` of a person's steer, from ``inbound_record.sender_words`` alone: '' when nobody
+    recorded them, when none are his, or for a merged batch, whose text need not all be the sender's."""
     try:
-        if not internal and (said := inbound_record.sender_words(event)) is not None:   # '' when none are his
-            words = "" if getattr(event, "inbound_merged", False) else "\n".join(said)
-            return (str(event.source.user_id), words) if event.source.user_id else None
-        if (internal or event is None or getattr(event, "internal", False)
-                or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
-                or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
+        if internal or event is None or getattr(event, "internal", False) or not event.source.user_id:
             return None
-        sender, text = getattr(event.source, "user_id", None), event.text
-        if isinstance(record, dict):
-            if record.get("forwarded") or record.get("merged"):
-                return None
-            text = record.get("text")
-        return (str(sender), text) if sender and isinstance(text, str) and text.strip() else None
+        merged = getattr(event, "inbound_merged", False)
+        return str(event.source.user_id), "" if merged else "\n".join(inbound_record.sender_words(event))
     except Exception:
         return None
 
@@ -2999,7 +2988,7 @@ class GatewayBusySessionMixin:
             internal=event.internal, timestamp=event.timestamp,
             edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=inbound_record.retyped(event, text),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said,
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):

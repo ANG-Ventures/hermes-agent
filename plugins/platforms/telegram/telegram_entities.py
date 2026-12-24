@@ -147,6 +147,20 @@ def _code_point_index(text: str, utf16_offset: int) -> int | None:
         return None
 
 
+def typed_text(message: Any) -> str:
+    """What the sender typed in *message* (text or caption, as sent), without the blocks he formatted as a quote."""
+    text = getattr(message, "text", None)
+    entities = getattr(message, "entities", None) if text else getattr(message, "caption_entities", None)
+    text = text or getattr(message, "caption", None)
+    if not isinstance(text, str):
+        return ""
+    raw = text.encode("utf-16-le")   # entity offsets are UTF-16 code units
+    quotes = [e for e in entities or () if str(getattr(e, "type", "")).split(".")[-1].lower().endswith("blockquote")]
+    for e in sorted(quotes, key=lambda e: e.offset, reverse=True):
+        raw = raw[:e.offset * 2] + "\n".encode("utf-16-le") + raw[(e.offset + e.length) * 2:]
+    return raw.decode("utf-16-le", "ignore")
+
+
 def expand_link_entities(message: Any) -> str:
     """Message text (or caption) with every hidden ``text_link`` URL inlined after its anchor.
 

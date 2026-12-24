@@ -243,7 +243,7 @@ from plugins.platforms.telegram.telegram_audio_meta import (
     _coerce_duration_seconds, _probe_video_geometry, _probe_voice_duration_seconds, _video_thumbnail_jpeg, audio_player_fields)
 from plugins.platforms.telegram.telegram_dm_topic_send import dead_topic_may_reroute, dead_topic_retry_kwargs, private_chat, topic_gone
 from plugins.platforms.telegram.telegram_entities import (
-    addressing_sources, addressing_text, expand_link_entities, expand_quote_link_entities, rich_message_filter, rich_message_text)
+    addressing_sources, addressing_text, expand_link_entities, expand_quote_link_entities, rich_message_filter, rich_message_text, typed_text)
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
 from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin, venue_lines
 from plugins.platforms.telegram.telegram_replacement import TelegramReplacementMixin
@@ -5968,7 +5968,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _cache_replied_media(self, msg: Any, event: MessageEvent) -> None:
         """Cache media from the message this turn replies to, if any (see telegram_media_fetch)."""
-        await cache_replied_media(self, msg, event, inbound_record.said_in_record)
+        await cache_replied_media(self, msg, event)
 
     def _observed_media_source(self, msg: Message):
         """Return (telegram_file_source, filename, mime, default_kind) or Nones."""
@@ -6517,7 +6517,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         elif msg.document and await self._cache_inbound_document(msg, event):
             return
         if msg.voice or msg.audio:   # session_model consent: his caption and this clip, unless he forwarded them
-            event._said = inbound_record.said_in_record(event)
+            event.record_said(typed_text(msg), event.media_urls, forwarded=event.metadata[inbound_record.KEY]["forwarded"])
         absorb_claimed_text(self, msg, event)  # the comment sent just before this attachment joins its turn
         media_group_id = getattr(msg, "media_group_id", None)
         if media_group_id:
@@ -6753,8 +6753,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             reply_expected=group_reply_expected(self, message, chat_type),
             edit_revision=self._edit_revision(message, update_id),
             # t_118d31b1: who sent THIS message, from the update itself (persisted on the user row)
-            metadata={inbound_record.KEY: inbound_record.telegram_record(message)},
-            timestamp=message.date)
+            metadata={inbound_record.KEY: (record := inbound_record.telegram_record(message))},
+            timestamp=message.date, _said=inbound_record.said(typed_text(message), forwarded=record["forwarded"]))
 
     @staticmethod
     def _edit_revision(message, update_id: Optional[int]) -> Optional[str]:

@@ -100,6 +100,7 @@ def absorb_claimed_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     event.text = with_comment(adapter, pending.text, event.text)
     if CAPTION_TEXT_ATTR in event.__dict__:  # a document inlined its text: an album merge rebuilds from the caption
         event.__dict__[CAPTION_TEXT_ATTR] = with_comment(adapter, pending.text, event.__dict__[CAPTION_TEXT_ATTR])
+    event._said = (*pending._said, *event._said) if pending._said and event._said else ()   # his two messages
     event.absorb_reply_expected(pending)
     if pending.reply_to_message_id and not event.reply_to_message_id:
         for attr in ("reply_to_message_id", "reply_to_text", "reply_to_author_id",

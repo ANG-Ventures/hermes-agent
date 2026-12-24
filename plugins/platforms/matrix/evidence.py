@@ -68,6 +68,18 @@ def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
         return False, False, False
 
 
+def is_forwarded(content: dict) -> bool:
+    """The event's own content says it is a forward (any client's marker: content can veto, never attest)."""
+    return any("forward" in str(k).lower() for k in content)
+
+
+def media_caption(content: dict, text: str) -> str:
+    """*text* (the media event's body as the turn shows it) when the sender typed it, else "". A body is a caption
+    only beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
+    name = content.get("filename")
+    return text if name and isinstance(name, str) and name not in (content.get("body"), text) else ""
+
+
 def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None = None) -> dict | None:
     """Snapshot original envelope and SDK body before mention/command normalization."""
     sender = getattr(event, "sender", None)
@@ -92,7 +104,7 @@ def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None
     # cannot serve as plain standalone text. Content can veto but never attest.
     quoted = (bool(relation) or "m.in_reply_to" in content or "formatted_body" in content
               or any(line.lstrip().startswith(">") for line in text.splitlines()))
-    forwarded = forwarded_keys or any("forward" in str(k).lower() for k in content)
+    forwarded = forwarded_keys or is_forwarded(content)
     msgtype = content.get("msgtype")
     kind = "text" if msgtype == "m.text" else "other"
     if msgtype == "m.audio":

@@ -24,6 +24,7 @@ from tests.tools.test_session_model_speed import _Rig, _source, _not_a_kanban_wo
 class _Agent(InterruptControlMixin):
     def __init__(self, opener):
         self._persist_user_message_override = opener
+        self._turn_sender_words = (opener,)
         self._turn_user_row = {"role": "user", "content": opener}
         self._interrupt_requested = False
         self._execution_thread_id = None
@@ -43,8 +44,18 @@ def _refused(out):
     return _NOT_ASKED in out.get("error", "")
 
 
+def _typed(text, *, user="ace", message_id="m1", **kw):
+    """A person's plain text message as Discord, Telegram and Matrix hand it on: his words recorded at intake."""
+    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=_source("901", user_id=user),
+                         message_id=message_id, **kw)
+    record = event.metadata.get(inbound_record.KEY) or {}
+    event.record_said(record.get("text", text), forwarded=record.get("forwarded"))
+    return event
+
+
 def _steer(rig, agent, text, *, user="ace", **kw):
-    event = MessageEvent(text=text, message_type=kw.pop("message_type", MessageType.TEXT),
+    """A plain typed steer; with ``message_type`` or attachment fields, one whose adapter recorded nothing."""
+    event = _typed(text, user=user, **kw) if not kw.keys() - {"metadata"} else MessageEvent(text=text, message_type=kw.pop("message_type", MessageType.TEXT),
                          source=_source("901", user_id=user), message_id="m1", **kw)
     assert rig.runner._try_agent_verb(agent, "steer", text, rig.ka, event=event)
     assert agent._drain_pending_steer()   # delivered into the turn (pre-API inject)
@@ -104,6 +115,7 @@ async def test_steer_does_not_count_in_the_next_turn(tmp_path, monkeypatch):
     _steer(rig, agent, "switch to priority speed")
     assert (await rig.call(action="set", speed="fast")).get("status") == "queued"   # this turn: yes
     agent._persist_user_message_override = "what time is it"   # the next turn on the same agent
+    agent._turn_sender_words = ("what time is it",)
     agent._turn_user_row = {"role": "user", "content": "what time is it"}
     out = await rig.call(action="set", speed="fast")
     assert _refused(out), out
@@ -122,7 +134,7 @@ async def test_steer_reader_raising_is_mains_behaviour(tmp_path, monkeypatch):
     _steer(rig, agent, "switch to priority speed")
     out = await rig.call(action="set", speed="fast")
     assert _refused(out) and rig.nothing_queued(), out
-    agent._persist_user_message_override = "priority speed please"   # the opener alone still counts
+    agent._turn_sender_words = ("priority speed please",)   # the opener alone still counts
     out = await rig.call(action="set", speed="fast")
     assert out.get("status") == "queued", out
 
@@ -613,9 +625,9 @@ async def test_telegram_voice_steer_reads_its_record(tmp_path, monkeypatch, reco
     _r, agent = _turn(rig, "check the tablets")
     event = _voice("", own=None, metadata=_tg(None, message_id="m9", **{"kind": "voice", **record}))
     if record.get("kind") != "text":   # the adapter: his voice message; a typed reply records before the clip joins
-        event._said = inbound_record.said_in_record(event)
+        event.record_said("", event.media_urls, forwarded=record.get("forwarded"))
     else:
-        event._said = inbound_record.said(None)
+        event.record_said("")
     await _voice_steer(rig, agent, event)
     out = await rig.call(action="set", model=_MODEL)
     assert (out.get("status") == "queued") if counts else _model_refused(out), out
@@ -643,7 +655,7 @@ async def test_an_edited_queued_caption_replaces_the_sent_one(tmp_path, monkeypa
     """``/queue edit`` changes the turn text; the platform record keeps what was sent, and is no consent."""
     from gateway import inbound_record, queue_mgmt
     rig = _voice_rig(tmp_path, monkeypatch, "what do you think")
-    event = _voice(sent, own=None, metadata=_tg(sent, message_id="m9", kind="voice"))
+    event = _voice(sent, metadata=_tg(sent, message_id="m9", kind="voice"))
     rig.adapter._pending_messages = {rig.ka: event}
     queue_mgmt.apply_management(rig.runner, queue_mgmt.QueueOp(kind="edit", index=1, text=edited), rig.ka, rig.adapter)
     assert event.text == edited and inbound_record.display_metadata(event)["inbound_record"]["text"] == sent
@@ -946,7 +958,7 @@ async def test_unread_steers_stay_separate_messages(tmp_path, monkeypatch, last,
     _r, agent = _turn(rig, "check the tablets")
     r._session_state(rig.ka).turn.agent = agent
     assert await r._steer_busy_followup(_voice(), rig.ka, agent) == "steered"
-    typed = MessageEvent(text=last, message_type=MessageType.TEXT, source=_source("901", user_id="ace"), message_id="m10")
+    typed = _typed(last, message_id="m10")
     assert r._try_agent_verb(agent, "steer", typed.text, rig.ka, event=typed)
     left = agent._drain_pending_steer()
     assert _MODEL in left and last in left

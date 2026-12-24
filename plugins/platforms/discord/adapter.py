@@ -5083,6 +5083,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             "Executing command anyway, skipping interaction followup.", command_text.split(" ", 1)[0],
         )
         event = self._build_slash_event(interaction, command_text)
+        event.record_said(command_text)   # typed; an ask-button tap (ask_buttons.py) is not, so it records nothing
         try:
             event.invoke_timing = {"at": _invoked_at, "auth": _authed_at - _invoked_at,
                                    "defer": time.monotonic() - _authed_at}
@@ -5617,6 +5618,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             text=text, message_type=MessageType.TEXT, source=source, raw_message=interaction,
             auto_skill=_skills, channel_prompt=_channel_prompt,
         )
+        event.record_said(text)
         await self.handle_message(event)
 
     def _resolve_channel_skills(self, channel_id: str, parent_id: str | None = None) -> list[str] | None:
