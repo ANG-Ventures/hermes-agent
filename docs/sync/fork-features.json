@@ -8148,11 +8148,13 @@
     "paths": [
       "gateway/ask_store.py",
       "hermes_cli/kanban_needs_you.py",
+      "hermes_cli/kanban_db_graph.py",
       "plugins/kanban/dashboard/plugin_api.py",
       "plugins/kanban/dashboard/dist/index.js",
       "plugins/platforms/discord/ask_buttons.py",
       "gateway/run_turn_runner_clarify_delivery.py",
       "gateway/platforms/base.py",
+      "gateway/platforms/base_*.py",
       "agent/inline_tool_executors.py",
       "tools/clarify_tool.py"
     ],
