@@ -7964,6 +7964,25 @@
     ]
   },
   {
+    "feature": "user model-provider plugins may share helper modules beside them",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_provider_shared_helpers.py"
+    ],
+    "paths": [
+      "providers/plugin_reload.py",
+      "providers/__init__.py"
+    ],
+    "why": "Upstream imports each $HERMES_HOME provider package from a frozen copy of that package alone. The fleet's packages in plugins/model-providers/ import _*.py helpers beside them, read lane-names.json there and reach the home's config/ and scripts/ through __file__. On the 2026-12-23 parity tree (b6868ab42406) 256 of 306 providers were gone, with 180,000 tests green. The copy now carries the helpers (one frozen version per process), links the data files and the home's config/ and scripts/, and keeps the folder's depth. Card t_d029360a.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ]
+  },
+  {
     "feature": "Text a stop, watchdog or lease loss writes is never the person's next message; the turn it cut resumes after the restart",
     "tests": [
       "tests/fork_canaries/test_fork_canary_stop_text_not_a_message.py"
