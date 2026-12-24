@@ -3,7 +3,7 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
 
 from approval.human_input_hooks import ClarifyQuestion, human_input_request
 
@@ -121,7 +121,7 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     return json.dumps(result, ensure_ascii=False)
 
 
-def _build_asks(questions: List[dict], normalized: List[dict]) -> tuple:
+def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
     """Validate the wait=false form -> ``(asks, error)``. ``irreversible`` has no default: a mis-tap
     is easy, so the agent has to say for every question whether one would matter."""
     asks = []
