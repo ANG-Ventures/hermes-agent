@@ -18,10 +18,10 @@ def note_absorbed_person_input(existing: Any, event: Any) -> None:
     t_1eb0a176, R5). An incoming wake that carries one (a boot replay rebuilds the flag) passes it on (read 3 P3-1)."""
     from hermes_cli.goals import is_goal_synthetic_event
     goal_turn = is_goal_synthetic_event(existing)
+    if goal_turn and not getattr(existing, "_goal_prompt", None):
+        existing._goal_prompt = existing.text  # before the first merge, a notification's too: only the prompt is cut
     if (getattr(existing, "internal", False) or goal_turn) and (
             not getattr(event, "internal", False) or getattr(event, "_absorbed_person_input", False) is True):
-        if goal_turn and not getattr(existing, "_absorbed_person_input", False):
-            existing._goal_prompt = existing.text
         existing._absorbed_person_input = True
 
 
@@ -36,7 +36,7 @@ def without_goal_turns(runner: Any, events: list[Any]) -> list[Any]:
 def shed_goal_prompt(event: Any) -> None:
     """Cut the ended goal's prompt from a turn kept for the person's message merged into it."""
     prompt = getattr(event, "_goal_prompt", None)
-    if prompt and event.text.startswith(prompt):  # a /queue edit may have replaced the whole text
+    if prompt and event.text.startswith(prompt):
         event.text = event.text[len(prompt):].lstrip("\n")
         event._goal_prompt = event._goal_round = None
 

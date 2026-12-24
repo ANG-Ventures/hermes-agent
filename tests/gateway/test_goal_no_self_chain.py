@@ -604,16 +604,34 @@ async def test_a_merged_goal_turn_runs_without_the_prompt_of_a_goal_that_ended(h
     assert goal_is == "active" or goal.text == "please also deploy to staging"
 
 
-def test_an_edited_merged_goal_turn_keeps_the_edit():
-    """/queue edit rewrites the whole text: there is no goal prompt left to cut."""
+@pytest.mark.parametrize("internal", [True, False])      # a queued continuation; a /goal resume
+def test_queue_edit_cannot_rewrite_a_merged_goal_turn(hermes_home, internal):
+    """So the text a goal turn sheds its prompt from always still starts with that prompt."""
+    from gateway import queue_mgmt
+    from gateway.platforms.base import merge_pending_message_event
+
+    runner, adapter, entry, src = _runner()
+    prompt = "[Continuing toward your standing goal]\nGoal: x"
+    goal = runner._synthetic_prompt_event(src, prompt, internal=internal)
+    adapter._pending_messages[entry.session_key] = goal
+    merge_pending_message_event(adapter._pending_messages, entry.session_key,
+                                _event("also this", internal=False), merge_text=True)
+    edit = queue_mgmt.QueueOp("edit", index=1, text=prompt + "ylophone\nalso this")
+    reply = queue_mgmt.apply_management(runner, edit, entry.session_key, adapter)
+    assert reply == queue_mgmt.t("gateway.queue.refused_system", index=1)
+    assert goal.text == prompt + "\nalso this"
+
+
+def test_a_notification_merged_before_the_person_outlives_the_goal():
+    """The goal's prompt ends where the first merge began, whoever sent it."""
     from gateway.goal_chain import shed_goal_prompt
     from gateway.platforms.base import merge_pending_message_event
 
     goal = _event("[Continuing toward your standing goal]\nGoal: x")
-    merge_pending_message_event({"k": goal}, "k", _event("also this", internal=False), merge_text=True)
-    goal.text = "only this now"
+    for text, internal in (("Job finished: artifact ready", True), ("Show me the artifact", False)):
+        merge_pending_message_event({"k": goal}, "k", _event(text, internal=internal), merge_text=True)
     shed_goal_prompt(goal)
-    assert goal.text == "only this now"
+    assert goal.text == "Job finished: artifact ready\nShow me the artifact"
 
 
 def test_a_merged_goal_turn_can_still_shed_its_prompt_after_a_restart():
