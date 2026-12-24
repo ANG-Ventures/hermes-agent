@@ -1,0 +1,448 @@
+"""``loop: host`` (t_bae4dadb): a worker's agent loop on its pool host, behind a stub on the board's host.
+
+The fake loop below is a real child process on a local pipe running the real loop-side forwarder, so both halves of the
+protocol are exercised; only ssh and the agent are missing.
+"""
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_loop_stub as stub_mod
+from hermes_cli.kanban_worker_pool import PoolHost
+
+from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
+from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, _plan, home  # noqa: F401  (fixtures)
+
+pytestmark = pytest.mark.platforms("linux", "macos")
+
+REPO = Path(__file__).resolve().parents[2]
+_REAL_SPAWN = kbd._default_spawn        # captured before the autouse fixture replaces it
+COMMIT = "a" * 40
+
+_FAKE_LOOP = """
+import json, os, sys
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_loop_remote as r
+link = r.Link(os.dup(0), os.dup(1))
+os.dup2(2, 1)
+start = link.read_start()
+os.environ.update(start["env"], HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=r.NO_BOARD)
+link.watch(on_close=lambda: None)
+seen = {"env": sorted(os.environ)}
+def save():
+    with open(start["out"], "w", encoding="utf-8") as f:
+        json.dump(seen, f)
+from tools import kanban_tools as kt
+from tools.registry import registry
+def call(name, args):
+    return registry.get_entry(name).handler(args)
+"""
+
+
+@pytest.fixture
+def card(home, monkeypatch, tmp_path):
+    """A claimed card, with this process as its worker: what the dispatcher hands the stub."""
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
+    (home / "profiles" / "alpha").mkdir(parents=True, exist_ok=True)
+    (home / "profiles" / "alpha" / "config.yaml").write_text("model:\n  default: x/y\n", encoding="utf-8")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it\nloop: host\n")
+        task = kb.claim_task(conn, tid)
+    for key, value in {
+        "HERMES_KANBAN_TASK": tid, "HERMES_KANBAN_RUN_ID": str(task.current_run_id),
+        "HERMES_KANBAN_CLAIM_LOCK": task.claim_lock, "HERMES_KANBAN_OWNER_PID": str(os.getpid()),
+        "HERMES_KANBAN_DB": str(kb.kanban_db_path()), "HERMES_KANBAN_WORKSPACE": str(tmp_path),
+        "HERMES_PROFILE": "alpha", "KANBAN_WORKER_PLACEMENT": json.dumps({"host": "pool-1"}),
+    }.items():
+        monkeypatch.setenv(key, value)
+    return tid
+
+
+def _serve(tmp_path, script, stub=None):
+    """Run the stub against ``script`` (a fake loop); returns (exit code, what the loop saw)."""
+    path, out = tmp_path / "loop.py", tmp_path / "seen.json"
+    path.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(script), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
+    proc = subprocess.Popen([sys.executable, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    try:
+        start = {"env": {"HERMES_KANBAN_TASK": os.environ["HERMES_KANBAN_TASK"]}, "out": str(out)}
+        code = stub_mod.serve(proc, start, stub or stub_mod.Stub(COMMIT))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    return code, json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+
+
+def _events(tid, kind):
+    with kb.connect_closing() as conn:
+        return [e.payload for e in kb.list_events(conn, tid) if e.kind == kind]
+
+
+# -- group 1: the stub against a fake loop on a pipe ----------------------------------------------------------------
+
+def test_every_board_verb_returns_the_handlers_own_answer(card, tmp_path, monkeypatch):
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    from tools.registry import registry
+    names = [e.name for e in registry.get_all_entries() if e.toolset == "kanban"]
+    assert len(names) >= 16
+    for name in names:
+        monkeypatch.setattr(registry.get_entry(name), "handler",
+                            lambda args, _n=name, **kw: json.dumps({"verb": _n, "got": args}))
+    code, seen = _serve(tmp_path, """
+        r.forward_board(link)
+        link.request("hello", home="/h", transcript="/h/state.db")
+        names = [e.name for e in registry.get_all_entries() if e.toolset == "kanban"]
+        seen["answers"] = {n: call(n, {"probe": n}) for n in names}
+        save()
+        from hermes_cli import kanban_worker_exit
+        kanban_worker_exit.write_exit_status(0, model_turn_completed=True)
+    """)
+    assert code == 0
+    assert seen["answers"] == {n: json.dumps({"verb": n, "got": {"probe": n}}) for n in names}
+    assert _events(card, stub_mod.STARTED)[0]["transcript"] == "/h/state.db"
+
+
+def test_real_handlers_write_the_board_and_another_cards_id_is_refused(card, tmp_path):
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="other", assignee="alpha", body="x")
+    code, seen = _serve(tmp_path, f"""
+        r.forward_board(link)
+        link.request("hello", home="/h", transcript="/h/state.db")
+        seen["comment"] = call("kanban_comment", {{"task_id": {card!r}, "body": "from the host"}})
+        seen["foreign"] = [call("kanban_complete", {{"task_id": {other!r}, "summary": "stolen"}}),
+                           call("kanban_block", {{"task_id": {other!r}, "reason": "stolen"}})]
+        seen["show"] = call("kanban_show", {{}})
+        save()
+    """)
+    assert json.loads(seen["comment"])["ok"] is True
+    assert json.loads(seen["show"])["task"]["id"] == card
+    from hermes_cli.kanban_db_board_registry import worker_scope_refusal
+    assert [json.loads(a)["error"] for a in seen["foreign"]] == [worker_scope_refusal(card, other)] * 2
+    with kb.connect_closing() as conn:
+        assert [c.body for c in kb.list_comments(conn, card)] == ["from the host"]
+        assert kb.get_task(conn, other).status == "ready"
+    assert not {"HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK", "KANBAN_OPERATOR_TOKEN"} & set(seen["env"])
+
+
+def test_only_board_tools_are_reachable_and_the_studio_gate_runs_first(card):
+    stub = stub_mod.Stub(COMMIT)
+    assert "not a board tool" in stub.on_tool({"name": "terminal", "args": {"command": "id"}})
+    asked = []
+    stub.gates = [lambda **kw: asked.append(kw["tool_name"]) or {"action": "block", "message": "gate says no"}]
+    assert json.loads(stub.on_tool({"name": "kanban_comment", "args": {"task_id": card, "body": "x"}})) == {
+        "error": "gate says no"}
+    assert asked == ["kanban_comment"]
+    with kb.connect_closing() as conn:
+        assert kb.list_comments(conn, card) == []
+
+
+def test_one_tick_beats_and_brings_the_operators_note(card, tmp_path, monkeypatch):
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(kt, "_COMMENT_POLL_MIN_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(kt, "_auto_heartbeat_last_attempt", float("-inf"))
+    monkeypatch.setattr(kt, "_comment_poll_last_attempt", float("-inf"))
+    monkeypatch.setattr(kt, "_comment_watermark", {})
+    stub = stub_mod.Stub(COMMIT)
+    assert stub.on_tick({}) == []                       # seeds the watermark
+    with kb.connect_closing() as conn:
+        kb.add_comment(conn, card, "ace", "use the other door")
+    _, seen = _serve(tmp_path, """
+        r.forward_board(link)
+        class Agent:
+            got = []
+            def steer(self, text): self.got.append(text); return True
+        kt.heartbeat_current_worker_from_env(progress_at=1.0)
+        seen["first"] = kt.inject_new_comments_from_env(Agent())
+        seen["second"] = kt.inject_new_comments_from_env(Agent())   # inside TICK_SECONDS: no request
+        seen["notes"] = Agent.got
+        save()
+    """, stub)
+    assert (seen["first"], seen["second"]) == (True, False)
+    assert len(seen["notes"]) == 1 and "use the other door" in seen["notes"][0]
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, card).last_heartbeat_at
+
+
+def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
+    receipt = tmp_path / "exit.json"
+    monkeypatch.setenv("HERMES_KANBAN_EXIT_FILE", str(receipt))
+    code, seen = _serve(tmp_path, """
+        r.forward_board(link)
+        from hermes_cli import kanban_worker_exit
+        send = link.request
+        def busy(op, **kw):
+            raise r.LinkClosed(op)              # another request held the connection past the wait
+        link.request = busy
+        kanban_worker_exit.write_exit_status(5)
+        seen["unanswered"] = link.receipt
+        link.request = send
+        kanban_worker_exit.report_exit(SystemExit(5))       # what main() does while there is no receipt
+        seen["answered"] = link.receipt
+        save()
+    """)
+    assert (seen["unanswered"], seen["answered"], code) == (False, True, 5)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["exit_code"] == 5
+
+
+def test_end_of_file_is_an_infrastructure_exit_until_the_fourth_loss(card, tmp_path):
+    script = """
+        r.forward_board(link)
+        link.request("hello", home="/h", transcript="/h/state.db")
+        os._exit(255)
+    """
+    codes = [_serve(tmp_path, script)[0] for _ in range(4)]
+    assert codes == [stub_mod.INFRA_EXIT] * 3 + [1]
+    assert stub_mod.INFRA_EXIT in kb.KANBAN_INFRA_EXIT_CODES
+    assert len(_events(card, stub_mod.LOST)) == 4
+
+
+def test_a_refused_start_requeues_and_the_next_run_is_a_studio_loop(card, tmp_path, monkeypatch):
+    with kb.connect_closing() as conn:
+        assert stub_mod.opted_in(conn, card)
+    assert _serve(tmp_path, "sys.exit(96)")[0] == stub_mod.INFRA_EXIT
+    assert _events(card, stub_mod.LOST) == []
+    with kb.connect_closing() as conn:
+        assert not stub_mod.opted_in(conn, card)
+        monkeypatch.setattr(stub_mod, "runtime_commit", lambda: "b" * 40)       # a deploy asks the host again
+        assert stub_mod.opted_in(conn, card)
+
+
+def test_the_host_refuses_another_commit():
+    from hermes_cli import kanban_loop_remote as remote
+    with pytest.raises(SystemExit, match="not " + "0" * 40):
+        remote.check_ready({"commit": "0" * 40})
+
+
+def test_a_closed_connection_ends_the_loops_group_and_board_calls_are_not_retried(tmp_path):
+    out = tmp_path / "after.json"
+    script = tmp_path / "loop.py"
+    script.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))).replace("link.watch(on_close=lambda: None)", "") +
+                      textwrap.dedent("""
+        import signal, time
+        r.forward_board(link)
+        def term(*_):
+            seen["after"] = call("kanban_comment", {"body": "late"})
+            save()
+            os._exit(7)
+        signal.signal(signal.SIGTERM, term)
+        link.watch()
+        time.sleep(60)
+    """), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
+    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env,
+                            start_new_session=True)
+    try:
+        proc.stdin.write(json.dumps({"env": {"HERMES_KANBAN_TASK": "t_x"}, "out": str(out)}).encode() + b"\n")
+        proc.stdin.close()
+        assert proc.wait(60) == 7
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.stdout.read() == b""                    # nothing was written after the end
+    assert "Not retried" in json.loads(out.read_text(encoding="utf-8"))["after"]
+
+
+# -- group 2: what is sent ------------------------------------------------------------------------------------------
+
+def test_derived_config_has_no_cron_gateway_or_platform_block_and_no_mac_path():
+    cfg = {
+        "model": {"default": "claude-alr/opus", "provider": "claude-alr"},
+        "cron": {"enabled": True}, "gateway": {"port": 1}, "platforms": {"discord": {}}, "discord": {"token": "x"},
+        "matrix": {"h": 1}, "mattermost": {}, "telegram": {}, "whatsapp": {}, "slack": {}, "irc": {},
+        "platform_toolsets": {"cli": ["kanban", "terminal"], "discord": ["web"]},
+        "terminal": {"backend": "ssh", "timeout": 180, "shell_init_files": ["/Users/a/.hermes/fleet/env.sh"]},
+        "agent": {"process_env_files": ["/Users/a/.hermes/fleet/env.sh"], "max_turns": 5},
+        "skills": {"external_dirs": ["${HOME}/.hermes/skills-shared/kanban", "/Users/a/.hermes/skills-shared/coding",
+                                     "/Users/a/private"]},
+        "hooks": {"pre_tool_call": [{"command": "/usr/bin/python3 /Users/a/.hermes/hooks/gate.py",
+                                     "matcher": "terminal|kanban_(create|block)", "timeout": 10}]},
+        "x": {"nested": [{"path": "/Users/a/y", "keep": 1}]},
+    }
+    out = stub_mod.derive_config(cfg)
+    assert "/Users/" not in json.dumps(out)
+    assert set(out) == {"model", "platform_toolsets", "terminal", "agent", "skills", "hooks", "x"}
+    assert out["model"] == cfg["model"]                 # the lane, and so its relay door, is the profile's own
+    assert out["platform_toolsets"] == {"cli": ["kanban", "terminal"]}
+    assert out["terminal"] == {"backend": "local", "timeout": 180, "shell_init_files": []}
+    assert out["skills"]["external_dirs"] == ["${HOME}/.hermes-worker/skills-shared/kanban",
+                                              "${HOME}/.hermes-worker/skills-shared/coding"]
+    hook, = out["hooks"]["pre_tool_call"]
+    assert hook["command"] == f"/usr/bin/python3 -I {stub_mod.HOST_GATE}" and hook["fail_closed"] is True
+    assert cfg["terminal"]["backend"] == "ssh"          # the live config is not edited
+
+
+@pytest.mark.parametrize("hooks", [None, {}, {"pre_tool_call": [{"command": "g", "matcher": "^kanban_"}]},
+                                   {"pre_tool_call": [{"command": "g", "matcher": "terminal"}, {"command": "h"}]}])
+def test_the_host_gate_judges_every_call_but_the_boards_whatever_the_profile_matches(hooks):
+    from agent.shell_hooks.spec import _parse_hooks_block
+    spec, = _parse_hooks_block(stub_mod.derive_config({"hooks": hooks})["hooks"])
+    assert stub_mod.HOST_GATE in spec.command and spec.fail_closed
+    assert all(spec.matches_tool(n) for n in ("terminal", "execute_code", "read_file", "web_search", "mcp__x__y"))
+    assert not spec.matches_tool("kanban_block")
+
+
+def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monkeypatch):
+    profile = home / "profiles" / "alpha"
+    (profile / ".env").write_text("SOME_TOOL_KEY=v1\nCLAUDE_ALR_KEY=v2\nKANBAN_OPERATOR_TOKEN=no\n", encoding="utf-8")
+    (profile / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("HERMES_KANBAN_LINEAGE", f"{card}:1")
+    env = stub_mod.loop_env(profile)
+    assert (env["SOME_TOOL_KEY"], env["CLAUDE_ALR_KEY"], env["HERMES_KANBAN_TASK"]) == ("v1", "v2", card)
+    assert env["TERMINAL_ENV"] == "local"
+    assert not {"KANBAN_OPERATOR_TOKEN", "HERMES_KANBAN_OWNER_PID", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB",
+                "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_LINEAGE", "KANBAN_WORKER_PLACEMENT"} & set(env)
+    import io
+    import tarfile
+    with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
+        assert set(tar.getnames()) == {"config.yaml", "SOUL.md"}      # neither .env nor auth.json
+
+
+def test_a_link_out_of_the_sent_files_is_skipped_and_named(card, home, tmp_path, capsys):
+    """The live layout (``plugins`` is one link for every profile) is sent; a link inside it that leaves is not."""
+    import io
+    import tarfile
+    profile, shared = home / "profiles" / "alpha", tmp_path / "shared-plugins"
+    lane = shared / "model-providers"
+    (lane / "claude-x").mkdir(parents=True)
+    (lane / "claude-x" / "lane.py").write_text("LANE", encoding="utf-8")
+    (lane / "inside.py").symlink_to("claude-x/lane.py")
+    secret = profile / "auth.json"
+    secret.write_text("TOKEN", encoding="utf-8")
+    (profile / ".env").write_text("K=TOKEN", encoding="utf-8")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "other.txt").write_text("TOKEN", encoding="utf-8")
+    (lane / "a.json").symlink_to(secret)
+    (lane / "b").symlink_to(outside)
+    os.link(secret, lane / "c.json")
+    (lane / "auth.json").write_text("TOKEN", encoding="utf-8")
+    (shared / "whole-home").symlink_to(profile)
+    (profile / "plugins").symlink_to(shared)
+    (profile / "SOUL.md").unlink(missing_ok=True)
+    (profile / "SOUL.md").symlink_to(secret)
+    (profile / ".no-bundled-skills").symlink_to(profile / ".env")
+    (profile / "config.yaml").write_text("plugins:\n  enabled: [whole-home, absent]\n", encoding="utf-8")
+    with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
+        sent = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
+    assert set(sent) == {"config.yaml", "plugins/model-providers/claude-x/lane.py", "plugins/model-providers/inside.py"}
+    assert sent["plugins/model-providers/inside.py"] == b"LANE" and not any(b"TOKEN" in v for v in sent.values())
+    log = capsys.readouterr().out
+    for name in ("SOUL.md", ".no-bundled-skills", "plugins/whole-home", *(
+            f"plugins/model-providers/{n}" for n in ("a.json", "b", "c.json", "auth.json"))):
+        assert f"not sent: {name} " in log
+
+
+def test_one_connection_names_the_commit(monkeypatch, tmp_path):
+    key = tmp_path / "key"
+    key.write_text("k", encoding="utf-8")
+    values = {"HOST": "h.test", "USER": "worker", "PORT": "22", "KEY": str(key)}
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT",
+                       json.dumps({"host": "h", "env": {f"TERMINAL_SSH_{k}": v for k, v in values.items()}}))
+    argv = stub_mod.ssh_argv(COMMIT, "t_0a1b2c3d")
+    assert argv[0] == "ssh" and argv[-2] == "worker@h.test"
+    assert f"gen-{COMMIT[:12]}" in argv[-1] and stub_mod.HOST_GATE in argv[-1]
+    assert "HERMES_KANBAN_TASK=t_0a1b2c3d" in argv[-1]
+    assert subprocess.run(["bash", "-n", "-c", argv[-1]], check=False).returncode == 0
+    assert not re.search(r"188\d\d", Path(stub_mod.__file__).read_text(encoding="utf-8"))   # no relay port typed here
+
+
+# -- group 3: the switch --------------------------------------------------------------------------------------------
+
+# sha256 of _default_spawn at main fdfcb1146ce8, before this feature:
+#   git show <main>:hermes_cli/kanban_db_dispatch.py, ast.get_source_segment of _default_spawn, sha256.
+# It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
+MAIN_SPAWN_SHA256 = "926366dda19c7664b6fc94f131c4e7b0f3da41a64b304c48e0338ac9f97d3d0c"
+
+
+def _mains_default_spawn():
+    """Main's ``_default_spawn``: the live source without the one ``loop: host`` branch, checked against main's hash."""
+    source = inspect.getsource(_REAL_SPAWN)
+    found = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.If) and "_LOOP_HOST_RE" in ast.unparse(n.test)]
+    assert len(found) == 1, "one call site decides stub or loop"
+    lines = source.splitlines(keepends=True)
+    del lines[found[0].lineno - 1:found[0].end_lineno]
+    main = "".join(lines)
+    assert hashlib.sha256(main.rstrip("\n").encode()).hexdigest() == MAIN_SPAWN_SHA256, (
+        "a line of the spawn path outside the `loop: host` branch changed; if that is deliberate, re-pin the hash")
+    scope: dict = {}
+    exec(compile(main, "main:_default_spawn", "exec"), kbd.__dict__, scope)  # noqa: S102
+    return scope["_default_spawn"]
+
+
+def _capture(spawn, monkeypatch, tmp_path, body, placed=True):
+    got = {}
+
+    class FakeProc:
+        pid = 4242
+
+    def popen(cmd, *a, **kw):
+        got.update(cmd=list(cmd), kw={k: v for k, v in kw.items() if k != "stdout"})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(kb._kwh, "prepare_remote_workspace", lambda *a, **k: None)
+    monkeypatch.setattr(kb._kwh, "check_worker_identity", lambda *a, **k: None)
+    host = PoolHost(name="pool-1", ssh_host="pool-1.test", ssh_user="worker", slots=None, capacity_pct=100.0,
+                    absence="", profiles=("alpha",), state="up", enabled=True, priority=1, ssh_identity="/k")
+    with kb.connect_closing() as conn:
+        task = kb.get_task(conn, os.environ["HERMES_KANBAN_TASK"])
+    task.body = body
+    spawn(task, str(tmp_path), placement=host if placed else None)
+    return got
+
+
+@pytest.mark.parametrize("placed", [True, False])
+@pytest.mark.parametrize("body", [None, "do it", "text loop: host", " loop: host", "loop: hosted", "> loop: host"])
+def test_switch_off_is_mains_argv_and_environment(card, monkeypatch, tmp_path, body, placed):
+    mains = _mains_default_spawn()
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_loop_stub", None)       # importing it would raise
+    want = _capture(mains, monkeypatch, tmp_path, body, placed)
+    assert want["cmd"] and want["kw"]["env"]["HERMES_KANBAN_TASK"] == card
+    assert _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed) == want
+
+
+def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatch, tmp_path):
+    body = "do it\nloop: host\n"
+    off = _capture(_mains_default_spawn(), monkeypatch, tmp_path, body)["cmd"]
+    on = _capture(_REAL_SPAWN, monkeypatch, tmp_path, body)["cmd"]
+    at = on.index("hermes_cli.kanban_loop_stub")
+    assert on[at + 1:] == off[off.index("-p"):]
+    # An unplaced card has no host to loop on: today's worker.
+    assert "hermes_cli.kanban_loop_stub" not in _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False)["cmd"]
+
+
+def test_the_start_line_holds_every_card_but_a_host_loop(home, load, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
+    with contextlib.suppress(FileExistsError):
+        (home / "profiles" / "alpha").mkdir(parents=True)
+    load[0] = 90.0
+    spawned = []
+
+    def spawn(task, workspace, *, board=None, placement=None):
+        spawned.append((task.id, placement.name if placement else "studio"))
+        return 4242
+
+    with kb.connect_closing() as conn:
+        plain = kb.create_task(conn, title="p", assignee="alpha", body="do it")
+        hosted = kb.create_task(conn, title="h", assignee="alpha", body="do that\nloop: host")
+        plan = _plan()
+        plan.default_remote = True
+        res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spillover=plan, reconcile_orphans=False)
+    assert [t for t, _ in spawned] == [hosted] and spawned[0][1] != "studio"
+    assert res.placement_waits[plain].startswith("studio_load ")
+    assert _starts(home) == 0                           # a host loop is not booked as a Studio start
