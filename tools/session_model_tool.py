@@ -122,16 +122,19 @@ def _current_user_text(runner, session_key: str) -> str:
 
 
 def _turn_texts(runner, session_key: str) -> list:
-    """The opener's text, then the raw typed text of each mid-turn steer from the SAME sender
-    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone."""
-    opener = _current_user_text(runner, session_key)
+    """The opener's text, then the typed or spoken words of each mid-turn steer from the SAME sender
+    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone. Where the gateway
+    recorded what the opener's sender said (gateway.inbound_record.sender_words: one text per message, none when
+    nothing in it is his), that is the opener and the assembled turn text is never read (t_73b5f25b)."""
+    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    said = getattr(agent, "_turn_sender_words", None)
+    opener = [*said] or [""] if isinstance(said, (tuple, list)) else [_current_user_text(runner, session_key)]
     try:
         from gateway.run_busy import turn_steer_texts
         from gateway.session_context import get_session_env
-        agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-        return [opener, *turn_steer_texts(agent, get_session_env("HERMES_SESSION_USER_ID", ""))]
+        return [*opener, *turn_steer_texts(agent, get_session_env("HERMES_SESSION_USER_ID", ""))]
     except Exception:
-        return [opener]
+        return opener
 
 
 # Each setting's own nouns: a steer that names only the noun decides only when it declines the setting.
