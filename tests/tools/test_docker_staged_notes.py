@@ -76,11 +76,25 @@ def test_launch_home_paste(tmp_path, backend):
         assert str(path) in text and 'read_file' in text
 
 
-def test_exec_stdout(backend):
+def test_exec_stdout(backend, tmp_path):
     from tools.code_execution_tool import MAX_STDOUT_BYTES, _truncate_stdout_text
-    _, meta = _truncate_stdout_text('x' * (MAX_STDOUT_BYTES + 1))
+    copied = {}
+
+    def execute(cmd, stdin_data=None, **_kw):
+        if stdin_data is not None:
+            copied[cmd.rpartition('> ')[2]] = stdin_data
+        return {'returncode': 0, 'output': ''}
+
+    stdout = 'x' * (MAX_STDOUT_BYTES + 1)
+    env = SimpleNamespace(execute=execute, uses_host_filesystem=backend == 'local')
+    _, meta = _truncate_stdout_text(stdout, env)
     assert ('stdout_spill_path' in meta) == (backend != 'session')
     assert ('read_file' in meta['warning']) == (backend != 'session')
+    if backend == 'persistent':  # cache/exec is never mounted: the container gets its own copy (t_a4726ebe)
+        assert copied == {meta['stdout_spill_path']: stdout}
+        assert str(tmp_path) not in meta['warning']
+    else:
+        assert not copied
 
 
 def test_hook_preview(backend, tmp_path):
