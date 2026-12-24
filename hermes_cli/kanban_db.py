@@ -13208,8 +13208,9 @@ def complete_task(
             # And a still-open draft the freshness read proved this card's by head branch, when the first
             # lookup could not (Prism 3fe1617ce03d): it routes, so archive/closed-unmerged guards gate on it.
             draft_owned = {k.lower() for k in (freshness.get("draft_owned") or ())}
-            proven = [*(r for r in branch_owned_prs if (r.repo.lower(), r.number) in routed_keys),
-                      *(r for r in still_open if f"{r.repo}#{r.number}".lower() in draft_owned)]
+            proven = [r for r in [*branch_owned_prs,
+                                  *(r for r in still_open if f"{r.repo}#{r.number}".lower() in draft_owned)]
+                      if (r.repo.lower(), r.number) in routed_keys]
             # Always written (even []): its presence marks the run as post-#1352 (no legacy fallback).
             routed_meta["own_prs"] = _open_pr.own_pr_slugs(metadata, survivor_pr=survivor_pr, proven=proven)
             if freshness.get("prs"):
