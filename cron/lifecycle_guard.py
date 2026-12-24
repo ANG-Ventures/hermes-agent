@@ -145,8 +145,7 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bhermes\b[^\n;|&]*\bgateway)"
     r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bgateway\b[^\n;|&]*\bhermes)"
 )
-# Every branch above names hermes. Asked first: a long line of `kill` without it is read once per `kill`
-# (100 KB took over a minute, inside the command safety scan).
+# Every branch above names hermes. Asked first: 100 KB of `kill` without it took over a minute to search.
 _NAMES_HERMES_RE = re.compile(r"(?i)hermes")
 
 
@@ -3064,7 +3063,6 @@ def _mask_quoted_argument_data(text: str) -> str:
     i, n = 0, len(text)
     seg_start = 0
     changed = False
-    line_start = 0
     line_unmaskable = bool(_LINE_FEEDS_EXECUTOR_RE.search(text[: text.find("\n") if "\n" in text else n]))
     while i < n:
         ch = text[i]
@@ -3085,7 +3083,6 @@ def _mask_quoted_argument_data(text: str) -> str:
             i += 1
             seg_start = i
             if ch == "\n":
-                line_start = i
                 nl = text.find("\n", i)
                 line_unmaskable = bool(_LINE_FEEDS_EXECUTOR_RE.search(text[i: n if nl == -1 else nl]))
             continue

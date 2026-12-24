@@ -8,7 +8,7 @@ rules that cannot match a variant. The pattern tables keep their text: stored ap
 
 import functools
 import re
-from re import _constants as _sre, _parser as _sre_parser
+from re import _constants as _sre, _parser as _sre_parser  # ty: ignore[missing-module-member]  # the stdlib's own regex parser
 
 from approval.detection.parser_budget import check_time
 
@@ -63,13 +63,13 @@ class Rule:
             pattern = pattern.replace(slow, linear)
         self.pattern = pattern
         *heads, last = self._split(self.pattern)
-        self._parts = []
+        self._parts: list[tuple[re.Pattern[str] | None, re.Pattern[str]]] = []
         # A head has to END as early as it can; `-[^\\s]*i` is the only kind that could run past its first match.
         for part in (*(head.replace(r"[^\s]*i", r"[^\s]*?i") for head in heads), last):
             opening = next((places for begins, places in OPENINGS if part.startswith(begins)), None)
             if opening is None and (lead := self._LEAD_RE.match(part)):
                 opening = f"(?={lead.group()})"
-            self._parts.append((opening and re.compile(opening, RE_FLAGS), re.compile(part, RE_FLAGS)))
+            self._parts.append((re.compile(opening, RE_FLAGS) if opening else None, re.compile(part, RE_FLAGS)))
 
     @staticmethod
     def _split(pattern: str) -> list[str]:
