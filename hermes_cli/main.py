@@ -282,6 +282,9 @@ if sys.argv[1:2] == ["--run-module"]:
         from hermes_constants import get_default_hermes_root
 
         os.environ["HERMES_HOME"] = str(get_default_hermes_root())
+    from hermes_constants import export_fleet_home_env
+
+    export_fleet_home_env()
     runpy.run_module(_run_module_name, run_name="__main__", alter_sys=True)
     sys.exit(0)
 
@@ -485,6 +488,10 @@ if __name__ == "__main__" and getattr(sys.modules.get("__main__"), "__file__", N
     # override on the stripped argv, and `--profile default` would fall to the sticky profile.
     sys.modules.setdefault("hermes_cli.main", sys.modules["__main__"])
 _apply_profile_override()
+# HERMES_HOME is final here: name the fleet root beside it for this process and every child.
+from hermes_constants import export_fleet_home_env as _export_fleet_home_env
+
+_export_fleet_home_env()
 if sys.argv[1:3] == ["gateway", "service-status"]:  # read-only probe: answer before any home writes
     from hermes_cli.gateway_runtime_cli import answer_service_status_early
     answer_service_status_early(sys.argv[1:])
