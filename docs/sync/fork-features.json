@@ -8120,5 +8120,22 @@
       "gateway"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_work_count_published.py (RED-proven t_5bb60a48: drop the _republish_dropped_work_count() call in _drain_control_watcher)"
+  },
+  {
+    "feature": "The platform reconcile keeps a plugin platform that only the profile .env enables (Home Assistant) on a standalone gateway whose process hosts a second profile home",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_reconcile_env_platform.py"
+    ],
+    "paths": [
+      "gateway/run_platform_reconcile.py"
+    ],
+    "why": "2026-12-23/24, parity tree 113f6eba7922: the startup or watcher reconcile stopped the connected Home Assistant adapter on aegis, athena, daedalus and daedalus-opus. Reproduced: once unscoped secret reads fail closed (activate_multi_profile_hosting), the plugin's is_connected raises in the reconcile's unscoped config read, which counts as not configured. The standalone read now resolves secrets from the live os.environ. Card t_63ca9507.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_reconcile_env_platform.py (RED-proven t_63ca9507: the hosts_second_home case fails without _process_env_secrets)"
   }
 ]
