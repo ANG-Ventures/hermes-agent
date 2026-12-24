@@ -17,6 +17,9 @@ the next such process reclaims the owned roots whose lock file nobody holds: the
 crashed included. Creating a root and that sweep run under the setup lock, so a sweep never sees a root its owner has
 made but not locked yet. A process that cannot take the setup lock makes an ``unswept-`` root instead, which no sweep
 matches: removed on its normal exit, left behind by a crash.
+
+Fork: packages under ``plugins/model-providers/`` may share helper modules beside them (``_*.py``), found through
+``Path(__file__).parent.parent``. Such a copy gets those siblings too (``_frozen_siblings``).
 """
 
 from __future__ import annotations
@@ -148,6 +151,58 @@ def _new_root() -> Path:
     return root
 
 
+def _link(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=target.is_dir())
+    except OSError as exc:  # Windows without the symlink privilege
+        logger.warning("Could not link %s for provider plugins (%s); they will not see it", target, exc)
+
+
+def _frozen_siblings(plugin_dir: Path) -> Path | None:
+    """This process's one frozen copy of what the packages of a ``model-providers`` folder share, or None when the
+    folder holds no ``_`` helper. Helpers are imported by bare name, so a process has one version of each: every
+    tree, a reloaded one included, gets this copy, and a helper first imported late matches those already loaded.
+    An updated helper is picked up by a restart.
+
+    Only code is frozen. A data file beside the helpers is a link, so one that is re-read when it changes still is.
+    Each tree sits at ``<base>/trees/<slot>``, as deep as the folder is in its home, with the home's ``config`` and
+    ``scripts`` linked into ``<base>``: a path a plugin builds from its own ``__file__`` (``parents[3] / "config"``)
+    still resolves. Other providers are empty directories: a helper may ask whether one exists."""
+    folder = plugin_dir.parent
+    if folder.name != "model-providers" or not any(
+            p.suffix == ".py" or (p / "__init__.py").is_file() for p in folder.glob("_[!_]*")):
+        return None
+    folder = long_root(folder.resolve())
+    key = hashlib.sha1(str(folder).encode("utf-8", "surrogatepass"), usedforsecurity=False).hexdigest()[:16]
+    shared = long_root(_snapshot_root / f"shared-{key}")
+    with _snapshot_lock:
+        if shared.is_dir():
+            return shared / "trees" / "shared"
+        private = Path(tempfile.mkdtemp(prefix=".copy-", dir=long_root(_snapshot_root)))
+        try:
+            siblings = private / "base" / "trees" / "shared"
+            siblings.mkdir(parents=True)
+            for child in folder.iterdir():
+                if child.name.startswith((".", "__")):
+                    continue
+                if child.is_dir():
+                    if child.name.startswith("_"):
+                        shutil.copytree(child, siblings / child.name, ignore=_snapshot_ignore)
+                    else:
+                        (siblings / child.name).mkdir()
+                elif child.suffix != ".py":
+                    _link(child, siblings / child.name)
+                elif child.name.startswith("_"):
+                    shutil.copy2(child, siblings / child.name)
+            for name in ("config", "scripts"):
+                if (folder.parent.parent / name).is_dir():
+                    _link(folder.parent.parent / name, private / "base" / name)
+            os.rename(private / "base", shared)
+        finally:
+            shutil.rmtree(private, ignore_errors=True)
+    return shared / "trees" / "shared"
+
+
 def _snapshot(plugin_dir: Path, module_name: str) -> Path:
     """A frozen copy of *plugin_dir* for *module_name* (per home, plugin and tree), named like the original
     (load errors key on it). Copied into a private directory and published by one rename, so a concurrent scan
@@ -159,17 +214,22 @@ def _snapshot(plugin_dir: Path, module_name: str) -> Path:
     # A short digest of module_name avoids repeating the plugin name twice under Windows MAX_PATH, while
     # long_root() keeps copy, rename, and cleanup safe when files inside the plugin still exceed 260 chars.
     slot = hashlib.sha1(module_name.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
-    target = _snapshot_root / slot / plugin_dir.name
+    shared = _frozen_siblings(plugin_dir)
+    target = (shared.parent if shared else _snapshot_root) / slot / plugin_dir.name
     # Return the long spelling too: CPython imports every module beneath the returned dir, and an ordinary
     # path past 260 chars fails to open there when LongPathsEnabled is 0.
     target_fs = long_root(target)
     if target_fs.is_dir():
         return target_fs
-    target_fs.parent.mkdir(parents=True, exist_ok=True)
-    private = Path(tempfile.mkdtemp(prefix=".copy-", dir=target_fs.parent))
+    published = target_fs.parent if shared else target_fs  # with siblings, the whole slot is staged and renamed
+    published.parent.mkdir(parents=True, exist_ok=True)
+    private = Path(tempfile.mkdtemp(prefix=".copy-", dir=published.parent))
     try:
-        shutil.copytree(long_root(plugin_dir), private / plugin_dir.name, ignore=_snapshot_ignore)
-        os.rename(private / plugin_dir.name, target_fs)
+        if shared:
+            shutil.copytree(shared, private / published.name, symlinks=True)
+        shutil.copytree(long_root(plugin_dir), private / target_fs.relative_to(published.parent),
+                        ignore=_snapshot_ignore, dirs_exist_ok=True)
+        os.rename(private / published.name, published)
     except OSError:
         if not target_fs.is_dir():  # another scan publishing the same copy first is fine
             raise
