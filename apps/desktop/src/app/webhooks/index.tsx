@@ -224,6 +224,9 @@ function ProfileOwnedWebhooksView({ backendProfile, onClose }: ProfileOwnedWebho
             void reload(true)
           }
         }, 4000)
+      } else if (!result.restart_error) {
+        // Saved; the gateway keeps running until the user restarts it from the notice.
+        setRestartNeeded(true)
       } else {
         const detail = result.restart_error ? `: ${result.restart_error}` : '.'
         setRestartNeeded(true)

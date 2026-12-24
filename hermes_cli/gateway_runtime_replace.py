@@ -87,6 +87,17 @@ def _verified_owner(control: Path, payload: dict) -> tuple[int, Any] | str:
     return pid, current
 
 
+def ownership_refusal(home: Path, *, timeout: float) -> str | None:
+    """Whose gateway answers for *home*, read-only: the :data:`REFUSAL_DETAIL` of one that is another
+    install's, a newer Hermes's or unverified; None when it is this install's own older gateway."""
+    try:
+        found = _identify(home, timeout=min(2.0, max(timeout, 0.1)))
+    except (OSError, ValueError, TypeError):
+        return None
+    verdict = _verified_owner(*found) if found is not None else None
+    return REFUSAL_DETAIL[verdict] if isinstance(verdict, str) else None
+
+
 def _write_planned_stop(control: Path, pid: int, start_time: Any) -> None:
     """The marker ``hermes gateway stop`` writes, in the OWNER's home (it reads its own), so the old
     gateway exits as a planned stop: clean exit, ``stopped`` persisted, no supervisor revival."""

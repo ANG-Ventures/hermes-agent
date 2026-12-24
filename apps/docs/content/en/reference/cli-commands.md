@@ -2168,14 +2168,11 @@ When `webapp.enabled` is `false` or unset, the command sets `webapp.enabled: tru
 `config.yaml` (comments and layout stay as they are) and says so. It leaves the file alone and explains
 instead when the `webapp:` block has a problem that would keep the Webapp off, when the file does not
 parse or cannot be written, when the running gateway still serves a Webapp the config turned off, and on
-an agent run by Hermes Cloud. The gateway reads these settings only when it starts: when the running
-gateway started before the Webapp was turned on, or `--host` or `--port` changed `webapp.host` or
-`webapp.port` while a gateway runs, or name what the config already has while the running gateway serves
-another address or could not serve the Webapp (a rerun after a restart that failed, or a fix such as a
-port that was in use), the command runs `hermes gateway restart --detach` once, waits for the gateway
-and opens the Webapp. `--detach` replaces a gateway started by hand in the background; a service
-manager restarts its own. When that restart fails (live chats refuse it, for example), the command prints why and asks you
-to run it. `--status`, `--sign-out` and `--build-only` never change `config.yaml`.
+an agent run by Hermes Cloud. The gateway reads these settings only when it starts, and this command never
+restarts a running one: when it started before the Webapp was turned on, or serves another address than
+`webapp.host` and `webapp.port` now name, the command saves the settings and prints the
+`hermes gateway restart` to run. Run it, then run `hermes webapp` again to open
+it. `--status`, `--sign-out` and `--build-only` never change `config.yaml`.
 
 Behind the sign-in gate (`webapp.host: 0.0.0.0`, `::` or one IP address of this machine, or
 `webapp.public_url` set), the command opens the Webapp's address instead of a one-use link, where

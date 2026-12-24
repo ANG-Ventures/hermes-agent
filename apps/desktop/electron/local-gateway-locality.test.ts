@@ -3,7 +3,6 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { resolveProfileApiRequest, resolveProfileBackendRoute } from './connection-config'
 import {
   assertLocalGatewayAction,
-  createStaleGatewayRestarter,
   type GatewayEndpoint,
   gatewayOwnerProfile,
   isLocalGatewayEndpoint,
@@ -111,13 +110,5 @@ describe('local-only gateway actions refuse a remote endpoint', () => {
 
     expect(await restartLocalGatewayBehind({ gatewayEndpoint: local }, restart)).toBe(true)
     expect(restart).toHaveBeenCalledWith('default')
-  })
-
-  test('the stale-owner restarter refuses a remote endpoint', async () => {
-    const restart = vi.fn(async () => undefined)
-    const restarter = createStaleGatewayRestarter(restart, () => undefined)
-
-    await expect(restarter(remote, { gateway: 'a', client: 'b' })).rejects.toThrow(REFUSED)
-    expect(restart).not.toHaveBeenCalled()
   })
 })

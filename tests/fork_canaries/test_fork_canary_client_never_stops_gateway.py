@@ -47,10 +47,10 @@ while True:
     with peer:
         request = json.loads(peer.makefile().readline() or "{}")
         ok = request.get("verb") == "identify"
-        peer.sendall(json.dumps({"protocol": 1, "id": request.get("id"), "ok": ok,
-                                 **({"result": me} if ok else {"error": "unknown verb"})}).encode() + b"\n")
         with open(os.path.join(home, "asked"), "a") as f:
             f.write(str(request.get("verb")) + "\n")
+        peer.sendall(json.dumps({"protocol": 1, "id": request.get("id"), "ok": ok,
+                                 **({"result": me} if ok else {"error": "unknown verb"})}).encode() + b"\n")
 '''
 
 
@@ -144,6 +144,26 @@ def test_starting_the_dashboard_leaves_the_running_gateway_alone(old_gateway):
                                              "--host", "127.0.0.1", "--port", "0"], until=relay_gave_its_verdict)
     _assert_untouched(old_gateway)
     assert code is None and relay_gave_its_verdict(), output[-3000:]
+
+
+def test_webapp_leaves_a_gateway_running_that_started_before_the_webapp_was_on(tmp_path, monkeypatch, capsys):
+    """Prism ca93877ae13b: the first ``hermes webapp`` saved ``webapp.enabled`` and restarted the running gateway."""
+    import argparse
+
+    from hermes_cli import webapp_launcher as launcher
+    (tmp_path / "config.yaml").write_text("model: x\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(launcher, "_build", lambda args: None)
+    monkeypatch.setattr(launcher, "_ensure", lambda home: None)
+    monkeypatch.setattr(launcher, "_control", lambda home, verb, params=None: (
+        {"ok": True, "result": {"state": "off"}} if verb == "webapp-status" else {"ok": False, "error": "off"}))
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **k: ran.append(argv) or subprocess.CompletedProcess(argv, 0, "", ""))
+    args = argparse.Namespace(no_open=True, status=False, sign_out=False, build_only=False, force_build=False,
+                              skip_build=True, host=None, port=None)
+    assert launcher.cmd_webapp(args) == 1
+    assert not [argv for argv in ran if "gateway" in argv], "hermes webapp ran a gateway command"
+    assert "hermes gateway restart" in capsys.readouterr().out
 
 
 def test_a_full_client_attaches_to_a_sessions_only_gateway_and_does_not_stop_it(tmp_path, monkeypatch):
