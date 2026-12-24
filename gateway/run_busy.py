@@ -253,8 +253,8 @@ _STEER_ENTRIES_ATTR = "_gateway_steer_entries"
 _STEER_DRAINED_ATTR = "_gateway_steer_drained"
 _STEER_LOCK_ATTR = "_gateway_steer_lock"
 _STEER_ENTRIES_MAX = 64
-# ``(turn row, sender id, typed or spoken words)`` of each person's text or voice steer drained into the turn whose
-# user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
+# ``(turn row, sender id, typed or spoken words, one text per message)`` of each person's text or voice steer drained
+# into the turn whose user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
 _TURN_STEERS_ATTR = "_gateway_turn_steers"
 # The longest a mid-turn image's vision description may hold the session's steer order (t_086da8be).
 # Later follow-ups wait behind it, so this bounds how long a user's next message is held. On expiry
@@ -383,19 +383,19 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
 
 
 def _steer_consent(event: Any, internal: bool) -> Optional[tuple]:
-    """``(sender id, his words)`` of a person's steer, from ``inbound_record.sender_words`` alone: '' when nobody
-    recorded them, when none are his, or for a merged batch, whose text need not all be the sender's."""
+    """``(sender id, his words in each message)`` of a person's steer, from ``inbound_record.sender_words`` alone:
+    ``("",)`` when nobody recorded them, when none are his, or for a merged batch, whose text need not all be his."""
     try:
         if internal or event is None or getattr(event, "internal", False) or not event.source.user_id:
             return None
         merged = getattr(event, "inbound_merged", False)
-        return str(event.source.user_id), "" if merged else "\n".join(inbound_record.sender_words(event))
+        return str(event.source.user_id), (() if merged else inbound_record.sender_words(event)) or ("",)
     except Exception:
         return None
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
-    """The sender's words (``_steer_consent``) in each steer from *sender_id* drained into *agent*'s running turn, oldest
+    """The sender's words (``_steer_consent``) in each message *sender_id* steered into *agent*'s running turn, oldest
     first. Raises on anything unexpected (no lock, malformed entry, over the cap): the caller reads the opener alone."""
     if not sender_id:
         return []
@@ -405,13 +405,13 @@ def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
     if row is None:
         return []
     out = []
-    for turn_row, sender, text in items:
+    for turn_row, sender, texts in items:
         if turn_row is not row:
             continue
-        if not isinstance(sender, str) or not isinstance(text, str):
+        if not isinstance(sender, str) or not isinstance(texts, tuple):
             raise ValueError("malformed or over-cap steer entry")
         if sender == str(sender_id):
-            out.append(text)
+            out.extend(texts)
     return out
 
 

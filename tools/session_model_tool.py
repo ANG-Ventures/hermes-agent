@@ -347,7 +347,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         model_text = _deciding_text("model", _model_words(model), texts)
         if not user_asked_for(_model_words(model), model_text, copula_denial=True):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only to a model "
-                              "the user asked for. If they did ask, ask them to type /model and the name.")
+                              "the user asked for. If they did ask, ask them to type /model NAME --session.")
         model, flag_level, dropped, error = _split_reasoning(
             model, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
         if error is None and flag_level and effort:

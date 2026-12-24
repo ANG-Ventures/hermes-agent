@@ -189,19 +189,19 @@ def _words(recorded: Any) -> tuple:
 
 
 class SteerMetadata(dict):
-    """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words)`` of each steer in the text that the
-    gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
+    """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
+    that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
     gateway. An attribute, so it is never persisted."""
 
     said: Any = None
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
-    """``_said`` of the turn an unread steer becomes: one ``Said`` per steer of *source*'s user, so each stays its
-    own message."""
+    """``_said`` of the turn an unread steer becomes: one ``Said`` per message of *source*'s user, so each stays its
+    own."""
     steers = getattr(meta, "said", None)
     return steers if steers is None else tuple(
-        Said(words) for sender, words in steers if sender == str(getattr(source, "user_id", None)))
+        Said(text) for sender, texts in steers if sender == str(getattr(source, "user_id", None)) for text in texts)
 
 
 def followup_words(event: Any, meta: Any, source: Any) -> tuple:

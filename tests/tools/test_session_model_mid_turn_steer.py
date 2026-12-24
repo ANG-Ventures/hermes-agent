@@ -945,7 +945,7 @@ def test_a_voice_message_merged_with_a_forward_is_no_consent():
     voice = _voice(f"switch to {_MODEL}")
     merge_pending_message_event({"k": voice}, "k", _forward("fwd"), merge_text=True)
     inbound_record.heard(voice, [{"path": _CLIP, "transcript": "hello"}])
-    assert inbound_record.sender_words(voice) == () and _steer_consent(voice, False) == ("ace", "")
+    assert inbound_record.sender_words(voice) == () and _steer_consent(voice, False) == ("ace", ("",))
 
 
 @pytest.mark.asyncio

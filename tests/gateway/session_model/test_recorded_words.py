@@ -557,6 +557,44 @@ async def _submit(tmp_path, mp, where, text, handler="_handle_message"):
 async def test_telegram_text_then_at_once_a_voice_note(tmp_path, monkeypatch, typed, forwarded, spoken, counts):
     """The voice note absorbs the text still in the batcher. Each message counts on its own: one that he forwarded
     adds no words and takes none away."""
+    event = await _telegram_text_then_voice(typed, forwarded)
+    await _check(tmp_path, monkeypatch, event, counts, said=spoken)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drained", [True, False], ids=["read this turn", "left over"])
+@pytest.mark.parametrize("typed,spoken,counts", [
+    (ASK, f"don't switch to {M}", False), (ASK, f"on second thought, please don't switch to {M}", False),
+    (ASK, "leave the model unchanged", False), (ASK, "good morning", True), (f"don't switch to {M}", ASK, True),
+], ids=["declined by name", "declined by name later on", "declined", "asked", "asked last"])
+async def test_a_telegram_text_and_voice_pair_steered_in_stays_two_messages(tmp_path, monkeypatch, typed, spoken, counts, drained):
+    """The pair is one steer, but the later of the two messages decides, as it does when the pair opens a turn."""
+    from gateway.run_busy import leftover_steer_display_metadata
+    event = await _telegram_text_then_voice(typed)
+    event.source = _source("901")
+    rig = _voice_rig(tmp_path, monkeypatch, spoken)
+    _r, agent = _turn(rig, "check the tablets")
+    rig.runner._session_state(rig.ka).turn.agent = agent
+    assert await rig.runner._steer_busy_followup(event, rig.ka, agent) == "steered"
+    text = agent._drain_pending_steer()
+    assert typed in text and spoken in text
+    if drained:
+        out = await rig.call(action="set", model=M)
+    else:
+        opener = rig.runner._leftover_steer_event(text, leftover_steer_display_metadata(agent, text), event.source, None)
+        out, _seen = await _open(rig, opener, model=M)
+    assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), out
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_names_the_session_only_model_command(tmp_path, monkeypatch):
+    """A bare ``/model NAME`` changes the profile default when ``model.persist_switch_by_default`` is on."""
+    out, _seen = await _open(_voice_rig(tmp_path, monkeypatch, None), _forward(ASK), model=M)
+    assert _model_refused(out) and "type /model NAME --session" in out["error"], out
+
+
+async def _telegram_text_then_voice(typed, forwarded=None):
+    """The one event the REAL Telegram adapter hands on for a typed text and the voice note sent right after it."""
     from tests.gateway import test_telegram_documents as d
     a = _cap(d.TelegramAdapter(PlatformConfig(enabled=True, token="t")))
     a._is_callback_user_authorized = lambda user_id, **_k: True
@@ -577,7 +615,7 @@ async def test_telegram_text_then_at_once_a_voice_note(tmp_path, monkeypatch, ty
     await a._handle_media_message(d._make_update(voice), MagicMock())
     event = _got(a)
     assert not a._pending_text_batches and typed in event.text
-    await _check(tmp_path, monkeypatch, event, counts, said=spoken)
+    return event
 
 
 @pytest.mark.asyncio
