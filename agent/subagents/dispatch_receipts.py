@@ -176,7 +176,9 @@ def _is_whole_call_admission_rejected(result: str) -> bool:
     return (
         isinstance(data, dict)
         and data.get("status") == "rejected"
-        # ``started: false`` is the fork's refusal (delegate_tool_admission): any reason, nothing ran.
+        # ``started: false`` is the fork's refusal (delegate_tool_admission): any reason, nothing ran. ``started:
+        # true`` (child_starter) means children ran before the refusal: a resend must not run them again.
+        and data.get("started") is not True
         and (data.get("reason") == "admission_failed" or data.get("started") is False)
         and "delegation_id" not in data
         and "results" not in data
