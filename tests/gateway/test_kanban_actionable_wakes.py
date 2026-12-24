@@ -64,6 +64,17 @@ def test_actionable_only_defaults_on_and_has_a_kill_switch():
     assert ns.parse_config({"notify_suppress": {"actionable_only": False}}).actionable_only is False
 
 
+def test_kanban_show_names_the_withheld_handoffs_reviewer():
+    """t_4c51c02b: the receipt's reviewer reaches show and show --json; older receipts have none."""
+    base = {"event_id": 7, "kind": "review_requested", "reason": "review-hold", "path": "owner-wake", "actor": "worker"}
+    rows = kss.suppressed_rows([NS(kind="notify_suppressed", created_at=10, payload=p)
+                                for p in (dict(base, reviewer="_review-hold"), dict(base, reviewer=None), base)])
+    assert [r["reviewer"] for r in rows] == ["_review-hold", None, None]
+    named, null, older = kss.format_rows(rows, str)
+    assert named == "  [10] review_requested #7 withheld: review-hold (owner-wake, by worker, reviewer _review-hold)"
+    assert null == older == "  [10] review_requested #7 withheld: review-hold (owner-wake, by worker)"
+
+
 def test_kanban_show_lists_every_withheld_event():
     events = [NS(kind="notify_suppressed", created_at=10,
                  payload={"event_id": 7, "kind": "review_requested", "reason": "inherited-red",

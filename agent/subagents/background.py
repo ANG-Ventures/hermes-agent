@@ -77,6 +77,7 @@ ADMISSION_ERROR = ("Failed to schedule async delegation: could not confirm durab
                    "Background work was not started.")
 ADMISSION_CONFLICT_ERROR = ("Failed to schedule async delegation: its delegation ID is already recorded. "
                             "Background work was not started.")
+SESSION_CLOSED = {"status": "rejected", "reason": "session_closed", "error": "This session was closed (exit or /new): no new background work."}
 # The backend is retiring: no background work is admitted, so the caller may still run it inline.
 RETIRING = "retiring"
 # The ledger refused the dispatch (``delegation_capacity``): too many child reports are still owed.
@@ -1581,8 +1582,7 @@ def _register_dispatch(
         worker_ledger()  # refuse unbound workers before publishing a live record
         with _records_lock:
             if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
-                return 0, {"status": "rejected", "reason": "session_closed",
-                           "error": "This session was closed (exit or /new): no new background work."}
+                return 0, SESSION_CLOSED
             if len(additions) != len(records) or any(did in _records for did in additions):
                 logger.warning("Async delegation %s refused: an ID of the call is repeated or already in use in this process", delegation_id)
                 return 0, {**failed, "error": ADMISSION_CONFLICT_ERROR}
@@ -2635,7 +2635,7 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
                      "result lost: %s", record.get("delegation_id"), exc)
 
 
-def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tasks: int, origin: Any = None) -> None:
+def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tasks: int) -> None:
     """Surface ONE failed child of a still-running detached batch to the parent now, instead of
     when the slowest sibling finishes. In a 1,393-agent run every wave-1 child died in a 401 storm
     at 08:29 and the parent learned of it at 09:36, when the batch's "unknown outcome" block finally
@@ -2643,10 +2643,10 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
     ``type="async_delegation"`` event shape as the batch result (so every drain/route/format path
     treats it identically) with ``task_failure_notice=True`` and a single-entry ``results`` list; the
     batch record is NOT finalized and its consolidated result still arrives. In-process queue only, so the parent's copy
-    honours ``security.redact_secrets: false``. ``origin``: routing of a batch still being built, not registered yet."""
+    honours ``security.redact_secrets: false``."""
     entry = redact_child_result(entry, force=False)
     with _records_lock:
-        record = _records.get(delegation_id) or (origin and {**origin, "status": "running"})
+        record = _records.get(delegation_id)
         if record is None or record.get("status") not in _ACTIVE_STATES:
             return
         snapshot = dict(record)

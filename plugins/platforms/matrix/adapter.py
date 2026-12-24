@@ -53,8 +53,7 @@ from agent.i18n import t
 from agent.secret_scope import get_secret
 from gateway.platforms._shared import (
     apply_yaml_bridge as _apply_yaml_bridge, extra_or_secret as _extra_or_secret,
-    get_scoped_secret as _get_scoped_secret, send_error
-)
+    get_scoped_secret as _get_scoped_secret, send_error)
 
 try:
     from mautrix.types import (
@@ -79,8 +78,7 @@ from gateway.config import Platform, PlatformConfig
 from plugins.platforms.matrix.evidence import is_forwarded, matrix_record, media_caption, typed_text
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, transcode_to_ogg_opus,
-    SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
-)
+    SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error)
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import (
     CoalescingJsonWriter, ThreadParticipationTracker, authorization_ready, hash_for_log)
@@ -89,7 +87,7 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
-from plugins.platforms.matrix.adapter_sync import _is_permanent_matrix_auth_error
+from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -665,7 +663,7 @@ def ensure_matrix_deps() -> bool:
     return True
 
 
-class MatrixAdapter(BasePlatformAdapter):
+class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
     """Gateway adapter for Matrix (any homeserver)."""
     serial_receive_loop = True  # _sync_loop reads the next sync only after this sync's handlers return
     supports_code_blocks = True  # Matrix renders fenced code blocks (HTML/markdown)
@@ -1965,9 +1963,11 @@ class MatrixAdapter(BasePlatformAdapter):
             try:
                 # 45s outer cap guards TCP-level hangs the 30s long-poll timeout cannot catch.
                 # mautrix raises on every non-2xx, so a non-dict here is never an error object.
+                asked = time.monotonic()
                 sync_data = await asyncio.wait_for(client.sync(
                     since=next_batch, timeout=30000, full_state=self._needs_initial_sync), timeout=45.0)
                 if isinstance(sync_data, dict):
+                    self._sync_read_at = asked
                     next_batch = await self._absorb_sync(client, sync_data, since=next_batch) or next_batch
                     self._catch_up.flush_backlog()  # quiet room: most startup decrypts are done (a slow one may undercount)
                     await asyncio.sleep(0)  # let fresh invite joins start before the next sync
@@ -1990,6 +1990,7 @@ class MatrixAdapter(BasePlatformAdapter):
         The initial (full-state) sync also seeds the DM cache and dispatches so the OlmMachine sees
         to-device key shares queued while offline. The restart checkpoint advances only past
         batches whose events were all handed off."""
+        self.read_intake(self.note_sync, sync_data)
         initial, self._needs_initial_sync = initial or self._needs_initial_sync, False
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})

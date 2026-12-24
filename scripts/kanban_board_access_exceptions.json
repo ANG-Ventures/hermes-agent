@@ -304,7 +304,7 @@
   "hermes_cli/kanban_failure_ownership.py::_transition": {"approved": "legacy-baseline", "findings": {"write:failure_transitions": 1}},
   "hermes_cli/kanban_failure_ownership.py::adopt_owner": {"approved": "legacy-baseline", "findings": {"read:failure_bindings": 1, "read:failure_episodes": 1, "read:failure_keys": 1, "read:tasks": 1, "write:failure_bindings": 2, "write:failure_episodes": 1}},
   "hermes_cli/kanban_failure_ownership.py::detach_owner": {"approved": "legacy-baseline", "findings": {"read:failure_bindings": 1, "read:failure_episodes": 1, "write:failure_bindings": 2, "write:failure_episodes": 1}},
-  "hermes_cli/kanban_failure_ownership.py::migrate": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "write:failure_producers": 1}},
+  "hermes_cli/kanban_failure_ownership.py::migrate": {"approved": "t_9fc68c9f hermes-agent#1377", "findings": {"dynamic": 3, "write:failure_producers": 1}},
   "hermes_cli/kanban_failure_ownership.py::observe_failure": {"approved": "legacy-baseline", "findings": {"read:failure_authority": 1, "read:failure_keys": 1, "read:failure_observations": 2, "read:failure_producers": 1, "write:failure_keys": 1, "write:failure_observations": 4, "write:failure_unresolved": 1}},
   "hermes_cli/kanban_failure_ownership.py::publish_evidence": {"approved": "legacy-baseline", "findings": {"write:failure_receipts": 1}},
   "hermes_cli/kanban_failure_ownership.py::recheck_for_claim": {"approved": "legacy-baseline", "findings": {"read:failure_authority": 1, "read:failure_bindings": 1, "read:failure_episodes": 1}},

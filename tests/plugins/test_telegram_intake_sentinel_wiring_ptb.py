@@ -316,3 +316,17 @@ async def test_effect_sentinel_logs_when_group_zero_filters_the_update_out(monke
         )
     finally:
         await _disconnect(adapter)
+
+
+@pytest.mark.asyncio
+async def test_owner_reach_sees_an_update_before_admission(monkeypatch):
+    """A repeat that admission drops was still sent by a person."""
+    adapter, _ = await _connect(monkeypatch)
+    app, noted = adapter._app, []
+    monkeypatch.setattr(adapter, "note_update", lambda update: noted.append(update.update_id))
+    try:
+        await app.process_update(_unhandled_update(app, 501))
+        await app.process_update(_unhandled_update(app, 501))
+        assert noted == [501, 501]
+    finally:
+        await _disconnect(adapter)

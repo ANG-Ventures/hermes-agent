@@ -26,6 +26,7 @@ from agent.replay_cleanup import canonicalize_replay_history
 from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
+from gateway.owner_reach import Asked
 from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.base_exec_approval import card_reason_with_why, ea_default_reason_text
 from gateway.run_resume_evidence import ResumeEvidence, resume_evidence_history
@@ -914,8 +915,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         hint = "" if platform == Platform.LOCAL else f"\n{t('gateway.clarify.skip_hint')}"
         for index, entry in enumerate(questions):
             question = f"{entry['question']}{hint}"
-            raw, answered = self._ask_clarify_question(
-                question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
+            self._asked = Asked([entry])
+            try:
+                raw, answered = self._ask_clarify_question(
+                    question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
+            finally:
+                self._asked.closed()
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
@@ -2055,7 +2060,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "error": result.get("error"),
             # e.g. "safeguard_refusal": the transcript-skip log names the real class (t_438a9c74).
             "error_code": result.get("error_code"),
-            **{key: result[key] for key in ("silence_turn_id",) if key in result},
+            **{key: result[key] for key in ("silence_turn_id", "input_joined_at") if key in result},
             **{key: result[key] for key in _FAILURE_DESCRIPTOR_KEYS if key in result},
             "compression_exhausted": result.get("compression_exhausted", False),
             "compression_deferred": result.get("compression_deferred", False),

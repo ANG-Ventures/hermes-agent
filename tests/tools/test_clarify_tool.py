@@ -356,6 +356,13 @@ class TestAskWithoutWaiting:
         assert self._ask({**question, "irreversible": True}, **kw)["outcome"] == "undelivered"
         assert posted == [] and hooks == []
 
+    def test_blocking_is_optional_and_off_by_default(self):
+        question = {"question": "Ship?", "choices": ["Yes", "No"], "irreversible": False}
+        asked = []
+        for extra in ({}, {"blocking": True}):
+            self._ask({**question, **extra}, ask_callback=lambda asks: asked.extend(asks) or True)
+        assert [ask["blocking"] for ask in asked] == [False, True]
+
     def test_unusable_questions_are_rejected_instead_of_cut(self):
         base = {"question": "Q?", "choices": ["a", "b"], "irreversible": False}
         for bad in ({"choices": ["a"]}, {"choices": list("abcde")}, {"choices": None}, {"multi_select": True},

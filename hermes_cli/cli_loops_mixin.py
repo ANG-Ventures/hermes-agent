@@ -1027,7 +1027,7 @@ class CLILoopsMixin:
             return
         # Live subagents hold the goal (the manager counts them by session id; the agent's id is passed
         # too in case it rotated). Background processes are never a goal input.
-        from hermes_cli.goals import count_active_delegations, turn_was_real_event
+        from hermes_cli.goals import count_active_delegations, newest_turn_event_at, turn_was_real_event
         # The idle verify turns are this surface's automatic blocker checks, so a reply's miss is free.
         if mgr.awaiting_user() and not mgr.state.accepts_reply_at(getattr(user_message, "submitted_at", None)):
             user_message = ""
@@ -1035,8 +1035,8 @@ class CLILoopsMixin:
             last_response, user_initiated=bool(user_message), user_message=user_message, verify_at=verify_at,
             active_delegations=count_active_delegations(getattr(getattr(self, "agent", None), "session_id", None)),
             count_reply_misses=False,
-            real_event=turn_was_real_event(getattr(self, "conversation_history", None)),
-            turn_started_at=getattr(getattr(self, "agent", None), "_current_turn_timestamp", None) or 0.0)
+            real_event=turn_was_real_event(getattr(self, "conversation_history", None), getattr(self, "agent", None)),
+            turn_started_at=newest_turn_event_at(getattr(self, "agent", None)))
         _print_decision_message(decision)
         if decision.get("should_continue"):
             prompt = decision.get("continuation_prompt")

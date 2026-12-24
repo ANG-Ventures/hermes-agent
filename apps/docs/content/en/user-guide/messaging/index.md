@@ -376,6 +376,39 @@ Semantics are honest at-least-once:
 Disable with `gateway.delivery_ledger: false` in `config.yaml` (restores the
 old behavior: in-flight responses are lost on crash).
 
+### Reaching the owner about a blocking question
+
+When an agent asks a `clarify` question with `blocking: true` and the owner does nothing on any gateway of the
+host for 15 minutes, he gets one text naming the question and its chat. After 15 more silent minutes he gets one call.
+
+```yaml
+gateway:
+  owner_reach:
+    owner_ids:            # empty (default) = off
+      discord: "123456789012345678"
+      telegram: "987654321"
+```
+
+- Any message, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
+  So does input from the desktop app, web dashboard or CLI.
+- The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
+- Open questions are kept in memory: a restart forgets them. If a gateway on the host restarted, reconnected or
+  stopped reporting since the question, nothing is sent.
+- Nothing is sent either while a gateway runs a platform that cannot report every inbound event. Discord, Telegram,
+  Matrix, the API server and webhooks can; Discord cannot while the bot is in a voice channel. Discord, Telegram and
+  Matrix each need an id in `owner_ids` if a gateway uses them.
+- Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
+  nothing is sent.
+- To stop it at once, create `state/owner-reach/OFF` under the root home. It is checked before every text and call.
+  Every decision is one line in `state/owner-reach/ledger.jsonl`.
+- A message he sends that has not reached the gateway when the send starts can cross with the text or call, and so can
+  an answer or an `OFF` file that comes after the send has started. `hermes chat -q` and deleting a Discord message do
+  not count as activity.
+- Silence counts only up to the last confirmed read of every platform. While one is stalled, nothing is sent. Telegram
+  in webhook mode cannot confirm this, so nothing is sent while a gateway uses it.
+
+`owner_ids` is read from the root `config.yaml` when each gateway starts.
+
 ### Session continuity
 
 Gateway conversations do not reset after inactivity or at a daily boundary. Use `/new`

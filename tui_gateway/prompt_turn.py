@@ -427,7 +427,7 @@ def _goal_followup_after_turn(
         return goal_followup
     try:
         if session.get("session_key") and (goal_mgr := _active_goal_manager(session, judging=True)) is not None:
-            from hermes_cli.goals import count_active_delegations, turn_was_real_event
+            from hermes_cli.goals import count_active_delegations, newest_turn_event_at, turn_was_real_event
             # The internal queue projection also travels through the isolated compute host.
             if isinstance(user_message, tuple):
                 parts = [text for stamp, text in user_message
@@ -439,8 +439,9 @@ def _goal_followup_after_turn(
                 decision = goal_mgr.evaluate_after_turn(
                     raw, user_initiated=bool(user_message), user_message=user_message,
                     active_delegations=count_active_delegations(getattr(session.get("agent"), "session_id", None)),
-                    real_event=turn_was_real_event(result.get("messages") if isinstance(result, dict) else None),
-                    turn_started_at=getattr(session.get("agent"), "_current_turn_timestamp", None) or 0.0)
+                    real_event=turn_was_real_event(result.get("messages") if isinstance(result, dict) else None,
+                                                   session.get("agent")),
+                    turn_started_at=newest_turn_event_at(session.get("agent")))
                 if goal_mgr.superseded:
                     decision = goal_mgr.continue_after_edit(decision) or decision
             if goal_mgr.superseded:

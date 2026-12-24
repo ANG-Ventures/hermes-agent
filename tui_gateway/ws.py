@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
+from gateway.owner_reach import saw_request
 from gateway.session_presence import INPUT_METHODS, ClientPresence, receipt_time as presence_receipt_time
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import FanoutBatch, accepts_encoded, serialize_frame
@@ -1058,6 +1059,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 await lanes.reply(lanes.error(-32700, "parse error", None), "send_failed_after_parse_error",
                                   "ws parse-error reply send failed peer=%s", peer)
                 continue
+            saw_request(req)
             if isinstance(req, dict) and req.get("method") == "gateway.ping":
                 req_id = req.get("id")
                 await lanes.reply({"jsonrpc": "2.0", "result": {"ok": True}, "id": req_id}, "send_failed_after_heartbeat",

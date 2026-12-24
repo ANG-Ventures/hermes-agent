@@ -832,13 +832,13 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Any, Callable, Awaitable
 if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
 from gateway.config import Platform, PlatformConfig
-from gateway import inbound_record
-from gateway import ask_store, inbox_log
+from gateway import ask_store, inbound_record, inbox_log
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
     fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
     typing_refresh_wanted, hash_for_log)
+from gateway.platforms.base_owner_intake import OwnerIntakeMixin
 from gateway.platforms.base_post_delivery import run_post_delivery_callback, turn_run_generation
 from gateway.platforms.base_delivery_ledger import (
     finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
@@ -2052,21 +2052,12 @@ class EphemeralReply(str):
         return str.__str__(self)
 
 
-def _note_absorbed_person_input(existing: MessageEvent, event: MessageEvent) -> None:
-    """An internal head that absorbs a person's message now carries that message: it counts as a
-    person item for the drain's person-first selection, and the overflow eviction skips it
-    (queue_mgmt.is_person_item, t_1eb0a176, R5). An incoming wake that already carries one (a boot
-    replay rebuilds the flag) passes it on (read 3 P3-1)."""
-    if getattr(existing, "internal", False) and (
-            not getattr(event, "internal", False) or getattr(event, "_absorbed_person_input", False) is True):
-        existing._absorbed_person_input = True
-
-
 def merge_pending_message_event(pending_messages: dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
     turn sees the whole burst; with ``merge_text`` rapid TEXT follow-ups append instead of
     replace."""
+    from gateway.goal_chain import note_absorbed_person_input
     existing = pending_messages.get(session_key)
     if existing:
         existing_type = getattr(existing, "message_type", None)
@@ -2083,7 +2074,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
             inbound_record.mark_merged(existing, event)   # t_118d31b1 / Prism 7fb14e749eb2
-            _note_absorbed_person_input(existing, event)
+            note_absorbed_person_input(existing, event)
             existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if both_photo or incoming_has_media:
                 existing.extend_media(event)
@@ -2101,7 +2092,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
             inbound_record.mark_merged(existing, event)
-            _note_absorbed_person_input(existing, event)
+            note_absorbed_person_input(existing, event)
             existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
@@ -2197,7 +2188,7 @@ async def call_model_selected(callback, chat_id, model_id, provider_slug, render
     return text, bool(rendered)
 
 
-class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
+class BasePlatformAdapter(OwnerIntakeMixin, _SessionModelSettingsMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
     # Paths removed after delivery. Deferred transports must retain their own copy.

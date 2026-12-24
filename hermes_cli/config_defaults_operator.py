@@ -1,0 +1,16 @@
+"""``gateway.*`` defaults for reaching the person who runs the gateway. Pure data, like ``config_defaults``."""
+
+from typing import Any
+
+OPERATOR_DEFAULTS: dict[str, Any] = {
+    # After a messaging user (matrix/discord/telegram/whatsapp/signal/imessage) gets the "Sorry, I
+    # encountered an error" notice, page the operator via <root>/scripts/lib/episode_pager.py:
+    # one page per room per episode, cleared after 30 min with no new error. Read per error
+    # (no restart to flip). No-op when the pager script is absent.
+    "page_on_turn_error": True,
+    # Text the owner when a blocking `clarify` question has met 15 min of silence on every gateway of
+    # this host, then call him 15 min after the text. owner_ids: platform -> his user id(s), e.g.
+    # {discord: "123", telegram: "456"}. Empty = off. Read at start from the root config only.
+    # Stop file, read before every send: <root>/state/owner-reach/OFF.
+    "owner_reach": {"owner_ids": {}},
+}

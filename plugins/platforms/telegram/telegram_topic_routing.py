@@ -125,6 +125,22 @@ class TelegramTopicRoutingMixin:
                 logger.warning("[%s] Ignoring non-numeric Telegram message_thread_id: %r", self.name, thread_id)
         return None
 
+    def _outside_allowed_chats(self, chat_id: str) -> bool:
+        """``allowed_chats`` is set and does not name this group chat."""
+        allowed = self._telegram_allowed_chats()
+        return bool(allowed) and chat_id not in allowed
+
+    async def chat_refusal(self, source) -> Optional[str]:
+        """Why this adapter does not serve ``source``'s chat now, or None (session_model ``target``): the
+        chat and topic gates of ``_should_process_message``. DMs pass, as there."""
+        from plugins.platforms.telegram.telegram_live_gates import refresh_telegram_gates
+        refresh_telegram_gates(self)
+        if source.chat_type == "dm":
+            return None
+        if self._topic_gates_pass(source.thread_id, warn_non_numeric=True) is False:
+            return "that Telegram topic is not served (allowed_topics / ignored_threads)"
+        return "that Telegram chat is not in allowed_chats" if self._outside_allowed_chats(str(source.chat_id)) else None
+
     def _log_topic_gate_drop(self, message: Any, thread_id: Any, gate: str, allowed: list) -> None:
         """One INFO line per (chat, topic) the first time ``allowed_topics`` drops it: the drop is
         otherwise silent, and a topic the operator meant to allow looks like a dead gateway (#52635).

@@ -986,8 +986,9 @@ class GatewayTurnPersistenceMixin:
         # A turn drained in-band after this event was not the goal loop's own (t_1e82dd00).
         event._goal_chain_not_self = bool(agent_result.get("goal_chain_not_self"))
         event._goal_chain_person = bool(agent_result.get("goal_chain_person"))
-        if _drained_at := agent_result.get("goal_event_started_at"):  # the chain's newest real event, not its opener
-            event._goal_event_started_at, event._goal_chain_real_event = _drained_at, True
+        # The newest real event, not the opener: one drained behind it, or a message steered into a running turn.
+        if _newest_at := max(agent_result.get("goal_event_started_at") or 0.0, agent_result.get("input_joined_at") or 0.0):
+            event._goal_event_started_at, event._goal_chain_real_event = _newest_at, True
         if diagnostic_wake_muted(event):
             return None
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).

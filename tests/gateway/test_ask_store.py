@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
-from gateway import ask_store
+from gateway import ask_store, owner_reach
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
@@ -113,6 +113,22 @@ async def test_nothing_is_posted_when_every_question_was_closed_first(listed):
     call({"close": call({"wait": False, "questions": [QUESTION]})["ids"]})
     await adapter.pop_post_delivery_callback("s", generation=3)()
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_owner_is_not_reached_about_a_question_closed_before_it_was_posted(listed, monkeypatch):
+    armed = []
+
+    async def arm(key, text, source, **kwargs):
+        armed.append(text)
+
+    monkeypatch.setattr(owner_reach, "_active", SimpleNamespace(arm=arm))
+    adapter, call = _chat()
+    first, _ = call({"wait": False, "questions": [
+        {**QUESTION, "blocking": True}, {**QUESTION, "question": "Q2?", "blocking": True}]})["ids"]
+    call({"close": [first]})
+    await adapter.pop_post_delivery_callback("s", generation=3)()
+    assert armed == ["Q2?"]
 
 
 @pytest.mark.asyncio

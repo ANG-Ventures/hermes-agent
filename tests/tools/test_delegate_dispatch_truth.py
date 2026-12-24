@@ -354,8 +354,7 @@ def test_an_early_failure_notice_follows_the_spawning_profiles_redaction(spawn, 
 def test_no_notice_arrives_after_the_call_has_failed(monkeypatch):
     from agent.subagents.dispatch_state import FailureNotices
 
-    notices = FailureNotices(True, "deleg_x", _tasks(2), _parent(), origin_ui_session_id="", origin_session_id="",
-                             live_paths=[], show_paths=False)
+    notices = FailureNotices(True, "deleg_x", _tasks(2), live_paths=[], show_paths=False)
     sending, send, sent = threading.Event(), threading.Event(), []
 
     def push(*a, **kw):
