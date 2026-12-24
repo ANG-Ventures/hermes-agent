@@ -18,7 +18,10 @@ The callback raises ``_Stop``, which is a ``BaseException``. ``refresh()`` swall
 credential resolution, no model catalog runs.
 """
 
+import ast
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -53,6 +56,32 @@ def test_every_registry_container_is_still_its_seam_facade():
         facade = provider_seam.FACADES.get(name)
         assert facade is not None, f"{owner}.{name} is no longer registered with provider_seam"
         assert getattr(sys.modules[owner], name) is facade, f"{owner}.{name} is not its seam facade"
+
+
+def _raw_reads(source: str) -> list[tuple[int, str]]:
+    """``dict.items(PROVIDER_REGISTRY)``-shaped calls: a builtin's method handed a seam container."""
+    return [(n.lineno, ast.unparse(n)) for n in ast.walk(ast.parse(source))
+            if isinstance(n, ast.Call) and n.args and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name) and n.func.value.id in {"dict", "list", "set", "object"}
+            and getattr(n.args[0], "id", getattr(n.args[0], "attr", None)) in EXPECTED_BINDINGS]
+
+
+def test_no_module_reads_a_seam_container_around_its_facade():
+    # RED if a merge brings upstream's ``dict.keys(PROVIDER_REGISTRY)`` spelling back. Upstream's tables are
+    # plain dicts, so it is right there; here it reads mirror storage. Use ``provider_seam.stored_rows(TABLE)``.
+    # Same rule as (ii) of the fleet's nightly pin-reader-contract check, which only sees the deployed tree.
+    assert _raw_reads("dict.items(auth.PROVIDER_REGISTRY)\nPROVIDER_REGISTRY.items()") == [
+        (1, "dict.items(auth.PROVIDER_REGISTRY)")]
+    root = Path(provider_seam.__file__).resolve().parents[1]
+    files = subprocess.run(["git", "ls-files", "-z", "*.py", ":!tests", ":!hermes_cli/provider_seam.py"],
+                           cwd=root, capture_output=True, text=True, check=True).stdout.split("\0")
+    found = []
+    for rel in filter(None, files):
+        path = root / rel
+        source = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        if any(name in source for name in EXPECTED_BINDINGS):
+            found += [f"{rel}:{line}: {call}" for line, call in _raw_reads(source)]
+    assert not found, "read these through provider_seam.stored_rows():\n" + "\n".join(found)
 
 
 @pytest.fixture
