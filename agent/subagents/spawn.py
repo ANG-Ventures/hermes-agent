@@ -4984,17 +4984,21 @@ def _delegate_task_impl(
     # Batch-owned only when the batch really runs detached from this turn; a background call that falls back to a
     # synchronous join (no async delivery) keeps the foreground, turn-bound lifetime.
     _batch_owned = bool(background) and _async_ok
+    # The live-transcript locators go on the unit's row before any child starts, so an owner death replays the
+    # recovered event WITH the transcript tails the parent needs to continue (upstream #116000).
+    _task_transcripts = {str(_ti): str(_w.path) for _ti, _w in enumerate(live_writers)
+                         if _w is not None and getattr(_w, "path", None) is not None}
     starter = ChildStarter(
         children, task_list, parent_agent, run=_run_single_child, reap=_reap_subtree,
         discard=_discard_built_children, max_workers=max_children, live_deleg_id=live_deleg_id,
         owner=(_origin_ui_session_id, _origin_owner_transport, _origin_owner_session_record),
         admission=_admission, batch_owned=_batch_owned, detached=_get_detached_background,
         joined_event=not background and bool(_recovery_spec),
-        durable=_batch_owned and not _backend_routed and _durable_intent_expected(cfg))
+        durable=_batch_owned and not _backend_routed and _durable_intent_expected(cfg),
+        model=creds.get("model"), task_transcripts=_task_transcripts,
+        context=context, role=top_role, origin_session_id=_wake_sid)
     failures = starter.notices = FailureNotices(
-        _batch_owned, starter.unit_id, task_list, parent_agent, origin_ui_session_id=_origin_ui_session_id,
-        origin_session_id=_wake_sid, live_paths=live_paths, show_paths=_show_paths,
-        context=context, role=top_role, model=creds.get("model"))
+        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths)
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -5710,37 +5714,32 @@ def _delegate_task_impl(
                 _detached = {"live_delegation_id": live_deleg_id, "on_spawned": _on_detached_spawned}
         starter.leaving(_kanban or _detached)
         try:
-            dispatch = dispatch_async_delegation_batch(
+            _live: dict[str, Any] = dict(
+                # creds["model"] is None when delegation.model is blank (children inherit): report what runs.
+                model=creds["model"] or next(
+                    (m for m in (getattr(_c, "model", None) for _c in _child_agents) if isinstance(m, str) and m), None),
+                interrupt_fn=_batch_interrupt, progress_fn=_batch_progress,
+                durable_spec=_durable_spec, current_boot_id=_gateway_boot_id)
+            dispatch = starter.complete(_live) or dispatch_async_delegation_batch(
+                **_live, registration=starter.registration,
                 goals=_goals,
                 context=context,
                 # Metadata for the completion block only; subagents inherit the
                 # parent's toolsets (no model-facing toolsets arg).
                 toolsets=None,
                 role=top_role,
-                # creds["model"] is None when delegation.model is blank (children inherit): report what runs.
-                model=creds["model"] or next(
-                    (m for m in (getattr(_c, "model", None) for _c in _child_agents) if isinstance(m, str) and m), None),
                 session_key=_session_key,
                 origin_ui_session_id=_origin_ui_session_id,
                 origin_session_id=_wake_sid,
                 parent_session_id=_parent_session_id,
                 runner=_batch_runner,
-                interrupt_fn=_batch_interrupt,
                 max_async_children=_get_max_async_children(),
-                durable_spec=_durable_spec,
-                current_boot_id=_gateway_boot_id,
                 detached=_detached,
                 kanban=_kanban,
                 # Reuse the live-transcript directory's id (when created) so the
                 # returned delegation_id matches cache/delegation/live/<id>/.
                 delegation_id=starter.unit_id,
-                progress_fn=_batch_progress,
-                # Upstream (#116000): persist the live-transcript locators on the unit's row before any
-                # worker starts, so an owner death replays the recovered event WITH the transcript tails
-                # the parent needs to continue. live_paths omits failed writers.
-                task_transcripts={str(_ti): str(live_writers[_ti].path) for _ti in range(len(live_writers))
-                                  if live_writers[_ti] is not None
-                                  and getattr(live_writers[_ti], "path", None) is not None},
+                task_transcripts=_task_transcripts,
             )
         except BaseException:
             _end_batch_grants()
