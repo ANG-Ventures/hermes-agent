@@ -31,7 +31,7 @@ from gateway.platform_registry import registered_trait
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent, MessageType, abandon_processing, closing_turn
 from gateway.run_turn_followup_ack import _cancel_abandoned_tasks, _close_superseded_followup, _followup_cancel_outcome, _run_followup_processing_hook
-from gateway.platforms.helpers import hash_for_log, typing_metadata_for_turn
+from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.reply_delivery import settle_queued_local_reply, settle_stale_local_reply
 from gateway.response_filters import (
     display_kind_for_event, display_metadata_for_event, is_machinery_display_kind, persisted_user_metadata_for_event,
@@ -285,11 +285,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return None
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
-        logger.info(
-            "inbound message: platform=%s user=%s chat=%s msg_len=%d reply_to_id=%s",
-            _platform_name, hash_for_log(source.user_id), hash_for_log(source.chat_id),
-            len(event.text or ""), getattr(event, "reply_to_message_id", None),
-        )
+        logger.info(  # health: allow HX017 -- fork: the fleet's no-reply watch and latency tools parse this line (t_37b02caa)
+            "inbound message: platform=%s user=%s chat=%s msg=%r reply_to_id=%s reply_to_text=%r",
+            _platform_name, source.user_name or source.user_id or "unknown", source.chat_id or "unknown",
+            (event.text or "")[:80].replace("\n", " "), getattr(event, "reply_to_message_id", None),
+            (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " "))
 
         from gateway.run_turn_setup_guard import run_preagent_setup
         setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
@@ -1901,6 +1901,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         Keyed by session_key (not source.chat_id) to match the adapter's storage keys. *channel_prompt*
         is the ending turn's, carried by a leftover steer that has to be queued (R6). *run_generation*
         is the ending turn's: nothing is popped or handed out once a /stop, /new or newer turn owns the queue."""
+        from agent.interrupt_control import is_control_interrupt
         from gateway.run import _build_media_placeholder, _is_control_interrupt_message
         from gateway import queue_mgmt
         from gateway.session_ingress import executing_admission
@@ -1933,7 +1934,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return None, None
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
-                if _is_control_interrupt_message(interrupt_message):
+                if is_control_interrupt(result) or _is_control_interrupt_message(interrupt_message):
                     logger.info(
                         "Ignoring control interrupt message for session %s: %s",
                         session_key or "?", interrupt_message,

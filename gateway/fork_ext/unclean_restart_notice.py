@@ -93,6 +93,7 @@ class PriorLifeVerdict:
     planned: bool = False          # a safe-restart we REQUESTED explains the death
     planned_by: Optional[str] = None
     planned_detail: Optional[str] = None   # ledger `detail` (e.g. 'kickstart -k', 'full-reload')
+    planned_event: Optional[str] = None    # ledger `event` of the row that explains the death
 
 
 def _as_int(value: Any) -> Optional[int]:
@@ -173,6 +174,7 @@ def classify_prior_life(
             planned=bool(planned),
             planned_by=_as_str((planned or {}).get("initiator_profile")) if planned else None,
             planned_detail=planned_restart_detail(planned) if planned else None,
+            planned_event=_as_str((planned or {}).get("event")) if planned else None,
         )
     except Exception:  # pragma: no cover - classification is fail-quiet
         logger.debug("Prior-life classification failed", exc_info=True)
@@ -233,6 +235,10 @@ def format_restart_notice(verdict: PriorLifeVerdict) -> Optional[str]:
         who = verdict.planned_by or "fleet"
         how = (verdict.planned_detail or "safe-restart").strip()
         when = _local_hhmm(verdict.ended_at)
+        if verdict.planned_event == "reboot":
+            why = "by %s: %s" % (who, verdict.planned_detail) if verdict.planned_detail else "by %s" % who
+            return "\U0001f504 Restarted%s \u2014 planned machine reboot (%s); resuming where I left off." % (
+                (" at %s" % when) if when else "", why)
         head = "\U0001f504 Restarted%s by %s (%s)" % ((" at %s" % when) if when else "", who, how)
         return head + " — planned; resuming where I left off."
     when = _local_hhmm(verdict.ended_at)
@@ -322,7 +328,11 @@ def _restart_ledger_path(home: Optional[Path] = None) -> Path:
 # enters ``stop()`` (SIGUSR1 / ``/restart`` / deferred arm). Incident 2026-09-23
 # 04:31: the in-band requester wrote no row, so the boot notice read
 # ``planned=False by=-`` for a restart the gateway had asked for itself.
-PLANNED_RESTART_EVENTS = ("kickstart", "intent", "in_band")
+# ``reboot`` is written by safe-reboot's watcher into every running gateway's
+# ledger right before ``shutdown -r``; a refused shutdown appends
+# ``reboot_cancelled`` with the same token, which voids it.
+PLANNED_RESTART_EVENTS = ("kickstart", "intent", "in_band", "reboot")
+REBOOT_CANCELLED_EVENT = "reboot_cancelled"
 
 # busy_policy=interrupt means "restart now". The gateway honours it by capping
 # its after-turn wait to at most this many seconds after it first SEES the
@@ -445,6 +455,21 @@ def record_in_band_restart(
         return False
 
 
+def _cancelled_reboot_tokens(tail: str) -> set:
+    """Tokens of reboots whose shutdown was refused after the ``reboot`` row was written."""
+    tokens = set()
+    for line in tail.splitlines():
+        if REBOOT_CANCELLED_EVENT not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("event") == REBOOT_CANCELLED_EVENT:
+            tokens.add(str(row.get("token")))
+    return tokens
+
+
 def read_planned_restart(
     ended_at: Optional[str],
     home: Optional[Path] = None,
@@ -470,7 +495,8 @@ def read_planned_restart(
     previous life's pid (``prior_pid``) was aimed at exactly that process, so it
     explains the death however long the drain took -- provided it falls inside
     that life (after ``prior_started_at``, before ``boot_at``). Among pid matches the ``kickstart`` row wins (it carries
-    the mechanism, e.g. ``full-reload``), then ``in_band``, then ``intent``.
+    the mechanism, e.g. ``full-reload``), then ``in_band``, then ``intent``;
+    a ``reboot`` row (issued with the shutdown itself) outranks them all.
 
     Returns the ledger row (dict) or ``None``. Fail-OPEN on any read error:
     a missing/corrupt ledger must not silence a genuine unexplained death.
@@ -488,6 +514,7 @@ def read_planned_restart(
     best: Optional[Dict[str, Any]] = None
     pid_best: Optional[Dict[str, Any]] = None
     reasons: Dict[str, str] = {}
+    cancelled = _cancelled_reboot_tokens(tail)
     for line in tail.splitlines():
         try:
             row = json.loads(line)
@@ -496,6 +523,8 @@ def read_planned_restart(
         if not isinstance(row, dict):
             continue
         if row.get("event") not in PLANNED_RESTART_EVENTS:
+            continue
+        if row["event"] == "reboot" and str(row.get("token")) in cancelled:
             continue
         if (row.get("target_profile") or "default") != profile:
             continue
@@ -543,7 +572,7 @@ def read_planned_restart(
 
 # A pid-matched row must predate this boot; allow clock skew between writers.
 _PID_MATCH_BOOT_SLACK_S = 60.0
-_EVENT_PREFERENCE = {"kickstart": 2, "in_band": 1, "intent": 0}
+_EVENT_PREFERENCE = {"reboot": 3, "kickstart": 2, "in_band": 1, "intent": 0}
 
 
 def _iso_epoch(value: Optional[str]) -> Optional[float]:

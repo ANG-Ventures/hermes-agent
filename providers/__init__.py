@@ -585,6 +585,10 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
     # A safe worker loads no ``$HERMES_HOME`` provider plugins.
     if home is None or safe_worker_enabled():
         return False
+    # Fork: the auth sync below reads this layer once per provider. While a new plugin's stamps are unsettled
+    # each of those reads scanned and synced again, inside the first sync (338 nested syncs, 60 s; t_37b02caa).
+    if getattr(_SCANNING_HOME, "syncing", None) is layer:
+        return False
     config_stamp = _config_stamp(home) if layer.gates is not None else None
     if not (
         force
@@ -618,7 +622,11 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
             layer.config_stamp = None
         layer.stamp_checked_at = now
         if _discovered and not _discovery_active():
-            _sync_auth_registry()
+            _SCANNING_HOME.syncing = layer
+            try:
+                _sync_auth_registry()
+            finally:
+                _SCANNING_HOME.syncing = None
     layer.stamp_checked_at = now
     return True
 
