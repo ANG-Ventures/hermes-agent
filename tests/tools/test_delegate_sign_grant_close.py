@@ -61,7 +61,10 @@ def _held_gid(child):
 def _run_background(dt, parent, tasks):
     out = json.loads(dt.delegate_task(tasks=tasks, background=True, parent_agent=parent))
     assert out.get("status") == "dispatched", out
-    return process_registry.completion_queue.get(timeout=20)
+    event = process_registry.completion_queue.get(timeout=20)
+    while event.get("task_failure_notice"):  # one child's early failure; the batch has not ended yet
+        event = process_registry.completion_queue.get(timeout=20)
+    return event
 
 
 def test_a_completed_batch_closes_its_grant_and_its_approve_stands_until_expiry(board, monkeypatch, tmp_path):

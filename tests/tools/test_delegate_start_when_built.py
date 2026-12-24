@@ -109,6 +109,9 @@ def test_background_first_child_runs_before_the_last_is_built(rig, mode, platfor
     assert {c._delegation_unit_id for c in r.children} == {out["delegation_id"]}
     r.release.set()
     event = _drain_one(20)
+    if event.get("task_failure_notice"):  # beta's failure, reported early when a sibling was still running
+        assert [r["task_index"] for r in event["results"]] == [1]
+        event = _drain_one(20)
     assert event["delegation_id"] == out["delegation_id"]
     _assert_results(event["results"])
     assert sorted(r.runs) == [0, 1, 2]

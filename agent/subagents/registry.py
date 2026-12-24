@@ -403,7 +403,7 @@ def _list_payload(parent_agent: Any) -> dict[str, Any]:
             "goal": r.get("goal"),
             "model": r.get("model"),
             "status": r.get("status"),
-            "running_seconds": round(time.time() - started, 1) if isinstance(started, (int, float)) else None,
+            "running_seconds": round(time.time() - started, 1) if isinstance(started, (int, float)) and r.get("status") != "queued" else None,
             "accepting_steer": bool(r.get("accepting_steer", False)),
             "live_transcript": getattr(agent, "_live_transcript_path", None) if show_paths else None,
         })
