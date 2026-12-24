@@ -14,6 +14,7 @@ from dataclasses import replace
 import logging
 import os
 import threading
+from contextvars import ContextVar
 import time
 from typing import Any, Optional
 
@@ -56,6 +57,14 @@ TOOLSET_REQUIREMENTS: dict[str, dict] = registry.get_toolset_requirements()
 
 # Tool names from the last get_tool_definitions() call (execute_code sandbox fallback).
 _last_resolved_tool_names: list[str] = []
+# True while a subagent is being built: its resolution must not replace the names above.
+_building_child: ContextVar[bool] = ContextVar("building_child", default=False)
+
+
+def _record_resolved_names(tool_defs: list[dict[str, Any]]) -> None:
+    global _last_resolved_tool_names
+    if not _building_child.get():
+        _last_resolved_tool_names = [t["function"]["name"] for t in tool_defs]
 
 
 # --- get_tool_definitions (the main schema provider) --------------------------
@@ -139,8 +148,7 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
                 _tool_defs_cache[cache_key] = cached = result
                 _tool_defs_expiry[cache_key] = verdict_expiry[0]
     else:
-        global _last_resolved_tool_names
-        _last_resolved_tool_names = [t["function"]["name"] for t in cached]
+        _record_resolved_names(cached)
     # Always a shallow copy: run_agent appends memory/LCM schemas to its list; a
     # shared list would accumulate duplicate names (HTTP 400 from DeepSeek/Kimi/MiMo).
     return list(cached)
@@ -375,11 +383,10 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
     with scoped_kanban_toolset_selection(enabled_toolsets):
         with substage("tools.checks"):
             filtered_tools = _apply_dynamic_schemas(registry.get_definitions(tools_to_include, quiet=quiet_mode))
-    global _last_resolved_tool_names
-    _last_resolved_tool_names = [t["function"]["name"] for t in filtered_tools]
+    _record_resolved_names(filtered_tools)
 
     if not quiet_mode:
-        print(f"🛠️  Final tool selection ({len(filtered_tools)} tools): {', '.join(_last_resolved_tool_names)}"
+        print(f"🛠️  Final tool selection ({len(filtered_tools)} tools): {', '.join(t['function']['name'] for t in filtered_tools)}"
               if filtered_tools else "🛠️  No tools selected (all filtered out or unavailable)")
     # Normalize schema shapes llama.cpp's grammar converter rejects (bare
     # "type": "object", string-valued nodes from malformed MCP servers).
