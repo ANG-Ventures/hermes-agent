@@ -179,7 +179,7 @@ async def test_tap_while_paused_can_be_tapped_again_after_the_resume(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bot, paused_profile, refused", [
-    (None, "work", True), (None, "intake", False), ("intake", "intake", True), ("intake", "work", False)])
+    (None, "work", True), (None, "intake", False), ("intake", "intake", False), ("intake", "work", True)])
 async def test_tap_checks_the_pause_in_the_home_the_runner_checks(bot, paused_profile, refused):
     """The channel is routed to ``work``, through the primary bot or through the bot ``intake`` owns."""
     from agent.estop import paused_reply
