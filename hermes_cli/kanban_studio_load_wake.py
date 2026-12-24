@@ -39,15 +39,17 @@ def after_seconds(kcfg: Optional[Mapping]) -> Optional[float]:
     return minutes * 60 if minutes > 0 else None
 
 
-def _held_since(events) -> tuple[Optional[int], Optional[str]]:
-    """``(start, host)`` of the unbroken run of start-line waits that is the card's newest wait, else ``(None, None)``.
-    A lifecycle event, a cleared wait or a wait for another reason ends the run. A ``flapping`` row that names the
-    start line belongs to it: the recorder writes that one row for A, B, A and no plain row until its window passes."""
+def _hold_start(events) -> tuple[Optional[int], Optional[str]]:
+    """``(index of its first event, host)`` of the unbroken run of start-line waits that is the card's newest wait,
+    else ``(None, None)``. A lifecycle event, a cleared wait or a wait for another reason ends the run. A ``flapping``
+    row that names the start line belongs to it: the recorder writes that one row for A, B, A and no plain row until
+    its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
     from hermes_cli.fleet_placement.admission import START_CODE
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
-    since = host = None
-    for e in reversed(events):
+    first = host = None
+    for i in range(len(events) - 1, -1, -1):
+        e = events[i]
         if e.kind in _pr.PLACEMENT_WAIT_EPISODE_END_KINDS:
             break
         if e.kind not in waits:
@@ -57,8 +59,8 @@ def _held_since(events) -> tuple[Optional[int], Optional[str]]:
         if START_CODE not in (detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
             break
         host = host or p.get("host")
-        since = e.created_at
-    return since, host
+        first = i
+    return first, host
 
 
 def _last_wake(events) -> int:
@@ -92,11 +94,12 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
             if task is None or task.status != "ready" or not task.assignee:
                 continue
             events = _kb.list_events(conn, tid)
-            since, host = _held_since(events)
-            if since is None or now - since < after:
+            first, host = _hold_start(events)
+            if first is None:
                 continue
-            last = _last_wake(events)
-            if last >= since and now - last < REPEAT_S:     # an earlier hold's wake does not count
+            since = events[first].created_at
+            # Only wakes after the hold's first event count, by order: an earlier hold's wake can share its second.
+            if now - since < after or now - _last_wake(events[first:]) < REPEAT_S:
                 continue
             with _kb.write_txn(conn):
                 _kb._append_event(conn, tid, WAKE_EVENT, {

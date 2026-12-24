@@ -115,6 +115,21 @@ def test_a_new_hold_owes_its_first_wake_whatever_an_earlier_hold_sent():
 
 
 @pytest.mark.usefixtures("home")
+def test_a_wake_recorded_in_the_second_the_next_hold_starts_belongs_to_the_earlier_hold(monkeypatch):
+    """Prism 00a02d91d67e: event order, not the timestamp, says which hold a wake belongs to."""
+    start = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: start)
+    with kb.connect_closing() as conn:
+        tid, = _cards(conn, 1)
+        _row(conn, tid, 61)
+        _row(conn, tid, 31, kind="mechanical_wake", source=slw.WAKE_SOURCE)
+        _row(conn, tid, 31, kind="requeued", x=1)
+        _row(conn, tid, 31)
+        assert slw.notify(conn, {tid: WHY}) == [tid]
+        assert slw.notify(conn, {tid: WHY}) == []
+
+
+@pytest.mark.usefixtures("home")
 def test_a_flapping_row_that_names_the_start_line_is_part_of_the_hold(monkeypatch):
     """Prism 8bb063e52814: A, B, A is recorded as one ``flapping`` row, then nothing until the window passes."""
     start, clock = int(time.time()), [0]
