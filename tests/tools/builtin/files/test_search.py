@@ -17,7 +17,8 @@ from tools.builtin.files.operations import ExecuteResult, ShellFileOperations
 from tools.builtin.files.search import (
     _extract_unreadable_paths,
     _is_permission_only_error,
-    _parse_search_context_line,
+    _split_rows,
+    named_files,
 )
 from tools.builtin.files import tool as file_tool
 from tools.builtin.files.tool import search_tool
@@ -303,7 +304,7 @@ def _rg_files_env(version: str = "ripgrep 14.1.1\n", rg_path: str = "/usr/bin/rg
             return {"output": f"{rg_path}\n" if rg_path else "", "returncode": 0 if rg_path else 1}
         if "--version" in cmd:
             return {"output": version, "returncode": 0}
-        if files_reply is not None and ("--files" in cmd or cmd.startswith("set -o pipefail; find ")):
+        if files_reply is not None and ("--files" in cmd or "{ find " in cmd):
             return files_reply(cmd)
         return {"output": "", "returncode": 1}
     return _StubSearchEnv(resp)
@@ -315,7 +316,7 @@ def test_bounded_filename_total_is_serialized_as_a_lower_bound(engine, monkeypat
 
     def files_reply(cmd):
         fetch_limit = int(re.findall(r"head -n (\d+)", cmd)[0])
-        return {"output": "\n".join(listing[:fetch_limit]) + "\n", "returncode": 0}
+        return {"output": "\0" + "".join(f"{name}\0" for name in listing[:fetch_limit]) + "\0\0", "returncode": 0}
 
     ops = ShellFileOperations(_rg_files_env(rg_path="/usr/bin/rg" if engine == "rg" else "", files_reply=files_reply))
     if engine == "find":
@@ -340,7 +341,7 @@ def test_modified_requires_parseable_ripgrep_14_before_search(version):
     assert len([c for c in env.commands if "--version" in c]) == 1  # the verdict is cached per executable
 
     accepted = _rg_files_env(version="ripgrep 14.1.1 (rev abc123)\n", rg_path="/opt/Rip Grep/rg",
-                             files_reply=lambda cmd: {"output": "/repo/a.py\n", "returncode": 0})
+                             files_reply=lambda cmd: {"output": "\0/repo/a.py\0\0\0", "returncode": 0})
     ok = ShellFileOperations(accepted).search("*.py", path="/repo", target="files", order="modified")
     assert ok.error is None and ok.files == ["/repo/a.py"]
     assert [c for c in accepted.commands if "--files" in c and "--sortr=modified" in c]
@@ -440,11 +441,11 @@ def test_find_and_rg_budget_timeout_sigpipe_and_engine_errors(tmp_path):
             return {"output": output, "returncode": code}
         return _StubSearchEnv(resp)
 
-    to_ops = ShellFileOperations(make_env("/repo/a.py:1:foo\n[Command timed out after 30s]", 124))
+    to_ops = ShellFileOperations(make_env("\0/repo/a.py\x001:foo\n\n[Command timed out after 30s]", 124))
     r_to = to_ops.search("foo", path="/repo", target="content")
     assert r_to.error is None and r_to.truncated is True and len(r_to.matches) == 1
 
-    err_ops = ShellFileOperations(make_env("rg: regex parse error", 2))
+    err_ops = ShellFileOperations(make_env("\0\0\0rg: regex parse error", 2))
     assert err_ops.search("[", path="/repo", target="content").error
 
     # find fallback: discovery & modified & SIGPIPE rules & broad local root refusal.
@@ -457,17 +458,17 @@ def test_find_and_rg_budget_timeout_sigpipe_and_engine_errors(tmp_path):
             return {"output": output, "returncode": code}
         return _StubSearchEnv(resp)
 
-    r_disc = ShellFileOperations(find_env("/n/a.py\n/n/b.py\n/n/c.py\n/n/d.py\n", 141)).searcher._search_files(
+    r_disc = ShellFileOperations(find_env("\0/n/a.py\0/n/b.py\0/n/c.py\0/n/d.py\0\0\0", 141)).searcher._search_files(
         "*.py", "/n", limit=2, offset=1, order="discovery"
     )
     assert r_disc.error is None and r_disc.files == ["/n/b.py", "/n/c.py"]
 
-    r_sig_short = ShellFileOperations(find_env("/n/a.py\n", 141)).searcher._search_files(
+    r_sig_short = ShellFileOperations(find_env("\0/n/a.py\0\0\0", 141)).searcher._search_files(
         "*.py", "/n", limit=2, offset=1, order="discovery"
     )
     assert r_sig_short.error is not None
 
-    r_mod = ShellFileOperations(find_env("30 /n/new.py\n20 /n/mid.py\n10 /n/old.py\n", 0)).searcher._search_files(
+    r_mod = ShellFileOperations(find_env("\x0030 /n/new.py\x0020 /n/mid.py\x0010 /n/old.py\0\0\0", 0)).searcher._search_files(
         "*.py", "/n", limit=1, offset=1, order="modified"
     )
     assert r_mod.error is None and r_mod.files == ["/n/mid.py"]
@@ -475,9 +476,8 @@ def test_find_and_rg_budget_timeout_sigpipe_and_engine_errors(tmp_path):
     # Invalid file order errors cleanly.
     assert ShellFileOperations(LocalEnvironment(cwd=str(tmp_path))).search("*.py", path=str(tmp_path), target="files", order="bogus").error
 
-    # Context line parser handles dash-digits in filename.
-    parsed = _parse_search_context_line("dir/file-12-name.py-8-context here")
-    assert parsed == ("dir/file-12-name.py", 8, "context here")
+    # A name may hold what looks like a line number.
+    assert _split_rows("dir/file-12-name.py\x008-context here\n") == ([("dir/file-12-name.py", "8-context here")], 0)
 
 
 def test_git_fsmonitor_hardening_hidden_dirs_and_permission_helpers(tmp_path):
@@ -563,9 +563,130 @@ def test_off_path_windows_rg_miss_is_reprobed_then_success_is_cached(tmp_path, m
 @pytest.mark.platforms("windows")
 def test_remote_msys_shaped_executable_is_not_rewritten_as_controller_path():
     env = _rg_files_env(rg_path="/c/remote-tools/rg",
-                        files_reply=lambda cmd: {"output": "/repo/a.py\n", "returncode": 0})
+                        files_reply=lambda cmd: {"output": "\0/repo/a.py\0\0\0", "returncode": 0})
     result = ShellFileOperations(env).search("*.py", path="/repo", target="files")
     rg_commands = [c for c in env.commands if "--files" in c]
     assert result.files
     assert "'/c/remote-tools/rg' --files" in rg_commands[0]
     assert "C:/remote-tools/rg" not in rg_commands[0]
+
+
+# --- a file name cannot break the result rows (t_64a10c01) ---------------------------
+
+
+def _lane_ops(monkeypatch, lane, task):
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    ops = file_tool._get_file_ops(task_id=task)
+    engine = "grep" if lane == "grep" else "rg"
+    if not ops.shell.has_command(engine):
+        pytest.skip(f"{engine} not installed")
+    if lane == "grep":
+        real_has = ops.shell.has_command
+        monkeypatch.setattr(ops.shell, "has_command", lambda cmd, cwd=None: cmd != "rg" and real_has(cmd, cwd))
+    return ops
+
+
+_SHAPES = [("content", 0), ("content", 1), ("files_only", 0), ("count", 0), ("files", 0)]
+
+
+def _search_shape(root, task, shape, context):
+    if shape == "files":
+        raw = search_tool(pattern="*.txt", target="files", path=str(root), task_id=task)
+    else:
+        raw = search_tool(pattern="needle", path=str(root), output_mode=shape, context=context, task_id=task)
+    # ``warning`` and ``complete`` are notes from separate probes, not the results under test.
+    return {k: v for k, v in _j(raw).items() if k not in ("warning", "complete")}
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("name", ["head\ntail.txt", "head\n9:tail.txt", "head\n-9-tail.txt", "head\rtail.txt",
+                                  "head\u2028tail.txt", "tail.txt\n"])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_refused_file_never_shows_through_an_odd_name(tmp_path, monkeypatch, lane, name):
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / ".hermes"
+    (home / "vault").mkdir(parents=True)
+    (home / "notes").mkdir()
+    (home / "vault" / name).write_text("before SECRET\nneedle SECRET\nafter SECRET\n", encoding="utf-8")
+    (home / "notes" / "fine.txt").write_text("needle visible\n", encoding="utf-8")
+    # rg's binary-file notice has no NUL; read as part of the next path it would hide that path.
+    (home / "notes" / "a.bin").write_bytes(b"needle bin\n" + b"x\n" * 40000 + b"\0\0\n")
+    for shape, context in _SHAPES:
+        task = f"t-odd-{lane}-{shape}-{context}"
+        _lane_ops(monkeypatch, lane, task)
+        text = json.dumps(_search_shape(home, task, shape, context))
+        assert "SECRET" not in text and "tail" not in text, (shape, context, text)
+        assert "fine.txt" in text, (shape, context, text)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_readable_file_with_a_newline_in_its_name_is_found_by_its_real_name(tmp_path, monkeypatch, lane):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    odd = proj / "a\n9:b.txt"
+    odd.write_text("one\nneedle here\n", encoding="utf-8")
+    ops = _lane_ops(monkeypatch, lane, f"t-real-{lane}")
+    assert [(m.path, m.line_number, m.content) for m in ops.search("needle", path=str(proj)).matches] == [
+        (str(odd), 2, "needle here")]
+    assert ops.search("needle", path=str(proj), output_mode="files_only").files == [str(odd)]
+    assert ops.search("needle", path=str(proj), output_mode="count").counts == {str(odd): 1}
+    assert ops.search("*.txt", path=str(proj), target="files").files == [str(odd)]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_backend_that_drops_nul_bytes_fails_without_quoting_its_output(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / ".hermes"
+    (home / "vault").mkdir(parents=True)
+    (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
+    ops = _lane_ops(monkeypatch, "shell", "t-dropnul")
+    real = ops.shell.env.execute
+
+    def dropping(*args, **kwargs):
+        reply = real(*args, **kwargs)
+        return {**reply, "output": reply["output"].replace("\0", "")}
+
+    monkeypatch.setattr(ops.shell.env, "execute", dropping)
+    raw = search_tool(pattern="needle", path=str(home), task_id="t-dropnul")
+    assert "NUL" in _j(raw)["error"] and "SECRET" not in raw
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_native_reader_stops_at_its_byte_bound_when_no_record_ends(tmp_path, monkeypatch):
+    from tools.builtin.files import search as file_search
+
+    monkeypatch.setattr(file_search, "_STDOUT_RETAIN_BYTES", 1024 * 1024)
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+    for end in ("newline", "nul"):  # neither stream ever ends a record
+        source = "cat /dev/zero" if end == "newline" else "yes"
+        result = ops.searcher._run_rg_native(["sh", "-c", f"'{source}'"], 10**9, timeout=60, nul=end == "nul")
+        assert result.exit_code == 141  # its own verdict, not the 60 s deadline
+        assert len(result.stdout) <= 1024 * 1024 + 65536
+
+
+def test_named_files_are_bounded_in_bytes():
+    long = [f"/r/{i}/" + "d" * 4000 + f"/f{i}.txt" for i in range(6)]
+    shown = named_files(long)
+    assert len(shown.encode()) < 1100 and "f0.txt" in shown and shown.endswith("(+5 more)")
+    assert named_files(["/a", "/b"]) == "/a, /b"
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_the_hidden_file_notes_stay_small_with_very_long_paths(tmp_path, monkeypatch):
+    if shutil.which("rg") is None:
+        pytest.skip("rg not installed")
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    deep = proj / ".hidden"
+    for _ in range(12):
+        deep = deep / ("d" * 240)
+    deep.mkdir(parents=True)
+    for i in range(5):
+        (deep / f"f{i}.txt").write_text("needle\nonlyhidden\n", encoding="utf-8")
+    (proj / "seen.txt").write_text("needle\n", encoding="utf-8")
+    complete = _j(search_tool(pattern="needle", path=str(proj), task_id="t-long"))["complete"]
+    warning = _j(search_tool(pattern="onlyhidden", path=str(proj), task_id="t-long"))["warning"]
+    assert "f0.txt" in complete and len(complete.encode()) < 2000
+    assert ".txt" in warning and len(warning.encode()) < 2000

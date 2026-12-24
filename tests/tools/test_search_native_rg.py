@@ -80,7 +80,7 @@ def test_native_search_never_touches_the_shell_and_matches_shell_results(tree, o
         assert native == shell, case
         # rg resolution (``command -v rg``) still goes through the shell once; the
         # existence probe and the rg pipeline itself must not.
-        assert not [c for c in calls if "pipefail" in c or c.startswith("test -e")], case
+        assert not [c for c in calls if "--files " in c or "--line-number" in c or c.startswith("test -e")], case
 
 
 def test_native_runner_honours_deadline_and_interrupt_while_rg_is_silent(tree, ops_factory, monkeypatch):
@@ -112,7 +112,7 @@ def test_kill_switch_routes_search_back_to_the_shell(tree, ops_factory, monkeypa
     result = ops_factory(tree, calls).search(pattern="needle", path=str(tree))
     assert result.total_count == 4
     assert any(c.startswith("test -e") for c in calls)
-    assert any(c.startswith("set -o pipefail; ") for c in calls)
+    assert any("set -o pipefail; " in c for c in calls)
 
 
 def test_limit_hit_keeps_drained_matches_when_group_kill_is_refused(tree, ops_factory, monkeypatch):

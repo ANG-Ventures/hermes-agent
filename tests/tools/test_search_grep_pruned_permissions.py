@@ -15,11 +15,12 @@ import os
 import pytest
 
 from terminal_backends.local import LocalEnvironment
+from tools.builtin.files.models import ExecuteResult
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.search import (
     _extract_unreadable_paths,
     _is_permission_only_error,
-    _split_tool_diagnostics,
+    _read_rows,
 )
 
 _LIVE = [
@@ -129,8 +130,8 @@ def test_find_permission_diagnostic_is_recognized_in_both_quote_styles(quoted):
 
     assert _is_permission_only_error(line)
     assert _extract_unreadable_paths(line) == ["/r/locked"]
-    assert _split_tool_diagnostics(f"{line}\n/r/a.txt:1:needle") == (
-        line, "/r/a.txt:1:needle")
+    rows = _read_rows(ExecuteResult(stdout=f"\0/r/a.txt\x001:needle\n\0\0{line}"))
+    assert (rows.diagnostics, rows.text) == (line, "/r/a.txt\x001:needle\n")
 
 
 def test_unrecognized_find_diagnostic_is_not_a_permission_error():

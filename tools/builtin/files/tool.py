@@ -31,6 +31,7 @@ from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
+from tools.builtin.files.search import named_files
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -1386,7 +1387,7 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
                  ".git, node_modules, .venv, build, dist, vendor): "
                  + ("none match among the additional files checked." if not skipped else
                     f"{len(skipped)} more file(s) match there, not shown: "
-                    + ", ".join(skipped[:5]) + (" (+more)" if len(skipped) > 5 else "")))
+                    + named_files(skipped)))
     result_dict["complete"] = note
 
 
