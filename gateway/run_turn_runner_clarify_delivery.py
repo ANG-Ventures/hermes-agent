@@ -47,6 +47,18 @@ def nobody_can_answer(runner) -> bool:
         name == "api_server" and is_api_turn_without_approver("session:respond"))
 
 
+def headless_reply(runner, *, finite: bool) -> Optional[dict]:
+    """clarify_tool's immediate reply when nobody can answer this turn's question, else ``None``."""
+    if finite:
+        # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
+        # Answer headless at once, as main's _single_query_clarify_callback did in process.
+        from gateway.session_finite import finite_clarify_reply
+        return finite_clarify_reply()
+    if nobody_can_answer(runner):
+        return {"answers": {}, "outcome": "undelivered", "notice": NOBODY_TO_ASK}
+    return None
+
+
 def text_fallback_coro(adapter, **send_kwargs):
     """The base numbered-text ``send_clarify`` as a fresh coroutine, or ``None`` when the adapter has
     no native override — its ``send_clarify`` already IS the text path, so retrying it would only
@@ -261,6 +273,8 @@ def clarify_context_sink(runner) -> Optional[Callable[..., None]]:
     from gateway.bot_peer_notices import automatic_notices_allowed
     from gateway.run_turn_progress import local_viewer_turn
     if local_viewer_turn(runner):  # a local viewer renders the transcript itself; its adapter sends nothing
+        return None
+    if nobody_can_answer(runner):  # no question follows, so no explanation of one either
         return None
     ctx = runner._ctx
 

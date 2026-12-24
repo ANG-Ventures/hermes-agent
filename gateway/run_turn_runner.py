@@ -816,10 +816,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
         agent.clarify_callback = self._clarify_callback_sync
         from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, nobody_can_answer
-        # Nobody to ask: no prose ahead of a question, and wait=false gets _clarify_callback_sync's answer.
-        unanswerable = nobody_can_answer(self)
-        agent.clarify_context_callback = None if want_interim_messages or unanswerable else clarify_context_sink(self)
-        agent.ask_callback = None if unanswerable else self._ask_callback
+        agent.clarify_context_callback = None if want_interim_messages else clarify_context_sink(self)
+        # Without it, wait=false gets clarify_callback's immediate "nobody can be asked".
+        agent.ask_callback = None if nobody_can_answer(self) else self._ask_callback
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
@@ -896,15 +895,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
         from gateway.run_turn_runner_clarify_delivery import (
-            NOBODY_TO_ASK, UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE, nobody_can_answer)
+            UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE, headless_reply)
         from approval.clarify_gateway import CANCELLED, SKIPPED
-        if _finite_viewer_turn():
-            # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
-            # Answer headless at once, as main's _single_query_clarify_callback did in process.
-            from gateway.session_finite import finite_clarify_reply
-            return finite_clarify_reply()
-        if nobody_can_answer(self):
-            return {"answers": {}, "outcome": "undelivered", "notice": NOBODY_TO_ASK}
+        if (headless := headless_reply(self, finite=_finite_viewer_turn())) is not None:
+            return headless
         from gateway.session_cli_turn import clarify_batch_turn
         if clarify_batch_turn(self):
             # Main's batch panel (classic CLI, Ink TUI) shows every question at once: one request.
@@ -934,7 +928,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
-    def _ask_callback(self, questions: List[dict]) -> bool:
+    def _ask_callback(self, questions: list[dict]) -> bool:
         """``clarify(wait=false)``: post the questions right under this turn's final message. Returns
         at once; False when there is no chat to post to."""
         ctx = self._ctx
