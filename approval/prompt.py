@@ -315,7 +315,7 @@ def request_elicitation_consent(message: str, description: str, *,
     that approval key; the caller checks ``approval.gate.is_approved`` before asking.
 
     ``approvals.mode: off`` asks nobody (``approval.gate.unasked_answer``). *always_ask* is for a caller whose
-    question that mode does not answer: a form's own question, or ``vault.payment_fill_confirm``."""
+    question that mode does not answer: a form's own question, ``vault.payment_fill_confirm``, a connection change."""
     from approval import gate as _a
     try:
         session_key = _ctx.get_current_session_key()

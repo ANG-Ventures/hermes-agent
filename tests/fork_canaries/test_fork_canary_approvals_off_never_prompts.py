@@ -230,7 +230,8 @@ def _card_fill(_tmp, _mp):
 
 DRIVERS = {f.__name__.strip("_"): f for f in (
     _command, _script, _plugin_rule, _ask_rule, _computer_use, _startup_file_write, _instruction_write, _memory_write,
-    _mcp_untrusted_tool, _mcp_spend_limit, _mcp_event, _mcp_approval, _editor_edit, _codex_request, _slash_confirm, _card_fill)}
+    _mcp_untrusted_tool, _mcp_spend_limit, _mcp_event, _mcp_approval, _editor_edit,
+    _codex_request, _slash_confirm, _card_fill)}
 
 
 def _enter_editor_session(*capabilities):
@@ -443,7 +444,8 @@ _NOT_PRODUCT = frozenset({"tests", "tests-js", "evals", "scripts", "docs", "plan
 
 NOT_A_PROMPT = "NOT_A_PROMPT"  # asks for information, only looks a channel up, or is a person's own command
 # Connection changes and plugin/skill installs keep their prompt under off: the operator cut them, 2026-12-24
-# (card t_7d8b5fe0, Prism 3c82566842fc). Closed list: a new site never joins it without a ruling of its own.
+# (card t_7d8b5fe0, Prism 3c82566842fc); test_connectors_mcp_wave3_e2e.py pins it under off. Closed list: a new
+# site never joins it without a ruling of its own.
 STILL_ASKS = "STILL_ASKS"
 _CORE = "command"  # the shared engine: reached only after the entry gates above said to ask
 
