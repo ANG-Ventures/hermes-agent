@@ -21,13 +21,20 @@ _PLATFORMS = ("telegram", "irc")
 _DM = ("pair", "ignore", "bogus")
 
 
-def _aliases(name: str) -> list[str]:
-    from gateway.config import Platform
-    return [alias for alias, target in Platform._bundled_plugin_platforms()[1].items() if target == name]
+def _scan_aliases(monkeypatch, name: str) -> list[str]:
+    """``name``'s manifest aliases from one fresh scan, which the readers under test then share: an earlier test
+    may have filled their process-wide cache under another ``HERMES_BUNDLED_PLUGINS`` tree."""
+    from gateway import config
+    names, aliases = config.Platform._scan_bundled_plugin_platforms()
+    monkeypatch.setattr(config, "_Platform__bundled_plugin_names", names)
+    monkeypatch.setattr(config, "_Platform__bundled_plugin_aliases", aliases)
+    found = [alias for alias, target in aliases.items() if target == name]
+    assert found, f"no bundled manifest alias for {name}: the corpus would lose its alias spellings"
+    return found
 
 
-def _variants(name: str) -> list[str]:
-    return [name, name.title(), name.upper(), *_aliases(name), *(a.upper() for a in _aliases(name))]
+def _variants(name: str, aliases: list[str]) -> list[str]:
+    return [name, name.title(), name.upper(), *aliases, *(a.upper() for a in aliases)]
 
 
 def _block(rng: random.Random, name: str, i: int) -> dict:
@@ -44,7 +51,7 @@ def _block(rng: random.Random, name: str, i: int) -> dict:
     return block
 
 
-def _config(rng: random.Random, name: str, i: int) -> dict:
+def _config(rng: random.Random, name: str, i: int, variants: list[str]) -> dict:
     config: dict = {}
     if rng.random() < 0.4:
         config["unauthorized_dm_behavior"] = rng.choice(_DM)
@@ -52,7 +59,7 @@ def _config(rng: random.Random, name: str, i: int) -> dict:
         config.setdefault("gateway", {})["unauthorized_dm_behavior"] = rng.choice(_DM)
     for _ in range(rng.randint(1, 4)):
         where = rng.choice(["platforms", "gateway.platforms", "gateway.<name>", "root"])
-        key = rng.choice(_variants(name))
+        key = rng.choice(variants)
         if where == "platforms":
             config.setdefault("platforms", {})[key] = _block(rng, name, i)
         elif where == "gateway.platforms":
@@ -91,6 +98,7 @@ def test_the_saved_block_view_reads_what_the_gateway_loads(tmp_path, monkeypatch
     import hermes_yaml as yaml
     for env in [k for k in os.environ if k.startswith(name.upper())]:
         monkeypatch.delenv(env)
+    variants = _variants(name, _scan_aliases(monkeypatch, name))
     rng = random.Random(f"platform-blocks-{name}")
     failures = []
     home_block = {"home_channel": {"platform": name, "chat_id": "old", "name": "Home"}}
@@ -109,10 +117,32 @@ def test_the_saved_block_view_reads_what_the_gateway_loads(tmp_path, monkeypatch
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     for i in range(_CASES):
-        config = known[i] if i < len(known) else _config(rng, name, i)
+        config = known[i] if i < len(known) else _config(rng, name, i, variants)
         (home / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
         gateway, saved = _gateway_view(name), _saved_view(home, name)
         # No block and an empty block read alike; anything saved must agree.
         if gateway != saved and {gateway, saved} - {None, (None, None)}:
             failures.append((i, config, gateway, saved))
     assert not failures, failures[:2]
+
+
+@pytest.mark.parametrize("name", _PLATFORMS)
+def test_the_corpus_keeps_its_aliases_after_a_scan_of_an_empty_plugin_tree(tmp_path, monkeypatch, name):
+    from gateway import config
+    monkeypatch.setattr(config, "_Platform__bundled_plugin_names", None)
+    monkeypatch.setattr(config, "_Platform__bundled_plugin_aliases", None)
+    with monkeypatch.context() as earlier_test:
+        earlier_test.setenv("HERMES_BUNDLED_PLUGINS", str(tmp_path))
+        assert config.Platform._bundled_plugin_platforms() == (set(), {})
+    corpus = []
+    monkeypatch.setitem(globals(), "_gateway_view", lambda _name: None)
+
+    def record(home_dir, _name):
+        corpus.append((home_dir / "config.yaml").read_text(encoding="utf-8").lower())
+
+    monkeypatch.setitem(globals(), "_saved_view", record)
+    test_the_saved_block_view_reads_what_the_gateway_loads(tmp_path, monkeypatch, name)
+    alias = f"{name}-platform"
+    assert len(corpus) == _CASES
+    assert any(alias in text for text in corpus)
+    assert config.platform_value(alias) == name  # the readers resolve it too
