@@ -623,3 +623,20 @@ async def test_spoken_effort_and_speed_follow_the_typed_rules(tmp_path, monkeypa
     rig = _voice_rig(tmp_path, monkeypatch, said)
     out, _seen = await _open(rig, _voice(**_REPLY), **args)
     assert (out.get("status") == "queued") is ok, out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent,edited,counts", [
+    (f"Switch to {_MODEL}", "Leave the current setup alone", False),
+    ("see my note", f"Switch to {_MODEL}", True),
+])
+async def test_an_edited_queued_caption_replaces_the_sent_one(tmp_path, monkeypatch, sent, edited, counts):
+    """``/queue edit`` changes the turn text; the platform record keeps what was sent, and is no consent."""
+    from gateway import inbound_record, queue_mgmt
+    rig = _voice_rig(tmp_path, monkeypatch, "what do you think")
+    event = _voice(sent, own=None, metadata=_tg(sent, message_id="m9", kind="voice"))
+    rig.adapter._pending_messages = {rig.ka: event}
+    queue_mgmt.apply_management(rig.runner, queue_mgmt.QueueOp(kind="edit", index=1, text=edited), rig.ka, rig.adapter)
+    assert event.text == edited and inbound_record.display_metadata(event)["inbound_record"]["text"] == sent
+    out, seen = await _open(rig, event, followup=True, model=_MODEL)
+    assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), (out, seen)
