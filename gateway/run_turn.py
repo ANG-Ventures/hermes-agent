@@ -2147,7 +2147,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _prompt, _pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
                 pending_event = MessageEvent(text=pending, message_type=MessageType.TEXT, source=_pinned_source,
                                              channel_prompt=_prompt, metadata=dict(_meta),
-                                             message_id=_leftover_steer_message_id(_meta), _said=inbound_record.leftover_said(_meta, source))
+                                             message_id=_leftover_steer_message_id(_meta), _said=inbound_record.leftover_said(_meta, source) or ())
             if adapter and pending_event and claimed:   # a reclaimed event is in held already
                 # The drain already promoted the overflow head into the slot; merging would REPLACE it
                 # (two internal TEXT wakes never merge), losing an accepted wake (t_f36d21e8). Put the

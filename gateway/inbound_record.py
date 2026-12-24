@@ -97,7 +97,7 @@ def mark_merged(target: Any, *others: Any) -> None:
         if any(p is not None for p in parts):   # typed messages of one sender stay his, each its own; else none
             one = len({str(getattr(getattr(e, "source", None), "user_id", None)) for e in (target, *others)}) == 1
             typed = one and all(p and not any(s[1] for s in p) for p in parts)
-            target._said = tuple(s for p in parts for s in p) if typed else ()
+            target._said = tuple(s for p in parts for s in p or ()) if typed else ()
     except Exception:
         pass
     meta = getattr(target, "metadata", None)
@@ -210,7 +210,7 @@ def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     record marked ``merged``, which approves nothing. No record on any entry: ``{}``."""
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
-    out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]] if entries else None
+    out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

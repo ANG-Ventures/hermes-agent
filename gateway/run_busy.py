@@ -433,7 +433,7 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
         for drained_text, entries in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
                 return inbound_record.steer_display_metadata(drained_text, entries)
-    return {}
+    return inbound_record.steer_display_metadata(text, ())
 
 
 def leftover_steer_display_metadata(agent: Any, leftover: Optional[str]) -> dict:
