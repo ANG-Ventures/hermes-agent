@@ -988,13 +988,16 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         True when the turn finished here (the run loop returns)."""
         if (handed_off := await self._ceiling_split_first_send(tick)) is not None:
             return handed_off
-        self._mask_cards_before_split()
         settled = self._redact_settled_text(done=self._tick_ends_text(tick))
         # Only settled text is split: the held tail rides on as the live preview, so no head is
         # sealed with a key (or a label whose value is still arriving) cut in two (#56039).
         head, held = self._accumulated[:settled], self._accumulated[settled:]
         if not head.strip():
             return False  # nothing settled yet: wait for the held text to complete
+        # Masked only once there is a head to split: a held buffer grows without bound, and masking all of
+        # it on every tick held the event loop, and with it every other viewer, for seconds (t_f966c218).
+        self._mask_cards_before_split()
+        head, held = self._accumulated[:settled], self._accumulated[settled:]
         if self._len_fn(head) > self._safe_limit:
             chunks = self._truncate_for_stream(head, self._safe_limit, self._len_fn)
             if len(chunks) <= 1:
@@ -1089,8 +1092,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         ``done``: no more text joins this message (``final`` implies it)."""
         if final and self._ceiling_final_cut():
             return False  # the final edit would pass the reply's message cap: it goes out as a file
-        if self._overflows() and self._message_id is not None:
-            self._mask_cards_before_split()
         sent = False
         while self._overflows() and self._message_id is not None and self._edit_supported:
             if sent and self._turn_reset():
@@ -1105,6 +1106,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 break
             if self._ceiling_seal_cut(split_at, final=final):
                 break  # past the reply's message cap: it goes out as a file once complete
+            if not sent:
+                self._mask_cards_before_split()  # once, and only when a head is sealed (see _split_first_send)
             chunk = self._accumulated[:split_at]
             # finalize=True: the sealed chunk is never edited again, so it needs its
             # rich-text pass now.  is_turn_final=False: a split head is not the
