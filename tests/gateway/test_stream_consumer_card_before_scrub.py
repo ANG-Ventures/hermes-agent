@@ -114,6 +114,23 @@ async def test_the_agents_scrubbed_final_does_not_bring_the_cvc_back(streamed):
 
 
 @pytest.mark.asyncio
+async def test_a_split_reply_without_message_ids_is_not_sent_again():
+    frames = []
+    consumer = _consumer(frames)
+
+    async def send(**kw):
+        frames.append(kw["content"])
+        return SimpleNamespace(success=True, message_id=None)
+
+    consumer.adapter.send = send
+    deltas = [_FILL, f"Card: +{_CARD}\n", _CVC + _EXPIRY]
+    final = redact_assistant_reply("".join(deltas))
+    await _stream(consumer, deltas, final)
+    _assert_masked(frames)
+    assert consumer.delivered_final_matches(final) is True
+
+
+@pytest.mark.asyncio
 async def test_a_growing_settled_line_is_card_scanned_in_bounded_pieces(monkeypatch):
     scanned, mask = [], stream_consumer.mask_reply_text
     consumer = _consumer([])

@@ -415,7 +415,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             # response while the consumer kept the token (sealed outside the live tail), or the reverse.
             return (self._final_marker_strip(self._delivered_final_text.strip()).strip()
                     == self._final_marker_strip(target).strip()
-                    or self._delivered_card_masked(target)
+                    or self._card_masked_payload(target) == self._delivered_final_text
                     or self.has_delivered_text(final_text))
         if self._turn_split_delivery:
             return False
@@ -434,12 +434,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         # Only a timed-out full-final send that MAY have landed keeps legacy trust.
         return None if self._delivery_ambiguous else False
 
-    def _delivered_card_masked(self, target: str) -> bool:
-        """The whole streamed reply is ``target`` and was shown with its cards masked before the scrub: the
-        agent's final was scrubbed first, so the two differ only there (see _redact_settled_text)."""
+    def _card_masked_payload(self, target: str) -> Optional[str]:
+        """How the streamed reply displays with its cards masked before the scrub, when ``target`` is that same
+        reply scrubbed first (as the agent's final is); else None. See _redact_settled_text."""
         ledger = self._stream_ledger
-        return bool(ledger) and self._display_payload(ledger) == target and (
-            self._display_payload(mask_reply_text(ledger)) == self._delivered_final_text)
+        if not ledger or self._display_payload(ledger) != target:
+            return None
+        return self._display_payload(mask_reply_text(ledger))
 
     def has_delivered_text(self, text: str) -> bool:
         """Return True if *text* was already delivered as visible chat content."""
@@ -453,7 +454,10 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         def shown(value: str) -> str:
             return self._final_marker_strip(self._display_payload(value)).strip()
         target = shown(text)
-        return bool(target) and any(shown(sent) == target for sent in seen)
+        if not target:
+            return False
+        wanted = {target, shown(self._card_masked_payload(self._display_payload(text)) or text)}
+        return any(shown(sent) in wanted for sent in seen)
 
     def has_durably_delivered_text(self, text: str) -> bool:
         """``has_delivered_text`` restricted to deliveries that outlive the turn: commentary and
