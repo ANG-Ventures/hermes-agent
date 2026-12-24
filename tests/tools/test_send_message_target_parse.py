@@ -9,6 +9,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from gateway.config import Platform
 from tools.send_message_tool import _send_to_platform, send_message_tool
 from tools.send_message_targets import _parse_target_ref
@@ -584,19 +586,24 @@ def test_plugin_parser_stays_authoritative_despite_fallback() -> None:
     assert error is not None
 
 
-def test_bare_send_from_a_threaded_session_key_keeps_the_thread(monkeypatch) -> None:
+@pytest.mark.parametrize("platform,chat_id,chat_type,thread_id,scope_id", [
+    (Platform.TELEGRAM, "-100123", "thread", "42", None),
+    (Platform.SLACK, "C0123ABCD", "group", "1700000000.000001", "T0AB12CD3"),
+])
+def test_bare_send_from_a_threaded_session_key_keeps_the_thread(
+        monkeypatch, platform, chat_id, chat_type, thread_id, scope_id) -> None:
     """With no chat id bound for the turn, the session key supplies the origin, thread included."""
     from gateway.session import SessionSource, build_session_key
     from gateway.session_context import clear_session_vars, set_session_vars
 
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     config = SimpleNamespace(
-        platforms={Platform.TELEGRAM: SimpleNamespace(enabled=True, token="***", extra={})},
+        platforms={platform: SimpleNamespace(enabled=True, token="***", extra={})},
         get_home_channel=lambda _platform: SimpleNamespace(chat_id="home", name="Home"),
     )
     key = build_session_key(SessionSource(
-        platform=Platform.TELEGRAM, chat_id="-100123", chat_type="thread", thread_id="42"))
-    tokens = set_session_vars(platform="telegram", chat_id="", session_key=key)
+        platform=platform, chat_id=chat_id, chat_type=chat_type, thread_id=thread_id, scope_id=scope_id))
+    tokens = set_session_vars(platform=platform.value, chat_id="", session_key=key)
     try:
         with patch("gateway.config.load_gateway_config", return_value=config), \
              patch("tools.interrupt.is_interrupted", return_value=False), \
@@ -605,9 +612,9 @@ def test_bare_send_from_a_threaded_session_key_keeps_the_thread(monkeypatch) -> 
                    new=AsyncMock(return_value={"success": True})) as send, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = json.loads(send_message_tool(
-                {"action": "send", "target": "telegram", "message": "hi"}))
+                {"action": "send", "target": platform.value, "message": "hi"}))
     finally:
         clear_session_vars(tokens)
 
     assert result["success"] is True
-    assert (send.await_args.args[2], send.await_args.kwargs.get("thread_id")) == ("-100123", "42")
+    assert (send.await_args.args[2], send.await_args.kwargs.get("thread_id")) == (chat_id, thread_id)

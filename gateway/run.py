@@ -3166,6 +3166,7 @@ def _resolve_hermes_bin() -> Optional[list[str]]:
 _PROFILE_ID_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 # Platforms whose chat ids are ``<tag>:<id>``: the tag is part of the id, not a key slot of its own.
 _TAGGED_CHAT_ID_PREFIXES = {"signal": ("group",), "simplex": ("group",), "yuanbao": ("group", "direct")}
+_SLACK_TS_RE = re.compile(r"\d+\.\d+")
 
 
 def _parse_session_key(session_key: str) -> "dict | None":
@@ -3175,17 +3176,19 @@ def _parse_session_key(session_key: str) -> "dict | None":
     (``gateway.session._session_key_namespace``), or a named-profile id (profile ids match
     ``[a-z0-9][a-z0-9_-]{0,63}`` — never contain ``:`` — so a plain split stays unambiguous).
     For group/channel sessions the suffix may be a user_id, not a thread_id, so ``thread_id``
-    is omitted. Named profiles are reported as ``profile``; ``main`` keys keep their historical
-    shape exactly (no ``profile`` key) so equality assertions on parsed dicts stay stable.
+    is omitted unless the platform's ids are typed (Matrix, Slack). Named profiles are reported as
+    ``profile``; ``main`` keys keep their historical shape exactly (no ``profile`` key) so equality
+    assertions on parsed dicts stay stable.
     """
     parts = session_key.split(":")
     is_matrix = parts[2:3] == [Platform.MATRIX.value]
+    is_slack = parts[2:3] == [Platform.SLACK.value]
     if is_matrix and len(parts) > 5:
         # ``!room:server`` holds a colon of its own. Ids are typed, so a ``$event`` is the thread in
         # any chat type (threaded messages keep the room's ``group``) and an ``@user`` never is.
         room, *rest = _matrix_ids(":".join(parts[4:]))
         parts[4:] = [room, *(i for i in rest if i.startswith("$"))]
-    elif parts[2:3] == [Platform.SLACK.value] and len(parts) > 5 and parts[4][:1] in ("T", "E"):
+    elif is_slack and len(parts) > 5 and parts[4][:1] in ("T", "E"):
         # ``build_session_key`` puts the workspace before the chat id. Slack ids are typed: a workspace
         # (``T``) or Enterprise org (``E``) id is never a conversation (``C``/``D``/``G``) or user id.
         del parts[4]
@@ -3199,7 +3202,10 @@ def _parse_session_key(session_key: str) -> "dict | None":
         result = {"platform": parts[2], "chat_type": parts[3], "chat_id": parts[4]}
         if parts[1] != "main":
             result["profile"] = profile_from_session_key_namespace(parts[1])
-        if len(parts) > 5 and (is_matrix or parts[3] in {"dm", "thread"}):
+        # A Slack thread is a message timestamp, which no user id looks like.
+        if len(parts) > 5 and (
+            is_matrix or parts[3] in {"dm", "thread"} or (is_slack and _SLACK_TS_RE.fullmatch(parts[5]))
+        ):
             result["thread_id"] = parts[5]
         return result
     return None

@@ -628,24 +628,20 @@ def test_parse_session_key_keeps_tagged_chat_id(platform, chat_type, chat_id, us
 
 
 @pytest.mark.parametrize("scope_id", [None, "T0AB12CD3", "E0AB12CD3"])
-@pytest.mark.parametrize("chat_type,chat_id,thread_id,parsed_thread", [
-    ("group", "C0123ABCD", None, None),
-    # A group key's suffix may be a user id, so its thread stays unreported, scoped or not.
-    ("group", "C0123ABCD", "1700000000.000001", None),
-    ("dm", "D0123ABCD", None, None),
-    ("dm", "D0123ABCD", "1700000000.000001", "1700000000.000001"),
-])
-def test_parse_session_key_skips_slack_workspace_slot(
-        scope_id, chat_type, chat_id, thread_id, parsed_thread):
-    """A Slack key may carry the workspace before the chat id; it is not the chat."""
+@pytest.mark.parametrize("per_user", [False, True])
+@pytest.mark.parametrize("chat_type,chat_id", [("group", "C0123ABCD"), ("dm", "D0123ABCD")])
+@pytest.mark.parametrize("thread_id", [None, "1700000000.000001"])
+def test_parse_session_key_skips_slack_workspace_slot(scope_id, per_user, chat_type, chat_id, thread_id):
+    """A Slack key may carry the workspace before the chat id; it is not the chat. The thread is
+    reported in any chat type, and the participant after the chat never is."""
     from gateway.session import SessionSource, build_session_key
 
     key = build_session_key(SessionSource(
         platform=Platform.SLACK, chat_id=chat_id, chat_type=chat_type,
-        user_id="U0123ABCD", thread_id=thread_id, scope_id=scope_id))
+        user_id="U0123ABCD", thread_id=thread_id, scope_id=scope_id), thread_sessions_per_user=per_user)
     result = _parse_session_key(key)
     assert result is not None
-    assert (result["chat_id"], result.get("thread_id")) == (chat_id, parsed_thread), key
+    assert (result["chat_id"], result.get("thread_id")) == (chat_id, thread_id), key
 
 
 def test_parse_session_key_rejects_invalid_namespace():
