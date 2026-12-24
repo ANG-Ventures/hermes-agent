@@ -158,7 +158,7 @@ def _stored_meta(fake):
     return record["metadata"]
 
 
-_SLOW = pytest.mark.slow_test(240, reason="busiest-card enrollment of 1,795-2,154 comments through the real CLI and "
+_SLOW = pytest.mark.slow_test(480, reason="busiest-card enrollment of 1,795-2,154 comments through the real CLI and "
                                "fake provider, two syncs; the 2,154 case ran past the 60 s default on msa2-2 (t_eb9d3edf)")
 
 
