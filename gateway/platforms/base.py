@@ -3574,8 +3574,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         return await self.send(chat_id=chat_id, content=text, metadata=metadata)
 
     async def send_ask(
-        self, chat_id: str, questions: List[dict], *, source: "SessionSource", session_key: str,
-        metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        self, chat_id: str, questions: list[dict], *, source: "SessionSource", session_key: str,
+        metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Questions nobody waits for (``clarify(wait=false)``): each has ``question``, ``choices``,
         ``irreversible`` and ``prefix`` (``"2. "`` when there are several). The answer is the user's
         next ordinary message. Default: numbered text; adapters with lasting buttons override."""

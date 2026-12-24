@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 _CUSTOM_ID = re.compile(r"ask:([0-9a-f]{32}):(\d):(\d)")
 _MESSAGE_LIMIT = 2000
 _LABEL_LIMIT = 80
-_IN_FLIGHT: Set[Tuple[str, int]] = set()  # (ask id, question) whose answer is on its way to the session
+_IN_FLIGHT: set[tuple[str, int]] = set()  # (ask id, question) whose answer is on its way to the session
 
 
 def enabled(adapter) -> bool:
@@ -63,7 +63,7 @@ def _path(adapter, ask_id: str) -> Path:
     return adapter._asks_dir / f"{ask_id}.json"
 
 
-def _claim(adapter, ask_id: str, user_id: str, q: int) -> Tuple[str, Optional[dict]]:
+def _claim(adapter, ask_id: str, user_id: str, q: int) -> tuple[str, Optional[dict]]:
     """Take question ``q`` for this tap: ``("ok" | "refused" | "answered", record)``. A claim lives in
     memory until the answer is delivered (``_answer``) or given back (``_IN_FLIGHT.discard``)."""
     with ask_store.LOCK:
@@ -120,8 +120,8 @@ def _view(record: dict):
     return view
 
 
-async def send(adapter, chat_id: str, questions: List[dict], *, source, session_key: str,
-               metadata: Optional[Dict[str, Any]]) -> Optional[SendResult]:
+async def send(adapter, chat_id: str, questions: list[dict], *, source, session_key: str,
+               metadata: Optional[dict[str, Any]]) -> Optional[SendResult]:
     """Post ``questions`` with buttons. None = no buttons here, the caller asks for a typed answer."""
     owner = tap_owner(adapter, source) if enabled(adapter) else None
     if owner is None:
@@ -144,7 +144,7 @@ async def send(adapter, chat_id: str, questions: List[dict], *, source, session_
 async def _tell(interaction, text: str) -> None:
     try:
         await interaction.followup.send(text, ephemeral=True)
-    except Exception as exc:  # noqa: BLE001 - an expired token only costs the private notice
+    except Exception as exc:
         logger.info("ask notice not shown: %s", exc)
 
 
@@ -175,7 +175,7 @@ async def handle_interaction(adapter, interaction) -> None:
     ask_id, q, c = match[1], int(match[2]), int(match[3])
     try:
         await interaction.response.defer()
-    except Exception as exc:  # noqa: BLE001 - the answer counts even when Discord's 3 s ack was missed
+    except Exception as exc:
         logger.warning("[%s] ask %s: tap not acknowledged: %s", adapter.name, ask_id, exc)
     if not enabled(adapter):
         await _tell(interaction, t("platform.discord.prompt.clarify_hint_text"))
@@ -221,5 +221,5 @@ async def handle_interaction(adapter, interaction) -> None:
     try:
         # The bot's own edit, not the interaction's: it works after the interaction token expired.
         await interaction.message.edit(content=_content(record), view=_view(record))
-    except Exception as exc:  # noqa: BLE001 - message deleted; the stored answer still blocks a second tap
+    except Exception as exc:
         logger.warning("[%s] ask %s: could not show the pick: %s", adapter.name, ask_id, exc)
