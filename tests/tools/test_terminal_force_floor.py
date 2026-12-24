@@ -10,6 +10,8 @@ import json
 import pytest
 
 from approval import context as approval_context
+from approval.detection import parser_budget
+from approval.detection.patterns import hardline_scan_incomplete
 from tools import terminal_tool
 
 GREP = 'v=$(grep -o "[^\\"]*" f)'
@@ -23,6 +25,18 @@ def _no_approval_surface(monkeypatch):
     for var in ("HERMES_YOLO_MODE", "HERMES_GATEWAY_SESSION", "HERMES_INTERACTIVE",
                 "HERMES_EXEC_ASK", "HERMES_CRON_SESSION", "SUDO_PASSWORD"):
         monkeypatch.delenv(var, raising=False)
+    # The full budget reads the GREP script to the end since the scanners jump over plain text (t_c8c14453).
+    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", 500_000)
+    monkeypatch.setattr(parser_budget, "SCAN_UNITS_PER_CHAR", 4)
+    with parser_budget._scans_lock:
+        parser_budget._scans.clear()
+    yield
+    with parser_budget._scans_lock:
+        parser_budget._scans.clear()
+
+
+def test_the_unread_command_is_unread():
+    assert hardline_scan_incomplete("\n".join([GREP] * 500))
 
 
 def _forced_rejection(command: str, config: dict) -> dict:
