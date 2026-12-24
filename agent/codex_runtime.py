@@ -552,11 +552,11 @@ def _close_codex_session(agent) -> None:
     agent._codex_session = None
 
 
-def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, dict[str, Any]]:
+def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, Optional[dict[str, Any]]]:
     """(user_interrupted, ``interrupt_result_fields``); clears the agent-level interrupt so a hard
     stop cannot poison the next turn (mirrors the conversation-loop finalizer)."""
     interrupted = bool(active and getattr(agent, "_interrupt_requested", False))
-    fields = interrupt_result_fields(agent) if interrupted else {}
+    fields = interrupt_result_fields(agent) if interrupted else None
     if interrupted:
         agent.clear_interrupt()
     return interrupted, fields
@@ -1020,14 +1020,14 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
     )
 
 
-def _turn_result(interrupt: tuple[bool, dict[str, Any]], messages: list[dict[str, Any]], *, api_calls: int, completed: bool,
+def _turn_result(interrupt: tuple[bool, Optional[dict[str, Any]]], messages: list[dict[str, Any]], *, api_calls: int, completed: bool,
                  error: Any, final_response: Any, **extra: Any) -> dict[str, Any]:
     """Result shape shared with the chat_completions path (``partial`` == ``not completed``)."""
     user_interrupted, interrupt_fields = interrupt
     return {
         "final_response": final_response, "messages": messages, "api_calls": api_calls,
         "completed": completed, "partial": not completed, "interrupted": user_interrupted,
-        **interrupt_fields,
+        **(interrupt_fields or {}),
         "error": error, **extra,
     }
 
