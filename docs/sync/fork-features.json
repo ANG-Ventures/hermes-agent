@@ -1090,6 +1090,7 @@
       "hermes_cli/provider_seam.py",
       "hermes_cli/auth.py",
       "hermes_cli/auth_*.py",
+      "hermes_cli/config_env_routing.py",
       "hermes_cli/models.py",
       "hermes_cli/models_*.py",
       "hermes_cli/providers.py",

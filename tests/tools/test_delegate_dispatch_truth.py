@@ -86,6 +86,11 @@ def _tasks(n):
     return [{"goal": f"Inspect module number {i} and report"} for i in range(n)]
 
 
+def _final_event(n):
+    """The dispatched batch's last event. Unread at teardown, it could reach the next test's queue."""
+    event = process_registry.completion_queue.get(timeout=20)
+    assert not event.get("task_failure_notice") and len(event["results"]) == n, event
+    return event
 
 
 def test_reply_does_not_say_running_for_children_that_have_not_started(spawn, monkeypatch):
@@ -105,6 +110,7 @@ def test_reply_does_not_say_running_for_children_that_have_not_started(spawn, mo
         assert "3 queued" in out["note"]
     finally:
         release.set()
+    _final_event(3)
 
 
 def test_list_finds_a_queued_child_and_stop_keeps_it_from_running(spawn, monkeypatch):
@@ -270,6 +276,9 @@ def test_no_stop_is_acknowledged_for_a_queued_child_another_process_will_run(mov
 
 
 def test_a_child_that_stays_after_all_can_be_stopped(movable, monkeypatch):
+    """Guards the line in ``_register_child`` that clears ``_delegate_may_leave`` when a run starts here. Without it a
+    child whose hand-off fell back to this process refuses every stop while it runs. This also held before
+    t_bdeaf853: that change added the mark, and with no mark no stop was refused. So it passes on that base too."""
     dt, _children, handed = movable("kanban")
     parent = _parent()
     running, release = threading.Event(), threading.Event()
@@ -337,6 +346,7 @@ def test_an_early_failure_notice_follows_the_spawning_profiles_redaction(spawn, 
         fail.set()
         finish_build.set()
         thread.join(20)
+    _final_event(2)
     assert notice["task_failure_notice"] is True and "401 for" in notice["results"][0]["error"]
     assert secret not in json.dumps(notice, default=str)
 
@@ -388,3 +398,44 @@ def test_child_states_line_up_with_goals_when_a_task_is_refused(spawn, monkeypat
         assert out["note"].startswith("2 subagents") and "2 queued" in out["note"]
     finally:
         release.set()
+    _final_event(3)
+
+
+@pytest.mark.parametrize("refused", [0, 1])
+def test_a_refused_task_is_not_a_sibling_still_to_come(spawn, monkeypatch, refused):
+    """One of two tasks is refused and the only built child fails before the join: the final result alone."""
+    from agent.subagents.dispatch_state import FailureNotices
+    from tools.delegate_tool_fork import ForkRefused
+
+    dt, _ = spawn
+    build, all_built, ended = dt._build_child_agent, threading.Event(), threading.Event()
+    ended_early, join_started = FailureNotices._ended_early, FailureNotices.join_started
+
+    def refuse_one(*, task_index, **kw):
+        if task_index == refused:
+            raise ForkRefused("no_parent_prompt")
+        return build(task_index=task_index, **kw)
+
+    def note_ended(self, *args):
+        ended_early(self, *args)
+        ended.set()
+
+    def run(task_index, goal, **kw):
+        all_built.wait(10)
+        return _entry(task_index, "error", "boom")
+
+    def join_after_the_failure(self):
+        all_built.set()
+        assert ended.wait(10)
+        join_started(self)
+
+    monkeypatch.setattr(dt, "_build_child_agent", refuse_one)
+    monkeypatch.setattr(dt, "_run_single_child", run)
+    monkeypatch.setattr(FailureNotices, "_ended_early", note_ended)
+    monkeypatch.setattr(FailureNotices, "join_started", join_after_the_failure)
+    out = json.loads(dt.delegate_task(tasks=_tasks(2), background=True, parent_agent=_parent()))
+    assert out.get("status") == "dispatched", out
+    event = process_registry.completion_queue.get(timeout=20)
+    assert not event.get("task_failure_notice"), "an early notice although no sibling was pending"
+    assert sorted(r["task_index"] for r in event["results"]) == [0, 1]
+    assert process_registry.completion_queue.empty()
