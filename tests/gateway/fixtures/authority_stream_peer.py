@@ -76,8 +76,10 @@ class Observer:
             elif frame.get('params', {}).get('session_id') == self.sid:
                 self.events.append(frame['params'])
                 text = frame['params'].get('payload', {}).get('text') or ''
-                if self.healthy and frame['params']['type'] == 'message.delta' and text.startswith('CHUNK_'):
-                    self.peer.acks.put(text[:11])
+                # The first chunk after a tool call arrives behind a paragraph break; unacked, it stalls the model 15 s.
+                chunk = text.lstrip()
+                if self.healthy and frame['params']['type'] == 'message.delta' and chunk.startswith('CHUNK_'):
+                    self.peer.acks.put(chunk[:11])
                 if frame['params']['type'] == 'message.complete':
                     self.complete.set()
 
