@@ -626,6 +626,21 @@ def test_slow_browse_reconcile_gives_up_inside_its_budget_and_boot_waits_it_out(
     assert "last_read_at" not in _session_columns(path)
 
 
+def test_an_expired_budget_stops_the_column_pass_at_its_first_interrupted_statement(tmp_path):
+    """The column pass skips a table it cannot probe. An interrupt is not a missing table: carrying on
+    costs one more progress tick per remaining table, all of it past the budget and under gateway.lock."""
+    from persistence.sqlite._schema import _reconcile_columns
+
+    path = _lagging_store_with_history(_profile_home(tmp_path), rows=1)
+    ticks = []
+    with closing(sqlite3.connect(path)) as conn:
+        conn.set_progress_handler(lambda: ticks.append(1) or 1, 1)  # expired from the start
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            _reconcile_columns(conn.cursor(), path.parent)
+        conn.set_progress_handler(None, 0)
+    assert len(ticks) == 1
+
+
 def test_equal_cardinality_corrupt_index_plus_drift_is_not_written(tmp_path):
     """R2-3: quick_check does not compare index keys with the table, so two equal-size indexes
     with swapped root pages pass it. Browse must still refuse as corrupt and write nothing."""

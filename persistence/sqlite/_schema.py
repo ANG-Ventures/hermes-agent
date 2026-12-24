@@ -881,7 +881,9 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
     for table_name, declared_cols in expected.items():
         try:
             rows = cursor.execute(f'PRAGMA table_info("{table_name}")').fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                raise  # the caller's deadline expired: probing the remaining tables only overruns it
             continue  # Table doesn't exist yet (shouldn't happen after executescript)
         if not rows:
             continue  # PRAGMA table_info returns [] for a missing table; the DDL creates it whole
@@ -898,7 +900,8 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
                     # A sibling process won the ADD race; store is correct.
                     logger.debug("reconcile %s.%s: %s", table_name, col_name, exc)
                     continue
-                if is_sqlite_lock_error(exc):
+                if (is_sqlite_lock_error(exc)
+                        or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT):
                     # Swallowing lock contention left the store half-reconciled ("no such
                     # column" on every read). Re-raise so the lock-patience wrapper retries init.
                     raise
