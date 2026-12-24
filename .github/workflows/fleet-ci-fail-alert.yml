@@ -224,11 +224,12 @@ jobs:
           fi
           [ "$PREV" = success ] && { echo "the previous sweep already paged this outage"; exit 0; }
           body="$(jq -nc --arg repo "$REPO" --arg url "$RUN_URL" --arg sha "$GITHUB_SHA" '{event_type:"ci_failure", card:"", signature:"", repo:$repo, workflow:"Fleet CI-fail alert sweep is red: reds of the watched workflows are not being paged", branch:"main", sha:$sha, run_url:$url, actor:"cron", trigger:"schedule"}')"
-          sig="$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$CI_FAIL_WEBHOOK_SECRET" | sed 's/^.* //')"
+          ts="$(date +%s)"  # V2 = HMAC of "<ts>.<body>": the gateway 404s body-only V1 (t_4000121c)
+          sig="$(printf '%s' "$ts.$body" | openssl dgst -sha256 -hmac "$CI_FAIL_WEBHOOK_SECRET" | sed 's/^.* //')"
           # 2xx or the step fails: curl -f calls a 3xx a success, and a "successful" page step suppresses the
           # next sweep's page, so a redirecting webhook would silence the whole outage (Prism P1 a178f3651a54).
           code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$WEBHOOK_URL" -H "Content-Type: application/json" -H "X-GitHub-Event: ci_failure" \
-            -H "X-GitHub-Delivery: ci-fail-sweep-$GITHUB_RUN_ID" -H "X-Webhook-Signature: $sig" --data "$body")" || code=000
+            -H "X-GitHub-Delivery: ci-fail-sweep-$GITHUB_RUN_ID" -H "X-Webhook-Timestamp: $ts" -H "X-Webhook-Signature-V2: $sig" --data "$body")" || code=000
           echo "outage page: receiver HTTP $code"
           case "$code" in 2??) ;; *) echo "::error::outage page POST returned HTTP $code"; exit 1 ;; esac
 
@@ -994,14 +995,14 @@ jobs:
             --arg trigger "$TRIGGER" \
             --arg pr "${PR_NUM:-}" \
             '{event_type:$event_type, card:$card, repo:$repo, workflow:$workflow, branch:$branch, sha:$sha, run_url:$run_url, actor:$actor, trigger:$trigger, pr:$pr}')"
-          # Generic HMAC-SHA256 hex over the raw body → X-Webhook-Signature.
-          SIG="$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$CI_FAIL_WEBHOOK_SECRET" | sed 's/^.* //')"
+          TS="$(date +%s)"  # V2 = HMAC of "<ts>.<body>": the gateway 404s body-only V1 (t_4000121c)
+          SIG="$(printf '%s' "$TS.$BODY" | openssl dgst -sha256 -hmac "$CI_FAIL_WEBHOOK_SECRET" | sed 's/^.* //')"
           CODE="$(curl -sS -o /tmp/resp.txt -w '%{http_code}' \
             -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -H "X-GitHub-Event: ${EVENT_TYPE}" \
             -H "X-GitHub-Delivery: ${DELIVERY}" \
-            -H "X-Webhook-Signature: ${SIG}" \
+            -H "X-Webhook-Timestamp: ${TS}" -H "X-Webhook-Signature-V2: ${SIG}" \
             --data "$BODY")" || CODE="000"
           # curl exits nonzero on a transport error (DNS, refused, timeout); under
           # set -e that would end the step before the #alerts fallback below runs.
@@ -1017,13 +1018,14 @@ jobs:
               if [ "$EVENT_TYPE" = "ci_failure_known_red" ]; then
                 echo "::warning::known-red #logs POST returned HTTP $CODE (card ${CARD}); falling back to #alerts"
                 BODY="$(jq -c '.event_type = "ci_failure"' <<< "$BODY")"
-                SIG="$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$CI_FAIL_WEBHOOK_SECRET" | sed 's/^.* //')"
+                TS="$(date +%s)"
+                SIG="$(printf '%s' "$TS.$BODY" | openssl dgst -sha256 -hmac "$CI_FAIL_WEBHOOK_SECRET" | sed 's/^.* //')"
                 CODE="$(curl -sS -o /tmp/resp.txt -w '%{http_code}' \
                   -X POST "${WEBHOOK_URL%-known}" \
                   -H "Content-Type: application/json" \
                   -H "X-GitHub-Event: ci_failure" \
                   -H "X-GitHub-Delivery: ${DELIVERY}-alerts-fallback" \
-                  -H "X-Webhook-Signature: ${SIG}" \
+                  -H "X-Webhook-Timestamp: ${TS}" -H "X-Webhook-Signature-V2: ${SIG}" \
                   --data "$BODY")" || CODE="000"
                 case "$CODE" in
                   2*) echo "known-red delivery failed; #alerts fallback delivered." ;;
