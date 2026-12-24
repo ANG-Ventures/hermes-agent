@@ -298,12 +298,17 @@ def test_the_transcript_is_imported_once_over_the_one_connection(card, tmp_path,
         from hermes_cli import kanban_worker_exit
         kanban_worker_exit.write_exit_status(0, model_turn_completed=True)
         from pathlib import Path
+        from persistence.conversation.messages import NewMessage
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=Path({str(run_home)!r})))
+        store.messages.append("run-b", NewMessage.from_live({{"role": "user", "content": "still open"}}))
         r.send_transcript_home(link, Path({str(run_home)!r}))       # after the receipt, as main() does
         seen["left"] = sorted(p.name for p in Path({str(run_home)!r}).iterdir() if "transcript" in p.name)
         save()
     """
     want = [("run-a", None, "alpha", "kanban", "compression", "user", len("work the card" + big)),
-            ("run-b", "run-a", "alpha", "kanban", "cli_close", "assistant", len("done here"))]
+            ("run-b", "run-a", "alpha", "kanban", "cli_close", "assistant", len("done here")),
+            ("run-b", "run-a", "alpha", "kanban", "cli_close", "user", len("still open"))]     # from the open store's WAL
     code, seen = _serve(tmp_path, script)
     assert (code, seen["left"]) == (0, [])
     assert _profile_rows() == want
@@ -332,14 +337,19 @@ def test_a_truncated_or_unreadable_store_is_refused_whole(card, tmp_path, capsys
         conn.execute("UPDATE messages SET session_id = 'other-' || session_id")
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        size, = conn.execute("PRAGMA page_size").fetchone()
+        roots = [r for r, in conn.execute("SELECT rootpage FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")]
     whole = other.read_bytes()
+    # One index page at a time: the import reads only some of them, so only the integrity check sees the rest.
+    damaged = [_packed(whole[:(r - 1) * size] + b"\xff" * size + whole[r * size:]) for r in roots]
+    assert damaged
     no_tables = tmp_path / "empty.db"
     with contextlib.closing(sqlite3.connect(no_tables)) as conn:
         conn.execute("CREATE TABLE t (x)")
         conn.commit()
     cut = _packed(whole)
     cut["store"] = cut["store"][:len(cut["store"]) // 8 * 4]
-    for bad in (_packed(whole[:len(whole) // 2]), _packed(whole[:-4096]), _packed(b""), _packed(b"no database" * 99),
+    for bad in (_packed(whole[:len(whole) // 2]), _packed(whole[:-4096]), *damaged, _packed(b""), _packed(b"no database" * 99),
                 _packed(no_tables.read_bytes()), cut, {"op": "transcript", "store": "%"}, {"op": "transcript"}):
         stub.answer(bad)                                # never raises: the run's own exit stands
         assert "transcript refused" in capsys.readouterr().out
