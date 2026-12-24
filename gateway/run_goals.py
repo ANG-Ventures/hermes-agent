@@ -489,6 +489,7 @@ class GatewayGoalsMixin:
         from hermes_cli.goals import GOAL_REPORT_PREFIX
         if (str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
                 and not getattr(event, "_absorbed_person_input", False)
+                and not getattr(event, "_goal_chain_real_event", False)
                 and not getattr(event, "_goal_chain_not_self", False)):
             return
 
@@ -546,8 +547,9 @@ class GatewayGoalsMixin:
                 and getattr(event, "_goal_chain_not_self", False)):
             _goal_turn, _real_event = False, True
             _user_spoke = _user_spoke or bool(getattr(event, "_goal_chain_person", False))
-        # A real event drained behind an idle report or check-in, or a person's message merged into one,
-        # re-arms reports and check-ins like any other; how that wake's own turn is judged stays as above.
+        # A real event drained behind an idle report or check-in or steered into it, or a person's message
+        # merged into one, re-arms reports and check-ins like any other; how that wake's own turn is judged
+        # stays as above.
         _rearm = _real_event or bool(getattr(event, "_goal_chain_real_event", False)
                                      or getattr(event, "_absorbed_person_input", False))
 
@@ -750,6 +752,8 @@ class GatewayGoalsMixin:
         siblings on the same route (duplicates an older build stacked) are cancelled first, so a
         backlog collapses to the one now running; user input and other producers are untouched."""
         from gateway.session_automation import goal_wake_round
+        if getattr(event, "_absorbed_person_input", False):
+            return True  # carries a person's message: never dropped, nor its text rebuilt over it
         row_round = getattr(event, "_goal_round", None)
         if not row_round:
             if not getattr(event, "internal", False):

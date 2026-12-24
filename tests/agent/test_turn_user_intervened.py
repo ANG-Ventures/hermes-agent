@@ -3,6 +3,7 @@ the correction was fully absorbed and the turn still ``completed`` (first-task-d
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -93,3 +94,25 @@ def test_next_untouched_turn_starts_clean():
     result = _run(agent, lambda api_kwargs: _mock_response(content="hi", finish_reason="stop"), "hello")
     assert result["completed"] is True
     assert result["user_intervened"] is False
+
+
+@pytest.mark.parametrize("intervene", ["steer", "redirect", None])
+def test_the_result_says_when_the_message_joined(intervene):
+    """The /goal hook compares it with ``quiet_reports()``; an untouched turn, or the next one, carries none."""
+    agent = _loop_agent()
+    before = time.time()
+    result = _run(agent, _tool_then_reply(agent, intervene))
+    if intervene is None:
+        assert "input_joined_at" not in result
+        return
+    assert before <= agent._current_turn_timestamp <= result["input_joined_at"] <= time.time()
+    result = _run(agent, lambda api_kwargs: _mock_response(content="hi", finish_reason="stop"), "hello")
+    assert "input_joined_at" not in result
+
+
+def test_a_steer_accepted_before_the_loop_starts_joined_this_turn():
+    """The gateway opens a cached agent to steers before ``run_conversation`` runs."""
+    agent = _loop_agent()
+    assert agent.steer("one more thing")
+    result = _run(agent, _tool_then_reply(agent, None))
+    assert result["input_joined_at"] > 0

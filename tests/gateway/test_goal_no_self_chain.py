@@ -519,3 +519,110 @@ async def test_only_a_generated_gate_retry_is_discarded_without_a_goal(hermes_ho
         runner, turn_ctx, adapter=None, pending="next", pending_event=pending_event,
         response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
     assert runner._run_agent.await_count == (0 if internal else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("place", ["slot", "overflow"])
+@pytest.mark.parametrize("kind", ["gate retry", "continuation", "resume"])
+async def test_a_person_message_merged_into_a_goal_turn_outlives_the_goal(hermes_home, kind, place):
+    """The queued goal turn is the message's only copy: clearing the goal dropped both."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.queue_mgmt import mark_inflight
+    from tests.gateway.test_queued_final_ledger import _chain_runner_and_ctx
+    from gateway.run_goals import goal_round_key
+    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals.manager import CONTINUATION_PROMPT_TEMPLATE, GOAL_GATE_FAILED_PREFIX
+
+    runner, adapter, entry, src = _runner()
+    mgr = await asyncio.to_thread(_set_goal, entry.session_id)
+    text = GOAL_GATE_FAILED_PREFIX + " land the queue" if kind == "gate retry" else (
+        CONTINUATION_PROMPT_TEMPLATE.format(goal="land the queue"))
+    goal, untouched = (runner._synthetic_prompt_event(src, text, internal=kind != "resume") for _ in range(2))
+    if kind != "resume":                                 # as _queue_goal_continuation marks its own
+        goal._goal_round = untouched._goal_round = goal_round_key(mgr.state)
+    slot = {"k": goal}
+    merge_pending_message_event(slot, "k", MessageEvent(
+        text="please also deploy to staging", message_type=MessageType.TEXT, source=src), merge_text=True)
+    assert slot["k"] is goal and "deploy to staging" in goal.text
+
+    key, queue = entry.session_key, runner._session_state(entry.session_key).conversation
+    adapter._pending_messages[key], queue.queued_events = (
+        (goal, [untouched]) if place == "slot" else (untouched, [goal]))
+    await asyncio.to_thread(lambda: GoalManager(entry.session_id).clear())
+    assert runner._clear_goal_pending_continuations(key, adapter) == 1      # the plain one still goes
+    assert [*adapter._pending_messages.values(), *queue.queued_events] == [goal]
+    assert await runner._goal_continuation_is_current(goal, entry)          # nor dropped as it starts
+    assert "deploy to staging" in goal.text
+
+    GatewayRunner, chain, turn_ctx, _ = _chain_runner_and_ctx({"final_response": "ok", "messages": []})
+    del chain._is_goal_continuation_event                                   # the real classifier
+    turn_ctx.channel_prompt, turn_ctx.session_id = None, entry.session_id
+    mark_inflight(chain, turn_ctx.session_key, goal)
+    await GatewayRunner._run_agent_queued_followup(
+        chain, turn_ctx, adapter=None, pending=goal.text, pending_event=goal,
+        response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
+    assert chain._run_agent.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened_by", ["person", "check-in", "report"])
+@pytest.mark.parametrize("joined, quiet", [(None, True), (-5, True), (5, False)])
+async def test_a_message_steered_into_the_running_turn_after_the_quiet_ends_it(hermes_home, opened_by, joined, quiet):
+    """The turn began before quiet_reports(); a message that joined it afterwards is a newer event."""
+    from gateway.run_turn import GatewayTurnMixin
+    from hermes_cli.goals import manager as goals
+
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id, report_minutes=60)
+    await asyncio.to_thread(lambda: goals.GoalManager(entry.session_id).quiet_reports())
+    opener = _event({
+        "person": "what is out?", "report": goals.GOAL_REPORT_PROMPT_TEMPLATE.format(goal="land the queue"),
+        "check-in": goals.GOAL_CHECKIN_PROMPT_TEMPLATE.format(n=1, max=3, idle_min=31, goal="land the queue"),
+    }[opened_by], internal=opened_by != "person", src=src)
+    now = time.time()
+    opener._goal_event_started_at, opener._notification_reply_muted = now - 30, True
+    result = {"final_response": "ok", "messages": [], **({"input_joined_at": now + joined} if joined else {})}
+    await GatewayTurnMixin()._hmwa_deliver_turn_response(opener, src, None, "k", 1, result, [], "ok", "", False)
+    await _turn(runner, adapter, entry, src, _ran(opener))
+    assert (await asyncio.to_thread(goals.load_goal, entry.session_id)).report_quiet is quiet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", [None, "[Continuing toward your standing goal]\nGoal: x", "a person's follow-up"])
+async def test_the_gateway_turn_result_keeps_when_a_message_joined(monkeypatch, tmp_path, queued):
+    """From the agent's result through the runner's projection and a turn drained behind it."""
+    import gateway.run as gateway_run
+    import sys
+    import types
+
+    from gateway.run import GatewayRunner
+    from tests.gateway.test_queued_final_ledger import _telegram_adapter
+
+    calls = []
+
+    class Agent:
+        def __init__(self, **_kw):
+            self.tools = []
+
+        def run_conversation(self, message, **_kw):
+            calls.append(message)
+            joined = {"input_joined_at": 123.0} if len(calls) == 1 else {}
+            return {"final_response": f"done-{len(calls)}", "messages": [], "api_calls": 1, **joined}
+
+    fake = types.ModuleType("run_agent")
+    fake.AIAgent = Agent
+    monkeypatch.setitem(sys.modules, "run_agent", fake)
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    adapter = _telegram_adapter()
+    runner._delivery_adapter_for = lambda _source: adapter
+    runner._goal_still_active_for_session = lambda *_: True
+    src = SessionSource(platform=Platform.TELEGRAM, user_id="u1", chat_id="c1", user_name="t", chat_type="dm")
+    key = build_session_key(src)
+    if queued:
+        adapter._pending_messages[key] = runner._synthetic_prompt_event(src, queued, internal=queued.startswith("["))
+    result = await runner._run_agent(message="first", context_prompt="", history=[], source=src,
+                                     session_id="s", session_key=key)
+    assert len(calls) == (2 if queued else 1)
+    assert result["input_joined_at"] == 123.0

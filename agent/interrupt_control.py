@@ -6,6 +6,7 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import contextlib
 import logging
 import threading
+import time
 from typing import Any, Literal, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
@@ -42,6 +43,28 @@ def late_result_nudge():
         yield
     finally:
         _CLOSED_STEER_BYPASS.on = prev
+
+
+def _note_input_joined(agent) -> None:
+    """A message joined the running turn: the turn no longer ran untouched, and the /goal hook reads WHEN
+    (``goals.quiet_reports`` ends for an event that arrived after it, whenever the turn began)."""
+    agent._turn_user_intervened = True
+    agent._turn_input_joined_at = time.time()
+
+
+def reset_intervention(agent) -> None:
+    """Turn start. A steer accepted before the loop started is still buffered: it joined this turn."""
+    agent._turn_user_intervened = False
+    if not getattr(agent, "_pending_steer", None):
+        agent._turn_input_joined_at = 0.0
+
+
+def export_intervention(agent, result) -> None:
+    """Turn end: whether the user stepped in, and when the newest message joined (absent: none did)."""
+    if isinstance(result, dict):
+        result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
+        if joined_at := getattr(agent, "_turn_input_joined_at", 0.0):
+            result["input_joined_at"] = joined_at
 
 
 def _interrupt_reason(agent) -> Optional[str]:
@@ -510,6 +533,7 @@ class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
 
     _tool_interrupt_reason: Optional[str]  # cleared by _reset_interrupt_flags; declared for the type checker
+    _turn_user_intervened: bool  # set per turn by reset_intervention / _note_input_joined
 
     def interrupt(
         self, message: Optional[str] = None, *, hard_cancel: bool = False,
@@ -737,7 +761,7 @@ class InterruptControlMixin:
                 return False  # the turn has returned; the surface queues it as the next turn
             _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice)])
         # The turn no longer ran on its own (first-task-done detection reads this off the result).
-        self._turn_user_intervened = True
+        _note_input_joined(self)
         return True
 
     def redirect(self, text: str, *, ticket=None, voice: Optional[str] = None) -> bool:
@@ -761,7 +785,7 @@ class InterruptControlMixin:
             try:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
-                    self._turn_user_intervened = True
+                    _note_input_joined(self)
                     return True
             except Exception as exc:
                 from agent.transports.codex_app_server import CodexAppServerTransportError
@@ -771,7 +795,7 @@ class InterruptControlMixin:
                     # Request was dispatched to Codex and its acknowledgement timed out or the
                     # transport closed after write: delivery is ambiguous, so keep conservative
                     # evidence and never fall back to replay.
-                    self._turn_user_intervened = True
+                    _note_input_joined(self)
                     logger.debug("Codex app-server turn/steer outcome ambiguous; keeping ticket unconfirmed", exc_info=True)
                     return True
                 logger.debug("Codex app-server turn/steer failed", exc_info=True)
@@ -815,7 +839,7 @@ class InterruptControlMixin:
                     _steer_fates(self)[ticket] = False
             self._interrupt_requested = True
             self._interrupt_message = None
-            self._turn_user_intervened = True
+            _note_input_joined(self)
 
         # Interrupt only the model request — no fan-out to tool workers / child agents as interrupt() does.
         _execution_thread_id = getattr(self, "_execution_thread_id", None)

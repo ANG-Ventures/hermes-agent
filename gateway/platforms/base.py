@@ -2053,11 +2053,11 @@ class EphemeralReply(str):
 
 
 def _note_absorbed_person_input(existing: MessageEvent, event: MessageEvent) -> None:
-    """An internal head that absorbs a person's message now carries that message: it counts as a
-    person item for the drain's person-first selection, and the overflow eviction skips it
-    (queue_mgmt.is_person_item, t_1eb0a176, R5). An incoming wake that already carries one (a boot
-    replay rebuilds the flag) passes it on (read 3 P3-1)."""
-    if getattr(existing, "internal", False) and (
+    """An internal head (or a /goal resume continuation, the loop's text too) that absorbs a person's message
+    now carries it: a person item for the drain's selection, skipped by the overflow eviction (queue_mgmt.is_person_item,
+    t_1eb0a176, R5). An incoming wake that carries one (a boot replay rebuilds the flag) passes it on (read 3 P3-1)."""
+    from hermes_cli.goals import is_goal_synthetic_event
+    if (getattr(existing, "internal", False) or is_goal_synthetic_event(existing)) and (
             not getattr(event, "internal", False) or getattr(event, "_absorbed_person_input", False) is True):
         existing._absorbed_person_input = True
 
