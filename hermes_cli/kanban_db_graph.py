@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from typing import Any, Optional
-from hermes_cli import kanban_db as _kb  # noqa: E402  (head: decorators need it)
+from hermes_cli import kanban_db as _kb
 
 
 def inherit_creator_origin(
