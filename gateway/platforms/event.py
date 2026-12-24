@@ -350,7 +350,7 @@ class MessageEvent:
         self._said = None
         try:
             self._said = inbound_record.said(typed() if callable(typed) else typed, own_media, forwarded=forwarded)
-        except Exception as exc:  # the type alone: the error's own text can quote the message
+        except Exception as exc:  # health: allow BLE001 -- any recording failure must let the message through; no traceback, it can quote the text
             logger.warning("sender's words not recorded for message %s: %s", self.message_id, type(exc).__name__)
 
     def accept_interrupt(self) -> None:
