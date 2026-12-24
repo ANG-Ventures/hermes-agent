@@ -7,6 +7,10 @@
         "description": "The question(s). Each: question text (options excluded), optional choices (recommended first; omit for free-text), optional multi_select. Responses come back in question order with the question text echoed.",
         "items": {
           "properties": {
+            "blocking": {
+              "description": "Optional. true if work is stopped until the user answers: he may be texted, then called, while he is away.",
+              "type": "boolean"
+            },
             "choices": {
               "items": {
                 "type": "string"

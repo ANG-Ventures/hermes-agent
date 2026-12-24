@@ -1,0 +1,477 @@
+"""Reach the owner about a blocking question he has not seen: a text after 15 silent minutes, a call after 30.
+
+Silence is decided on inbound events as they arrive, never from the chat stores: merging, queueing and threading
+all happen later and lose what he sent. Any event from the owner on any gateway cancels every open question for good.
+
+Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
+Telegram's ``process_update``, Matrix's raw /sync answer, the HTTP and WebSocket listener for desktop, web and CLI, one
+middleware for the API server. An adapter with no such place keeps ``intake_healthy`` False and its gateway is "unknown".
+
+Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
+when it last ran, since when it has listened without a gap, and the owner's last event there. A text or call
+needs every live gateway on this host to have handled its events up to the due time. A gateway that restarted,
+reconnected or does not report since the question was asked means "unknown", and unknown means no text, no call.
+
+Questions live in memory only, so a restart forgets them. Off switch: ``<root>/state/owner-reach/OFF``.
+Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty (read at gateway start).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+from utils import atomic_json_write
+
+logger = logging.getLogger(__name__)
+
+TEXT_AFTER_S = 15 * 60
+CALL_AFTER_TEXT_S = 15 * 60
+TICK_S = 15
+BEAT_STALE_S = 120  # also the slack for gateway_state.json, which is re-stamped every 60 s
+RETRY_S = 60  # another session texted him inside the door's 10-minute gap
+HOLD_S = 15 * 60  # how long such a text may wait before it is dropped
+TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered text
+MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
+DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
+NAMES_NOBODY = frozenset({"api_server", "webhook"})  # their requests carry no person to match with owner_ids
+# Requests a client or worker sends with nobody at the keyboard. Anything not listed here counts as him.
+_AUTOMATIC = frozenset({
+    "a2a.forward", "bot_delivery.list", "bot_relay.cancel", "bot_relay.deliver", "bot_relay.outbox.drain",
+    "bot_relay.reply", "bot_relay.roster.sync", "bot_relay.settle", "client.capabilities", "client.hello",
+    "commands.catalog", "config.get", "cron.cancel", "cron.recover", "cron.status", "cron.submit",
+    "delegation.status", "display.status", "gateway.ping", "kanban.run", "pet.gallery", "pet.info", "pet.info.meta",
+    "pet.thumb", "ping", "profiles.list", "prompt.receipt", "runtime.describe", "session.active_list",
+    "session.detach", "session.events.since", "session.info", "session.list", "setup.status",
+    "shared_metrics.desktop_connections", "shared_metrics.desktop_daily", "shared_metrics.status", "subagent.list",
+    "subagent.tail", "system.battery", "wake.feed", "worker.adopt", "worker.persist", "worker.register"})
+_AUTOMATIC_PATHS = frozenset({"/api/auth/ws-ticket", "/api/webapp/socket-ticket", "/api/pool/claim"})
+_QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events"})  # /api/ws reports per request, in tui_gateway/ws.py
+_REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
+_NOT_NOW = 3  # another session texted him just now, or is texting him
+
+
+@dataclass
+class _Question:
+    key: str
+    text: str
+    where: str
+    link: str
+    since: float  # an owner event at or after this cancels
+    due: float
+    texted: bool = False
+    busy: bool = False
+    hold_until: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.hold_until = self.due + HOLD_S
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.replace('"', "'").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _rows(path: Path) -> list[dict]:
+    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. Unreadable or torn raises."""
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return []
+    return [json.loads(line) for line in raw.split("\n") if line.strip()]
+
+
+class OwnerReach:
+    def __init__(self, root: Path, home: Path, owner_ids: dict[str, frozenset[str]], *,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.root, self.owner_ids, self.clock = root, owner_ids, clock
+        self.profile = "default" if home == root else home.name
+        self.dir = root / "state" / "owner-reach"
+        self.ledger = self.dir / "ledger.jsonl"
+        self.questions: dict[str, _Question] = {}
+        self.listening_since: Optional[float] = None
+        self.deaf = "just started"  # why it last was not listening
+        self.last_event: Optional[dict] = None
+        self._ticked = 0.0
+        self._heard_until = 0.0
+        self._beat_lock = threading.Lock()
+        self._beat_written = 0.0
+        self._event_beat = 0.0
+        self._tasks: set[asyncio.Task] = set()
+
+    # ── what happened ───────────────────────────────────────────────────────────────────────────
+
+    def is_owner(self, platform: str, user_id: Any) -> bool:
+        return str(user_id) in self.owner_ids.get(platform, ())
+
+    def saw(self, platform: str, kind: str, idle: float = 0.0) -> None:
+        """The owner did something, ``idle`` seconds ago."""
+        now = self.clock()
+        at = now - idle
+        if self.last_event is None or at >= self.last_event["at"]:
+            self.last_event = {"at": at, "platform": platform, "kind": kind}
+        cancelled = [q for q in self.questions.values() if q.since <= at]
+        for q in cancelled:
+            del self.questions[q.key]
+        if cancelled or now - self._event_beat >= 1:  # a terminal sends one event per key; the next tick writes the rest
+            self._event_beat = now
+            self._spawn(self._record_event(cancelled, f"owner event: {platform} {kind} on {self.profile}"))
+
+    def gap(self, why: str) -> None:
+        """Events of his may have been lost, or came without a name, up to now."""
+        self.listening_since, self.deaf = None, why
+
+    async def arm(self, key: str, text: str, source: Any, *, since: float, message_id: Optional[str]) -> None:
+        platform = source.platform.value
+        if not self.is_owner(platform, source.user_id):
+            await self._log("not_armed", key, why="the turn does not answer the owner")
+            return
+        if self.last_event and self.last_event["at"] >= since:
+            await self._log("cancelled", key, why="owner event before the question was posted")
+            return
+        name = source.chat_name or source.chat_id
+        where, link = f"Chat {name} on {platform.title()}", ""
+        if platform == "discord" and source.guild_id and message_id:
+            where = f"Discord, {name}"
+            chat = source.thread_id or source.prospective_thread_id or source.chat_id
+            link = f"https://discord.com/channels/{source.guild_id}/{chat}/{message_id}"
+        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S)
+        await self._log("asked", key, where=where, link=link)
+
+    def withdraw(self, key: str) -> None:
+        """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
+        if self.questions.pop(key, None) is not None:
+            self._append("cancelled", key, why="the question was closed")
+
+    # ── deciding ────────────────────────────────────────────────────────────────────────────────
+
+    async def tick(self, deaf: str) -> None:
+        """``deaf``: why this gateway may be missing events right now, or ``""``."""
+        if deaf:
+            self.gap(deaf)
+        elif self.listening_since is None:
+            self.listening_since = self.clock()
+        # After a stall this tick can run before the message that waited with it. By the next tick the loop
+        # has read everything that had arrived at this one.
+        self._heard_until, self._ticked = self._ticked, self.clock()
+        await self._beat()
+        for q in list(self.questions.values()):
+            if q.busy:
+                continue
+            why, heard_until = await asyncio.to_thread(self._survey, q)
+            if why:
+                await self._drop(q, why)
+            elif heard_until >= q.due and self._open(q):
+                q.busy = True
+                self._spawn(self._reach(q, "call" if q.texted else "text"))
+
+    def _open(self, q: _Question) -> bool:
+        return self.questions.get(q.key) is q
+
+    def _survey(self, q: _Question) -> tuple[str, float]:
+        """``(why this question must be dropped or "", up to when every gateway has handled its events)``."""
+        try:
+            why = "off switch" if os.path.lexists(self.dir / "OFF") else self._hand_contact(q)
+            beats = [self._gateway_beat(home, q) for home in (self.root, *sorted((self.root / "profiles").glob("*")))]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("owner reach: state not readable, question dropped", exc_info=True)
+            return f"unknown: {type(exc).__name__}", 0.0
+        why = why or next((b for b in beats if isinstance(b, str)), "")
+        ats = [b for b in beats if isinstance(b, float)]
+        return (why or ("" if ats else "unknown: no gateway reports")), min(ats, default=0.0)
+
+    def _gateway_beat(self, home: Path, q: _Question) -> float | str | None:
+        """Up to when the gateway has handled its events, a reason to drop ``q``, or None when it was down all along."""
+        from gateway.status import normalize_updated_at, read_runtime_status, runtime_status_pid_is_live
+        name = "default" if home == self.root else home.name
+        own = name == self.profile
+        path = home / "gateway_state.json"
+        state = read_runtime_status(path)
+        if not own:
+            if state is None:
+                return f"unknown: {name} has an unreadable state file" if path.exists() else None
+            if not runtime_status_pid_is_live(state):
+                stamp = normalize_updated_at(state.get("updated_at"))
+                down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.since - BEAT_STALE_S
+                return None if down_before else f"unknown: {name} stopped after the question"
+        beat = json.loads(self._beat_path(name).read_text(encoding="utf-8-sig"))
+        if beat["pid"] != (state["pid"] if state and not own else os.getpid()) or beat["at"] < self.clock() - BEAT_STALE_S:
+            return f"unknown: {name} does not report"
+        event = beat["owner"]
+        if event and event["at"] >= q.since:
+            return f"owner event: {event['platform']} {event['kind']} on {name}"
+        if beat["listening_since"] is None or beat["listening_since"] > q.since:
+            return f"unknown: {name} was not listening the whole time ({beat['deaf']})"
+        return float(beat["heard_until"])
+
+    def _hand_contact(self, q: _Question) -> str:
+        """Somebody texted or called him by hand since the question: never add to that."""
+        contacts = [r for r in _rows(self.root / "state" / "ace-attention" / "ledger.jsonl") if r["ts"] >= q.since]
+        ours = {row["send"] for row in _rows(self.ledger) if "send" in row}
+        for row in contacts:
+            if row.get("send_id") not in ours:
+                return f"hand {row.get('kind')} since the question"
+        return ""
+
+    def _reserve(self, kind: str, q: _Question, text: str, send: str) -> str:
+        """Write the send down first, under today's text cap across gateways. Returns why not, or ``""``."""
+        from pm.filesystem import lock_fd
+        fd = os.open(self.dir / "lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if not lock_fd(fd, wait=True, timeout=5):
+                return "unknown: ledger lock busy"
+            today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
+            events = [r["event"] for r in _rows(self.ledger) if r["local"].startswith(today)]
+            if kind == "text" and events.count("would_text") - events.count("text_refused") >= TEXTS_A_DAY:
+                return f"cap of {TEXTS_A_DAY} texts a day"
+            self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send)
+            return ""
+        finally:
+            os.close(fd)
+
+    # ── acting ──────────────────────────────────────────────────────────────────────────────────
+
+    async def _reach(self, q: _Question, kind: str) -> None:
+        try:
+            text, send = _one_line(q.text, MAX_CHARS[kind]), uuid.uuid4().hex
+            why = await asyncio.to_thread(self._reserve, kind, q, text, send)
+            if why:
+                await self._drop(q, why)
+                return
+            why, _ = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
+            if why or not self._open(q):
+                await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
+                await self._drop(q, why)
+                return
+            rc, out = await self._door(kind, q, text, send)
+            result = next((line for line in reversed(out.splitlines()) if line.startswith("RESULT:")), "")
+            await self._log(f"{kind}_refused" if rc in _REFUSED else f"{kind}ed", q.key, rc=rc, result=result)
+            if kind == "call":
+                self.questions.pop(q.key, None)
+            elif self._open(q):
+                await self._after_text(q, rc, result)
+        except Exception:
+            logger.exception("owner reach: %s failed", kind)
+            await self._drop(q, f"unknown: the {kind} failed")
+        finally:
+            q.busy = False
+
+    async def _after_text(self, q: _Question, rc: int, result: str) -> None:
+        if rc == 0 and result.startswith("RESULT: DELIVERED") and "received=true" in result:
+            q.texted, q.due = True, self.clock() + CALL_AFTER_TEXT_S
+        elif rc == _NOT_NOW and self.clock() + RETRY_S <= q.hold_until:
+            q.due = self.clock() + RETRY_S
+        else:
+            await self._drop(q, "the text was not proven delivered")
+
+    async def _door(self, kind: str, q: _Question, text: str, send: str) -> tuple[int, str]:
+        from terminal_backends.local import build_subprocess_env
+        script = self.root / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
+        argv = [str(script), kind, "--question", text]
+        argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
+        argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            # The door copies the id into its ledger row, and refuses instead of queueing behind another sender.
+            env=build_subprocess_env(scrub_secrets=False, inherit_profile_home=False, extra={"ATTENTION_SEND_ID": send}))
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=DOOR_TIMEOUT_S[kind])
+        except TimeoutError:
+            proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=10)
+            raise
+        return proc.returncode or 0, out.decode("utf-8", "replace")
+
+    # ── records ─────────────────────────────────────────────────────────────────────────────────
+
+    def _beat_path(self, name: str) -> Path:
+        return self.dir / "gateways" / f"{name}.json"
+
+    async def _beat(self) -> None:
+        beat = {"pid": os.getpid(), "at": self.clock(), "heard_until": self._heard_until,
+                "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event}
+        await asyncio.to_thread(self._write_beat, beat)
+
+    def _write_beat(self, beat: dict) -> None:
+        with self._beat_lock:
+            if beat["at"] < self._beat_written:
+                return  # a newer beat, which carries this one's event, is already on disk
+            path = self._beat_path(self.profile)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json_write(path, beat, mode=0o600)
+            self._beat_written = beat["at"]
+
+    async def _record_event(self, cancelled: list[_Question], why: str) -> None:
+        await self._beat()
+        for q in cancelled:
+            await self._log("cancelled", q.key, why=why)
+
+    async def _drop(self, q: _Question, why: str) -> None:
+        if self._open(q):
+            del self.questions[q.key]
+            await self._log("cancelled", q.key, why=why, stage="call" if q.texted else "text")
+
+    async def _log(self, event: str, key: str, **fields: Any) -> None:
+        await asyncio.to_thread(self._append, event, key, **fields)
+
+    def _append(self, event: str, key: str, **fields: Any) -> None:
+        now = self.clock()
+        row = {"at": now, "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "event": event,
+               "id": key, "gateway": self.profile, **fields}
+        self.dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(row, ensure_ascii=False) + "\n").encode())
+        finally:
+            os.close(fd)
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._done)
+
+    def _done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("owner reach task failed", exc_info=task.exception())
+
+
+# ── the gateway's side ──────────────────────────────────────────────────────────────────────────
+
+_active: Optional[OwnerReach] = None
+
+
+def saw(adapter: Any, user_id: Any, kind: str) -> None:
+    """A person did something on ``adapter``'s platform. Never raises into the platform handler."""
+    try:
+        if _active is not None and _active.is_owner(adapter.platform.value, user_id):
+            _active.saw(adapter.platform.value, kind)
+    except Exception:
+        logger.exception("owner reach: event not recorded")
+
+
+def saw_somebody(platform: str, kind: str, idle: float = 0.0) -> None:
+    """Input that carries no person to match (desktop, web, CLI, API server), so it may be him. Never raises."""
+    try:
+        if _active is not None:
+            _active.saw(platform, kind, idle)
+    except Exception:
+        logger.exception("owner reach: event not recorded")
+
+
+def saw_request(request: Any) -> None:
+    """One frame from a desktop, web or CLI client, or from a worker, on the session socket."""
+    method = request.get("method") if isinstance(request, dict) else None
+    params = request.get("params") if isinstance(request, dict) else None
+    params = params if isinstance(params, dict) else {}
+    if method == "client.activity":
+        idle = params.get("idle_seconds")
+        if isinstance(idle, (int, float)) and idle >= 0 and params.get("away") is not True:
+            saw_somebody("local", "at the computer", idle)
+        return
+    if method in _AUTOMATIC or (method == "prompt.submit" and params.get("finite")):  # finite: `chat -q`, run by scripts
+        return
+    if isinstance(method, str) and method.endswith(".manage") and params.get("action") == "list":
+        return
+    saw_somebody("local", str(method or "answer"))
+
+
+def watch_listener(scope: Any, receive: Any) -> Any:
+    """Everything else on the gateway's HTTP listener: a request that changes something, a key typed into a terminal."""
+    path = scope.get("path", "")
+    if scope["type"] == "http" and scope.get("method") not in ("GET", "HEAD", "OPTIONS") and path not in _AUTOMATIC_PATHS:
+        saw_somebody("local", f"{scope.get('method')} {path}")
+    if scope["type"] != "websocket" or path in _QUIET_SOCKETS:
+        return receive
+
+    async def watched() -> Any:
+        message = await receive()
+        if message["type"] == "websocket.receive":
+            saw_somebody("local", path)
+        return message
+    return watched
+
+
+def gap(why: str) -> None:
+    if _active is not None:
+        _active.gap(why)
+
+
+def owner_ids(platform: str) -> frozenset[str]:
+    return _active.owner_ids.get(platform, frozenset()) if _active is not None else frozenset()
+
+
+class Asked:
+    """The blocking questions of one message, from the moment the agent asked them."""
+
+    def __init__(self, questions: list[dict]) -> None:
+        self.questions = [q["question"] for q in questions if q.get("blocking")]
+        self.key, self.since = uuid.uuid4().hex, time.time()
+
+    async def posted(self, source: Any, result: Any, *, exact: bool = True) -> None:
+        """The message is in the chat: start the timer. ``exact``: ``result`` names the message with the question."""
+        if _active is None or not self.questions or not result.success:
+            return
+        more = f" (and {len(self.questions) - 1} more)" if len(self.questions) > 1 else ""
+        try:
+            await _active.arm(self.key, self.questions[0] + more, source, since=self.since,
+                              message_id=result.message_id if exact and not result.continuation_message_ids else None)
+        except Exception:
+            logger.exception("owner reach: question not timed")
+        if not self.questions:  # closed meanwhile, on the agent thread
+            self.closed()
+
+    def closed(self) -> None:
+        """The question is no longer open: answered, cancelled or timed out."""
+        self.questions = []
+        if _active is not None:
+            _active.withdraw(self.key)
+
+
+def configured_owner_ids() -> dict[str, frozenset[str]]:
+    """``gateway.owner_reach.owner_ids``: platform -> one id or a list of ids."""
+    from hermes_cli.config import read_host_root_config
+    ids = ((read_host_root_config().get("gateway") or {}).get("owner_reach") or {}).get("owner_ids") or {}
+    return {str(p): frozenset(map(str, v if isinstance(v, list) else [v])) for p, v in ids.items() if v}
+
+
+def _deaf(runner: Any, ids: dict[str, frozenset[str]]) -> str:
+    """Why this gateway may be missing something the owner does, or ``""``."""
+    states = [runner._primary_platform_states()]
+    states += [runner._secondary_platform_states(name) for name in runner._profile_adapters.keys() | runner._profile_failed_platforms.keys()]
+    for name, state in (item for s in states for item in s.items()):
+        if state in ("retrying", "unavailable"):
+            return f"{name} is {state}"
+    for adapters in (runner.adapters, *runner._profile_adapters.values()):
+        for platform, adapter in adapters.items():
+            if platform.value not in ids and platform.value not in NAMES_NOBODY:
+                return f"no owner id for {platform.value}"
+            if not adapter.intake_healthy:
+                return f"{platform.value} intake not certain"
+    return ""
+
+
+async def watch(runner: Any) -> None:
+    """Supervised gateway task. A respawn starts empty, like a restart."""
+    global _active
+    from hermes_constants import get_default_hermes_root, get_process_hermes_home
+    ids = await asyncio.to_thread(configured_owner_ids)
+    if not ids:
+        return
+    reach = _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids)
+    logger.info("owner reach: on (off switch: %s)", reach.dir / "OFF")
+    while runner._running:
+        await reach.tick(_deaf(runner, ids))
+        await asyncio.sleep(TICK_S)

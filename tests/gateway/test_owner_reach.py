@@ -1,0 +1,636 @@
+"""Owner reach: a blocking question met by silence on every gateway earns one text, then one call.
+
+Real ``OwnerReach`` objects over one temp root (two of them = two gateway processes), a fake clock, and a
+stand-in for the door script. Nothing here can reach a phone.
+"""
+
+import asyncio
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from gateway import owner_reach
+from gateway.config import Platform, PlatformConfig
+from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S, OwnerReach
+from gateway.platforms.base import SendResult, merge_pending_message_event
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.session import SessionSource
+
+OWNER = "42"
+IDS = {"discord": frozenset({OWNER}), "telegram": frozenset({OWNER})}
+DELIVERED = (0, "RESULT: DELIVERED text at 10:00:00 (sender=google_voice, received=true)")
+SOURCE = SessionSource(platform=Platform.DISCORD, chat_id="7", chat_name="G / #ops", user_id=OWNER, guild_id="9")
+
+
+class Clock:
+    now = 1_800_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+class Fleet:
+    """Gateways of one host. ``sent`` lists what went through the door."""
+
+    def __init__(self, root):
+        self.root, self.clock, self.sent = root, Clock(), []
+        self.stamps = True  # the door copies the send id into its ledger row
+        self.reply = {"text": DELIVERED, "call": (6, "RESULT: NOT-ANSWERED")}
+        self.gateways = {}
+
+    def start(self, name="default"):
+        home = self.root if name == "default" else self.root / "profiles" / name
+        home.mkdir(parents=True, exist_ok=True)
+
+        reach = OwnerReach(self.root, home, IDS, clock=self.clock)
+
+        async def door(kind, q, text, send):
+            self.sent.append((kind, text, q.link))
+            if self.reply[kind][0] not in (2, 3):
+                self.door_row(kind, text, **({"send_id": send} if self.stamps else {}))
+            return self.reply[kind]
+
+        reach._door = door
+        self.gateways[name] = reach
+        return reach
+
+    def door_row(self, kind, question, **extra):
+        path = self.root / "state/ace-attention/ledger.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as fh:
+            fh.write(json.dumps({"kind": kind, "ts": self.clock.now, "question": question, **extra}) + "\n")
+
+    async def settle(self):
+        while tasks := [t for g in self.gateways.values() for t in g._tasks]:
+            await asyncio.gather(*tasks)
+
+    async def run(self, seconds, *, skip=()):
+        end = self.clock.now + seconds
+        while self.clock.now < end:
+            self.clock.now += TICK_S
+            for name, gateway in self.gateways.items():
+                if name not in skip:
+                    await gateway.tick("")
+            await self.settle()
+
+    async def ask(self, name="default", text="Ship it?", key="k1"):
+        await self.gateways[name].arm(key, text, SOURCE, since=self.clock.now, message_id="55")
+
+    def ledger(self):
+        return [json.loads(line) for line in (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()]
+
+    def why(self):
+        return [r["why"] for r in self.ledger() if r["event"] == "cancelled"]
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    fleet = Fleet(tmp_path)
+    # Every test gateway lives in this process; the real one checks pid and start time.
+    monkeypatch.setattr("gateway.status.runtime_status_pid_is_live", lambda state: state.get("alive", True))
+    return fleet
+
+
+def _peer_state(fleet, name, **extra):
+    home = fleet.root / "profiles" / name
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "gateway_state.json").write_text(json.dumps(
+        {"pid": os.getpid(), "platforms": {"telegram": {}}, "updated_at": "2020-01-01T00:00:00+00:00", **extra}))
+
+
+async def _two_gateways(fleet):
+    fleet.start()
+    peer = fleet.start("aegis")
+    _peer_state(fleet, "aegis")
+    await fleet.run(60)
+    return peer
+
+
+@pytest.mark.asyncio
+async def test_silence_earns_one_text_then_one_call(fleet):
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S - TICK_S)
+    assert fleet.sent == []
+    await fleet.run(4 * TICK_S)
+    assert fleet.sent == [("text", "Ship it?", "https://discord.com/channels/9/7/55")]
+    await fleet.run(CALL_AFTER_TEXT_S - 5 * TICK_S)
+    assert len(fleet.sent) == 1
+    await fleet.run(3600)
+    assert [kind for kind, *_ in fleet.sent] == ["text", "call"]
+    assert [r["event"] for r in fleet.ledger()] == ["asked", "would_text", "texted", "would_call", "called"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [60, TEXT_AFTER_S + 60])
+async def test_an_owner_event_on_another_gateway_cancels_for_good(fleet, wait):
+    peer = await _two_gateways(fleet)
+    await fleet.ask()
+    await fleet.run(wait)
+    before = list(fleet.sent)
+    peer.saw("telegram", "message")
+    await fleet.run(2400)
+    assert fleet.sent == before and [k for k, *_ in before] == ["text"] * (wait > TEXT_AFTER_S)
+    assert fleet.why() == ["owner event: telegram message on aegis"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beats", [True, False])
+async def test_a_live_gateway_without_a_chat_platform_counts_too(fleet, beats):
+    """Desktop, web and CLI input reaches such a gateway. Without a beat from it, whether he typed there is unknown."""
+    fleet.start()
+    _peer_state(fleet, "daedalus", platforms={})
+    if beats:
+        peer = fleet.start("daedalus")
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(60)
+    if beats:
+        assert fleet.why() == []
+        peer.saw("local", "message")
+    await fleet.run(3600)
+    assert fleet.sent == []
+    assert fleet.why()[0].startswith("owner event: local message on daedalus" if beats else "unknown: ")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_merged_into_a_queued_message_cancels(fleet, monkeypatch):
+    """The merge keeps the EARLIER message's time; the event was seen before the merge."""
+    from tests.gateway.test_ask_callback_nonblocking import _Adapter
+
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    adapter = _Adapter(PlatformConfig(enabled=True), Platform.TELEGRAM)
+    queue = {"s": MessageEvent(text="earlier", message_type=MessageType.TEXT, source=SOURCE)}
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(60)
+    adapter.note_inbound(OWNER, "message")
+    merge_pending_message_event(
+        queue, "s", MessageEvent(text="yes", message_type=MessageType.TEXT, source=SOURCE), merge_text=True)
+    assert "yes" in queue["s"].text
+    await fleet.run(2400)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+async def test_somebody_else_does_not_cancel(fleet, monkeypatch):
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    await fleet.run(60)
+    await fleet.ask()
+    owner_reach.saw(SOURCE, "43", "message")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert len(fleet.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_restart_sends_nothing(fleet):
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S - 60)
+    fleet.start()  # a new process: same files, empty memory
+    await fleet.run(2400)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    (5, "RESULT: SENT-UNPROVEN text"), (6, "RESULT: FAILED"),
+    (0, "RESULT: DELIVERED text at 1 (sender=google_voice, received=false)"),
+    (0, "RESULT: DELIVERED text at 1 (sender=google_voice, received=unknown)"), (0, ""),
+])
+async def test_an_undelivered_text_places_no_call(fleet, reply):
+    fleet.reply["text"] = reply
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(2400)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after,sent", [(60, []), (TEXT_AFTER_S + 60, ["text"])])
+async def test_the_off_file_stops_text_and_call(fleet, after, sent):
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(after)
+    (fleet.root / "state/owner-reach/OFF").touch()
+    await fleet.run(2400)
+    assert [kind for kind, *_ in fleet.sent] == sent
+    assert fleet.why() == ["off switch"]
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_restarted_or_went_quiet_means_no_text(fleet):
+    peer = await _two_gateways(fleet)
+    await fleet.ask(key="gap")
+    await fleet.run(60)
+    peer.gap("new Discord session")
+    await fleet.run(60)
+    assert "aegis was not listening the whole time" in fleet.why()[0]
+    await fleet.ask(key="quiet")
+    await fleet.run(300, skip={"aegis"})
+    assert "aegis does not report" in fleet.why()[1]
+    await fleet.run(3600)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_waited_out_a_stall_is_read_before_deciding(fleet):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(60)
+    fleet.clock.now += TEXT_AFTER_S  # the loop froze; his message is queued behind the first tick
+    await reach.tick("")
+    await fleet.settle()
+    assert fleet.sent == []
+    reach.saw("discord", "message")
+    assert reach.questions == {}  # at arrival, not at the next tick
+    await fleet.run(3600)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_never_reported_means_no_text(fleet):
+    fleet.start()
+    _peer_state(fleet, "old-code")
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(3600)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_was_down_all_along_does_not_block(fleet):
+    fleet.start()
+    _peer_state(fleet, "retired", alive=False)
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert len(fleet.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_hand_text_or_call_since_the_question_stops_ours(fleet):
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    fleet.door_row("text", "Something else?")
+    await fleet.run(3600)
+    assert fleet.sent == []
+    assert fleet.why() == ["hand text since the question"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stamps", [True, False])
+async def test_a_hand_call_in_our_own_words_or_an_unstamped_text_stops_our_call(fleet, stamps):
+    fleet.stamps = stamps
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 60)
+    if stamps:
+        fleet.door_row("call", "Ship it?")
+    await fleet.run(3600)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+    assert fleet.why() == [f"hand {'call' if stamps else 'text'} since the question"]
+
+
+@pytest.mark.asyncio
+async def test_the_daily_text_cap_holds_across_restarts_and_calls_have_none(fleet):
+    fleet.clock.now -= fleet.clock.now % 86400  # the whole run fits in one day (tests run in UTC)
+    for i in range(9):
+        fleet.start()
+        await fleet.run(60)
+        await fleet.ask(text=f"Q{i}?", key=str(i))
+        await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
+    kinds = [kind for kind, *_ in fleet.sent]
+    assert (kinds.count("text"), kinds.count("call")) == (8, 8)
+
+
+@pytest.mark.asyncio
+async def test_a_text_the_door_refused_waits_and_is_not_counted(fleet):
+    fleet.reply["text"] = (3, "RESULT: REFUSED another text went to him 2 min ago")
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 60)
+    fleet.reply["text"] = DELIVERED
+    await fleet.run(3 * 60)
+    assert [r["event"] for r in fleet.ledger()][-1] == "texted"
+
+
+@pytest.mark.asyncio
+async def test_a_call_leaves_only_its_result_line(fleet):
+    fleet.reply["call"] = (0, "HE SAID: yes ship it\nRESULT: ANSWERED Echo call X")
+    fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
+    row = fleet.ledger()[-1]
+    assert (row["event"], row["rc"], row["result"]) == ("called", 0, "RESULT: ANSWERED Echo call X")
+    assert "yes ship it" not in json.dumps(fleet.ledger())
+
+
+@pytest.mark.asyncio
+async def test_only_a_blocking_question_that_was_posted_is_timed(fleet, monkeypatch):
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    monkeypatch.setattr(owner_reach.time, "time", fleet.clock)
+    q = {"question": "Ship?", "blocking": True}
+    await owner_reach.Asked([{**q, "blocking": False}]).posted(SOURCE, SendResult(success=True, message_id="1"))
+    await owner_reach.Asked([q]).posted(SOURCE, SendResult(success=False))
+    answered = owner_reach.Asked([q])
+    answered.closed()
+    await answered.posted(SOURCE, SendResult(success=True, message_id="1"))
+    assert reach.questions == {}
+    early = owner_reach.Asked([q])
+    fleet.clock.now += 5
+    reach.saw("discord", "message")  # he wrote while the turn was still ending
+    await early.posted(SOURCE, SendResult(success=True, message_id="1"))
+    assert reach.questions == {}
+    fleet.clock.now += 5
+    asked = owner_reach.Asked([q])
+    fleet.clock.now += 5
+    await asked.posted(SOURCE, SendResult(success=True, message_id="1"))
+    assert len(reach.questions) == 1
+    asked.closed()
+    assert reach.questions == {}
+    await fleet.settle()
+
+
+@pytest.mark.asyncio
+async def test_the_door_gets_the_question_the_chat_and_the_link(fleet):
+    script = fleet.root / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("import sys, json; import os; print(json.dumps([*sys.argv[1:], os.environ['ATTENTION_SEND_ID']])); print('RESULT: X'); sys.exit(3)")
+    reach = fleet.start("aegis")
+    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55")
+    rc, out = await OwnerReach._door(reach, "text", q, "Ship it?", "s1")
+    assert rc == 3
+    assert json.loads(out.splitlines()[0]) == [
+        "text", "--question", "Ship it?", "--where", q.where, "--link", q.link, "--agent", "Aegis", "s1"]
+
+
+def test_the_gateway_starts_the_watcher():
+    from gateway.run import GatewayRunner
+    assert "_owner_reach_watcher" in GatewayRunner._POST_RECONNECT_WATCHERS
+    assert callable(GatewayRunner._owner_reach_watcher)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("healthy,kinds", [(True, ["text", "call"]), (False, [])])
+async def test_the_real_watcher_from_config_to_door(tmp_path, monkeypatch, healthy, kinds):
+    """Root config -> ``watch()`` -> posted question -> the door script, run as a real child process."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(f"gateway:\n  owner_reach:\n    owner_ids:\n      discord: '{OWNER}'\n")
+    script = tmp_path / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import sys, pathlib\n"
+        f"open({str(tmp_path / 'sent')!r}, 'a').write(sys.argv[1] + '\\n')\n"
+        "print('RESULT: DELIVERED text (received=true)' if sys.argv[1] == 'text' else 'RESULT: NOT-ANSWERED')\n")
+    for name, value in (("TICK_S", 0.02), ("TEXT_AFTER_S", 0.1), ("CALL_AFTER_TEXT_S", 0.1), ("_active", None)):
+        monkeypatch.setattr(owner_reach, name, value)
+    config = SimpleNamespace(platforms={Platform.DISCORD: PlatformConfig(enabled=True)})
+    runner = SimpleNamespace(
+        _running=True, config=config, adapters={Platform.DISCORD: SimpleNamespace(intake_healthy=healthy)},
+        _profile_adapters={}, _profile_failed_platforms={}, _primary_platform_states=lambda: {"discord": "connected"})
+    task = asyncio.create_task(owner_reach.watch(runner))
+    try:
+        async with asyncio.timeout(30):
+            while owner_reach._active is None or not owner_reach._active._ticked:
+                await asyncio.sleep(0)
+            asked = owner_reach.Asked([{"question": "Ship?", "blocking": True}])
+            await asked.posted(SOURCE, SendResult(success=True, message_id="55"))
+            while owner_reach._active.questions or owner_reach._active._tasks:
+                await asyncio.sleep(0)
+    finally:
+        runner._running = False
+        await task
+    sent = tmp_path / "sent"
+    assert (sent.read_text().split() if sent.exists() else []) == kinds
+
+
+@pytest.mark.asyncio
+async def test_an_off_file_made_while_the_slot_is_taken_stops_the_send(fleet, monkeypatch):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    reserve = reach._reserve
+
+    def slow(*args):
+        why = reserve(*args)
+        (reach.dir / "OFF").touch()
+        return why
+
+    monkeypatch.setattr(reach, "_reserve", slow)
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == []
+    assert fleet.why() == ["off switch"]
+
+
+@pytest.mark.asyncio
+async def test_a_room_name_with_a_line_separator_keeps_the_ledger_readable(fleet):
+    reach = fleet.start()
+    await fleet.run(60)
+    room = SessionSource(platform=Platform.DISCORD, chat_id="7", chat_name="ops\u2028room", user_id=OWNER, guild_id="9")
+    await reach.arm("k1", "Ship it?", room, since=fleet.clock.now, message_id="55")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert len(fleet.sent) == 1
+
+
+# ── is every way in watched? ────────────────────────────────────────────────────────────────────
+
+def _runner(adapters, states=None, profiles=None):
+    states = states or {p.value: "connected" for p in adapters}
+    return SimpleNamespace(
+        adapters=adapters, _profile_adapters=profiles or {}, _profile_failed_platforms={},
+        _primary_platform_states=lambda: states,
+        _secondary_platform_states=lambda name: {p.value: "connected" for p in profiles[name]})
+
+
+HEARS, DEAF = SimpleNamespace(intake_healthy=True), SimpleNamespace(intake_healthy=False)
+
+
+def test_only_a_gateway_whose_every_platform_reports_is_certain():
+    deaf = owner_reach._deaf
+    assert deaf(_runner({Platform.DISCORD: HEARS, Platform.API_SERVER: HEARS}), IDS) == ""
+    assert deaf(_runner({}), IDS) == ""  # desktop, web and CLI only
+    assert deaf(_runner({Platform.DISCORD: DEAF}), IDS) == "discord intake not certain"
+    assert deaf(_runner({Platform.MATRIX: HEARS}), IDS) == "no owner id for matrix"
+    assert deaf(_runner({Platform.RELAY: HEARS}), IDS) == "no owner id for relay"
+    assert deaf(_runner({}, {"telegram": "retrying"}), IDS) == "telegram is retrying"
+    assert deaf(_runner({}, {"telegram": "unavailable"}), IDS) == "telegram is unavailable"
+
+
+def test_a_bot_that_only_a_secondary_profile_runs_counts():
+    """The shared config enables Discord; the default profile has no token and skips it."""
+    skipped = {"discord": "not_configured"}
+    assert owner_reach._deaf(_runner({}, skipped, {"work": {Platform.DISCORD: HEARS}}), IDS) == ""
+    assert owner_reach._deaf(_runner({}, skipped, {"work": {Platform.DISCORD: DEAF}}), IDS) == "discord intake not certain"
+
+
+def test_an_adapter_reports_nothing_until_it_says_so():
+    from gateway.platforms.base_owner_intake import OwnerIntakeMixin
+    assert OwnerIntakeMixin().intake_healthy is False
+
+
+@pytest.fixture
+def seen(monkeypatch):
+    seen = []
+    monkeypatch.setattr(owner_reach, "_active", SimpleNamespace(
+        owner_ids=IDS, is_owner=lambda platform, user: str(user) in IDS.get(platform, ()),
+        saw=lambda platform, kind, idle=0.0: seen.append((platform, kind, idle)),
+        gap=lambda why: seen.append(("gap", why))))
+    return seen
+
+
+@pytest.mark.parametrize("request_,counts", [
+    ({"method": "prompt.submit", "params": {"text": "hi"}}, True),
+    ({"method": "prompt.submit", "params": {"text": "hi", "finite": True}}, False),
+    ({"method": "session.steer", "params": {}}, True), ({"method": "approval.respond"}, True),
+    ({"id": "srq-1", "result": {}}, True), ({"method": "a.method.added.later"}, True),
+    ({"method": "cron.manage", "params": {"action": "list"}}, False),
+    ({"method": "cron.manage", "params": {"action": "run"}}, True),
+    ({"method": "worker.persist"}, False), ({"method": "gateway.ping"}, False),
+    ({"method": "client.activity", "params": {"idle_seconds": 40, "away": True}}, False),
+])
+def test_a_local_request_counts_unless_a_machine_sends_it(seen, request_, counts):
+    owner_reach.saw_request(request_)
+    assert bool(seen) is counts
+
+
+def test_the_automatic_requests_exist():
+    from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS
+    assert owner_reach._AUTOMATIC - {"gateway.ping"} <= set(METHODS) | set(CANONICAL_METHODS)
+
+
+def test_a_client_that_reports_him_at_the_computer_counts_from_when_he_was(seen):
+    owner_reach.saw_request({"method": "client.activity", "params": {"idle_seconds": 40}})
+    assert seen == [("local", "at the computer", 40)]
+
+
+@pytest.mark.asyncio
+async def test_activity_from_before_the_question_does_not_cancel_it(fleet):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(30)
+    reach.saw("local", "at the computer", 45)
+    assert reach.questions
+    reach.saw("local", "at the computer", 5)
+    assert not reach.questions
+    await fleet.settle()
+
+
+@pytest.mark.asyncio
+async def test_the_listener_sees_changes_and_terminal_keys(seen):
+    async def receive():
+        return {"type": "websocket.receive", "text": "x"}
+
+    def http(method, path):
+        owner_reach.watch_listener({"type": "http", "method": method, "path": path}, receive)
+
+    http("GET", "/api/sessions")
+    http("POST", "/api/auth/ws-ticket")
+    assert seen == []
+    http("POST", "/api/sessions/1/chat")
+    await owner_reach.watch_listener({"type": "websocket", "path": "/api/pty"}, receive)()
+    assert [kind for _, kind, _ in seen] == ["POST /api/sessions/1/chat", "/api/pty"]
+    assert owner_reach.watch_listener({"type": "websocket", "path": "/api/ws"}, receive) is receive
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_listener_is_watched(seen):
+    from gateway.run_api import GatewayRuntimeAPI
+
+    async def app(scope, receive, send):
+        pass
+
+    runner = SimpleNamespace(_draining=False, session_runtime_descriptor=None)
+    await GatewayRuntimeAPI(app, runner, SimpleNamespace())({"type": "http", "method": "POST", "path": "/api/x"}, None, None)
+    assert seen == [("local", "POST /api/x", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_the_api_server_reports_a_request_before_checking_it(seen):
+    from gateway.platforms.api_server import owner_intake_middleware
+
+    async def refused(request):
+        raise PermissionError
+
+    for method in ("GET", "POST"):
+        with pytest.raises(PermissionError):
+            await owner_intake_middleware(SimpleNamespace(method=method), refused)
+    assert [kind for _, kind, _ in seen] == ["POST"]
+
+
+def test_matrix_reports_everyone_named_in_a_sync(monkeypatch):
+    from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin
+    people, gaps = [], []
+    adapter = MatrixIntakeMixin()
+    adapter.note_inbound = lambda user, kind: people.append((user, kind))
+    adapter.note_intake_gap = gaps.append
+    adapter.note_sync({"rooms": {
+        "join": {"!a": {
+            "timeline": {"limited": True, "events": [{"type": "m.room.encrypted", "sender": "@a"}]},
+            "ephemeral": {"events": [
+                {"type": "m.typing", "content": {"user_ids": ["@b"]}},
+                {"type": "m.receipt", "content": {"$e": {"m.read": {"@c": {"ts": 1}}}}}]}}},
+        "invite": {"!b": {"invite_state": {"events": [{"type": "m.room.member", "sender": "@d"}]}}}}})
+    assert people == [("@a", "m.room.encrypted"), ("@b", "m.typing"), ("@c", "m.receipt"), ("@d", "m.room.member")]
+    assert gaps == ["a Matrix sync was cut short"]
+    adapter.note_sync({"next_batch": "s2"})
+
+
+@pytest.mark.parametrize("user,message,expected", [
+    (SimpleNamespace(id=42), None, ("telegram", "update", 0.0)),
+    (None, None, ("gap", "a Telegram update without a person")),
+    (SimpleNamespace(id=1087968824), SimpleNamespace(sender_chat=object()), ("gap", "a Telegram update without a person")),
+])
+def test_telegram_reports_a_person_or_a_gap(seen, user, message, expected):
+    from gateway.platforms.base_owner_intake import OwnerIntakeMixin
+    from plugins.platforms.telegram.telegram_intake import TelegramIntakeHealthMixin
+
+    class Adapter(TelegramIntakeHealthMixin, OwnerIntakeMixin):
+        platform = Platform.TELEGRAM
+
+    Adapter().note_update(SimpleNamespace(effective_user=user, effective_message=message))
+    assert seen == [expected]
+
+
+@pytest.mark.asyncio
+async def test_no_link_when_the_message_may_not_hold_the_question(fleet, monkeypatch):
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    asked = owner_reach.Asked([{"question": "Ship?", "blocking": True}])
+    await asked.posted(SOURCE, SendResult(success=True, message_id="1"), exact=False)
+    (q,) = reach.questions.values()
+    assert q.link == "" and not q.where.startswith("Discord")  # the door refuses "Discord" without a link
+    assert "#ops" in q.where
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kinds,exact", [((True, False), False), ((False, False), True)])
+async def test_a_batch_split_over_two_messages_has_no_exact_message(monkeypatch, kinds, exact):
+    from gateway import run_turn_runner_clarify_delivery as delivery
+    got = []
+
+    async def posted(self, source, result, *, exact=True):
+        got.append(exact)
+
+    async def send_ask(*args, **kwargs):
+        return SendResult(success=True, message_id="2")
+
+    monkeypatch.setattr(delivery.Asked, "posted", posted)
+    ctx = SimpleNamespace(_status_chat_id="7", source=SOURCE, session_key="s", _status_thread_metadata=None)
+    runner = SimpleNamespace(_ctx=ctx, _status_adapter_now=lambda: SimpleNamespace(send_ask=send_ask))
+    await delivery.ask_poster(runner, None, [{"question": "Q?", "irreversible": k, "blocking": True} for k in kinds])()
+    assert got == [exact]

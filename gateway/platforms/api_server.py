@@ -111,6 +111,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
+from gateway.owner_reach import saw_somebody
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
 from gateway.platforms import api_server_drain as _api_drain, docker_media_paths as _docker_media
@@ -629,6 +630,13 @@ _SECURITY_HEADERS = {
 
 if AIOHTTP_AVAILABLE:
     @web.middleware
+    async def owner_intake_middleware(request, handler):
+        """``gateway.owner_reach``: a request that changes something may be the owner's; it names nobody."""
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            saw_somebody("api_server", request.method)
+        return await handler(request)
+
+    @web.middleware
     async def cors_middleware(request, handler):
         """Add CORS headers for explicitly allowed origins; handle OPTIONS preflight."""
         adapter = request.app.get("api_server_adapter")
@@ -673,7 +681,7 @@ if AIOHTTP_AVAILABLE:
             response.headers.setdefault(k, v)
         return response
 else:
-    cors_middleware = body_limit_middleware = security_headers_middleware = None  # type: ignore
+    owner_intake_middleware = cors_middleware = body_limit_middleware = security_headers_middleware = None  # type: ignore
 
 _MEDIA_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp", ".bmp": "image/bmp"}
@@ -1061,6 +1069,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     # restored — what next?", so a resumed turn should complete the interrupted work rather than acknowledge
     # (#57056).
     interactive_resume: bool = False
+    intake_healthy = True  # ``owner_intake_middleware`` sees every request
     # Opt-in cap (chars) on tool outputs / tool-call arguments in the stored /v1/responses
     # transcript; 0 = store verbatim (gateway.api_server.history_tool_output_max_chars, #82513).
     _history_tool_output_max_chars: int = 0
@@ -3942,7 +3951,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return False
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
-            mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
+            mws = [mw for mw in (owner_intake_middleware,  # then the config guard: entering a profile scope reads config
                 config_unavailable_middleware, self._make_profile_prefix_middleware(), cors_middleware,
                 body_limit_middleware, security_headers_middleware) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)

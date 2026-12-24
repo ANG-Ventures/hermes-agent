@@ -1,4 +1,7 @@
-"""Matrix sync-loop helpers split out of adapter.py: which sync errors are permanent."""
+"""Matrix sync-loop helpers split out of adapter.py: which sync errors are permanent, is it still syncing."""
+
+import time
+from typing import Any
 
 
 # Auth errcodes that genuinely require re-authentication (never retried).
@@ -29,3 +32,28 @@ def _is_permanent_matrix_auth_error(exc: BaseException) -> bool:
         return True
     status = getattr(exc, "http_status", None)
     return isinstance(status, int) and status in (401, 403)
+
+
+class MatrixIntakeMixin:
+    is_connected: bool
+    _last_sync_ts: float
+
+    def note_sync(self: Any, sync_data: dict[str, Any]) -> None:
+        """Every event of one /sync answer as the homeserver sent it: encrypted ones name their sender too."""
+        for membership in (sync_data.get("rooms") or {}).values():
+            for room in membership.values():
+                if (room.get("timeline") or {}).get("limited"):
+                    self.note_intake_gap("a Matrix sync was cut short")
+                for part in ("state", "timeline", "invite_state", "knock_state", "ephemeral"):
+                    for event in (room.get(part) or {}).get("events") or []:
+                        content = event.get("content") or {}
+                        people = [event.get("sender"), *(content.get("user_ids") or [])]  # user_ids: typing now
+                        if event.get("type") == "m.receipt":
+                            people += [user for kinds in content.values() for users in kinds.values() for user in users]
+                        for person in filter(None, people):
+                            self.note_inbound(person, str(event.get("type")))
+
+    @property
+    def intake_healthy(self) -> bool:
+        """The 30 s long poll answered lately. A failing sync loop leaves the adapter "connected"."""
+        return self.is_connected and time.time() - self._last_sync_ts < 90

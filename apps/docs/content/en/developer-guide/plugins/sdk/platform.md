@@ -72,6 +72,30 @@ class CardAdapter(PluginAdapter): ...
 
 See [`PluginAdapter`](./platform.md#plugin-adapter).
 
+### CardAdapter.intake_healthy [#card-adapter-intake-healthy]
+
+True only from an adapter that reports every inbound event from one place, while none may be missing.
+
+```python
+CardAdapter.intake_healthy: bool
+```
+
+### CardAdapter.note_inbound [#card-adapter-note-inbound]
+
+Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+
+```python
+CardAdapter.note_inbound(user_id: Any, kind: str) -> None
+```
+
+### CardAdapter.note_intake_gap [#card-adapter-note-intake-gap]
+
+Events may be lost, or one came without saying who sent it.
+
+```python
+CardAdapter.note_intake_gap(why: str) -> None
+```
+
 ### CardAdapter.connect [#card-adapter-connect]
 
 Connect the transport and mark the platform connected.
@@ -361,6 +385,30 @@ PluginAdapter(config: PlatformConfig, platform: Platform, transport: PlatformAda
 ```
 
 See [`Platform`](./platform.md#platform), [`PlatformAdapter`](./platform.md#platform-adapter).
+
+### PluginAdapter.intake_healthy [#plugin-adapter-intake-healthy]
+
+True only from an adapter that reports every inbound event from one place, while none may be missing.
+
+```python
+PluginAdapter.intake_healthy: bool
+```
+
+### PluginAdapter.note_inbound [#plugin-adapter-note-inbound]
+
+Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+
+```python
+PluginAdapter.note_inbound(user_id: Any, kind: str) -> None
+```
+
+### PluginAdapter.note_intake_gap [#plugin-adapter-note-intake-gap]
+
+Events may be lost, or one came without saying who sent it.
+
+```python
+PluginAdapter.note_intake_gap(why: str) -> None
+```
 
 ### PluginAdapter.connect [#plugin-adapter-connect]
 

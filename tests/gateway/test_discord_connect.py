@@ -1210,3 +1210,59 @@ async def test_connect_registers_the_answer_button_listener(monkeypatch):
     await adapter._client._events["on_interaction"](tap)
     handle.assert_awaited_once_with(adapter, tap)
     await adapter.disconnect()
+
+
+def _frame(event, **data):
+    return json.dumps({"op": 0, "t": event, "d": data})
+
+
+@pytest.mark.asyncio
+async def test_every_raw_frame_that_names_the_owner_is_reported(monkeypatch):
+    """``owner_reach`` reads the socket, so an event without a handler of ours counts as well."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr(discord_platform.Intents, "default", lambda: SimpleNamespace())
+    options = {}
+    monkeypatch.setattr(discord_platform.commands, "Bot", lambda **kw: options.update(kw) or FakeBot(**kw))
+    monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
+    monkeypatch.setattr("plugins.platforms.discord.adapter_owner_intake.owner_ids", lambda platform: frozenset({"42"}))
+    seen, gaps = [], []
+    monkeypatch.setattr("gateway.owner_reach.saw", lambda _adapter, user, kind: seen.append((str(user), kind)))
+    monkeypatch.setattr("gateway.owner_reach.gap", gaps.append)
+    assert await adapter.connect() is True
+    assert options["enable_debug_events"] is True  # discord.py sends on_socket_raw_receive only with this
+    events, him = adapter._client._events, {"id": "42"}
+    adapter._client.cached_messages = [SimpleNamespace(id=9, author=SimpleNamespace(id=42))]
+
+    async def saw(event, **data):
+        seen.clear()
+        await events["on_socket_raw_receive"](_frame(event, **data))
+        return ("42", event.lower()) in seen
+
+    assert await saw("MESSAGE_CREATE", author=him)
+    assert await saw("INTERACTION_CREATE", member={"user": him})
+    assert await saw("INTERACTION_CREATE", user=him)  # a tap in a direct message
+    assert await saw("TYPING_START", user_id="42")
+    assert await saw("MESSAGE_POLL_VOTE_ADD", user_id="42")
+    assert await saw("THREAD_CREATE", owner_id="42")
+    assert not await saw("MESSAGE_CREATE", author={"id": "7"}, mentions=[him])
+
+    stamp = "2026-12-24T10:00:00+00:00"
+    assert await saw("MESSAGE_UPDATE", id="1", author=him, content="x", edited_timestamp=stamp)
+    assert await saw("MESSAGE_UPDATE", id="9", content="x", edited_timestamp=stamp)
+    assert not await saw("MESSAGE_UPDATE", id="9", embeds=[{}])  # Discord unfurled a link
+    assert not await saw("MESSAGE_UPDATE", id="9", author=him, content="x", edited_timestamp=None, embeds=[{}])
+    assert gaps == []
+    assert not await saw("MESSAGE_UPDATE", id="1", content="x", edited_timestamp=stamp)
+    assert gaps == ["a Discord edit without an author"]
+
+    await events["on_connect"]()
+    monkeypatch.setattr(adapter, "_read_websocket_health", lambda client: (True, "healthy"))
+    assert adapter.intake_healthy
+    adapter._voice_clients = {1: object()}  # speech does not pass this socket
+    assert not adapter.intake_healthy
+    adapter._voice_clients = {}
+    await events["on_disconnect"]()
+    assert not adapter.intake_healthy
+    await adapter.disconnect()
