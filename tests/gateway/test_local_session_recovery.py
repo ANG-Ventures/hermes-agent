@@ -70,6 +70,8 @@ async def test_local_create_receipt_survives_cold_authority_atomically(tmp_path,
     assert db.admissions.list(session_id=ref.session_id, pending_only=False)[0].status == 'queued'
 
 
+@pytest.mark.slow_test(900, reason="three real gateway boots in sequence (crash, recovery, no second replay), "
+                                    "each about 16 CPU-s of imports: 50 to 53 s alone, minutes on a starved CPU")
 @pytest.mark.platforms("linux")
 def test_real_daemon_recovers_only_authorized_never_started_local_work(tmp_path):
     from tests.gateway.fixtures.local_recovery_probe import probe

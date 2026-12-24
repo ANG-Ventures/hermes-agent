@@ -81,7 +81,7 @@ def _boot_with_slow_install(tmp_path, monkeypatch, extra=()):
 
     def ensure_deps():
         installs.append(True)
-        release.wait(timeout=5)  # an install still running when boot finishes
+        release.wait(timeout=60)  # held until the test releases it: outlasts the 60 s any boot here may take
         installed.set()
         return True
 
