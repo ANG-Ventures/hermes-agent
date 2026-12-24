@@ -35,7 +35,7 @@ from agent.duet_receipt import turn_receipts
 from plugins.blackbox.cost import compute_turn_cost
 from plugins.blackbox.fork_floor import check_route_pair
 from plugins.blackbox.record import TurnRecord
-from plugins.blackbox import routing
+from plugins.blackbox import duet_late, routing
 
 logger = logging.getLogger(__name__)
 
@@ -991,6 +991,11 @@ def _on_session_end(
         with _provisional_lock:
             _provisional_turns.pop(record.turn_id, None)
             store.insert_turn(record)
+
+        try:
+            duet_late.watch(record)
+        except Exception:
+            logger.warning("blackbox late Duet spend watcher failed", exc_info=True)
 
         # New-model pricing sentinel (card t_2e382a4b). Runs AFTER the turn is
         # durably stored and is wrapped end-to-end in its own try/except with a

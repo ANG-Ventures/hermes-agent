@@ -1,0 +1,116 @@
+"""A Duet amount known only after its turn ended goes on that turn's row, once (t_249ff479)."""
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from agent import duet_receipt as dr
+
+SEAT, ROOM = "sub-vps-17", "chan_01isA4Ko"
+
+
+def _step(n, spent="", room=ROOM):
+    msg = "%032x" % n
+    return dr.parse({dr.SPENT: spent, dr.SEAT: SEAT, dr.CHANNEL: room, dr.MESSAGE: msg,
+                     dr.BASIS: "session" if spent else "turn"}, "chatcmpl-" + msg)
+
+
+def _late(n, usd, room=ROOM):
+    return {"seat": SEAT, "channel": room, "message": "%032x" % n, "spentUsd": usd}
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    """(end a turn, read its row, sweep, the shim's owed rows by turn). The shim answers as claude-pool late_spend does."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    import plugins.blackbox as bb
+    from plugins.blackbox import duet_late, store
+
+    owed: dict = {}
+
+    class Shim(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            turn = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["turn"]
+            out = json.dumps({"pending": False, "rows": owed.get(turn, [])}).encode()
+            self.send_response(200 if self.path == "/v1/duet/late-spend" else 404)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Shim)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = "http://127.0.0.1:%d/v1" % srv.server_address[1]
+    monkeypatch.setattr(dr, "_shim_url", url)
+    monkeypatch.setattr(bb, "_config", lambda: {"enabled": True, "alerts_enabled": False})
+    monkeypatch.setattr(duet_late, "EVERY_S", 0.05)
+
+    def end(turn_id, *receipts, **kw):
+        calls = [{"provider": "claude-duet", "model": "fable-t", "duet_receipt": r} for r in receipts]
+        bb._on_session_end(session_id="s", model="fable-t", provider="claude-duet", platform="discord", turn_id=turn_id,
+                           turn_usage={"calls": calls, "api_calls": len(calls)}, **kw)
+
+    def row(turn_id):
+        r = store.get_turn(turn_id)
+        return r["cost_status"], r["cost_usd"]
+    try:
+        yield end, row, lambda: duet_late.sweep(url), owed
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _until(check, want):
+    end = time.monotonic() + 10
+    while check() != want and time.monotonic() < end:
+        time.sleep(0.02)
+    assert check() == want
+
+
+def test_a_late_amount_is_booked_once_on_the_turn_that_opened_the_call(ledger):
+    end, row, sweep, owed = ledger
+    end("t1", _step(1), _step(2), _step(3))
+    assert row("t1") == ("unknown", None)
+    owed["t1"] = [_late(3, 4.2372)]
+    _until(lambda: row("t1"), ("estimated", pytest.approx(4.2372)))   # by the watcher the turn's end started
+    sweep()
+    from plugins.blackbox import duet_late
+    assert duet_late.book("t1", owed["t1"]) == 0.0   # the shim's answer again, as after a lost one
+    assert row("t1") == ("estimated", pytest.approx(4.2372))
+
+
+def test_the_next_turns_final_in_the_same_room_is_not_counted_twice(ledger):
+    end, row, sweep, owed = ledger
+    end("t1", _step(1))
+    owed["t1"] = [_late(1, 4.2372)]
+    end("t2", _step(2), _step(3, "0.6475"))
+    sweep()
+    assert row("t1") == ("estimated", pytest.approx(4.2372)) and row("t2") == ("estimated", pytest.approx(0.6475))
+
+
+def test_a_still_running_step_inside_its_turn_is_unchanged(ledger):
+    end, row, sweep, owed = ledger
+    end("t1", _step(1), _step(2), _step(3, "1.3376"))   # its final carries the still_running amount
+    sweep()
+    assert row("t1") == ("estimated", pytest.approx(1.3376))
+
+
+def test_a_turn_interrupted_before_its_first_answer_gets_its_amount(ledger):
+    end, row, sweep, owed = ledger
+    end("t1", interrupted=True)
+    assert row("t1") == ("included", 0.0)
+    owed["t1"] = [_late(1, 5.8379)]
+    sweep()
+    assert row("t1") == ("estimated", pytest.approx(5.8379))
+
+
+def test_what_is_still_unknown_keeps_the_turn_partial(ledger):
+    end, row, sweep, owed = ledger
+    end("t1", _step(1), _step(2, room="chan_other"))
+    owed["t1"] = [_late(1, 2.0), {"seat": SEAT, "channel": "bad", "message": "x", "spentUsd": 9}]
+    sweep()
+    assert row("t1") == ("partial", pytest.approx(2.0))

@@ -49,6 +49,19 @@ _MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+|[0-9a-f]{8}(-?)[0-9a-f]{4}\1[0-9a-f]{4}
 _SEAT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
+_shim_url: Optional[str] = None
+
+
+def note_shim(url: str) -> None:
+    """Remember the loopback shim this process dials (relay_headers), for a turn that ended without any response."""
+    global _shim_url
+    _shim_url = url
+
+
+def shim_url() -> Optional[str]:
+    return _shim_url
+
+
 def has_derived(receipts: Any) -> bool:
     """Whether any amount of a turn is a native-transport estimate. ``receipts``: the turn's receipts, or their stored
     ``turns.cost_receipts_json``. Read off the message id (only the room transport has a ``cmsg_`` one), so rows

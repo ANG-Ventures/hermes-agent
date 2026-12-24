@@ -24,6 +24,12 @@ def test_duet_gets_the_session_and_nothing_else():
     assert _pool_affinity_headers(_agent()) == {"x-hermes-session": SID}
 
 
+def test_a_turn_is_named_to_the_shim_and_to_nobody_else():   # t_249ff479
+    turn = SID + ":task:0a1b2c3d"
+    assert _pool_affinity_headers(_agent(_current_turn_id=turn)) == {"x-hermes-session": SID, "x-hermes-turn": turn}
+    assert _pool_affinity_headers(_agent(_current_turn_id=turn, base_url="https://duet.example.com/v1")) == {}
+
+
 def test_the_compaction_child_names_its_parent():
     a = _agent(session_id="child", _compaction_parent=("child", "parent"))
     assert _pool_affinity_headers(a) == {"x-hermes-session": "child", "x-hermes-session-parent": "parent"}
