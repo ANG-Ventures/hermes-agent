@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
 import type { runAppInstallerChecker } from '../appinstaller-checker'
-import { ensureLocalGateway, primaryGatewayLaunch } from '../local-gateway'
+import { ensureLocalGateway } from '../local-gateway'
 
 import { packageUpdateGateways } from './package-update-gateways'
 import { packageGatewayPauseRecord } from './relaunch-waiter'
@@ -47,20 +47,19 @@ test('Store rollback reconnects without either layer replacing the new owner', a
   const handoff = packageUpdateGateways({
     python: 'python.exe', pythonPath: 'payload', env: {}, hermesHome: 'home', ownerPid: 77,
     log: () => {}, run, waitForExitSeconds: 60, teardown: () => {},
-    restore: async mode => {
-      const launch = primaryGatewayLaunch(async () => { calls.push('restart'); return null }, mode)
+    restore: async () => {
       const connection = await ensureLocalGateway(async () => {
-        calls.push(launch.args.join(' '))
+        calls.push('gateway ensure --json')
 
         return { code: 0, stdout: JSON.stringify({ state: 'ready', endpoint, client_code_sha: 'current' }) }
-      }, undefined, launch.restartStale)
+      })
       assert.equal(connection.gatewayEndpoint.instance_id, 'replacement')
     }
   })
 
   await assert.rejects(handoff.teardown(), /still finishing/)
   await handoff.restore()
-  assert.deepEqual(calls, ['pause', 'cancel', 'gateway ensure --json --no-replace'])
+  assert.deepEqual(calls, ['pause', 'cancel', 'gateway ensure --json'])
 })
 
 test('each quitting app names its own pause record, so concurrent installs never share one', async (): Promise<void> => {

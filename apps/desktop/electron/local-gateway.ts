@@ -79,12 +79,6 @@ export function assertLocalGatewayAction(endpoint: GatewayEndpoint, action: stri
   }
 }
 
-/** Requests a restart of a ready owner whose code differs from this client's. Resolves as soon as the
- *  restart is requested: `{ done }` settles when the restart client exits; null when none was requested.
- *  Never awaited to completion before re-discovery: a supervised restart waits for the old owner to
- *  drain, and a turn parked on approval/clarify there waits for an answer only this window can give. */
-export type StaleGatewayRestart = (endpoint: GatewayEndpoint, stale: { gateway: string; client: string }) => Promise<null | { done: Promise<void> }>
-
 /** The profile whose `hermes --profile P gateway restart` replaces the process behind `endpoint`:
  *  the multiplexer root (`default`) for a served secondary, else the endpoint's own profile home. */
 export function gatewayOwnerProfile(endpoint: GatewayEndpoint): string {
@@ -120,40 +114,6 @@ export async function restartLocalGatewayBehind(
   await restart(gatewayOwnerProfile(endpoint))
 
   return true
-}
-
-/** One restart per (owner process, stale gateway, client) per Desktop process. An owner a restart cannot move
- *  (a service unit pinned to another checkout) is then attached as-is instead of being restarted
- *  on every dial. */
-export function createStaleGatewayRestarter(
-  restart: (ownerProfile: string) => Promise<void>,
-  log: (message: string) => void
-): StaleGatewayRestart {
-  // Concurrent dials (primary + a served profile) that see the same stale owner share ONE restart;
-  // a dial arriving after it finished attaches as-is.
-  const restarts = new Map<string, { done: boolean; promise: Promise<void> }>()
-
-  return async (endpoint, stale) => {
-    const key = `${gatewayOwnerProfile(endpoint)}\n${stale.gateway}\n${stale.client}`.toLowerCase()
-    const pending = restarts.get(key)
-
-    if (pending && !pending.done) {
-      return { done: pending.promise }
-    }
-
-    if (pending) {
-      log(`[gateway] owner still runs ${stale.gateway} (this Hermes is ${stale.client}) after a restart; attaching as-is`)
-
-      return null
-    }
-
-    log(`[gateway] owner runs ${stale.gateway} but this Hermes is ${stale.client}; restarting it`)
-    const entry = { done: false, promise: restart(gatewayOwnerProfile(endpoint)).catch(() => undefined) }
-    restarts.set(key, entry)
-    void entry.promise.then(() => { entry.done = true })
-
-    return { done: entry.promise }
-  }
 }
 
 /** The single-line JSON `hermes gateway ensure --json` prints, or a diagnosis of why there is none.
@@ -199,9 +159,6 @@ function assertLocalGatewayEndpoint(endpoint: GatewayEndpoint): void {
   }
 }
 
-/** Poll interval while a requested stale-owner restart is in flight. */
-export const STALE_RESTART_POLL_MS = 1000
-
 /** `gateway ensure`'s drain_reason for a restart's after-turn wait (gateway/drain_control.py RESTART_WAIT_REASON). */
 const RESTART_WAIT_REASON = 'restart_wait'
 
@@ -210,57 +167,20 @@ function isRestartWait(payload: Record<string, any>): boolean {
   return payload.state === 'draining' && payload.reason_code === RESTART_WAIT_REASON && Boolean(payload.endpoint)
 }
 
-/** Re-ensure while a stale-owner restart runs, without waiting for it to finish (#139041): the first
- *  answer that is no longer the stale owner wins — its restart wait (attach to answer a parked
- *  prompt), or a replacement. Once the restart client exits, whatever answers next is final. */
-async function reensureDuringRestart(
-  run: () => Promise<{ code: number; stdout: string; stderr?: string }>,
-  done: Promise<void>,
-  staleInstance: string
-): Promise<{ result: { code: number; stdout: string; stderr?: string }; payload: Record<string, any> }> {
-  let finished = false
-  void done.then(() => { finished = true })
-
-  for (;;) {
-    const last = finished
-    const result = await run()
-    const payload = parseGatewayEnsureOutput(result)
-    const restartWait = isRestartWait(payload)
-    const replaced = payload.state === 'ready' && payload.endpoint?.instance_id !== staleInstance
-
-    if (last || restartWait || replaced) {return { result, payload }}
-    let timer: ReturnType<typeof setTimeout> | undefined
-    await Promise.race([done, new Promise(resolve => { timer = setTimeout(resolve, STALE_RESTART_POLL_MS) })])
-    clearTimeout(timer)
-  }
-}
-
-export function primaryGatewayLaunch(restartStale: StaleGatewayRestart, mode?: 'store-rollback') {
-  const args = ['gateway', 'ensure', '--json']
-
-  // A new owner may have won the race after the update marker was withdrawn. Neither
-  // Python's protocol upgrade nor Desktop's code-version check should restart it.
-  if (mode === 'store-rollback') {return { args: [...args, '--no-replace'], restartStale: undefined }}
-
-  return { args, restartStale }
-}
-
+/** Fork (t_2f060952): a dial never restarts a running gateway. One on other code is attached as it is and
+ *  `log` names the restart that updates it; the Models page's "Restart Hermes" runs it when the user asks. */
 export async function ensureLocalGateway(
   run: () => Promise<{ code: number; stdout: string; stderr?: string }>,
   beforeEnsure?: () => Promise<void>,
-  restartStale?: StaleGatewayRestart
+  log?: (message: string) => void
 ) {
   await beforeEnsure?.()
-  let result = await run()
-  let payload = parseGatewayEnsureOutput(result)
-  const stale = restartStale && result.code === 0 && payload.state === 'ready' ? staleGatewayCode(payload) : null
+  const result = await run()
+  const payload = parseGatewayEnsureOutput(result)
+  const stale = payload.state === 'ready' ? staleGatewayCode(payload) : null
 
-  // Attaching would pin a stale owner (503 "Restart required" forever): replace it once, then
-  // take whatever answers the re-ensure.
-  const restart = stale ? await restartStale!(payload.endpoint, stale) : null
-
-  if (restart) {
-    ({ result, payload } = await reensureDuringRestart(run, restart.done, payload.endpoint.instance_id))
+  if (stale) {
+    log?.(`[gateway] owner runs ${stale.gateway} but this Hermes is ${stale.client}; attached as it is. To update it: hermes --profile ${gatewayOwnerProfile(payload.endpoint)} gateway restart`)
   }
 
   // A graceful restart's after-turn wait still owns its turns (#139041): attach to it so a turn parked

@@ -146,7 +146,7 @@ def _run(cli: "HermesCLI", command: str) -> str:
     return output
 
 
-def _run_for_surface(cli: HermesCLI, command: str, *, web: bool = False) -> str:
+def _run_for_surface(cli: "HermesCLI", command: str, *, web: bool = False) -> str:
     """``_run`` with the request's surface: a browser web chat request (``web``) makes ``/kanban`` refuse the
     dispatch pause verbs on the final parsed verb, after any quick_commands alias expansion (t_81d42ebf)."""
     if not web:
