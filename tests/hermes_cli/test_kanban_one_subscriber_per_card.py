@@ -213,6 +213,19 @@ def test_dedupe_board_failure_json_reports_failed_board(board, capsys, monkeypat
     assert d["failed"] and "database is locked" in d["failed"][0]["error"]
 
 
+def test_dedupe_json_reports_a_topic_as_thread_id(board, capsys):
+    """A row's topic was printed under ``session_id`` (t_bf998eb7)."""
+    import json
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        _sub(conn, tid, OWNER, thread_id="42", also=True)
+        _sub(conn, tid, OTHER, also=True)
+    assert _run_dedupe("--json") == 0
+    (row,) = json.loads(capsys.readouterr().out)["rows"]
+    assert row["kept"] == {"platform": "discord", "chat_id": OWNER, "thread_id": "42"}
+    assert row["dropped"] == [{"platform": "discord", "chat_id": OTHER, "thread_id": ""}]
+
+
 def test_dedupe_all_boards_one_bad_board_still_scans_the_rest(board, capsys, monkeypatch):
     real = kb.dedupe_notify_subs
     with kb.connect_closing() as conn:

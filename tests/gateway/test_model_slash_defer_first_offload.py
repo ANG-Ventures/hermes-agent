@@ -65,7 +65,7 @@ async def test_discord_model_slash_acks_before_dispatch(monkeypatch):
 
     def _build(interaction, text):
         order.append(("build", text))
-        return SimpleNamespace(source=SimpleNamespace(chat_id="2"), deferred_reply_text="ok")
+        return SimpleNamespace(source=SimpleNamespace(chat_id="2"), deferred_reply_text="ok", record_said=lambda text: None)
 
     async def _handle(event):
         # Stands in for the gateway's /model handler: the provider probe would run here.

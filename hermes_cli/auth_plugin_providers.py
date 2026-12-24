@@ -267,6 +267,7 @@ def sync_plugin_provider_registry() -> int:
     registered so far, and every later plugin would otherwise fail with "Unknown provider" (#102123).
     """
     from hermes_cli.auth import BUILTIN_PROVIDER_IDS, PROVIDER_REGISTRY
+    from hermes_cli.provider_seam import stored_rows
 
     try:
         from providers import list_providers, provider_source
@@ -282,7 +283,7 @@ def sync_plugin_provider_registry() -> int:
             # own, more specific declaration and stays as written.
             core_row = pp.name in BUILTIN_PROVIDER_IDS or pp.name in PLUGIN_MIRRORED_PROVIDERS
             if core_row and pp.name not in _REGISTRY_PLUGIN_SKIP and provider_source(pp.name) == "user":
-                row = dict.__getitem__(PROVIDER_REGISTRY, pp.name)
+                row = stored_rows(PROVIDER_REGISTRY)[pp.name]
                 if home_profile(pp.name) is not pp:  # registered process-wide: every home reads it
                     override_registry_row(row, pp)
                 mirror_aliases(row, pp)

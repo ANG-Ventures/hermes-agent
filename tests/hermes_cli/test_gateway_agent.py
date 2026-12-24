@@ -1355,3 +1355,16 @@ def test_a_turn_another_surface_runs_ahead_of_this_one_is_painted_before_its_rep
     assert [(e.kind, e.text, e.relabel) for e in painted] == [("start", "DESK ASK", False),
                                                             ("reply", "DESK REPLY", False)]
     assert painted[0].client["kind"] == "desktop"
+
+
+def test_the_goal_hook_learns_when_a_message_joined_the_turn(make_agent):
+    """Steered from any surface: the gateway's stored result carries it to this terminal's goal hook."""
+    from hermes_cli.goals import newest_turn_event_at
+
+    done = frame("message.complete", {"text": "ok", "outcome": "completed", "status": "complete"})
+    agent, client = make_agent([done], result={"final_response": "ok", "input_joined_at": 9e9})
+    agent.run_conversation("hi")
+    assert newest_turn_event_at(agent) == 9e9
+    client.result = {"final_response": "ok"}
+    agent.run_conversation("again")
+    assert newest_turn_event_at(agent) == agent._current_turn_timestamp

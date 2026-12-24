@@ -520,6 +520,8 @@ def record_suppressed(board: Optional[str], task_id: str, event: Any, reason: st
             "event_id": event_id, "kind": _s(getattr(event, "kind", "")), "reason": reason, "path": path,
             "actor": _s(getattr(event, "actor_profile", None)) or closer_identity(event) or None,
             "actor_session_id": _s(getattr(event, "actor_session_id", None)) or None,
+            # Whose hand-off was withheld: a later hand-off to someone else is another event (t_9fc68c9f).
+            "reviewer": _s((getattr(event, "payload", None) or {}).get("reviewer")) or None,
         }
         conn = kbc.connect(board=board)
         try:

@@ -85,3 +85,14 @@ class TestMatrixEncryptedDropWarning:
             await adapter._absorb_sync(fake_client, sync_data)
 
         assert not [r for r in caplog.records if "encrypted" in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_the_sender_of_an_event_nobody_can_decrypt_is_reported(self, monkeypatch):
+        adapter = _make_adapter()
+        adapter._closing = False
+        adapter._client = client = self._cryptoless_client()
+        seen = []
+        monkeypatch.setattr(adapter, "note_inbound", lambda user, kind: seen.append((user, kind)))
+        await adapter._absorb_sync(client, {"next_batch": "s1", "rooms": {"join": {"!enc:example.org": {
+            "timeline": {"events": [{"type": "m.room.encrypted", "event_id": "$e1", "sender": "@owner:example.org"}]}}}}})
+        assert seen == [("@owner:example.org", "m.room.encrypted")]

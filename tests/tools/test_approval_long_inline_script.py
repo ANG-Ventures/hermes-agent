@@ -1,15 +1,18 @@
-"""The pre-exec scan stays fast on a long inline script, with the verdicts it always gave (t_c8c14453).
+"""The pre-exec scan stays fast on a long inline script, with the verdicts it always gave (t_c8c14453, t_b9613dde).
 
-It runs before a terminal command with no time limit of its own. A 7,173-character script took 26 CPU seconds,
-so on a busy host a command could pass its own timeout before it started.
+A 7,173-character script took 26 CPU seconds and the time grew with the square of the length, so a command could
+pass its own timeout before it started. What still takes too long is refused or asked about, never allowed.
 """
 
+import contextlib
 import random
+import re
 import time
 
 import pytest
 
-from approval.detection import patterns as detection
+from approval import context as approval_context, floors, gate, smart
+from approval.detection import parser_budget, patterns as detection, rule_search
 
 
 def _inline_script(lines: int) -> str:
@@ -21,17 +24,241 @@ def _inline_script(lines: int) -> str:
             f"T=[{rows}]\ns=s.replace('it\\'s','is'); p.write_text(s)\nE\ngit diff a.md\n")
 
 
-def test_long_inline_script_is_scanned_quickly():
-    command = _inline_script(80)
-    assert 6_000 < len(command) < 8_000
-    detection.detect_hardline_command("true"), detection.detect_dangerous_command("true")  # imports
-    start = time.process_time()
+# Limits are about ten times what the scan needs on a busy host.
+@pytest.mark.parametrize("command, limit", [
+    pytest.param(_inline_script(80), 4, id="table-7k"),
+    pytest.param(_inline_script(340), 14, id="table-29k"),
+    pytest.param("echo a\n" + "\n" * 1000 + "echo b", 4, id="blank-lines"),
+    pytest.param("`" * 4000 + "\n", 6, id="backticks"),
+    pytest.param("echo x > .env" + ".a" * 40 + "/b", 2, id="dotted-env-name"),  # doubled with each part
+    pytest.param("kill -a " * 12_000 + "\n", 14, id="kills"),
+    pytest.param("sudo " * 4000 + "ls\n", 4, id="wrappers"),  # the rest was lexed again from every word: 20 s
+])
+def test_long_command_is_scanned_quickly(command, limit, monkeypatch):
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", float("inf"))
+    detection.detect_hardline_command("true"), detection.detect_dangerous_command("true")  # first-use set-up
+    start = time.thread_time()
     hardline = detection.detect_hardline_command(command)
     detection.detect_dangerous_command(command)
-    spent = time.process_time() - start
+    spent = time.thread_time() - start
     assert hardline == (False, None)
-    # About 3 s on an idle host and 6 s on a busy one: this tree reads twice main's variants with more rules.
-    assert spent < 10, f"scan took {spent:.1f} CPU seconds"
+    assert spent < limit, f"scan took {spent:.1f} CPU seconds"
+
+
+def test_reading_single_words_does_not_search_the_whole_text():
+    """self_repo_guard asks for up to 64 words per command start; at 100,000 characters that took 60 CPU seconds."""
+    command = "echo aaaa bbbb cccc\n" * 2500
+    start = time.thread_time()
+    for pos in range(0, len(command), 5):
+        detection._read_shell_word(command, pos)
+    spent = time.thread_time() - start
+    assert spent < 1.5, f"reading took {spent:.1f} CPU seconds"
+
+
+# --- a scan that runs out of time -------------------------------------------------------------------------
+
+@pytest.fixture
+def no_time(monkeypatch):
+    """The step budget is untouched: only the CPU time is spent, as by rules that are slow on the text."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+
+
+def test_unfinished_scan_is_never_an_allow(no_time):
+    assert detection.detect_hardline_command("ls") == (True, detection._PARSER_LIMIT_DESCRIPTION)
+    assert detection.detect_dangerous_command("ls")[:2] == (True, detection._SCAN_INCOMPLETE_DESCRIPTION)
+
+
+@pytest.mark.parametrize("tail", ["command shutdown -h now", "xargs reboot", "nice rm -rf '/usr'/../*"])
+@pytest.mark.parametrize("seconds", [float("inf"), 10.0, 0.05, 0.0, -1.0])
+def test_a_slow_host_does_not_turn_a_refusal_into_a_question(tail, seconds, monkeypatch):
+    """The quick re-read cannot see through wrappers, so it must not stand in for a scan the clock cut short."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", seconds)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    for command in (tail, "sudo " * 4000 + "ls\n" + tail):
+        assert detection.detect_hardline_command(command)[0] is True
+
+
+def test_unfinished_sudo_check_is_refused(no_time, monkeypatch):
+    from approval.detection import sudo_stdin
+    monkeypatch.setattr(sudo_stdin, "_sudo_password_configured", lambda: False)
+    assert sudo_stdin.check_sudo_stdin_guard("echo $x; xargs sudo -S id")[0] is True
+
+
+def test_time_is_checked_while_variants_are_built(monkeypatch):
+    """`$(a) ` repeated took 232 CPU seconds with a 10 s limit: no rule search ran, so nothing looked at the clock."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 0.2)
+    command = "bash -c a $(bash b) " * 1500 + "\n"
+    start = time.thread_time()
+    assert detection.detect_hardline_command(command) == (True, detection._PARSER_LIMIT_DESCRIPTION)
+    assert time.thread_time() - start < 3
+
+
+def test_out_of_steps_that_the_quick_read_clears_still_needs_a_person(monkeypatch):
+    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", -1000)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    monkeypatch.setattr(detection, "_hardline_fallback", lambda _: None)
+    assert detection.detect_hardline_command("ls") == (False, None)
+    assert detection.hardline_scan_incomplete("ls")
+
+
+def test_unfinished_scan_is_refused_even_with_approvals_off(no_time, monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gate, "is_approval_bypass_active", lambda: True)
+    result = gate.check_all_command_guards("ls", "local")
+    assert result["approved"] is False
+    assert "Do not run the payload from a file" in result["message"]
+
+
+def test_unfinished_dangerous_scan_asks_a_person_not_the_guardian(monkeypatch):
+    """The hardline scan finished, the dangerous one did not: the guardian cannot be told what it would have found."""
+    command = "npm uninstall -g left-pad"
+    guardian, asked = [], []
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
+    monkeypatch.setattr(gate, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(gate, "_presence", lambda callback: (callback, True, False, False))
+    monkeypatch.setattr(smart, "_smart_approve", lambda *a, **k: guardian.append(a) or "approve")
+
+    def person(*args, **kwargs):
+        asked.append(kwargs)
+        return "deny"
+
+    assert detection.detect_hardline_command(command) == (False, None)
+    monkeypatch.setattr(gate, "_floor_verdict", lambda *_: None)
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+    assert not detection.hardline_scan_incomplete(command)
+    assert gate.check_all_command_guards(command, "local", approval_callback=person)["approved"] is False
+    assert (len(guardian), len(asked)) == (0, 1)
+    assert asked[0].get("allow_session") is False
+
+    # A finished scan still goes to the guardian.
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", float("inf"))
+    assert gate.check_all_command_guards(command, "local", approval_callback=person)["approved"] is True
+    assert (len(guardian), len(asked)) == (1, 1)
+
+
+def test_unfinished_content_scan_is_reported_when_the_hardline_scan_finished(monkeypatch):
+    """Otherwise a grant for the first match would cover a credential upload nobody looked for."""
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    detection.detect_hardline_command("rm -r build")
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+    assert detection.detect_content_rule_keys("rm -r build") == [detection._SCAN_INCOMPLETE_DESCRIPTION]
+
+
+def test_unfinished_deny_rule_check_is_refused(no_time, monkeypatch):
+    monkeypatch.setattr(approval_context, "_get_approval_config", lambda: {"deny": ["git push*"]})
+    assert floors._match_user_deny_rule("ls") == detection._PARSER_LIMIT_DESCRIPTION
+
+
+def test_time_limit_does_not_leak_into_the_next_scan(monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(parser_budget, "SCAN_CPU_SECONDS", -1.0)
+        detection.detect_hardline_command("ls")
+    assert detection.detect_hardline_command("ls") == (False, None)
+
+
+# --- the shortcuts against the plain search they replaced -------------------------------------------------
+
+_RULE_TABLES = [(detection.HARDLINE_PATTERNS, detection._HARDLINE_TABLE),
+                (detection.DANGEROUS_PATTERNS, detection._DANGEROUS_TABLE)]
+_RULE_WORDS = """rm -rf / ~ -r -- mkfs dd of=/dev/xda if= kill -9 -1 reboot init 0 systemctl stop sudo -S -u env A=b exec time cmd /c
+ del /s powershell -enc curl | sh bash <( base64 -d xxd echo tr openssl enc tee .env config.yaml > >> ~/.ssh/x ~/.bashrc /etc/x
+ xargs find -exec -delete -{delete,x} rg --pre hermes -p gateway restart run & docker -H --context podman -r kill $( pgrep `pidof
+ launchctl ai.hermes.gateway cp mv install sed -i -ni --in-place perl -pi ruby ~/.hermes/config.yaml git push --force -f branch -D -d
+ --delete chmod +x ./a 777 -R npm uninstall ; && " ' ` ( )""".split()
+
+
+def _rule_soup(rnd):
+    return "".join(rnd.choice(_RULE_WORDS) + rnd.choice([" ", " ", " ", "\n", "\n\n", ""])
+                   for _ in range(rnd.randint(2, 25)))
+
+
+def test_rules_match_what_their_patterns_match():
+    rnd = random.Random(1)
+    # Hand-written matchers stand in for their pattern and have tests of their own.
+    plain = [[re.compile(pattern, detection._RE_FLAGS) for pattern, _ in patterns] for patterns, _ in _RULE_TABLES]
+    for _ in range(1500):
+        text = _rule_soup(rnd)
+        for expected, (_, table) in zip(plain, _RULE_TABLES):
+            for pattern, rule in zip(expected, table.rules):
+                if isinstance(rule[0], rule_search.Rule):
+                    assert bool(rule[0].search(text)) == bool(pattern.search(text)), (rule[1], text)
+
+
+@pytest.mark.parametrize("pattern, text", [
+    (r"\bfoo\b|\bbar\b", "a bar"),
+    (r"\bfoo\b.*x|\bbar\b", "a bar"),
+    (r"\ba-a\s", "a-a-a "),
+    (r"\bfoo\b.*\bbar(?:s|\b)", "bar foo bar"),
+])
+def test_rule_shapes_not_in_the_tables_yet(pattern, text):
+    assert re.search(pattern, text)
+    assert rule_search.Rule(pattern).search(text)
+
+
+def test_every_linear_form_is_in_use():
+    """A form that no longer matches its table text is silently not applied, and the scan is slow again."""
+    rules = [pattern for pattern, _ in detection.HARDLINE_PATTERNS + detection.DANGEROUS_PATTERNS]
+    for slow, _ in rule_search.LINEAR_FORMS + detection._DIRLESS_FORMS:
+        assert any(slow in pattern for pattern in rules), slow
+    for begins, _ in rule_search.OPENINGS:
+        assert any(pattern.startswith(begins) for pattern in rules), begins
+
+
+def test_one_rule_cannot_outrun_the_time_limit(monkeypatch):
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 0.1)
+    for rule, description, *_ in detection.HARDLINE_PATTERNS_COMPILED + detection.DANGEROUS_PATTERNS_COMPILED:
+        for text in ("rm x " * 20_000, "`sudo -" * 14_000, ">a" * 50_000, "rm" + " " * 100_000,
+                     "tee " + "a/" * 50_000 + ".env.b/"):
+            start = time.thread_time()
+            with contextlib.suppress(parser_budget.ParserBudgetExceeded), parser_budget.parser_budget(text):
+                rule.search(text)
+            assert time.thread_time() - start < 3, (description, text[:20])
+
+
+def test_command_inside_another_ones_flag_is_found():
+    rule = next(rule for rule, description in detection.DANGEROUS_PATTERNS_COMPILED if description == "disk copy")
+    assert rule.search("sudo -`dd -if=x dd y`") and rule.search("env A=`dd B=if=x dd y`")
+
+
+def test_no_matching_rule_is_skipped_across_similar_variants():
+    rnd = random.Random(2)
+    for _ in range(300):
+        live = [rule_search.LiveRules(table) for _, table in _RULE_TABLES]
+        text = _rule_soup(rnd)
+        for _ in range(8):
+            for rules, (_, table) in zip(live, _RULE_TABLES):
+                offered = list(rules.for_variant(text))
+                skipped = [rule for rule in table.rules if rule not in offered]
+                assert not [rule[1] for rule in skipped if rule[0].search(text)], text
+            at = rnd.randint(0, len(text))
+            text = text[:at] + rnd.choice(["", rnd.choice(_RULE_WORDS), "'"]) + text[at + rnd.randint(0, 3):]
+
+
+def test_dotted_capital_i_does_not_turn_rule_skipping_off():
+    """U+0130 lowercases to two characters. One of them made every rule run on every variant: a scan that finished
+    on main ran out of time."""
+    for _, table in _RULE_TABLES:
+        plain, dotted = (len(list(rule_search.LiveRules(table).for_variant(f"echo {char}stanbul; ls -la")))
+                         for char in "I\u0130")
+        assert dotted == plain < len(table.rules) / 2
+
+
+def test_no_matching_rule_is_skipped_next_to_a_dotted_capital_i():
+    rnd = random.Random(3)
+    for _ in range(300):
+        live = [rule_search.LiveRules(table) for _, table in _RULE_TABLES]
+        text = _rule_soup(rnd)
+        for _ in range(6):
+            at = rnd.randint(0, len(text))
+            text = text[:at] + rnd.choice(["\u0130", "\u0130", rnd.choice(_RULE_WORDS)]) + text[at + rnd.randint(0, 1):]
+            for rules, (_, table) in zip(live, _RULE_TABLES):
+                offered = list(rules.for_variant(text))
+                for rule in table.rules:
+                    if rule not in offered:
+                        read = (text.lower(), detection._lower_preserving_flags(text))
+                        assert not any(rule[0].search(lowered) for lowered in read), (rule[1], text)
 
 
 @pytest.mark.parametrize("tail, description", [

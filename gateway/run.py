@@ -7882,6 +7882,7 @@ class GatewayRunner(
         """
         if "active_agents" in kwargs:
             self._published_work_count = kwargs["active_agents"]  # see _republish_dropped_work_count
+            self._work_count_publishes = getattr(self, "_work_count_publishes", 0) + 1
 
         def _write() -> None:
             try:
@@ -7889,7 +7890,8 @@ class GatewayRunner(
 
                 write_runtime_status(**kwargs)
             except Exception:
-                pass
+                if "active_agents" in kwargs:
+                    self._published_work_count = float("inf")  # not on disk: the drain watcher's next tick rewrites it
 
         terminal = kwargs.get("gateway_state") in self._TERMINAL_GATEWAY_STATES
         try:
@@ -7899,14 +7901,10 @@ class GatewayRunner(
             on_loop = False
 
         if on_loop and not terminal:
-            try:
-                from gateway.status import submit_runtime_status_write
+            from gateway.status import submit_runtime_status_job
 
-                submit_runtime_status_write(**kwargs)
-                return
-            except Exception:
-                _write()
-                return
+            submit_runtime_status_job(_write)  # runs it inline itself when the lane refuses the job
+            return
 
         # Sync and terminal callers keep the established inline contract; the
         # public writer fences the lane for them.

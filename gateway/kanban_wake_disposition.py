@@ -43,6 +43,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, NamedTuple, Optional
 
+from hermes_cli.kanban_studio_load_wake import WAKE_SOURCE as _STUDIO_LOAD_WAKE
+
 AUTO, SURFACE, NONE = "auto", "surface", "none"
 VERDICTS = frozenset({AUTO, SURFACE, NONE})
 MODE_FORK = "fork"   # the only auto mode (t_cbd87e59: the history fold is deleted)
@@ -168,6 +170,10 @@ _TABLE: tuple = (
     # (hermes-home scripts/kanban-review-deadman.py) instead of a direct wake. The child does the
     # attended read: a bounded why-waits comment, or surface.
     _Row(4, "review_deadman", lambda c: c.kind == "review_deadman", AUTO, MODE_FORK),
+    # t_33fac8f7: held by the agent start line. A child per held card would add agents to the host that is
+    # refusing starts; the owner-wake puts every card due for one session in one turn.
+    _Row(4, "studio_load_hold", lambda c: c.kind == "mechanical_wake"
+         and c.payload.get("source") == _STUDIO_LOAD_WAKE, SURFACE),
     # t_6a70430e: a producer's card-owned mechanical wake (a detached job's failure/handoff, an obligation
     # routine wake), emitted as a ``mechanical_wake`` card event instead of a direct socket turn. The child
     # reads it and acknowledges (receipt + one comment, any open status) or surfaces it.

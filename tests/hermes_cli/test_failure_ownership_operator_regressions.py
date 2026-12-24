@@ -49,6 +49,8 @@ def test_proof_execution_report_refuses_nonexecution(tmp_path, body, accepted):
 
 def test_trigger_replacement_has_no_committed_gap(board):
     import sqlite3
+    board.execute('DROP TRIGGER failure_owner_terminal')
+    board.execute('CREATE TRIGGER failure_owner_terminal AFTER UPDATE OF status ON tasks BEGIN SELECT 1; END')
     peer = sqlite3.connect(board.execute('PRAGMA database_list').fetchone()[2], timeout=0)
     observed = []
     def trace(sql):
@@ -61,6 +63,21 @@ def test_trigger_replacement_has_no_committed_gap(board):
         board.set_trace_callback(None)
         peer.close()
     assert observed == [1], 'another connection saw the trigger absent during replacement'
+
+
+def test_repeat_migration_leaves_the_schema_cookie_alone(board):
+    """t_9fc68c9f: any DDL here makes every other process re-initialize the board."""
+    before = board.execute('PRAGMA schema_version').fetchone()[0]
+    h.fo.migrate(board)
+    assert board.execute('PRAGMA schema_version').fetchone()[0] == before
+
+
+def test_changed_trigger_text_is_still_replaced(board):
+    want = board.execute("SELECT sql FROM sqlite_master WHERE name='failure_legacy_insert'").fetchone()[0]
+    board.execute('DROP TRIGGER failure_legacy_insert')
+    board.execute('CREATE TRIGGER failure_legacy_insert BEFORE INSERT ON tasks BEGIN SELECT 1; END')
+    h.fo.migrate(board)
+    assert board.execute("SELECT sql FROM sqlite_master WHERE name='failure_legacy_insert'").fetchone()[0] == want
 
 
 def test_migration_does_not_commit_callers_transaction(board):

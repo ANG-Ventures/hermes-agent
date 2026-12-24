@@ -119,48 +119,6 @@ class ModelOverride:
                 out[key] = value
         return out
 
-    def merged_over(self, base: Optional["ModelOverride"]) -> "ModelOverride":
-        """Return self layered over *base*, field by field.
-
-        Used for per-task-beats-top-level: a task that pins only ``provider``
-        keeps the batch-level ``model`` instead of blanking it.  ``firepower``
-        is inherited too, so a batch-level justification covers the tasks it
-        authorised rather than forcing the reason to be repeated N times.
-        """
-        if base is None:
-            return self
-        return ModelOverride(
-            model=self.model if self.model is not None else base.model,
-            provider=(
-                self.provider if self.provider is not None else base.provider
-            ),
-            reasoning_effort=(
-                self.reasoning_effort
-                if self.reasoning_effort is not None
-                else base.reasoning_effort
-            ),
-            firepower=(
-                self.firepower if self.firepower is not None else base.firepower
-            ),
-            ttl=self.ttl if self.ttl is not None else base.ttl,
-        )
-
-    def as_delegation_cfg(self) -> Dict[str, Any]:
-        """Project onto the ``delegation:`` config shape.
-
-        ``_resolve_delegation_credentials`` consumes a config-shaped mapping;
-        emitting that shape lets the per-call route reuse the exact credential
-        resolution the config pin already goes through, instead of a parallel
-        code path that could resolve providers differently.
-        """
-        cfg: Dict[str, Any] = {}
-        if self.model:
-            cfg["model"] = self.model
-        if self.provider:
-            cfg["provider"] = self.provider
-        return cfg
-
-
 def _coerce_optional_text(value: Any, field: str) -> Optional[str]:
     """Accept a string (or None); reject anything else by name."""
     if value is None:

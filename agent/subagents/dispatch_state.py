@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import contextvars
 import threading
-import time
+from collections.abc import Sequence
 from functools import partial
-from typing import Any, Optional
+from typing import Any
 
-from agent.subagents.batch import _resolve_async_session_key, _waiting_on_resume
+from agent.subagents.batch import _waiting_on_resume
 from agent.subagents.child_run import _fabricated_entry
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES, _quiet
 from agent.subagents.registry import _active_subagents, _active_subagents_lock
@@ -53,27 +53,20 @@ def dispatch_note(states: list[str]) -> str:
 
 class FailureNotices:
     """Tells the parent of a detached batch about a failed child when it fails, not when the last sibling ends
-    (t_bdeaf853). Until the batch joins, siblings may still be building and the unit is not registered yet: the
-    child's future reports it, with the routing captured here on the parent's thread. From then on the join does."""
+    (t_bdeaf853). Until the batch joins, siblings may still be building: the child's future reports it, under the
+    record its unit got before the first child started (``child_starter``). From then on the join does."""
 
-    def __init__(self, enabled: bool, unit_id: str, task_list: list[dict[str, Any]], parent_agent: Any, *,
-                 origin_ui_session_id: str, origin_session_id: str, live_paths: list, show_paths: bool, **fields: Any) -> None:
+    def __init__(self, enabled: bool, unit_id: str, task_list: list[dict[str, Any]], *, live_paths: list,
+                 show_paths: bool, refused: Sequence[dict[str, Any]] = ()) -> None:
         self.unit_id, self.n_tasks, self.live_paths = unit_id, len(task_list), live_paths if show_paths else []
+        self._refused = refused  # the caller's live list: these tasks get no child
         self._lock, self._reported, self._watched = threading.Lock(), set(), set()
         self._joining = threading.Event()
-        self._origin: Optional[dict[str, Any]] = None
-        if enabled and self.n_tasks > 1:
-            from agent.subagents.background import _capture_routing_origin
-            session_key, ui_session_id = _resolve_async_session_key(parent_agent, origin_ui_session_id)
-            self._origin = {
-                **_capture_routing_origin(), "session_key": session_key, "origin_ui_session_id": ui_session_id,
-                "origin_session_id": origin_session_id, "parent_session_id": getattr(parent_agent, "session_id", None),
-                "goal": task_list[0]["goal"], "goals": [t["goal"] for t in task_list], "dispatched_at": time.time(),
-                **fields}
+        self._enabled = enabled and self.n_tasks > 1
 
     def watch(self, started: dict[int, Any]) -> None:
         """Report each child in ``started`` (index -> future, the caller's live dict) that fails before the join."""
-        if self._origin is None:
+        if not self._enabled:
             return
         for i in started.keys() - self._watched:
             self._watched.add(i)
@@ -86,7 +79,7 @@ class FailureNotices:
         exc = future.exception()
         entry = future.result() if exc is None else _fabricated_entry(i, "error", str(exc), None)
         siblings = [f for k, f in list(started.items()) if k != i]
-        if len(siblings) + 1 < self.n_tasks or any(not f.done() for f in siblings):
+        if len(siblings) + 1 + len(self._refused) < self.n_tasks or any(not f.done() for f in siblings):
             self.report(entry)
 
     def join_started(self) -> None:
@@ -95,18 +88,17 @@ class FailureNotices:
     def mute(self) -> None:
         """The call failed: its reply says so, and nothing more may arrive from it."""
         with self._lock:  # a report under way is queued before this returns; none follows
-            self._origin = None
+            self._enabled = False
 
     def report(self, entry: dict[str, Any]) -> None:
         index = entry.get("task_index")
         if entry.get("status") not in SUBAGENT_FAILURE_STATUSES or _waiting_on_resume(entry):
             return
         with self._lock, _quiet("task failure notice failed", exc_info=True):
-            origin = self._origin
-            if origin is None or index in self._reported:
+            if not self._enabled or index in self._reported:
                 return
             self._reported.add(index)
             from agent.subagents.background import push_task_failure_notice
             path = self.live_paths[index] if isinstance(index, int) and index < len(self.live_paths) else None
             push_task_failure_notice(self.unit_id, {**entry, **({"live_transcript": path} if path else {})},
-                                     n_tasks=self.n_tasks, origin=None if self._joining.is_set() else origin)
+                                     n_tasks=self.n_tasks)

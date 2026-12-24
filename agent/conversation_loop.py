@@ -2667,6 +2667,7 @@ def run_conversation(
     from agent.turn_finalizer import fence_result_reply, settle_held_final
     from agent.prompt_cache_lifecycle import end_turn_prompt_cache_warming
     from agent import turn_tool_tally
+    from agent.interrupt_control import export_intervention, reset_intervention
     from agent.voice_turn_route import end_voice_turn_route
     from agent.turn_observer_lifecycle import observe_turn_completion
     from agent.message_metadata import turn_token_scope
@@ -2678,7 +2679,7 @@ def run_conversation(
     if callable(_open_steer):
         _open_steer()
     # Steer / redirect / interrupt set this mid-turn; the result reports whether the turn ran untouched.
-    agent._turn_user_intervened = False
+    reset_intervention(agent)
     turn_tool_tally.reset(agent)
     agent._voice_review_reasoning = None
     # Images attached natively to this user turn stay visible to vision_analyze for the turn, so
@@ -2729,8 +2730,7 @@ def run_conversation(
         result = export_current_turn_boundary(agent, result, user_message)
     finally:
         agent._turn_user_row = None
-    if isinstance(result, dict):
-        result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
+    export_intervention(agent, result)
     turn_tool_tally.export(agent, result)
     turn_retry_receipt.export(agent, result)
     _close_durable_failed_turn(agent, result)

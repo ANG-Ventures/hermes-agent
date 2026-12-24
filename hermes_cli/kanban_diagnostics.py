@@ -191,6 +191,14 @@ def _runs_newest_first(runs) -> list[Any]:
 
 RuleFn = Callable[[Any, list[Any], list[Any], int, dict], list[Diagnostic]]
 
+#: Every event kind a rule reads; callers load only these (a card's log is mostly other kinds).
+#: A rule that reads a new kind adds it here.
+RULE_EVENT_KINDS = (
+    "blocked", "claim_rejected", "claimed", "commented", "completed", "completion_blocked_hallucination", "created",
+    "edited", "gave_up", "promoted", "reclaimed", "respawn_guarded", "review_requested", "spawned",
+    "suspected_hallucinated_references", "unblocked", "worker_bound",
+)
+
 
 def _aux_slot_explicit(slot: Any) -> bool:
     """True if the aux slot was user-configured: provider other than "auto",

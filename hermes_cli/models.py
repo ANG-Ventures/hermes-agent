@@ -137,10 +137,10 @@ class _SeamCatalogAliases(_CatalogAliases, GuardedDict):
         return dict(self.items())
 
 
-# Seeded from the raw rows (``dict.items``): a read through the lazy tables would parse models.dev and
+# Seeded from the raw rows (``stored_rows``): a read through the lazy tables would parse models.dev and
 # run plugin discovery during this import.
-_PROVIDER_MODELS = _SeamCuratedCatalog(__name__, "_PROVIDER_MODELS", dict.items(_PROVIDER_MODELS))
-_PROVIDER_ALIASES = _SeamCatalogAliases(__name__, "_PROVIDER_ALIASES", dict.items(_PROVIDER_ALIASES))
+_PROVIDER_MODELS = _SeamCuratedCatalog(__name__, "_PROVIDER_MODELS", provider_seam.stored_rows(_PROVIDER_MODELS))
+_PROVIDER_ALIASES = _SeamCatalogAliases(__name__, "_PROVIDER_ALIASES", provider_seam.stored_rows(_PROVIDER_ALIASES))
 
 
 def curated_models_in(g=None):

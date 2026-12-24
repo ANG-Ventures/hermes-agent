@@ -102,8 +102,82 @@ async def test_only_a_fallen_count_is_written(monkeypatch):
     with _cron_job():
         GatewayRunner._update_runtime_status(runner, "running")  # not only _persist_active_agents writes the count
         for _ in range(3):
-            runner._republish_dropped_work_count()
+            await runner._republish_dropped_work_count()
     for _ in range(3):
-        runner._republish_dropped_work_count()
+        await runner._republish_dropped_work_count()
     status.drain_runtime_status_lane()
     assert writes == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_retried_on_the_next_tick(monkeypatch):
+    """A count that never reached the file is not a published one: the zero must be written again."""
+    runner, _adapter = make_restart_runner()
+    real, attempts = status.write_runtime_status, []
+
+    def write(**kw):
+        attempts.append(kw["active_agents"])
+        if attempts == [1, 0]:
+            raise OSError("disk full")
+        return real(**kw)
+
+    monkeypatch.setattr(status, "write_runtime_status", write)
+    with _cron_job():
+        runner._persist_active_agents()
+        assert _published() == 1
+    await runner._republish_dropped_work_count()
+    assert _published() == 1, "the first zero write fails"
+    await runner._republish_dropped_work_count()
+    assert _published() == 0
+    await runner._republish_dropped_work_count()
+    status.drain_runtime_status_lane()
+    assert attempts == [1, 0, 0]
+
+
+@pytest.mark.asyncio
+async def test_the_tick_does_not_hold_the_loop_behind_a_dispatch_writing_the_registry():
+    """A dispatch holds the delegation registry's lock across its durable file write; the loop must keep running."""
+    from agent.subagents import background
+    runner, _adapter = make_restart_runner()
+    runner._published_work_count = 1  # the drop is published too, not only compared
+    held, release = threading.Event(), threading.Event()
+
+    def slow_dispatch():
+        with background._records_lock:
+            held.set()
+            release.wait(10)
+
+    writer = threading.Thread(target=slow_dispatch, daemon=True)
+    writer.start()
+    assert held.wait(10)
+    try:
+        tick = asyncio.create_task(runner._republish_dropped_work_count())
+        await asyncio.sleep(0)  # the tick runs up to its first real suspension
+        assert not tick.done(), "the tick read the count on the loop, behind the registry lock"
+    finally:
+        release.set()
+    await tick
+    writer.join(10)
+    assert _published() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_count_published_during_the_read_is_not_overwritten_by_the_older_read(monkeypatch):
+    """A delegation that starts and is published while the tick reads must not be published away as idle."""
+    runner, _adapter = make_restart_runner()
+    runner._published_work_count = 1  # an earlier unit, now ended
+    loop, live = asyncio.get_running_loop(), [0]
+
+    def turn_boundary():
+        live[0] = 1
+        runner._persist_active_agents()
+
+    def delegations():
+        seen = live[0]
+        if threading.current_thread() is not threading.main_thread():
+            loop.call_soon_threadsafe(turn_boundary)  # runs before the tick resumes with ``seen``
+        return seen
+
+    monkeypatch.setattr("gateway.run_shutdown._active_async_delegation_count", delegations)
+    await runner._republish_dropped_work_count()
+    assert live == [1] and _published() == 1

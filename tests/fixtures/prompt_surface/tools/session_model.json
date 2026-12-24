@@ -1,5 +1,5 @@
 {
-  "description": "Read or change this chat session's model, reasoning effort and speed tier. Change it only when the user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', 'priority speed', 'ultra fast'). 'set' takes effect after your current reply, through the same path as the user's /model, /reasoning and /fast, for this session only; your current turn keeps its model. Report the resolved provider/model/effort/speed from the result, or its refusal text verbatim; a refused part changes nothing. 'get' returns the effective route and where each part comes from. Effort xhigh/max/ultra and any speed only when the user asked for it in this message.",
+  "description": "Read or change this chat session's model, reasoning effort and speed tier. Change it only when the user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', 'priority speed', 'ultra fast'). 'set' takes effect after your current reply, through the same path as the user's /model, /reasoning and /fast, for this session only; your current turn keeps its model. Report the resolved provider/model/effort/speed from the result, or its refusal text verbatim; a refused part changes nothing. 'get' returns the effective route and where each part comes from. Effort xhigh/max/ultra and any speed only when the user asked for it in this message. When the user asks for ANOTHER chat's model, pass target.",
   "name": "session_model",
   "parameters": {
     "properties": {
@@ -20,6 +20,10 @@
       },
       "speed": {
         "description": "For set: fast (alias priority), ultrafast (alias 'ultra fast'), normal, or auto. Refused when this session's route (or the model being switched to) does not support the tier; never substitute another tier.",
+        "type": "string"
+      },
+      "target": {
+        "description": "Another chat of this gateway to read or change instead of this one: '<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its session key (a Telegram topic: only its session key). Omit for this chat. Only for a user on that platform's admin list; model and effort only, not speed. set needs that chat's mention or id in the user's message, and the chat idle.",
         "type": "string"
       }
     },

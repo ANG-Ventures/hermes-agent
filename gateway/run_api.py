@@ -557,6 +557,8 @@ class GatewayRuntimeAPI:
         self.app, self.runner, self.web_app = app, runner, web_app
 
     async def __call__(self, scope, receive, send):
+        from gateway.owner_reach import watch_listener
+        receive = watch_listener(scope, receive)
         if scope['type'] != 'websocket':
             return await self._serve(scope, receive, send)
         # Every WebSocket (a session, a terminal still resolving its argv, a console), counted from

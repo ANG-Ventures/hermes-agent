@@ -166,12 +166,12 @@ def test_quiet_called_in_a_real_turn_outlives_that_turn_only(mgr):
     assert not goals.load_goal("sess").report_quiet
 
 
-def _surface_turn(surface, mgr, monkeypatch, text, started):
+def _surface_turn(surface, mgr, monkeypatch, text, started, joined_at=0.0):
     """One finished turn through the surface's real post-turn hook."""
     import queue
     from types import SimpleNamespace
 
-    agent = SimpleNamespace(session_id="sess", _current_turn_timestamp=started)
+    agent = SimpleNamespace(session_id="sess", _current_turn_timestamp=started, _turn_input_joined_at=joined_at)
     history = [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
     if surface == "cli":
         from hermes_cli import cli_loops_mixin
@@ -209,3 +209,51 @@ def test_a_quality_gate_retry_is_the_loops_own_turn(mgr, monkeypatch, surface):
     retry = mgr.evaluate_after_turn("did a step")["continuation_prompt"]
     assert "a quality gate failed" in retry and goals.is_goal_synthetic_text(retry)
     assert _surface_turn(surface, mgr, monkeypatch, retry, mgr.clock["t"] + 1).report_quiet
+
+
+@pytest.mark.parametrize("surface", ["cli", "tui"])
+@pytest.mark.parametrize("joined, quiet", [(10, True), (60, False)])
+def test_cli_and_tui_end_the_quiet_for_a_message_that_joined_after_it(mgr, monkeypatch, surface, joined, quiet):
+    started = mgr.clock["t"]
+    mgr.clock["t"] += 30
+    mgr.quiet_reports()
+    state = _surface_turn(surface, mgr, monkeypatch, "look at the docs too", started, joined_at=started + joined)
+    assert state.report_quiet is quiet
+
+
+@pytest.mark.parametrize("surface", ["cli", "tui"])
+@pytest.mark.parametrize("joined, quiet", [(0, True), (60, False)])
+def test_a_message_steered_into_the_loops_own_turn_ends_the_quiet(mgr, monkeypatch, surface, joined, quiet):
+    """A natively steered turn (Codex app-server) has no row for the message: its newest one is the loop's."""
+    started = mgr.clock["t"]
+    mgr.clock["t"] += 30
+    mgr.quiet_reports()
+    state = _surface_turn(surface, mgr, monkeypatch, mgr.next_continuation_prompt(), started,
+                          joined_at=joined and started + joined)
+    assert state.report_quiet is quiet
+
+
+@pytest.mark.parametrize("wake", ["report", "check-in", "expired park"])
+@pytest.mark.parametrize("committed", [True, False])
+def test_a_claim_that_commits_and_then_raises_still_wakes(mgr, monkeypatch, wake, committed):
+    """The row already spends the wake: started by nobody, it was lost until the next one came due."""
+    if wake != "report":
+        mgr.set_report_minutes(0)
+    if wake == "expired park":
+        mgr.wait_for_seconds(60, reason="CI")
+    mgr.clock["t"] += 3600
+    scan, write = goals.GoalManager("sess"), goals._replace_row
+
+    def raising(*args):
+        if committed:
+            assert write(*args)
+        raise OSError("disk I/O error")
+    with monkeypatch.context() as m:
+        m.setattr(goals, "_replace_row", raising)
+        prompt = scan.idle_wake_prompt()
+    assert bool(prompt) is committed
+    if committed:                                       # an undispatched one can still be given back
+        assert goals.load_goal("sess").idle_wake_attempt == scan.state.idle_wake_attempt
+        assert scan.idle_wake_snapshot()["_row"] == goals._load_goal_raw("sess")[1]
+    else:
+        assert goals.GoalManager("sess").idle_wake_prompt()

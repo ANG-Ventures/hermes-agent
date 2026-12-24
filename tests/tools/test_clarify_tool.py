@@ -42,6 +42,12 @@ class TestClarifyToolBasics:
         assert "error" in result
         assert "responses" not in result
 
+    def test_headless_callback_answers_without_an_interactive_one(self):
+        question = [{"question": "Proceed?"}]
+        reply = _reply({}, outcome="undelivered")
+        assert json.loads(clarify_tool(question, headless_callback=lambda: reply))["outcome"] == "undelivered"
+        assert "not available" in json.loads(clarify_tool(question, headless_callback=lambda: None))["error"]
+
 
 class TestClarifyToolCallbackHandling:
     """Tests for callback error handling."""
@@ -338,6 +344,24 @@ class TestAskWithoutWaiting:
     def test_agent_must_say_whether_an_answer_is_irreversible(self):
         result = self._ask({"question": "Pay?", "choices": ["Yes", "No"]})
         assert "irreversible" in result["error"]
+
+    def test_a_malformed_question_is_an_error_even_when_nobody_can_answer(self, monkeypatch):
+        """The agent learns the form is wrong on this call, not on a later one that has a reader."""
+        posted, hooks = [], []
+        monkeypatch.setattr("tools.clarify_tool.human_input_request", lambda *a, **k: hooks.append(a))
+        nobody = {"answers": {}, "outcome": "undelivered", "notice": "nobody"}
+        question = {"question": "Pay?", "choices": ["Yes", "No"]}
+        kw = {"ask_callback": posted.append, "headless_callback": lambda: nobody}
+        assert "irreversible" in self._ask(question, **kw).get("error", "")
+        assert self._ask({**question, "irreversible": True}, **kw)["outcome"] == "undelivered"
+        assert posted == [] and hooks == []
+
+    def test_blocking_is_optional_and_off_by_default(self):
+        question = {"question": "Ship?", "choices": ["Yes", "No"], "irreversible": False}
+        asked = []
+        for extra in ({}, {"blocking": True}):
+            self._ask({**question, **extra}, ask_callback=lambda asks: asked.extend(asks) or True)
+        assert [ask["blocking"] for ask in asked] == [False, True]
 
     def test_unusable_questions_are_rejected_instead_of_cut(self):
         base = {"question": "Q?", "choices": ["a", "b"], "irreversible": False}
