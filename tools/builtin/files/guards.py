@@ -311,8 +311,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     notify_cb = _approval._gateway_notify_cb(session_key)
     if _approval.approvals_off():
         # ``delegation.subagent_auto_approve`` is the one unattended answer: a subagent's write ran before too.
-        subagent_yes = notify_cb is None and getattr(
-            _approval._resolve_cli_approval_callback(), "_is_auto_approve", False)
+        panel = _approval._resolve_cli_approval_callback()  # approval-gate-ok: channel lookup, asks nobody
+        subagent_yes = notify_cb is None and getattr(panel, "_is_auto_approve", False)
         return None if subagent_yes or not _approval.nobody_to_answer() else blocked.format(why=_NO_HUMAN)
 
     if notify_cb is not None:

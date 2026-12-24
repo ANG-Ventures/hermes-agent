@@ -485,9 +485,9 @@ def nobody_to_answer() -> bool:
     if platform in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS:
         return True
     if _is_gateway_approval_context() or platform == "api_server":
-        return (_gateway_notify_cb(get_current_session_key()) is None
-                or approval_context.is_api_turn_without_approver())
-    return _resolve_cli_approval_callback() is None
+        channel = _gateway_notify_cb(get_current_session_key())  # approval-gate-ok: channel lookup, asks nobody
+        return channel is None or approval_context.is_api_turn_without_approver()
+    return _resolve_cli_approval_callback() is None  # approval-gate-ok: channel lookup, asks nobody
 
 
 def _yolo_active() -> bool:
