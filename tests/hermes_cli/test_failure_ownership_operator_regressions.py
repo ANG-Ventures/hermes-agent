@@ -72,6 +72,41 @@ def test_repeat_migration_leaves_the_schema_cookie_alone(board):
     assert board.execute('PRAGMA schema_version').fetchone()[0] == before
 
 
+@pytest.mark.parametrize('before_authority', [True, False])
+def test_peer_commit_during_migration_does_not_fail_it(board, before_authority):
+    """t_4c51c02b: a read before the write lock pins a WAL snapshot; a peer commit then fails the first write."""
+    import sqlite3
+    if before_authority:
+        board.execute('PRAGMA foreign_keys=OFF')
+        for kind in ('trigger', 'table'):
+            for (name,) in board.execute(
+                    "SELECT name FROM sqlite_master WHERE type=? AND name GLOB 'failure_*'", (kind,)).fetchall():
+                board.execute(f'DROP {kind} {name}')
+    board.execute('CREATE TABLE peer_sentinel(value TEXT)')
+    assert board.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+    peer = sqlite3.connect(board.execute('PRAGMA database_list').fetchone()[2], timeout=0, isolation_level=None)
+    attempts = []
+
+    def trace(sql):
+        # Before every statement: the peer commits, or migrate() already holds the write lock.
+        try:
+            peer.execute("INSERT INTO peer_sentinel VALUES('x')")
+            attempts.append('committed')
+        except sqlite3.OperationalError as exc:
+            attempts.append(exc.sqlite_errorname)
+    board.set_trace_callback(trace)
+    try:
+        h.fo.migrate(board)
+    finally:
+        board.set_trace_callback(None)
+        peer.close()
+    assert attempts[0] == 'committed' and 'SQLITE_BUSY' in attempts
+    assert not board.in_transaction
+    assert board.execute('SELECT count(*) FROM failure_producers').fetchone()[0] == len(h.fo.PRODUCERS)
+    assert board.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN "
+                         "('failure_owner_terminal','failure_legacy_insert')").fetchone()[0] == 2
+
+
 def test_changed_trigger_text_is_still_replaced(board):
     want = board.execute("SELECT sql FROM sqlite_master WHERE name='failure_legacy_insert'").fetchone()[0]
     board.execute('DROP TRIGGER failure_legacy_insert')
