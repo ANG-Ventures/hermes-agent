@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from terminal_backends.credential_files import to_agent_visible_cache_path
-from tools.results import agent_readable_spill_path
 from tools.user_device.routes import current_machine_shell
 
 logger = logging.getLogger("tools.terminal_tool")
@@ -218,6 +217,7 @@ def _redact_spill_file(path, total_chars, command, env=None) -> list[tuple[str, 
     if not to_agent_visible_cache_path(path, host_spill=True):
         return [("output_total_chars", total_chars), ("truncation_note",
                 "Output exceeded the capture window (head+tail shown). Full output unavailable in this sandbox.")]
+    from tools.results import agent_readable_spill_path  # health: allow PLC0415 -- tools.results loads the model metadata stack
     path = agent_readable_spill_path(str(path), env, host_spill=True)
     if path is None:
         note = (f"Output exceeded the capture window (head+tail shown of {total_chars:,} chars). The full output is "
