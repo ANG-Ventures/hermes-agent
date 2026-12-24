@@ -142,14 +142,17 @@ def _build_asks(questions: List[dict], normalized: List[dict]) -> tuple:
 
 
 def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = True,
-                 ask_callback: Optional[Callable] = None) -> str:
+                 ask_callback: Optional[Callable] = None, headless_callback: Optional[Callable] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
     is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
     ``wait=False`` goes to ``ask_callback(asks) -> bool`` where the surface has one (messaging
-    gateway) and returns before anyone answers; elsewhere it asks and waits as usual."""
+    gateway) and returns before anyone answers; elsewhere it asks and waits as usual.
+    ``headless_callback() -> reply | None`` answers either form at once while nobody can be asked."""
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
+    if headless_callback is not None and (reply := headless_callback()) is not None:
+        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
     posting = not wait and ask_callback is not None
     if callback is None and not posting:
         return tool_error(_UNAVAILABLE)

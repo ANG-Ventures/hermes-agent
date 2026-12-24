@@ -47,6 +47,12 @@ def nobody_can_answer(runner) -> bool:
         name == "api_server" and is_api_turn_without_approver("session:respond"))
 
 
+def nobody_to_ask_reply(runner) -> Optional[dict]:
+    """clarify_tool's reply when nobody can answer right now, else ``None``. The tool asks on every call,
+    before it posts anything or tells observers that a person is being asked."""
+    return {"answers": {}, "outcome": "undelivered", "notice": NOBODY_TO_ASK} if nobody_can_answer(runner) else None
+
+
 def headless_reply(runner, *, finite: bool) -> Optional[dict]:
     """clarify_tool's immediate reply when nobody can answer this turn's question, else ``None``."""
     if finite:
@@ -54,9 +60,7 @@ def headless_reply(runner, *, finite: bool) -> Optional[dict]:
         # Answer headless at once, as main's _single_query_clarify_callback did in process.
         from gateway.session_finite import finite_clarify_reply
         return finite_clarify_reply()
-    if nobody_can_answer(runner):
-        return {"answers": {}, "outcome": "undelivered", "notice": NOBODY_TO_ASK}
-    return None
+    return nobody_to_ask_reply(runner)
 
 
 def text_fallback_coro(adapter, **send_kwargs):

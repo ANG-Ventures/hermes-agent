@@ -25,6 +25,7 @@ QUESTION = {"question": "Merge it?", "choices": ["Yes", "No"], "irreversible": F
 class _ClarifyAgent:
     wait = True
     results: list = []
+    before_clarify = staticmethod(lambda: None)
 
     def __init__(self, **_kwargs):
         self.tools = []
@@ -33,6 +34,7 @@ class _ClarifyAgent:
         # Prose written beside the clarify call, as the agent's stream delivery hands it over.
         if self.clarify_context_callback is not None:
             self.clarify_context_callback("Here is why I ask.")
+        type(self).before_clarify()
         type(self).results.append(json.loads(INLINE_TOOL_EXECUTORS["clarify"](
             self, {"wait": type(self).wait, "questions": [QUESTION]}, None)))
         return {"final_response": "done", "messages": [], "api_calls": 1}
@@ -105,7 +107,9 @@ def _api_turn(observers=(), capabilities=(), durable=False):
     live = SimpleNamespace(
         event_stream=SimpleNamespace(lock=threading.Lock(), observers=set(observers), execution={"admission_id": "a1"}),
         subscribers={"viewer": SimpleNamespace(capabilities=set(capabilities))})
-    return {"live": live, "durable_approvals": durable}
+    adapter = SimpleNamespace(
+        _model_routes={}, _select_agent_runtime=lambda _runtime, model, **_kwargs: (model, None, None, None))
+    return {"live": live, "durable_approvals": durable, "settings": {}, "history": None, "adapter": adapter}
 
 
 class _StreamObserver:
@@ -130,6 +134,48 @@ def test_api_server_turn_asks_only_when_a_client_can_answer(turn, nobody):
         assert nobody_can_answer(_Runner()) is nobody
     finally:
         api_execution.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [True, False])
+@pytest.mark.parametrize("answerable_at_call", [True, False])
+async def test_who_can_answer_is_read_at_the_call_not_at_turn_start(run_clarify, monkeypatch, wait, answerable_at_call):
+    """An API viewer that attaches or detaches after the turn's callbacks were wired."""
+    turn = _api_turn(capabilities=[] if answerable_at_call else ["session:respond"])
+    capabilities = turn["live"].subscribers["viewer"].capabilities
+    change = capabilities.add if answerable_at_call else capabilities.discard
+    monkeypatch.setattr(_ClarifyAgent, "before_clarify", staticmethod(lambda: change("session:respond")))
+    token = api_execution.set(turn)
+    try:
+        adapter, result, waits = await run_clarify(Platform.API_SERVER, wait=wait)
+    finally:
+        api_execution.reset(token)
+    if not answerable_at_call:
+        assert not any("Merge it?" in sent["content"] for sent in adapter.sent)
+        _assert_nobody_asked(result, waits)
+    elif wait:
+        assert len(waits) == 1 and result["responses"][0]["user_response"] == "Yes"
+    else:
+        assert waits == [] and result["outcome"] == "posted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("platform", "wait", "fired"), [
+    (Platform.WEBHOOK, True, []), (Platform.WEBHOOK, False, []), (Platform.TELEGRAM, False, []),
+    (Platform.TELEGRAM, True, ["on_human_input_request", "on_human_input_resolved"])])
+async def test_human_input_hooks_fire_only_when_someone_is_asked(run_clarify, monkeypatch, platform, wait, fired):
+    """A notification plugin on these hooks must not forward a question nobody can answer."""
+    from hermes_cli import plugins
+    seen, invoke = [], plugins.invoke_hook
+
+    def record(name, **kwargs):
+        if name.startswith("on_human_input"):
+            seen.append(name)
+        return invoke(name, **kwargs)
+    monkeypatch.setattr(plugins, "invoke_hook", record)
+    adapter, _, _ = await run_clarify(platform, wait=wait)
+    assert seen == fired
+    assert platform is not Platform.WEBHOOK or adapter.sent == []
 
 
 @pytest.mark.asyncio

@@ -815,10 +815,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             mem_notif = "on" if mem_notif else "off"
         agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
         agent.clarify_callback = self._clarify_callback_sync
-        from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, nobody_can_answer
+        from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, nobody_to_ask_reply
         agent.clarify_context_callback = None if want_interim_messages else clarify_context_sink(self)
-        # Without it, wait=false gets clarify_callback's immediate "nobody can be asked".
-        agent.ask_callback = None if nobody_can_answer(self) else self._ask_callback
+        agent.ask_callback = self._ask_callback
+        agent.clarify_headless_callback = lambda: nobody_to_ask_reply(self)  # asked per call: viewers come and go
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
