@@ -112,6 +112,7 @@ def test_log_lines_for_a_prompt_are_redacted_under_the_old_name(monkeypatch):
 
     monkeypatch.setenv("HERMES_REDACT_SECRETS", "false")  # the operator's setting does not reach a report
     key = "sk-proj-" + "a1B2c3D4e5F6g7H8" * 2
-    out = _redact_log_text(f"ERROR key {key} for person@example.com at https://h.test/cb?token=abc123def456")
+    token = "abc123" + "def456"  # split: the secret scan reads a joined literal as a real key
+    out = _redact_log_text(f"ERROR key {key} for person@example.com at https://h.test/cb?token={token}")
     assert out.startswith("ERROR key ")
-    assert not any(secret in out for secret in (key, "person@example.com", "abc123def456"))
+    assert not any(secret in out for secret in (key, "person@example.com", token))
