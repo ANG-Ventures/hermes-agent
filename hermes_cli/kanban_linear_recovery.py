@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import uuid
 from pathlib import Path
 
 from hermes_cli import kanban_linear_rebuild as locks
@@ -102,9 +103,16 @@ def _actor(node, field):
     return value.get("id") if isinstance(value, dict) and isinstance(value.get("id"), str) else None
 
 
-def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
+def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), withheld=None):
     """``excluded``: (task id, issue id) pairs a clean checkpoint committed by identity. Each must be read exactly
-    once, as that exact pair, and is then skipped before its text is looked at (it is never staged)."""
+    once, as that exact pair, and is then skipped before its text is looked at (it is never staged).
+    ``withheld`` (t_21816ec3): the checkpoint's names of texts Linear was never sent. What Linear holds under such a
+    name (an older text, or a write whose reply was lost) is not staged: a card whose own title or body is named
+    becomes a stub, with the comments and links that are not named. Its issue must be there when the checkpoint says
+    Linear confirmed one."""
+    from hermes_cli.kanban_linear_checkpoint import STUB_TITLE, Withheld
+
+    withheld = withheld or Withheld()
     scope = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id)
     prefix = f"{lt.URL_ROOT}{transport.namespace}/"
     issues, bindings, texts, details, relations = [], [], {}, {}, []
@@ -159,8 +167,9 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
                              f"issue {iid}: malformed excluded link state")
             seen_excluded.add((tid, iid))
             continue
+        stub = tid in withheld.stubs
         # A legacy `body` field could have been rewritten by Linear; only `src` preserves source bytes.
-        _checked(isinstance(card.get("title"), str) and isinstance(card.get("src"), str)
+        _checked(stub or isinstance(card.get("title"), str) and isinstance(card.get("src"), str)
                  and isinstance(node.get("title"), str) and node["title"] == card["title"]
                  and "description" in node and (node["description"] is None or isinstance(node["description"], str))
                  and (checkpoint or lt._same(node["description"], card["src"])),
@@ -168,7 +177,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
         seen_tasks[tid] = iid
         issues.append(identity.ScopedIssue(*scope, iid, identity.MIGRATED))
         bindings.append(identity.MigrationBinding(*scope, iid, tid))
-        texts[iid] = (card["title"], card["src"])
+        texts[iid] = (STUB_TITLE, None) if stub else (card["title"], card["src"])
 
         comment_index, links = raw.get("comments"), raw.get("links")
         _checked(isinstance(comment_index, dict) and isinstance(links, dict), f"issue {iid}: missing record indexes")
@@ -184,6 +193,9 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             _checked(re.fullmatch(r"[1-9][0-9]{0,18}", key) and key not in seen_comments and isinstance(entry, dict),
                      f"issue {iid}: malformed or repeated migrated comment key")
             cid = entry.get("id")
+            if key in withheld.comments:
+                seen_comments.add(key)
+                continue   # its comment, if Linear has one, is counted as unbound
             _checked(isinstance(cid, str) and cid in live and cid not in bound,
                      f"issue {iid}: missing or multiply bound comment")
             comment = live[cid]
@@ -216,6 +228,11 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             comments.append({"id": int(key), "remote_id": cid, "body": body, **exact})
         details[iid] = {"comments": sorted(comments, key=lambda c: c["id"]),
                         "unbound_comments": len(live) - len(bound), "removed_links": []}
+        if tid in withheld.by_card:
+            details[iid]["withheld"] = withheld.detail(tid)
+        if stub:   # neither its text nor its status and priority in Linear are the card's current ones
+            pending_links.append((iid, tid, links))
+            continue
         if checkpoint:
             details[iid]["checkpoint_stored_description"] = node["description"]
         if checkpoint or "status" in card or "priority" in card:
@@ -225,6 +242,16 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]
         pending_links.append((iid, tid, links))
 
+    for tid, iid in withheld.issues.items():
+        _checked(seen_tasks.get(tid) == iid, f"card {tid}: its issue {iid} is missing")
+    for tid in sorted(withheld.stubs - set(seen_tasks)):
+        # No issue in Linear: a private placeholder id carries the stub in the stage, and `show` reports no issue.
+        iid = seen_tasks[tid] = str(uuid.uuid5(uuid.NAMESPACE_URL, prefix + tid))
+        issues.append(identity.ScopedIssue(*scope, iid, identity.MIGRATED))
+        bindings.append(identity.MigrationBinding(*scope, iid, tid))
+        texts[iid] = (STUB_TITLE, None)
+        details[iid] = {"comments": [], "unbound_comments": 0, "removed_links": [],
+                        "withheld": {**withheld.detail(tid), "issue_absent": True}}
     for iid, tid, links in pending_links:
         for key, entry in links.items():
             parent, sep, child = key.partition(">")
@@ -233,6 +260,8 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
                      f"issue {iid}: malformed link or missing endpoint")
             # Before active or deleted handling: an edge from an excluded record onto an included one crosses.
             _checked(parent not in excluded_tasks, f"issue {iid}: link crosses the excluded identity set")
+            if key in withheld.links:
+                continue
             if "deleted" in entry:
                 # Only a surviving child is needed for a removal; it never enters the active graph.
                 try:
@@ -322,14 +351,14 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
             transport = bind()
         excluded = cp.excluded_pairs(witness)
         issues, bindings, relations, texts, details, unscoped = _inventory(
-            transport, enrollment, witness is not None, excluded)
+            transport, enrollment, witness is not None, excluded, cp.Withheld((witness or {}).get(cp.TEXTS)))
         with tempfile.TemporaryDirectory(prefix=".linear-rebuild-", dir=path.parent) as scratch:
             candidate = Path(scratch) / "records.db"
             if witness is not None:
                 rows = cp.visible_rows(bindings, relations, texts, details)
                 _checked(cp.digest(witness, rows) == witness["digest"], "inventory does not match checkpoint")
                 for detail in details.values():
-                    del detail["checkpoint_stored_description"]
+                    detail.pop("checkpoint_stored_description", None)   # a stub has none
             # t_d94d416c: attribution provenance is the checkpoint comparison above, nothing else: certified only when
             # the witness digest (which binds author and created_at) matched; otherwise only an uncertified record.
             for detail in details.values():
@@ -353,4 +382,5 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
     return (result, sum(len(d["comments"]) for d in details.values()),
             sum(len(d["removed_links"]) for d in details.values()), unscoped,
             "matched-to-checkpoint" if witness is not None else "unknown", len(excluded),
-            cp.withheld_count(witness) if witness is not None else "unknown")
+            cp.withheld_count(witness) if witness is not None else "unknown",
+            witness.get(cp.TEXTS) if witness is not None else "unknown")

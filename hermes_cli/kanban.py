@@ -446,6 +446,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 section = kbs._board_owner_kanban_section()
                 kbs.large_enrollment(kbs.linear_board_entry(section, board))
                 kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
+                kbs.withheld_texts(kbs.linear_board_entry(section, board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5799,15 +5800,28 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness, excluded, withheld = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded, withheld, texts = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} unscoped_issues={unscoped} excluded={excluded} withheld={withheld} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          f"withheld_texts={texts if texts == 'unknown' else len((texts or {}).get('texts', ()))} "
+          f"excluded={excluded} withheld={withheld} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
+    if texts and texts != "unknown":   # t_21816ec3: every text Linear was never sent, by name
+        for card, field, code, _ in texts["texts"]:
+            print(f"withheld text: {card} {field} {code}" + ("; the card is a stub" if field in ("title", "body") else ""))
+        for card, w in sorted(texts["waiting"].items()):
+            print(f"withheld behind {card}: comments={len(w['comments'])} links={len(w['links'])}")
     return 0
+
+
+def _withheld_texts_note(texts) -> str:
+    """`` withheld_texts=N (code=n, ...)`` for a checkpoint line; '' when Linear holds every text."""
+    return (f" withheld_texts={len(texts['texts'])} ("
+            + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
 
 
 def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
@@ -5874,7 +5888,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
-                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.CHECKPOINT_KEY})
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
+                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -6018,7 +6033,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         else:
             print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
                   f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}; "
+                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
+                  f"{_withheld_texts_note(got[checkpoint.TEXTS])}; "
                   "projected records only")
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
@@ -6073,18 +6089,23 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if lo.sendable(conn, card):
             todo.append(card)
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    unsent = 0
     for card in todo:
         out = outs[card]
         if out.status != lo.CONFIRMED:
             held += 1
+            unsent += out.status == lo.PENDING
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
-    if checkpoint_on and (refused or not held):   # publish refuses for ``refused`` and drops an older clean witness
+    # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
+    # what is unsent is only refused texts.
+    if checkpoint_on and (refused or held == (unsent if enr.get(checkpoint.TEXTS) else 0)):
         try:
-            generation = checkpoint.publish(conn, board, enr, capture, tr)
-            print(f"checkpoint: confirmed generation={generation}; projected records only")
+            witness = checkpoint.publish(conn, board, enr, capture, tr)
+            print(f"checkpoint: confirmed generation={witness['generation']}"
+                  f"{_withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     return (3 if held else 0), tr

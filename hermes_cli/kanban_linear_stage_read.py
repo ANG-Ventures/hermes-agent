@@ -47,6 +47,11 @@ A recovered comment from an attributed index entry (t_d94d416c) also carries ``a
 ``matched-to-checkpoint`` only when the recovery checkpoint's digest (which binds both values) matched. Informational,
 never authorization. Comments without attribution keep their previous shape (author/time unavailable).
 
+A rebuilt card with a text the send filter refuses (t_21816ec3) also carries ``recovery.withheld_texts``: ``[{"field",
+"code"}, ...]``, the names its checkpoint certified; that text is not in the result. When the card's own title or body
+is one of them the card is a stub: ``recovery.stub`` true, a fixed title, ``body`` None, ``recovery.waiting_comments``
+and ``recovery.waiting_parents`` for what waits behind it, and ``stage.issue_id`` None when Linear has no issue for it.
+
 Fields in ``unavailable`` are absent from the result, never defaulted or inferred (no history, placement,
 diagnostics, worker context, notifications, approval, home or boomerang state).
 
@@ -64,6 +69,7 @@ from typing import Any, Dict, List, Tuple
 
 from hermes_cli import sqlite_safe_read as _ssr
 from hermes_cli.kanban_db import VALID_LINK_KINDS
+from hermes_cli.kanban_linear_checkpoint import _CODE, _FIELD
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
@@ -164,6 +170,19 @@ def _read(conn: sqlite3.Connection) -> Tuple[list, list, list, Any]:
             _rows(conn, "linear_stage_edges", _EDGE_COLS), details)
 
 
+def _verify_withheld(w, comments):
+    """The optional ``withheld`` details key (``kanban_linear_checkpoint.Withheld.detail``); ValueError when malformed."""
+    texts, stub = w["texts"], w["stub"]
+    if (set(w) - {"issue_absent"} != {"texts", "stub", "comments", "links"} or w.get("issue_absent", True) is not True
+            or not texts or any(len(t) != 2 or not _FIELD.fullmatch(t[0]) or not _CODE.fullmatch(t[1]) for t in texts)
+            or stub is not any(field in ("title", "body") for field, _ in texts)
+            or any(type(c) is not int or c < 1 for c in w["comments"])
+            or any(not _TASK_ID_RE.fullmatch(p) for p in w["links"])
+            or (not stub and (w["comments"] or w["links"] or "issue_absent" in w))
+            or {c["id"] for c in comments} & {*w["comments"], *(int(f.partition(":")[2]) for f, _ in texts if ":" in f)}):
+        raise ValueError
+
+
 def _verify_details(rows, task_ids, active_pairs):
     out, seen_local, seen_remote = {}, set(), set()
     try:
@@ -181,7 +200,9 @@ def _verify_details(rows, task_ids, active_pairs):
             d["record"] = ({"availability": "recorded", "status": status, "priority": priority, "note": RECORD_NOTE}
                            if record else
                            {"availability": "unknown", "status": None, "priority": None, "note": RECORD_NOTE})
-            fields = set(d) - {"comments", "unbound_comments", "record"}
+            if "withheld" in d:
+                _verify_withheld(d["withheld"], comments)
+            fields = set(d) - {"comments", "unbound_comments", "record", "withheld"}
             if fields == {"removed_parents"}:  # cache written by the pair-only reader
                 removed = [{"id": p, "kind": None} for p in d.pop("removed_parents")]
                 d["removed_links"] = removed
@@ -348,6 +369,14 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
                                   "partial" if any(link["kind"] is None for link in removed) else "exact"),
             "record": details[task_id]["record"],
         }}
+        held = details[task_id].get("withheld")
+        if held:
+            more = recovery_view["recovery"]
+            more["withheld_texts"] = [{"field": field, "code": code} for field, code in held["texts"]]
+            if held["stub"]:
+                more.update(stub=True, waiting_comments=held["comments"], waiting_parents=held["links"],
+                            card_body="withheld: this is a stub, not the card's title and body")
+                issue_id = None if held.get("issue_absent") else issue_id
     return {
         "schema": RESULT_SCHEMA,
         "task": {"id": task_id, "title": title, "body": description, "status": status, "assignee": None},
