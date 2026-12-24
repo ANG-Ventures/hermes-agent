@@ -3,6 +3,8 @@
 - ``patterns``: normalization, tokenizing and the pattern tables; the entry point the gate calls.
 - ``wrappers``: command-position normalization for the hardline floor.
 - ``parser_budget``: work bounds for the shell scanners and the budgeted lexer.
+- ``prompt_expansion``: ``${name@P}`` / PS4, which run text that reads as data.
+- ``rule_search``: bounded search over the pattern tables.
 - ``shell_tokens``: the span-keeping shell word lexer.
 - ``shell_heredoc``: heredoc masking for shell-command scanners.
 - ``quoted_newlines``: quote-aware newline masking.
