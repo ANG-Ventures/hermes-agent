@@ -42,8 +42,8 @@ def board_tasks(
     if q:
         match, needle = "{} LIKE ? ESCAPE '\\'", "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
         if not q.isascii():  # LIKE folds ASCII case only; the Python call per row is slower, so only when needed
-            conn.create_function("board_lower", 1, _lower, deterministic=True)
-            match, needle = "instr(board_lower(CAST({} AS BLOB)), ?)", q.lower()
+            conn.create_function("board_fold", 1, _fold, deterministic=True)
+            match, needle = "instr(board_fold(CAST({} AS BLOB)), ?)", q.casefold()
         text = ("(id || ' ' || title || ' ' || COALESCE(body, '') || ' ' || COALESCE(result, '') || ' ' ||"
                 " COALESCE(assignee, '') || ' ' || COALESCE(tenant, ''))")
         where += (f" AND ({match.format(text)}"
@@ -67,9 +67,9 @@ def board_tasks(
     return [kanban_db.Task.from_row(cards[r["id"]]) for r in order.fetchall() if r["id"] in cards], sum(r["n"] for r in rows)
 
 
-def _lower(raw: Optional[bytes]) -> Optional[str]:
+def _fold(raw: Optional[bytes]) -> Optional[str]:
     # Bytes, because SQLite fails the whole query on a cell that is not valid UTF-8.
-    return None if raw is None else raw.decode("utf-8", "replace").lower()
+    return None if raw is None else raw.decode("utf-8", "replace").casefold()
 
 
 def _placeholders(ids: list) -> str:

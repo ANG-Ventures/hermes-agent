@@ -42,6 +42,7 @@ def seeded(tmp_path, monkeypatch):
         conn.execute("INSERT INTO task_runs(task_id, status, started_at, summary) VALUES ('t_d0003', 'completed', 1, 'haystack')")
         conn.execute("UPDATE tasks SET title = 'Échéance de livraison' WHERE id = 't_d0005'")
         conn.execute("UPDATE tasks SET body = CAST(x'ff' || 'RÉSUMÉ' AS TEXT) WHERE id = 't_d0006'")
+        conn.execute("UPDATE tasks SET title = 'ΚΟΣΜΟΣ' WHERE id = 't_d0009'")
         conn.execute("UPDATE tasks SET session_id = CASE id WHEN 't_d0007' THEN 'unhomed' WHEN 't_d0008' THEN NULL ELSE 's1' END")
         conn.execute("INSERT INTO task_comments(task_id, author, body, created_at) VALUES ('t_d0229', 'ann', 'hi', 1)")
     return naming_board(TestClient(app))
@@ -79,6 +80,7 @@ def test_cards_leave_out_drawer_text_and_the_response_is_compressed(seeded):
     ({"q": "haystack"}, ["t_d0003"]),      # run summary
     ({"q": "t_d0004"}, ["t_d0004"]),
     ({"q": "échéance"}, ["t_d0005"]),      # any case outside ASCII too
+    ({"q": "ΚΟΣ"}, ["t_d0009"]),           # a final sigma lowercases differently from one inside a word
     ({"q": "résumé"}, ["t_d0006"]),        # in a cell that is not valid UTF-8
     ({"home": "unstamped"}, ["t_d0008", "t_d0007"]),  # no home session: NULL or the stored ``unhomed``
     ({"assignee": "ann"}, [f"t_d{i:04d}" for i in range(4, -1, -1)]),
