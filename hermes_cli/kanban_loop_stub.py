@@ -41,10 +41,8 @@ _SPAWN_NAMES = (
     "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
     "HERMES_GATEWAY_INSTALL_DISABLED", "BROWSER_LEASE_URL", "BROWSER_LEASE_TOKEN", "BROWSER_LEASE_CLASS",
     "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
-# Never sent, even when the profile's .env defines them: board authority, and names that are the host's own.
+# Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
 _NEVER_SENT = frozenset({
-    "HERMES_KANBAN_OWNER_PID", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_EXIT_FILE",
-    "HERMES_KANBAN_LINEAGE", "HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_WORKSPACES_ROOT",
     "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR"})
 _SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
 _HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
@@ -117,7 +115,8 @@ def derive_config(cfg: dict) -> dict:
 def loop_env(home: Path) -> dict[str, str]:
     """The profile's whole ``.env`` (owner ruling 2026-12-24) plus the card's own spawn values."""
     from agent.secret_scope import build_profile_secret_scope
-    env = {k: v for k, v in build_profile_secret_scope(home).items() if k not in _NEVER_SENT}
+    env = {k: v for k, v in build_profile_secret_scope(home).items()
+           if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
     env.update({k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ})
     env.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
     return env
@@ -151,7 +150,7 @@ def ssh_argv(commit: str, task_id: str) -> list[str]:
     """The one connection. The host starts only the named commit's generation, with its environment and the gate;
     anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
     from hermes_cli.kanban_worker_pool import _ssh_argv
-    env = os.environ
+    env = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])["env"]
     host = SimpleNamespace(ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
                            target=f"{env['TERMINAL_SSH_USER']}@{env['TERMINAL_SSH_HOST']}")
     boot = ("import sys; sys.path.insert(0, sys.argv.pop()); "
@@ -245,10 +244,8 @@ class Stub:
 
     def ended(self, rc: int) -> int:
         """Exit code for a connection that ended with no receipt from the loop."""
-        from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
-        with connect_closing() as conn:
-            task, events = kb.get_task(conn, self.task), kb.list_events(conn, self.task)
+        from hermes_cli.kanban_db_dispatch import task_and_events
+        task, events = task_and_events(self.task)
         if task is None or str(task.current_run_id) != os.environ.get("HERMES_KANBAN_RUN_ID"):
             return 0                                                       # handed back before the connection ended
         if not self.started and 0 <= rc != 255:

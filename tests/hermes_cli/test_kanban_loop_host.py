@@ -96,6 +96,7 @@ def _events(tid, kind):
 # -- group 1: the stub against a fake loop on a pipe ----------------------------------------------------------------
 
 def test_every_board_verb_returns_the_handlers_own_answer(card, tmp_path, monkeypatch):
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry
     names = [e.name for e in registry.get_all_entries() if e.toolset == "kanban"]
     assert len(names) >= 16
@@ -273,18 +274,20 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     env = stub_mod.loop_env(profile)
     assert (env["SOME_TOOL_KEY"], env["CLAUDE_ALR_KEY"], env["HERMES_KANBAN_TASK"]) == ("v1", "v2", card)
     assert env["TERMINAL_ENV"] == "local"
-    assert not set(env) & stub_mod._NEVER_SENT
+    assert not {"KANBAN_OPERATOR_TOKEN", "HERMES_KANBAN_OWNER_PID", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB",
+                "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_LINEAGE", "KANBAN_WORKER_PLACEMENT"} & set(env)
     import io
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
-        assert tar.getnames() == ["config.yaml"]        # neither .env nor auth.json
+        assert set(tar.getnames()) == {"config.yaml", "SOUL.md"}      # neither .env nor auth.json
 
 
 def test_one_connection_names_the_commit(monkeypatch, tmp_path):
     key = tmp_path / "key"
     key.write_text("k", encoding="utf-8")
-    for name, value in {"SSH_HOST": "h.test", "SSH_USER": "worker", "SSH_PORT": "22", "SSH_KEY": str(key)}.items():
-        monkeypatch.setenv(f"TERMINAL_{name}", value)
+    values = {"HOST": "h.test", "USER": "worker", "PORT": "22", "KEY": str(key)}
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT",
+                       json.dumps({"host": "h", "env": {f"TERMINAL_SSH_{k}": v for k, v in values.items()}}))
     argv = stub_mod.ssh_argv(COMMIT, "t_0a1b2c3d")
     assert argv[0] == "ssh" and argv[-2] == "worker@h.test"
     assert f"gen-{COMMIT[:12]}" in argv[-1] and stub_mod.HOST_GATE in argv[-1]

@@ -10081,6 +10081,12 @@ def _loops_on_host(conn, task_id: str, body: Optional[str], host) -> bool:
     return opted_in(conn, task_id)
 
 
+def task_and_events(task_id: str) -> tuple:
+    """``(task, events)`` of one card on the ambient board, for the host-loop stub."""
+    with _kb.connect_closing() as conn:
+        return _kb.get_task(conn, task_id), _kb.list_events(conn, task_id)
+
+
 def _default_spawn(
     task: Task,
     workspace: str,

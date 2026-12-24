@@ -172,7 +172,8 @@ def main() -> None:
         os.dup2(null.fileno(), 0)
     os.dup2(2, 1)
     with contextlib.suppress(PermissionError):
-        os.setsid()                         # already a group leader under sshd
+        # detached-spawn: ok — no child: this process leads the group it ends itself when its connection closes
+        os.setsid()
     start = link.read_start()
     check_ready(start)
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
