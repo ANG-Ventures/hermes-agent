@@ -166,16 +166,19 @@ async def test_a_count_published_during_the_read_is_not_overwritten_by_the_older
     """A delegation that starts and is published while the tick reads must not be published away as idle."""
     runner, _adapter = make_restart_runner()
     runner._published_work_count = 1  # an earlier unit, now ended
-    loop, live = asyncio.get_running_loop(), [0]
+    loop, live, published = asyncio.get_running_loop(), [0], threading.Event()
 
     def turn_boundary():
         live[0] = 1
         runner._persist_active_agents()
+        published.set()
 
     def delegations():
         seen = live[0]
         if threading.current_thread() is not threading.main_thread():
-            loop.call_soon_threadsafe(turn_boundary)  # runs before the tick resumes with ``seen``
+            loop.call_soon_threadsafe(turn_boundary)
+            # The tick must resume with ``seen`` after it: a read that ends before the tick awaits it lets no turn in.
+            assert published.wait(30)
         return seen
 
     monkeypatch.setattr("gateway.run_shutdown._active_async_delegation_count", delegations)
