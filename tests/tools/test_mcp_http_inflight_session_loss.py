@@ -83,6 +83,16 @@ def mcp_loop(monkeypatch, tmp_path):
     runtime._ensure_mcp_loop()
 
 
+def _wait_until_in_flight(session, caller):
+    # The handler works before it sends: the trust lookup of a server with no trust record runs a
+    # plugin discovery, 0.2 s idle and over 0.5 s on a loaded 4-core runner (t_9852f8b2).
+    deadline = time.monotonic() + 30
+    while not session.calls:
+        assert caller.is_alive(), "the call ended before it reached the session"
+        assert time.monotonic() < deadline, "the call never reached the session"
+        time.sleep(0.01)
+
+
 def _reconnect_requested(server):
     # _signal_reconnect sets the event via call_soon_threadsafe.
     for _ in range(50):
@@ -125,9 +135,10 @@ def test_session_replaced_by_reconnect_fails_inflight_call_fast(mcp_loop):
         handler = handlers._make_tool_handler("srv-http-swap", "hacr", 12.0)
         out = {}
         th = threading.Thread(target=lambda: out.setdefault("r", handler({})))
-        t0 = time.monotonic()
         th.start()
-        time.sleep(0.5)
+        # Swapped any earlier, the call would start on the new session and lose nothing.
+        _wait_until_in_flight(session, th)
+        t0 = time.monotonic()
         # The server task rebuilt the transport: a fresh session object.
         server.session = _HangingSession(_hang)
         th.join(20)
