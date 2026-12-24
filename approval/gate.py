@@ -1622,7 +1622,8 @@ def _run_approval_gate(
     an explicit ``*_deny_message`` (the file-tool write gates word their own). ``pattern_keys``
     (default ``[pattern_key]``) are what a session/always answer persists. ``require_human`` (an
     explicit ``approvals.tools: ask`` rule): neither yolo nor an unattended approve-mode
-    answers it (``approvals.mode: off`` does with a person present, :func:`unasked_answer`), nor an automated callback marked ``_is_auto_approve``; only a person does, else it blocks.
+    answers it, nor an automated callback marked ``_is_auto_approve``; only a person does, else it blocks.
+    ``approvals.mode: off`` asks nobody: it runs with a person present, else blocks (:func:`unasked_answer`).
     ``once_only`` skips the session-cache short-circuit and offers neither session nor always.
     """
     # Hardline blocks are the caller's job BEFORE this gate, so yolo here only skips the recoverable approval layer.
