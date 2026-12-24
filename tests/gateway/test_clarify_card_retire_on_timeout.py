@@ -209,7 +209,7 @@ def test_a_question_that_raises_is_closed(monkeypatch):
     """Otherwise ``owner_reach`` would text the owner about a question nobody waits on."""
     from gateway import run_turn_runner
     closed = []
-    monkeypatch.setattr(run_turn_runner.Asked, "closed", lambda self: closed.append(self.questions))
+    monkeypatch.setattr(run_turn_runner.Asked, "closed", lambda self: closed.append([q["question"] for q in self.questions]))
 
     def boom(*args, **kwargs):
         raise RuntimeError("card")

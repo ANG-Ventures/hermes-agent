@@ -80,7 +80,7 @@ class Fleet:
             await self.settle()
 
     async def ask(self, name="default", text="Ship it?", key="k1"):
-        await self.gateways[name].arm(key, text, SOURCE, since=self.clock(), message_id="55")
+        await self.gateways[name].arm(key, text, SOURCE, since=self.clock(), message_id="55", asks=[], session_key="")
 
     def ledger(self):
         return [json.loads(line) for line in (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()]
@@ -446,7 +446,7 @@ async def test_a_room_name_with_a_line_separator_keeps_the_ledger_readable(fleet
     reach = fleet.start()
     await fleet.run(60)
     room = SessionSource(platform=Platform.DISCORD, chat_id="7", chat_name="ops\u2028room", user_id=OWNER, guild_id="9")
-    await reach.arm("k1", "Ship it?", room, since=fleet.clock.now, message_id="55")
+    await reach.arm("k1", "Ship it?", room, since=fleet.clock.now, message_id="55", asks=[], session_key="")
     await fleet.run(TEXT_AFTER_S + 60)
     assert len(fleet.sent) == 1
 

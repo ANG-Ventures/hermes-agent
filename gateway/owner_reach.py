@@ -76,6 +76,8 @@ class _Question:
     link: str
     since: float  # an owner event at or after this cancels
     due: float
+    asks: list[dict] = field(default_factory=list)  # what ``text`` was made from, for ``close``
+    session_key: str = ""
     texted: bool = False
     busy: bool = False
     hold_until: float = field(init=False)
@@ -151,7 +153,8 @@ class OwnerReach:
             self._spawn(self._record_event(dropped, "unknown: the clock was set back"))
         self._clock_offset = offset
 
-    async def arm(self, key: str, text: str, source: Any, *, since: float, message_id: Optional[str]) -> None:
+    async def arm(self, key: str, text: str, source: Any, *, since: float, message_id: Optional[str],
+                  asks: list[dict], session_key: str) -> None:
         platform = source.platform.value
         if not self.is_owner(platform, source.user_id):
             await self._log("not_armed", key, why="the turn does not answer the owner")
@@ -168,12 +171,26 @@ class OwnerReach:
             where = f"Discord, {name}"
             chat = source.thread_id or source.prospective_thread_id or source.chat_id
             link = f"https://discord.com/channels/{source.guild_id}/{chat}/{message_id}"
-        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S)
+        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S, asks, session_key)
         await self._log("asked", key, where=where, link=link)
 
     def withdraw(self, key: str) -> None:
         """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
         if self.questions.pop(key, None) is not None:
+            self._append("cancelled", key, why="the question was closed")
+
+    def close(self, session_key: str) -> None:
+        """The agent closed some posted questions of this chat (``_closed``). Runs on the agent thread."""
+        cancelled = []
+        for q in list(self.questions.values()):
+            if q.session_key != session_key:
+                continue
+            q.asks = [ask for ask in q.asks if (session_key, ask.get("ref")) not in _closed]
+            if q.asks:
+                q.text = _summary(q.asks)
+            elif self.questions.pop(q.key, None) is not None:
+                cancelled.append(q.key)
+        for key in cancelled:  # last: on a full disk the ledger raises
             self._append("cancelled", key, why="the question was closed")
 
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
@@ -483,26 +500,46 @@ def owner_ids(platform: str) -> frozenset[str]:
     return _active.owner_ids.get(platform, frozenset()) if _active is not None else frozenset()
 
 
+# (session key, ref) of each ``wait=false`` question its agent closed. Kept, not only applied to the questions
+# open now: one can be closed while its message is still being sent.
+_closed: set[tuple[str, str]] = set()
+
+
+@_hook
+def close(session_key: str, refs: list[str]) -> None:
+    """``clarify(close=[...])``: he is no longer reached about these questions of this chat."""
+    if _active is not None:
+        _closed.update((session_key, ref) for ref in refs)
+        _active.close(session_key)
+
+
+def _summary(questions: list[dict]) -> str:
+    more = f" (and {len(questions) - 1} more)" if len(questions) > 1 else ""
+    return questions[0]["question"] + more
+
+
 class Asked:
     """The blocking questions of one message, from the moment the agent asked them."""
 
-    def __init__(self, questions: list[dict]) -> None:
-        self.questions: list[str] = []
+    def __init__(self, questions: list[dict], session_key: str = "") -> None:
+        self.questions: list[dict] = []
+        self.session_key = session_key
         self.key, self.since = uuid.uuid4().hex, time.time()
         self._read(questions)
 
     @_hook
     def _read(self, questions: list[dict]) -> None:
-        self.questions = [q["question"] for q in questions if q.get("blocking")]
+        self.questions = [q for q in questions if q.get("blocking")]
 
     @_hook
     async def posted(self, source: Any, result: Any, *, exact: bool = True) -> None:
         """The message is in the chat: start the timer. ``exact``: ``result`` names the message with the question."""
         if _active is None or not self.questions or not result.success:
             return
-        more = f" (and {len(self.questions) - 1} more)" if len(self.questions) > 1 else ""
-        await _active.arm(self.key, self.questions[0] + more, source, since=self.since,
-                          message_id=result.message_id if exact and not result.continuation_message_ids else None)
+        await _active.arm(self.key, _summary(self.questions), source, since=self.since,
+                          message_id=result.message_id if exact and not result.continuation_message_ids else None,
+                          asks=self.questions, session_key=self.session_key)
+        _active.close(self.session_key)  # what the agent closed while the message was being sent
         if not self.questions:  # closed meanwhile, on the agent thread
             self.closed()
 
