@@ -145,9 +145,9 @@ _selected: Optional[Tuple[str, str]] = None   # (identity, class) chosen by brow
 def _spawn(identity: str, klass: str, card: str) -> subprocess.Popen:
     """The watcher as this tool's child, on the host agent-browser runs on."""
     argv = ["/usr/bin/python3", "-I", "-c", watch_source(), identity, klass, card]
-    from tools.bot_desktop import placement
+    from bots.desktop import placement
     if placement.resolve().where == placement.TERMINAL:
-        from tools.environments import streams
+        from terminal_backends import streams
         env = placement.terminal_environment(create=True)
         if env is None:
             raise RuntimeError("no terminal backend to start the lease client in")

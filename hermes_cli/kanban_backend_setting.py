@@ -35,7 +35,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from hermes_cli.kanban_linear_checkpoint import KEY as CHECKPOINT_KEY
+from hermes_cli.kanban_linear_checkpoint import KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -178,14 +178,23 @@ COMPACT_ENROLLMENT = "compact"   # t_eb9d3edf: large + the ci2 comment index; op
 _PROFILES = (LARGE_ENROLLMENT, COMPACT_ENROLLMENT)
 
 
-def recovery_checkpoint(entry: Any) -> bool:
+def _switch(entry: Any, key: str) -> bool:
     """Only an explicit board-owner boolean true opts in."""
-    if not isinstance(entry, dict) or CHECKPOINT_KEY not in entry:
+    if not isinstance(entry, dict) or key not in entry:
         return False
-    value = entry[CHECKPOINT_KEY]
-    if type(value) is not bool:
-        raise ValueError(f"{CHECKPOINT_KEY} must be a boolean")
-    return value
+    if type(entry[key]) is not bool:
+        raise ValueError(f"{key} must be a boolean")
+    return entry[key]
+
+
+def recovery_checkpoint(entry: Any) -> bool:
+    return _switch(entry, CHECKPOINT_KEY)
+
+
+def withheld_texts(entry: Any) -> bool:
+    """t_21816ec3: the recovery checkpoint may name the texts the send filter refuses. Turn it on only when every process
+    that writes the board runs code that knows the field: older code refuses every write to the board."""
+    return _switch(entry, WITHHELD_TEXTS_KEY)
 
 
 def large_enrollment(entry: Any) -> bool:
@@ -275,6 +284,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     try:
         large = large_enrollment(entry)
         checkpoint = recovery_checkpoint(entry)
+        texts = withheld_texts(entry)
     except ValueError:
         if strict:
             raise
@@ -296,6 +306,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
+            | ({WITHHELD_TEXTS_KEY: True} if texts else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})

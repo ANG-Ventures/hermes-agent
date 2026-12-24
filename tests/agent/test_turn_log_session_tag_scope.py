@@ -71,18 +71,18 @@ def _tags(caplog, logger_name):
 
 def test_wake_fork_line_does_not_carry_the_previous_turns_tag(one_thread, monkeypatch, caplog):
     from gateway import kanban_boomerang_wake as wake
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     def fake_delegate(**_kwargs):
         delegate_tool.logger.info("boomerang.route delegation=deleg_afcb2ef2 owner=20261208_145814_e62b005a")
         return json.dumps({"results": [{"status": "completed", "summary": "ok"}]})
 
     monkeypatch.setattr(delegate_tool, "delegate_task", fake_delegate)
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     parent = SimpleNamespace(session_id="20261208_145814_e62b005a")
     with contextlib.suppress(Exception):  # only the line logged before any result parsing matters
         one_thread.submit(wake._run_child_once, parent, "goal", "fork", None).result()
-    assert _tags(caplog, "tools.delegate_tool") == [""]
+    assert _tags(caplog, "agent.subagents.spawn") == [""]
 
 
 def test_outbox_ack_line_does_not_carry_the_previous_turns_tag(one_thread, monkeypatch, caplog):
@@ -124,7 +124,7 @@ def test_gateway_turn_closing_lines_keep_the_turn_tag_and_the_thread_is_handed_b
 
 def test_inline_child_closing_lines_carry_the_child_tag_then_the_parent_tag(real_loop_turn, caplog):
     """Schema-retry / correction child turns run on the parent's thread under _inline_turn."""
-    from tools.delegate_tool import _inline_turn
+    from agent.subagents.spawn import _inline_turn
 
     caplog.set_level(logging.INFO, logger=closing.name)
     hermes_logging.set_session_context("parent")
@@ -139,7 +139,7 @@ def test_inline_child_closing_lines_carry_the_child_tag_then_the_parent_tag(real
 
 def test_nested_turn_restores_the_outer_tag(real_loop_turn):
     """A turn run inline inside another turn hands the outer session's tag back, not none."""
-    from tools.delegate_tool import _inline_turn
+    from agent.subagents.spawn import _inline_turn
 
     hermes_logging.set_session_context("outer")
     try:

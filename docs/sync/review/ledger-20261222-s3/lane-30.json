@@ -1,0 +1,76 @@
+{
+ "lane": "30",
+ "card": "t_fde56f72",
+ "resolved": [
+  "cron/scheduler.py",
+  "tools/cronjob_tools.py",
+  "cron/scheduler_delivery.py",
+  "tests/tools/test_cronjob_run_background.py",
+  "cron/scheduler_preflight.py",
+  "cron/scheduler_provider.py",
+  "hermes_cli/cron.py",
+  "tests/cron/test_scheduler.py",
+  "cron/prompt_scan.py",
+  "cron/scheduler_failure_copy.py",
+  "cron/scheduler_tick.py",
+  "hermes_cli/subcommands/cron.py",
+  "tests/cron/test_codex_execution_paths.py",
+  "tests/cron/test_cron_tick_stale_yield.py",
+  "tests/cron/test_cronjob_gateway_liveness.py",
+  "tests/cron/test_monitor_kind.py",
+  "tests/cron/test_scheduler_provider.py",
+  "tests/tools/test_cronjob_tools.py"
+ ],
+ "deleted": [
+  "tools/cronjob_prompt_scan.py"
+ ],
+ "extra_edits": [
+  "cron/scheduler_pregate.py",
+  "tests/cron/test_preflight_routes_cache.py",
+  "tests/cron/test_cron_failure_notice_copy.py"
+ ],
+ "followups": [
+  {
+   "lane": "none",
+   "file": "cron/runtime_state.py",
+   "function": "RUNTIME_FIELDS",
+   "change": "add `last_run_silent`, `last_delivery_reached_none`, `last_delivery_reached_none_execution_id`. Upstream writes them per run. Without them the store takes them for definition fields, so a run that first writes one rewrites `jobs.json`. Red until then: `test_runtime_state_split.py::test_700_job_store_heartbeats_and_marks_leave_jobs_json_untouched` (green on the base). I tried the three keys in the test tree and that test passed. Not applied here: `tests/cron/test_runtime_fields_home_pin.py` requires the keys to land in hermes-home `scripts/lib/cron_runtime_fields.py` first, then `HOME_PIN` and `HOME_REF` to be updated with this edit."
+  },
+  {
+   "lane": "34",
+   "file": "gateway/session_cron.py",
+   "function": "RUN_JOB_FLAGS",
+   "change": "keep `_capped` beside `_session_storage_busy`. Right in lane-34-wip."
+  },
+  {
+   "lane": "19",
+   "file": "cron/scheduler_authority.py",
+   "function": "",
+   "change": "import both `_apply_capped_verdict` and `_fire_secret_scope` from `cron.scheduler`. Right in lane-19-wip."
+  },
+  {
+   "lane": "none",
+   "file": "cron/scheduler_prompt.py",
+   "function": "",
+   "change": "take the staged merge's copy, which imports `_scan_cron_skill_assembled` from `cron.prompt_scan`. The base copy imports the deleted module."
+  },
+  {
+   "lane": "19",
+   "file": "cron/jobs.py",
+   "function": "",
+   "change": "keep `CronLockDegraded`, `LATE_FIRE_KEY`, `RuntimeExportNotWritten`, `RuntimeRetireRefused`, `_oneshot_catchup_seconds`, `drain_missed_oneshot_notices`, `is_declared_findings_exit`, `is_deferred_exit`, `late_fire_note`, `live_fire_claim_owner`, `request_restart_requeue`. All present in lane-19-wip."
+  },
+  {
+   "lane": "32",
+   "file": "gateway/run_config_loaders.py",
+   "function": "",
+   "change": "keep `provider_routing_agent_kwargs`; `cron/scheduler.py` imports it."
+  },
+  {
+   "lane": "38",
+   "file": "agent/turn_finalizer.py",
+   "function": "",
+   "change": "keep `emit_abandoned_session_ends`. Present in lane-38-wip."
+  }
+ ]
+}

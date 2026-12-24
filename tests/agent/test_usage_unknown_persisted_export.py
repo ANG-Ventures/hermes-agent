@@ -1,13 +1,12 @@
-"""UNKNOWN != 0 through the PERSISTED and EXPORT schemas (card t_25f50547).
+"""UNKNOWN != 0 through the PERSISTED schemas (card t_25f50547).
 
 Sibling of ``test_usage_unknown_contract.py`` (the Blackbox per-turn contract,
 #787) and ``test_usage_unknown_consumers.py`` (the human-facing turn displays).
-This file covers the three consumers those two deliberately left out:
+This file covers the two consumers those two deliberately left out:
 
 1. SessionDB session counters + the auxiliary ledger (``session_model_usage``).
 2. Session-wide cumulative CLI/TUI totals and the cache-hit ratio derived from
    them — these sum the counters above, so a last-call-only guard is wrong.
-3. The optional Langfuse canonical export.
 
 Every case drives the LITERAL claude-bpx bridge wire shapes through the real
 code path: no stubbed normalizer, no stubbed store, no re-implemented SQL.
@@ -26,6 +25,10 @@ from agent.usage_pricing import (
     session_total_tokens_unknown,
     session_usage_unknown_flags,
 )
+from persistence.conversation.usage import TokenCounts
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder, schema_sql
+from tests.fixtures.storage_seed import seed_session, seed_usage
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -68,25 +71,25 @@ def _flags(usage):
 
 @pytest.fixture
 def db(tmp_path):
-    from hermes_state import SessionDB
-
-    store = SessionDB(db_path=tmp_path / "state.db")
-    store.create_session("s", source="cli", model="claude-sonnet-4-5")
+    store = open_persistence(profile_scope(home=tmp_path))
+    seed_session(store, "s", "cli", model="claude-sonnet-4-5")
     yield store
     store.close()
 
 
 def _session_row(store, session_id="s"):
-    with store._lock:
-        row = store._conn.execute(
+    store.usage.flush_usage()
+    with raw_holder(store)._read_ctx() as conn:
+        row = conn.execute(
             "SELECT * FROM sessions WHERE id = ?", (session_id,)
         ).fetchone()
     return dict(row)
 
 
 def _ledger_rows(store, session_id="s"):
-    with store._lock:
-        rows = store._conn.execute(
+    store.usage.flush_usage()
+    with raw_holder(store)._read_ctx() as conn:
+        rows = conn.execute(
             "SELECT task, input_tokens, output_tokens, " +
             ", ".join(USAGE_UNKNOWN_FIELDS) +
             " FROM session_model_usage WHERE session_id = ? ORDER BY task",
@@ -103,8 +106,8 @@ def test_session_counters_persist_unknown_discriminators(name, db):
     """The sessions row records WHICH terms were never measured."""
     usage = _usage(name)
     flags = _flags(usage)
-    db.update_token_counts(
-        "s",
+    seed_usage(
+        db, "s",
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         cache_read_tokens=usage.cache_read_tokens,
@@ -132,13 +135,13 @@ def test_session_counter_flags_are_absorbing_not_last_call(name, db):
     is still missing the earlier call's term.
     """
     usage = _usage(name)
-    db.update_token_counts("s", input_tokens=usage.input_tokens,
-                           output_tokens=usage.output_tokens, api_call_count=1,
-                           **_flags(usage))
+    seed_usage(db, "s", input_tokens=usage.input_tokens,
+               output_tokens=usage.output_tokens, api_call_count=1,
+               **_flags(usage))
     measured = normalize_usage(MEASURED, api_mode="chat_completions")
-    db.update_token_counts("s", input_tokens=measured.input_tokens,
-                           output_tokens=measured.output_tokens, api_call_count=1,
-                           **_flags(measured))
+    seed_usage(db, "s", input_tokens=measured.input_tokens,
+               output_tokens=measured.output_tokens, api_call_count=1,
+               **_flags(measured))
     row = _session_row(db)
     for key, expected in _flags(usage).items():
         assert bool(row[key]) is expected, f"{key} was cleared by a later measured call"
@@ -149,8 +152,8 @@ def test_last_turn_snapshot_flags_round_trip(name, db):
     """get_last_turn_usage carries the discriminators back out of SQLite."""
     usage = _usage(name)
     flags = _flags(usage)
-    db.update_token_counts(
-        "s",
+    seed_usage(
+        db, "s",
         last_turn_input_tokens=usage.input_tokens,
         last_turn_output_tokens=usage.output_tokens,
         last_turn_cache_read_tokens=usage.cache_read_tokens,
@@ -158,7 +161,7 @@ def test_last_turn_snapshot_flags_round_trip(name, db):
         last_turn_reasoning_tokens=0,
         **{f"last_turn_{k}": v for k, v in flags.items()},
     )
-    snapshot = db.get_last_turn_usage("s")
+    snapshot = db.fork.get_last_turn_usage("s")
     assert snapshot is not None
     for key, expected in flags.items():
         assert bool(snapshot.get(key, False)) is expected, key
@@ -176,11 +179,11 @@ def test_last_turn_snapshot_flags_round_trip(name, db):
 def test_auxiliary_ledger_persists_unknown(name, db):
     """record_auxiliary_usage keeps the aux call's unmeasured terms."""
     usage = _usage(name)
-    db.record_auxiliary_usage(
+    db.usage.record_auxiliary_usage(
         "s", "vision", model="gemini-2.5-pro",
-        input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
-        cache_read_tokens=usage.cache_read_tokens,
-        cache_write_tokens=usage.cache_write_tokens,
+        tokens=TokenCounts(
+            input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+            cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens),
         **_flags(usage),
     )
     rows = [r for r in _ledger_rows(db) if r["task"] == "vision"]
@@ -193,14 +196,13 @@ def test_auxiliary_ledger_persists_unknown(name, db):
 def test_aux_ledger_flags_absorb_across_calls(name, db):
     """Two aux calls into the same bucket: unknown latches, ints still sum."""
     usage = _usage(name)
-    db.record_auxiliary_usage("s", "vision", model="m",
-                              input_tokens=usage.input_tokens,
-                              output_tokens=usage.output_tokens, **_flags(usage))
+    db.usage.record_auxiliary_usage("s", "vision", model="m",
+                                    tokens=TokenCounts(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens),
+                                    **_flags(usage))
     measured = normalize_usage(MEASURED, api_mode="chat_completions")
-    db.record_auxiliary_usage("s", "vision", model="m",
-                              input_tokens=measured.input_tokens,
-                              output_tokens=measured.output_tokens,
-                              **_flags(measured))
+    db.usage.record_auxiliary_usage("s", "vision", model="m",
+                                    tokens=TokenCounts(input_tokens=measured.input_tokens, output_tokens=measured.output_tokens),
+                                    **_flags(measured))
     row = [r for r in _ledger_rows(db) if r["task"] == "vision"][0]
     for key, expected in _flags(usage).items():
         assert bool(row[key]) is expected, key
@@ -212,7 +214,7 @@ def test_aux_accounting_producer_forwards_flags(name, db, monkeypatch):
     """The real record_aux_usage chokepoint, not a hand-built kwargs call."""
     import agent.aux_accounting as aux
 
-    token = aux.set_accounting_context(db, "s")
+    token = aux.set_accounting_context(db, "s", persistence=db)
     try:
         aux.record_aux_usage(
             SimpleNamespace(usage=WIRES[name], model="claude-sonnet-4-5"),
@@ -248,23 +250,20 @@ def test_legacy_rows_read_as_measured(tmp_path):
     """
     import re
 
-    from hermes_state import SessionDB
-    from hermes_state_common import SCHEMA_SQL
-
     new_cols = [
         f"{prefix}{key}"
         for key in USAGE_UNKNOWN_FIELDS
         for prefix in ("", "last_turn_")
     ]
     legacy_sql = "\n".join(
-        line for line in SCHEMA_SQL.splitlines()
+        line for line in schema_sql().splitlines()
         if not any(
             re.match(rf"\s*{col} INTEGER", line) for col in new_cols
         )
     )
     assert "input_tokens_unknown" not in legacy_sql, "strip failed; test is vacuous"
 
-    path = tmp_path / "legacy.db"
+    path = tmp_path / "state.db"
     legacy = sqlite3.connect(path)
     legacy.executescript(legacy_sql)
     legacy.execute(
@@ -278,7 +277,7 @@ def test_legacy_rows_read_as_measured(tmp_path):
     legacy.commit()
     legacy.close()
 
-    store = SessionDB(db_path=path)
+    store = open_persistence(profile_scope(home=tmp_path))
     try:
         row = _session_row(store, "old")
         assert row["input_tokens"] == 123, "migration must not touch the counters"
@@ -290,7 +289,7 @@ def test_legacy_rows_read_as_measured(tmp_path):
         for key in USAGE_UNKNOWN_FIELDS:
             assert bool(ledger[0][key]) is False, f"legacy ledger row on {key}"
         # And a legacy snapshot with no flag columns written reads as measured.
-        assert store.get_last_turn_usage("old") is None
+        assert store.fork.get_last_turn_usage("old") is None
     finally:
         store.close()
 
@@ -299,57 +298,22 @@ def test_legacy_rows_read_as_measured(tmp_path):
 
 
 def _loop_accumulate(agent, names):
-    """Run the SHIPPED cumulative-counter + absorbing-flag blocks.
+    """Fold replies through the shipped cumulative-counter + absorbing-flag block of ``agent/turn_usage.py``."""
+    from agent.turn_usage import add_session_usage
 
-    Both are lifted from ``agent/turn_usage.py`` (upstream moved the usage-commit
-    site out of ``conversation_loop.py``) by AST anchor, so a refactor that moves
-    either seam fails loudly here instead of silently testing a copy that no
-    longer ships.
-    """
-    tree = ast.parse((ROOT / "agent/turn_usage.py").read_text())
-
-    def _lift(anchor, count):
-        matches = [n for n in ast.walk(tree) if anchor(n)]
-        assert len(matches) == 1, "shipped cumulative-usage seam moved"
-        parent = [n for n in ast.walk(tree)
-                  if isinstance(getattr(n, "body", None), list) and matches[0] in n.body]
-        assert len(parent) == 1
-        body = parent[0].body
-        start = body.index(matches[0])
-        return body[start:start + count]
-
-    # the five cumulative += counters ...
-    block = _lift(
-        lambda n: isinstance(n, ast.AugAssign)
-        and ast.unparse(n.target) == "agent.session_input_tokens",
-        5,
-    )
-    # ... plus the absorbing-flag loop that qualifies them.
-    block += _lift(
-        lambda n: isinstance(n, ast.For)
-        and ast.unparse(n.iter) == "billed_flags.items()"
-        and "setattr" in ast.unparse(n),
-        1,
-    )
-    module = ast.fix_missing_locations(ast.Module(body=block, type_ignores=[]))
-    code = compile(module, "cumulative-counters", "exec")
     for name in names:
         usage = normalize_usage(
             WIRES[name] if name in WIRES else MEASURED, api_mode="chat_completions"
         )
-        # The seam bills from ``billed_usage``/``billed_flags`` (#2538); with no relay or MoA
-        # adjustment the bill IS the canonical usage.
-        exec(code, {"agent": agent, "billed_usage": usage,
-                    "billed_flags": _flags(usage), "setattr": setattr})
-        agent.session_prompt_tokens += usage.prompt_tokens
-        agent.session_total_tokens += usage.total_tokens
+        add_session_usage(agent, usage, prompt_tokens=usage.prompt_tokens, completion_tokens=usage.output_tokens,
+                          total_tokens=usage.total_tokens)
         agent.session_api_calls += 1
 
 
 def _fresh_agent():
     agent = SimpleNamespace()
     for key in ("input", "output", "cache_read", "cache_write", "reasoning",
-                "prompt", "total"):
+                "prompt", "completion", "total"):
         setattr(agent, f"session_{key}_tokens", 0)
     agent.session_api_calls = 0
     for key in USAGE_UNKNOWN_FIELDS:
@@ -455,7 +419,7 @@ def test_usage_card_totals_say_unknown(name, capsys):
     shell = SimpleNamespace(
         agent=agent, conversation_history=[],
         session_start=__import__("datetime").datetime.now(),
-        _print_nous_credits_block=lambda: False, _print_usage_cta=lambda: None,
+        _print_usage_account_blocks=lambda: None,
         _print_account_limits=lambda: False,  # upstream #42904 account-limits block
         verbose=False, provider=None, base_url=None, api_key=None,
     )
@@ -512,122 +476,3 @@ def test_tui_gateway_usage_payload(name):
         )
     else:
         assert "cache_hit_unknown" not in usage_payload
-
-
-# ───────────────────────── 3. Langfuse export ─────────────────────────
-
-
-@pytest.mark.parametrize("name", WIRE_IDS)
-def test_langfuse_export_omits_unmeasured_terms(name):
-    """Never `0` for an unmeasured term: absent + an explicit flag."""
-    from plugins.observability.langfuse import (
-        _canonical_usage_and_cost, _unknown_usage_details,
-    )
-
-    usage = _usage(name)
-    usage_details, cost_details = _canonical_usage_and_cost(
-        usage, provider="anthropic", model="claude-sonnet-4-5", base_url="",
-    )
-    unknown_details = _unknown_usage_details(usage)
-    if usage.input_tokens_unknown or usage.usage_unknown:
-        assert "input" not in usage_details, "an unmeasured input exported as a number"
-        assert unknown_details["input"] is True
-    else:
-        assert usage_details["input"] == usage.input_tokens
-    if usage.output_tokens_unknown or usage.usage_unknown:
-        assert "output" not in usage_details
-        assert unknown_details["output"] is True
-    else:
-        assert usage_details["output"] == usage.output_tokens
-    if usage.cache_read_tokens_unknown:
-        assert "cache_read_input_tokens" not in usage_details
-        assert unknown_details["cache_read_input_tokens"] is True
-    # An unpriceable turn exports no cost at all — a partial subtotal would be
-    # treated as authoritative by Langfuse.
-    if usage.total_tokens_unknown:
-        assert cost_details == {}
-    if name == "measured-zero":
-        assert unknown_details == {}
-        assert usage_details == {"input": 0, "output": 0}, (
-            "a MEASURED zero must still export as 0, not go missing"
-        )
-
-
-@pytest.mark.parametrize("name", WIRE_IDS)
-def test_langfuse_summary_dict_path_preserves_flags(name):
-    """The post_api_request summary-dict reconstruction is not a flag-loss site.
-
-    Executes the SHIPPED ``_cu = CanonicalUsage(...)`` statement out of
-    ``plugins/observability/langfuse/__init__.py``. Rebuilding the object here
-    instead would test this file's own code and survive a mutation that strips
-    the flags from the real reconstruction.
-    """
-    from agent.usage_pricing import CanonicalUsage, normalize_usage
-    from plugins.observability.langfuse import _unknown_flags_namespace, _unknown_usage_details
-
-    usage = _usage(name)
-    summary = {
-        "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
-        "cache_read_tokens": usage.cache_read_tokens,
-        "cache_write_tokens": usage.cache_write_tokens,
-        "reasoning_tokens": usage.reasoning_tokens,
-        **_flags(usage),
-    }
-
-    # Upstream (a764c189e7) unified the response/summary paths into one
-    # ``canonical = normalize_usage(...) if usage is None else CanonicalUsage(...)`` statement
-    # inside ``_usage_and_cost``; the fork's flag carry-over rides its summary-dict branch.
-    tree = ast.parse((ROOT / "plugins/observability/langfuse/__init__.py").read_text())
-    anchors = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        and any(ast.unparse(t) == "canonical" for t in n.targets)
-        and "CanonicalUsage(" in ast.unparse(n.value)
-    ]
-    assert len(anchors) == 1, "shipped summary-dict reconstruction seam moved"
-    ns = {
-        "CanonicalUsage": CanonicalUsage,
-        "normalize_usage": normalize_usage,
-        "_unknown_flags_namespace": _unknown_flags_namespace,
-        "USAGE_UNKNOWN_FIELDS": USAGE_UNKNOWN_FIELDS,
-        "usage": summary,
-        "raw_usage": None, "provider": "anthropic", "api_mode": "",
-    }
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[anchors[0]], type_ignores=[])),
-                 "langfuse-summary-dict", "exec"), ns)
-    rebuilt = ns["canonical"]
-
-    for key, expected in _flags(usage).items():
-        assert getattr(rebuilt, key) is expected, (
-            f"{key} lost in the shipped summary-dict reconstruction"
-        )
-    assert bool(_unknown_usage_details(rebuilt)) is usage.total_tokens_unknown
-
-
-@pytest.mark.parametrize("name", WIRE_IDS)
-def test_langfuse_observation_metadata_declares_unknown(name, monkeypatch):
-    """The flag actually reaches the observation the exporter ends."""
-    import plugins.observability.langfuse as mod
-
-    captured = {}
-
-    def _fake_end(observation, *, output=None, metadata=None,
-                  usage_details=None, cost_details=None):
-        captured["metadata"] = metadata or {}
-        captured["usage_details"] = usage_details or {}
-
-    monkeypatch.setattr(mod, "_end_observation", _fake_end)
-    usage = _usage(name)
-    usage_details, cost_details = mod._canonical_usage_and_cost(
-        usage, provider="anthropic", model="claude-sonnet-4-5", base_url="",
-    )
-    unknown_details = mod._unknown_usage_details(usage)
-    gen_metadata = {"tool_call_count": 0}
-    if unknown_details:
-        gen_metadata["usage_unknown"] = dict(unknown_details)
-    mod._end_observation(object(), output={}, usage_details=usage_details,
-                         cost_details=cost_details, metadata=gen_metadata)
-    if usage.total_tokens_unknown:
-        assert captured["metadata"]["usage_unknown"] == unknown_details
-    else:
-        assert "usage_unknown" not in captured["metadata"]

@@ -27,9 +27,12 @@ import threading
 import time
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
+import hermes_time
+
 from agent import fallback_policy as fp
 from agent import fallback_sticky_store as fss
 from agent.fallback_sticky_store import StickyKey, StickyState
+from agent.relay_lanes import is_relay_pinned
 
 logger = logging.getLogger(__name__)
 
@@ -346,7 +349,7 @@ def restore_allowed(agent: Any, *, probe: bool, now: Optional[float] = None) -> 
     refresh); ``probe=True`` adds ``warm_seat`` (turn boundary). The only
     reader of ``_rate_limited_until`` outside its writer."""
     rl_until = getattr(agent, "_rate_limited_until", 0) or 0
-    if rl_until > time.monotonic():
+    if rl_until > hermes_time.deadline_clock():  # the clock its writers use (fallback_cooldown)
         return fp.Decision(False, None, "cooldown")
     if probe:
         # Whatever ended the primary's last turn (a stall cut, a quota refusal, no
@@ -517,7 +520,7 @@ def post_failover(agent: Any, plan: FailoverPlan, *, failing: Tuple[Any, Any],
     return extra
 
 
-def same_error_on_failover(agent: Any, *, failing: Tuple[Any, Any],
+def same_error_on_failover(agent: Any, *, failing: Tuple[Any, Any], cls: Optional[str] = None,
                            now: Optional[float] = None) -> Dict[str, Any]:
     """Same-error re-failover backoff (t_7f2ced0d). Call on every failover
     BEFORE the ledger row consumes the pending error, with the route that
@@ -529,6 +532,8 @@ def same_error_on_failover(agent: Any, *, failing: Tuple[Any, Any],
     return the rider fields for the row, including ``same_err_backoff_s``:
     the caller (``try_activate_fallback``, the one writer of
     ``_rate_limited_until``) benches the primary for that long. Else ``{}``.
+    A relay pin refused for capacity (``cls`` pool_pressure) is never benched here: its
+    sticky cooldown (at most 5 min) alone decides the next retry (t_50251747).
     Never raises."""
     try:
         from agent import fallback_events as fbe
@@ -550,7 +555,7 @@ def same_error_on_failover(agent: Any, *, failing: Tuple[Any, Any],
             now=now, last_return_ts=getattr(agent, "_last_primary_return_ts", None), seat=seat,
             route=failing)
         agent._same_err_episode = ep
-        if ep["backoff_s"] is None:
+        if ep["backoff_s"] is None or (cls == "pool_pressure" and is_relay_pinned(failing[0])):
             return {}
         logger.warning(
             "same error as %s on %s/%s (seat %s, err_hash %s, repeat %d): "

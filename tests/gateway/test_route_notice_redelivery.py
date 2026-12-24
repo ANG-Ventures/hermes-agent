@@ -51,11 +51,10 @@ def _runner(adapter, loop):
         source=source,
         _run_still_current=lambda: True,
         _loop_for_step=loop,
-        _status_adapter=adapter,
-        _current_status_adapter=lambda: adapter,
         _status_chat_id=CHAT,
         _status_thread_metadata={"thread_id": "t1"},
     )
+    ctx.bind_status_adapter(lambda: adapter)
     return TurnRunner(SimpleNamespace(), ctx)  # type: ignore[arg-type]
 
 

@@ -23,6 +23,10 @@ from hermes_cli import kanban_db as kb
 
 REPO = Path(__file__).resolve().parents[2]
 BOARD_KEY = "HERMES_KANBAN_BOARD"
+# Upstream's daemon-launch strip lists (the second module holds the first one's names since the attach split): they DELETE the key from the environment of a daemon a
+# terminal starts, so a value an older or foreign Hermes exported never travels. Never a read or a write.
+_STRIPS_ONLY = {"hermes_cli/gateway_runtime_start.py", "hermes_cli/gateway_runtime_attach.py",
+                "ui-tui/scripts/gateway_bootstrap.py"}
 _SKIP_TOP = {"tests", "website", "node_modules", ".git", ".venv", "venv"}
 
 
@@ -53,6 +57,8 @@ def _runtime_py_files():
 def test_no_runtime_module_names_the_board_env_key():
     hits = []
     for path, rel in _runtime_py_files():
+        if rel.as_posix() in _STRIPS_ONLY:
+            continue
         try:
             tree = ast.parse(path.read_bytes())
         except (SyntaxError, ValueError):
@@ -61,3 +67,28 @@ def test_no_runtime_module_names_the_board_env_key():
             if isinstance(node, ast.Constant) and node.value == BOARD_KEY:
                 hits.append(f"{rel}:{node.lineno}")
     assert hits == [], f"{BOARD_KEY} is read/written again (S7 deleted it): {hits}"
+
+
+def test_the_worker_client_takes_the_board_from_the_db_pin(tmp_path, monkeypatch, kanban_pins):
+    """The owner client (``kanban_worker_client``) submits the board its ``HERMES_KANBAN_DB`` names."""
+    from hermes_cli import kanban_worker_client
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    kb.create_board("side")
+    with kb.connect_closing(board="side") as conn:  # the client registers its pid on a live run first
+        task = kb.claim_task(conn, kb.create_task(conn, title="claimed", assignee="default"))
+    submitted = []
+
+    async def _run(params, board_db):
+        submitted.append((params["board"], board_db))
+        return 0
+
+    monkeypatch.setattr(kanban_worker_client, "run", _run)
+    db = str(kb.kanban_db_path(board="side"))
+    for key, value in (("HERMES_KANBAN_DB", db), ("HERMES_KANBAN_TASK", task.id),
+                       ("HERMES_KANBAN_RUN_ID", str(task.current_run_id)),
+                       ("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock)):
+        monkeypatch.setenv(key, value)
+    assert kanban_worker_client.main() == 0
+    assert submitted == [("side", db)]

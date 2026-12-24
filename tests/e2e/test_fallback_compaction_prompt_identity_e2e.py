@@ -230,14 +230,15 @@ async def test_fallback_compaction_keeps_primary_prompt_for_next_turn(
     assert "aux" in prefixes, f"no compaction summary call during turn 2: {prefixes}"
     assert turn2[-1][0] == "fallback" and turn2[-1][3] == "ok", prefixes
 
-    # The runner holds an async facade; read the row through the sync DB.
-    db = getattr(runner._session_db, "_db", runner._session_db)
     session_key = next(iter(runner.session_store._entries))
     session_id = runner.session_store._entries[session_key].session_id
-    stored = db.get_session(session_id)["system_prompt"]
+    stored = runner.persistence.sessions.get(session_id).system_prompt
     assert stored, "compaction did not persist a system prompt"
 
-    # Turn 3: back on the primary.
+    # Turn 3: back on the primary, in a rebuilt agent. The gateway now keeps the agent while the primary is benched
+    # for its 429 (upstream, ``primary_still_benched``); once it lets go, the next agent restores the stored prompt.
+    assert session_key in runner._agent_cache
+    runner._evict_cached_agent(session_key)
     mark = len(prov.calls)
     with caplog.at_level(logging.INFO, logger="agent.conversation_loop"):
         replies.append(await _human_turn(runner, "1552671843494666332", "thanks"))

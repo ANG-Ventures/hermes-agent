@@ -127,7 +127,7 @@ class CapRelay:
         if r.proc is None or r.proc.poll() is not None:
             raise SystemExit("cap: the scratch relay is not running")
         res = self.rig.http("POST", r.base + f"/admin/pool/cap/{seat}?model={model}&ttl_s={ttl_s}",
-                            {"reason": "route-notes e2e (t_87e0d430)"})
+                            {"reason": "route-notes e2e (t_87e0d430)"}, admin_token=r.admin_token)
         log(f"cap {seat} {model} -> {res}")
         if not res.get("ok"):
             raise SystemExit(f"cap refused: {res}")

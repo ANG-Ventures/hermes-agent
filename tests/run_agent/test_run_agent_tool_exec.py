@@ -5,6 +5,7 @@ outgrew the per-file CI wall-clock cap). Shared fixtures live in ``conftest.py``
 mock-builders in ``_run_agent_helpers.py``.
 """
 
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -26,7 +27,7 @@ class TestExecuteToolCalls:
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
         messages = []
         with patch(
-            "model_tools.handle_function_call", return_value="search result"
+            "tools.calls.handle_function_call", return_value="search result"
         ) as mock_hfc:
             agent._execute_tool_calls(mock_msg, messages, "task-1")
             # enabled_tools passes the agent's own valid_tool_names
@@ -58,7 +59,7 @@ class TestExecuteToolCalls:
         }
 
         with (
-            patch("model_tools.handle_function_call", return_value=result),
+            patch("tools.calls.handle_function_call", return_value=result),
             patch.object(agent, "_model_supports_vision", return_value=True),
             patch.object(
                 agent,
@@ -74,9 +75,10 @@ class TestExecuteToolCalls:
             == "Exact summary for later turns."
         )
 
-    def test_keyboard_interrupt_emits_cancelled_post_tool_hook(self, agent, monkeypatch):
-        tc = _mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id="c1")
-        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+    @pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
+    def test_keyboard_interrupt_emits_cancelled_post_tool_hook(self, agent, monkeypatch, concurrent):
+        calls = [_mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id=f"c{i}") for i in (1, 2)]
+        mock_msg = _mock_assistant_msg(content="", tool_calls=calls if concurrent else calls[:1])
         messages = []
         hook_calls = []
         agent.session_id = "session-1"
@@ -87,18 +89,23 @@ class TestExecuteToolCalls:
             hook_calls.append((hook_name, kwargs))
             return []
 
-        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _capture_hook)
-        monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
+        monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", _capture_hook)
+        monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda name: True)
 
         with (
-            patch("model_tools.handle_function_call", side_effect=KeyboardInterrupt),
+            patch("tools.calls.handle_function_call", side_effect=KeyboardInterrupt),
             patch("run_agent._set_interrupt"),
-            pytest.raises(KeyboardInterrupt),
+            patch("agent.interrupt_control._set_interrupt"),
+            # The concurrent worker absorbs Ctrl-C into a cancelled result; sequential re-raises.
+            contextlib.nullcontext() if concurrent else pytest.raises(KeyboardInterrupt),
         ):
-            agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
+            run = agent._execute_tool_calls_concurrent if concurrent else agent._execute_tool_calls_sequential
+            run(mock_msg, messages, "task-1")
 
-        post_calls = [kwargs for name, kwargs in hook_calls if name == "post_tool_call"]
-        assert len(post_calls) == 1
+        post_calls = sorted(
+            (kwargs for name, kwargs in hook_calls if name == "post_tool_call"), key=lambda kw: kw["tool_call_id"],
+        )
+        assert len(post_calls) == len(mock_msg.tool_calls)
         assert post_calls[0]["tool_name"] == "web_search"
         assert post_calls[0]["tool_call_id"] == "c1"
         assert post_calls[0]["session_id"] == "session-1"
@@ -107,6 +114,10 @@ class TestExecuteToolCalls:
         assert post_calls[0]["status"] == "cancelled"
         assert post_calls[0]["error_type"] == "keyboard_interrupt"
         assert json.loads(post_calls[0]["result"])["status"] == "cancelled"
+        # The hook sees the user-interrupt attribution, not the generic "Turn interrupted".
+        assert post_calls[0]["cancellation"] == {"issuer": "user", "phase": "in_flight"}
+        assert post_calls[0]["error_message"] == (
+            "Tool execution interrupted while running; its effects are unknown. User interrupt")
 
     def test_interrupt_skips_remaining(self, agent):
         tc1 = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
@@ -139,7 +150,7 @@ class TestExecuteToolCalls:
         )
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
         messages = []
-        with patch("model_tools.handle_function_call", return_value="ok") as mock_hfc:
+        with patch("tools.calls.handle_function_call", return_value="ok") as mock_hfc:
             agent._execute_tool_calls(mock_msg, messages, "task-1")
             # Malformed args are rejected before dispatch — the tool never runs.
             mock_hfc.assert_not_called()
@@ -156,7 +167,7 @@ class TestExecuteToolCalls:
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
         messages = []
         big_result = "x" * 150_000
-        with patch("model_tools.handle_function_call", return_value=big_result):
+        with patch("tools.calls.handle_function_call", return_value=big_result):
             agent._execute_tool_calls(mock_msg, messages, "task-1")
         # Content should be replaced with persisted-output or truncation
         assert len(messages[0]["content"]) < 150_000
@@ -168,7 +179,7 @@ class TestExecuteToolCalls:
         messages = []
         agent.tool_progress_callback = lambda *args, **kwargs: None
 
-        with patch("model_tools.handle_function_call", return_value="search result"), \
+        with patch("tools.calls.handle_function_call", return_value="search result"), \
              patch.object(agent, "_safe_print") as mock_print:
             agent._execute_tool_calls(mock_msg, messages, "task-1")
 
@@ -183,7 +194,7 @@ class TestExecuteToolCalls:
         agent.platform = "cli"
         agent.tool_progress_callback = None
 
-        with patch("model_tools.handle_function_call", return_value="search result"), \
+        with patch("tools.calls.handle_function_call", return_value="search result"), \
              patch.object(agent, "_safe_print") as mock_print:
             agent._execute_tool_calls(mock_msg, messages, "task-1")
 
@@ -199,7 +210,7 @@ class TestExecuteToolCalls:
         agent.platform = None
         agent.tool_progress_callback = None
 
-        with patch("model_tools.handle_function_call", return_value="search result"), \
+        with patch("tools.calls.handle_function_call", return_value="search result"), \
              patch.object(agent, "_safe_print") as mock_print:
             agent._execute_tool_calls(mock_msg, messages, "task-1")
 
@@ -389,7 +400,7 @@ class TestConcurrentToolExecution:
             call_log.append(name)
             return json.dumps({"result": args.get("q", "")})
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
         assert len(messages) == 3
@@ -419,7 +430,7 @@ class TestConcurrentToolExecution:
                 _time.sleep(0.1)  # Slow tool
             return f"result_{q}"
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
         assert messages[0]["tool_call_id"] == "c1"
@@ -446,7 +457,7 @@ class TestConcurrentToolExecution:
                 raise RuntimeError("boom")
             return "success"
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
         assert len(messages) == 2
@@ -482,7 +493,7 @@ class TestConcurrentToolExecution:
         messages = []
         big_result = "x" * 150_000
 
-        with patch("model_tools.handle_function_call", return_value=big_result):
+        with patch("tools.calls.handle_function_call", return_value=big_result):
             agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
         assert len(messages) == 2
@@ -502,20 +513,23 @@ class TestConcurrentToolExecution:
 
     def test_invoke_tool_dispatches_to_handle_function_call(self, agent):
         """_invoke_tool should route regular tools through handle_function_call."""
-        with patch("model_tools.handle_function_call", return_value="result") as mock_hfc:
+        with patch("tools.calls.handle_function_call", return_value="result") as mock_hfc:
             result = agent._invoke_tool("web_search", {"q": "test"}, "task-1")
             mock_hfc.assert_called_once_with(
                 "web_search", {"q": "test"}, "task-1",
                 tool_call_id=None,
                 session_id=agent.session_id,
+                conversation_id=agent.session_id,
                 turn_id="",
                 api_request_id="",
                 enabled_tools=list(agent.valid_tool_names),
                 skip_pre_tool_call_hook=True,
                 skip_tool_request_middleware=True,
+                tool_policy_checked=False,
                 enabled_toolsets=agent.enabled_toolsets,
                 disabled_toolsets=agent.disabled_toolsets,
                 tool_request_middleware_trace=[],
+                skip_tool_execution_middleware=True,
             )
             assert result == "result"
 
@@ -528,7 +542,7 @@ class TestConcurrentToolExecution:
         agent.tool_start_callback = lambda tool_call_id, function_name, function_args: starts.append((tool_call_id, function_name, function_args))
         agent.tool_complete_callback = lambda tool_call_id, function_name, function_args, function_result: completes.append((tool_call_id, function_name, function_args, function_result))
 
-        with patch("model_tools.handle_function_call", return_value='{"success": true}'):
+        with patch("tools.calls.handle_function_call", return_value='{"success": true}'):
             agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
 
         assert starts == [("c1", "web_search", {"query": "hello"})]
@@ -544,7 +558,7 @@ class TestConcurrentToolExecution:
         agent.tool_start_callback = lambda tool_call_id, function_name, function_args: starts.append((tool_call_id, function_name, function_args))
         agent.tool_complete_callback = lambda tool_call_id, function_name, function_args, function_result: completes.append((tool_call_id, function_name, function_args, function_result))
 
-        with patch("model_tools.handle_function_call", side_effect=['{"id":1}', '{"id":2}']):
+        with patch("tools.calls.handle_function_call", side_effect=['{"id":1}', '{"id":2}']):
             agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
         assert starts == [
@@ -605,7 +619,7 @@ class TestConcurrentToolExecution:
             "hermes_cli.plugins._dispatch_pre_tool_call_hooks",
             lambda *args, **kwargs: ("Blocked", None),
         )
-        with patch("model_tools.handle_function_call", side_effect=AssertionError("should not run")):
+        with patch("tools.calls.handle_function_call", side_effect=AssertionError("should not run")):
             result = agent._invoke_tool("web_search", {"q": "test"}, "task-1")
 
         assert json.loads(result) == {"error": "Blocked"}
@@ -630,7 +644,7 @@ class TestConcurrentToolExecution:
         starts = []
         agent.tool_start_callback = lambda *a: starts.append(a)
 
-        with patch("model_tools.handle_function_call", side_effect=AssertionError("should not run")):
+        with patch("tools.calls.handle_function_call", side_effect=AssertionError("should not run")):
             agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
 
         agent._checkpoint_mgr.ensure_checkpoint.assert_not_called()
@@ -658,7 +672,7 @@ class TestConcurrentToolExecution:
         )
         monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
 
-        with patch("model_tools.handle_function_call", side_effect=AssertionError("should not run")):
+        with patch("tools.calls.handle_function_call", side_effect=AssertionError("should not run")):
             agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
 
         post_call = next(call for call in hook_calls if call[0] == "post_tool_call")
@@ -828,7 +842,7 @@ class TestConcurrentToolExecution:
         def fake_handle(name, args, task_id, **kwargs):
             return f"result_{name}"
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             with patch.object(agent._checkpoint_mgr, "ensure_checkpoint") as cp_mock:
                 agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
@@ -855,7 +869,7 @@ class TestConcurrentToolExecution:
         def fake_handle(name, args, task_id, **kwargs):
             return f"result_{name}"
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             with patch.object(agent._checkpoint_mgr, "ensure_checkpoint") as cp_mock:
                 agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
@@ -882,7 +896,7 @@ class TestConcurrentToolExecution:
         def fake_handle(name, args, task_id, **kwargs):
             return f"result_{name}"
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             with patch.object(agent._checkpoint_mgr, "ensure_checkpoint") as cp_mock:
                 with patch("agent.tool_executor._is_destructive_command", return_value=True):
                     agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
@@ -916,7 +930,7 @@ class TestConcurrentToolExecution:
         def fake_handle(name, args, task_id, **kwargs):
             return f"result_{name}"
 
-        with patch("model_tools.handle_function_call", side_effect=fake_handle):
+        with patch("tools.calls.handle_function_call", side_effect=fake_handle):
             with patch.object(agent._checkpoint_mgr, "ensure_checkpoint") as cp_mock:
                 agent._execute_tool_calls_concurrent(mock_msg, messages, "task-1")
 
@@ -1047,55 +1061,58 @@ class TestMcpParallelToolBatch:
     def test_mcp_tools_parallel_when_server_opted_in(self):
         """MCP tools from a parallel-safe server can run concurrently."""
         from agent.tool_dispatch_helpers import _should_parallelize_tool_batch
-        from tools.mcp_tool import _mcp_tool_server_names, _parallel_safe_servers, _lock
-        with _lock:
-            _parallel_safe_servers.add("github")
-            _mcp_tool_server_names["mcp__github__list_repos"] = "github"
-            _mcp_tool_server_names["mcp__github__search_code"] = "github"
+        from tools.mcp.models import _resolve_server_key, get_runtime_store
+        store = get_runtime_store()
+        with store.lock:
+            store.parallel_safe.add(_resolve_server_key("github"))
+            store.tool_server_names["mcp__github__list_repos"] = "github"
+            store.tool_server_names["mcp__github__search_code"] = "github"
         try:
             tc1 = _mock_tool_call(name="mcp__github__list_repos", arguments='{"org":"openai"}', call_id="c1")
             tc2 = _mock_tool_call(name="mcp__github__search_code", arguments='{"q":"test"}', call_id="c2")
             assert _should_parallelize_tool_batch([tc1, tc2])
         finally:
-            with _lock:
-                _parallel_safe_servers.discard("github")
-                _mcp_tool_server_names.pop("mcp__github__list_repos", None)
-                _mcp_tool_server_names.pop("mcp__github__search_code", None)
+            with store.lock:
+                store.parallel_safe.discard(_resolve_server_key("github"))
+                store.tool_server_names.pop("mcp__github__list_repos", None)
+                store.tool_server_names.pop("mcp__github__search_code", None)
 
     def test_mixed_mcp_and_builtin_parallel(self):
         """MCP parallel tools mixed with built-in parallel-safe tools."""
         from run_agent import _should_parallelize_tool_batch
-        from tools.mcp_tool import _mcp_tool_server_names, _parallel_safe_servers, _lock
-        with _lock:
-            _parallel_safe_servers.add("docs")
-            _mcp_tool_server_names["mcp__docs__search"] = "docs"
+        from tools.mcp.models import _resolve_server_key, get_runtime_store
+        store = get_runtime_store()
+        with store.lock:
+            store.parallel_safe.add(_resolve_server_key("docs"))
+            store.tool_server_names["mcp__docs__search"] = "docs"
         try:
             tc1 = _mock_tool_call(name="mcp__docs__search", arguments='{"query":"api"}', call_id="c1")
             tc2 = _mock_tool_call(name="web_search", arguments='{"query":"test"}', call_id="c2")
             assert _should_parallelize_tool_batch([tc1, tc2])
         finally:
-            with _lock:
-                _parallel_safe_servers.discard("docs")
-                _mcp_tool_server_names.pop("mcp__docs__search", None)
+            with store.lock:
+                store.parallel_safe.discard(_resolve_server_key("docs"))
+                store.tool_server_names.pop("mcp__docs__search", None)
 
     def test_mixed_parallel_and_serial_mcp_servers(self):
         """One parallel MCP server + one non-parallel MCP server = sequential."""
         from run_agent import _should_parallelize_tool_batch
-        from tools.mcp_tool import _mcp_tool_server_names, _parallel_safe_servers, _lock
-        with _lock:
-            _parallel_safe_servers.add("docs")
-            # "github" is NOT in _parallel_safe_servers
-            _mcp_tool_server_names["mcp__docs__search"] = "docs"
-            _mcp_tool_server_names["mcp__github__list_repos"] = "github"
+        from tools.mcp.models import _resolve_server_key, get_runtime_store
+        store = get_runtime_store()
+        with store.lock:
+            store.parallel_safe.add(_resolve_server_key("docs"))
+            # "github" is NOT in store.parallel_safe
+            store.tool_server_names["mcp__docs__search"] = "docs"
+            store.tool_server_names["mcp__github__list_repos"] = "github"
         try:
             tc1 = _mock_tool_call(name="mcp__docs__search", arguments='{"query":"api"}', call_id="c1")
             tc2 = _mock_tool_call(name="mcp__github__list_repos", arguments='{"org":"openai"}', call_id="c2")
             assert not _should_parallelize_tool_batch([tc1, tc2])
         finally:
-            with _lock:
-                _parallel_safe_servers.discard("docs")
-                _mcp_tool_server_names.pop("mcp__docs__search", None)
-                _mcp_tool_server_names.pop("mcp__github__list_repos", None)
+            with store.lock:
+                store.parallel_safe.discard(_resolve_server_key("docs"))
+                store.tool_server_names.pop("mcp__docs__search", None)
+                store.tool_server_names.pop("mcp__github__list_repos", None)
 
 
 class TestNormalizeCodexDictArguments:

@@ -282,6 +282,8 @@ class GitHTTPServer:
             "GIT_HTTP_EXPORT_ALL": "1",
             "GIT_CONFIG_NOSYSTEM": "1",
             "HOME": str(self.root),
+            # pack-objects starts one thread per host CPU; on a 256-thread host that hits the test's memory cap.
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "pack.threads", "GIT_CONFIG_VALUE_0": "4",
             "REQUEST_METHOD": h.command,
             "PATH_INFO": parts.path,
             "QUERY_STRING": parts.query,

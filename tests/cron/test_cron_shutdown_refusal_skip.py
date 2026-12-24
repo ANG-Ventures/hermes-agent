@@ -148,7 +148,7 @@ def test_shutdown_skip_never_releases_another_owners_claim(env):
         assert row["next_run_at"] != "2026-01-01T00:00:00+00:00"
 
 
-def test_shutdown_refusal_does_not_consume_a_monitor_change(env, monkeypatch):
+def test_shutdown_refusal_does_not_consume_a_monitor_change(env, cron_owner, monkeypatch):
     """monitor_url + pre-run script: the URL change detected before the refused script must
     still be a change for the next process."""
     import cron.jobs as cj
@@ -169,7 +169,7 @@ def test_shutdown_refusal_does_not_consume_a_monitor_change(env, monkeypatch):
     assert mon.check_monitor(row).changed, "monitor change consumed by the refused run"
 
 
-def test_monitor_rollback_never_overwrites_a_run_that_took_the_claim(env, monkeypatch):
+def test_monitor_rollback_never_overwrites_a_run_that_took_the_claim(env, cron_owner, monkeypatch):
     """Prism daa521022dcb (reviewer): worker B takes over the claim and stores v3 before A's refused
     script returns; A's rollback must leave B's monitor state and last output alone."""
     import cron.jobs as cj

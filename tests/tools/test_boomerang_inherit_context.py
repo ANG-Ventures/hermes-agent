@@ -7,11 +7,8 @@ carries none of the parent's history, only its own goal/context.
 import inspect
 import json
 
-from tools.delegate_tool import (
-    delegate_task,
-    _build_child_agent,
-    DELEGATE_TASK_SCHEMA,
-)
+from agent.subagents.spawn import delegate_task, _build_child_agent
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 
 
 def _msg(role, content):
@@ -243,7 +240,7 @@ class TestModelDispatchThreadsInheritContext:
             captured.update(kwargs)
             return "{}"
 
-        with patch("tools.delegate_tool.delegate_task", side_effect=_fake_delegate_task):
+        with patch("agent.subagents.spawn.delegate_task", side_effect=_fake_delegate_task):
             run_agent.AIAgent._dispatch_delegate_task(
                 agent, {"goal": "do it", "inherit_context": True}
             )
@@ -265,7 +262,7 @@ class TestModelDispatchThreadsInheritContext:
             captured.update(kwargs)
             return "{}"
 
-        with patch("tools.delegate_tool.delegate_task", side_effect=_fake_delegate_task):
+        with patch("agent.subagents.spawn.delegate_task", side_effect=_fake_delegate_task):
             run_agent.AIAgent._dispatch_delegate_task(agent, {"goal": "do it"})
 
         assert captured.get("inherit_context") is None

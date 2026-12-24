@@ -1,0 +1,66 @@
+{
+ "lane": "01",
+ "card": "t_d102d6a7",
+ "resolved": [
+  "tools/browser_vault_tool.py",
+  "agent/vault_login_classifier.py",
+  "agent/vault_store.py",
+  "tests/tools/test_browser_vault.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tests/vault_page_binding.py",
+  "tests/agent/test_inline_browser_vault_identity.py",
+  "tests/agent/test_vault_backend_browser.py",
+  "tests/agent/test_vault_backends.py",
+  "tests/agent/test_vault_fill_scripts.py",
+  "tests/agent/test_vault_onepassword_service_account.py",
+  "tests/gateway/test_discord_vault_code_modal.py",
+  "tests/gateway/test_local_viewer_vault_prompt.py",
+  "tests/gateway/test_slack_vault_code_modal.py",
+  "tests/gateway/test_telegram_vault_code_reply.py",
+  "tests/tools/test_browser_vault_browser_use.py",
+  "tests/tools/test_browser_vault_channel_pin.py",
+  "tests/tools/test_browser_vault_driven_tab.py",
+  "tests/tools/test_browser_vault_origin_guard.py",
+  "tests/tools/test_browser_vault_page_backend.py",
+  "tests/tools/test_browser_vault_preview.py",
+  "tests/tools/test_browser_vault_save_login_identifier.py",
+  "tests/tools/test_browser_vault_stamps.py",
+  "tests/tools/test_browser_vault_target.py",
+  "tests/tools/test_browser_vault_trusted_typing.py",
+  "tests/tui_gateway/test_vault_prompt_unanswered.py"
+ ],
+ "followups": [
+  {
+   "file": "tools/toolsets.py",
+   "where": "_HERMES_CORE_TOOLS and the browser toolset",
+   "change": "lane 45, REQUIRED: replace \"browser_vault\" with \"browser_vault_list\", \"browser_vault_unlock\", \"browser_vault_fill\", \"browser_vault_save_login\", \"browser_vault_enter_code\". Without it no session is offered a vault tool. Test: tests/tools/test_browser_vault.py::test_every_vault_tool_is_in_the_browser_toolset (red until then)."
+  },
+  {
+   "file": "tools/schemas.py",
+   "where": "_rewrite_input_tool_for_vault, _rewrite_browser_vault, _DYNAMIC_SCHEMA_REWRITERS",
+   "change": "lane 45, REQUIRED: carry the fork's model_tools.py lines 458 to 520 of 3307790714c3: _VAULT_TOOLS_NO_PASSWORD_NOTE, used when \"browser_vault_fill\" is available; the `elif \"browser_type\" in available` branch of _rewrite_browser_vault; and the rows \"browser_type\": _rewrite_input_tool_for_vault, \"browser_vault_list\" and \"browser_vault_fill\": _rewrite_browser_vault. Otherwise the 'never type a password' note disappears from every input tool, with no error. Keep upstream's drive_preview row, but its target=preview sentence names the unregistered tool: do not add it to the fork's note."
+  },
+  {
+   "file": "tests/tools/test_browser_vault_cards.py",
+   "where": "whole file",
+   "change": "lane 13 lists this file: apply lane-01-cards-test.patch beside this ledger (git apply, made against 3307790714c3). It repoints tools.approval_prompt to approval.prompt and gives the fake backend the LoginBackend base and a read-back answer. With it 32 of 32 pass; with only the repoint 11 stay red."
+  },
+  {
+   "file": "pyproject.toml",
+   "where": "browser-harness pin (and uv.lock)",
+   "change": "lane 02: same item as lane 17's OPERATOR-DECISION 1. With upstream's 0.1.16 every vault fill in browser-use mode is refused before anything is written; with the fork pin 502ea1299c8b the merged vault code passes 26 of 26 in tests/tools/test_browser_vault_browser_use.py."
+  },
+  {
+   "file": "hermes_cli/config_defaults.py",
+   "where": "tools.tool_search.defer",
+   "change": "lane 03: no change needed. \"browser_vault\" in the list matches no registered tool; the five fork names stay eager, as on the base."
+  },
+  {
+   "file": "agent/inline_tool_executors.py",
+   "where": "\"browser_vault\" entry, _browser_vault, _preview_is_default_vault_target",
+   "change": "nobody: optional. This upstream code cannot be reached while browser_vault is not registered. Left as upstream wrote it."
+  }
+ ]
+}

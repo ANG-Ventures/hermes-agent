@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gateway.config import PlatformConfig
 from gateway.run_turn_runner import TurnRunner
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from gateway.turn_context import TurnContext
@@ -91,34 +90,6 @@ async def test_interrupt_outside_drain_still_finalizes_partial():
     _finish(consumer, draining=False)
     await asyncio.wait_for(consumer.run(), 5)
     assert _visible_texts(adapter) == ["Let me check the build log for the failing "]
-
-
-@pytest.mark.asyncio
-async def test_wecom_drain_interrupted_stream_emits_no_check_mark():
-    """Prism repro: WeCom native stream seeded, the turn is interrupted in a provider retry with
-    no text deltas while the gateway drains. No finish frame may carry ``✅``."""
-    from plugins.platforms.wecom.adapter import WeComAdapter
-
-    adapter = WeComAdapter(PlatformConfig(enabled=True, extra={}))
-    adapter._last_chat_req_ids["chat-w"] = "req-w"
-    reply = AsyncMock(return_value={"errcode": 0})
-    adapter._send_stream_reply = reply
-    try:
-        consumer = GatewayStreamConsumer(adapter, "chat-w", StreamConsumerConfig())
-        task = asyncio.create_task(consumer.run())
-        for _ in range(100):
-            if reply.await_count:
-                break
-            await asyncio.sleep(0.02)
-        assert reply.await_count >= 1  # typing seed is on screen
-        _finish(consumer, draining=True)
-        await asyncio.wait_for(task, 5)
-        finish_frames = [c.args[2] for c in reply.await_args_list if c.kwargs.get("finish") is True]
-        assert finish_frames, "the open typing bubble must still be closed"
-        assert all(not (frame or "").replace("\u200b", "").strip() for frame in finish_frames), finish_frames
-        assert not consumer.final_response_sent
-    finally:
-        await adapter.disconnect()
 
 
 @pytest.mark.asyncio

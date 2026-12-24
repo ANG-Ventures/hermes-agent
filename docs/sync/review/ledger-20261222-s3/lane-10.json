@@ -1,0 +1,80 @@
+{
+ "resolved": [
+  "cli.py",
+  "hermes_cli/cli_agent_setup_mixin.py",
+  "hermes_cli/cli_chat_turn_mixin.py",
+  "hermes_cli/cli_commands_mixin.py",
+  "hermes_cli/cli_config_load.py",
+  "hermes_cli/cli_info_mixin.py",
+  "hermes_cli/cli_init_mixin.py",
+  "hermes_cli/cli_model_switch_mixin.py",
+  "hermes_cli/cli_process_notifications.py",
+  "hermes_cli/cli_session_mixin.py",
+  "hermes_cli/cli_single_query.py",
+  "hermes_cli/main.py",
+  "hermes_cli/main_tui_launch.py",
+  "hermes_cli/oneshot.py",
+  "tests/hermes_cli/test_cli_force_redraw.py",
+  "tests/hermes_cli/test_cli_init.py",
+  "tests/hermes_cli/test_cli_interrupt_ack_race.py",
+  "tests/hermes_cli/test_cli_prefix_matching.py"
+ ],
+ "deleted": [
+  "tests/hermes_cli/test_oneshot_chat_identity.py",
+  "tests/hermes_cli/test_oneshot_sigterm_blackbox.py",
+  "tests/hermes_cli/test_session_recap.py"
+ ],
+ "extra_edits": [
+  "hermes_cli/chat_launch.py",
+  "hermes_cli/cli_abandoned_turn.py",
+  "hermes_cli/subcommands/_registry.py",
+  "tests/gateway/test_cpa_fast_command_wire_agree.py",
+  "tests/gateway/test_pre_agent_rung_tier.py",
+  "tests/hermes_cli/test_cli_retired_model_rewrite.py",
+  "tests/hermes_cli/test_oneshot_reasoning_and_tier.py"
+ ],
+ "followups": [
+  {
+   "lane": "08",
+   "file": "tests/hermes_cli/test_cli_hint.py",
+   "function": "test_the_live_checkout_block_message_names_a_clonable_path",
+   "change": "import _block_message from approval.detection.self_repo_guard (moved there from tools.self_repo_guard; lane 13 owns the module)"
+  },
+  {
+   "lane": "none",
+   "file": "hermes_cli/setup_quick.py",
+   "function": "line 290",
+   "change": "`from toolsets import resolve_toolset` -> `from tools.toolsets import resolve_toolset`; root toolsets.py is only a forwarding stub now"
+  },
+  {
+   "lane": "none",
+   "file": "agent/fork_ext/tool_gate.py",
+   "function": "line 102",
+   "change": "`from toolsets import TOOLSETS` -> `from tools.toolsets import TOOLSETS`"
+  },
+  {
+   "lane": "09",
+   "file": "gateway/run_turn_runner.py",
+   "function": "_LEDGER_PASSTHROUGH_KEYS",
+   "change": "add \"served_model\" and \"service_tier_served\", or `-z --usage-file` writes null for both. The base has the same gap, so this is not a merge regression"
+  },
+  {
+   "lane": "03",
+   "file": "hermes_cli/config_defaults.py",
+   "function": "DEFAULT_CONFIG",
+   "change": "no edit; must keep browser.record_sessions, browser.camofox, code_execution.max_parallel_tool_calls (4), delegation.resume_on_restart (True), delegation.max_iterations (250): the classic CLI reads them from here now. lane-03-wip f4c7a03c341c has all five"
+  },
+  {
+   "lane": "none",
+   "file": "tests/hermes_cli/test_kanban_worker_chat_identity.py",
+   "function": "_fake_cli and test_dispatcher_env_reaches_chat_q_agent_identity",
+   "change": "stale on the base too: drop the monkeypatch of cli._prepare_deferred_agent_startup (gone) and add _ensure_gateway_session=noop to the fake CLI. With both edits the test passes on this lane's files"
+  },
+  {
+   "lane": "none",
+   "file": "tests/hermes_cli/test_classic_cli_routing.py, test_argparse_flag_propagation.py, test_gateway_startup_consent.py, test_tui_first_run_routing.py, and upstream's test_cli_partial_update_hint.py, test_cli_startup_model_cost_guard.py, test_resume_latest_and_in_dir.py, if present in the assembled tree",
+   "function": "fixtures",
+   "change": "drop the monkeypatch of main._pin_kanban_board_env: the fork deleted that function on purpose (e34b8e77b69, #2241). Upstream's test_pin_kanban_board_env.py must stay deleted"
+  }
+ ]
+}

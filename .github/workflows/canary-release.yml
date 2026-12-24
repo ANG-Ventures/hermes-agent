@@ -1,36 +1,84 @@
 name: Canary Release
 
-# Automatic canaries are daily: the schedule caps new tags at one per 24h.
-# With no new commits, release.py resumes an existing unpublished canary until
-# its protected head is live; only a published canary makes a quiet day a no-op.
-# workflow_dispatch fires one on demand at any time.
+# Nightlies follow main. After stable advances, a catch-up dispatch instead
+# rebuilds the later published commit, even if only the version has changed.
 #
-# Source identity is the exact stable version plus build metadata:
-# v<stable>+canary.<YYYYMMDDTHHMMSSZ>. It compares equal to the stable; only
-# the protected R2 canary head moves subscribers. A dispatch queued behind a
-# running canary has conclusion=cancelled if a newer one supersedes it; only
-# conclusion=failure is a canary failure signal.
+# The canary tag is canary.<YYYYMMDDTHHMMSSZ>-v<stable>; the version it publishes
+# is the stable plus build metadata (<stable>+canary.<stamp>), so it compares
+# equal to the stable and only the protected R2 canary head moves subscribers.
+#
+# The canary build itself is a Stable Release run (stable-release.yml) on the
+# canary tag using scripts/releases/lanes.py CANARY. The canary app cannot
+# upgrade a stable install; install-e2e tests old stable -> this commit.
+# It differs only in where it publishes (the canary channels, never the Store or a
+# stable head) and in what gates publication: the scheduled canary publishes once
+# its candidate is built and smoked (--no-require-green) and every other suite
+# reports in the same run; a manual dispatch waits for every suite unless told not to.
 
 # t_868e850a: public mirror load guard -- self-triggers removed (schedule); dispatch-only until re-enabled on a card.
 on:
   workflow_dispatch:
+    inputs:
+      catch_up:
+        description: Catch up to a newer published stable version without taking unreleased main changes
+        type: boolean
+        default: false
+      require_green:
+        description: Hold publication until every suite passes (the schedule never does)
+        type: boolean
+        default: true
 
 permissions:
   contents: write # tag push + release create/delete for prune
-  actions: write # release.py dispatches the desktop build
+  actions: write # release.py dispatches the Stable Release pipeline on the canary tag
 
 concurrency:
   group: canary-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
+  # Fork: a repository whose release-signing environment carries NO R2 secret or var at all cannot
+  # stage a canary, and the Stable Release run it starts would fail at its archive step. Such a
+  # canary is not cut and this run ends green. Partial R2 config still cuts it and fails loudly.
+  r2:
+    name: Look for the release bucket
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release-signing
+    permissions: {}
+    outputs:
+      skip: ${{ steps.r2.outputs.skip }}
+    steps:
+      - id: r2
+        env:
+          CLOUDFLARE_R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          CLOUDFLARE_R2_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
+          CLOUDFLARE_R2_PUBLIC_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_URL }}
+        run: |
+          if [ -z "${CLOUDFLARE_R2_ACCOUNT_ID}${CLOUDFLARE_R2_ACCESS_KEY_ID}${CLOUDFLARE_R2_SECRET_ACCESS_KEY}${CLOUDFLARE_R2_BUCKET}${CLOUDFLARE_R2_PUBLIC_URL}" ]; then
+            echo '::notice title=Canary skipped::skipped: R2 not provisioned (no CLOUDFLARE_R2_* secret or var in release-signing)'
+            echo 'skipped: R2 not provisioned' >> "$GITHUB_STEP_SUMMARY"
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'skip=false' >> "$GITHUB_OUTPUT"
+          fi
+
   tag:
     name: Tag, draft, and start the canary build
+    needs: r2
     runs-on: ubuntu-24.04
+    # Neither a nightly nor a catch-up should redispatch the other's in-flight claim.
+    concurrency:
+      group: canary-release-pipeline
+      queue: max
     # A dispatch from a feature branch would tag unmerged code as the canary.
     if: github.ref_name == github.event.repository.default_branch
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           # The changelog walks commits since the previous canary tag
           fetch-depth: 0
@@ -38,22 +86,30 @@ jobs:
           fetch-tags: true
 
       - name: Tag and draft
+        if: needs.r2.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          CATCH_UP: ${{ inputs.catch_up }}
+          # The daily canary waits for suites to finish but permits unrelated suite failures.
+          REQUIRE_GREEN: ${{ github.event_name == 'workflow_dispatch' && inputs.require_green && 'true' || 'false' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          python3 scripts/release.py --canary --publish --remote origin
+          green=--require-green
+          [ "$REQUIRE_GREEN" = true ] || green=--no-require-green
+          args=()
+          if [ "$CATCH_UP" = true ]; then args+=(--catch-up); fi
+          python3 scripts/release.py --canary --publish --remote origin "$green" "${args[@]}"
 
   prune:
     name: Prune canaries older than 14 days
     runs-on: ubuntu-24.04
     needs: tag
     environment: release-signing
-    # Prune even when this run had nothing new to tag. The desktop build
+    # Prune even when this run had nothing new to tag. The release pipeline
     # runs in its own workflow run, so this does not wait on it — the
     # window is 14 days, far wider than any build.
-    if: always() && needs.tag.result != 'cancelled' && needs.tag.result != 'skipped'
+    if: always() && !inputs.catch_up && needs.tag.result != 'cancelled' && needs.tag.result != 'skipped'
     # Job-level so the R2 prune step can gate on `env` (a step `if` cannot
     # read `secrets`): an unprovisioned release-signing environment skips
     # the R2 prune instead of failing the canary run.
@@ -63,7 +119,7 @@ jobs:
       CLOUDFLARE_R2_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
       CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
           fetch-depth: 0
           fetch-tags: true

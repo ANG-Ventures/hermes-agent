@@ -23,11 +23,13 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
 kbd = Module("hermes_cli.kanban_db_dispatch")
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_swarm as ks
+from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _STATUS_ICONS, _TASK_DICT_FIELDS,
     _bulk_apply, _err, _fmt_counts, _fmt_ts, _json_out, _obj_dict, _print_json,
@@ -44,7 +46,7 @@ for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd
 from hermes_cli import kanban_verb_input as kvi
 from hermes_cli.kanban_close_on_guard import check_comment as check_close_on_comment
 from hermes_cli.kanban_close_on_guard import HoldAuthorRefused, ReleaseSuperseded
-from hermes_cli.kanban_parser import build_parser  # noqa: F401  (re-exported: hermes_cli.main, run_slash)
+from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_parser import (
     HUMAN_CREATED_BY, _LIVE_BAND_OPERATORS, create_default_priority, live_band_default,
 )
@@ -228,7 +230,7 @@ def _run_state_kwargs(args: argparse.Namespace, cmd: str) -> tuple[Optional[dict
     sn = getattr(args, "state_name", None)
     if (st is None) != (sn is None):
         return None, _err(f"kanban {cmd}: pass both --state-type and --state-name, or omit both", 2)
-    return ({} if st is None else {"state_type": st, "state_name": sn}), 0
+    return ({} if st is None else {"state_type": str(st), "state_name": str(sn)}), 0
 
 
 def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -444,6 +446,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 section = kbs._board_owner_kanban_section()
                 kbs.large_enrollment(kbs.linear_board_entry(section, board))
                 kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
+                kbs.withheld_texts(kbs.linear_board_entry(section, board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -605,29 +608,15 @@ def _linear_out(conn) -> Any:
 
 # --- Handlers ---
 
-# Status/ownership subcommands policed by the home-session guard
-# (kanban_db.check_home_session). Runtime actions (dispatch, daemon, gc,
-# heartbeat) are deliberately absent: they are the execution lane. ``claim``
-# is guarded: the verb is chat-reachable and a foreign claim would hold the
-# home card's lease (the assignee / its dispatched worker stay exempt).
-_HOME_GUARDED_ACTIONS: frozenset[str] = frozenset({
-    "claim", "complete", "block", "unblock", "archive", "assign", "reassign",
-    "reclaim", "set-model", "priority", "edit", "update", "promote", "triage-resolve",
-    "schedule", "requeue", "reopen", "reopen-review", "request-review",
-    "request-changes", "link", "unlink", "specify", "decompose", "workspace",
-    "rehome", "sendback",
-})
-
-
 # The invoking chat session when the CLI runs IN-PROCESS for a gateway
 # ``/kanban`` slash command. The gateway passes it explicitly to
 # :func:`run_slash`; env is never consulted there (it is process-global and
 # shared by every concurrent session).
-_SLASH_SESSION_ID: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+_SLASH_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "kanban_slash_session_id", default=None
 )
 # True inside run_slash: a /kanban call has no body stream, so ``edit --body-file -`` is refused there.
-_IN_SLASH: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_in_slash", default=False)
+_IN_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_in_slash", default=False)
 
 
 def _caller_session_id() -> Optional[str]:
@@ -1116,7 +1105,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 try:
                     factory = kb.factory_first_refusal(args.title, _scratch[0] if _scratch else args.body,
                                                        creator_task_id)
-                except Exception as exc:  # noqa: BLE001 - reported, never read as "no refusal"
+                except Exception as exc:
                     factory = f"factory-first check could not run: {type(exc).__name__}: {exc}"
                 if factory:
                     problems.append(f"body: {factory}")
@@ -1588,7 +1577,7 @@ def _cmd_home_lint(args: argparse.Namespace) -> int:
     return 1 if ids else 0
 
 
-def _format_session_grouped(tasks, home: "frozenset[str]", refusals=None) -> str:
+def _format_session_grouped(tasks, home: frozenset[str], refusals=None) -> str:
     """Session-first listing: this session's cards in full, every other
     session's cards collapsed to one ``id · status · title`` line each.
 
@@ -1694,6 +1683,17 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
     # The caller already resolved the board. The stage reader must still refuse run-state flags.
     staged = argparse.Namespace(**{**vars(args), "board": None, "verb_board": None})
     return kls.cli_show(staged, reader)
+
+
+def _cmd_cost(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_cost
+
+    found = kb.read_card_runs(args.task_id)
+    if found is None:
+        return _err(f"no such task: {args.task_id}")
+    report = kanban_cost.card_cost(args.task_id, *found)
+    print(kanban_cost.render(args.task_id, report))
+    return 0
 
 
 def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
@@ -2163,7 +2163,7 @@ def _run_batch_reclaims(
                 "the worker may already have been signalled"
             )
             continue
-        except BaseException as exc:  # noqa: BLE001 - see docstring
+        except BaseException as exc:
             applied.append((task.id, False))
             errors[task.id] = (
                 f"{exc.__class__.__name__}: {exc or 'no detail'} "
@@ -2517,7 +2517,7 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
                 )
             else:
                 applied = [(task.id, False) for task in tasks]
-    except BaseException as exc:  # noqa: BLE001 - re-raised unless committed
+    except BaseException as exc:
         if not committed:
             # Nothing was written, so a bare error line is the whole truth.
             # Non-(ValueError|RuntimeError) still propagates: an unexpected
@@ -3697,7 +3697,7 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     )
     if rejection is None:
         return None
-    if verdicts.get("verdict") == "blocked":
+    if verdicts.get("verdict") in ("blocked", "needs_user", "needs_external"):
         return (f"kanban: goal {handoff} of {tid} rejected: judge ruled "
                 f"the goal unachievable — {rejection}. {blocked_hint}")
     return f"kanban: goal {handoff} of {tid} rejected by judge: {rejection}. {continue_hint}"
@@ -4237,6 +4237,8 @@ def _parse_wake_at(value: str) -> int:
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_db_schedule import resolve_deadline
+
     reason = _joined_words(args.reason)
     author = _profile_author()
     if reason:
@@ -4252,6 +4254,13 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         except ValueError:
             print(f"invalid --at {args.at!r} (epoch seconds or ISO-8601)", file=sys.stderr)
             return 1
+    else:
+        try:
+            # --until, else a SCHEDULED_UNTIL marker in the reason. Validated before any
+            # write so a bad one never half-applies a bulk park.
+            wake_at = resolve_deadline(reason, getattr(args, "until", None))
+        except ValueError as e:
+            return _err(f"kanban schedule: {e}")
     failed: list[str] = []
     with kb.connect_closing() as conn:
         if reason:
@@ -4269,7 +4278,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             from hermes_cli.kanban_lifecycle_guards import has_event_gate
             if wake_at is None and not (current and has_event_gate(current.body)):
                 failed.append(tid)
-                print(f"cannot schedule {tid}: needs --at, --now or unblock_when: event:<name>", file=sys.stderr)
+                print(f"cannot schedule {tid}: needs --at, --now, --until or unblock_when: event:<name>", file=sys.stderr)
                 continue
             # Provenance before the transition: scheduling ends the run.
             _run_id, _sess_ref = safe_comment_provenance(tid) if reason else (None, None)
@@ -4881,6 +4890,7 @@ def _send_review_stale_alert(entries) -> None:
         subprocess.run(
             [sys.executable, str(script), "--send", body, "--channel", "discord"],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER="kanban-review-lane"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -4980,9 +4990,9 @@ def _cmd_session_orchestrator(args: argparse.Namespace) -> int:
         try:
             import stat
 
-            from hermes_state import _default_db_path
+            from persistence_assembly import profile_scope, store_location
 
-            db = Path(_default_db_path())
+            db = Path(store_location(profile_scope()))
             # Not db.is_file(): it answers False on a stat error (EACCES), which would
             # read as "no store". Only a missing file is absent (Prism 6693304bd9e9 r3).
             try:
@@ -5077,7 +5087,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             )
         print()
     print("By status:")
-    for k in ("triage", "todo", "scheduled", "ready", "running", "blocked", "done"):
+    for k in kanban_workflow.DEFAULT_WORKFLOW.keys():
         n = stats["by_status"].get(k, 0)
         # ``triage`` is the only status that CANNOT clear itself — it exists
         # because an automated unblocker already gave up. Printed flush with
@@ -5167,6 +5177,23 @@ def _cmd_rehome(args: argparse.Namespace) -> int:
     return 0
 
 
+def _caller_identity_for_target(platform: str, chat_id: str, thread_id, user_id, user_id_alt) -> tuple:
+    """``(user_id, user_id_alt)`` for a subscription, the calling gateway session's sender filled
+    in when the target IS that session's chat and no id was given. An agent running this command
+    from a group chat omits ``--user-id``; under ``group_sessions_per_user`` the wake would then key
+    a second, participant-less session (#147522). Another chat's (or topic's) subscription is
+    never stamped with the caller's identity."""
+    if user_id or user_id_alt:  # an explicit recipient is never paired with the caller's other id
+        return user_id, user_id_alt
+    from gateway.session_context import get_session_env
+    if (str(get_session_env("HERMES_SESSION_PLATFORM", "")).lower() != str(platform or "").lower()
+            or str(get_session_env("HERMES_SESSION_CHAT_ID", "")) != str(chat_id or "")
+            or str(get_session_env("HERMES_SESSION_THREAD_ID", "")) != str(thread_id or "")):
+        return user_id, user_id_alt
+    return (get_session_env("HERMES_SESSION_USER_ID", "") or None,
+            get_session_env("HERMES_SESSION_USER_ID_ALT", "") or None)
+
+
 def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
     delivery_metadata = {
         key: value
@@ -5176,13 +5203,17 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         )
         if value
     }
+    from hermes_cli.kanban_notify_thread import resolve_subscribe_thread
     with kbc.connect_closing() as conn:
         if kb.SqliteRecordStore(conn).get_task(args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
+        thread_id = resolve_subscribe_thread(conn, args)
+        user_id, user_id_alt = _caller_identity_for_target(
+            args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
         outcome = kbn.add_notify_sub(
             conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-            chat_type=args.chat_type, thread_id=args.thread_id, user_id=args.user_id,
-            user_id_alt=getattr(args, "user_id_alt", None),
+            chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
+            user_id_alt=user_id_alt,
             notifier_profile=args.notifier_profile or _profile_identity(),
             delivery_mode=(
                 getattr(args, "delivery_mode", None)
@@ -5198,7 +5229,7 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
             getattr(args, "delivery_mode", None) in (*kbn.NOTIFY_WAKE_MODES, *kbn.BOOMERANG_REQUEST_MODES)
             or getattr(args, "wake", False) or getattr(args, "boomerang_wake", False)
         )
-        thread = args.thread_id or ""
+        thread = thread_id or ""
         if wants_wake and outcome != "kept" and waker is not None and not (
             waker["platform"] == args.platform and waker["chat_id"] == args.chat_id
             and (waker.get("thread_id") or "") == thread
@@ -5219,7 +5250,7 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
                   f"{args.platform}:{args.chat_id}. Pass --also to add a second chat.")
             return 0
     verb = "Re-homed" if outcome == "rehomed" else "Subscribed"
-    print(f"{verb} {args.platform}:{args.chat_id}" + (f":{args.thread_id}" if args.thread_id else "")
+    print(f"{verb} {args.platform}:{args.chat_id}" + (f":{thread_id}" if thread_id else "")
           + f" to {args.task_id}")
     return 0
 
@@ -5271,9 +5302,10 @@ def _cmd_notify_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_notify_thread import resolve_unsubscribe_thread
     with kbc.connect_closing() as conn:
         ok = kbn.remove_notify_sub(conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
-                                  thread_id=args.thread_id)
+                                  thread_id=resolve_unsubscribe_thread(conn, args))
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
@@ -5292,7 +5324,7 @@ _RoutingLane = tuple[str, str, str, str]
 
 
 def _routing_participant_index(
-) -> "dict[_RoutingLane, set[_RoutingEvidence]] | None":
+) -> dict[_RoutingLane, set[_RoutingEvidence]] | None:
     """Map one exact routing lane to complete identities seen in that lane.
 
     Built from the gateway routing index (``state.db``'s ``gateway_routing``
@@ -5314,7 +5346,8 @@ def _routing_participant_index(
     """
     index: dict[_RoutingLane, set[_RoutingEvidence]] = {}
     try:
-        from hermes_state import SessionDB
+        # The storage interface: ``hermes_state.SessionDB`` no longer reads the routing index.
+        from persistence_assembly import open_persistence, profile_scope
         from gateway.routing_identity import (
             effective_routing_lane,
             routing_key_carries_identity,
@@ -5322,13 +5355,10 @@ def _routing_participant_index(
     except Exception:
         return None
     try:
-        db = SessionDB()
+        store = open_persistence(profile_scope())
     except Exception:
         return None
     try:
-        loader = getattr(db, "load_gateway_routing_entries", None)
-        if not callable(loader):
-            return None
         scopes = {""}
         try:
             from hermes_constants import get_hermes_home
@@ -5339,7 +5369,7 @@ def _routing_participant_index(
         seen: dict[str, str] = {}
         for scope in scopes:
             try:
-                entries = loader(scope=scope)
+                entries = store.routing.load_routing_entries(routing_scope=scope)
             except Exception:
                 return None
             if isinstance(entries, dict):
@@ -5393,7 +5423,7 @@ def _routing_participant_index(
             ))
     finally:
         try:
-            db.close()
+            store.close()
         except Exception:
             pass
     return index
@@ -5428,7 +5458,7 @@ def _cmd_notify_repair(args: argparse.Namespace) -> int:
             # evidence as unavailable rather than as absent.
             return None
 
-    def _resolve(row: dict) -> "dict[str, str | None] | None":
+    def _resolve(row: dict) -> dict[str, str | None] | None:
         platform = str(row.get("platform") or "").strip().lower()
         chat_id = str(row.get("chat_id") or "").strip()
         chat_type = str(row.get("chat_type") or "").strip().lower()
@@ -5492,7 +5522,7 @@ def _cmd_notify_repair(args: argparse.Namespace) -> int:
         # --all-boards sweeps every board on disk: enumeration, not addressing.
         # The extent spans the body so the `connect_closing(board=slug)` below
         # is covered too.
-        for meta in kb.enumerating_each(kb.list_boards()):
+        for meta in kb.enumerating_each(kb.list_boards(include_archived=False)):
             slug = str(meta.get("slug") or "").strip()
             if not slug:
                 continue
@@ -5575,7 +5605,7 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     if getattr(args, "all_boards", False):
         slugs = [
             str(m.get("slug") or "").strip()
-            for m in kb.enumerating_each(kb.list_boards())
+            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
         ]
         slugs = [s for s in slugs if s]
     else:
@@ -5770,15 +5800,28 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness, excluded, withheld = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded, withheld, texts = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} unscoped_issues={unscoped} excluded={excluded} withheld={withheld} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          f"withheld_texts={texts if texts == 'unknown' else len((texts or {}).get('texts', ()))} "
+          f"excluded={excluded} withheld={withheld} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
+    if texts and texts != "unknown":   # t_21816ec3: every text Linear was never sent, by name
+        for card, field, code, _ in texts["texts"]:
+            print(f"withheld text: {card} {field} {code}" + ("; the card is a stub" if field in ("title", "body") else ""))
+        for card, w in sorted(texts["waiting"].items()):
+            print(f"withheld behind {card}: comments={len(w['comments'])} links={len(w['links'])}")
     return 0
+
+
+def _withheld_texts_note(texts) -> str:
+    """`` withheld_texts=N (code=n, ...)`` for a checkpoint line; '' when Linear holds every text."""
+    return (f" withheld_texts={len(texts['texts'])} ("
+            + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
 
 
 def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
@@ -5845,7 +5888,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
-                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.CHECKPOINT_KEY})
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set())
+                              - {kbs.CHECKPOINT_KEY, kbs.WITHHELD_TEXTS_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5989,7 +6033,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         else:
             print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
                   f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}; "
+                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}"
+                  f"{_withheld_texts_note(got[checkpoint.TEXTS])}; "
                   "projected records only")
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
@@ -6031,7 +6076,11 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
-    for card in sorted(cards):
+    refused = lo.unrecoverable_cards(conn)   # by scope, not by what is pending: an older run may have sent one
+    for card in refused:
+        held += 1
+        print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
+    for card in sorted(cards.difference(refused)):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6040,18 +6089,23 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if lo.sendable(conn, card):
             todo.append(card)
     outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    unsent = 0
     for card in todo:
         out = outs[card]
         if out.status != lo.CONFIRMED:
             held += 1
+            unsent += out.status == lo.PENDING
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
-    if checkpoint_on and not held:
+    # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
+    # what is unsent is only refused texts.
+    if checkpoint_on and (refused or held == (unsent if enr.get(checkpoint.TEXTS) else 0)):
         try:
-            generation = checkpoint.publish(conn, board, enr, capture, tr)
-            print(f"checkpoint: confirmed generation={generation}; projected records only")
+            witness = checkpoint.publish(conn, board, enr, capture, tr)
+            print(f"checkpoint: confirmed generation={witness['generation']}"
+                  f"{_withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     return (3 if held else 0), tr
@@ -6229,7 +6283,7 @@ def _cmd_linear_release_secret(args: argparse.Namespace) -> int:
 
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "budget": _cmd_budget, "swarm": _cmd_swarm,
-    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate,
+    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate, "cost": _cmd_cost,
     "assign": _cmd_assign, "set-model": _cmd_set_model, "priority": _cmd_priority,
     "lane-model": _cmd_lane_model, "pins": _cmd_pins,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
@@ -6278,7 +6332,7 @@ Common subcommands:
   `attach <id> <path>`  Attach a local file; `attachments <id>` to list
   `complete <id>…`      Mark task(s) done
   `request-review <id>` Enter first-class review; `request-changes <id> <reason>` returns an active review to its implementer
-  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work; `unblock <id>` to revive
+  `block <id> [reason]` Mark blocked; `schedule <id> [reason]` parks time-delay work (with --until, the dispatcher wakes it at the deadline); `unblock <id>` to revive
   `assign <id> <profile>`  Reassign
   `boards list`         Show all boards
   `assignees`           Known profiles + counts
@@ -6311,7 +6365,7 @@ def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from
 # Set by tui_gateway's slash worker for a request that came from the browser web chat (operator ruling,
 # t_81d42ebf): run_slash then treats it as a chat with no admin list. Checked on the parsed verb, so a profile
 # quick_commands alias the worker expands cannot reach dispatch-pause/resume from the browser.
-WEB_CHAT_SURFACE: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_web_chat_surface", default=False)
+WEB_CHAT_SURFACE: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_web_chat_surface", default=False)
 
 
 def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,

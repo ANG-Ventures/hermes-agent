@@ -8,7 +8,7 @@ backfill asked the transcript authority whether message 1561360611428802601 was 
 "absent", re-injected it, and Apollo answered it a second time ("That's the same message twice").
 
 These tests drive the REAL producer (``GatewayRunner._steer_text_with_origin``), the REAL steer row
-shape (``steer_user_row``), a REAL SessionDB, and the REAL backfill sweep.
+shape (``steer_user_row``), a REAL store, and the REAL backfill sweep.
 """
 import os
 import sys
@@ -17,11 +17,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from tests.fixtures.storage_seed import seed_session
+
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "gateway"))
 
 from test_restart_backfill import (  # noqa: E402
-    _FakeAuthor, _FakeChannel, _build_adapter_with_store, _make_msg, _seed_session_for_channel, _tmp_home,  # noqa: F401
+    _FakeAuthor, _FakeChannel, _build_adapter_with_store, _make_msg, _seed_session_for_channel, _tmp_home, append_row,  # noqa: F401
 )
 
 
@@ -59,9 +61,9 @@ async def test_mid_turn_steered_message_is_not_replayed_by_backfill(_tmp_home):
     session_id = _seed_session_for_channel(adapter, store, db, channel, author)
 
     row = steer_user_row(_steer_payload(msg.id, channel.id, "the hotspot keeps dropping"), agent=None)
-    db.append_message(session_id=session_id, role="user", content=row["content"],
+    append_row(db, session_id=session_id, role="user", content=row["content"],
                       display_kind=row["display_kind"])
-    assert db.has_platform_message_id(session_id, str(msg.id)) is False  # the gap: no column id
+    assert db.messages.has_platform_message_id(session_id, str(msg.id)) is False  # the gap: no column id
 
     assert store.has_platform_message_id_answerable(session_id, str(msg.id)) == (True, True)
     _wire_client(adapter, channel)
@@ -79,7 +81,7 @@ async def test_leftover_steer_turn_is_not_replayed_by_backfill(_tmp_home):
     channel._messages = [msg]
     session_id = _seed_session_for_channel(adapter, store, db, channel, author)
 
-    db.append_message(session_id=session_id, role="user",
+    append_row(db, session_id=session_id, role="user",
                       content=_steer_payload(msg.id, channel.id, "late message"))
     _wire_client(adapter, channel)
     await adapter._backfill_missed_messages()
@@ -100,11 +102,11 @@ async def test_unrelated_steer_and_quoted_id_do_not_mask_a_missed_message(_tmp_h
     session_id = _seed_session_for_channel(adapter, store, db, channel, author)
 
     other = steer_user_row(_steer_payload(7060299, channel.id, "a different steer"), agent=None)
-    db.append_message(session_id=session_id, role="user", content=other["content"],
+    append_row(db, session_id=session_id, role="user", content=other["content"],
                       display_kind=other["display_kind"])
-    db.append_message(session_id=session_id, role="user",
+    append_row(db, session_id=session_id, role="user",
                       content='look at {"message_id": "70602"} in this log')
-    db.append_message(session_id=session_id, role="assistant",
+    append_row(db, session_id=session_id, role="assistant",
                       content=_steer_payload(missed.id, channel.id, "echoed by the model"))
 
     assert store.has_platform_message_id_answerable(session_id, "70602") == (True, False)
@@ -129,13 +131,13 @@ def test_redacted_steer_origin_counts_as_present(tmp_path, monkeypatch):
     assert '"8812"' not in payload  # the raw id is really absent from the row
 
     store = _make_store(tmp_path)
-    store._db.create_session(session_id="s1", source="telegram")
-    store._db.append_message(session_id="s1", role="user", content=payload)
+    seed_session(store._db, "s1", "telegram")
+    append_row(store._db, session_id="s1", role="user", content=payload)
     assert store.has_platform_message_id_answerable("s1", "8812") == (True, True)
     assert store.has_platform_message_id_answerable("s1", "8813") == (True, False)
 
 
 def test_origin_header_constant_matches_the_producer():
-    from hermes_state_messages import STEER_ORIGIN_HEADER
+    from session_rules.fork_markers import STEER_ORIGIN_HEADER
 
     assert _steer_payload(1, 2, "x").splitlines()[0] == STEER_ORIGIN_HEADER

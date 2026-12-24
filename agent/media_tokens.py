@@ -27,6 +27,8 @@ import struct
 import zlib
 from typing import Any, Optional
 
+from agent.media_input import known_audio_part_seconds
+
 # --- Part-type vocabularies (shared so counters cannot disagree) -------------
 IMAGE_PART_TYPES = frozenset({"image", "image_url", "input_image"})
 DOCUMENT_PART_TYPES = frozenset({"document", "input_file", "file"})
@@ -185,7 +187,8 @@ def media_part_token_cost(part: Any) -> int:
         pages = pdf_page_count(_decode_payload(part) or b"")
         return pages * DOCUMENT_TOKENS_PER_PAGE if pages else DOCUMENT_TOKEN_COST
     if part_type in AUDIO_PART_TYPES:
-        seconds = audio_duration_seconds(_decode_payload(part) or b"")
+        # An MP3 has no length in its header; use the one probed when this process built the part.
+        seconds = audio_duration_seconds(_decode_payload(part) or b"") or known_audio_part_seconds(part)
         if seconds:
             return max(1, int(seconds * AUDIO_TOKENS_PER_SECOND))
         return AUDIO_TOKEN_COST

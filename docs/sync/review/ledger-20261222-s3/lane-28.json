@@ -1,0 +1,44 @@
+{
+ "lane": "28",
+ "branch": "parity/s3/lane-28",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+ "resolved": [
+  "agent/turn_context.py",
+  "agent/turn_usage.py",
+  "agent/turn_iteration_prep.py",
+  "agent/turn_context_compaction.py",
+  "agent/turn_preflight.py",
+  "tests/agent/test_codex_usage_attribution.py",
+  "agent/turn_facade_lease.py",
+  "tests/agent/test_turn_facade_lease.py",
+  "agent/turn_facade.py",
+  "agent/turn_request_assembly.py",
+  "agent/usage_anchor.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tests/agent/test_turn_context_usage_merge.py"
+ ],
+ "followups": [
+  "FOLLOWUP: agent/turn_response_check.py (lane 38), check_api_response: pass turn_calls, call_route, call_composition and turn_id on the accepted=False record_response_usage bookings too; unpack `finish_reason, _blank_stop`; keep the `if not _ledger_only` guard",
+  "FOLLOWUP: agent/turn_api_call.py (lane 35): pass turn_calls and turn_id to record_response_usage on the redirect-crossed booking",
+  "FOLLOWUP: agent/codex_runtime.py (lane 18): the fork's `from agent.turn_usage import _agent_session_source` and its call must become `agent_session_source`; the underscore name is gone",
+  "FOLLOWUP: agent/context_compressor.py (lane 31), line 66: delete `from agent.turn_context import drop_stale_api_content`; line 71 already imports it from session_rules.turns, and agent.turn_context no longer has the name",
+  "FOLLOWUP: agent/compression_facade.py (lane 31), _compress_context: keep the `trigger_reason` keyword; turn_context_compaction.py passes it",
+  "FOLLOWUP: agent/context_engine/contract.py (lane 31): must define call_with_messages, should_compress_request and trigger_compare_tokens_for; this lane's files import them from there",
+  "FOLLOWUP: agent/moa_loop.py (lane 31): MoAClient and its completions object must keep the fork's consume_reference_pricing_calls() next to upstream's consume_reference_entries(); turn_usage._pop_moa_pricing_calls reads it, and without it the advisor price rows vanish without an error",
+  "FOLLOWUP: agent/chat_completion_helpers.py (lane 14): (a) the summary path must call `_canonicalize_api_tool_calls(api_messages, _tool_args_sort_keys(agent))`, upstream's call drops the second argument (registry row 75, 6 reds in test_tool_args_key_order.py); (b) keep _emit_composite_api_call_records and the _record_successful_api_call call sites",
+  "FOLLOWUP: agent/voice_turn_route.py (lane 14), spoken_steer_row: accept and pass `agent` (t_b8fbfc54)",
+  "FOLLOWUP: agent/prompt_builder.py (lane 22), steer_user_row: accept `agent=` (t_b8fbfc54)",
+  "FOLLOWUP: agent/memory_manager.py (lane 22), on_turn_start: scrub `previous_message` as well as the message, and return the turn handles",
+  "FOLLOWUP: agent/session_persistence.py (lane 33): keep write_user_row_content and PENDING_USER_CONTENT_REWRITE, writing through the storage interface (set_user_message_content takes display_metadata as a merge patch)",
+  "FOLLOWUP: agent/agent_init.py (lane 33): initialise every session_*_unknown flag (USAGE_UNKNOWN_FIELDS) to False",
+  "FOLLOWUP: run_agent.py (lane 33), reset_session_state: clear every session_*_unknown flag with the counters (test_usage_unknown_r6_findings.py::test_f4_the_session_latch_is_cleared_by_reset_session_state)",
+  "FOLLOWUP: agent/usage_pricing.py (lane 36): CanonicalUsage needs both the fork's *_unknown flags and upstream's has_tokens / cache_write_by_ttl; estimate_usage_cost needs tier_prompt_tokens, tier_last_usage, tier_requests",
+  "FOLLOWUP: agent/replay_cleanup.py (no lane, merges clean): add `import re`; line 201 calls re.sub and the staged merge has no such import, so it is a NameError at run time",
+  "FOLLOWUP: tests/agent/test_history_injection_turn_bound.py (no lane): delete the assertion at line 235 naming turn_iteration_prep.py:_inject_steer_after_newest_tool_result; the replacement adds a user row and no longer appends into an existing message",
+  "FOLLOWUP: tests/run_agent/test_usageless_response_accounting.py (no lane), _moa_client: make the double empty itself like the real client, e.g. `pending = [(advisor_usage, None)]; client.consume_reference_usage = lambda: pending.pop() if pending else (None, None)`; upstream's turn_finalizer drains MoA spend again at turn end, so the current double is counted twice (184000 instead of 94000)",
+  "FOLLOWUP: tests/agent/test_moa_usage_and_context.py (no lane), line 201: expect \"partial\", see OPERATOR-DECISION in lane-28.md"
+ ]
+}

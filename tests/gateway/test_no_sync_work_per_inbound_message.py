@@ -229,6 +229,63 @@ def test_hook_timeout_cache_invalidates_when_config_changes(sandbox_home):
     )
 
 
+def test_hook_timeout_never_waits_for_a_config_writer(sandbox_home):
+    """A changed file under a held config lock (``save_config`` holds it ~200 ms) serves the last value read
+    from the same file; the new one is read once the writer is done."""
+    from hermes_cli import config as cfgmod
+    from hermes_cli import plugins as plugmod
+
+    plugmod._reset_hook_callback_timeout_cache()
+    before = plugmod._resolve_hook_callback_timeout()
+    held, release = threading.Event(), threading.Event()
+
+    def _writer():
+        with cfgmod._CONFIG_LOCK:
+            (sandbox_home / "config.yaml").write_text("plugins:\n  hook_callback_timeout: 7\n", encoding="utf-8")
+            held.set()
+            release.wait(20)
+
+    writer = threading.Thread(target=_writer, daemon=True)
+    writer.start()
+    assert held.wait(5)
+    seen: list[float] = []
+    reader = threading.Thread(target=lambda: seen.append(plugmod._resolve_hook_callback_timeout()), daemon=True)
+    reader.start()
+    reader.join(5)
+    during = list(seen)
+    release.set()
+    writer.join(5)
+    assert during == [before] and before != 7.0
+    assert plugmod._resolve_hook_callback_timeout() == 7.0
+
+
+def test_hook_timeout_check_opens_no_file_and_still_sees_a_same_stat_rewrite(sandbox_home, monkeypatch):
+    """The per-message check of a just-written config is stat-only; a rewrite with identical stat fields is
+    picked up when the file settles (upstream 5f02a8c19e's guarantee, without its per-read hash)."""
+    import utils
+    from hermes_cli import plugins as plugmod
+
+    config = sandbox_home / "config.yaml"
+    config.write_text("plugins:\n  hook_callback_timeout: 7\n", encoding="utf-8")
+    settling = [True]
+    for module in (utils, utils.files):  # plugins.py reads the package, the config backend its submodule
+        monkeypatch.setattr(module, "file_signature", lambda st: (1, st.st_size, 1, 1))  # a coarse clock: every write looks alike
+        monkeypatch.setattr(module, "mtime_is_racy", lambda _ns: settling[0])
+    plugmod._reset_hook_callback_timeout_cache()
+    assert plugmod._resolve_hook_callback_timeout() == 7.0
+
+    hashed: list[str] = []
+    real = utils.files._file_digest
+    monkeypatch.setattr(utils.files, "_file_digest", lambda path: hashed.append(str(path)) or real(path))
+    for _ in range(20):
+        plugmod._resolve_hook_callback_timeout()
+    assert hashed == []
+
+    config.write_text("plugins:\n  hook_callback_timeout: 9\n", encoding="utf-8")
+    settling[0] = False
+    assert plugmod._resolve_hook_callback_timeout() == 9.0
+
+
 def test_hook_timeout_clamps_and_defaults_survive_memoization(sandbox_home):
     """The memo must not swallow the existing validation contract."""
     from hermes_cli import plugins as pluginsmod

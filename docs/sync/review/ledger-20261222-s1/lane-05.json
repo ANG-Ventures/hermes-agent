@@ -1,0 +1,60 @@
+{
+ "lane": "05",
+ "branch": "parity/s1/lane-05",
+ "ours": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+ "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+ "resolved": [
+  "hermes_cli/cli_session_mixin.py",
+  "hermes_cli/_subprocess_compat.py",
+  "hermes_cli/commands_platforms.py",
+  "hermes_cli/profiles.py",
+  "hermes_cli/tools_config.py",
+  "hermes_cli/version_info.py",
+  "hermes_cli/main.py",
+  "hermes_cli/plugins.py",
+  "hermes_cli/_launchers.py",
+  "hermes_cli/cli_loops_mixin.py",
+  "hermes_cli/worktree_ops.py",
+  "tests/hermes_cli/conftest.py",
+  "hermes_cli/oneshot.py",
+  "tests/hermes_cli/test_config_check_diagnostics.py",
+  "hermes_cli/cli_chat_turn_mixin.py",
+  "hermes_cli/config.py",
+  "hermes_cli/config_defaults.py",
+  "hermes_cli/backup.py",
+  "hermes_cli/cli_commands_mixin.py",
+  "hermes_cli/update_cmd.py"
+ ],
+ "deleted": [],
+ "extra_edits": [],
+ "followups": [
+  {
+   "file": "hermes_cli/queue_verbs.py",
+   "lane": null,
+   "change": "parse_queue_payload calls int() on any str.isdigit() token, so `/queue rm ②`, `/queue edit ² x`, `/queue move 1 ⑦` and a 5000-digit index raise ValueError out of the slash handler (upstream fixed this in d5d7f2c387, but the fork parses here first). Add a helper that returns None on ValueError; when the first index is None return QueueOp(kind, text=rest); use the helper for the move destination too. The CLI side is ready for it (_cmd_queue tests `not op.text`). Tried in memory: all five malformed cases then print the usage line and leave the queue alone."
+  },
+  {
+   "file": "tests/hermes_cli/test_cli_init.py",
+   "lane": null,
+   "change": "test_queue_malformed_index_prints_usage_instead_of_raising: drop the params rm-bare and rm-trailing-words. The fork contract differs by ruling: bare rm lists the items (2026-10-18), `rm 1 extra` is a prompt (2026-10-13). The other five params pass only after the queue_verbs.py follow-up."
+  },
+  {
+   "file": "tests/hermes_cli/test_worktree_prune_no_lock_residue.py",
+   "lane": null,
+   "change": "lines 70 and 88: _worktree_is_dirty now requires repo_root (upstream c3655fece6). Pass str(repo) as the second argument, else TypeError."
+  },
+  {
+   "file": "hermes_cli/kanban_db_workspace.py",
+   "lane": "04",
+   "change": "the conflicted dirty check must call _worktree_is_dirty(str(wp), str(repo_root)) and keep the fork's _audit_workspace_deletion block."
+  },
+  {
+   "file": "agent/reasoning_effort.py",
+   "lane": "10",
+   "change": "effort_display_label must keep upstream's 4th parameter api_mode: _handle_reasoning_command now passes (provider, model, api_mode). Without it /reasoning raises TypeError."
+  }
+ ],
+ "notes": {
+  "hermes_cli/version_info.py": "resolved to the fork's content, so the lane commit has no diff for it"
+ }
+}

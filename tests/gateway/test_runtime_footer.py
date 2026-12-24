@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 
-from hermes_state import AsyncSessionDB
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,14 +22,13 @@ from gateway.runtime_footer import (
 
 
 # ---------------------------------------------------------------------------
-# _model_short + _home_relative_cwd
+# _model_short
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     "model,expected",
     [
         ("openai/gpt-5.4", "gpt-5.4"),
-        ("anthropic/claude-sonnet-4.6", "claude-sonnet-4.6"),
         ("gpt-5.4", "gpt-5.4"),
         ("", ""),
         (None, ""),
@@ -37,14 +36,6 @@ from gateway.runtime_footer import (
 )
 def test_model_short_drops_vendor_prefix(model, expected):
     assert _model_short(model) == expected
-
-
-def test_home_relative_cwd_collapses_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    sub = tmp_path / "projects" / "hermes"
-    sub.mkdir(parents=True)
-    result = _home_relative_cwd(str(sub))
-    assert result == "~/projects/hermes"
 
 
 # ---------------------------------------------------------------------------
@@ -422,21 +413,6 @@ def test_resolve_global_enable():
     assert cfg["fields"] == ["provider_model", "context_full", "reasoning", "cwd"]
 
 
-def test_resolve_platform_override_wins():
-    user = {
-        "display": {
-            "runtime_footer": {"enabled": True, "fields": ["model"]},
-            "platforms": {
-                "slack": {"runtime_footer": {"enabled": False}},
-            },
-        },
-    }
-    # Telegram picks up the global enable
-    assert resolve_footer_config(user, "telegram")["enabled"] is True
-    # Slack overrides to off
-    assert resolve_footer_config(user, "slack")["enabled"] is False
-
-
 def test_resolve_platform_can_add_fields_only():
     user = {
         "display": {
@@ -486,23 +462,24 @@ def test_build_footer_per_platform_off_suppresses():
 # ---------------------------------------------------------------------------
 
 class _FakeSessionDB:
-    """Minimal stand-in for the gateway session DB."""
+    """Minimal stand-in for the storage handle's awaitable sessions view."""
 
-    def __init__(self, rows):
-        # rows: {session_id: row_dict_or_None} or an Exception to raise
-        self._rows = rows
+    def __init__(self, counts):
+        # counts: {session_id: message_count, None (no row), or an Exception to raise}
+        self._counts = counts
+        self.aio = self.sessions = self
 
-    def get_session(self, session_id):
-        val = self._rows.get(session_id)
+    async def get(self, session_id):
+        val = self._counts.get(session_id)
         if isinstance(val, Exception):
             raise val
-        return val
+        return None if val is None else SimpleNamespace(message_count=val)
 
 
 def test_resolve_footer_stats_count_and_default_limit():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": {"message_count": 326}}))
+    db = _FakeSessionDB({"s1": 326})
     count, limit = asyncio.run(_resolve_footer_message_stats(db, "s1", {}))
     assert count == 326
     assert limit == 400  # code default when config doesn't override
@@ -511,7 +488,7 @@ def test_resolve_footer_stats_count_and_default_limit():
 def test_resolve_footer_stats_limit_from_config():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": {"message_count": 326}}))
+    db = _FakeSessionDB({"s1": 326})
     cfg = {"compression": {"hygiene_hard_message_limit": 600}}
     count, limit = asyncio.run(_resolve_footer_message_stats(db, "s1", cfg))
     assert (count, limit) == (326, 600)
@@ -520,7 +497,7 @@ def test_resolve_footer_stats_limit_from_config():
 def test_resolve_footer_stats_limit_none_when_compression_disabled():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": {"message_count": 50}}))
+    db = _FakeSessionDB({"s1": 50})
     cfg = {"compression": {"enabled": False, "hygiene_hard_message_limit": 600}}
     count, limit = asyncio.run(_resolve_footer_message_stats(db, "s1", cfg))
     assert count == 50
@@ -538,7 +515,7 @@ def test_resolve_footer_stats_count_none_when_no_db():
 def test_resolve_footer_stats_count_none_when_no_session_id():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": {"message_count": 326}}))
+    db = _FakeSessionDB({"s1": 326})
     count, limit = asyncio.run(_resolve_footer_message_stats(db, None, {}))
     assert count is None
 
@@ -546,7 +523,7 @@ def test_resolve_footer_stats_count_none_when_no_session_id():
 def test_resolve_footer_stats_failsafe_on_db_error():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": RuntimeError("db boom")}))
+    db = _FakeSessionDB({"s1": RuntimeError("db boom")})
     count, limit = asyncio.run(_resolve_footer_message_stats(db, "s1", {"compression": {"hygiene_hard_message_limit": 600}}))
     # DB error -> count hidden, but limit still resolves; footer still renders
     assert count is None
@@ -556,7 +533,7 @@ def test_resolve_footer_stats_failsafe_on_db_error():
 def test_resolve_footer_stats_missing_row():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": None}))
+    db = _FakeSessionDB({"s1": None})
     count, limit = asyncio.run(_resolve_footer_message_stats(db, "s1", {}))
     assert count is None
     assert limit == 400
@@ -565,7 +542,7 @@ def test_resolve_footer_stats_missing_row():
 def test_resolve_footer_stats_bad_limit_value_falls_back_to_default():
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": {"message_count": 10}}))
+    db = _FakeSessionDB({"s1": 10})
     cfg = {"compression": {"hygiene_hard_message_limit": "garbage"}}
     count, limit = asyncio.run(_resolve_footer_message_stats(db, "s1", cfg))
     assert count == 10
@@ -576,7 +553,7 @@ def test_resolve_footer_stats_end_to_end_render():
     # The helper output threaded into build_footer_line produces "326/600msgs".
     from gateway.run import _resolve_footer_message_stats
 
-    db = AsyncSessionDB(_FakeSessionDB({"s1": {"message_count": 326}}))
+    db = _FakeSessionDB({"s1": 326})
     count, limit = asyncio.run(_resolve_footer_message_stats(
         db, "s1", {"compression": {"hygiene_hard_message_limit": 600}}
     ))

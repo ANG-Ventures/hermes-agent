@@ -149,7 +149,7 @@ def test_wedged_miss_under_low_load_still_exits_75_unchanged():
         handle.join(timeout=2.0)
 
     assert 75 in exit_codes, "a genuine wedge must still hard-exit 75"
-    dump.assert_called_with(all_threads=True)
+    assert dump.call_args.kwargs["all_threads"] is True  # written to the watchdog dump file
     lines = _critical_lines(critical)
     assert lines, "the wedge path must still log its CRITICAL"
     assert "missed" in lines[0] and "liveness probes" in lines[0]

@@ -1,8 +1,8 @@
 """A resolution-time fallback rung sends only its OWN tier (t_73729dda, operator HOLD 422129a0).
 
 When the primary's credentials fail before any agent exists, the gateway (``_resolve_runtime_agent_kwargs``
--> ``_resolve_session_agent_runtime`` -> ``TurnRunner.run_sync``) and the one-shot (``oneshot._run_agent``)
-build the agent on a fallback rung. The session's / config's tier belongs to the primary: it must not
+-> ``_resolve_session_agent_runtime`` -> ``TurnRunner.run_sync``) builds the agent on a fallback rung, for
+``hermes -z`` too (it runs through the gateway). The session's / config's tier belongs to the primary: it must not
 ride the rung, static or auto/cold. The rung's own ``service_tier`` rides construction, gated for the
 rung's route. Each case builds a REAL AIAgent from the kwargs the production path hands it and reads the
 JSON body a real OpenAI client serializes over an ``httpx.MockTransport`` (no network, no live spend).
@@ -72,8 +72,8 @@ def _primary_auth_fails(**kw):
 
 def _real_agent(**kwargs) -> AIAgent:
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
     ):
@@ -192,44 +192,3 @@ def test_gateway_primary_route_still_carries_the_session_tier():
     runner._service_tier = "ultrafast"
     route = runner._resolve_turn_agent_config("hi", "sol", dict(RUNG_RUNTIME), service_tier=runner._service_tier)
     assert route["service_tier"] == "ultrafast" and route["request_overrides"]["service_tier"] == "ultrafast"
-
-
-# ── one-shot: the same credential-resolution fallback in `hermes -z` ───────────────────────────
-
-ONESHOT_CASES = {
-    "normal-under-static": ("normal", "ultrafast", None),
-    "omitted-under-static": (None, "priority", None),
-    "own-ultrafast": ("ultrafast", None, "ultrafast"),
-    "own-priority-under-static": ("priority", "ultrafast", "priority"),
-}
-
-
-class _Built(Exception):
-    def __init__(self, agent):
-        self.agent = agent
-
-
-@pytest.mark.parametrize("case", list(ONESHOT_CASES))
-def test_oneshot_pre_agent_rung_sends_only_its_own_tier(case, monkeypatch):
-    from hermes_cli import oneshot
-
-    rung_tier, config_tier, expected = ONESHOT_CASES[case]
-    cfg = {"model": dict(PRIMARY), "fallback_providers": _chain(rung_tier)}
-    if config_tier:
-        cfg["agent"] = {"service_tier": config_tier}
-
-    def build(**kwargs):
-        raise _Built(_real_agent(**kwargs))
-
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
-    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _primary_auth_fails)
-    monkeypatch.setattr(oneshot, "_create_session_db_for_oneshot", lambda: None)
-    monkeypatch.setattr(oneshot, "_load_resume_target", lambda *a, **k: (None, [], None))
-    monkeypatch.setattr("hermes_cli.mcp_startup.ensure_mcp_discovery_before_agent_build", lambda **k: None)
-    monkeypatch.setattr("run_agent.AIAgent", build)
-    with pytest.raises(_Built) as built:
-        oneshot._run_agent("hi", use_config_toolsets=False)
-    agent = built.value.agent
-    assert (agent.provider, agent.model) == ("cpa", "gpt-6.2-sol")
-    assert agent.service_tier is None
-    _assert_tier(_wire_body(agent), expected)

@@ -195,6 +195,20 @@ def test_own_repo_review_without_human_reviewer_stays_none(human):
     assert classify("review_requested", payload, PLAIN).row == "own_repo_review_green_or_pending"
 
 
+@pytest.mark.parametrize("extra, row", [
+    ({}, "own_repo_review_operator_read"),
+    ({"prism_all_answered": True}, "own_repo_review_operator_read"),
+    ({"pr_state": "dirty"}, "own_repo_review_red"),
+    ({"human_reviewer": False}, "own_repo_review_green_or_pending"),
+    ({"operator_read": False}, "own_repo_review_human"),
+])
+def test_operator_read_surfaces_a_human_handoff_only(extra, row):
+    """t_e5ac47cf"""
+    payload = {"own_repo": True, "pr_state": "green", "human_reviewer": True, "operator_read": True, **extra}
+    d = classify("review_requested", payload, PLAIN)
+    assert d.row == row and (d.verdict == SURFACE) == (row == "own_repo_review_operator_read")
+
+
 def test_human_reviewer_keeps_the_dirty_and_all_answered_rows_and_surfaces_on_spend():
     dirty = {"own_repo": True, "pr_state": "dirty", "human_reviewer": True}
     assert classify("review_requested", dirty, PLAIN).row == "own_repo_review_red"

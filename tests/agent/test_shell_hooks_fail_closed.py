@@ -29,7 +29,7 @@ def test_abnormal_exit_cannot_authorize(returncode, stdout):
     spec = shell_hooks.ShellHookSpec(
         event="pre_tool_call", command="policy", fail_closed=True,
     )
-    result = shell_hooks._evaluate_result(spec, {
+    result = shell_hooks.runner._evaluate_result(spec, {
         "returncode": returncode, "stdout": stdout, "stderr": "synthetic failure",
         "timed_out": False, "elapsed_seconds": 0.0, "error": None,
     })
@@ -47,7 +47,7 @@ def test_invalid_success_output_cannot_authorize(stdout):
     spec = shell_hooks.ShellHookSpec(
         event="pre_tool_call", command="policy", fail_closed=True,
     )
-    result = shell_hooks._evaluate_result(spec, {
+    result = shell_hooks.runner._evaluate_result(spec, {
         "returncode": 0, "stdout": stdout, "stderr": "",
         "timed_out": False, "elapsed_seconds": 0.0, "error": None,
     })
@@ -61,7 +61,7 @@ def test_callback_serialization_failure_respects_policy(fail_closed):
     )
     args = {}
     args["cycle"] = args
-    result = shell_hooks._make_callback(spec)(tool_name="terminal", args=args)
+    result = shell_hooks.runner._make_callback(spec)(tool_name="terminal", args=args)
     if fail_closed:
         assert result is not None and result["action"] == "block"
         assert "ValueError" in result["message"]
@@ -120,7 +120,7 @@ _DISPATCH = textwrap.dedent("""
     import model_tools
     from hermes_constants import get_hermes_home
 
-    assert Path(shell_hooks.__file__).resolve() == repo / 'agent' / 'shell_hooks.py'
+    assert Path(shell_hooks.__file__).resolve() == repo / 'agent' / 'shell_hooks' / '__init__.py'
     assert Path(model_tools.__file__).resolve() == repo / 'model_tools.py'
     assert get_hermes_home().resolve() == root / 'hermes'
     assert Path.home().resolve() == root / 'home'

@@ -1,19 +1,35 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from decimal import Decimal
 from typing import Any, Dict, Literal, Optional
 
-from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata
+from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata, strip_codex_context_variant_suffix
+from agent.reasoning_effort import GPT62_MODEL_IDS
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
 
 logger = logging.getLogger(__name__)
 
-_ZERO = Decimal("0")
-_ONE_MILLION = Decimal("1000000")
+_ZERO = Decimal(0)
+_ONE_MILLION = Decimal(1000000)
+
+
+def positive_finite_usd(value: Any) -> Optional[float]:
+    """Return a finite positive USD float, else None (rejects NaN/Inf/negative/non-numeric)."""
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+
+
 _NOUS_DEFAULT_BASE_URL = "https://inference-api.nousresearch.com/v1"
 # Pay-per-token first-party APIs whose models.dev rate card is the vendor's own
 # list price, keyed by billing-route provider -> API domain. A model missing from
@@ -246,7 +262,7 @@ _PROXY_VENDOR_PRICING_LANE = {
 
 # Vendor key (_infer_vendor_from_model) -> (display vendor, upstream provider a
 # proxy lane reached for it). Only the display half is used for direct lanes.
-VENDOR_ATTRIBUTION: Dict[str, tuple[str, str]] = {
+VENDOR_ATTRIBUTION: dict[str, tuple[str, str]] = {
     "moonshotai": ("Kimi (Moonshot)", "kimi"),
     "openai": ("OpenAI", "openai-codex"),
     "xai": ("xAI", "xai"),
@@ -264,7 +280,7 @@ def proxy_lane(provider: Optional[str]) -> Optional[str]:
     return "cpa" if p in NOTIONAL_PROXY_PROVIDERS else None
 
 
-def attribute_route(provider: Optional[str], model: Optional[str]) -> Dict[str, str]:
+def attribute_route(provider: Optional[str], model: Optional[str]) -> dict[str, str]:
     """``{vendor, vendor_label, served_provider}`` for one recorded route.
 
     ``vendor`` is the vendor API key from the served model id (``moonshotai``,
@@ -304,7 +320,7 @@ class CanonicalUsage:
     usage_unknown: bool = False
 
     @classmethod
-    def fully_unknown(cls) -> "CanonicalUsage":
+    def fully_unknown(cls) -> CanonicalUsage:
         """Usage for a call the provider measured in NO bucket.
 
         Every discriminator is set, not just the aggregate ``usage_unknown``.
@@ -321,6 +337,10 @@ class CanonicalUsage:
             cache_write_tokens_unknown=True,
             usage_unknown=True,
         )
+    # Granted cache tier per written token, when the response names it: Anthropic (and Kimi's
+    # Messages wire) ``cache_creation.ephemeral_5m/1h_input_tokens``, OpenAI Responses
+    # ``cache_write_tokens_details.ttl_30m/12h_tokens``. ``(("1h", 4096),)``; empty = not reported.
+    cache_write_by_ttl: tuple[tuple[str, int], ...] = ()
 
     @property
     def prompt_tokens(self) -> int:
@@ -335,9 +355,13 @@ class CanonicalUsage:
         """A total missing any term is not a measurement."""
         return any(getattr(self, key) for key in USAGE_UNKNOWN_FIELDS)
 
-    def __add__(self, other: "CanonicalUsage") -> "CanonicalUsage":
-        """Sum two usage buckets. ``raw_usage`` (single-response detail) is
-        dropped; ``request_count`` adds so callers see how many API calls a
+    @property
+    def has_tokens(self) -> bool:
+        return self.total_tokens > 0 or self.reasoning_tokens > 0
+
+    def __add__(self, other: CanonicalUsage) -> CanonicalUsage:
+        """Sum two usage buckets. ``raw_usage`` and ``cache_write_by_ttl`` (single-response
+        detail) are dropped; ``request_count`` adds so callers see how many API calls a
         combined figure covers.
 
         Unknown is ABSORBING: a sum that is missing one side's output term is
@@ -347,11 +371,14 @@ class CanonicalUsage:
             return NotImplemented
         merged = {}
         for f in fields(CanonicalUsage):
-            if f.name == "raw_usage":
+            if f.name in _PER_RESPONSE_FIELDS:
                 continue
             mine, theirs = getattr(self, f.name), getattr(other, f.name)
             merged[f.name] = (mine or theirs) if isinstance(mine, bool) else mine + theirs
         return CanonicalUsage(**merged)
+
+
+_PER_RESPONSE_FIELDS = frozenset({"raw_usage", "cache_write_by_ttl"})
 
 
 @dataclass(frozen=True)
@@ -368,6 +395,8 @@ class PricingEntry:
     output_cost_per_million: Optional[Decimal] = None
     cache_read_cost_per_million: Optional[Decimal] = None
     cache_write_cost_per_million: Optional[Decimal] = None
+    #: A catalog's own 1-hour write rate (``input_cache_write_1h``); see ``_cache_write_buckets``.
+    cache_write_1h_cost_per_million: Optional[Decimal] = None
     request_cost: Optional[Decimal] = None
     source: CostSource = "none"
     source_url: Optional[str] = None
@@ -387,7 +416,7 @@ class PricingEntry:
     # (tz-aware, inclusive) ``get_pricing_entry`` returns ``superseded_by``
     # instead of this entry. See ``_effective_pricing_entry``.
     superseded_at: Optional[datetime] = None
-    superseded_by: Optional["PricingEntry"] = None
+    superseded_by: Optional[PricingEntry] = None
 
 
 @dataclass(frozen=True)
@@ -413,7 +442,7 @@ class CostResult:
     cost_cache_write_usd: Optional[Decimal] = None
 
 
-_UTC_NOW = lambda: datetime.now(timezone.utc)
+_UTC_NOW = lambda: datetime.now(UTC)
 _INCLUDED_ENTRY = PricingEntry(
     input_cost_per_million=_ZERO, output_cost_per_million=_ZERO, cache_read_cost_per_million=_ZERO,
     cache_write_cost_per_million=_ZERO, source="none", pricing_version="included-route",
@@ -435,7 +464,7 @@ def _snap(
 
 # Official docs snapshot entries. Models whose published pricing and cache
 # semantics are stable enough to encode exactly.
-_OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
+_OFFICIAL_DOCS_PRICING: dict[tuple[str, str], PricingEntry] = {
     # ── Moonshot Kimi K3 ─────────────────────────────────────────────────
     # OpenRouter catalog snapshot for moonshotai/kimi-k3 (2026-09-27: $3/M in,
     # $15/M out, $0.30/M cache read; no cache-write rate → priced at input).
@@ -687,7 +716,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         output_cost_per_million_above=Decimal("30.00"),
         cache_read_cost_per_million_above=Decimal("0.80"),
         cache_write_cost_per_million_above=Decimal("10.00"),
-        superseded_at=datetime(2026, 12, 1, 8, tzinfo=timezone.utc),  # 2026-12-01 00:00 PST
+        superseded_at=datetime(2026, 12, 1, 8, tzinfo=UTC),  # 2026-12-01 00:00 PST
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("5.00"),
             output_cost_per_million=Decimal("30.00"),
@@ -1633,7 +1662,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/",
         pricing_version="google-gemini-4-argon-intro-2026-09-30",
-        superseded_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        superseded_at=datetime(2026, 12, 1, tzinfo=UTC),
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("4.00"),
             output_cost_per_million=Decimal("20.00"),
@@ -1658,7 +1687,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="google-gemini-4-carbon-intro-2026-11-11",
-        superseded_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        superseded_at=datetime(2026, 12, 1, tzinfo=UTC),
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("4.00"),
             output_cost_per_million=Decimal("20.00"),
@@ -1685,6 +1714,12 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="google-gemini-4-neon-2026-11-26",
     ),
+    ("google", "gemini-helium"): _snap(
+        "1.50", "7.50", "0.075", version="google-pricing-2026-12-18", url="https://ai.google.dev/gemini-api/docs/pricing",
+    ),
+    ("google", "gemini-4-helium"): _snap(
+        "1.50", "7.50", "0.075", version="google-pricing-2026-12-18", url="https://ai.google.dev/gemini-api/docs/pricing",
+    ),
     (
         "google",
         "gemini-4-hydrogen",
@@ -1710,7 +1745,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="google-pricing-2026-09-28",
-        superseded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("1.50"),
             output_cost_per_million=Decimal("7.50"),
@@ -1733,7 +1768,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="google-pricing-2026-10-01",
-        superseded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("1.50"),
             output_cost_per_million=Decimal("7.50"),
@@ -1753,7 +1788,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="google-pricing-2026-10-08",
-        superseded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+        superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("1.50"),
             output_cost_per_million=Decimal("7.50"),
@@ -1850,7 +1885,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/pricing",
         pricing_version="google-pricing-2026-07-07",
-        superseded_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        superseded_at=datetime(2026, 12, 1, tzinfo=UTC),
         superseded_by=PricingEntry(
             input_cost_per_million=Decimal("0.75"),
             output_cost_per_million=Decimal("3.75"),
@@ -1858,7 +1893,7 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
             source="official_docs_snapshot",
             source_url="https://ai.google.dev/gemini-api/docs/deprecations",
             pricing_version="google-gemini-2.5-pro-routed-3.8-flash-2026-12-01",
-            superseded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
             superseded_by=PricingEntry(
                 input_cost_per_million=Decimal("1.50"),
                 output_cost_per_million=Decimal("7.50"),
@@ -1901,6 +1936,24 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
     # 5-minute TTL, cache read = 0.1x input). NOTE: the AWS Price List API
     # had not published these SKUs machine-readably as of 2026-07 — these
     # are commercial-list snapshots pending an authoritative machine source.
+    # Opus 5 / 5.5 (#100848, upstream 0.21.6) and Fable 5.2 (in the offline Bedrock picker):
+    # billed at Anthropic's list rates, the same numbers as the direct "anthropic" rows above.
+    ("bedrock", "anthropic.claude-opus-5"): _snap(
+        "5.00", "25.00", "0.50", "6.25", version="anthropic-list-2026-09", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
+    # Opus 5.6 / Sonnet 5.6 on Bedrock: Anthropic's per-token rates, cache hits 0.05x input.
+    ("bedrock", "anthropic.claude-opus-5-6"): _snap(
+        "4.00", "20.00", "0.20", "5.00", version="anthropic-list-2026-12", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
+    ("bedrock", "anthropic.claude-sonnet-5-6"): _snap(
+        "2.00", "10.00", "0.10", "2.50", version="anthropic-list-2026-12", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
+    ("bedrock", "anthropic.claude-opus-5-5"): _snap(
+        "4.00", "20.00", "0.20", "5.00", version="anthropic-list-2026-09", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
+    ("bedrock", "anthropic.claude-fable-5-2"): _snap(
+        "8.00", "40.00", "0.20", "10.00", version="anthropic-list-2026-11", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
     (
         "bedrock",
         "anthropic.claude-opus-4-8",
@@ -2296,7 +2349,7 @@ del _base_56
 # OpenAI Ultrafast (``service_tier: "ultrafast"``): 6x Standard on every bucket, same 272K
 # whole-request tier. Selected by the tier the response reports it was SERVED at (a request asking
 # for Ultrafast can be served at ``default``, and is then billed at Standard).
-_OPENAI_ULTRAFAST_PRICING: Dict[str, PricingEntry] = {
+_OPENAI_ULTRAFAST_PRICING: dict[str, PricingEntry] = {
     "gpt-6-astra": _snap(
         "60.00", "300.00", "6.00", "75.00",
         url="https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast",
@@ -2324,7 +2377,7 @@ _OPENAI_ULTRAFAST_PRICING: Dict[str, PricingEntry] = {
 # 2027, and 6 times the Standard rate starting March 1, 2027 (Pacific time)" (same pricing page,
 # checked 2026-11-20; its 6.2 table reads $6/$30/$0.30/$7.50 Sol and $24/$120/$1.20/$30 Astra).
 # Built from the Standard rows so the weekly Standard drift lint covers them too.
-_ULTRAFAST_62_SWITCH = datetime(2027, 3, 1, 8, tzinfo=timezone.utc)  # 2027-03-01 00:00 PST
+_ULTRAFAST_62_SWITCH = datetime(2027, 3, 1, 8, tzinfo=UTC)  # 2027-03-01 00:00 PST
 
 
 def _ultrafast_times_standard(model: str, factor: int, version: str, **extra: Any) -> PricingEntry:
@@ -2346,11 +2399,12 @@ del _m62
 _OPENAI_ULTRAFAST_PRICING.update({f"{_m}-900k": _e for _m, _e in list(_OPENAI_ULTRAFAST_PRICING.items())})
 # Anthropic fast mode (``speed: "fast"``): a premium on the whole context window, with the
 # prompt-caching multipliers applied on top. Selected per response by ``usage.speed``.
-_ANTHROPIC_FAST_MODE_PRICING: Dict[str, PricingEntry] = {
+_ANTHROPIC_FAST_MODE_PRICING: dict[str, PricingEntry] = {
     _model: _snap(*_rates, version="anthropic-fast-mode-2026-09", url="https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing")
     for _models, _rates in (
         (("claude-opus-4-8", "claude-opus-5"), ("10.00", "50.00", "1.00", "12.50")),
         (("claude-opus-5-5",), ("8.00", "40.00", "0.40", "10.00")),
+        (("claude-fable-5-2", "claude-mythos-5-2"), ("16.00", "80.00", "0.40", "20.00")),
     )
     for _model in _models
 }
@@ -2733,7 +2787,7 @@ def verbose_token_usage_log_args(
     comma-grouped vocabulary is preserved via ``formatter``; only the unknown
     case goes through the shared rule.
     """
-    comma = lambda v: f"{int(v or 0):,}"  # noqa: E731 - this log's existing formatting
+    comma = lambda v: f"{int(v or 0):,}"
     return (
         format_token_count(
             prompt_tokens, unknown=prompt_tokens_unknown(canonical_usage), formatter=comma
@@ -2910,6 +2964,8 @@ def resolve_billing_route(
         elif provider_name in {"refuseless", "custom:refuseless"} or host("api.refuseless.com"):
             snapshot_provider = "refuseless"
     if snapshot_provider:
+        if snapshot_provider == "openai" and (not url or host("api.openai.com")):
+            bare = strip_codex_context_variant_suffix(bare)
         return BillingRoute(provider=snapshot_provider, model=bare, base_url=url, billing_mode="official_docs_snapshot")
     if provider_name in {"custom", "local"} or (base and base_url_hostname(base) in ("localhost", "127.0.0.1")):
         return BillingRoute(provider=provider_name or "custom", model=model, base_url=url, billing_mode="unknown")
@@ -3137,6 +3193,19 @@ def _served_openai_tier(usage: CanonicalUsage) -> Optional[str]:
     return usage.raw_usage.get("service_tier") if isinstance(usage.raw_usage, dict) else None
 
 
+def _openai_served_tier_entry(model: str, tier: Optional[str], at: Optional[datetime] = None) -> Optional[PricingEntry]:
+    """The row for the tier OpenAI reports it SERVED: Ultrafast (dated rows: GPT-6.2's launch discount expires
+    2027-03-01 Pacific), or GPT-6.2 Priority at 2x Standard. ``at``: the turn's own time; None = now."""
+    if tier == "ultrafast":
+        return _effective_pricing_entry(_OPENAI_ULTRAFAST_PRICING.get(model), at)
+    if tier != "priority" or model not in GPT62_MODEL_IDS:
+        return None
+    entry = _effective_pricing_entry(_OFFICIAL_DOCS_PRICING[("openai", model)], at)
+    return replace(entry, pricing_version=f"{entry.pricing_version}-priority-2x", **{
+        field.name: value * 2 for field in fields(PricingEntry)
+        if "cost_per_million" in field.name and (value := getattr(entry, field.name)) is not None})
+
+
 def _served_fast(usage: CanonicalUsage) -> bool:
     """Anthropic names the speed that served a fast-mode request in ``usage.speed``."""
     return isinstance(usage.raw_usage, dict) and usage.raw_usage.get("speed") == "fast"
@@ -3301,28 +3370,45 @@ def _external_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
 
 def _pricing_entry_from_metadata(
-    metadata: Dict[str, Dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
+    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
 ) -> Optional[PricingEntry]:
     if model_id not in metadata:
         return None
-    pricing = metadata[model_id].get("pricing") or {}
+    pricing = metadata[model_id].get("pricing")
+    if not isinstance(pricing, Mapping):  # catalogs cache ``pricing`` verbatim; a non-object is no price
+        pricing = {}
+    rejected: set[str] = set()
 
-    def per_million(key: str, *aliases: str) -> Optional[Decimal]:
+    def rate(key: str, *aliases: str) -> Optional[Decimal]:
         raw = pricing.get(key)
         for alias in aliases:  # alias chain is truthiness-based (``a or b or c``)
             raw = raw or pricing.get(alias)
         value = _to_decimal(raw)
+        # A negative rate is a "pricing varies" sentinel (OpenRouter publishes "-1" for
+        # openrouter/auto), not a price: priced through, it books huge negative session costs.
+        # NaN raises in the cost sum and Infinity books an infinite cost, so neither is a price.
+        if value is not None and (not value.is_finite() or value < 0):
+            logger.debug("Ignoring unusable %s rate %s for %s (variable-pricing sentinel)", key, raw, model_id)
+            rejected.add(key)
+            return None
+        return value
+
+    def per_million(key: str, *aliases: str) -> Optional[Decimal]:
+        value = rate(key, *aliases)
         return None if value is None else value * _ONE_MILLION
 
     prompt = per_million("prompt")
     completion = per_million("completion")
-    request = _to_decimal(pricing.get("request"))
-    if prompt is None and completion is None and request is None:
+    request = rate("request")
+    # A missing request rate means "no per-request fee"; a sentinel one means the fee is unknown,
+    # and dropping it would under-count, so the whole entry is unknown.
+    if "request" in rejected or (prompt is None and completion is None and request is None):
         return None
     return PricingEntry(
         input_cost_per_million=prompt, output_cost_per_million=completion,
         cache_read_cost_per_million=per_million("cache_read", "cached_prompt", "input_cache_read"),
         cache_write_cost_per_million=per_million("cache_write", "cache_creation", "input_cache_write"),
+        cache_write_1h_cost_per_million=per_million("cache_write_1h", "input_cache_write_1h"),
         request_cost=request, source="provider_models_api", source_url=source_url,
         pricing_version=pricing_version, fetched_at=_UTC_NOW(),
     )
@@ -3572,6 +3658,28 @@ def is_known_model(
         return True
 
 
+def has_chat_usage_counts(usage: Any) -> bool:
+    """A Chat usage snapshot: some prompt/completion counter ``normalize_usage`` reads (alias or explicit
+    zero) is present, and every present one is a non-negative int. A parsed ``{}`` is no snapshot."""
+    counts = [n for paths in _CHAT_USAGE_SHAPE[:2] for (key,) in paths
+              if (n := usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)) is not None]
+    return bool(counts) and all(type(n) is int and n >= 0 for n in counts)
+
+
+# Where each wire reports the tier a cache write was granted at: (tier, path).
+_CACHE_WRITE_TIER_PATHS = (
+    ("5m", ("cache_creation", "ephemeral_5m_input_tokens")),
+    ("1h", ("cache_creation", "ephemeral_1h_input_tokens")),
+    ("30m", ("input_tokens_details", "cache_write_tokens_details", "ttl_30m_tokens")),
+    ("12h", ("input_tokens_details", "cache_write_tokens_details", "ttl_12h_tokens")),
+)
+
+
+def cache_write_tiers(response_usage: Any) -> tuple[tuple[str, int], ...]:
+    """Non-zero ``(tier, tokens)`` pairs the response proved for its cache writes."""
+    return tuple((tier, n) for tier, path in _CACHE_WRITE_TIER_PATHS if (n := _usage_field(response_usage, *path)))
+
+
 def normalize_usage(
     response_usage: Any, *, provider: Optional[str] = None, api_mode: Optional[str] = None
 ) -> CanonicalUsage:
@@ -3692,9 +3800,11 @@ def normalize_usage(
 
     # Responses API: output_tokens_details.reasoning_tokens. Chat Completions
     # (OpenAI, OpenRouter, DeepSeek, ...): completion_tokens_details.reasoning_tokens.
-    # Hidden thinking dominates output spend on reasoning models, so read both.
+    # Anthropic Messages: output_tokens_details.thinking_tokens (the full thinking, not the summary).
+    # Hidden thinking dominates output spend on reasoning models, so read all three.
     reasoning_tokens = _first_nonzero(
-        u, ("output_tokens_details", "reasoning_tokens"), ("completion_tokens_details", "reasoning_tokens")
+        u, ("output_tokens_details", "reasoning_tokens"), ("completion_tokens_details", "reasoning_tokens"),
+        ("output_tokens_details", "thinking_tokens"),
     )
 
     # On MiniMax-M3's Anthropic wire, cache_read_input_tokens carries a constant
@@ -3724,6 +3834,35 @@ def normalize_usage(
         cache_write_tokens_unknown=cache_write_unknown,
         usage_unknown=usage_unknown,
         raw_usage=dict(u) if isinstance(u, dict) else (u.model_dump() if callable(getattr(u, 'model_dump', None)) else None),
+        cache_write_by_ttl=cache_write_tiers(u),
+    )
+
+
+# Anthropic bills a 1-hour cache write at 2x base input; the table's cache_write rate is the 5-minute
+# tier (1.25x). Pricing every write at the 5m rate under-reports a 1h session's spend by ~37%. A live
+# catalog prices the 1h tier itself: its ``input_cache_write_1h`` (Claude on Nous Portal / OpenRouter:
+# 2x) or, absent one, its single write rate (Qwen on Nous bills a 1h write at 1.25x).
+_ONE_HOUR_WRITE_MULTIPLIER = Decimal(2)
+_WRITE_NOTE = ("cache-write pricing unavailable for route",)
+
+
+def _cache_write_buckets(usage: CanonicalUsage, entry: PricingEntry) -> tuple[tuple[Any, ...], ...]:
+    """``(tokens, rate, rate_above, note)`` rows for the cache writes: the 1h-tier tokens the usage
+    names at 2x input, the rest at the table's (5-minute) write rate."""
+    one_hour = min(dict(usage.cache_write_by_ttl).get("1h", 0), usage.cache_write_tokens)
+    if one_hour and entry.source == "provider_models_api":
+        rate = entry.cache_write_1h_cost_per_million or entry.cache_write_cost_per_million
+        return ((usage.cache_write_tokens - one_hour, entry.cache_write_cost_per_million, None, _WRITE_NOTE),
+                (one_hour, rate, None, _WRITE_NOTE))
+    if not one_hour or entry.input_cost_per_million is None:
+        return ((usage.cache_write_tokens, entry.cache_write_cost_per_million,
+                 entry.cache_write_cost_per_million_above, _WRITE_NOTE),)
+    above = entry.input_cost_per_million_above
+    return (
+        (usage.cache_write_tokens - one_hour, entry.cache_write_cost_per_million,
+         entry.cache_write_cost_per_million_above, _WRITE_NOTE),
+        (one_hour, entry.input_cost_per_million * _ONE_HOUR_WRITE_MULTIPLIER,
+         above * _ONE_HOUR_WRITE_MULTIPLIER if above is not None else None, _WRITE_NOTE),
     )
 
 
@@ -3739,8 +3878,7 @@ def _price_buckets(entry: PricingEntry, usage: CanonicalUsage, above: bool, note
         (usage.output_tokens, entry.output_cost_per_million, entry.output_cost_per_million_above, (), False),
         (usage.cache_read_tokens, entry.cache_read_cost_per_million, entry.cache_read_cost_per_million_above,
          ("cache-read pricing unavailable for route",), False),
-        (usage.cache_write_tokens, entry.cache_write_cost_per_million, entry.cache_write_cost_per_million_above,
-         ("cache-write pricing unavailable for route",), True),
+        *((*row, True) for row in _cache_write_buckets(usage, entry)),
     ):
         if above and rate_above is not None:
             rate = rate_above
@@ -3765,7 +3903,7 @@ def _price_buckets(entry: PricingEntry, usage: CanonicalUsage, above: bool, note
             parts.append(_ZERO)
             continue
         parts.append(Decimal(tokens) * rate / _ONE_MILLION)
-    return parts
+    return [*parts[:3], sum(parts[3:], _ZERO)]  # both cache-write tiers are one cost class
 
 
 def _multi_request_tier_parts(
@@ -3806,16 +3944,19 @@ def _multi_request_tier_parts(
         return _unknown_cost(
             entry.source, "context tier mixed across requests; last request's token split unavailable",
         )
+    last_tiers = dict(last_usage.cache_write_by_ttl)
     rest = CanonicalUsage(
         input_tokens=usage.input_tokens - last_usage.input_tokens,
         cache_read_tokens=usage.cache_read_tokens - last_usage.cache_read_tokens,
         cache_write_tokens=usage.cache_write_tokens - last_usage.cache_write_tokens,
+        cache_write_by_ttl=tuple(
+            (tier, n - last_tiers.get(tier, 0)) for tier, n in usage.cache_write_by_ttl if n > last_tiers.get(tier, 0)),
     )
     if min(rest.input_tokens, rest.cache_read_tokens, rest.cache_write_tokens) < 0:
         return _unknown_cost(entry.source, "relay bill smaller than its last request; unpriceable")
     last = CanonicalUsage(
         input_tokens=last_usage.input_tokens, cache_read_tokens=last_usage.cache_read_tokens,
-        cache_write_tokens=last_usage.cache_write_tokens,
+        cache_write_tokens=last_usage.cache_write_tokens, cache_write_by_ttl=last_usage.cache_write_by_ttl,
     )
     # The relay reports output only as a sum, so its per-request tier is unknown: price it at the
     # greater of the two tiers' output rates (an upper bound, never an under-bill; the above-tier
@@ -3880,9 +4021,14 @@ def estimate_usage_cost(
         entry = _anthropic_fast_mode_entry(route.model)
         if not entry:
             return _unknown_cost("official_docs_snapshot", "fast-mode pricing unavailable for model")
-    if route.provider == "openai" and _served_openai_tier(usage) == "ultrafast":
-        entry = _effective_pricing_entry(_OPENAI_ULTRAFAST_PRICING.get(route.model), at)
-        if not entry:
+    served_tier = _served_openai_tier(usage)
+    if served_tier == "fast" and route.model in GPT62_MODEL_IDS:
+        served_tier = "priority"
+    if route.provider == "openai" and served_tier in {"ultrafast", "priority"}:
+        served_entry = _openai_served_tier_entry(route.model, served_tier, at)
+        if served_entry:
+            entry = served_entry
+        elif served_tier == "ultrafast":
             return _unknown_cost("official_docs_snapshot", "ultrafast pricing unavailable for model")
     if not entry:
         return _unknown_cost("none")

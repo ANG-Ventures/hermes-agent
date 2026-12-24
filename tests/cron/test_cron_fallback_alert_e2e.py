@@ -18,8 +18,13 @@ sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
 sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
 sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
+import pytest
+
 import cron.scheduler as cron_scheduler
 import run_agent
+
+# Agent jobs run inside the gateway owner since parity slice 2; the fixture replaces only the client transport.
+pytestmark = pytest.mark.usefixtures("cron_owner")
 
 
 def _patch_agent_bootstrap(monkeypatch):

@@ -586,7 +586,7 @@ def test_remove_board_archive_allowed_when_idle_and_audited(kanban_home):
     assert res["action"] == "archived"
     moved = Path(res["new_path"])
     assert moved.is_dir()
-    assert not bdir.exists()
+    assert [p.name for p in bdir.iterdir()] == ["board.json"]  # upstream's archived tombstone
     assert (moved / "workspaces" / task_id / "work.txt").is_file(), (
         "archive must stay recoverable"
     )

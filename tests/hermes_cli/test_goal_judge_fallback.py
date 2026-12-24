@@ -7,7 +7,7 @@ from unittest import mock
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 @pytest.fixture
@@ -564,7 +564,7 @@ def test_review_boundary_contracts(tmp_path, monkeypatch, endpoint, case):
         manager.evaluate_after_turn('evidence')
         monkeypatch.setattr(goals, '_get_session_db', original_db)
         db = original_db()
-        monkeypatch.setattr(db, 'get_meta_committed', lambda *a: (_ for _ in ()).throw(OSError('read failed')))
+        monkeypatch.setattr(db.state_meta, 'get_committed', lambda *a: (_ for _ in ()).throw(OSError('read failed')))
         manager.evaluate_after_turn('evidence')
     else:
         config = json.loads((tmp_path / 'config.yaml').read_text(encoding='utf-8-sig'))

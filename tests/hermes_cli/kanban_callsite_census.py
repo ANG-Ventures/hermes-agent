@@ -127,6 +127,7 @@ _cls("local_only", "hermes_cli.kanban_db.", "dedupe_notify_subs")  # facade re-e
 _cls("local_only", "hermes_cli.kanban_db_notify.",
      "add_notify_sub", "list_notify_subs", "remove_notify_sub", "card_waker")
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
+_cls("local_only", "hermes_cli.kanban_notify_thread.", "resolve_subscribe_thread", "resolve_unsubscribe_thread")
 _cls("local_only", "hermes_cli.kanban_home_move.", "finish_move")  # notify subs follow the home (t_5b6e3fc2)
 _cls("local_only", "hermes_cli.kanban_db_notify.", "rehome_card")  # home + subs move together (t_2bbc7cad)
 _cls("local_only", "hermes_cli.kanban_db_workspace.", "set_workspace_path")
@@ -167,6 +168,8 @@ _cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush", 
      "reconcile_status_requests")
 # the one local send decision linear-sync filters its cards through, read only (t_c373b737 round 1)
 _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
+# the in-scope cards whose id cold recovery refuses, board-wide, read only (t_7cf15b0c)
+_cls("admin", "hermes_cli.kanban_linear_out.", "unrecoverable_cards")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")

@@ -24,7 +24,7 @@ def fake_home(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path / "u"))
     monkeypatch.setenv("HERMES_HOME", str(root))
     # Not inside a supervised gateway: the lifecycle guard is a no-op here.
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: False)
     return root
 
 
@@ -77,7 +77,7 @@ def test_mutation_control_without_the_guard_the_incident_command_passes(fake_hom
 def test_a_variable_exported_in_an_earlier_call_is_seen(fake_home, tmp_path):
     """Prism #2006: the guard analyzes the env the command really runs with, including the
     session snapshot that restores exports from earlier terminal calls."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     (fake_home / "runtime").mkdir(exist_ok=True)
     env = LocalEnvironment(cwd=str(tmp_path), timeout=30)
@@ -102,7 +102,7 @@ def test_background_launch_does_not_see_the_foreground_snapshot(fake_home, tmp_p
     foreground ``export D=/tmp/cache`` must NOT be used to approve a background ``rm -rf "$D"`` when
     the inherited env says D is the live home."""
     import os
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     (fake_home / "runtime").mkdir(exist_ok=True)
     env = LocalEnvironment(cwd=str(tmp_path), timeout=30)

@@ -19,8 +19,8 @@ import pytest
 import agent.fork_ext.relay_headers as rh
 from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _build_child_agent
-from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
+from agent.subagents.spawn import _build_child_agent
+from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS
 from tests.tools.test_delegate_tool_fork_mode import _build as _claude_build, _warm_parent as _claude_parent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
@@ -39,8 +39,8 @@ _TOOLS = [{"type": "function", "function": {"name": n, "description": f"{n} tool
 
 
 def _patches(stack):
-    stack.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-    stack.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+    stack.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+    stack.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
     stack.enter_context(patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()))
     stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
 
@@ -61,7 +61,7 @@ def _parent(provider, *, idle_s=60.0, model=_MODEL):
 def _build(parent, mode="fork"):
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         return _build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
                                   max_iterations=3, task_count=1, parent_agent=parent, inherit_mode=mode)
 

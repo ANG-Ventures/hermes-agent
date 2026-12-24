@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -45,10 +46,15 @@ def _gh_cli_token() -> Optional[str]:
         return _gh_cli_cache
     _gh_cli_probed = True
     from hermes_cli._subprocess_compat import windows_hide_flags
+    from hermes_cli.gh_shim import gh_is_shim_fronted
+    gh = shutil.which("gh")
+    if gh and gh_is_shim_fronted(gh):  # fork: the fleet's gh-shim refuses `gh auth token`
+        return None
     try:
         result = subprocess.run(
             ["gh", "auth", "token"], capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=_GH_CLI_TIMEOUT_SECONDS, stdin=subprocess.DEVNULL, creationflags=windows_hide_flags(),
+            check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("gh CLI token lookup unavailable: %s", exc)

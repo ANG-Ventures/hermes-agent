@@ -8,18 +8,17 @@ native-slash path (``_build_slash_event``) named it ``Guild / #thread``. Alterna
 and a message in one thread re-keyed the pin each time and rewrote the system prompt's context.
 """
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from tests.gateway.test_discord_channel_prompts import _ensure_discord_mock, _make_adapter
+from tests.gateway.test_discord_channel_prompts import _make_adapter, _thread as _bare_thread
 from tests.gateway.test_prompt_tail_freeze import _make_runner
 
 
 def _thread(discord_mod):
     guild = SimpleNamespace(name="Daemonarchy", id=1480524732964278294)
     parent = SimpleNamespace(name="dgx-spark", id=1557932597236080680, guild=guild, type=None)
-    thread = discord_mod.Thread()
+    thread = _bare_thread(discord_mod)
     thread.id = 1560031316173394112
     thread.name = "Suspension"
     thread.guild = guild
@@ -36,8 +35,7 @@ def _session_context(source):
 
 
 def test_slash_and_message_paths_share_session_context_pin(monkeypatch):
-    _ensure_discord_mock()
-    discord_mod = sys.modules["discord"]
+    from plugins.platforms.discord.adapter import discord as discord_mod
     monkeypatch.setattr("gateway.session._discord_tools_loaded", lambda: True)
     adapter = _make_adapter()
     captured = []

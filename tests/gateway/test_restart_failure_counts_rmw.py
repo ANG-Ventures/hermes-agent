@@ -234,12 +234,17 @@ def test_the_choke_point_is_actually_used():
 
     If a refactor renamed the loader/saver, the sweep would go green because it
     finds nothing at all.  Pin that the real mutators exist and route through
-    the choke point.  Measured on the commit that added this gate: 6 mutator
-    call sites.
+    the choke point.  6 mutators: 3 breaker methods on the runner, and the 3
+    counter writers of ``stuck_loop_counts.py``, whose ``_entries_rmw`` takes
+    the same per-file lock.
     """
     tree = _runner_tree()
 
+    counts_py = ast.parse((_run_py().parent / "stuck_loop_counts.py").read_text(encoding="utf-8"))
+    entries_rmw = next(fn for fn in _functions(counts_py) if fn.name == "_entries_rmw")
+    assert "_restart_failure_counts_lock" in ast.unparse(entries_rmw), "_entries_rmw no longer shares the runner's lock"
     users = [fn.name for fn in _functions(tree) if _RMW in _calls(fn) and fn.name != _RMW]
+    users += [fn.name for fn in _functions(counts_py) if "with _entries_rmw(" in ast.unparse(fn)]
     assert len(users) >= 6, (
         f"only {len(users)} function(s) use `{_RMW}()` ({sorted(users)}); the "
         "sweep above is green for the wrong reason"

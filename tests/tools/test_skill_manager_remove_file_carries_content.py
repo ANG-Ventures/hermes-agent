@@ -40,9 +40,8 @@ def _curator(tmp_path, monkeypatch):
     root.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
     _reset_background_review_read_marks()
-    with patch("tools.skill_manager_tool.SKILLS_DIR", root), \
+    with patch("tools.skills_tool.SKILLS_DIR", root), \
          patch("tools.skill_manager_tool.HERMES_HOME", home), \
-         patch("tools.skills_tool.SKILLS_DIR", root), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[root]), \
          patch("tools.skill_usage._is_curator_managed_record", return_value=True), \
          patch("tools.skill_provenance.is_background_review", return_value=True):
@@ -152,8 +151,7 @@ def test_foreground_remove_is_not_gated(tmp_path, monkeypatch):
     root = home / "skills"
     root.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    with patch("tools.skill_manager_tool.SKILLS_DIR", root), \
-         patch("tools.skills_tool.SKILLS_DIR", root), \
+    with patch("tools.skills_tool.SKILLS_DIR", root), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[root]):
         _plant(root, "source", refs={"references/fd-plateau-soak-test.md": REFERENCE})
         result = json.loads(skill_manage(action="remove_file", name="source",

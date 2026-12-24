@@ -40,12 +40,16 @@ class AnthropicProfile(ProviderProfile):
 
         def _page(after_id: str | None):
             req = urllib.request.Request(_anthropic_models_url(base_url, after_id=after_id))
-            for k, v in (("x-api-key", api_key), ("anthropic-version", "2023-06-01"), ("Accept", "application/json")):
+            for k, v in headers.items():
                 req.add_header(k, v)
             with open_credentialed_url(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
 
         try:
+            from hermes_cli.config import get_custom_provider_extra_headers
+
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "Accept": "application/json"}
+            headers.update(get_custom_provider_extra_headers(base_url or self.base_url))
             models: list[str] = []
             seen_cursors: set[str] = set()
             cursor: str | None = None
@@ -57,7 +61,7 @@ class AnthropicProfile(ProviderProfile):
                     break
             return list(dict.fromkeys(models))
         except Exception as exc:
-            logger.debug("fetch_models(anthropic): %s", exc)
+            logger.debug("fetch_models(anthropic) failed (%s)", type(exc).__name__)
             return None
 
 
@@ -66,6 +70,7 @@ anthropic = AnthropicProfile(
     env_vars=("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
     base_url="https://api.anthropic.com", auth_type="api_key", default_aux_model="claude-haiku-4-5-20251001",
     max_request_body_bytes=128_000_000 - 4 * 1024 * 1024,  # 123_805_696; FALLBACK, see the note above
+    relay_aware_catalog=True,  # _anthropic_catalog lists a configured model.base_url itself
 )
 ANTHROPIC_MAX_REQUEST_BODY_BYTES = anthropic.max_request_body_bytes  # the fallback constant
 

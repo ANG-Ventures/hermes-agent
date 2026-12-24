@@ -169,7 +169,8 @@ def test_model_lists_carry_5_6_beside_5_5():
 #           thinking kwargs for "off"). Read on base dc2c8ec650e before this change.
 BASE = {
     "claude-opus-5-5": (False, False, True, True, True, {}),
-    "claude-sonnet-5-5": (True, True, True, True, True, {"thinking": {"type": "disabled"}}),
+    # v0.21.6 parity: probed on the claude-alr relay 2026-12-22, ``disabled`` answers 400, ``between_tools`` 200.
+    "claude-sonnet-5-5": (False, True, True, True, True, {"thinking": {"type": "between_tools"}}),
     "claude-fable-5-2": (False, False, True, True, True, {}),
     "claude-haiku-5-5": (True, True, True, True, True, {"thinking": {"type": "disabled"}}),
 }

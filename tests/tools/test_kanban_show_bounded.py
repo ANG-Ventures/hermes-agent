@@ -88,7 +88,7 @@ def test_non_ascii_review_is_not_escape_inflated(long_card, monkeypatch):
     """Prism ff401a3f1d26: default JSON escaping turned a 16K-char CJK review into ~96K chars."""
     from hermes_cli import kanban_db_connect as kbc
     from tools import kanban_tools as kt
-    from tools.budget_config import DEFAULT_RESULT_SIZE_CHARS
+    from tools.results import DEFAULT_RESULT_SIZE_CHARS
     review = "界" * 16_000
     conn = kbc.connect()
     try:
@@ -104,7 +104,7 @@ def test_non_ascii_review_is_not_escape_inflated(long_card, monkeypatch):
 
 def test_card_read_stays_under_the_spill_threshold(long_card):
     from tools import kanban_tools as kt
-    from tools.budget_config import DEFAULT_RESULT_SIZE_CHARS
+    from tools.results import DEFAULT_RESULT_SIZE_CHARS
     out = kt._handle_show({})
     assert len(out) < DEFAULT_RESULT_SIZE_CHARS
     d = json.loads(out)

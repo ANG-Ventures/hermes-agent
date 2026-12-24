@@ -1561,7 +1561,7 @@ def test_refused_fork_completed_wake_delivered_after_its_pr_merged(env, row, del
 def test_wake_runner_turns_a_builder_refusal_into_no_child(monkeypatch):
     """``_run_child_once``: delegate_task reports the builder's refusal as an error result; the runner
     tells it from any other error by the recorded reason and raises, so no fallback child runs."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     from tools import delegate_tool_fork as fork
 
     def fake_delegate_task(**kw):
@@ -1602,7 +1602,7 @@ def test_context_overflow_child_requeues_wake_across_failed_home_admission(env, 
 @pytest.mark.parametrize("stop", [True, False])
 def test_child_stop_attribution_preserves_wake(env, stop):
     """Exercise delegate-result decoding as well as the durable failure handback."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from gateway.run import _INTERRUPT_REASON_STOP
 
     tid = _card(env)
@@ -1626,7 +1626,7 @@ def test_child_stop_attribution_preserves_wake(env, stop):
 def test_safeguard_refused_child_tells_owner_what_was_lost_and_keeps_card_state(env):
     """t_c4e82186: a child the provider's safety filter refused gets an owner line naming the card,
     what was not read and the command to read it; the card's state is untouched (deadman covers it)."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tid = _card(env)
     _worker_close(tid)
@@ -1654,7 +1654,7 @@ def test_safeguard_refused_child_tells_owner_what_was_lost_and_keeps_card_state(
 def test_shutdown_interrupted_child_leaves_claim_open_then_redispatches_on_next_boot(env, caplog, how):
     """t_abf5cae7: a drain-timeout interrupt is the restart's, not a child fault. No warning line,
     no re-delivered wake, the claim stays open; the next boot's reconcile redispatches it once."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
 
     tid = _card(env)
@@ -1695,7 +1695,7 @@ def test_shutdown_interrupted_child_leaves_claim_open_then_redispatches_on_next_
 def test_interrupt_outside_shutdown_still_fails_without_partial_output(env):
     """Watchdog/provider interrupts keep today's failed + warning path; the reason names the cause,
     never the child's partial output, and is never empty."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tid = _card(env)
     _worker_close(tid)
@@ -1848,7 +1848,7 @@ def test_proof_token_past_300_never_reaches_the_breadcrumb(env):
     assert summary.index("GATE-PROVEN") > 300
     _run(env, entry, "completed", _verdict(entry, "surface", summary=summary, evidence=["probe"]))
     comments, runs, events = _card_texts(tid)
-    assert any(b.startswith("boomerang: ") for b in comments), comments
+    assert any(b.startswith(f"{ah.MARKER} surfaced: Owner read") for b in comments), comments
     assert not [t for t in comments + runs + events if "GATE-PROVEN" in t]
 
 
@@ -3592,6 +3592,55 @@ def test_review_handoff_off_switch_restores_the_session_wake(env):
     env["adapter"].handled.clear()
     assert _tick(env) == []
     assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
+
+
+READ_REQUIRED = "Fix it.\noperator-read: required\n"
+READ_NOT_NEEDED = "Fix it.\noperator-read: not-needed -- docs only\n"
+
+
+@pytest.mark.parametrize("health", [_green, _red])
+def test_operator_read_card_wakes_the_session_at_the_handoff_with_no_child(env, health):
+    """t_e5ac47cf: the operator must read it anyway, so no child reads first; one turn, also on a red PR."""
+    health(env, 3211)
+    tid = _card(env, body=READ_REQUIRED)
+    _sub(tid)
+    _human_handback(tid, 3211)
+    turns = _tick(env)
+    assert env["dispatched"] == [] and _claims() == {}
+    assert _turn_kinds(turns) == ["notifier"] and tid in turns[0].text
+
+
+def test_operator_read_not_needed_card_keeps_the_child(env):
+    _green(env, 3212)
+    tid = _card(env, body=READ_NOT_NEEDED)
+    _sub(tid)
+    _human_handback(tid, 3212)
+    assert _tick(env) == []
+    assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
+
+
+def test_operator_read_off_switch_restores_the_child(env):
+    stop = ah.operator_read_stop_file_path()
+    assert stop.name == "boomerang-wake-operator-read.disabled"
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("", encoding="utf-8")
+    _green(env, 3213)
+    tid = _card(env, body=READ_REQUIRED)
+    _sub(tid)
+    _human_handback(tid, 3213)
+    assert _tick(env) == []
+    assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
+
+
+def test_owner_wake_path_takes_no_child_for_an_operator_read_card(env):
+    """The second wake path classifies a red handback itself; it must reach the same answer."""
+    out = {}
+    for body in (READ_REQUIRED, READ_NOT_NEEDED):
+        tid = _card(env, body=body)
+        cands = ah._owner_candidates("default", tid, [
+            {"event_id": 7, "kind": "review_requested", "payload": {"reviewer": "human:apollo"}, "pr_state": "red"}])
+        out[body] = [d.row for k, d in cands.items() if k != "task"]
+    assert out == {READ_REQUIRED: [], READ_NOT_NEEDED: ["own_repo_review_human"]}
 
 
 def _human_handback_again(tid, pr):

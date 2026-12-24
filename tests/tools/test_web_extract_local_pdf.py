@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import url_safety
+from utils import url_safety
 from tools import web_pdf_local
 from tools import web_tools
 
@@ -184,7 +184,7 @@ def vendor(monkeypatch):
     monkeypatch.setattr(
         registry, "get_provider", lambda name: provider if name == "fakevendor" else None
     )
-    monkeypatch.setattr(web_tools, "_rescue_eligible", lambda p: False)
+    monkeypatch.setattr("tools.web_tools_extract._rescue_eligible", lambda p: False)
     # Routing tests (size cap, 404, blocked redirect) never reach extraction;
     # pin the extractor gate so they hold on hosts without pymupdf/pdftotext.
     monkeypatch.setattr(web_pdf_local, "local_extractor_available", lambda: True)

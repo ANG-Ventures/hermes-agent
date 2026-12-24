@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -29,7 +31,7 @@ from gateway.auto_resume import has_resumable_work
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
-from hermes_state import AsyncSessionDB, SessionDB
+from hermes_state import SessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
@@ -134,9 +136,8 @@ def _runner(tmp_path: Path, monkeypatch):
         sessions_dir=tmp_path / "sessions",
         config=GatewayConfig(),
     )
-    db = runner.session_store._db
-    assert isinstance(db, SessionDB)
-    runner._session_db = AsyncSessionDB(db)
+    db = SessionDB(db_path=tmp_path / "state.db")  # the file the store opens
+    runner._session_db = runner.session_store.persistence
     runner.adapters = {Platform.TELEGRAM: adapter}
 
     async def _scheduled_resume_stub(_adapter, _event, _session_key, *_rest):
@@ -441,12 +442,10 @@ async def test_gate_fails_open_when_the_transcript_cannot_be_read(
     _seed(db, entry, _COMPLETED_TAIL)
     assert runner.session_store.mark_resume_pending(entry.session_key, "shutdown_timeout")
 
-    class _Boom:
-        async def get_messages(self, *_args, **_kwargs):
-            raise RuntimeError("transcript unavailable")
-
-    runner._session_db = _Boom()
+    boom = AsyncMock(side_effect=RuntimeError("transcript unavailable"))
+    runner._session_db = SimpleNamespace(aio=SimpleNamespace(messages=SimpleNamespace(read_transcript=boom)))
     assert await runner._prepare_boot_resume_work_check() == 0
+    boom.assert_awaited_once()
     assert runner._boot_resume_has_work == {}
     assert runner._schedule_resume_pending_sessions() == 1
     await asyncio.gather(*runner._background_tasks)

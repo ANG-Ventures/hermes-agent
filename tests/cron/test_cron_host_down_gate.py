@@ -79,7 +79,7 @@ def _deliver(job, content):
     cfg = MagicMock()
     cfg.platforms = {Platform.DISCORD: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send:
         err = _deliver_result(job, content)
     assert err is None
@@ -208,7 +208,7 @@ def test_ledger_not_written_when_demoted_delivery_fails(fleet):
     cfg = MagicMock()
     cfg.platforms = {Platform.DISCORD: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"error": "Discord send failed"})):
         err = _deliver_result(job, _failure_content(job, "cannot read torrents/info"))
     assert err and "Discord send failed" in err
@@ -233,7 +233,7 @@ def test_ledger_not_written_when_only_a_same_id_other_platform_target_delivers(f
         return {"success": True}
 
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform", new=send):
+         patch("gateway.outbound.send._send_to_platform", new=send):
         err = _deliver_result(job, _failure_content(job, "cannot read torrents/info"))
     assert err and "Discord send failed" in err
     assert not (latch.parent / "suppressed.jsonl").exists()
@@ -259,7 +259,7 @@ def test_ledger_row_is_flushed_as_soon_as_logs_delivery_succeeds(fleet):
         return {"success": True}
 
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform", new=send):
+         patch("gateway.outbound.send._send_to_platform", new=send):
         _deliver_result(job, _failure_content(job, "cannot read torrents/info"))
     assert seen_at_later_target == [True]
 
@@ -277,7 +277,7 @@ def test_prefix_rides_only_the_demoted_target(fleet):
     cfg = MagicMock()
     cfg.platforms = {Platform.DISCORD: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send:
         assert _deliver_result(job, content) is None
     sent = {str(c[0][2]): c[0][3] for c in send.call_args_list}
@@ -371,7 +371,7 @@ def _discord(side_effect=None):
     cfg = MagicMock()
     cfg.platforms = {Platform.DISCORD: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True}, side_effect=side_effect)) as send:
         yield send
 

@@ -190,7 +190,9 @@ def test_identical_error_pages_once_then_again_on_state_change(profile_env, monk
     assert len(delivered) == 2, delivered
     page = delivered[1]
     assert "stuck" in page
-    assert "disk full on /data" in page  # the cause, untruncated
+    assert "`broken.py` exited with code 1" in page  # the script and rc, never its output (ruling 5)
+    assert not any("disk full" in text for text in delivered)
+    assert f"cron/output/{job['id']}/" in page
     assert "Fix:" in page
     assert "same error 3 runs in a row" in page
 

@@ -850,6 +850,7 @@ def post_logs(text: str) -> None:
             [sys.executable, script, "--channel", "discord", "--target", _kbud.RECOVERY_TARGET,
              "--send", text],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # detached-spawn: ok — one-shot notify.py receipt, must outlive the short kanban command
             start_new_session=True)
     except Exception as exc:  # best-effort by contract
         print(f"obligation: #logs receipt failed: {exc}", file=sys.stderr)
@@ -871,69 +872,6 @@ def emit_resolve_receipt(conn: sqlite3.Connection, ob: Obligation, actor: Actor,
 
 
 # --- CLI ----------------------------------------------------------------------------------------
-
-def setup_parser(p) -> None:
-    """``obligation`` sub-verbs, attached by :mod:`hermes_cli.kanban_parser`."""
-    sub = p.add_subparsers(dest="obligation_action")
-    o = sub.add_parser("open", help="Open a decision row (idempotent per (card, source key))")
-    o.add_argument("task_id")
-    o.add_argument("--source-key", required=True,
-                   help="detached:<run_id> | queue:<repo>#<pr>@<head>#<gen> | blocked:<event id> | "
-                        "review:<event id> | holderless:<...>")
-    o.add_argument("--created-at", type=int, help="EVENT time (epoch s); default now")
-    o.add_argument("--summary")
-    o.add_argument("--repo")
-    o.add_argument("--pr", type=int)
-    o.add_argument("--job-name")
-    c = sub.add_parser("claim", help="Operator claim (lease)")
-    c.add_argument("obligation_id")
-    c.add_argument("--expected-gen", type=int)
-    g = sub.add_parser("progress", help="Renew a claimed row's lease")
-    g.add_argument("obligation_id")
-    g.add_argument("line", nargs="+")
-    r = sub.add_parser("resolve", help="Resolve a row")
-    r.add_argument("obligation_id")
-    r.add_argument("resolution")
-    r.add_argument("--expected-gen", type=int)
-    rc = sub.add_parser("receipt", help="Record a wake attempt (never changes state)")
-    rc.add_argument("obligation_id")
-    rc.add_argument("--wake-outcome", required=True)
-    b = sub.add_parser("bind", help="Decide (read-only) which row a job queued on a card binds to")
-    b.add_argument("task_id")
-    b.add_argument("--job-name")
-    b.add_argument("--lands", required=True, choices=("yes", "no"),
-                   help="declared by the producer: does this job land the PR? The fork never "
-                        "parses job text")
-    b.add_argument("--repo")
-    b.add_argument("--pr", type=int)
-    b.add_argument("--obligation", dest="bind_obligation")
-    b.add_argument("--worker-owned", action="store_true")
-    b.add_argument("--holder-ref")
-    e = sub.add_parser("executor", help="A bound job / queue row holds the row (binding persisted once)")
-    e.add_argument("obligation_id")
-    e.add_argument("--holder-ref", required=True)
-    e.add_argument("--rule", default="explicit")
-    e.add_argument("--expected-gen", type=int)
-    rl = sub.add_parser("release", help="Bound job ended opening no row: back to unclaimed")
-    rl.add_argument("obligation_id")
-    rl.add_argument("--why", default="")
-    rl.add_argument("--expected-gen", type=int)
-    s = sub.add_parser("supersede", help="Open successor + resolve superseded in one transaction")
-    s.add_argument("obligation_id")
-    s.add_argument("--successor-key", required=True)
-    s.add_argument("--created-at", type=int)
-    s.add_argument("--summary")
-    s.add_argument("--repo")
-    s.add_argument("--pr", type=int)
-    s.add_argument("--job-name")
-    s.add_argument("--expected-gen", type=int)
-    sub.add_parser("expire", help="Return every expired claim to unclaimed")
-    ls = sub.add_parser("list", help="List rows (JSON)")
-    ls.add_argument("--card", dest="task_id")
-    ls.add_argument("--open", dest="open_only", action="store_true")
-    a = sub.add_parser("audit", help="Open rows with clocks; exit 1 when one is past its bound")
-    a.add_argument("--card", dest="task_id")
-
 
 def _print(obj: Any) -> None:
     print(json.dumps(obj, sort_keys=True))

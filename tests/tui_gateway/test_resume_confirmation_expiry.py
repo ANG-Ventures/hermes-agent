@@ -8,6 +8,7 @@ the deferred hydration worker (regular, model-only, size-limit fallback) and the
 """
 
 import contextlib
+import importlib
 import json
 import threading
 import time
@@ -18,11 +19,26 @@ import pytest
 from agent.replay_cleanup import _EXPIRED_CONFIRMATION_SENTINEL as SENTINEL
 from agent.transports.chat_completions import ChatCompletionsTransport
 from agent.turn_context import build_api_messages
+from persistence.conversation.messages import ResumeTooLarge, TranscriptRead, TranscriptView
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import methods_session, server
-from hermes_state import SessionDB, SessionResumeTooLargeError
 
 CONFIRMATION = "confirm shutdown"
+_ALL_ROWS = TranscriptRead(view=TranscriptView.ALL)
+_STORE_MESSAGES = "persistence.sqlite.conversation._store.messages"
 PATHS = ["restore", "restore-omit", "hydrate", "hydrate-model-only", "hydrate-size-fallback", "lazy"]
+
+
+def open_store(home):
+    return open_persistence(profile_scope(home=home))
+
+
+def say(db, session_id, role, content, *, timestamp):
+    """Append one stored row; returns its id."""
+    return seed_messages(db, session_id, {"role": role, "content": content, "timestamp": timestamp})[0]
 
 
 class _SendAgent:
@@ -54,37 +70,28 @@ class _SendAgent:
         repair_message_sequence(self, messages)
         request, _ = build_api_messages(
             self, messages, current_turn_user_idx=len(messages) - 1,
-            ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
+            ext_prefetch_cache="", plugin_user_context="", active_system_prompt="")
         self.wire = json.dumps(ChatCompletionsTransport().convert_messages(request))
         return {"final_response": "ok", "messages": messages}
 
 
-class _NoTimestampDB:
-    """A store whose rows carry no timestamp (the column is NOT NULL today, so this stands in for a legacy or
+def _drop_stored_times(monkeypatch):
+    """The turn's row lookup returns no timestamp (the column is NOT NULL today, so this stands in for a legacy or
     foreign row): expiry must leave the row alone."""
-
-    def __init__(self, db):
-        self._db = db
-
-    def __getattr__(self, name):
-        return getattr(self._db, name)
-
-    def get_messages(self, *args, **kwargs):
-        return [{**m, "timestamp": None} for m in self._db.get_messages(*args, **kwargs)]
-
-    def get_messages_by_ids(self, *args, **kwargs):
-        return [{**m, "timestamp": None} for m in self._db.get_messages_by_ids(*args, **kwargs)]
+    real = importlib.import_module(_STORE_MESSAGES).get_messages_by_ids
+    monkeypatch.setattr(f"{_STORE_MESSAGES}.get_messages_by_ids",
+                        lambda *a, **k: [{**m, "timestamp": None} for m in real(*a, **k)])
 
 
 def _persist(tmp_path, age):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="tui")
+    db = open_store(tmp_path)
+    seed_session(db, "s1", "tui")
     now = time.time()
-    db.append_message("s1", "user", "please shut the host down", timestamp=now - 7200)
-    db.append_message("s1", "assistant", "That is destructive. Reply with the confirmation phrase to proceed.",
+    say(db, "s1", "user", "please shut the host down", timestamp=now - 7200)
+    say(db, "s1", "assistant", "That is destructive. Reply with the confirmation phrase to proceed.",
                       timestamp=now - 7199)
-    db.append_message("s1", "user", CONFIRMATION, timestamp=now - age)
-    db.append_message("s1", "assistant", "Acknowledged.", timestamp=now - age + 1)
+    say(db, "s1", "user", CONFIRMATION, timestamp=now - age)
+    say(db, "s1", "assistant", "Acknowledged.", timestamp=now - age + 1)
     return db
 
 
@@ -95,13 +102,15 @@ def _resume_session(db, path, monkeypatch):
     session = {"session_key": "s1", "history": [], "history_lock": threading.RLock()}
     if path.startswith("restore"):
         ctx = methods_session._Resume.__new__(methods_session._Resume)
-        ctx.db, ctx.target, ctx.omit_messages = db, "s1", path == "restore-omit"
-        session["history"], _display, _raw = ctx.restore()
+        ctx.db = ctx.persistence = db
+        ctx.target, ctx.omit_messages = "s1", path == "restore-omit"
+        session["history"], _display, _raw, _prefix = ctx.restore()
         return session
     if path == "lazy":
         record = {}
         ctx = methods_session._Resume.__new__(methods_session._Resume)
-        ctx.db, ctx.target, ctx.profile_home, ctx.profile = db, "s1", None, None
+        ctx.db = ctx.persistence = db
+        ctx.target, ctx.profile_home, ctx.profile = "s1", None, None
         ctx.mint = lambda **_: ("sid", "desktop", "/")
         ctx.record = lambda _source, _cwd, history, **_: record.update(history=history) or record
         ctx.claim = lambda *_: None
@@ -112,9 +121,9 @@ def _resume_session(db, path, monkeypatch):
         session["history"] = record["history"]
         return session
     if path == "hydrate-size-fallback":
-        def too_large(_sid):
-            raise SessionResumeTooLargeError("forced")
-        monkeypatch.setattr(db, "assert_resume_safe", too_large, raising=False)
+        def too_large(*_a, **_k):
+            raise ResumeTooLarge("forced")
+        monkeypatch.setattr(type(db.messages), "assert_resume_safe", too_large)
     monkeypatch.setattr(server, "_start_agent_build", lambda *args: None)
     monkeypatch.setattr(server, "_maybe_schedule_auto_continue", lambda *args: None)
     session.update(resume_hydrating=True, resume_history_ready=threading.Event(), agent_ready=threading.Event(),
@@ -148,9 +157,9 @@ def test_stale_confirmation_expires_in_first_request_after_resume(tmp_path, monk
     db = _persist(tmp_path, age=3600)
     try:
         session = _resume_session(db, path, monkeypatch)
-        # The session's own history is untouched: original text, no row timestamps.
+        # The session's own history is untouched: original text, and no time on the row the turn has to age.
         assert _users(session["history"])[-1] == CONFIRMATION
-        assert not any("timestamp" in m for m in session["history"])
+        assert not any("timestamp" in m for m in session["history"] if m["content"] == CONFIRMATION)
         wire = _first_request_wire(session, monkeypatch)
         assert CONFIRMATION not in wire and SENTINEL in wire
         assert '"timestamp"' not in wire
@@ -175,7 +184,7 @@ def test_confirmation_without_stored_timestamp_is_kept_after_resume(tmp_path, mo
     real = _persist(tmp_path, age=3600)
     try:
         session = _resume_session(real, path, monkeypatch)
-        monkeypatch.setattr(server, "_session_db", lambda _session: contextlib.nullcontext(_NoTimestampDB(real)))
+        _drop_stored_times(monkeypatch)
         wire = _first_request_wire(session, monkeypatch)
         assert CONFIRMATION in wire and SENTINEL not in wire
     finally:
@@ -190,14 +199,14 @@ def test_confirmation_without_stored_timestamp_is_kept_after_resume(tmp_path, mo
     ((CONFIRMATION, 300), ("ordinary text", 3), True),
 ])
 def test_merged_user_rows_age_by_the_confirmations_own_timestamp(tmp_path, monkeypatch, first, second, expired):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="tui")
+    db = open_store(tmp_path)
+    seed_session(db, "s1", "tui")
     now = time.time()
-    db.append_message("s1", "user", "hello", timestamp=now - 7200)
-    db.append_message("s1", "assistant", "hi", timestamp=now - 7199)
+    say(db, "s1", "user", "hello", timestamp=now - 7200)
+    say(db, "s1", "assistant", "hi", timestamp=now - 7199)
     for text, age in (first, second):
-        db.append_message("s1", "user", text, timestamp=now - age)
-    db.append_message("s1", "assistant", "ack", timestamp=now - 1)
+        say(db, "s1", "user", text, timestamp=now - age)
+    say(db, "s1", "assistant", "ack", timestamp=now - 1)
     try:
         session = _resume_session(db, "restore", monkeypatch)
         assert len(_users(session["history"])) == 2, "the loader merges the two adjacent user rows"
@@ -210,17 +219,17 @@ def test_merged_user_rows_age_by_the_confirmations_own_timestamp(tmp_path, monke
 # --- A resume changes the REQUEST and nothing else (F61 #3, #4, #5): same as before this fix ---
 
 def _stored(db, rows):
-    db.create_session("s1", source="desktop")
+    seed_session(db, "s1", "desktop")
     for role, text, ts in rows:
-        db.append_message("s1", role, text, timestamp=ts)
+        say(db, "s1", role, text, timestamp=ts)
 
 
 _STALE_ROWS = [("user", "start", 1000), ("assistant", "verification requested", 1001),
                ("user", CONFIRMATION, 1002), ("assistant", "ack", 1003)]
 
 
-def test_session_save_after_resume_writes_stored_text_without_row_timestamps(tmp_path, monkeypatch):
-    db = SessionDB(tmp_path / "state.db")
+def test_session_save_after_resume_writes_the_stored_text(tmp_path, monkeypatch):
+    db = open_store(tmp_path)
     _stored(db, _STALE_ROWS)
     try:
         session = _resume_session(db, "restore", monkeypatch)
@@ -230,7 +239,7 @@ def test_session_save_after_resume_writes_stored_text_without_row_timestamps(tmp
         monkeypatch.setattr(server, "_session_uses_compute_host", lambda _: False)
         rpc = server.handle_request({"id": "r", "method": "session.save", "params": {"session_id": "live"}})
         saved = json.loads(open(rpc["result"]["file"], encoding="utf-8").read())["messages"]
-        assert sum("timestamp" in m for m in saved[:4]) == 0
+        # v0.21.6 saves the stored session itself, row timestamps included, so the file can be imported.
         assert _users(saved)[:2] == ["start", CONFIRMATION]
         assert SENTINEL not in json.dumps(saved)
     finally:
@@ -238,7 +247,7 @@ def test_session_save_after_resume_writes_stored_text_without_row_timestamps(tmp
 
 
 def test_in_memory_display_fallback_after_resume_shows_stored_text(tmp_path, monkeypatch):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_store(tmp_path)
     _stored(db, _STALE_ROWS)
     try:
         session = _resume_session(db, "restore", monkeypatch)
@@ -246,21 +255,21 @@ def test_in_memory_display_fallback_after_resume_shows_stored_text(tmp_path, mon
         shown = server._history_to_messages(server._live_visible_history({"session_key": "s1"}, None,
                                                                          session["history"][:4]))
         assert CONFIRMATION in json.dumps(shown) and SENTINEL not in json.dumps(shown)
-        assert not any("timestamp" in m for m in session["history"][:4])
+        assert _users(session["history"])[:2] == ["start", CONFIRMATION]
     finally:
         db.close()
 
 
 def test_editing_a_later_turn_after_resume_archives_only_the_cut_rows(tmp_path, monkeypatch):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_store(tmp_path)
     _stored(db, _STALE_ROWS + [("user", "target later turn", 1004), ("assistant", "target reply", 1005)])
     try:
         session = _resume_session(db, "restore", monkeypatch)
-        before = db.get_messages("s1", include_inactive=True)
+        before = transcript_rows(db, "s1", _ALL_ROWS)
         err, _rebind = server._truncate_history_for_submit(
             "req", "live", session, {"truncate_before_row_id": before[4]["id"], "confirm_truncate": True}, None)
         assert err is None, err
-        after = db.get_messages("s1", include_inactive=True)
+        after = transcript_rows(db, "s1", _ALL_ROWS)
         snap = lambda rows: [(m["id"], m["content"], m["active"]) for m in rows]  # noqa: E731
         # Rows 1-4 untouched (same ids, text, active); only the cut turn is archived; nothing new written.
         assert snap(after[:4]) == snap(before[:4])
@@ -274,12 +283,12 @@ def test_editing_a_later_turn_after_resume_archives_only_the_cut_rows(tmp_path, 
 
 def _persist_unanswered(tmp_path, age):
     """The backend stopped after saving the confirmation, before any assistant reply (#59607's shape)."""
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="tui")
+    db = open_store(tmp_path)
+    seed_session(db, "s1", "tui")
     now = time.time()
-    db.append_message("s1", "user", "please shut the host down", timestamp=now - 7200)
-    db.append_message("s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
-    db.append_message("s1", "user", CONFIRMATION, timestamp=now - age)
+    say(db, "s1", "user", "please shut the host down", timestamp=now - 7200)
+    say(db, "s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
+    say(db, "s1", "user", CONFIRMATION, timestamp=now - age)
     return db
 
 
@@ -320,14 +329,14 @@ def test_stale_unanswered_prefix_is_replaced_even_when_the_new_prompt_is_a_confi
 
 
 def test_two_stale_stored_confirmations_merged_by_the_loader_both_expire(tmp_path, monkeypatch):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="tui")
+    db = open_store(tmp_path)
+    seed_session(db, "s1", "tui")
     now = time.time()
-    db.append_message("s1", "user", "hello", timestamp=now - 7200)
-    db.append_message("s1", "assistant", "hi", timestamp=now - 7199)
-    db.append_message("s1", "user", CONFIRMATION, timestamp=now - 3600)
-    db.append_message("s1", "user", "confirm reboot", timestamp=now - 1800)
-    db.append_message("s1", "assistant", "ack", timestamp=now - 1)
+    say(db, "s1", "user", "hello", timestamp=now - 7200)
+    say(db, "s1", "assistant", "hi", timestamp=now - 7199)
+    say(db, "s1", "user", CONFIRMATION, timestamp=now - 3600)
+    say(db, "s1", "user", "confirm reboot", timestamp=now - 1800)
+    say(db, "s1", "assistant", "ack", timestamp=now - 1)
     try:
         wire = _first_request_wire(_resume_session(db, "restore", monkeypatch), monkeypatch)
         assert SENTINEL in wire and CONFIRMATION not in wire and "confirm reboot" not in wire
@@ -388,25 +397,30 @@ def test_fresh_codex_thread_seed_ages_resumed_confirmation(tmp_path, monkeypatch
 # --- t_e92b8f61 (C): the per-turn lookup reads only the rows it names, in one bounded query ---
 
 def test_replay_lookup_reads_only_the_named_rows_in_one_query(tmp_path, monkeypatch):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="tui")
+    db = open_store(tmp_path)
+    seed_session(db, "s1", "tui")
     now = time.time()
-    db.append_message("s1", "user", "please shut the host down", timestamp=now - 7200)
-    db.append_message("s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
-    db.append_message("s1", "user", "old notice", timestamp=now - 3601)
-    db.append_message("s1", "user", CONFIRMATION, timestamp=now - 3600)  # a cold resume merges the two user rows
-    db.append_message("s1", "assistant", "Acknowledged.", timestamp=now - 3599)
-    db.append_messages_batch("s1", [{"role": "user" if i % 2 == 0 else "assistant", "content": f"filler {i}",
+    say(db, "s1", "user", "please shut the host down", timestamp=now - 7200)
+    say(db, "s1", "assistant", "Reply with the confirmation phrase to proceed.", timestamp=now - 7199)
+    say(db, "s1", "user", "old notice", timestamp=now - 3601)
+    say(db, "s1", "user", CONFIRMATION, timestamp=now - 3600)  # a cold resume merges the two user rows
+    say(db, "s1", "assistant", "Acknowledged.", timestamp=now - 3599)
+    seed_messages(db, "s1", *[{"role": "user" if i % 2 == 0 else "assistant", "content": f"filler {i}",
                                      "timestamp": now - 3000 + i} for i in range(400)])
     try:
         session = _resume_session(db, "restore", monkeypatch)
         (merged,) = [m for m in session["history"] if CONFIRMATION in str(m.get("content"))]
         named = [merged["_row_id"], *merged["_absorbed_row_ids"]]
         reads = []
-        real_read_all = db._read_all
-        monkeypatch.setattr(db, "_read_all", lambda sql, params=(): reads.append((sql, list(params)))
-                            or real_read_all(sql, params))
-        monkeypatch.setattr(db, "get_messages", lambda *a, **k: pytest.fail("full-session read on the turn path"))
+        holder = type(raw_holder(db))
+        real_read_all = holder._read_all
+
+        def read_all(self, sql, params=()):
+            if "FROM messages" in sql:
+                reads.append((sql, list(params)))
+            return real_read_all(self, sql, params)
+
+        monkeypatch.setattr(holder, "_read_all", read_all)
         stamps = server._replay_row_timestamps(session, session["history"])
         assert list(stamps) == [merged["_row_id"]] and 3599 < now - stamps[merged["_row_id"]] < 3700
         assert len(reads) == 1
@@ -417,14 +431,16 @@ def test_replay_lookup_reads_only_the_named_rows_in_one_query(tmp_path, monkeypa
 
 
 def test_get_messages_by_ids_matches_get_messages_and_binds_under_the_variable_limit(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("s1", source="tui")
+    db = open_store(tmp_path)
+    seed_session(db, "s1", "tui")
     try:
-        db.append_messages_batch("s1", [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m {i}",
+        seed_messages(db, "s1", *[{"role": "user" if i % 2 == 0 else "assistant", "content": f"m {i}",
                                          "timestamp": 1000.0 + i} for i in range(1200)])
-        full = db.get_messages("s1")
+        full = transcript_rows(db, "s1")
         ids = [m["id"] for m in full][::-1] + [10 ** 9]  # unordered, plus an id that does not exist
-        assert db.get_messages_by_ids("s1", ids) == full
-        assert db.get_messages_by_ids("s2", ids) == []
+        named = db.fork.get_messages_by_ids("s1", ids)
+        assert [(m["id"], m["role"], m["content"], m["timestamp"]) for m in named] == [
+            (m["id"], m["role"], m["content"], m["timestamp"]) for m in full]
+        assert db.fork.get_messages_by_ids("s2", ids) == []
     finally:
         db.close()

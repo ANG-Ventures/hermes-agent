@@ -27,7 +27,7 @@ class TestOpenaiBackendInstructions:
         mock_cls = MagicMock(return_value=mock_client)
 
         with patch("tools.tts_tool._import_openai_client", return_value=mock_cls), \
-             patch("tools.tts_tool_openai._resolve_openai_audio_client_config",
+             patch("speech.synthesis.openai_compatible._resolve_openai_audio_client_config",
                    return_value=("test-key", None, False)):
             from tools.tts_tool import _generate_openai_tts
             kwargs = {}
@@ -42,6 +42,41 @@ class TestOpenaiBackendInstructions:
         """Empty string is treated as absent (not forwarded)."""
         create = self._run(tmp_path, monkeypatch, instructions="")
         assert "instructions" not in create.call_args[1]
+
+    def test_stock_config_keeps_the_forks_voice_and_sends_no_instructions(self, tmp_path, monkeypatch):
+        """Fork (R6): a stock install keeps alloy with no delivery instructions, where upstream ships marin and a
+        warm one. Configured instructions are sent, and a per-call instruction still wins."""
+        import copy
+
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        stock = copy.deepcopy(DEFAULT_CONFIG["tts"])
+
+        sent = self._run(tmp_path, monkeypatch, tts_config=stock).call_args[1]
+        assert sent["voice"] == "alloy" and "instructions" not in sent
+
+        stock["openai"]["instructions"] = "Speak warmly."
+        assert self._run(tmp_path, monkeypatch, tts_config=stock).call_args[1]["instructions"] == "Speak warmly."
+        override = self._run(tmp_path, monkeypatch, tts_config=stock, instructions="Whisper.").call_args[1]
+        assert override["instructions"] == "Whisper."
+
+    @pytest.mark.parametrize("openai_section", [
+        {"model": "tts-1"},
+        {"model": "tts-1-hd"},
+        {"base_url": "http://localhost:8880/v1"},
+    ])
+    def test_unset_voice_falls_back_to_one_every_openai_voice_set_has(self, tmp_path, monkeypatch, openai_section):
+        """marin exists only on gpt-*-tts at OpenAI (or the Nous gateway): tts-1/tts-1-hd and
+        compatible servers get alloy when the user never chose a voice; a chosen voice is kept."""
+        import copy
+
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+        stock = copy.deepcopy(DEFAULT_CONFIG["tts"])
+        stock["openai"].update(openai_section)
+
+        assert self._run(tmp_path, monkeypatch, tts_config=stock).call_args[1]["voice"] == "alloy"
+
+        stock["openai"]["voice"] = "nova"
+        assert self._run(tmp_path, monkeypatch, tts_config=stock).call_args[1]["voice"] == "nova"
 
 # ---------------------------------------------------------------------------
 # Tool-level plumbing (text_to_speech_tool -> _generate_openai_tts)
@@ -65,7 +100,7 @@ class TestToolLevelInstructions:
         mock_cls = MagicMock(return_value=mock_client)
 
         with patch("tools.tts_tool._import_openai_client", return_value=mock_cls), \
-             patch("tools.tts_tool_openai._resolve_openai_audio_client_config",
+             patch("speech.synthesis.openai_compatible._resolve_openai_audio_client_config",
                    return_value=("test-key", None, False)), \
              patch("tools.tts_tool._load_tts_config",
                    return_value={"provider": "openai"}):

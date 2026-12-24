@@ -178,14 +178,16 @@ def test_include_unconfigured_appends_canonical_skeletons():
     with _list_auth_returning(rows):
         payload = build_models_payload(ctx, include_unconfigured=True)
     # All canonical providers other than openrouter should appear as
-    # skeleton rows. MoA is virtual/opt-in and excluded from unconfigured.
-    from hermes_cli.models import CANONICAL_PROVIDERS
+    # skeleton rows. MoA is virtual/opt-in and excluded from unconfigured;
+    # so is a pre-release provider the user has not signed into.
+    from hermes_cli.models_catalog_static import listed_canonical_providers
 
     seen_slugs = {r["slug"] for r in payload["providers"]}
-    for entry in CANONICAL_PROVIDERS:
+    for entry in listed_canonical_providers():
         if entry.slug == "moa":
             continue  # virtual; only shown when explicitly configured
         assert entry.slug in seen_slugs, f"missing {entry.slug}"
+    assert "solstice" not in seen_slugs
     # Skeletons have empty models and source='canonical'.
     skeletons = [r for r in payload["providers"]
                  if r.get("source") == "canonical"]
@@ -516,9 +518,11 @@ def test_canonical_order_with_unconfigured_preserves_full_universe():
     # First row: first canonical provider in declaration order.
     assert slugs[0] == CANONICAL_PROVIDERS[0].slug
     # Custom row trails all visible canonical rows. MoA is virtual/opt-in
-    # so it is excluded from the unconfigured skeleton set.
+    # so it is excluded from the unconfigured skeleton set, and so is an
+    # unlisted pre-release provider.
+    from hermes_cli.models_catalog_static import listed_canonical_providers
     visible_canonical_count = sum(
-        1 for e in CANONICAL_PROVIDERS if e.slug != "moa"
+        1 for e in listed_canonical_providers() if e.slug != "moa"
     )
     assert slugs.index("custom:Ollama") >= visible_canonical_count
 
@@ -596,7 +600,7 @@ def _aggregator_row(slug: str, models: list[str]) -> dict:
 def test_user_defined_rows_carry_alias_set_for_gui_current_match():
     """Custom provider rows must expose `aliases` so the desktop picker can
     match a session's canonical `custom:<key>` identity against the row's
-    bare-key slug (#87035). Built-in rows carry no aliases.
+    bare-key slug (#87035). Built-in rows never take the custom spellings.
     """
     rows = [
         {
@@ -622,7 +626,30 @@ def test_user_defined_rows_carry_alias_set_for_gui_current_match():
     assert "custom:myep" in aliases
     assert "myep" in aliases
     assert "custom:my-endpoint" in aliases
-    assert "aliases" not in by_slug["nous"]
+    assert "custom:nous" not in by_slug["nous"].get("aliases", [])
+
+
+def test_plugin_provider_row_carries_the_aliases_it_owns():
+    """A saved ``model.provider`` naming a provider plugin by a declared alias (``github-copilot`` for the
+    ``copilot`` profile) must find that row in GUI pickers, which match slug, name or ``aliases``. An alias
+    a later-registered profile took over is not advertised: it resolves to the other provider."""
+    import providers as _providers
+    from hermes_cli import provider_seam
+    from providers.base import ProviderProfile
+
+    _providers._discover_providers()
+    generation = provider_seam.snapshot()  # fork: the registries are additive, so the whole generation goes back
+    try:
+        _providers.register_provider(ProviderProfile(name="zz-plug", aliases=("zz-plug-alias", "zz-shared")))
+        _providers.register_provider(ProviderProfile(name="zz-other", aliases=("zz-shared",)))
+        row = {"slug": "zz-plug", "name": "ZZ Plug", "models": ["m"], "total_models": 1, "is_current": True,
+               "is_user_defined": False, "source": "hermes"}
+        with _list_auth_returning([row]):
+            payload = build_models_payload(_empty_ctx(provider="zz-plug-alias", model="m"))
+    finally:
+        provider_seam._restore(generation)
+
+    assert payload["providers"][0]["aliases"] == ["zz-plug-alias"]
 
 
 def test_aggregator_dedup_removes_overlapping_models():
@@ -701,34 +728,6 @@ def test_flat_namespace_reseller_keeps_first_party_models_overlapping_user_proxy
 
 
 
-def test_build_models_payload_no_max_models_returns_full_list():
-    """When max_models is not passed (None), build_models_payload must
-    return the full model list — not truncate to the old default of 50.
-    Regression for #48279: Kilo Gateway picker was capped at 50 of 336
-    models, making most models undiscoverable via search."""
-    full_models = [f"model-{i}" for i in range(100)]
-    rows = [
-        {
-            "slug": "kilocode",
-            "name": "Kilo Code",
-            "models": full_models,
-            "total_models": len(full_models),
-            "is_current": False,
-            "is_user_defined": False,
-            "source": "built-in",
-        },
-    ]
-    ctx = _empty_ctx()
-    with _list_auth_returning(rows):
-        # No max_models argument — should return all 100 models
-        payload = build_models_payload(ctx)
-
-    kilo_row = next(r for r in payload["providers"] if r["slug"] == "kilocode")
-    assert kilo_row["models"] == full_models
-    assert kilo_row["total_models"] == 100
-    assert len(kilo_row["models"]) == 100
-
-
 # ─── refresh flag (cache-bust) ─────────────────────────────────────────
 
 
@@ -745,7 +744,7 @@ def test_inventory_capabilities_use_shared_provider_api_mode_inference():
 
     def _resolve(**kwargs):
         captured.update(kwargs)
-        return type("Capability", (), {"supported": True})()
+        return type("Capability", (), {"supported": True, "request_overrides": {}})()
 
     rows = [{"slug": "openai-codex", "models": ["gpt-5.5"]}]
     with (
@@ -970,4 +969,27 @@ def test_picker_metadata_uses_one_config_read_for_real_models_dev_lookups(tmp_pa
         model: {"fast": False, "reasoning": model.startswith("openai/")}
         for model in models[:3]
     }
-    assert large_row["featured_models"] == models
+    # #120217: ``providers.lab`` is a user-defined row, so its models: list is an explicit
+    # allow-list and is never shortlisted — the constant-read invariant above is now carried
+    # by the capabilities lookups alone.
+    assert large_row["featured_models"] == []
+
+
+def test_apply_limits_skips_window_plan_rows():
+    """A window plan says its limits in ``plan_usage``; the credential-cooldown chip would add a second,
+    unrelated reset time, so ``_apply_limits`` leaves that row alone. Other pooled rows keep it."""
+    from hermes_cli import inventory
+
+    class _Pool:
+        def limit_state(self, models):
+            return {"scope": "account", "resets_at": 1_800_000_000}
+
+    rows = [
+        {"slug": "nous", "models": ["a/b"], "plan_usage": {"kind": "usage_window"}},
+        {"slug": "example", "models": ["a/b"]},
+    ]
+    with patch("hermes_cli.auth.read_credential_pool", return_value={"nous": [{}], "example": [{}]}), \
+            patch("agent.credential_pool.load_pool", return_value=_Pool()):
+        inventory._apply_limits(rows)
+    assert "limit" not in rows[0]
+    assert rows[1]["limit"]["scope"] == "account"

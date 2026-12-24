@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import contextvars
 import logging
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -31,15 +32,42 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
-from hermes_cli import goals, loops
-from hermes_state import SessionDB
+from hermes_cli import loops
+from hermes_cli.goals import manager as goals
+from persistence_assembly import open_persistence, profile_scope
 
 FEATURE = "goal-loop-orphan-gc"
 DAY = 86400.0
 
 
-def _db(path) -> SessionDB:
-    return SessionDB(db_path=path)
+class _Store:
+    """One profile store as the goals module holds it (``state_meta``), plus the raw row access this file seeds
+    and checks with. ``path.parent`` is the profile home for ``state.db``; any other name gets its own home."""
+
+    def __init__(self, path):
+        home = path.parent if path.name == "state.db" else path.with_suffix("")
+        home.mkdir(parents=True, exist_ok=True)
+        self._p, self._file = open_persistence(profile_scope(home=home), eager=True), home / "state.db"
+        self.state_meta = self._p.state_meta
+        self.set_meta, self.get_meta_committed = self.state_meta.set, self.state_meta.get_committed
+        self.close = self._p.close
+
+    def _execute_write(self, fn):
+        with contextlib.closing(sqlite3.connect(self._file, timeout=5)) as conn, conn:
+            fn(conn)
+
+    def write_locked(self) -> bool:
+        with contextlib.closing(sqlite3.connect(self._file, timeout=0, isolation_level=None)) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                return True
+            conn.execute("ROLLBACK")
+            return False
+
+
+def _db(path) -> _Store:
+    return _Store(path)
 
 
 def _put_goal(db, sid, *, status="active", age_days=0.0, now=None):
@@ -67,9 +95,8 @@ def _loop(db, sid):
 
 def _session_row(db, sid, *, last_active):
     """A sessions row whose start, last message and effective_last_active all read *last_active*."""
-    db.create_session(session_id=sid, source="cli")
-
     def _txn(conn):
+        conn.execute("INSERT INTO sessions (id, source, started_at) VALUES (?, 'cli', ?)", (sid, last_active))
         conn.execute("UPDATE sessions SET started_at = ?, effective_last_active = ?, last_activity_at = ? "
                      "WHERE id = ?", (last_active, last_active, last_active, sid))
         conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', 'hi', ?)",
@@ -80,12 +107,10 @@ def _session_row(db, sid, *, last_active):
 
 @pytest.fixture
 def store_rig(tmp_path, monkeypatch):
-    """Real SessionStore over a real SessionDB; the goals/loops module store is the same file."""
+    """Real SessionStore over the profile's real store; the goals/loops module store is the same file."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    if store._db is not None:
-        store._db.close()
     db = _db(tmp_path / "state.db")
-    store._db = db
     monkeypatch.setattr(goals, "_get_session_db", lambda: db)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="4242", chat_type="dm", user_id="4242")
     yield store, db, source
@@ -104,7 +129,7 @@ def test_new_reset_retires_the_replaced_goal_and_loop(store_rig):
     assert b is not None and b.session_id != a.session_id
 
     # RED-proof (M1): delete the `self._retire_replaced_goal_and_loop(...)` call in
-    # gateway/session_recovery.py::_finish_route_transition (~line 414) -> both rows stay "active".
+    # gateway/session_recovery.py::_finish_route_transition -> both rows stay "active".
     g, lp = _goal(db, a.session_id), _loop(db, a.session_id)
     assert g.status == "superseded" and "superseded" in (g.paused_reason or "")
     assert lp.status == "superseded"
@@ -135,7 +160,7 @@ def test_reset_never_touches_a_non_active_goal(store_rig, status):
     a = store.get_or_create_session(source)
     _put_goal(db, a.session_id, status=status)
     store.reset_session(a.session_key)
-    # RED-proof (M6): in hermes_cli/goals.py::retire_goal (~line 883) drop
+    # RED-proof (M6): in hermes_cli/goals/manager.py::retire_goal drop
     # `or state.status != "active"` -> done/paused/cleared rows are re-stamped "superseded".
     assert _goal(db, a.session_id).status == status
 
@@ -147,7 +172,7 @@ def test_orphaned_ids_pure_contract():
     activity = {"old-unrouted": now - 8 * DAY, "fresh-unrouted": now - 1 * DAY, "old-routed": now - 30 * DAY,
                 "exactly-7d": now - 7 * DAY}
     # RED-proof (M2): drop `and (last or 0.0) <= cutoff` in
-    # hermes_cli/goals.py::orphaned_goal_and_loop_ids (~line 905) -> "fresh-unrouted" is returned.
+    # hermes_cli/goals/manager.py::orphaned_goal_and_loop_ids -> "fresh-unrouted" is returned.
     assert goals.orphaned_goal_and_loop_ids(now, {"old-routed"}, activity, gc_days=7) == ["exactly-7d", "old-unrouted"]
     assert goals.orphaned_goal_and_loop_ids(now, set(), activity, gc_days=0) == []
 
@@ -172,10 +197,10 @@ def test_reaper_retires_only_unrouted_and_idle(tmp_path):
         g = _goal(db, "old-unrouted")
         assert g.status == "orphaned" and "orphan-gc" in g.paused_reason
         assert time.strftime("%Y-%m-%d", time.localtime(now)) in g.paused_reason
-        # RED-proof (M21): in hermes_cli/goals.py::reap_orphaned_goals_and_loops (~line 1072) delete
+        # RED-proof (M21): in hermes_cli/goals/manager.py::reap_orphaned_goals_and_loops delete
         # `scanned[prefix] = written[1]` -> the loop's sibling fence sees our own goal write and keeps it.
         assert _loop(db, "old-unrouted").status == "orphaned"
-        # RED-proof (M3): in hermes_cli/goals.py::_goal_loop_session_activity (~line 943) replace
+        # RED-proof (M3): in hermes_cli/goals/manager.py::_goal_loop_session_activity replace
         # `activity[sid] = max(activity[sid], ...)` with `pass` -> "cli-recent" is reaped.
         assert _goal(db, "cli-recent").status == "active"
         assert _goal(db, "routed-idle").status == "active" and _loop(db, "routed-idle").status == "active"
@@ -195,22 +220,23 @@ def test_reaper_disabled_at_zero_days(tmp_path):
 
 
 class _HookAfterScanDB:
-    """Delegates to a real SessionDB and runs *hook* right after the reaper's candidate scan (its
+    """Delegates to a real ``state_meta`` and runs *hook* right after the reaper's candidate scan (its
     last read, the sessions recency query) and before any retiring write: a deterministic stand-in
     for another writer landing between scan and retire. No sleeps."""
 
     def __init__(self, db, hook):
-        self._db, self._hook, self.fired, self.writes = db, hook, 0, 0
+        self._meta, self._hook, self.fired, self.writes = db.state_meta, hook, 0, 0
+        self.state_meta = self
 
     def __getattr__(self, name):
-        return getattr(self._db, name)
+        return getattr(self._meta, name)
 
-    def _execute_write(self, *args, **kwargs):  # counts the reaper's retiring transactions
+    def transact(self, change):  # counts the reaper's retiring transactions
         self.writes += 1
-        return self._db._execute_write(*args, **kwargs)
+        return self._meta.transact(change)
 
-    def _read_all(self, *args, **kwargs):
-        rows = self._db._read_all(*args, **kwargs)
+    def sessions_last_active(self, session_ids):
+        rows = self._meta.sessions_last_active(session_ids)
         self._hook()
         self.fired += 1
         return rows
@@ -221,6 +247,11 @@ def _rewrite(db, key, cls, **fields):
     for name, value in fields.items():
         setattr(state, name, value)
     db.set_meta(key, state.to_json())
+
+
+def _heartbeat(db, sid, ts):
+    """What the API/tool/compaction heartbeat writes: the activity clock, no message."""
+    db._execute_write(lambda conn: conn.execute("UPDATE sessions SET last_activity_at = ? WHERE id = ?", (ts, sid)))
 
 
 def _message_now(db, sid):
@@ -234,7 +265,7 @@ _LIVE_AFTER_SCAN = {
     # Prism f0a17e9ea50d: a message lands; the goal JSON is unchanged.
     "message": lambda db, routes: _message_now(db, "s"),
     # Prism 3f5809a119d6 (txn side): the API/tool/compaction heartbeat, before any message persists.
-    "heartbeat": lambda db, routes: db.touch_session_activity("s", ts=time.time()),
+    "heartbeat": lambda db, routes: _heartbeat(db, "s", time.time()),
     # Prism 257ff1d18304: the goal itself runs a turn.
     "goal-turn": lambda db, routes: _rewrite(db, "goal:s", goals.GoalState, last_turn_at=time.time()),
     # Prism f0485ed61fa5: user edits that move NO clock (the scanned-row fence is what keeps these).
@@ -264,14 +295,14 @@ def test_reaper_keeps_a_session_that_turned_live_after_the_scan(tmp_path, monkey
                                                      is_routed=live_routes.__contains__)
 
         assert hooked.fired == 1  # the interleaving really ran between scan and retire
-        # RED-proof, all in hermes_cli/goals.py:
-        # (M13) message/heartbeat: in _retire_if_still_orphaned (~line 1007) delete the
+        # RED-proof, all in hermes_cli/goals/manager.py:
+        # (M13) message/heartbeat: in _retire_if_still_orphaned delete the
         #   `if srow is not None and float(srow[0] or 0.0) > cutoff: return None` session recheck.
         # (M10) goal-turn/goal-subgoal/goal-gate/goal-contract/loop-rearm: in _retire_if_still_orphaned
-        #   (~line 993) drop `or raw != scanned.get(prefix)` (the scanned-row fence on the retired row).
-        # (M19) goal-subgoal: in _retire_if_still_orphaned (~line 1000) delete the sibling fence
+        #   drop `or raw != scanned.get(prefix)` (the scanned-row fence on the retired row).
+        # (M19) goal-subgoal: in _retire_if_still_orphaned delete the sibling fence
         #   `if sibling != scanned[p]: return None` -> the loop is retired beside the edited goal.
-        # (M15) route: in reap_orphaned_goals_and_loops (~line 1062) delete the pre-write
+        # (M15) route: in reap_orphaned_goals_and_loops delete the pre-write
         #   `if live_routed(sid): continue` -> the row is retired, then given back (visible flip).
         assert counts["orphaned"] == 0 and counts["loops"] == 0
         assert _goal(db, "s").status == "active" and _loop(db, "s").status == "active"
@@ -294,7 +325,7 @@ def test_sibling_loop_resumed_after_the_scan_keeps_the_goal(tmp_path, monkeypatc
         hooked = _HookAfterScanDB(db, lambda: loops.LoopManager("s").resume())
         counts = goals.reap_orphaned_goals_and_loops(set(), gc_days=7, db=hooked)
         assert hooked.fired == 1
-        # RED-proof (M20): in hermes_cli/goals.py::_retire_if_still_orphaned (~line 1004) delete
+        # RED-proof (M20): in hermes_cli/goals/manager.py::_retire_if_still_orphaned delete
         # `if last is not None and last > cutoff: return None` (the unscanned-sibling clock check).
         assert counts["orphaned"] == 0
         assert _goal(db, "s").status == "active" and _loop(db, "s").status == "active"
@@ -303,15 +334,15 @@ def test_sibling_loop_resumed_after_the_scan_keeps_the_goal(tmp_path, monkeypatc
 
 
 def test_routing_is_never_read_while_the_db_write_lock_is_held(tmp_path):
-    """Prism 0d90dba2499b: the gateway's routing lookup can load routing from this same SessionDB,
-    whose write lock is a non-reentrant ``threading.Lock``. It must run outside ``_execute_write``."""
+    """Prism 0d90dba2499b: the gateway's routing lookup can load routing from this same store,
+    whose write lock is not reentrant. It must run outside the retiring ``transact``."""
     db = _db(tmp_path / "state.db")
     now = time.time()
     held, calls = [], []
 
     def _is_routed(sid):
         calls.append(sid)
-        if db._lock.locked():  # single-threaded test: only the reaper's own write could hold it
+        if db.write_locked():  # single-threaded test: only the reaper's own write could hold it
             held.append(sid)
         return False
 
@@ -320,7 +351,7 @@ def test_routing_is_never_read_while_the_db_write_lock_is_held(tmp_path):
         _put_loop(db, "s", age_days=9, now=now)
         counts = goals.reap_orphaned_goals_and_loops(set(), gc_days=7, db=db, is_routed=_is_routed)
         assert counts == {"scanned": 1, "orphaned": 1, "loops": 1} and calls
-        # RED-proof (M18): in hermes_cli/goals.py::reap_orphaned_goals_and_loops (~line 1064) wrap
+        # RED-proof (M18): in hermes_cli/goals/manager.py::reap_orphaned_goals_and_loops wrap
         # `retire` so it calls live_routed(sid) (routing read back inside the write txn, the round-2 shape).
         assert held == []
     finally:
@@ -339,8 +370,8 @@ def test_route_landing_during_the_write_gives_the_row_back(tmp_path):
         before_goal, before_loop = db.get_meta_committed("goal:s"), db.get_meta_committed("loop:s")
         counts = goals.reap_orphaned_goals_and_loops(set(), gc_days=7, db=db,
                                                      is_routed=lambda sid: next(answers, True))
-        # RED-proof (M17): in hermes_cli/goals.py::reap_orphaned_goals_and_loops (~line 1069) delete
-        # the post-commit `if live_routed(sid): db.compare_and_set_meta(...); continue` -> goal stays orphaned.
+        # RED-proof (M17): in hermes_cli/goals/manager.py::reap_orphaned_goals_and_loops delete
+        # the post-commit `if live_routed(sid): db.state_meta.replace(...); continue` -> goal stays orphaned.
         assert counts["orphaned"] == 0 and counts["loops"] == 0
         assert db.get_meta_committed("goal:s") == before_goal
         assert db.get_meta_committed("loop:s") == before_loop
@@ -371,8 +402,8 @@ def test_activity_heartbeat_protects_a_resumed_cli_session(tmp_path):
     try:
         _put_goal(db, "s", age_days=8, now=now)
         _session_row(db, "s", last_active=now - 8 * DAY)
-        db.touch_session_activity("s", ts=now)
-        # RED-proof (M14): in hermes_cli/goals.py::_orphan_gc_session_activity_sql (~line 918)
+        _heartbeat(db, "s", now)
+        # RED-proof (M14): in persistence/sqlite/housekeeping/state_meta.py::sessions_last_active
         # return the pre-fix expression (started_at / effective_last_active / messages, no
         # last_activity_at) -> the live goal is orphaned.
         assert goals.reap_orphaned_goals_and_loops(set(), gc_days=7, now=now, db=db)["orphaned"] == 0
@@ -392,7 +423,7 @@ def test_resumed_loop_is_not_reaped_before_its_first_tick(tmp_path, monkeypatch,
         assert loops.LoopManager("s").resume() is not None
         assert _loop(db, "s").status == "active"
         # RED-proof (M11): drop "next_due_at" from the loop clocks in
-        # hermes_cli/goals.py::_ORPHAN_GC_ROW_CLOCKS (~line 914) -> the resumed loop is re-orphaned.
+        # hermes_cli/goals/manager.py::_ORPHAN_GC_ROW_CLOCKS -> the resumed loop is re-orphaned.
         assert goals.reap_orphaned_goals_and_loops(set(), gc_days=7, db=db)["loops"] == 0
         assert _loop(db, "s").status == "active"
     finally:
@@ -409,8 +440,8 @@ def test_orphaned_goal_and_loop_round_trip_through_resume(tmp_path, monkeypatch)
         _put_loop(db, "s", age_days=9)
         assert goals.reap_orphaned_goals_and_loops(set(), gc_days=7, db=db)["orphaned"] == 1
 
-        # RED-proof (M9): in hermes_cli/goals.py::retire_goal (~line 888) replace the
-        # compare_and_set_meta write with a DELETE of the row -> resume() has nothing to restore.
+        # RED-proof (M9): in hermes_cli/goals/manager.py::retire_goal replace the
+        # state_meta.replace write with a DELETE of the row -> resume() has nothing to restore.
         mgr = goals.GoalManager("s")
         assert mgr.resume() is not None
         assert _goal(db, "s").status == "active" and _goal(db, "s").paused_reason is None
@@ -468,7 +499,7 @@ async def test_goal_routed_only_under_a_secondary_profile_is_kept(gw_rig, caplog
 
     assert _goal(dbs["sec"], "sec-routed").status == "active"
     # The secondary store IS scanned (else the line above would pass vacuously). RED-proof (M5): in
-    # gateway/run_goals.py::_goal_orphan_gc (~line 832) iterate `scopes[:1]` -> "sec-orphan" stays active.
+    # gateway/run_goals.py::_goal_orphan_gc iterate `scopes[:1]` -> "sec-orphan" stays active.
     assert _goal(dbs["sec"], "sec-orphan").status == "orphaned"
     assert _goal(dbs[None], "root-orphan").status == "orphaned"
     assert totals == {"scanned": 3, "orphaned": 2, "loops": 0}
@@ -482,7 +513,7 @@ async def test_config_zero_disables_the_gateway_pass(gw_rig):
     runner.config = {"goals": {"orphan_gc_days": 0}}
     _put_goal(dbs[None], "root-orphan", age_days=100)
     await runner._goal_orphan_gc([(None, None)], scope_cm)
-    # RED-proof (M7): in gateway/run_goals.py::_goal_orphan_gc (~line 836) default a 0 to 7 days.
+    # RED-proof (M7): in gateway/run_goals.py::_goal_orphan_gc default a 0 to 7 days.
     assert _goal(dbs[None], "root-orphan").status == "active"
 
 
@@ -500,7 +531,7 @@ async def test_each_profile_reads_its_own_orphan_gc_days(gw_rig, monkeypatch):
     _put_goal(dbs["sec"], "sec-orphan", age_days=10)
 
     await runner._goal_orphan_gc([(None, None), ("sec", "/profiles/sec")], scope_cm)
-    # RED-proof (M12): in gateway/run_goals.py::_goal_orphan_gc (~line 835) hoist the
+    # RED-proof (M12): in gateway/run_goals.py::_goal_orphan_gc hoist the
     # `gc_days = self._goal_int_setting(...)` read above the scope loop -> root's 0 disables sec too.
     assert _goal(dbs[None], "root-orphan").status == "active"
     assert _goal(dbs["sec"], "sec-orphan").status == "orphaned"
@@ -521,7 +552,7 @@ async def test_gateway_revalidates_routing_against_the_live_store(gw_rig):
     _put_goal(dbs[None], "gone", age_days=20)
 
     await runner._goal_orphan_gc([(None, None)], scope_cm)
-    # RED-proof (M16): in gateway/run_goals.py::_goal_orphan_gc (~line 848) drop
+    # RED-proof (M16): in gateway/run_goals.py::_goal_orphan_gc drop
     # `is_routed=_is_routed_now` from the reap call -> the resumed conversation's goal is orphaned.
     assert _goal(dbs[None], "resumed").status == "active"
     assert _goal(dbs[None], "gone").status == "orphaned"
@@ -535,7 +566,7 @@ def test_gc_runs_at_most_once_per_hour(monkeypatch):
     monkeypatch.setattr(rg.time, "monotonic", lambda: clock[0])
     assert runner._goal_orphan_gc_due() is True
     # RED-proof (M8): delete the `if last is not None and now - last < ...: return False` throttle in
-    # gateway/run_goals.py::_goal_orphan_gc_due (~line 813) -> due on every 15 s tick.
+    # gateway/run_goals.py::_goal_orphan_gc_due -> due on every 15 s tick.
     clock[0] += 3599
     assert runner._goal_orphan_gc_due() is False
     clock[0] += 2
@@ -546,7 +577,7 @@ def test_gc_runs_at_most_once_per_hour(monkeypatch):
 async def test_idle_wake_watcher_runs_the_gc(gw_rig, monkeypatch):
     """The reaper rides the existing watcher. RED-proof (M4): delete the
     `if self._goal_orphan_gc_due(): await self._goal_orphan_gc(scopes, _scope)` lines in
-    gateway/run_goals.py::_goal_idle_wake_watcher (~line 800) -> the goal stays active."""
+    gateway/run_goals.py::_goal_idle_wake_watcher -> the goal stays active."""
     import gateway.run_goals as rg
 
     runner, dbs, _scope_cm = gw_rig

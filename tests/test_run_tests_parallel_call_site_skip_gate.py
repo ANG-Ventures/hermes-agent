@@ -160,7 +160,7 @@ _PTB = "tests/plugins/test_telegram_polling_progress_ptb.py"
 def test_generate_slices_leaves_ptb_files_to_their_lane() -> None:
     keep = "tests/test_run_tests_parallel_noop_guard.py"
     matrix, err = _matrix("--generate-slices", "2", "--files", f"{_PTB}:{keep}")
-    sliced = {f for s in matrix["slice"] for f in s["files"].split(":") if f}
+    sliced = {f for s in matrix["slice"] for f in _runner()._split_pathspec(s["files"])}
     assert sliced == {keep}
     assert _PTB in err
 
@@ -170,7 +170,7 @@ def test_ptb_only_impact_set_slices_the_full_suite_at_the_full_slice_count() -> 
     # fallback slices the whole suite, so it must use the full count instead.
     matrix, _err = _matrix("--generate-slices", "1", "--full-slices", "3", "--files", _PTB)
     assert len(matrix["slice"]) == 3
-    sliced = [f for s in matrix["slice"] for f in s["files"].split(":") if f]
+    sliced = [f for s in matrix["slice"] for f in _runner()._split_pathspec(s["files"])]
     assert len(sliced) > 100
     assert not any(f.endswith("_ptb.py") for f in sliced)
 
@@ -191,7 +191,7 @@ def test_scoped_plugin_matrix_leaves_ptb_files_to_their_lane(tmp_path):
     (tmp_path / "tests" / "test_dep.py").write_text(ref)
     matrix = mod._scoped_plugin_matrix("plugin:foo", tmp_path)
     assert matrix is not None
-    sliced = {f for s in matrix["slice"] for f in s["files"].split(":") if f}
+    sliced = {f for s in matrix["slice"] for f in _runner()._split_pathspec(s["files"])}
     assert {"tests/plugins/foo/test_a.py", "tests/test_dep.py"} <= sliced
     assert not [f for f in sliced if f.endswith("_ptb.py")], sliced
 

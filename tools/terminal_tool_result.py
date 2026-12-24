@@ -13,6 +13,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
+from terminal_backends.credential_files import to_agent_visible_cache_path
+from tools.user_device.routes import current_machine_shell
+
 logger = logging.getLogger("tools.terminal_tool")
 
 
@@ -67,9 +70,9 @@ def _interpret_signal_exit(exit_code: int) -> str | None:
 
 # Informational non-zero exit codes per base command.
 _EXIT_CODE_SEMANTICS: dict[str, dict[int, str]] = {
-    **dict.fromkeys(("grep", "egrep", "fgrep", "rg", "ag", "ack"), {1: "No matches found (not an error)"}),
-    **dict.fromkeys(("diff", "colordiff"), {1: "Files differ (expected, not an error)"}),
-    **dict.fromkeys(("test", "["), {1: "Condition evaluated to false (expected, not an error)"}),
+    **{key: {1: "No matches found (not an error)"} for key in ("grep", "egrep", "fgrep", "rg", "ag", "ack")},
+    **{key: {1: "Files differ (expected, not an error)"} for key in ("diff", "colordiff")},
+    **{key: {1: "Condition evaluated to false (expected, not an error)"} for key in ("test", "[")},
     "find": {1: "Some directories were inaccessible (partial results may still be valid)"},
     "curl": {6: "Could not resolve host", 7: "Failed to connect to host",
              22: "HTTP response code indicated error (e.g. 404, 500)", 28: "Operation timed out"},
@@ -87,6 +90,22 @@ _ENV_RECREATED_NOTE = (
     "outside persisted paths from earlier commands may be lost — verify state "
     "before relying on prior work."
 )
+
+
+def _cwd_fallback_note(fallback: Any, ran: str = "command") -> str | None:
+    """Model-facing notice that the working directory was gone and the command (or whatever *ran*
+    names: ``execute_code`` passes ``script``) ran elsewhere."""
+    if not isinstance(fallback, dict) or not fallback.get("used"):
+        return None
+    # A script is told what moves the next script on every surface: its kernel keeps an
+    # os.chdir(), while a terminal `cd` does not reach scripts in every kind of session.
+    remedy = ("use absolute paths, or `os.chdir()` to the intended directory in the script" if ran == "script"
+              else "`cd` to the intended directory explicitly")
+    return (
+        f"Working directory {fallback.get('requested')} no longer exists or is not accessible; "
+        f"this {ran} ran in {fallback['used']} instead, so relative paths resolved there. "
+        f"Check where you are before anything destructive and {remedy}."
+    )
 
 
 def _interpret_exit_code(command: str, exit_code: int) -> str | None:
@@ -113,20 +132,22 @@ def _interpret_exit_code(command: str, exit_code: int) -> str | None:
     return _EXIT_CODE_SEMANTICS.get(base_cmd, {}).get(exit_code)
 
 
-def _sudo_annotations(command: str, output: str, env_type: str) -> tuple[str, bool, bool]:
-    """Sudo failure handling -> (output, auth_failed, cache_cleared)."""
+def _sudo_annotations(command: str, output: str, env_type: str, raw_signals: list[str] | tuple[str, ...] = ()) -> tuple[str, bool, bool]:
+    """Sudo failure handling -> (output, auth_failed, cache_cleared). *raw_signals* are sudo's messages
+    the capture saw before masking (``SUDO_DIAGNOSTICS``): the masked *output* may no longer read as them."""
     import tools.terminal_tool as tt
-    from tools.terminal_tool_sudo import (
-        _handle_sudo_failure, _in_delegated_child_context, _invalidate_cached_sudo_on_auth_failure,
+    from terminal_backends.sudo import (
+        _handle_sudo_failure, _invalidate_cached_sudo_on_auth_failure, _no_sudo_user,
         _sudo_wrong_password_failure,
     )
     from utils import env_var_enabled
-    output = _handle_sudo_failure(output, env_type)
-    auth_failed = _sudo_wrong_password_failure(output)
-    cache_cleared = _invalidate_cached_sudo_on_auth_failure(command, output)
+    evidence = "\n".join([output, *raw_signals])
+    output = _handle_sudo_failure(output, env_type, evidence)
+    auth_failed = _sudo_wrong_password_failure(evidence)
+    cache_cleared = _invalidate_cached_sudo_on_auth_failure(command, evidence)
     can_reprompt = cache_cleared and (
         tt._get_sudo_password_callback() is not None or env_var_enabled("HERMES_INTERACTIVE")
-    ) and not _in_delegated_child_context()
+    ) and not _no_sudo_user()
     if can_reprompt:
         output += ("\n\n⚠️ Sudo authentication failed — cached password "
                    "cleared. You will be prompted again on the next sudo command.")
@@ -138,7 +159,7 @@ def _apply_output_transform_hook(command, output, returncode, task_id, env_type)
     Replacements are still subject to the output limit applied afterwards."""
     with _quiet("transform_terminal_output hook"):
         from hermes_cli.lifecycle import invoke_hook
-        from tools.approval_context import _approval_tool_call_id
+        from approval.context import _approval_tool_call_id
         # Concurrent terminal calls in one turn must gate per call, not collapse into one;
         # an empty id is treated as "no identity" by the hook gate.
         results = invoke_hook("transform_terminal_output", command=command, output=output,
@@ -149,8 +170,8 @@ def _apply_output_transform_hook(command, output, returncode, task_id, env_type)
 
 
 def _truncate_head_tail(output: str) -> str:
-    from tools.tool_output_limits import get_max_bytes
-    from tools.tool_output_truncate import truncate_head_tail
+    from tools.results import get_max_bytes
+    from tools.results import truncate_head_tail
     return truncate_head_tail(output, get_max_bytes())
 
 
@@ -171,7 +192,7 @@ def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Opti
     return None
 
 
-def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
+def _redact_spill_file(path, total_chars, command, env=None) -> list[tuple[str, Any]]:
     """Spill handle so the model can read the omitted middle instead of
     re-running. The collector wrote it raw; redact it with the same pass so no
     secret persists unmasked on disk. On failure drop the handle (and file)."""
@@ -179,8 +200,8 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
         return []
     try:
         from agent.redact import redact_terminal_output
-        from tools.ansi_strip import strip_ansi
-        from tools.spill_safety import write_text_exclusive
+        from utils.text import strip_ansi
+        from utils.spill_safety import write_text_exclusive
         raw_spill = Path(path).read_text(encoding="utf-8-sig", errors="replace")
         # lstat-checked unlink + exclusive create: the redacted copy can't
         # be diverted through a symlink planted since the collector's write.
@@ -193,17 +214,28 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
         with _quiet("spill unlink"):
             Path(path).unlink()
         return []
+    if not to_agent_visible_cache_path(path, host_spill=True):
+        return [("output_total_chars", total_chars), ("truncation_note",
+                "Output exceeded the capture window (head+tail shown). Full output unavailable in this sandbox.")]
+    from tools.results import agent_readable_spill_path  # health: allow PLC0415 -- tools.results loads the model metadata stack
+    path = agent_readable_spill_path(str(path), env, host_spill=True)
+    if path is None:
+        note = (f"Output exceeded the capture window (head+tail shown of {total_chars:,} chars). The full output is "
+                "not readable from this host. To page it, re-run as `f=$(mktemp); (<command>) > \"$f\" 2>&1; echo \"$f\"` "
+                "and use read_file on the path it prints.")
+        return [("output_total_chars", total_chars), ("truncation_note", note)]
     note = ("Output exceeded the capture window (head+tail shown). "
             f"Full output ({total_chars:,} chars) saved to {path} — search it with "
             "search_files or page it with read_file instead of re-running the command.")
     return [("output_total_chars", total_chars), ("full_output_path", path), ("truncation_note", note)]
 
 
-def _verification_evidence(command, cwd, session_id, returncode, output) -> Optional[dict]:
+def _verification_evidence(command, cwd, session_id, returncode, output, pipeline_status=None) -> Optional[dict]:
     with _quiet("verification evidence recording"):
         from agent.verification_evidence import record_terminal_result
         evidence = record_terminal_result(command=command, cwd=cwd, session_id=session_id,
-                                          exit_code=returncode, output=output)
+                                          exit_code=returncode, output=output,
+                                          pipeline_status=pipeline_status)
         if evidence:
             return {k: evidence.get(k) for k in ("status", "kind", "scope", "canonical_command")}
     return None
@@ -224,10 +256,14 @@ def finalize_foreground_result(
     # for every later command). Prefer the result's own cwd; env.cwd is shared
     # mutable compat state kept as fallback for third-party providers.
     observed_cwd = None
-    if (result or {}).get("cwd_observed"):
+    if (result or {}).get("cwd_observed") and (result or {}).get("cwd_accepted", True):
         observed_cwd = (result or {}).get("cwd") or getattr(env, "cwd", None)
     if not workdir and observed_cwd:
-        record_session_cwd(session_key, observed_cwd)
+        shell = current_machine_shell.get()
+        if shell and shell.env_task == task_id:
+            shell.record_cwd(session_key, observed_cwd)
+        else:
+            record_session_cwd(session_key, observed_cwd)
     # The shell's GIT_* state persists past a per-command workdir, so it is recorded either way; a
     # command that emitted no marker carries no ``git_env`` and the previous record stands. It is keyed by
     # the ENVIRONMENT (shared by sessions) and ordered by the shell's command counter (t_20695198). A forged or
@@ -239,14 +275,14 @@ def finalize_foreground_result(
 
     output = result.get("output", "")
     returncode = result.get("returncode", 0)
-    output, sudo_auth_failed, sudo_cache_cleared = _sudo_annotations(command, output, env_type)
+    output, sudo_auth_failed, sudo_cache_cleared = _sudo_annotations(command, output, env_type, result.get("raw_signals", ()))
     output = _apply_output_transform_hook(command, output, returncode, effective_task_id, env_type)
     output = _truncate_head_tail(output)
     # Strip ANSI so the model never copies escapes into file writes, then
     # redact secrets; redact_terminal_output is command-aware (env-dump
     # commands get the KEY=value pass, source/config dumps skip it).
     from agent.redact import redact_terminal_output
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
     output = strip_ansi(output)
     # For source/config dumps (MAX_TOKENS=100, "apiKey": "x" fixtures, postgresql:// f-string templates) the
     # ENV/JSON/template passes are skipped to avoid false positives (code_file=True). But for env-dump
@@ -275,10 +311,11 @@ def finalize_foreground_result(
     optional_fields: list[tuple[str, Any]] = [
         ("cwd", changed_cwd),
         ("environment_recreated", _ENV_RECREATED_NOTE if result.get("environment_recreated") else None),
-        *_redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), command),
+        ("cwd_fallback", _cwd_fallback_note(result.get("cwd_fallback"))),
+        *_redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), command, env),
         ("verification_evidence", _verification_evidence(
             command, command_cwd, session_id or task_id or effective_task_id or "default",
-            returncode, output)),
+            returncode, output, result.get("pipeline_status"))),
         ("approval", approval_note or None),
         ("exit_code_meaning", exit_note or None),
         ("hint", failure_hint or None),

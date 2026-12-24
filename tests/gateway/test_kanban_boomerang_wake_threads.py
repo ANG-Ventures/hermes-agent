@@ -16,7 +16,7 @@ from tests.tools.test_delegate_pool_placement import _Agent
 
 def test_wake_children_held_by_the_studio_pause_leave_the_gateways_threads_free(env, monkeypatch):
     from tools import delegate_pool_placement as dpp
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     waits, tell_wait = [], dpp._tell_wait
     monkeypatch.setattr(dpp, "PAUSE_POLL_S", 0.01)
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)

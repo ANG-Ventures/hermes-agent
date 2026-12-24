@@ -119,6 +119,7 @@ def test_cache_failure_falls_back_to_direct_parse(home, monkeypatch):
     def broken(_st):
         raise RuntimeError("signature exploded")
 
+    monkeypatch.setattr(pb, "_build_skills_manifest", lambda _dir: {})  # it reads the same signature
     monkeypatch.setattr(pb, "file_signature", broken)
     assert _build(h) == expected
     assert not getattr(pb, "_SKILL_PARSE_CACHE", None), "a failed signature must not store an entry"
@@ -146,3 +147,14 @@ def test_symlink_dotdot_home_does_not_alias_another_profile(tmp_path, monkeypatc
     finally:
         pb.clear_skills_system_prompt_cache(clear_snapshot=True)
         _drop_parse_cache()
+
+
+def test_a_wider_index_limit_is_not_served_the_narrow_clip(home):
+    """The cached description is width-independent: raising skills.index_desc_limit shows the whole text."""
+    h, shared = home
+    text = "Use when " + "a wide description must survive the cache " * 4 + "end"
+    _skill(shared, "ops/ext-one", "ext-one", text)
+    assert text not in _build(h)
+    cfg = h / "config.yaml"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "  index_desc_limit: 400\n", encoding="utf-8")
+    assert text in _build(h)

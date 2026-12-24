@@ -18,6 +18,7 @@ from tools import browser_tool_cloud as _cloud
 from tools import browser_tool_install as _install
 from tools import browser_tool_lightpanda_fallback as _lp
 from tools import browser_tool_session as _session
+from hermes_cli.process_identity import own_process_groups, release_process_group_once_empty
 
 _RP = "browser.use_real_profile is on, but "
 
@@ -25,28 +26,57 @@ _RP = "browser.use_real_profile is on, but "
 def _terminate_real_profile_chrome() -> None:
     """Terminate real-browser processes launched for real-profile sessions (idempotent, atexit-safe);
     agent-browser only ATTACHED to them, so its own session cleanup never kills them."""
-    from tools.browser_lightpanda import _terminate
+    from browser.lightpanda import _terminate
     _bt = _origin()
     while _bt._real_profile_chrome_procs:
-        _terminate(_bt._real_profile_chrome_procs.pop(), what="real-profile chrome")
+        chrome_proc = _bt._real_profile_chrome_procs.pop()
+        _terminate(chrome_proc, what="real-profile chrome")
+        release_process_group_once_empty(chrome_proc.pid, proc=chrome_proc)
 
 
 def _cdp_http_ready(http_cdp: str) -> bool:
     """True when an ``http://host:port`` CDP discovery root answers."""
-    from tools.browser_lightpanda import _cdp_ready
+    from browser.lightpanda import _cdp_ready
     return _cdp_ready(http_cdp, timeout=1.0)
 
 
-def _real_profile_daemon_env() -> dict:
+def _real_profile_daemon_env() -> tuple:
     """Reaper-visible socket dir + ``owner_pid`` claim like every other lane (agent-browser's
     default dir is invisible to the reaper — #100855). The daemon-side idle timeout is dropped:
     Chrome is launched by Hermes, not the daemon, so a self-exiting daemon would leave Chrome
-    holding the copy dir under the next snapshot overlay."""
+    holding the copy dir under the next snapshot overlay. Returns ``(env, socket_dir)``."""
     _bt = _origin()
     socket_dir = _session._prepare_session_socket_dir(_bt._REAL_PROFILE_SESSION)
     env = _session._agent_browser_command_env(socket_dir)
     env.pop("AGENT_BROWSER_IDLE_TIMEOUT_MS", None)
-    return env
+    return env, socket_dir
+
+
+def _capture_agent_browser_cli(argv: list, timeout: float, tag: str) -> subprocess.CompletedProcess:
+    """Run an agent-browser CLI argv once, capturing output through temp files (not pipes).
+
+    The CLI forks a resident daemon that inherits its stdio and outlives the CLI, so with
+    pipe capture the CLI can exit while its output never reaches EOF: POSIX burns the whole
+    timeout draining pipes on every call, and Windows' ``TimeoutExpired`` cleanup re-drains
+    with no timeout, blocking past the outer tool deadline (#96731). Same pattern as
+    ``_popen_agent_browser``: wait for the CLI alone — a grandchild holding the inherited
+    file handles is harmless. Raises ``TimeoutExpired`` after killing the CLI."""
+    env, socket_dir = _real_profile_daemon_env()
+    stdout_path = os.path.join(socket_dir, f"_stdout_{tag}")
+    stderr_path = os.path.join(socket_dir, f"_stderr_{tag}")
+    proc = _session._popen_agent_browser(argv, env, socket_dir, tag)
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        proc.wait()
+    stdout, stderr = _session._read_command_output_files(stdout_path, stderr_path)
+    _session._unlink_command_output_files(stdout_path, stderr_path)
+    if timed_out:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    return subprocess.CompletedProcess(argv, proc.returncode, stdout=stdout, stderr=stderr)
 
 
 def _agent_browser_session_cmd(session_name: str, *cmd: str, log_label: str) -> Optional[subprocess.CompletedProcess]:
@@ -57,9 +87,10 @@ def _agent_browser_session_cmd(session_name: str, *cmd: str, log_label: str) -> 
     except FileNotFoundError:
         return None
     try:
-        return subprocess.run([*_session._agent_browser_argv(browser_cmd), "--session", session_name, *cmd],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
-                              env=_real_profile_daemon_env(), stdin=subprocess.DEVNULL)
+        return _capture_agent_browser_cli(
+            [*_session._agent_browser_argv(browser_cmd), "--session", session_name, *cmd],
+            timeout=15, tag=f"rp-{log_label.replace(' ', '-')}",
+        )
     except (subprocess.SubprocessError, OSError) as e:
         _bt.logger.debug("real-profile %s failed: %s", log_label, e)
         return None
@@ -111,6 +142,8 @@ def _cdp_on_data_dir(http_cdp: str, data_dir: str) -> bool:
 
 def _agent_browser_close_session(session_name: str) -> None:
     """Best-effort close of an agent-browser session (stale/wrong-dir cleanup)."""
+    if _session._host_daemon_absent(session_name):
+        return
     _agent_browser_session_cmd(session_name, "close", log_label="session close")
 
 
@@ -172,9 +205,11 @@ def _launch_real_profile_chrome(real_binary: str, copy_dir: str) -> Tuple[Option
         chrome_argv.append("--headless=new")
     try:
         chrome_proc = subprocess.Popen(chrome_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       # detached-spawn: ok — owned via own_process_groups right below
                                        stdin=subprocess.DEVNULL, start_new_session=True, env=browser_env)
     except (subprocess.SubprocessError, OSError) as e:
         return None, f"{_RP}the launch failed: {e}"
+    own_process_groups([chrome_proc.pid])  # a SIGKILLed Hermes must not leave Chrome holding the copy
     _bt._real_profile_chrome_procs.append(chrome_proc)
 
     deadline = time.monotonic() + 30.0
@@ -204,9 +239,9 @@ def _attach_agent_browser_to_real_profile(port: int, copy_dir: str) -> Tuple[Opt
     argv = [*_session._agent_browser_argv(browser_cmd), "--session", _bt._REAL_PROFILE_SESSION,
             "--cdp", str(port), "open", "about:blank"]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=_bt._get_open_command_timeout(first_open=True), env=_real_profile_daemon_env(),
-                              stdin=subprocess.DEVNULL)
+        proc = _capture_agent_browser_cli(
+            argv, timeout=_bt._get_open_command_timeout(first_open=True), tag="rp-open",
+        )
     except subprocess.TimeoutExpired:
         return None, _RP + "the real-profile browser took too long to start. Retry, or turn the toggle off."
     except (subprocess.SubprocessError, OSError) as e:
@@ -252,7 +287,15 @@ def _real_profile_cdp() -> tuple:
     from hermes_cli.browser_connect import (chromium_executable, detect_default_chromium,
                                             real_profile_copy_dir, snapshot_real_profile)
 
-    with _bt._real_profile_cdp_lock:
+    if not _bt._real_profile_cdp_lock.acquire(
+        timeout=_bt._REAL_PROFILE_CDP_LOCK_TIMEOUT_S
+    ):
+        return None, (
+            _RP + "the real-profile browser is already being prepared by another "
+            "call that has not finished. Retry after that call completes, or "
+            "restart Hermes if it was abandoned."
+        )
+    try:
         cached = _bt._real_profile_cdp_cache.get("cdp")
         if cached and _cdp_http_ready(cached):
             # Re-claim the shared daemon's socket dir so the orphan reaper's idle clock sees
@@ -305,3 +348,5 @@ def _real_profile_cdp() -> tuple:
         _bt._real_profile_cdp_cache["cdp"] = cdp
         _bt.logger.info("real-profile browser ready for %s at %s (%s)", browser, cdp, copy_dir)
         return cdp, None
+    finally:
+        _bt._real_profile_cdp_lock.release()

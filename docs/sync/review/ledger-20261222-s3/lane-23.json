@@ -1,0 +1,53 @@
+{
+ "lane": "23",
+ "card": "t_6ec47c3a",
+ "resolved": [
+  "persistence/sqlite/conversation/_store/mutation_transcript.py",
+  "tests/gateway/test_undo_rewind_session.py",
+  "tests/persistence_sqlite/conversation_store/test_append_messages_batch.py",
+  "tests/persistence_sqlite/core/test_archive_compact_lock_scope.py",
+  "tests/persistence_sqlite/core/test_archive_retires_routing.py"
+ ],
+ "deleted": [
+  "hermes_state_messages.py",
+  "hermes_state_mutations.py",
+  "hermes_state_api_content.py",
+  "hermes_state_coverage.py",
+  "hermes_state_detached_results.py",
+  "tests/hermes_state/test_rewind_surfaces_invariant.py",
+  "tests/hermes_state/test_archive_retires_routing.py",
+  "tests/hermes_state/test_archive_compact_lock_scope.py"
+ ],
+ "extra_edits": [
+  "persistence/authority/runtime.py",
+  "persistence/conversation/messages.py",
+  "persistence/sqlite/authority/_mutation.py",
+  "persistence/sqlite/conversation/_store/api_content.py",
+  "persistence/sqlite/conversation/_store/detached_results.py",
+  "persistence/sqlite/conversation/_store/messages.py",
+  "persistence/sqlite/conversation/_store/messages_sql.py",
+  "persistence/sqlite/conversation/_store/rewind.py",
+  "persistence/sqlite/conversation/_store/tool_preview.py",
+  "persistence/sqlite/conversation/_store/transcript_paging.py",
+  "persistence/sqlite/conversation/messages.py",
+  "session_rules/fork_markers.py",
+  "tests/agent/test_redact_served_replies_logs.py",
+  "tests/contracts/_reference/authority/mutation_commands.py",
+  "tests/contracts/_reference/conversation/messages_reads.py",
+  "tests/contracts/_reference/conversation/messages_turns.py",
+  "tests/contracts/_reference/conversation/messages_writes.py",
+  "tests/contracts/_reference/conversation/transcript_store.py",
+  "tests/contracts/authority/test_mutation_commands_contract.py",
+  "tests/contracts/conversation/test_fork_message_verbs_contract.py",
+  "tests/discord/test_restart_backfill_steered_message.py",
+  "tests/persistence_sqlite/conversation/test_detached_result_lineage_index.py",
+  "tests/state/test_archive_compact_tool_result_invariant.py"
+ ],
+ "followups": [
+  "persistence/sqlite/workers/_compression.py (lane 44): `payload.get('include_timestamp', False)` becomes `payload.get('include_timestamp', True)`. agent/runtime_session_compression.py (lane 44) `get_messages_as_conversation`: default `include_timestamp=True`, and send the key only when it is False. Red until then: contracts/workers/test_worker_compression_reads_contract.py (1) and workers/test_runtime_worker_history.py (1).",
+  "persistence/sqlite/_last_active.py (lane 08) `_resolve_effective_last_active_root`: write the two joins as `CROSS JOIN sessions child INDEXED BY sqlite_autoindex_sessions_1 ON child.id = ancestors.id` and `CROSS JOIN sessions parent INDEXED BY sqlite_autoindex_sessions_1 ON parent.id = child.parent_session_id`. Without it a store with stale statistics scans the whole sessions table on message writes that bump recency, inside the write transaction. Measured: conversation/test_detached_result_lineage_index.py is 4 failed without it, 8 passed with it.",
+  "agent/message_metadata.py (lane 31): re-export `OVERSIZED_USER_PROMPT` and `UNANSWERED_VOICE_NOTE_KEY` from `session_rules.fork_markers`, so each has one definition.",
+  "tests/persistence_sqlite/core/test_runtime_restore_mutation.py (lane 44): imports the deleted `hermes_state_runtime`; repoint it.",
+  "tests/test_undo_redo_stack.py (no lane): calls `db.replace_messages` and reads `get_session()['redo_count']`; the stand-in `SessionDB` (lane 08) has neither. Repoint both to the store functions."
+ ]
+}

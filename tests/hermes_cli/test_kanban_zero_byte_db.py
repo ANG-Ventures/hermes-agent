@@ -110,6 +110,7 @@ def test_connect_readonly_raises_on_sqlite_file_without_tasks_table(tmp_path):
 def test_connect_readonly_opens_a_real_board(kanban_root):
     """The other half of the born-red pair: a VALID board still opens cleanly."""
     db_path = kb.kanban_db_path(board="probe")
+    kb.create_board("probe")
     kb.init_db(board="probe")
     with contextlib.closing(kb.connect(db_path)) as conn:
         kb.create_task(conn, title="real task")
@@ -220,7 +221,7 @@ def test_connect_leaves_no_zero_byte_stub_when_init_fails(kanban_root):
     _forget(db_path)
 
     with mock.patch(
-        "hermes_state_wal.apply_wal_with_fallback",
+        "sqlite_support.apply_wal_with_fallback",
         side_effect=RuntimeError("simulated init failure"),
     ):
         with pytest.raises(RuntimeError, match="simulated init failure"):
@@ -239,7 +240,7 @@ def test_connect_failure_leaves_no_zero_byte_sidecars(kanban_root):
     _forget(db_path)
 
     with mock.patch(
-        "hermes_state_wal.apply_wal_with_fallback",
+        "sqlite_support.apply_wal_with_fallback",
         side_effect=RuntimeError("simulated init failure"),
     ):
         with pytest.raises(RuntimeError):
@@ -257,6 +258,7 @@ def test_connect_failure_preserves_an_existing_populated_db(kanban_root):
     the cleanup applies only to a file this ``connect()`` just created.
     """
     db_path = kb.kanban_db_path(board="probe")
+    kb.create_board("probe")
     kb.init_db(board="probe")
     with contextlib.closing(kb.connect(db_path)) as conn:
         kb.create_task(conn, title="precious")
@@ -265,7 +267,7 @@ def test_connect_failure_preserves_an_existing_populated_db(kanban_root):
     _forget(db_path)
 
     with mock.patch(
-        "hermes_state_wal.apply_wal_with_fallback",
+        "sqlite_support.apply_wal_with_fallback",
         side_effect=RuntimeError("simulated init failure"),
     ):
         with pytest.raises(RuntimeError):

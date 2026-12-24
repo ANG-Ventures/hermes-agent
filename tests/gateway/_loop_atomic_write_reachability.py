@@ -63,7 +63,7 @@ from pathlib import Path
 
 # Package roots whose *.py files may be scanned.  A module discovered through
 # the import walk is kept only when its file lives under one of these.
-PACKAGE_ROOTS = ("gateway", "plugins/platforms", "utils.py")
+PACKAGE_ROOTS = ("gateway", "plugins/platforms", "utils")
 
 # The entry point the scope is derived FROM.
 GRAPH_ENTRY_MODULE = "gateway.run"
@@ -488,9 +488,14 @@ def _resolve(name: str, current_file: str, start_file: str, index, by_name,
         yield imported
         return
     unique = by_name.get(name, ())
-    if len(unique) == 1:
+    if len(unique) == 1 and name not in _FOREIGN_METHOD_NAMES:
         yield unique[0]
 
+
+# Methods of objects defined outside the tree whose name one tree function happens to share, so the
+# "exactly one file" tier would charge every caller to it (v0.23.0: 45 fictional network offenders):
+# ``Path.unlink`` vs gateway/relay/link.py ``unlink``, mautrix ``client.login`` vs the OAuth ``login``.
+_FOREIGN_METHOD_NAMES = frozenset({"unlink", "login"})
 
 _FAMILY_CACHE: dict[str, tuple[str, ...]] = {}
 

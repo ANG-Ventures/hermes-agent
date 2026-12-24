@@ -10,7 +10,7 @@ The executions ledger is the authority for "this occurrence already ran" (``comp
 but it kept only the newest ``MAX_TERMINAL_EXECUTIONS`` rows fleet-wide (~1.5 h of history on a
 busy host), so the 09:12 completion of a 09:00 daily job was gone by 22:44.
 """
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 from cron import executions, jobs
 
@@ -91,7 +91,7 @@ def test_retention_keeps_each_jobs_newest_completed_occurrence(tmp_path, monkeyp
 
         kept = [r for r in executions.list_executions(job_id="daily", limit=10)]
         assert [r["scheduled_instant"] for r in kept] == [
-            jobs.datetime.fromisoformat(newest).astimezone(jobs.timezone.utc).isoformat()]
+            jobs.datetime.fromisoformat(newest).astimezone(UTC).isoformat()]
         # The cap still bounds the ledger: past it, only per-job newest completions survive.
         assert len(executions.list_executions(limit=100)) == 6
 
