@@ -18,10 +18,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_kanban as akb
 from tools import async_delegation_store as store
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 BOOT = "100:1.0"
 
@@ -42,7 +42,7 @@ def home(tmp_path, monkeypatch):
     akb.set_dispatcher_active(False)
     # The tests below pin the kill switch (background_kanban_fallback: in_process); the default detached
     # fallback is covered by the ``detached_fallback`` tests at the end of this file (t_49e02567).
-    from tools import delegate_tool_config as cfgmod
+    from agent.subagents import config as cfgmod
 
     monkeypatch.setattr(cfgmod, "_get_kanban_launch_fallback", lambda: "in_process")
     monkeypatch.setattr(ad, "_KANBAN_LAUNCH_RETRY_DELAYS", ())
@@ -159,7 +159,7 @@ def _queued():
 
 @pytest.fixture
 def eligible(monkeypatch, tmp_path):
-    from tools import delegate_tool_config as cfgmod
+    from agent.subagents import config as cfgmod
 
     monkeypatch.setattr(cfgmod, "_get_background_runtime", lambda: "kanban")
     monkeypatch.setattr(akb, "_terminal_backend", lambda: "local")
@@ -177,7 +177,7 @@ def test_eligible_when_every_condition_holds(eligible):
                                   "modal", "backend_unreadable", "no_dispatcher", "relative_cwd",
                                   "missing_cwd"])
 def test_each_condition_false_keeps_the_unit_in_process(eligible, monkeypatch, tmp_path, case):
-    from tools import delegate_tool_config as cfgmod
+    from agent.subagents import config as cfgmod
 
     if case == "no_durable_record":
         eligible["durable_spec"] = None
@@ -199,13 +199,13 @@ def test_each_condition_false_keeps_the_unit_in_process(eligible, monkeypatch, t
 
 
 def test_knob_defaults_to_in_process(monkeypatch):
-    from tools import delegate_tool_config as cfgmod
+    from agent.subagents import config as cfgmod
 
-    monkeypatch.setattr(cfgmod, "_cfg", lambda: {})
+    monkeypatch.setattr(cfgmod, "_load_config", lambda: {})
     assert cfgmod._get_background_runtime() == "in_process"
-    monkeypatch.setattr(cfgmod, "_cfg", lambda: {"background_runtime": "KANBAN"})
+    monkeypatch.setattr(cfgmod, "_load_config", lambda: {"background_runtime": "KANBAN"})
     assert cfgmod._get_background_runtime() == "kanban"
-    monkeypatch.setattr(cfgmod, "_cfg", lambda: {"background_runtime": "bogus"})
+    monkeypatch.setattr(cfgmod, "_load_config", lambda: {"background_runtime": "bogus"})
     assert cfgmod._get_background_runtime() == "in_process"
 
 
@@ -218,7 +218,7 @@ def test_dispatcher_flag_gates_eligibility():
 def test_ineligible_fallback_is_logged_at_info_naming_the_reason(caplog):
     import logging as _logging
 
-    with caplog.at_level(_logging.DEBUG, logger="tools.async_delegation"):
+    with caplog.at_level(_logging.DEBUG, logger="agent.subagents.background"):
         akb.log_ineligible("no_dispatcher", "deleg_x")
         akb.log_ineligible("knob_in_process", "deleg_y")
     by_reason = {r.getMessage().split("ineligible_reason=")[-1]: r.levelno for r in caplog.records}
@@ -227,7 +227,7 @@ def test_ineligible_fallback_is_logged_at_info_naming_the_reason(caplog):
 
 
 def test_delegate_tool_routes_every_ineligible_unit_through_the_logger():
-    src = (Path(__file__).resolve().parents[2] / "tools" / "delegate_tool.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[2] / "agent" / "subagents" / "spawn.py").read_text(encoding="utf-8")
     assert "_akb.log_ineligible(_why_not, live_deleg_id)" in src
 
 
@@ -431,7 +431,7 @@ def test_scale_to_zero_counts_in_process_units_in_one_snapshot(monkeypatch, tmp_
     """Prism 0ef3aa091277: a kanban unit admitted between two separate counts must not hide a
     live in-process delegation from the idle probe."""
     from gateway.run import GatewayRunner
-    from tools.process_registry import process_registry as pr
+    from terminal_backends.process_registry import process_registry as pr
 
     ad._records["inproc"] = {"status": "running"}
     real = ad._records_lock
@@ -607,17 +607,19 @@ def test_claim_recoveries_skips_kanban_records():
     assert [c["delegation_id"] for c in claimed] == ["deleg_i"]
 
 
-def test_recover_abandoned_emits_no_owner_loss_for_a_running_kanban_record(monkeypatch, tmp_path):
-    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
+def test_recover_abandoned_emits_no_owner_loss_for_a_running_kanban_record():
+    from tests.fixtures.storage_holder import raw_holder
+
     record = {"delegation_id": "deleg_m", "goal": "g", "session_key": "s", "origin_ui_session_id": "",
               "origin_session_id": "", "parent_session_id": "p", "dispatched_at": time.time(),
               "routing_origin": None, "role": "leaf", "model": "m", "context": None, "toolsets": None}
     store.persist_dispatch(delegation_id="deleg_m", durable_spec=_spec("/tmp"), boot_id="dead:1",
                            dispatched_at=time.time())
     ad._persist_dispatch(record)
-    with ad._transaction() as conn:
-        conn.execute("UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id=?",
-                     (2 ** 22 + 12345, 1.0, "deleg_m"))
+    with ad._ledger() as ledger:
+        raw_holder(ledger)._execute_write(lambda conn: conn.execute(
+            "UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id=?",
+            (2 ** 22 + 12345, 1.0, "deleg_m")))
     q = queue.Queue()
     assert ad.recover_abandoned_delegations() == 0
     ad.restore_undelivered_completions(q)
@@ -845,8 +847,8 @@ def test_kanban_knob_turns_on_the_cross_process_file_layer_under_the_pinned_kanb
     """A kanban unit is a sibling in another process: the knob (gateway side) and the runner flag (runner
     side) both turn the cross-process layer on, and its lock directory is ``kanban_home()``, which the
     dispatcher pins via ``HERMES_KANBAN_HOME`` so a runner under another profile home agrees (row 10)."""
-    import tools.delegate_tool_config as dtc
-    from tools import file_state
+    import agent.subagents.config as dtc
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setattr(dtc, "_get_detached_background", lambda: False)
     monkeypatch.setattr(file_state, "FORCE_CROSS_PROCESS", False)
@@ -866,8 +868,8 @@ def test_kanban_knob_turns_on_the_cross_process_file_layer_under_the_pinned_kanb
 def test_a_sibling_write_from_another_process_refuses_a_stale_edit_under_the_kanban_knob(home, monkeypatch,
                                                                                          tmp_path):
     """Row 29: another (live) process published a write after this agent's read -> the edit is refused."""
-    import tools.delegate_tool_config as dtc
-    from tools import file_state
+    import agent.subagents.config as dtc
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setattr(dtc, "_get_detached_background", lambda: False)
     monkeypatch.setattr(dtc, "_get_background_runtime", lambda: "kanban")
@@ -877,7 +879,7 @@ def test_a_sibling_write_from_another_process_refuses_a_stale_edit_under_the_kan
     reg = file_state.FileStateRegistry()
     reg.record_read("unit-b", str(target))
     time.sleep(0.01)
-    code = ("import sys\nfrom tools import file_state\n"
+    code = ("import sys\nfrom tools.builtin.files import state as file_state\n"
             "file_state.FORCE_CROSS_PROCESS = True\n"
             "open(sys.argv[1], 'w').write('b\\n')\n"
             "file_state.note_write('unit-a', sys.argv[1])\n"
@@ -1027,8 +1029,8 @@ def test_cancel_during_card_spawn_archives_the_card(monkeypatch, tmp_path):
 
 def test_file_state_keeps_coordinating_while_a_kanban_unit_survives_a_knob_flip(monkeypatch):
     """f5c4cfd763de: the gateway restarted with in_process still uses the shared lock while a unit lives."""
-    from tools import delegate_tool_config as cfgmod
-    from tools import file_state
+    from agent.subagents import config as cfgmod
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setattr(cfgmod, "_get_background_runtime", lambda: "in_process")
     monkeypatch.setattr(cfgmod, "_get_detached_background", lambda: False)
@@ -1261,8 +1263,8 @@ def test_lock_and_writer_span_the_install_root_and_the_kanban_root(home, monkeyp
     the kanban root's: a write published by either is seen by the other, and both locks are held."""
     import fcntl
 
-    import tools.delegate_tool_config as dtc
-    from tools import file_state
+    import agent.subagents.config as dtc
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setattr(dtc, "_get_detached_background", lambda: True)
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "kroot"))
@@ -1334,8 +1336,8 @@ def test_permanently_inconclusive_scan_still_finalizes_an_ended_card(monkeypatch
 def test_a_symlinked_alias_of_the_kanban_root_takes_one_lock_and_never_hangs(home, monkeypatch, tmp_path):
     """66442f47f3d4 / 17c51e65b828: the kanban root is a symlink to the install root -> one lock root,
     and taking the path lock completes (two opens of one inode would self-deadlock on LOCK_EX)."""
-    import tools.delegate_tool_config as dtc
-    from tools import file_state
+    import agent.subagents.config as dtc
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setattr(dtc, "_get_detached_background", lambda: True)
     alias = tmp_path / "kroot-alias"
@@ -1426,7 +1428,7 @@ def test_alias_permuted_lock_roots_are_taken_in_one_shared_order(tmp_path, monke
     """2c3a22ac560f: two processes that see the same lock dirs through different (bind-mount) aliases
     must take them in the same order; path-string order is not shared, (st_dev, st_ino) is."""
     import os
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
@@ -1761,7 +1763,7 @@ def detached_fallback(monkeypatch, home):
     monkeypatch.setattr(model_policy, "assignee_pinned_model", lambda assignee, model: model)
     monkeypatch.setattr(model_policy, "assignee_default_model", lambda assignee: "gpt-4.1-mini")
     from tools import delegate_detached as dd
-    from tools import delegate_tool_config as cfgmod
+    from agent.subagents import config as cfgmod
 
     monkeypatch.setattr(cfgmod, "_get_kanban_launch_fallback", lambda: "detached")
     monkeypatch.setattr(dd, "spawn_mode", lambda: "scoped")
@@ -1799,7 +1801,8 @@ def test_default_fallback_runs_a_failed_spawn_as_a_detached_child(monkeypatch, t
 
 def test_detached_fallback_coordinates_with_an_in_process_profile(monkeypatch, tmp_path, detached_fallback):
     """ce25fd513d3b: failed kanban launch, detached A, in-process B, one real file lock."""
-    from tools import delegate_tool_config as cfgmod, file_state
+    from agent.subagents import config as cfgmod
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setattr(cfgmod, "_get_background_runtime", lambda: "in_process")
     monkeypatch.setattr(cfgmod, "_get_detached_background", lambda: False)
@@ -1815,7 +1818,7 @@ def test_detached_fallback_coordinates_with_an_in_process_profile(monkeypatch, t
         code = (
             "import sys\nfrom pathlib import Path\n"
             "from tools.delegate_detached import _isolate_process_checkpoint\n"
-            "from tools import file_state\n"
+            "from tools.builtin.files import state as file_state\n"
             "_isolate_process_checkpoint(Path(sys.argv[2]))\n"
             "assert file_state._cross_process_enabled(), 'detached A lost coordination'\n"
             "with file_state.lock_path(sys.argv[1]):\n"

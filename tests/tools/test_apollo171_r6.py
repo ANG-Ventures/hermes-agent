@@ -86,10 +86,10 @@ def _need_non_root():
 
 # ---------------------------------------------------------------- (A) divergence probes
 
-def test_r6_symlinked_skill_md_target_removed_unhides_support_skill(tmp_path):
+def test_r6_symlinked_skill_md_target_removed_keeps_the_support_skill_hidden(tmp_path):
     """foo/SKILL.md is a symlink to a file OUTSIDE the tree; foo/references/bar/SKILL.md is
-    excluded as a support path while the target exists. Deleting the target changes no watched
-    directory, but fresh discovery now finds bar (is_skill_support_path uses exists())."""
+    a support path of foo. The index walk goes by the directory listing, where the link stays, so bar
+    is not offered as a skill of its own when the target goes away."""
     root = tmp_path / 'skills'
     target = tmp_path / 'outside.md'
     target.write_text('---\nname: foo\ndescription: d\n---\n\n# x\n', encoding='utf-8')
@@ -102,7 +102,7 @@ def test_r6_symlinked_skill_md_target_removed_unhides_support_skill(tmp_path):
         assert fresh('bar') is None
         lookup('bar')  # warm: cached miss
         target.unlink()
-        assert fresh('bar') is not None, 'model: target removal did not change fresh discovery'
+        assert fresh('bar') is None
         assert_agrees_with_fresh('bar')
 
 
@@ -190,8 +190,8 @@ def test_r6_winner_dir_regains_search_permission(tmp_path):
 
 
 def test_r6_symlinked_category_replaced_by_real_dir(tmp_path):
-    """A category that is a symlink is not followed by rglob (miss). Replacing the link by the
-    real directory (rename into place) is a parent-dir change: must be seen."""
+    """A category that is a symlink is followed (upstream: symlinked skills stay editable). Replacing the
+    link by the real directory (rename into place) keeps the skill found."""
     root = tmp_path / 'skills'
     outside = tmp_path / 'outside-cat'
     _mk(outside, 'foo')
@@ -199,7 +199,7 @@ def test_r6_symlinked_category_replaced_by_real_dir(tmp_path):
     os.symlink(str(outside), str(root / 'cat'))
     with ExitStack() as stack:
         env(stack, tmp_path, root)
-        assert fresh('foo') is None
+        assert fresh('foo') is not None
         lookup('foo')
         (root / 'cat').unlink()
         outside.rename(root / 'cat')
@@ -209,9 +209,7 @@ def test_r6_symlinked_category_replaced_by_real_dir(tmp_path):
 
 def test_r6_real_category_replaced_by_symlink_to_itself(tmp_path):
     """Reverse of the above: a real category dir is moved out and a symlink to it put in its
-    place. Fresh rglob does not follow the link (foo vanishes); the head's stamp/shape of 'cat'
-    follow the link and are unchanged except ctime (same ino), so the cached hit survives and
-    _skill_dir_still_valid(cat/foo) reads through the link."""
+    place. The walk follows the link, so foo is still found and edited through it."""
     root = tmp_path / 'skills'
     _mk(root, 'cat/foo')
     outside = tmp_path / 'outside-cat'
@@ -221,7 +219,7 @@ def test_r6_real_category_replaced_by_symlink_to_itself(tmp_path):
         lookup('foo')
         (root / 'cat').rename(outside)
         os.symlink(str(outside), str(root / 'cat'))
-        assert fresh('foo') is None, 'model: rglob followed the symlink'
+        assert fresh('foo') is not None
         assert_agrees_with_fresh('foo')
 
 

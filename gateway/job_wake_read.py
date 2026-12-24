@@ -71,7 +71,7 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
     job's last log line. ``pr-already-merged``: the job only waited for one PR's checks, and since it was queued the
     result of the session's own ``operator-approve`` call has the line ``MERGED <repo>#<n> <sha>``."""
     from hermes_state import _default_db_path
-    from hermes_state_holders import read_only_db_uri
+    from sqlite_support import read_only_db_uri
 
     last = " ".join(job["last"].split())
     last = last if len(last) >= JOB_LAST_MIN else ""

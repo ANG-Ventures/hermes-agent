@@ -174,7 +174,10 @@ class TestCredentialPoolRecovery:
         refreshed_entry = SimpleNamespace(label="refreshed-primary", id="abc")
 
         class _Pool:
-            def try_refresh_matching(self, api_key_hint=None):
+            def _identify_failed_entry(self, credential_id=None, api_key_hint=None, *_args, **_kwargs):
+                return None
+
+            def try_refresh_matching(self, api_key_hint=None, **_kwargs):
                 return refreshed_entry
 
         agent._credential_pool = _Pool()
@@ -193,7 +196,10 @@ class TestCredentialPoolRecovery:
         next_entry = SimpleNamespace(label="secondary", id="def")
 
         class _Pool:
-            def try_refresh_matching(self, api_key_hint=None):
+            def _identify_failed_entry(self, credential_id=None, api_key_hint=None, *_args, **_kwargs):
+                return None
+
+            def try_refresh_matching(self, api_key_hint=None, **_kwargs):
                 return None  # refresh failed
 
             def mark_exhausted_and_rotate(self, *, status_code, error_context=None, api_key_hint=None, **_kwargs):
@@ -217,7 +223,10 @@ class TestCredentialPoolRecovery:
         """401 with failed refresh and no other credentials returns not recovered."""
 
         class _Pool:
-            def try_refresh_matching(self, api_key_hint=None):
+            def _identify_failed_entry(self, credential_id=None, api_key_hint=None, *_args, **_kwargs):
+                return None
+
+            def try_refresh_matching(self, api_key_hint=None, **_kwargs):
                 return None
 
             def mark_exhausted_and_rotate(self, *, status_code, error_context=None, api_key_hint=None, **_kwargs):
@@ -451,8 +460,8 @@ class TestAnthropicBaseUrlPassthrough:
 
     def test_custom_proxy_base_url_passed_through(self):
         with (
-            patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.anthropic_adapter.build_anthropic_client") as mock_build,
         ):
             mock_build.return_value = MagicMock()
@@ -470,8 +479,8 @@ class TestAnthropicBaseUrlPassthrough:
 
     def test_none_base_url_passed_as_none(self):
         with (
-            patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.anthropic_adapter.build_anthropic_client") as mock_build,
         ):
             mock_build.return_value = MagicMock()
@@ -491,8 +500,8 @@ class TestAnthropicBaseUrlPassthrough:
 class TestAnthropicCredentialRefresh:
     def test_try_refresh_anthropic_client_credentials_rebuilds_client(self):
         with (
-            patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.anthropic_adapter.build_anthropic_client") as mock_build,
         ):
             old_client = MagicMock()
@@ -520,15 +529,15 @@ class TestAnthropicCredentialRefresh:
 
         old_client.close.assert_called_once()
         rebuild.assert_called_once_with(
-            "sk-ant-oat01-fresh-token", "https://api.anthropic.com", timeout=None,
+            "sk-ant-oat01-fresh-token", "https://api.anthropic.com", timeout=None, provider="anthropic",
         )
         assert agent._anthropic_client is new_client
         assert agent._anthropic_api_key == "sk-ant-oat01-fresh-token"
 
     def test_try_refresh_anthropic_client_credentials_returns_false_when_token_unchanged(self):
         with (
-            patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
         ):
             agent = AIAgent(
@@ -555,8 +564,8 @@ class TestAnthropicCredentialRefresh:
 
     def test_anthropic_messages_create_preflights_refresh(self):
         with (
-            patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("web_search")),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
         ):
             agent = AIAgent(

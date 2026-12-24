@@ -183,8 +183,14 @@ def test_walker_sees_an_indirect_constructor_call(builders):
 #
 # Remaining pins must carry a reason; the list may only shrink.  A new site must
 # be offloaded (``asyncio.to_thread`` or ``self.async_session_store``) instead.
-KNOWN_ONE_HOP_STORE_CALLS: set[tuple[str, str]] = set()
-# ^ (empty) The historical entries — start / _restore_resume_pending_sessions_at_startup /
+KNOWN_ONE_HOP_STORE_CALLS: set[tuple[str, str]] = {
+    # /stop must read the durable targets before its first await; ``snapshot_stop_targets`` reads
+    # ``_entries`` under the in-memory lock and does no storage I/O.
+    ("_interrupt_and_clear_session", "_snapshot_stop_durable_targets"),
+    # Only after a clear of the turn marker failed: one in-memory lookup of an already loaded entry.
+    ("_private_turn_may_start", "_turn_marker_stored"),
+}
+# ^ The historical entries — start / _restore_resume_pending_sessions_at_startup /
 # _platform_reconnect_watcher -> _schedule_resume_pending_sessions — are now TWO hops:
 # upstream (parity 2026-10-01) extracted the lock-held snapshot into the sync helper
 # _resume_pending_candidates, which this one-hop walker cannot see. The accepted site is
@@ -193,7 +199,11 @@ KNOWN_ONE_HOP_STORE_CALLS: set[tuple[str, str]] = set()
 # the loop; it runs only at boot and on platform reconnect; since t_cc8533d1 SessionStore._lock
 # never spans SQLite/fsync, so its locked snapshot waits only on in-memory critical sections.)
 
-_BLOCKING_STORE_SEEDS = {"_lock", "_db"}
+# The store lock and every door to SQLite: the pinned ``_db`` and the storage interface handles.
+_BLOCKING_STORE_SEEDS = {
+    "_lock", "_db", "persistence", "_scoped_persistence", "_routing_persistence",
+    "_persistence_for_session_id", "_open_persistence_for_active_scope",
+}
 
 
 def _blocking_store_members(session_tree: ast.AST) -> set[str]:
@@ -362,12 +372,13 @@ def test_one_hop_session_store_calls_on_loop_only_shrink():
 
 def test_resume_snapshot_is_the_known_two_hop_site():
     """The boot/reconnect resume scheduler still takes the store lock on the loop — via the
-    extracted ``_resume_pending_candidates`` helper. Pin that shape so the empty
-    ``KNOWN_ONE_HOP_STORE_CALLS`` above is a measured fact, not the walker going blind."""
+    extracted ``_resume_pending_candidates`` helper, whose body is the function of the same name in
+    ``run_restored_delivery.py``. Pin that shape so its absence from ``KNOWN_ONE_HOP_STORE_CALLS``
+    above is a measured fact, not the walker going blind."""
     tree = _runner_tree()
-    blocking = _blocking_store_members(_store_tree())
-    sync_touching = _sync_runner_methods_touching_store(tree, blocking)
-    assert "_resume_pending_candidates" in sync_touching
+    snapshot = next(n for n in _parse("gateway/run_restored_delivery.py").body
+                    if isinstance(n, ast.FunctionDef) and n.name == "resume_pending_candidates")
+    assert "runner.session_store._lock" in ast.unparse(snapshot)
     cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "GatewayRunner")
     scheduler = next(
         fn for fn in cls.body
@@ -378,6 +389,9 @@ def test_resume_snapshot_is_the_known_two_hop_site():
         and n.func.attr == "_resume_pending_candidates"
         for n in ast.walk(scheduler)
     )
+    helper = next(fn for fn in cls.body
+                  if isinstance(fn, ast.FunctionDef) and fn.name == "_resume_pending_candidates")
+    assert "resume_pending_candidates(self, platform)" in ast.unparse(helper)
 
 
 def test_blocking_store_members_track_the_real_store():

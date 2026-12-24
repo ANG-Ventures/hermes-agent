@@ -21,7 +21,7 @@ import pytest
 
 from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
@@ -42,8 +42,8 @@ def _anthropic_response(text):
 
 
 def _patches(stack):
-    stack.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-    stack.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+    stack.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+    stack.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
     stack.enter_context(patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()))
     stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
 
@@ -106,7 +106,7 @@ def _warm_parent():
 def _build(parent, *, mode="fork", model=None, cfg=None):
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value=cfg or {}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value=cfg or {}))
         child = _build_child_agent(
             task_index=0, goal="verify the canary", context=None, toolsets=None, model=model,
             max_iterations=5, task_count=1, parent_agent=parent, inherit_mode=mode,
@@ -152,7 +152,7 @@ def test_parent_route_policy_survives_eligible_fork_and_fresh(mode):
     parent.request_overrides = {"extra_body": {"nonce": "parent"}}
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={
             "model": "worker-default", "fallback_providers": []}))
         child = _build_child_agent(
             task_index=0, goal="verify inherited route", context=None, toolsets=None,
@@ -200,7 +200,7 @@ def test_one_system_byte_mutation_downgrades_with_log_line(caplog):
         child._cached_system_prompt = parent_agent._cached_system_prompt[:-1] + "X"
         return undo
 
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     with patch.object(fork, "apply_fork_overlay", _mutating_overlay), pytest.raises(fork.ForkRefused) as exc:
         _build(parent)
     assert "boomerang.fork_ineligible reason=same_request_params:system_prompt" in caplog.text
@@ -352,7 +352,7 @@ def test_ineligible_fork_is_refused_and_logs(caplog):
     """t_cbd87e59 r3: a fork that is not possible is refused with one line (no child, no fold)."""
     parent = _warm_parent()
     parent.last_served_at = time.time() - 56 * 60
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     with pytest.raises(fork.ForkRefused) as exc:
         _build(parent)
     assert "boomerang.fork_ineligible reason=warm" in caplog.text
@@ -401,7 +401,7 @@ def _construction_kwargs(**extra):
 
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         stack.enter_context(patch("run_agent.AIAgent", side_effect=_spy))
         _build_child_agent(
             task_index=0, goal="g", context=None, toolsets=None, model=None, max_iterations=5,
@@ -429,7 +429,7 @@ def test_fork_child_cannot_fork_again(caplog):
     child = _build(parent)
     child._session_messages = parent._session_messages
     child.last_served_by, child.last_served_at = _SEAT, time.time()
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     with pytest.raises(fork.ForkRefused) as exc:
         _build(child)
     assert "boomerang.fork_ineligible reason=fork_depth" in caplog.text
@@ -446,7 +446,7 @@ def test_fork_child_has_no_clarify():
 
 
 def test_log_ineligible_carries_delegation_and_task_after_existing_fields(caplog):
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     fork.log_ineligible("warm", SimpleNamespace(session_id="20261107_000000_p"), delegation_id="deleg_ab12", task_index=3)
     rec = [r.getMessage() for r in caplog.records if "fork_ineligible" in r.getMessage()][-1]
     assert rec == ("boomerang.fork_ineligible reason=warm parent_session=20261107_000000_p "
@@ -454,7 +454,7 @@ def test_log_ineligible_carries_delegation_and_task_after_existing_fields(caplog
 
 
 def test_log_ineligible_without_ids_is_unchanged(caplog):
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     fork.log_ineligible("no_live_parent", SimpleNamespace(session_id="s1"))
     rec = [r.getMessage() for r in caplog.records if "fork_ineligible" in r.getMessage()][-1]
     assert rec == "boomerang.fork_ineligible reason=no_live_parent parent_session=s1 lane=-"
@@ -465,10 +465,10 @@ def test_build_child_downgrade_line_names_its_delegation_and_task(caplog):
     child = _build(parent)
     child._session_messages = parent._session_messages
     child.last_served_by, child.last_served_at = _SEAT, time.time()
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         stack.enter_context(pytest.raises(fork.ForkRefused))
         _build_child_agent(
             task_index=2, goal="verify the canary", context=None, toolsets=None, model=None,

@@ -22,7 +22,7 @@ import pytest
 
 from hermes_cli import kanban_headroom as kh
 from hermes_cli import kanban_worker_pool as kwp
-from tools.environments import ssh as ssh_env
+from terminal_backends import ssh as ssh_env
 
 pytestmark = pytest.mark.platforms("linux")   # logind session scopes, stat -c
 
@@ -133,8 +133,8 @@ class PoolHost:
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    import tempfile
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    # the shared control dir prefers $XDG_RUNTIME_DIR, which every test on the host would share
+    monkeypatch.setattr(ssh_env, "_open_control_dir", lambda: (tmp_path / "tmp" / "hermes-ssh", False))
     sock = ssh_env.control_socket_path("ace", "ace-media", 22, "run7")
     sock.parent.mkdir(parents=True)
     sock.touch()

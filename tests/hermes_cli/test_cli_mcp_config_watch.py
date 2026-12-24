@@ -1,7 +1,8 @@
 """Tests for automatic MCP reload when config.yaml mcp_servers section changes."""
 from unittest.mock import MagicMock, patch
 
-from utils import file_signature
+from tests.waiting import wait_for_ctime_tick
+from hermes_cli.config_backend import config_version_or_none
 
 
 def _make_cli(tmp_path, mcp_servers=None, extra_config=None):
@@ -18,7 +19,7 @@ def _make_cli(tmp_path, mcp_servers=None, extra_config=None):
 
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text("mcp_servers: {}\n")
-    obj._config_sig = file_signature(cfg_file.stat())
+    obj._config_sig = config_version_or_none(cfg_file)
 
     obj._reload_mcp = MagicMock()
     obj._busy_command = MagicMock()
@@ -95,7 +96,7 @@ class TestMCPConfigWatch:
         obj._reload_mcp.assert_not_called()
 
         out = capsys.readouterr().out
-        assert "/reload-mcp" in out  # tells the user how to apply it manually
+        assert "/reload mcp" in out  # tells the user how to apply it manually
 
     def test_optout_updates_snapshot_so_reload_mcp_applies_cleanly(self, tmp_path):
         """After an opted-out change, the watcher must not re-notify every
@@ -194,7 +195,7 @@ class TestMCPConfigWatch:
 def test_tui_init_run_state_seeds_config_sig_when_config_exists(monkeypatch):
     """REPL init must seed _config_sig from on-disk config.yaml.
 
-    file_signature is only evaluated when the file exists (short-circuit
+    The version read is only evaluated when the file exists (short-circuit
     otherwise). Isolated-home tests without a config file therefore never
     exercised the call, and a missing import crashed every real CLI launch.
     """
@@ -211,7 +212,7 @@ def test_tui_init_run_state_seeds_config_sig_when_config_exists(monkeypatch):
     obj.config = {"mcp_servers": {}}
     obj._tui_init_run_state()
 
-    assert obj._config_sig == file_signature(cfg_file.stat())
+    assert obj._config_sig == config_version_or_none(cfg_file)
 
 
 def test_pinned_mtime_same_size_replacement_triggers_reload(tmp_path):
@@ -221,7 +222,8 @@ def test_pinned_mtime_same_size_replacement_triggers_reload(tmp_path):
 
     obj, cfg_file = _make_cli(tmp_path, mcp_servers={"bb": {"command": "b"}})
     cfg_file.write_text("mcp_servers:\n  bb: {command: b}\n")
-    obj._config_sig = file_signature(cfg_file.stat())
+    obj._config_sig = config_version_or_none(cfg_file)
+    wait_for_ctime_tick(tmp_path, cfg_file.stat().st_ctime_ns)
     other = tmp_path / "other.yaml"
     other.write_text("mcp_servers:\n  aa: {command: a}\n")
     # ctime ticks at the kernel's coarse clock (~4 ms): an in-place rewrite inside the tick of the
@@ -236,3 +238,27 @@ def test_pinned_mtime_same_size_replacement_triggers_reload(tmp_path):
 
     obj._reload_mcp.assert_called_once()
     assert obj._config_mcp_servers == {"aa": {"command": "a"}}
+
+
+def test_hung_reload_does_not_block_the_config_watcher(tmp_path):
+    """The reload runs on its own thread: an MCP server that hangs must not freeze the CLI loop."""
+    import threading
+
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    obj, cfg_file = _make_cli(tmp_path, mcp_servers={})
+
+    def _hang():
+        entered.set()
+        release.wait(10)
+        returned.set()
+
+    obj._reload_mcp = _hang
+    cfg_file.write_text("mcp_servers:\n  aa: {command: a}\n")
+    obj._config_sig = None
+    try:
+        with patch("hermes_cli.config.get_config_path", return_value=cfg_file):
+            obj._check_config_mcp_changes()
+        assert not returned.is_set()
+        assert entered.wait(10)
+    finally:
+        release.set()

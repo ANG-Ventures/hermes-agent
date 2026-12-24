@@ -47,7 +47,7 @@ STALL_504 = {"error": "upstream attempt timed out"}
 
 def _agent(statuses):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -92,6 +92,7 @@ def _drive(agent, script, fallback_cfg):
         patch("hermes_cli.config.read_raw_config", return_value={"model": {"announce_route_change": True}}),
         patch("hermes_cli.config.load_config_readonly", return_value=cfg),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
         patch("agent.fallback_wall_budget.time", clock, create=True),
     ):
         result = agent.run_conversation("hello")

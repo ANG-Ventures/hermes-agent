@@ -30,8 +30,10 @@ def make_agent(statuses, *, fallback=True, provider="claude-alr"):
     pool = MagicMock()
     pool.provider = provider
     pool.has_available.return_value = True
-    pool.entries.return_value = [SimpleNamespace(id="one", runtime_api_key="primary-key", last_status=None),
-                                SimpleNamespace(id="two", runtime_api_key="other-key", last_status=None)]
+    pool.entries.return_value = [SimpleNamespace(id="one", runtime_api_key="primary-key", last_status=None,
+                                                model_cooldowns={}, auth_type="api_key", access_token=""),
+                                SimpleNamespace(id="two", runtime_api_key="other-key", last_status=None,
+                                                model_cooldowns={}, auth_type="api_key", access_token="")]
     pool.current.return_value = pool.entries.return_value[0]
     pool.mark_exhausted_and_rotate.return_value = None
     agent._credential_pool = pool
@@ -67,6 +69,7 @@ def run(agent, error, sleeps):
         patch("hermes_cli.config.read_raw_config", return_value={"model": {"announce_route_change": True}}),
         patch("agent.retry_utils.jittered_backoff", return_value=2.0),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
     ):
         result = agent.run_conversation("hello")
     return result, activate, call, attempts

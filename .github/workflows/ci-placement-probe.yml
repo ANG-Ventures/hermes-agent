@@ -107,6 +107,12 @@ jobs:
             scripts/ci_overflow_plan.py
             scripts/ci_overflow_request.py
             scripts/run_tests_parallel.py
+            scripts/run_tests/__init__.py
+            scripts/run_tests/slots.py
+            scripts/run_tests/split.py
+            scripts/worker_slots.py
+            scripts/run_tests_launch.py
+            scripts/run_tests_fork_child.py
             scripts/ci/list_os_marked_tests.py
             scripts/ci/flake_quarantine.py
           if-no-files-found: error

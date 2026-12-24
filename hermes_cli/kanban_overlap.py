@@ -382,6 +382,7 @@ def notify_logs(board: Optional[str], task_id: str, hits: list[dict]) -> None:
             [sys.executable, script, "--channel", "discord",
              "--target", _kb.RECOVERY_TARGET, "--send", body],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            # detached-spawn: ok — one-shot notify.py send, must outlive the short `kanban create`
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except Exception as exc:  # best-effort by contract

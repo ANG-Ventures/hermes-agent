@@ -22,9 +22,15 @@ from tests.e2e.conftest import (
 pytestmark = pytest.mark.asyncio
 
 
-async def dispatch(adapter, msg):
+async def dispatch(adapter, msg, *, replies=False):
+    """Deliver ``msg``. A test that expects a reply waits for it (cold imports outlast a fixed delay, as in
+    ``send_and_capture``); one that expects none waits the settle delay."""
     await adapter._handle_message(msg)
-    await asyncio.sleep(E2E_MESSAGE_SETTLE_DELAY)
+    if not replies:
+        await asyncio.sleep(E2E_MESSAGE_SETTLE_DELAY)
+    deadline = asyncio.get_running_loop().time() + 15.0
+    while replies and not adapter.send.called and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
 
 
 class TestMentionStrippedCommandDispatch:
@@ -34,7 +40,7 @@ class TestMentionStrippedCommandDispatch:
             content=f"<@{BOT_USER_ID}> /help",
             mentions=[bot_user],
         )
-        await dispatch(discord_adapter, msg)
+        await dispatch(discord_adapter, msg, replies=True)
         response = get_response_text(discord_adapter)
         assert response is not None
         assert "/new" in response
@@ -45,7 +51,7 @@ class TestMentionStrippedCommandDispatch:
             content=f"<@!{BOT_USER_ID}> /help",
             mentions=[bot_user],
         )
-        await dispatch(discord_adapter, msg)
+        await dispatch(discord_adapter, msg, replies=True)
         response = get_response_text(discord_adapter)
         assert response is not None
         assert "/new" in response
@@ -74,7 +80,7 @@ class TestMentionStrippedCommandDispatch:
         """DMs don't require @mention — /help works directly."""
         dm = make_fake_dm_channel()
         msg = make_discord_message(content="/help", channel=dm, mentions=[])
-        await dispatch(discord_adapter, msg)
+        await dispatch(discord_adapter, msg, replies=True)
         response = get_response_text(discord_adapter)
         assert response is not None
         assert "/new" in response
@@ -99,7 +105,7 @@ class TestAutoThreadingPreservesCommand:
             return fake_thread
 
         msg.create_thread = AsyncMock(side_effect=clobber_content)
-        await dispatch(discord_adapter, msg)
+        await dispatch(discord_adapter, msg, replies=True)
 
         msg.create_thread.assert_awaited_once()
         response = get_response_text(discord_adapter)

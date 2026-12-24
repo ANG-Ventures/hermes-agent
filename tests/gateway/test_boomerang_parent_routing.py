@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.primary_auth_fallback import set_pending_fallback, take_pending_fallback
 from gateway import kanban_boomerang_wake as wake
 import run_agent  # Load bootstrap before the per-test home-I/O guard.
 
@@ -20,8 +21,8 @@ def test_cold_parent_uses_session_identity_and_effective_policy(monkeypatch):
     runner = SimpleNamespace(
         session_store=SimpleNamespace(load_transcript=lambda sid: []),
         _resolve_session_agent_runtime=resolve, _refresh_fallback_model=lambda: chain,
-        _pre_agent_fallback_notice="foreground-notice",
     )
+    set_pending_fallback("foreground-notice")
     monkeypatch.setattr("run_agent.AIAgent", lambda **kw: (seen.update(kw) or SimpleNamespace()))
     parent = wake._db_parent(runner, home)
     assert parent._boomerang_route_source == "session-rehydrated"
@@ -29,7 +30,7 @@ def test_cold_parent_uses_session_identity_and_effective_policy(monkeypatch):
     assert seen["fallback_model"] == chain
     assert calls[0]["session_key"] == home.session_key
     assert calls[0]["source"] is home.origin
-    assert runner._pre_agent_fallback_notice == "foreground-notice"
+    assert take_pending_fallback() == ("foreground-notice", None)
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -48,7 +49,7 @@ def test_cold_session_pin_channel_precedence_and_fail_closed(monkeypatch, tmp_pa
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config, runner.session_store = config, store2
     runner._session_model_overrides = {}
-    runner._pre_agent_fallback_notice = "foreground"
+    set_pending_fallback("foreground")
     runner._refresh_fallback_model = lambda: [{"provider": "backup", "model": "backup-model"}]
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a, **kw: "global-model")
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", lambda: {"provider": "global-provider", "api_key": "global-key"})
@@ -68,7 +69,7 @@ def test_cold_session_pin_channel_precedence_and_fail_closed(monkeypatch, tmp_pa
         runner._session_model_overrides.clear()
         wake._db_parent(runner, entry)
         assert (captured[-1]["model"], captured[-1]["provider"]) == ("channel-model", "channel-provider")
-    assert runner._pre_agent_fallback_notice == "foreground"
+    assert take_pending_fallback() == ("foreground", None)
 
 
 @pytest.mark.parametrize("failure", ["owner", "scope"])

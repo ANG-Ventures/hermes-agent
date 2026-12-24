@@ -75,12 +75,14 @@ def tick_lock_name(lane: str) -> str:
 
 
 class TickOutcome(enum.Enum):
-    """How one ``tick()`` call ended. ``ADMITTED``: the due scan completed; the rest name the six
-    return-0 paths before it."""
+    """How one ``tick()`` call ended. ``ADMITTED``: the due scan completed; the rest name the seven
+    return-0 paths before it. ``STORE_UNWRITABLE``: the lane lock file itself could not be opened for
+    writing (full disk, read-only mount, denied), which is not another writer holding it."""
 
     ADMITTED = "ADMITTED"
     REFUSED_RETIREMENT = "REFUSED_RETIREMENT"
     LOCK_BUSY = "LOCK_BUSY"
+    STORE_UNWRITABLE = "STORE_UNWRITABLE"
     ESTOP = "ESTOP"
     DISPATCH_PAUSED = "DISPATCH_PAUSED"
     SHUTTING_DOWN = "SHUTTING_DOWN"

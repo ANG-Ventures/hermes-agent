@@ -13,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from hermes_constants import hermes_home_key
+from tools.browser_harness_dirs import harness_owner
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,8 @@ def _daemon_request(route, request):
         roots.update(str(p) for p in (bundle / "Lib" / "site-packages",
             bundle / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages") if p.is_dir())
     env = {k: v for k, v in route.env.items() if not k.startswith("PYTHON")}
+    # The daemon keeps one current tab per owner: ask for the tab browser_exec drove, not the default owner's.
+    request = {**request, "owner": harness_owner(env)}
     proc = subprocess.run([sys.executable, "-I", "-c", _PROBE, json.dumps(sorted(roots))],
                           env=env, input=json.dumps(request),
                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
@@ -228,7 +231,7 @@ class VaultTransaction:
                     or time.monotonic() >= self.deadline):
                 raise RuntimeError("Browser Use transaction expired or route changed")
             if self.lease_epoch is not None:
-                from tools.bot_desktop import lease
+                from bots.desktop import lease
                 current = lease.assert_agent_may_act(self.profile)
                 if current.epoch != self.lease_epoch:
                     raise RuntimeError("Browser Use desktop lease changed; retry")
@@ -247,7 +250,7 @@ def begin(task_id, *, expected_route):
     profile = hermes_home_key()
     epoch = None
     if route.local:
-        from tools.bot_desktop import lease
+        from bots.desktop import lease
         epoch = lease.assert_agent_may_act(profile).epoch
     # The daemon itself refuses selection moves from every caller (other Hermes
     # processes, direct IPC) while this lease is held, through the dispatch ACK.
@@ -267,7 +270,7 @@ def end(token):
 
 
 def supervisor_for_task(task_id):
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     tx = _pin.get()
     if tx is None or tx.task_id != task_id:
         raise RuntimeError("Browser Use vault target is not pinned; retry the vault operation")
@@ -276,11 +279,17 @@ def supervisor_for_task(task_id):
         task_id=f"bu-vault:{tx.profile}:{task_id}", cdp_url=tx.route.cdp_url)
 
     class TargetView:
-        def evaluate_runtime(self, expression):
+        def current_page_session(self):
+            return tx.target  # the pinned target stands in for a page session: it cannot move under the lease
+
+        def evaluate_runtime(self, expression, *, session_id=None, await_promise=True):
+            if session_id is not None and session_id != tx.target:
+                return {"ok": False, "outcome": "not_dispatched", "code": "session_changed",
+                        "error": "Browser Use target changed; select a live tab and retry"}
             try:
                 tx.validate()
             except Exception:
                 return {"ok": False, "outcome": "not_dispatched", "error": "Browser Use target/endpoint changed; select a live tab and retry"}
-            return supervisor.evaluate_runtime(expression, target_id=tx.target,
+            return supervisor.evaluate_runtime(expression, await_promise=await_promise, target_id=tx.target,
                 deadline=tx.deadline, dispatch_guard=tx.dispatch)
     return TargetView()

@@ -124,7 +124,7 @@ async def test_reconnect_rebinds_held_digest_and_fallback_only_for_old_owner():
         _kanban_lifecycle_digest=digest, adapters={},
         delivery_router=SimpleNamespace(adapters={}),
         _publish_primary_adapter=Mock(), _update_platform_runtime_status=Mock(),
-        _schedule_planned_restart_replay=Mock(),
+        _schedule_restart_notice_replay=Mock(),
         _redeliver_failed_obligations_for_platform=AsyncMock(),
         _prepare_auto_resume_decisions=AsyncMock(), _schedule_resume_pending_sessions=Mock(),
     )

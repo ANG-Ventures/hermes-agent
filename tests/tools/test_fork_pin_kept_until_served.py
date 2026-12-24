@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from run_agent import AIAgent
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 from tools import delegate_tool_fork as fork
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _make_parent, _patches
 
@@ -68,12 +68,12 @@ def _run_fork(monkeypatch, answers, *, chain=True, parent_setup=None):
     monkeypatch.setattr(fork, "fork_eligible", lambda *a: (True, ""))
     monkeypatch.setattr(fork, "request_fingerprint", lambda *a: {"system": "fixed"})
     monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **k: None)
-    monkeypatch.setattr("agent.turn_recovery.interruptible_backoff_sleep", lambda *a, **k: None)
+    monkeypatch.setattr("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: None)
     try:
         with ExitStack() as stack:
             _patches(stack)
             stack.enter_context(patch("run_agent.AIAgent", CapturedAgent))
-            stack.enter_context(patch("tools.delegate_tool._load_config",
+            stack.enter_context(patch("agent.subagents.config._load_config",
                                       return_value={"model": "w", "fallback_providers": []}))
             stack.enter_context(patch.object(AIAgent, "_anthropic_messages_create", send))
             stack.enter_context(patch.object(AIAgent, "_try_activate_fallback", spy_fallback))
@@ -101,7 +101,7 @@ def test_unservable_pin_refuses_the_fork_and_sends_nothing_to_another_model(monk
     # The refusal once the one next-seat retry is spent or not offered (t_26b73d1e: test_fork_pin_quota_next_seat).
     monkeypatch.setattr(fork, "retry_fork_on_next_seat", lambda *a: False)
     err = _status_error(503, headers={"x-relay-error-class": cls}, message="pool exhausted for this model")
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [err])
     assert results[0]["error"] == f"fork refused: the relay refused the parent's seat for the fork ({why})" + _TAIL
     assert len(requests) == 1 and requests[0][PIN] == parent.last_served_by
@@ -111,7 +111,7 @@ def test_unservable_pin_refuses_the_fork_and_sends_nothing_to_another_model(monk
 
 
 def test_spent_retries_refuse_the_fork_instead_of_falling_back(monkeypatch, caplog):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [_status_error(503)] * 20)
     assert results[0]["error"].startswith("fork refused: the fork's first call failed on the parent's lane and a fork never falls back")
     assert requests and all(h.get(PIN) == parent.last_served_by for h in requests)
@@ -160,7 +160,7 @@ def test_a_rejected_200_on_the_first_call_is_not_served_and_its_fallback_step_is
     """Served means accepted by the turn loop: a 200 the loop rejects keeps the pin and the guard."""
     from types import SimpleNamespace
     bad = SimpleNamespace(content=content, stop_reason="end_turn", stop_sequence=None, model="claude-fable-5-1", usage=None)
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [bad] * 4)
     assert results[0]["error"].startswith("fork refused: the fork's first call failed on the parent's lane"), results[0]
     assert results[0]["error"].endswith(_TAIL)
@@ -192,7 +192,7 @@ def _durable_fork_record(monkeypatch):
     monkeypatch.setattr(fork, "fork_eligible", lambda *a: (True, ""))
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={"model": "w", "fallback_providers": []}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={"model": "w", "fallback_providers": []}))
         child = dt._build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
                                       max_iterations=4, task_count=1, parent_agent=parent,
                                       inherit_mode="fork", inherit_parent_route=True)
@@ -228,7 +228,7 @@ def test_a_fork_child_rebuilt_after_a_restart_is_refused_at_build_as_seat_known(
                 "base_url": "http://127.0.0.1:18810/anthropic"}
 
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", runtime)
-    with ExitStack() as stack, caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with ExitStack() as stack, caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         _patches(stack)
         stack.enter_context(patch.object(AIAgent, "_anthropic_messages_create",
                                          lambda self, kwargs, **kw: requests.append(kwargs)))
@@ -274,7 +274,7 @@ def _run_elr_fork(monkeypatch, answers, **kw):
 
 @pytest.mark.parametrize("value", ["exhausted", "off", "auth"])
 def test_elr_key_that_cannot_serve_refuses_the_fork_with_no_second_request(monkeypatch, caplog, value):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_elr_fork(monkeypatch, [_credit_503(value)])
     assert results[0]["error"] == f"fork refused: the relay refused the parent's seat for the fork ({value})" + _ELR_TAIL
     assert [h["_url"] for h in requests] == [_ELR_PIN]   # one request, on the parent's key
@@ -291,7 +291,7 @@ def test_elr_cooldown_class_503_is_retried_on_the_parents_key_and_the_fork_runs(
 
 
 def test_elr_no_key_until_retries_are_spent_is_a_refusal_and_nothing_reaches_a_fallback(monkeypatch, caplog):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_elr_fork(monkeypatch, [_credit_503("no_key")] * 20)
     assert results[0]["error"].startswith(
         "fork refused: the fork's first call failed on the parent's lane and a fork never falls back"), results[0]

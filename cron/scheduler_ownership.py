@@ -20,13 +20,16 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Dict, Optional, Union
 
 from hermes_constants import get_hermes_home, hermes_home_key
 
 # Home key -> home path for every profile this process ticks, republished each ticker cycle so a
 # profile created or tombstoned mid-run is reflected without a restart.
 _ticked_homes: dict[str, Path] = {}
+# Home key -> resolved cron store, taken while the home exists: a departed profile's home may be
+# gone by the time its store state is dropped, and a symlinked cron/ resolves elsewhere.
+_ticked_stores: dict[str, str] = {}
 _ticked_lock = threading.Lock()
 
 
@@ -37,19 +40,27 @@ def register_ticked_homes(homes) -> None:
     live until process exit, so serving (or churning) many profiles leaks one ThreadPoolExecutor
     and its worker threads per home ever ticked.
     """
-    resolved = {}
+    from cron.store_health import forget_stores, store_key
+
+    resolved, stores = {}, {}
     for home in homes:
         path = Path(home)
-        resolved[hermes_home_key(path)] = path
+        key = hermes_home_key(path)
+        resolved[key] = path
+        stores[key] = store_key(path)
     with _ticked_lock:
         departed = set(_ticked_homes) - set(resolved)
+        # A store another still-ticked profile reaches (cron/ symlinked to one place) keeps its state.
+        departed_stores = {_ticked_stores[k] for k in departed if k in _ticked_stores} - set(stores.values())
         _ticked_homes.clear()
         _ticked_homes.update(resolved)
+        _ticked_stores.clear()
+        _ticked_stores.update(stores)
     if departed:
         # Late import: cron.scheduler imports this module.
         from cron.scheduler import discard_parallel_pools
-
         discard_parallel_pools(departed)
+        forget_stores(departed_stores)
 
 
 def cron_tick_profile_homes(config: object) -> list[tuple[str, Path]]:
@@ -57,11 +68,12 @@ def cron_tick_profile_homes(config: object) -> list[tuple[str, Path]]:
     profile: ``profiles_to_serve`` lists default + every live named profile, but a ``--profile
     <name>`` gateway's own profile may sit outside ``profiles/`` (custom HERMES_HOME). One host
     process ticks all of them regardless of ``gateway.multiplex_profiles``. Adapter startup
-    already skips ``active``. Moved from ``gateway/run.py`` (``_cron_tick_profile_homes``) for the
-    script runner; ``config`` is unused, as before."""
+    already skips ``active``. A gateway that reserved its homes at boot (``config._runtime_profile_homes``)
+    ticks those, not every profile on disk; the script runner passes None and gets the full set."""
     from hermes_cli.profiles import get_active_profile_name, get_profile_dir, profiles_to_serve
 
-    homes = list(profiles_to_serve(multiplex=True))
+    reserved = getattr(config, "_runtime_profile_homes", None)
+    homes = list(profiles_to_serve(multiplex=True) if reserved is None else reserved)
     active = get_active_profile_name() or "default"  # launch profile, pre-identity (ticker boot)
     if any(name == active for name, _home in homes):
         return homes
@@ -77,14 +89,14 @@ def ticked_homes() -> dict:
         return dict(_ticked_homes)
 
 
-def serves_profile(home: Optional[Union[Path, str]] = None) -> bool:
+def serves_profile(home: Optional[Path | str] = None) -> bool:
     """True when THIS process's cron ticker owns ``home`` (default: the active cron scope)."""
     key = hermes_home_key(home if home is not None else get_hermes_home())
     with _ticked_lock:
         return key in _ticked_homes
 
 
-def owns_cron_tick_for(home: Optional[Union[Path, str]] = None) -> bool:
+def owns_cron_tick_for(home: Optional[Path | str] = None) -> bool:
     """True when this process is the host gateway multiplexer AND ticks ``home``.
 
     The runtime lock alone is not enough: it proves only that this process is the host gateway,
@@ -100,7 +112,7 @@ def owns_cron_tick_for(home: Optional[Union[Path, str]] = None) -> bool:
     return serves_profile(home)
 
 
-def record_serves_profile(record: Any, home: Optional[Union[Path, str]] = None) -> bool:
+def record_serves_profile(record: Any, home: Optional[Path | str] = None) -> bool:
     """True when a gateway runtime-status ``record``'s served set covers ``home``.
 
     The record is read from the holder's own home, so it always proves that home — that is the
@@ -128,7 +140,7 @@ def record_serves_profile(record: Any, home: Optional[Union[Path, str]] = None) 
     return label is not None and label in served
 
 
-def live_gateway_ticking(home: Optional[Union[Path, str]] = None) -> Optional[dict]:
+def live_gateway_ticking(home: Optional[Path | str] = None) -> Optional[dict]:
     """Runtime-status record of ANOTHER live host gateway that ticks ``home``, else None.
 
     ``None`` covers every "we cannot prove it" case: this process holds the lock itself, no lock
@@ -154,3 +166,23 @@ def live_gateway_ticking(home: Optional[Union[Path, str]] = None) -> Optional[di
     except Exception:
         return None
     return record if record_serves_profile(record, home) else None
+
+
+def _claim_owner_is_dead(claim: dict[str, Any]) -> bool:
+    """True when the claim's live owner names a process on THIS host that provably no longer
+    exists. ``_machine_id()`` stamps ``host:pid[:token]``; a foreign host, an explicit
+    HERMES_MACHINE_ID, or any liveness-probe failure returns False (fail safe: only a proven
+    death shortens the TTL). ``adopted_by`` overrides ``by`` for liveness (#136188): a
+    restart-safe worker that adopted the fire outlives the dispatching gateway, so the claim
+    must die with the WORKER, not with the gateway pid ``by`` still names."""
+    parts = str(claim.get("adopted_by") or claim.get("by") or "").split(":")
+    if len(parts) < 2 or not parts[1].isdigit():
+        return False
+    try:
+        import socket
+        if parts[0] != socket.gethostname():
+            return False
+        from gateway.status import _pid_exists
+        return not _pid_exists(int(parts[1]))
+    except Exception:
+        return False

@@ -9,10 +9,12 @@ import re
 import sys
 import threading
 import time
-from pathlib import Path
+from concurrent.futures import Future
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import copy
+
+import hermes_constants
+from terminal_backends.credential_files import to_agent_visible_cache_path
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +27,7 @@ logger = logging.getLogger(__name__)
 # executing agent at dispatch: a separate asyncio task cannot see a ContextVar
 # set after its context snapshot, and a process-global value can belong to a
 # different concurrent session.
-_current_agent_model: contextvars.ContextVar[Tuple[Optional[str], Optional[str]]] = contextvars.ContextVar(
+_current_agent_model: contextvars.ContextVar[tuple[Optional[str], Optional[str]]] = contextvars.ContextVar(
     "cron_creating_agent_model", default=(None, None)
 )
 
@@ -42,7 +44,7 @@ def set_current_agent_model(provider: Optional[str], model: Optional[str]) -> No
         pass
 
 
-def get_current_agent_model() -> Tuple[Optional[str], Optional[str]]:
+def get_current_agent_model() -> tuple[Optional[str], Optional[str]]:
     """Return the creating agent's (provider, model), or (None, None) if unset."""
     try:
         return _current_agent_model.get()
@@ -118,7 +120,7 @@ def _pool_for_single_sub(
 
 def _resolve_cron_llm_model(
     model: Optional[str], provider: Optional[str]
-) -> Tuple[Optional[str], Optional[str]]:
+) -> tuple[Optional[str], Optional[str]]:
     """Resolve the effective (model, provider) for a newly-created LLM cron.
 
     Precedence:
@@ -177,7 +179,7 @@ def _resolve_cron_llm_model(
 
 # Heartbeat cadence keeping the caller's inactivity watchdog at bay while a manual
 # `cronjob(action="run")` executes in-process (comfortably below HERMES_AGENT_TIMEOUT).
-# Mirrors the 10s cadence of tools/environments/base.py::touch_activity_if_due (delegate_task's heartbeat
+# Mirrors the 10s cadence of terminal_backends/environment.py::touch_activity_if_due (delegate_task's heartbeat
 # uses 30s) — comfortably below the 1800s default HERMES_AGENT_TIMEOUT. See #76502.
 _CRON_RUN_HEARTBEAT_INTERVAL = 10.0
 # Hard ceiling: with HERMES_CRON_TIMEOUT=0 a truly hung run would otherwise mask the
@@ -187,8 +189,7 @@ _CRON_RUN_HEARTBEAT_INTERVAL = 10.0
 # mask the gateway watchdog forever — pre-#76502 the parent was at least reaped at ~1800s.
 _CRON_RUN_HEARTBEAT_CEILING = 6 * 3600.0
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
+from cron.executions import latest_execution
 from cron.jobs import (
     AmbiguousJobReference,
     claim_job_for_fire,
@@ -203,8 +204,10 @@ from cron.jobs import (
     resume_job,
     trigger_job,
     update_job)
-from tools.cronjob_prompt_scan import _CRON_THREAT_PATTERNS, _scan_cron_prompt  # noqa: F401 — patterns: fork facade re-export
-from tools.cronjob_job_args import (
+from cron.constants import NOT_RUNNABLE_ERROR
+from cron.extra_fire import release_unstarted_manual_claim
+from cron.prompt_scan import _CRON_THREAT_PATTERNS, _scan_cron_prompt
+from cron.job_args import (
     _apply_continuity,
     _canonical_skills,
     _clean_str_list,
@@ -222,10 +225,14 @@ from tools.cronjob_job_args import (
     _validate_context_from_refs,
     _validate_cron_base_url,
     _validate_cron_script_path)
+from cron.inbox import default_deliver as _inbox_default_deliver
+from cron.inbox import script_job_error as _inbox_script_job_error
+from cron import scheduler_preflight, scheduler_provider
+from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
 
 
-def _dumps(payload: Dict[str, Any]) -> str:
+def _dumps(payload: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2)
 
 
@@ -242,7 +249,7 @@ def _notify_provider_jobs_changed_safe() -> None:
 # Manual run execution (claim -> run_one_job -> report)
 # ---------------------------------------------------------------------------
 
-def _relay_fronted_delivery_platforms(job: Dict[str, Any]) -> set:
+def _relay_fronted_delivery_platforms(job: dict[str, Any]) -> set:
     """Delivery-platform names for this job that the relay connector fronts."""
     try:
         from gateway.relay import relay_fronted_platforms
@@ -281,13 +288,15 @@ def _api_server_base_url() -> str:
     return f"http://{host}:{port}"
 
 
-def _forward_relay_fronted_run(job: Dict[str, Any], extra_prompt: Optional[str] = None) -> Optional[str]:
+def _forward_relay_fronted_run(job: dict[str, Any], extra_prompt: Optional[str] = None) -> Optional[str]:
     """Forward a manual run to the gateway when it targets a relay-fronted platform: such delivery
     has no standalone sender — the gateway's live relay adapter is the only path, reached via
     ``POST /api/jobs/{id}/run`` (marks the job due; ``extra_prompt`` rides in the body). Returns a
     JSON result string when forwarding engages, else None (normal in-process run)."""
     if not _relay_fronted_delivery_platforms(job):
         return None
+    if not is_job_runnable(job):  # the gateway's trigger_job would resume it; a local run can't deliver
+        return _dumps({"success": False, "error": NOT_RUNNABLE_ERROR})
     from agent.secret_scope import get_secret
     key = get_secret("API_SERVER_KEY", "") or ""
     try:
@@ -315,7 +324,7 @@ def _forward_relay_fronted_run(job: Dict[str, Any], extra_prompt: Optional[str] 
     })
 
 
-def _primary_routed_delivery_platforms(job: Dict[str, Any]) -> set:
+def _primary_routed_delivery_platforms(job: dict[str, Any]) -> set:
     """Delivery-platform names this satellite profile reaches only through the primary gateway's
     ``profile_routes``: routed here, with no credential of its own to send standalone."""
     try:
@@ -331,7 +340,7 @@ def _primary_routed_delivery_platforms(job: Dict[str, Any]) -> set:
         return set()
 
 
-def _hand_off_primary_routed_run(job: Dict[str, Any], extra_prompt: Optional[str] = None) -> Optional[str]:
+def _hand_off_primary_routed_run(job: dict[str, Any], extra_prompt: Optional[str] = None) -> Optional[str]:
     """Queue a manual run for the gateway ticker when the job delivers through the primary gateway's
     profile route: only the gateway process holding the primary's bot can send it, so an in-process
     run would spend the whole turn and then record ``delivery_failed`` (#120330). Returns a JSON
@@ -360,6 +369,8 @@ def _hand_off_primary_routed_run(job: Dict[str, Any], extra_prompt: Optional[str
         })
     updated = trigger_job(job["id"], extra_prompt=extra_prompt)
     _notify_provider_jobs_changed_safe()
+    if updated is None:
+        return tool_error(f"Job '{job['id']}' not found.", success=False)
     return _dumps({
         "success": True,
         "job": _format_job(updated),
@@ -369,7 +380,7 @@ def _hand_off_primary_routed_run(job: Dict[str, Any], extra_prompt: Optional[str
     })
 
 
-def _manual_run_delivery_note(deliver: str, refreshed: Dict[str, Any]) -> str:
+def _manual_run_delivery_note(deliver: str, refreshed: dict[str, Any]) -> str:
     """Parenthetical delivery note for a manual run's summary; follows the refreshed record's
     ``last_delivery_error`` so the summary never claims success over a failed delivery.
 
@@ -382,6 +393,9 @@ def _manual_run_delivery_note(deliver: str, refreshed: Dict[str, Any]) -> str:
     # locally. Whitespace-only values fall through so the fire-time "no target" error surfaces.
     if not deliver or deliver == "local":
         return " (output saved locally only)"
+    # Queued runs preserve the previous delivery error until the gateway settles them.
+    if refreshed.get("last_status") == "delivery_queued":
+        return " (output queued for delivery; completion unverified, do not resend)"
     err = str(refreshed.get("last_delivery_error") or "").strip()
     if not err:
         if refreshed.get("last_delivery_queued"):
@@ -407,7 +421,7 @@ def _claim_for_manual_run(job_id: str, log_label: str):
         if refreshed is None:
             reason = "Job no longer exists; nothing to run."
         elif not is_job_runnable(refreshed):
-            reason = "Job is paused/disabled; resume it before running."
+            reason = NOT_RUNNABLE_ERROR
         else:
             reason = "Job is already being fired by the scheduler; not run again."
         return None, {"claimed": False, "success": False, "error": reason}
@@ -418,7 +432,7 @@ def _claim_for_manual_run(job_id: str, log_label: str):
         return None, {"claimed": True, "success": False, "error": str(e)}
 
 
-def _execute_job_now(job: Dict[str, Any], extra_prompt: Optional[str] = None) -> Dict[str, Any]:
+def _execute_job_now(job: dict[str, Any], extra_prompt: Optional[str] = None) -> dict[str, Any]:
     """Run a job now, outside the scheduler tick: claim via ``claim_job_for_fire`` (the ticker's
     CAS, so a concurrent tick cannot double-fire and next_run_at advances), then fire through
     the shared ``run_one_job`` body. Returns {"claimed", "success", "error"}."""
@@ -444,30 +458,32 @@ def _run_heartbeat(job_name: str):
         # job runs, so the watchdog sees a working tool instead of a silent one — mirrors the delegate_task
         # heartbeat pattern. Best-effort: if no activity callback is registered (direct Python callers,
         # tests), behavior is unchanged.
-        from tools.environments.base import get_activity_callback
+        from terminal_backends.environment import get_activity_callback
         # Capture on THIS thread: the callback is thread-local (installed by the tool
         # executor), so a freshly spawned thread cannot read it.
         activity_cb = get_activity_callback()
     except Exception:
         activity_cb = None
 
-    def _heartbeat_loop() -> None:
-        started = time.monotonic()
-        while not stop.wait(_CRON_RUN_HEARTBEAT_INTERVAL):
-            elapsed = time.monotonic() - started
-            if elapsed > _CRON_RUN_HEARTBEAT_CEILING:
-                # A run this long with an unlimited child watchdog is likely wedged.
-                logger.warning(
-                    "cronjob run heartbeat ceiling reached for job "
-                    "'%s' (%.0fs) — stopping heartbeat; gateway watchdog regains authority",
-                    job_name, elapsed)
-                return
-            try:
-                activity_cb(f"cronjob: running job '{job_name}' ({int(elapsed)}s elapsed)")
-            except Exception:
-                continue  # one transient callback error must not drop protection
-
     if activity_cb is not None:
+        cb = activity_cb
+
+        def _heartbeat_loop() -> None:
+            started = time.monotonic()
+            while not stop.wait(_CRON_RUN_HEARTBEAT_INTERVAL):
+                elapsed = time.monotonic() - started
+                if elapsed > _CRON_RUN_HEARTBEAT_CEILING:
+                    # A run this long with an unlimited child watchdog is likely wedged.
+                    logger.warning(
+                        "cronjob run heartbeat ceiling reached for job "
+                        "'%s' (%.0fs) — stopping heartbeat; gateway watchdog regains authority",
+                        job_name, elapsed)
+                    return
+                try:
+                    cb(f"cronjob: running job '{job_name}' ({int(elapsed)}s elapsed)")
+                except Exception:
+                    continue  # one transient callback error must not drop protection
+
         thread = threading.Thread(target=_heartbeat_loop, daemon=True, name="cronjob-run-heartbeat")
         thread.start()
     try:
@@ -478,13 +494,46 @@ def _run_heartbeat(job_name: str):
             thread.join(timeout=_CRON_RUN_HEARTBEAT_INTERVAL + 1)
 
 
-def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) -> Dict[str, Any]:
+def _manual_run_adapters(runner: Any) -> Any:
+    """Resolve live adapters for a manual run inside the gateway process.
+
+    ``runner.adapters`` is the launch profile's map; under multiplex the run executes with
+    ``HERMES_HOME`` bound to the owning profile, so delegate to ``profile_delivery_adapters``
+    (matching the ticker and ``gateway/cron_fire.py``) when the runner exposes
+    ``_profile_adapters``, keeping the ``_adapters_for_profile`` path for lightweight stubs.
+    Resolution errors propagate so the run fails closed instead of using the default bot (#124248).
+    """
+    if runner is None:
+        return None
+    if hasattr(runner, "_profile_adapters"):
+        profile = hermes_constants.profile_name_for_home(hermes_constants.get_hermes_home())
+        return scheduler_provider.profile_delivery_adapters(
+            profile,
+            adapters=getattr(runner, "adapters", None) or None,
+            default_profile=getattr(runner, "_primary_profile_name", None) or "default",
+            profile_adapters=getattr(runner, "_profile_adapters", None),
+            profile_bot_platforms=getattr(runner, "_profile_bot_platforms", None),
+        )
+    if hasattr(runner, "_adapters_for_profile"):
+        profile = hermes_constants.profile_name_for_home(hermes_constants.get_hermes_home())
+        adapters = runner._adapters_for_profile(profile)
+        if getattr(runner, "_is_shared_bot_satellite", lambda _p: False)(profile):
+            adapters = scheduler_preflight.shared_route_adapters_for_current_home(adapters)
+        return adapters
+    return getattr(runner, "adapters", None)
+
+
+def _run_claimed_job(job: dict[str, Any], extra_prompt: Optional[str] = None) -> dict[str, Any]:
     """Fire an already-claimed job through the shared ``run_one_job`` body (split from
     ``_execute_job_now`` so the background path can claim synchronously and hand the run
     to a worker). Returns {"claimed": True, "success": bool, "error": ...}."""
     job_id = job["id"]
     _registered = False
     fire_owner = None
+
+    registration_owner = object()
+    running_future = Future()
+    running_future.set_running_or_notify_cancel()
     try:
         from cron.scheduler import release_running_job, run_one_job, try_register_running_job
 
@@ -494,7 +543,9 @@ def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) ->
         # In-flight dedupe (idea from #53395 by @izumi0uu): the fire claim's TTL (300s) is routinely
         # outlived by real jobs, so it alone cannot stop a manual run from double-firing a job the ticker
         # (or another manual run) is still executing.
-        if not try_register_running_job(job_id):
+        if not try_register_running_job(
+            job_id, owner=registration_owner, future=running_future,
+        ):
             return {"claimed": True, "success": False, "error": _ALREADY_RUNNING_ERROR}
         _registered = True
 
@@ -509,23 +560,7 @@ def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) ->
         # standalone asyncio.run() loop raises errors like "Timeout context manager should be used inside a
         # task" and can break encrypted Matrix delivery (#61495 — salvaged from #63586 by @Fly-onlyone).
         runner = runner_ref() if callable(runner_ref) else None
-        adapters = getattr(runner, "adapters", None) if runner is not None else None
-        # ``runner.adapters`` is the LAUNCH profile's map; under multiplex the run executes with
-        # HERMES_HOME bound to the owning profile, so resolve that profile's adapters the way the
-        # ticker (``tick_adapters_for``) does — fail closed, never the default bot (#124248). A
-        # resolution error propagates to the ``except`` below and marks the run failed.
-        if runner is not None and hasattr(runner, "_adapters_for_profile"):
-            from hermes_constants import get_hermes_home, profile_name_for_home
-
-            profile = profile_name_for_home(get_hermes_home())
-            adapters = runner._adapters_for_profile(profile)
-            # A credentialless shared-bot satellite borrows the primary's bot for ROUTED targets
-            # only — the same grant the ticker's ``tick_adapters_for`` makes, never the full map.
-            if getattr(runner, "_is_shared_bot_satellite", lambda _p: False)(profile):
-                from cron.scheduler_preflight import (
-                    SharedRouteAdapters, _primary_profile_routes_for_current_home)
-
-                adapters = SharedRouteAdapters(adapters, _primary_profile_routes_for_current_home())
+        adapters = _manual_run_adapters(runner)
         gateway_loop = getattr(runner, "_gateway_loop", None) if runner is not None else None
         try:
             # run_one_job records last_run_at/last_status via mark_job_run; `job` is the
@@ -534,7 +569,7 @@ def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) ->
                 processed = run_one_job(job, adapters=adapters, loop=gateway_loop, extra_prompt=extra_prompt)
         finally:
             _registered = False
-            release_running_job(job_id)
+            release_running_job(job_id, owner=registration_owner)
         refreshed = get_job(job_id) or {}
         execution = None
         execution_id = job.get("execution_id")
@@ -558,20 +593,19 @@ def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) ->
         return {"claimed": True, "success": bool(processed and ok), "error": run_error}
     except Exception as e:
         logger.error("Failed to execute cron job %s immediately: %s", job_id, e)
-        if _registered:
-            # Raised before the run's own release (e.g. heartbeat setup): don't leave the
-            # job marked in-flight. Only release registrations WE took — a bare discard
-            # could erase a ticker-owned entry.
-            with contextlib.suppress(Exception):
-                release_running_job(job_id)
         with contextlib.suppress(Exception):
             mark_job_run(job_id, False, str(e), expected_fire_owner=fire_owner)
         return {"claimed": True, "success": False, "error": str(e)}
+    finally:
+        # Setup failures and BaseException must release only our registration.
+        if _registered:
+            release_running_job(job_id, owner=registration_owner)
+        running_future.set_result(None)
 
 
 def execute_job_for_event(
     job_ref: str, extra_prompt: Optional[str] = None
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Fire an existing cron job in response to an external event.
 
     Public entry point for event-driven triggers (the webhook adapter's
@@ -601,7 +635,7 @@ def execute_job_for_event(
     return _execute_job_now(job, extra_prompt=extra_prompt)
 
 
-def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[str]:
+def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, execution_id=None) -> Optional[str]:
     """Excerpt of the job's most recent saved output file for the background completion
     block (parent sees what the job produced). Never raises."""
     try:
@@ -614,8 +648,13 @@ def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[s
         text = files[-1].read_text(encoding="utf-8-sig", errors="replace").strip()
         if not text:
             return None
+        # Check after reading: a newer run may already own the latest file.
+        if execution_id:
+            if (latest_execution(job_id) or {}).get("id") != execution_id:
+                return None
         if len(text) > max_chars:
-            text = text[:max_chars] + f"\n… (truncated; full output: {files[-1]})"
+            path = to_agent_visible_cache_path(str(files[-1]), host_spill=True)
+            text = text[:max_chars] + f"\n… (truncated; full output: {path or 'unavailable in this sandbox'})"
         return text
     except Exception:
         return None
@@ -646,7 +685,7 @@ def _background_session_key(session_id: Optional[str]) -> str:
     """Routing key for a detached completion, captured on THIS thread (contextvars don't
     cross the pool). Empty string = no durable consumer."""
     try:
-        from tools.approval_context import get_current_session_key
+        from approval.context import get_current_session_key
         session_key = get_current_session_key(default="")
     except Exception:
         session_key = ""
@@ -656,9 +695,36 @@ def _background_session_key(session_id: Optional[str]) -> str:
     return session_key or (str(session_id) if session_id else "")
 
 
+def _run_session_usage(job_id: str, execution_id: Optional[str]) -> dict[str, Any]:
+    """``{"model", "api_calls"}`` the fire's run session recorded in state.db (summed over its
+    compression chain), or ``{}`` when no run session exists (no_agent job, refused fire)."""
+    if not execution_id:
+        return {}
+    from hermes_constants import get_hermes_home
+    from persistence.conversation.sessions import SessionWindow
+    from persistence.core.errors import PersistenceError
+    from persistence_assembly import open_persistence_reader
+    # A missing or locked state.db costs the notice its usage line, never the completion.
+    try:
+        with open_persistence_reader(get_hermes_home()) as reader:
+            run = next((r for r in reader.sessions.list_cron_job_runs(job_id, SessionWindow(limit=50))
+                        if r.cron_execution_id == execution_id), None)
+            if run is None:
+                return {}
+            rows = [row for sid in reader.lineage.chain(run.entry.session.session_id)
+                    if (row := reader.sessions.get(sid)) is not None]
+    except (PersistenceError, OSError) as exc:
+        logger.debug("cronjob run: run-session usage lookup failed for %s: %s", job_id, exc)
+        return {}
+    model = next((r.model for r in reversed(rows) if r.model), None)
+    return {"api_calls": sum(int(r.api_call_count or 0) for r in rows), **({"model": model} if model else {})}
+
+
 def _manual_run_completion(
-    res: Dict[str, Any], job_id: str, job_name: str, deliver: str, started_at: float) -> Dict[str, Any]:
-    """Async-delegation completion block for a finished background manual run."""
+    res: dict[str, Any], job_id: str, job_name: str, deliver: str, started_at: float,
+    execution_id: Optional[str] = None) -> dict[str, Any]:
+    """Async-delegation completion block for a finished background manual run. Model and API
+    calls come from the run's own session; without one they are omitted, never guessed."""
     duration = round(time.time() - started_at, 2)
     refreshed = get_job(job_id) or {}
     lines = [
@@ -669,18 +735,28 @@ def _manual_run_completion(
     ]
     if refreshed.get("next_run_at"):
         lines.append(f"Next scheduled run: {refreshed['next_run_at']}")
-    excerpt = _latest_job_output_excerpt(job_id)
+    # This completion re-enters the session that invoked action='run', not the job's delivery
+    # target. Repeating an externally delivered payload here leaks it into a second, possibly
+    # unrelated chat/thread. Keep it only when nobody else got it: a local job, or a delivery that
+    # failed on EVERY target (a partial failure already posted the output somewhere).
+    # A queued run can finish before the drain replaces the previous run's verification.
+    excerpt = None
+    if not deliver or deliver == "local":
+        excerpt = _latest_job_output_excerpt(job_id)
+    elif (execution_id and refreshed.get("last_delivery_reached_none")
+          and refreshed.get("last_delivery_reached_none_execution_id") == execution_id):
+        excerpt = _latest_job_output_excerpt(job_id, execution_id=execution_id)
     if excerpt:
         lines += ["--- JOB OUTPUT ---", excerpt]
     return {
         "status": "completed" if res.get("success") else "error", "summary": "\n".join(lines),
-        "error": res.get("error"), "api_calls": 0, "duration_seconds": duration,
+        "error": res.get("error"), "duration_seconds": duration, **_run_session_usage(job_id, execution_id),
     }
 
 
 def _try_dispatch_background_run(
-    job: Dict[str, Any], session_id: Optional[str] = None, extra_prompt: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
+    job: dict[str, Any], session_id: Optional[str] = None, extra_prompt: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
     """Claim ``job`` now (SYNCHRONOUSLY, so unrunnable jobs report immediately), then fire it
     on the async-delegation executor like ``delegate_task``'s background mode: the tool returns
     a handle and a ``type="async_delegation"`` completion re-enters as a fresh turn (role
@@ -735,8 +811,9 @@ def _try_dispatch_background_run(
         pass
 
     try:
-        from tools.async_delegation import _current_origin_session_id, dispatch_async_delegation
-        from tools.delegate_tool import _get_max_async_children
+        from agent.subagents.background import (  # health: allow PLC0415 -- manual runs still work without the async registry
+            ADMISSION_FAILED, _current_origin_session_id, dispatch_async_delegation,
+        )
         origin_session_id = _current_origin_session_id()
         # Read here, after the claim: any lookup failure runs the claimed job inline below.
         max_async_children = _get_max_async_children()
@@ -752,26 +829,37 @@ def _try_dispatch_background_run(
     from cron.scheduler import _normalize_deliver_value
     deliver = _normalize_deliver_value(claimed_job.get("deliver", "local"))
 
-    def _runner() -> Dict[str, Any]:
+    def _runner() -> dict[str, Any]:
         res = _run_claimed_job(claimed_job, extra_prompt=extra_prompt)
-        return _manual_run_completion(res, job_id, job_name, deliver, started_at)
+        # run_one_job stamps the fire's ledger id onto this claimed snapshot.
+        return _manual_run_completion(res, job_id, job_name, deliver, started_at,
+                                      (claimed_job or {}).get("execution_id"))
 
     dispatch = dispatch_async_delegation(
         goal=f"Manual run of cron job '{job_name}' ({job_id})",
         context=("Triggered via cronjob(action='run'). The job executed in its own "
                  "fresh cron session; this block reports its outcome."),
-        toolsets=None, role="cron_run", model=job.get("model"), session_key=session_key,
+        # model=None: the run session (via _runner) is the only source; a pin a refused fire never ran is not.
+        toolsets=None, role="cron_run", model=None, session_key=session_key,
         parent_session_id=str(session_id) if session_id else None, runner=_runner,
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         max_async_children=max_async_children)
     if dispatch.get("status") == "dispatched":
         return {"claimed": True, "dispatched": True, "delegation_id": dispatch.get("delegation_id")}
 
+    if dispatch.get("reason") == ADMISSION_FAILED:
+        try:
+            if not release_unstarted_manual_claim(claimed_job):
+                logger.warning("cronjob run: claim for %s changed or could not be released", job_id)
+        except Exception:  # health: allow BLE001 -- even if cleanup fails, never run the rejected job
+            logger.warning("cronjob run: could not release claim for %s", job_id, exc_info=True)
+        return {"claimed": False, "success": False, "error": dispatch["error"]}
+
     # Pool at capacity (or submit failure): the claim is already taken and must not be stranded.
     logger.info(
         "cronjob run: background pool unavailable (%s); running job '%s' inline.",
         dispatch.get("error", "rejected"), job_name)
-    result = _run_claimed_job(job, extra_prompt=extra_prompt)
+    result = _run_claimed_job(claimed_job, extra_prompt=extra_prompt)
     result["dispatched"] = False
     return result
 
@@ -781,7 +869,7 @@ def _try_dispatch_background_run(
 # job record for job-bound actions) and returns the JSON result string.
 # ---------------------------------------------------------------------------
 
-def _creation_admission_warnings(job: Dict[str, Any]) -> List[str]:
+def _creation_admission_warnings(job: dict[str, Any]) -> list[str]:
     """Return actionable warnings for costly or noisy cron job shapes.
 
     These are warnings rather than hard failures because both shapes can be
@@ -790,7 +878,7 @@ def _creation_admission_warnings(job: Dict[str, Any]) -> List[str]:
     Surfacing the risks in the create response lets the caller make that choice
     explicitly instead of discovering it later via fleet lint alerts.
     """
-    warnings: List[str] = []
+    warnings: list[str] = []
     if not job.get("no_agent") and not (job.get("model") and job.get("provider")):
         warnings.append(
             "Warning: this LLM cron does not explicitly pin both model and provider; "
@@ -887,7 +975,7 @@ def _cron_minute_field_min_gap_seconds(minute: str) -> Optional[int]:
     return min(gaps) * 60
 
 
-def _schedule_interval_seconds(schedule: Optional[Dict[str, Any]]) -> Optional[int]:
+def _schedule_interval_seconds(schedule: Optional[dict[str, Any]]) -> Optional[int]:
     """Best-effort seconds between fires for a PARSED schedule dict; None if
     unknown / one-shot. Mirrors cron-config-lint.interval_seconds so the
     create-time gate and the after-the-fact lint agree on cadence."""
@@ -947,7 +1035,7 @@ _PROVIDER_VENDOR_PREFIXES = (
 )
 
 
-def _vendor_of(name: Any, prefixes: Tuple[Tuple[str, str], ...]) -> Optional[str]:
+def _vendor_of(name: Any, prefixes: tuple[tuple[str, str], ...]) -> Optional[str]:
     text = str(name or "").strip().lower()
     for prefix, vendor in prefixes:
         if text.startswith(prefix):
@@ -957,7 +1045,7 @@ def _vendor_of(name: Any, prefixes: Tuple[Tuple[str, str], ...]) -> Optional[str
 
 def model_provider_vendor_mismatch(
     model_name: Any, provider_name: Any
-) -> Optional[Tuple[str, str]]:
+) -> Optional[tuple[str, str]]:
     """Return ``(model_vendor, provider_vendor)`` when the pair is provably
     cross-vendor, else None. Unknown names on either side -> None (fail-open)."""
     model_vendor = _vendor_of(model_name, _MODEL_VENDOR_PREFIXES)
@@ -998,7 +1086,7 @@ def _model_provider_vendor_error(model: Any, provider: Any) -> Optional[str]:
     return None
 
 
-def _creation_admission_error(job: Dict[str, Any]) -> Optional[str]:
+def _creation_admission_error(job: dict[str, Any]) -> Optional[str]:
     """Return a hard-block error string for a cron shape that must be refused at
     create/update time, or None if the job is admissible.
 
@@ -1075,7 +1163,7 @@ def _creation_admission_error(job: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _with_guidance(result: Dict[str, Any], job: Dict[str, Any], deliver: Optional[str]) -> Dict[str, Any]:
+def _with_guidance(result: dict[str, Any], job: dict[str, Any], deliver: Optional[str]) -> dict[str, Any]:
     """Attach mode/delivery guidance (create and update echo the same notes)."""
     _notes = _mode_guidance_notes(job, deliver)
     if _notes:
@@ -1083,7 +1171,7 @@ def _with_guidance(result: Dict[str, Any], job: Dict[str, Any], deliver: Optiona
     return result
 
 
-def _resolve_create_model(a: Dict[str, Any]) -> None:
+def _resolve_create_model(a: dict[str, Any]) -> None:
     """Resolve model/provider for an LLM cron (``no_agent=False``) IN PLACE on the arg dict.
 
     An unpinned LLM cron inherits the runtime PRIMARY (often Opus) at fire time — a silent cost
@@ -1108,13 +1196,13 @@ def _resolve_create_model(a: Dict[str, Any]) -> None:
     a["allow_flagship_reason"] = _flagship_reason_for_auto_pin(a["model"], auto_pin, a["allow_flagship_reason"])
 
 
-def _admission_warnings_for(job: Dict[str, Any], model_spec_warning: Optional[str]) -> List[str]:
+def _admission_warnings_for(job: dict[str, Any], model_spec_warning: Optional[str]) -> list[str]:
     """Create/update response warnings: an ignored model spec first, then the shape warnings."""
     warnings = _creation_admission_warnings(job)
     return [model_spec_warning, *warnings] if model_spec_warning else warnings
 
 
-def _action_create(a: Dict[str, Any]) -> str:
+def _action_create(a: dict[str, Any]) -> str:
     prompt, script = a["prompt"], a["script"]
     deliver = _normalize_deliver_param(a["deliver"])
     if not a["schedule"]:
@@ -1146,6 +1234,7 @@ def _action_create(a: Dict[str, Any]) -> str:
         or _validate_bot_chat_deliver(deliver)
         # failure_deliver shares deliver's grammar and validators.
         or _validate_bot_chat_deliver(_normalize_deliver_param(a["failure_deliver"]))
+        or _inbox_script_job_error(_no_agent, deliver, _normalize_deliver_param(a["failure_deliver"]))
         or (a["context_from"] and _validate_context_from_refs(
             [a["context_from"]] if isinstance(a["context_from"], str) else a["context_from"])))
     if error:
@@ -1171,22 +1260,32 @@ def _action_create(a: Dict[str, Any]) -> str:
     try:
         job = create_job_with_scheduler_registration(
             prompt=prompt or "", schedule=a["schedule"], name=a["name"], repeat=a["repeat"],
-            deliver=_resolve_cron_context_deliver(deliver),
-            origin=_origin_from_env(a["schedule"]),
+            # A Desktop/Web chat that is not the Bot Chat files agent results into the Inbox
+            # (cron/inbox.py); a script-only job writes no run session to file, so it keeps its default.
+            deliver=(_resolve_cron_context_deliver(deliver) if _no_agent
+                     else _inbox_default_deliver(_resolve_cron_context_deliver(deliver))),
+            origin=_origin_from_env(a["schedule"], _normalize_optional_job_value(a["timezone"])),
             skills=canonical_skills,
             model=_normalize_optional_job_value(a["model"]), provider=_normalize_optional_job_value(a["provider"]),
             allow_flagship_reason=a["allow_flagship_reason"],
             base_url=_normalize_optional_job_value(a["base_url"], strip_trailing_slash=True),
             script=_normalize_optional_job_value(script), context_from=context_from,
-            enabled_toolsets=a["enabled_toolsets"] or None, workdir=_normalize_optional_job_value(a["workdir"]),
+            # [] is an explicit zero-tool allowlist, not a clear back to the unrestricted default (#82010).
+            enabled_toolsets=a["enabled_toolsets"] if a["enabled_toolsets"] is not None else None,
+            workdir=_normalize_optional_job_value(a["workdir"]),
             no_agent=_no_agent, attach_to_session=a["attach_to_session"],
             monitor_script=_normalize_optional_job_value(a["monitor_script"]),
             monitor_url=_normalize_optional_job_value(a["monitor_url"]),
             # CLI-only lane: absent from CRONJOB_SCHEMA and the model dispatch (models don't pick models).
             reasoning_effort=a["reasoning_effort"], interpreter=a["interpreter"],
+            timezone=_normalize_optional_job_value(a["timezone"]),
+            grace_minutes=a["grace_minutes"],
+            jitter_seconds=a["jitter_seconds"],
             force_model_reason=a["force_model"],
             pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
+            catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
+            **({"owner_plugin": a["_owner_plugin"]} if a.get("_owner_plugin") else {}),
             **({"paused": a["paused"], "paused_reason": a["paused_reason"]}
                if a["paused"] is not False or a["paused_reason"] is not None else {}))
     except CronSchedulerRegistrationError as exc:
@@ -1213,7 +1312,7 @@ def _action_create(a: Dict[str, Any]) -> str:
     return _dumps(_with_guidance(_result, job, deliver))
 
 
-def _model_canonicalised(requested: Any, job: Dict[str, Any]) -> Optional[str]:
+def _model_canonicalised(requested: Any, job: dict[str, Any]) -> Optional[str]:
     """``stored as slot X, currently id Y`` when the store kept the slot for the id asked for
     (t_efde9d1a), else None. The tool has no ``force_model`` field, so the line names the CLI
     command; the job exists by now, so ``cron edit`` fits create too."""
@@ -1223,7 +1322,7 @@ def _model_canonicalised(requested: Any, job: Dict[str, Any]) -> Optional[str]:
                            keep="`hermes cron edit <job> --model <id> --force-model <reason>`")
 
 
-def _action_list(a: Dict[str, Any]) -> str:
+def _action_list(a: dict[str, Any]) -> str:
     jobs = [_format_job(job) for job in list_jobs(include_disabled=a["include_disabled"])]
     _result = {"success": True, "count": len(jobs), "jobs": jobs}
     # Same inert-job class as create; an empty list has nothing inert.
@@ -1234,7 +1333,7 @@ def _action_list(a: Dict[str, Any]) -> str:
     return _dumps(_result)
 
 
-def _action_remove(job: Dict[str, Any], a: Dict[str, Any]) -> str:
+def _action_remove(job: dict[str, Any], a: dict[str, Any]) -> str:
     job_id = job["id"]
     if not remove_job(job_id):
         return tool_error(f"Failed to remove job '{job_id}'", success=False)
@@ -1246,17 +1345,17 @@ def _action_remove(job: Dict[str, Any], a: Dict[str, Any]) -> str:
     })
 
 
-def _job_state_result(updated: Dict[str, Any]) -> str:
+def _job_state_result(updated: dict[str, Any]) -> str:
     _notify_provider_jobs_changed_safe()
     return _dumps({"success": True, "job": _format_job(updated)})
 
 
-def _refreshed_job_view(job_id: str) -> Dict[str, Any]:
+def _refreshed_job_view(job_id: str) -> dict[str, Any]:
     """Re-read so the response reflects the post-run last_run_at/last_status."""
     return _format_job(get_job(job_id) or {"id": job_id})
 
 
-def _action_run(job: Dict[str, Any], a: Dict[str, Any]) -> str:
+def _action_run(job: dict[str, Any], a: dict[str, Any]) -> str:
     job_id = job["id"]
     # `prompt` on run is transient per-fire context appended to the stored prompt, never
     # persisted; same strict scan as stored prompts.
@@ -1313,12 +1412,24 @@ def _action_run(job: Dict[str, Any], a: Dict[str, Any]) -> str:
     return _dumps({"success": True, "job": result})
 
 
-def _pick(updates: Dict[str, Any], job: Dict[str, Any], key: str) -> Any:
+def _pick(updates: dict[str, Any], job: dict[str, Any], key: str) -> Any:
     """Effective value of ``key`` after this update: pending update wins over the stored job."""
     return updates[key] if key in updates else job.get(key)
 
 
-def _update_core_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[str, Any]) -> Optional[str]:
+# Model-facing tri-state for ``wrap_response``: the tool cannot tell an omitted argument from an
+# explicit null, so "inherit" is the spelled-out reset. Real booleans and None (programmatic
+# callers, the CLI and dashboard lanes) pass through for update_job's strict normaliser to check.
+_WRAP_RESPONSE_MODES = {"on": True, "off": False, "inherit": None}
+
+
+def _wrap_response_override(value: Any) -> Any:
+    if isinstance(value, str) and value.strip().lower() in _WRAP_RESPONSE_MODES:
+        return _WRAP_RESPONSE_MODES[value.strip().lower()]
+    return value
+
+
+def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
     """prompt / name / deliver / skills / model pins; returns an error string or None."""
     prompt, deliver, skill, skills = a["prompt"], a["deliver"], a["skill"], a["skills"]
     if prompt is not None:
@@ -1346,6 +1457,10 @@ def _update_core_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[st
                 return bot_chat_error
             _norm_fd = _resolve_cron_context_deliver(_norm_fd)
         updates["failure_deliver"] = _norm_fd
+    if a["catch_up"] is not None:
+        updates["catch_up"] = a["catch_up"]
+    if a["wrap_response"] is not None:
+        updates["wrap_response"] = _wrap_response_override(a["wrap_response"])
     if skills is not None or skill is not None:
         canonical_skills = _canonical_skills(skill, skills)
         updates["skills"] = canonical_skills
@@ -1387,7 +1502,7 @@ def _update_core_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[st
     return _validate_cron_base_url(_pick(updates, job, "provider"), _pick(updates, job, "base_url"))
 
 
-def _update_script_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[str, Any]) -> Optional[str]:
+def _update_script_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
     """script / monitor_script / monitor_url (empty string clears); returns an error string or None."""
     monitor_script, monitor_url = a["monitor_script"], a["monitor_url"]
     for field, value in (("script", a["script"]), ("monitor_script", monitor_script)):
@@ -1405,7 +1520,7 @@ def _update_script_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[
     return None
 
 
-def _update_context_from(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[str, Any]) -> Optional[str]:
+def _update_context_from(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
     """context_from / continuity: empty string / list clears; otherwise every ref must
     exist. Stored as a list (or None) to match create_job()."""
     context_from, continuity = a["context_from"], a["continuity"]
@@ -1424,10 +1539,11 @@ def _update_context_from(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[s
     return None
 
 
-def _update_run_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[str, Any]) -> Optional[str]:
+def _update_run_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
     """enabled_toolsets / attach_to_session / workdir / no_agent / repeat / schedule."""
     if a["enabled_toolsets"] is not None:
-        updates["enabled_toolsets"] = a["enabled_toolsets"] or None
+        # [] is an explicit zero-tool allowlist, not a clear back to the unrestricted default (#82010).
+        updates["enabled_toolsets"] = a["enabled_toolsets"]
     if a["attach_to_session"] is not None:
         updates["attach_to_session"] = bool(a["attach_to_session"])
     if a["workdir"] is not None:
@@ -1447,8 +1563,23 @@ def _update_run_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[str
         repeat_state = dict(job.get("repeat") or {})
         repeat_state["times"] = normalize_repeat_value(a["repeat"])
         updates["repeat"] = repeat_state
+    if a["timezone"] is not None:
+        # '' clears the pin (the job inherits the profile timezone); update_job validates the key.
+        updates["timezone"] = _normalize_optional_job_value(a["timezone"]) or ""
+    if a["grace_minutes"] is not None:
+        # '' / null clears the override; 0 is a real value ("never catch up") and passes through.
+        updates["grace_minutes"] = (
+            None if isinstance(a["grace_minutes"], str) and not a["grace_minutes"].strip()
+            else a["grace_minutes"])
+        if _pick(updates, job, "grace_minutes") is not None:
+            kind = (_pick(updates, job, "schedule") or {}).get("kind")
+            if kind != "cron":
+                return "grace_minutes only applies to cron schedules."
+    if a["jitter_seconds"] is not None:
+        # 0 / '' clears it; update_job validates the value.
+        updates["jitter_seconds"] = a["jitter_seconds"]
     if a["schedule"] is not None:
-        parsed_schedule = parse_schedule(a["schedule"])
+        parsed_schedule = parse_schedule(a["schedule"], timezone=_pick(updates, job, "timezone"))
         updates["schedule"] = parsed_schedule
         updates["schedule_display"] = parsed_schedule.get("display", a["schedule"])
         if job.get("state") != "paused":
@@ -1461,14 +1592,19 @@ def _update_run_fields(job: Dict[str, Any], a: Dict[str, Any], updates: Dict[str
 _UPDATE_STEPS = (_update_core_fields, _update_script_fields, _update_context_from, _update_run_fields)
 
 
-def _action_update(job: Dict[str, Any], a: Dict[str, Any]) -> str:
-    updates: Dict[str, Any] = {}
+def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
+    updates: dict[str, Any] = {}
     for step in _UPDATE_STEPS:
         error = step(job, a, updates)
         if error:
             return tool_error(error, success=False)
     if not updates:
         return tool_error("No updates provided.", success=False)
+    # Checked on the job as it will be stored: either field may be the one this update changes.
+    inbox_error = _inbox_script_job_error(bool(_pick(updates, job, "no_agent")),
+                                          _pick(updates, job, "deliver"), _pick(updates, job, "failure_deliver"))
+    if inbox_error:
+        return tool_error(inbox_error, success=False)
     # Re-validate the admission gates on the EFFECTIVE job (Rules #20b, #5 I1, #4a): an update may
     # supply only `model` or only `provider`, so the cross-vendor check must run against the merged
     # pair, and an update that flips deliver->origin, tightens the cadence or re-enables a paused
@@ -1497,11 +1633,28 @@ def _action_update(job: Dict[str, Any], a: Dict[str, Any]) -> str:
 
 
 _JOBLESS_ACTIONS = {"create": _action_create, "list": _action_list}
+
+
+def _action_cancel(job: dict[str, Any], a: dict[str, Any]) -> str:
+    """Stop the job's LIVE run. Per-run, not per-schedule: the job keeps its next fire."""
+    from cron.cancellation import cancel_run
+
+    # The schedule is untouched, so no provider notification — nothing about future fires moved.
+    return _dumps({"job": _format_job(job), **cancel_run(job["id"], reason=a.get("reason"))})
+
+
+def _job_state_result_or_missing(job_id: str, updated: Optional[dict[str, Any]]) -> str:
+    if updated is None:
+        return tool_error(f"Job '{job_id}' not found.", success=False)
+    return _job_state_result(updated)
+
+
 _JOB_ACTIONS = {
     "remove": _action_remove, "update": _action_update,
     "run": _action_run, "run_now": _action_run, "trigger": _action_run,
-    "pause": lambda job, a: _job_state_result(pause_job(job["id"], reason=a["reason"])),
-    "resume": lambda job, a: _job_state_result(resume_job(job["id"])),
+    "pause": lambda job, a: _job_state_result_or_missing(job["id"], pause_job(job["id"], reason=a["reason"])),
+    "resume": lambda job, a: _job_state_result_or_missing(job["id"], resume_job(job["id"])),
+    "cancel": _action_cancel,
 }
 
 
@@ -1535,16 +1688,16 @@ def cronjob(
     deliver: Optional[str] = None,
     include_disabled: bool = False,
     skill: Optional[str] = None,
-    skills: Optional[List[str]] = None,
+    skills: Optional[list[str]] = None,
     model: Optional[str] = None,
     provider: Optional[str] = None,
     allow_flagship_reason: Optional[str] = None,
     base_url: Optional[str] = None,
     reason: Optional[str] = None,
     script: Optional[str] = None,
-    context_from: Optional[Union[str, List[str]]] = None,
+    context_from: Optional[str | list[str]] = None,
     continuity: Optional[bool] = None,
-    enabled_toolsets: Optional[List[str]] = None,
+    enabled_toolsets: Optional[list[str]] = None,
     workdir: Optional[str] = None,
     no_agent: Optional[bool] = None,
     attach_to_session: Optional[bool] = None,
@@ -1552,17 +1705,22 @@ def cronjob(
     monitor_url: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
     model_spec_warning: Optional[str] = None,
-    failure_deliver: Optional[Union[str, List[str]]] = None,
-    task_id: str = None,
+    failure_deliver: Optional[str | list[str]] = None,
+    catch_up: Optional[bool] = None,
+    wrap_response: Optional[bool | str] = None,  # bool, or the tool's on / off / inherit
     session_id: Optional[str] = None,
     paused: bool = False,
     paused_reason: Optional[str] = None,
     pinned: Optional[bool] = None,
     interpreter: Optional[str] = None,
-    force_model: Optional[str] = None) -> str:
+    timezone: Optional[str] = None,
+    grace_minutes: Optional[int | str] = None,
+    force_model: Optional[str] = None,
+    jitter_seconds: Optional[int | str] = None,
+    *, _owner_plugin: str | None = None,
+) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
-    del a["task_id"]  # unused but kept for handler signature compatibility
     try:
         normalized = (action or "").strip().lower()
         # Validate an optional per-job reasoning_effort override once, up front, so both create
@@ -1598,20 +1756,9 @@ def _script_description(home: str) -> str:
             "On update, '' clears.")
 
 
-def _cronjob_schema_overrides() -> dict:
-    """Rebuild the ``script`` path hint from the ACTIVE profile at every get_definitions(): the
-    static schema is built once per process, but the multiplexed gateway serves every profile from
-    that process, so a path baked in at import would name the launch profile's home (#95685)."""
-    params = copy.deepcopy(CRONJOB_SCHEMA["parameters"])
-    params["properties"]["script"]["description"] = _script_description("the profile home")
-    return {"parameters": params}
-
-
-CRONJOB_SCHEMA = {
+CRONJOB_SCHEMA: dict[str, Any] = {
     "name": "cronjob_manage",
-    "description": """Manage scheduled cron jobs: action='create' schedules a job from a prompt and/or skills; 'list' inspects jobs; 'update'/'pause'/'resume'/'remove' manage one by job_id (always list first — never guess job IDs); 'run' fires a job immediately in the BACKGROUND (returns a handle at once, outcome re-enters the conversation when done — do not wait or poll; optional 'prompt' adds transient context for that fire only).
-
-Jobs run on the main agent model (whatever the main agent model is set to when they fire) unless pinned.
+    "description": """Schedule recurring or one-off agent tasks (cron jobs): create, list, edit, run. action='create' schedules a job from a prompt and/or skills; 'list' inspects jobs; 'update'/'pause'/'resume'/'remove' manage one by job_id (always list first — never guess job IDs); 'run' fires a job immediately in the BACKGROUND (returns a handle at once, outcome re-enters the conversation when done — do not wait or poll; optional 'prompt' adds transient context for that fire only); 'cancel' stops a job's LIVE run without touching its schedule (a no-op when nothing is in flight).
 
 Jobs run in a fresh session with no current-chat context, so prompts must be self-contained, and the agent's FINAL RESPONSE is what gets delivered — cron runs are autonomous and cannot ask questions. Jobs run on the main agent model (whatever the main agent model is set to when they fire) unless the user pins one. Prefer updating an existing job over creating near-duplicates.""",
     "parameters": {
@@ -1621,11 +1768,11 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             "paused_reason": {"type": "string", "description": "Create only: auditable reason; requires paused=true."},
             "action": {
                 "type": "string",
-                "description": "One of: create, list, update, pause, resume, remove, run. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
+                "description": "One of: create, list, update, pause, resume, remove, run, cancel. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
             },
             "job_id": {
                 "type": "string",
-                "description": "Required for update/pause/resume/remove/run."
+                "description": "Required for update/pause/resume/remove/run/cancel."
             },
             "pinned": {
                 "type": "boolean",
@@ -1633,7 +1780,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             },
             "prompt": {
                 "type": "string",
-                "description": "For create: the full self-contained prompt (paired with any skills as the task instruction). For run: optional transient context for that single fire (never persisted)."
+                "description": "For create/update: the full self-contained prompt (when it runs goes in 'schedule'; data windows like 'since yesterday' stay here; paired with any skills as the task instruction). For run: optional transient context for that single fire (never persisted)."
             },
             "schedule": {
                 "type": "string",
@@ -1650,7 +1797,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             },
             "deliver": {
                 "type": "string",
-                "description": "Where the job's output is POSTED as a one-way message (the job itself always runs in a fresh session with no chat context). Omit to address the chat/topic this job was created from. Otherwise: 'local' (save only, no delivery), 'all' (every connected home channel, resolved at fire time), 'bot-chat' or 'bot-chat:<profile>' (inject into a Bot Chat as a real message), or platform:chat_id:thread_id (e.g. 'telegram:-1001234567890:17585'). Comma-combine like 'origin,all'."
+                "description": "Where the job's output is POSTED as a one-way message (the job itself always runs in a fresh session with no chat context). Omit to address the chat/topic this job was created from. Otherwise: 'local' (save only, no delivery), 'all' (every connected home channel, resolved at fire time), 'bot-chat' or 'bot-chat:<profile>' (inject into a Bot Chat as a real message), 'room:<room_id>' (post into a Bot Mode Group Chat; it starts a round only for members the output @mentions), 'inbox' (file the run into the Desktop/Web Inbox, where the user can reply to it), or platform:chat_id:thread_id (e.g. 'telegram:-1001234567890:17585'). Comma-combine like 'origin,all'. From a CLI or TUI chat the default writes the result into that chat's history as a note, seen when the chat is reopened and by its next turn, not as a live message; from a Desktop/Web chat (not Bot Chat) the default is 'inbox'."
             },
             "model": {
                 "type": "object",
@@ -1680,6 +1827,15 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
                 "items": {"type": "string"},
                 "description": "Optional ordered skill names loaded before the cron prompt. On update, [] clears."
             },
+            "catch_up": {
+                "type": "boolean",
+                "description": "Runs missed while the machine was off: true = run once on return, false = skip. Omit for the default (recurring run once, one-shots run late up to 6h, then skip)."
+            },
+            "wrap_response": {
+                "type": "string",
+                "enum": ["on", "off", "inherit"],
+                "description": "Per-job override for the 'Cronjob Response: <name>' header and 'To stop or manage this job...' footer around delivered output. 'on' wraps; 'off' delivers the raw output verbatim (useful for briefings meant to read clean); 'inherit' removes an override so the job follows the global cron.wrap_response again. Omit to leave it unchanged (a new job inherits)."
+            },
             "script": {
                 "type": "string",
                 "description": _script_description("the profile home")
@@ -1705,11 +1861,19 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             "enabled_toolsets": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional toolset names to restrict the job's agent to (e.g. [\"web\", \"terminal\"]) — cuts token overhead. Infer from the prompt. Omit for all default tools. On update, [] clears."
+                "description": "Optional toolset names to restrict the job's agent to (e.g. [\"web\", \"terminal\"]) — cuts token overhead. Infer from the prompt. Omit for all default tools. [] = an explicit zero-tool allowlist (the job's agent gets no toolsets, MCP servers included unless named); it is preserved as [], never widened back to the default."
             },
             "workdir": {
                 "type": "string",
                 "description": "Optional absolute existing path to run the job from: injects that directory's AGENTS.md/context files and anchors terminal/file tools there. On update, '' clears."
+            },
+            "timezone": {
+                "type": "string",
+                "description": "Optional IANA zone (e.g. 'America/New_York') the cron expression is read in, instead of the profile's. On update, '' clears."
+            },
+            "jitter_seconds": {
+                "type": "integer",
+                "description": "Optional: each cron slot starts a fixed 0..N seconds late (max 3600), so jobs sharing a schedule don't all fire at once. One-shots and manual runs stay exact. On update, 0 clears."
             },
             "attach_to_session": {
                 "type": "boolean",
@@ -1724,7 +1888,7 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
 }
 
 
-def _resolve_model_override(model_obj: Optional[Dict[str, Any]]) -> tuple:
+def _resolve_model_override(model_obj: Optional[dict[str, Any]]) -> tuple:
     """Resolve a model override object into (provider, model) for job storage.
 
     If provider is omitted, pins the current main provider from config so the
@@ -1778,7 +1942,7 @@ def _resolve_model_override(model_obj: Optional[Dict[str, Any]]) -> tuple:
 
 def _coerce_model_override_arg(
     model_arg: Any, provider_arg: Optional[str]
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Normalize the tool's ``model`` argument into the ``{model, provider}`` object
     ``_resolve_model_override`` expects, tolerating the common flat-string call shape.
 
@@ -1808,7 +1972,7 @@ def _coerce_model_override_arg(
         text = model_arg.strip()
         if not text:
             return (None, None)
-        obj: Dict[str, Any] = {"model": text}
+        obj: dict[str, Any] = {"model": text}
         prov = (provider_arg or "").strip() if isinstance(provider_arg, str) else ""
         if prov:
             obj["provider"] = prov
@@ -1845,7 +2009,8 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "allow_flagship_reason")
+    "paused_reason", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response",
+    "allow_flagship_reason")
 
 
 def _cronjob_handler(args, **kw):
@@ -1875,7 +2040,6 @@ def _cronjob_handler(args, **kw):
         model_spec_warning=spec_warning,
         monitor_script=_mon_script,
         monitor_url=_mon_url,
-        task_id=kw.get("task_id"),
         session_id=kw.get("session_id"),
         paused=args.get("paused", False),
         **{key: args.get(key) for key in _HANDLER_FORWARDED_ARGS},
@@ -1889,5 +2053,5 @@ registry.register(
     handler=_cronjob_handler,
     check_fn=check_cronjob_requirements,
     emoji="⏰",
-    dynamic_schema_overrides=_cronjob_schema_overrides,
+    compat_args=(*_HANDLER_FORWARDED_ARGS, "include_disabled", "monitor_script", "monitor_url"),
 )

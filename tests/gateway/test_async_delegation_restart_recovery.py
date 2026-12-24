@@ -8,7 +8,7 @@ import pytest
 
 from gateway.config import GatewayConfig
 from gateway.run import GatewayRunner, _format_gateway_process_notification
-from tools.process_registry import format_process_notification
+from terminal_backends.process_registry import format_process_notification
 
 
 def _record():
@@ -82,12 +82,12 @@ def test_gateway_recovery_runs_once_and_reresolves_current_credentials(tmp_path,
 
     with patch("hermes_cli.profiles.profiles_to_serve", return_value=[("default", Path(tmp_path))]), \
          patch("hermes_cli.config.load_config", return_value={"delegation": {"resume_on_restart": True}}), \
-         patch("tools.async_delegation.recover_async_delegations", side_effect=recover_side_effect) as recover, \
-         patch("tools.async_delegation.enqueue_pending_outbox", return_value=2) as replay, \
+         patch("agent.subagents.background.recover_async_delegations", side_effect=recover_side_effect) as recover, \
+         patch("agent.subagents.background.enqueue_pending_outbox", return_value=2) as replay, \
          patch("gateway.run._resolve_runtime_agent_kwargs_for_provider", return_value=runtime) as resolve, \
          patch("run_agent.AIAgent", return_value=built_parent) as agent_cls, \
          patch("tools.delegate_detached._acquire_session_db", return_value=None), \
-         patch("tools.delegate_tool.build_recovered_delegation_runner", return_value=returned_runner) as build:
+         patch("agent.subagents.spawn.build_recovered_delegation_runner", return_value=returned_runner) as build:
         first = runner._recover_async_delegations_once()
         second = runner._recover_async_delegations_once()
 
@@ -132,10 +132,10 @@ def test_gateway_recovery_continues_after_one_profile_registry_fails(tmp_path):
         "hermes_cli.config.load_config",
         return_value={"delegation": {"resume_on_restart": True}},
     ), patch(
-        "tools.async_delegation.recover_async_delegations",
+        "agent.subagents.background.recover_async_delegations",
         side_effect=[RuntimeError("corrupt registry"), {"claimed": 1}],
     ) as recover, patch(
-        "tools.async_delegation.enqueue_pending_outbox", return_value=1
+        "agent.subagents.background.enqueue_pending_outbox", return_value=1
     ) as replay:
         summary = runner._recover_async_delegations_once()
 
@@ -175,17 +175,17 @@ def test_gateway_recovery_reresolves_direct_endpoint_key_from_current_config(
             }
         },
     ), patch(
-        "tools.async_delegation.recover_async_delegations",
+        "agent.subagents.background.recover_async_delegations",
         side_effect=recover_side_effect,
     ), patch(
-        "tools.async_delegation.enqueue_pending_outbox", return_value=0
+        "agent.subagents.background.enqueue_pending_outbox", return_value=0
     ), patch(
         "gateway.run._resolve_runtime_agent_kwargs_for_provider",
         side_effect=AssertionError("configured direct key must not resolve parent provider"),
     ) as resolve, patch(
         "run_agent.AIAgent", return_value=built_parent
     ) as agent_cls, patch(
-        "tools.delegate_tool.build_recovered_delegation_runner",
+        "agent.subagents.spawn.build_recovered_delegation_runner",
         return_value=returned_runner,
     ):
         summary = runner._recover_async_delegations_once()
@@ -258,6 +258,8 @@ async def test_async_injection_ack_outcome_distinguishes_delivery_from_ended_ses
     runner.session_store._ensure_loaded = MagicMock()
     runner.session_store._entries = {
         "agent:main:telegram:dm:123": SimpleNamespace(
+            session_id="sess-parent",
+            platform=Platform.TELEGRAM,
             origin=SessionSource(
                 platform=Platform.TELEGRAM,
                 chat_id="123",

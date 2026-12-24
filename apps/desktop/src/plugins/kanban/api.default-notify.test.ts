@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const doors = vi.hoisted(() => ({
@@ -40,7 +41,7 @@ describe('default board event notifications', () => {
     const { taskKey } = await import('./api')
     let frame!: (data: unknown) => void
     dispose = bindApi(
-      (async () => ({ latest_event_id: 100 })) as never,
+      (async (path: string) => (path === '/boards' ? { current: 'drawer-board' } : { latest_event_id: 100 })) as never,
       { get: (_key, fallback) => fallback, set: vi.fn(), remove: vi.fn() },
       (_path, callback) => {
         frame = callback
@@ -69,14 +70,48 @@ describe('default board event notifications', () => {
     }
   })
 
-  it('an unselected tab pins the socket to default without asking the server (S7 D5)', async () => {
-    const rest = vi.fn(async () => ({ latest_event_id: 20 }))
+  it.each(['empty', 'rejected'])('preserves the live alias socket when board resolution is %s', async mode => {
+    const rest = vi.fn(async (path: string) => {
+      if (path === '/boards') {
+        if (mode === 'rejected') {
+          throw new Error('offline')
+        }
+
+        return { current: '' }
+      }
+
+      return { latest_event_id: 20 }
+    })
+
     const socket = vi.fn(() => vi.fn())
     dispose = bindApi(rest as never, { get: (_key, fallback) => fallback, set: vi.fn(), remove: vi.fn() }, socket)
-    await vi.waitFor(() => expect(socket).toHaveBeenCalledWith('/events?board=default&since=20', expect.any(Function)))
-    expect(rest).not.toHaveBeenCalledWith('/boards')
-    expect(rest).toHaveBeenCalledWith('/board?board=default')
+    await vi.waitFor(() => expect(socket).toHaveBeenCalledWith('/events?since=20', expect.any(Function)))
     expect(doors.notify).not.toHaveBeenCalled()
+  })
+
+  it.each(['selection', 'dispose'])('ignores alias resolution after %s', async change => {
+    let resolveBoards!: (value: unknown) => void
+
+    const boards = new Promise(resolve => {
+      resolveBoards = resolve
+    })
+
+    const rest = vi.fn(async (path: string) => (path === '/boards' ? boards : { latest_event_id: 30 }))
+    const socket = vi.fn(() => vi.fn())
+    dispose = bindApi(rest as never, { get: (_key, fallback) => fallback, set: vi.fn(), remove: vi.fn() }, socket)
+
+    if (change === 'selection') {
+      $boardSlug.set('chosen')
+      await vi.waitFor(() => expect(socket).toHaveBeenCalledWith('/events?board=chosen&since=30', expect.any(Function)))
+    } else {
+      dispose()
+      dispose = undefined
+    }
+
+    resolveBoards({ current: 'late' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(socket).toHaveBeenCalledTimes(change === 'selection' ? 1 : 0)
+    expect(rest).not.toHaveBeenCalledWith('/board?board=late')
   })
 
   it('does not resolve or override a caller-selected board', async () => {
@@ -95,6 +130,34 @@ describe('default board event notifications', () => {
     expect(rest).not.toHaveBeenCalledWith('/boards')
   })
 
+  it('notifies the first blocked event after a heartbeat-only first frame', async () => {
+    // Its own board: the notifier's baselines are module state shared with the test below.
+    let frame!: (data: unknown) => void
+    let latest = 100
+    const rest = vi.fn(async (path: string) =>
+      path === '/boards' ? { current: 'heartbeat-board' } : { latest_event_id: latest }
+    )
+    dispose = bindApi(rest as never, { get: (_key, fallback) => fallback, set: vi.fn(), remove: vi.fn() }, (_p, cb) => {
+      frame = cb
+
+      return vi.fn()
+    })
+    await vi.waitFor(() => expect(frame).toBeTypeOf('function'))
+    latest = 101
+    frame({ cursor: 101, events: [{ id: 101, kind: 'heartbeat', task_id: 'task' }] })
+    await vi.waitFor(() =>
+      expect(rest.mock.calls.filter(([path]) => path === '/board?board=heartbeat-board')).toHaveLength(2)
+    )
+    latest = 102
+    frame({
+      cursor: 102,
+      events: [{ id: 102, kind: 'blocked', task_id: 'task', payload: { reason: 'Need approval' } }]
+    })
+    await vi.waitFor(() =>
+      expect(doors.notify).toHaveBeenCalledWith(expect.objectContaining({ message: 'Need approval' }))
+    )
+  })
+
   it('pins the socket to the resolved board and notifies a post-baseline blocked event once', async () => {
     const callbacks: Array<(data: unknown) => void> = []
 
@@ -107,7 +170,11 @@ describe('default board event notifications', () => {
     let latest = 100
 
     const rest = vi.fn(async (path: string) => {
-      if (path === '/board?board=default') {
+      if (path === '/boards') {
+        return { current: 'default', boards: [{ slug: 'default' }] }
+      }
+
+      if (path === '/board?board=default' || path === '/board') {
         return { latest_event_id: latest }
       }
 

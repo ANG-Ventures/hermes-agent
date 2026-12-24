@@ -90,6 +90,11 @@ _os_open, _os_read, _os_close, _os_write, _os_exit = os.open, os.read, os.close,
 _pthread_kill = getattr(signal, "pthread_kill", None)
 _SIGURG = getattr(signal, "SIGURG", None)
 _set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+# Off Linux the RSS source is psutil, which tests also fake (``psutil.Process``).
+_PsutilProcess = None
+if not sys.platform.startswith("linux"):
+    with contextlib.suppress(ImportError):
+        from psutil import Process as _PsutilProcess
 _RLIMIT_AS_SAVED: tuple[int, int] | None = None  # (soft, hard) before configure() lowered it
 
 # Defaults. Raise per test with the markers; never edit these to make one test pass.
@@ -163,11 +168,13 @@ def _current_rss() -> int:
             return int(_read("/proc/self/statm").split()[1]) * _PAGE_SIZE
         except (OSError, ValueError, IndexError):
             pass
-    try:
-        import psutil
-    except ImportError:
-        return 0  # no RSS source: the wall clock still bounds the test
-    return psutil.Process().memory_info().rss
+    process = _PsutilProcess
+    if process is None:
+        try:
+            from psutil import Process as process
+        except ImportError:
+            return 0  # no RSS source: the wall clock still bounds the test
+    return process().memory_info().rss
 
 
 def _has_psutil() -> bool:

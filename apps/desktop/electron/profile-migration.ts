@@ -25,16 +25,8 @@ export interface MigrationDeps {
   readdirSync: (path: string, options?: { withFileTypes?: boolean }) => Dirent[]
   isHermesProcess: (pid: number) => boolean
   now: () => number
-  writeJson: (path: string, payload: MigrationDecision | (MigrationDecision & Record<string, unknown>)) => void
+  writeJson: (path: string, payload: MigrationDecision) => void
   isValidProfileName: (name: string) => boolean
-  /**
-   * True when the primary backend is a remote host (global remote / registry
-   * primary). Local gateway.pid files and state.db files then describe THIS
-   * machine, not the host the Desktop talks to, so they must not seed the
-   * active profile: a local-only profile 404s on the remote and the sidebar
-   * shows no sessions. Only the explicit legacy CLI choice is honored.
-   */
-  isRemote?: () => boolean
 }
 
 export interface MigrationDecision {
@@ -218,9 +210,8 @@ export function decideMigration(
 }
 
 /**
- * List named profile directory names under `profilesRoot`. A directory named
- * `default` is accepted if present (unusual) but production default is not a
- * child of this folder — see `withDefaultCandidate`.
+ * List named profile directory names under `profilesRoot`. A directory named `default` is accepted if present
+ * (unusual) but production default is not a child of this folder — see `withDefaultCandidate`.
  */
 export function listProfileDirs(deps: MigrationDeps): string[] {
   let entries: Dirent[]
@@ -272,32 +263,6 @@ export function readExistingPreference(
 }
 
 /**
- * Fields of an existing active-profile.json that the migration does not own
- * (e.g. the explicit `defaultRoute`). A repair rewrites only `profile` and
- * `_migrated`; everything else must survive it.
- */
-function preservedPreferenceFields(
-  desktopProfileConfigPath: string,
-  readFile: MigrationDeps['readFileSync']
-): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(readFile(desktopProfileConfigPath, 'utf8'))
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {}
-    }
-
-    const rest = { ...(parsed as Record<string, unknown>) }
-    delete rest.profile
-    delete rest._migrated
-
-    return rest
-  } catch {
-    return {}
-  }
-}
-
-/**
  * First-boot seed, plus repair of heuristic-owned files (`_migrated: true`).
  * User-selected files (no `_migrated`) are never overwritten. When a repaired
  * heuristic would now pick default, write `{ profile: null }` so Desktop drops
@@ -314,10 +279,8 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
 
   const legacyActive = readLegacyActiveProfile(deps.legacyActivePath, deps.readFileSync, deps.isValidProfileName)
 
-  // Remote primary: no local rung (running gateway, state.db) may seed.
-  const remote = Boolean(deps.isRemote?.())
-  const allProfiles = remote ? [] : withDefaultCandidate(listProfileDirs(deps))
-  const running = remote ? [] : findRunningGatewayProfiles(deps.profilesRoot, allProfiles, deps)
+  const allProfiles = withDefaultCandidate(listProfileDirs(deps))
+  const running = findRunningGatewayProfiles(deps.profilesRoot, allProfiles, deps)
   const candidates = running.length > 1 ? running : allProfiles
 
   const decision = decideMigration(legacyActive, running, candidates, deps, dbPath =>
@@ -329,10 +292,7 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
   // (legacy sticky / implicit default). Covers a lone default gateway.pid.
   if (!decision || decision.profile === 'default') {
     if (existing?.migrated) {
-      deps.writeJson(desktopProfileConfigPath, {
-        ...preservedPreferenceFields(desktopProfileConfigPath, deps.readFileSync),
-        profile: null
-      })
+      deps.writeJson(desktopProfileConfigPath, { profile: null })
 
       return true
     }
@@ -344,43 +304,7 @@ export function migrateActiveProfileIfMissing(desktopProfileConfigPath: string, 
     return false
   }
 
-  deps.writeJson(
-    desktopProfileConfigPath,
-    exists ? { ...preservedPreferenceFields(desktopProfileConfigPath, deps.readFileSync), ...decision } : decision
-  )
+  deps.writeJson(desktopProfileConfigPath, decision)
 
   return true
-}
-
-/**
- * True when a remote primary's `/api/profiles` body proves the stored active
- * profile does not exist there (every profile-scoped read would 404 and the
- * sidebar would show "No sessions yet"). Fail-open: an unreadable, empty or
- * malformed roster never drops the preference, and `default`/null never needs
- * dropping.
- */
-export function remoteLacksActiveProfile(active: null | string, profilesBody: unknown): boolean {
-  if (!active || active === 'default') {
-    return false
-  }
-
-  const rows = (profilesBody as { profiles?: unknown } | null)?.profiles
-
-  if (!Array.isArray(rows) || rows.length === 0) {
-    return false
-  }
-
-  const names = rows.map(row => {
-    const name = (row as { name?: unknown } | null)?.name
-
-    return typeof name === 'string' ? name.trim() : ''
-  })
-
-  // Any row whose name is missing or not a string makes the roster unreliable
-  // as proof of absence.
-  if (names.some(name => !name)) {
-    return false
-  }
-
-  return !names.includes(active)
 }

@@ -1,5 +1,6 @@
 """Tests for Discord channel_prompts resolution and injection."""
 
+import importlib.util
 import sys
 import threading
 import types
@@ -12,6 +13,8 @@ import pytest
 def _ensure_discord_mock():
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
         return
+    if "discord" not in sys.modules and importlib.util.find_spec("discord") is not None:
+        return  # the real library is installed: the adapter imports it
     discord_mod = types.ModuleType("discord")
     discord_mod.Intents = MagicMock()
     discord_mod.Intents.default.return_value = MagicMock()
@@ -63,7 +66,14 @@ def _make_adapter():
     adapter = object.__new__(DiscordAdapter)
     adapter.config = MagicMock()
     adapter.config.extra = {}
+    from plugins.platforms.discord.adapter import SemanticThreadRenames
+    adapter._semantic_thread_renames = SemanticThreadRenames()
     return adapter
+
+
+def _thread(discord_mod):
+    """A bare thread that passes the adapter's isinstance check, with the real library or the mock."""
+    return type("BareThread", (discord_mod.Thread,), {"__init__": lambda self: None, "parent": None})()
 
 
 def _make_runner():
@@ -122,8 +132,7 @@ class TestResolveChannelPrompts:
         thread silently fell back to a classic in-place branch instead of
         spawning a sibling thread under the parent channel.
         """
-        import sys
-        discord_mod = sys.modules["discord"]
+        from plugins.platforms.discord.adapter import discord as discord_mod
 
         adapter = _make_adapter()
         adapter.config.extra = {}
@@ -137,7 +146,7 @@ class TestResolveChannelPrompts:
         adapter._get_effective_topic = MagicMock(return_value=None)
 
         # A thread channel: instance of the (mocked) discord.Thread with a parent_id.
-        thread_channel = discord_mod.Thread()
+        thread_channel = _thread(discord_mod)
         thread_channel.id = 999
         thread_channel.name = "branch-thread"
         thread_channel.guild = SimpleNamespace(name="Wetlands")
@@ -159,15 +168,14 @@ class TestResolveChannelPrompts:
         """Uses the shared _get_parent_channel_id resolver: a resolved parent
         object wins over a (possibly-absent) bare parent_id — matching the
         regular-message path so the two can't drift (Greptile #230 P2)."""
-        import sys
-        discord_mod = sys.modules["discord"]
+        from plugins.platforms.discord.adapter import discord as discord_mod
         adapter = _make_adapter()
         adapter.config.extra = {}
         captured = {}
         adapter.build_source = lambda **kw: (captured.update(kw) or SimpleNamespace(**kw))
         adapter._get_effective_topic = MagicMock(return_value=None)
 
-        thread_channel = discord_mod.Thread()
+        thread_channel = _thread(discord_mod)
         thread_channel.id = 999
         thread_channel.name = "t"
         thread_channel.guild = SimpleNamespace(name="W")

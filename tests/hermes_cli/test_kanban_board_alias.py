@@ -53,23 +53,21 @@ def _write_aliases(mapping):
     return path
 
 
-def test_connect_on_unaliased_dead_slug_creates_phantom(kanban_home):
-    """Baseline: this is the defect. Without an alias the phantom appears.
+def _phantom(kanban_home, slug):
+    """An empty kanban.db with no board.json, as older versions left behind on a dead slug."""
+    kb.create_board(slug)
+    (kanban_home / "kanban" / "boards" / slug / "board.json").unlink()
 
-    Locks in the mechanism so a future refactor that silently changes it
-    is visible, and proves the alias test below is actually doing work.
-    """
+
+def test_connect_on_unaliased_dead_slug_is_refused(kanban_home):
+    """Baseline: without an alias a dead slug is refused and leaves nothing on disk (it used to
+    create a phantom board), which proves the alias test below is actually doing work."""
     boards = kanban_home / "kanban" / "boards"
     assert not (boards / "deadslug").exists()
 
-    conn = kb.connect(board="deadslug")
-    try:
-        assert (boards / "deadslug" / "kanban.db").exists()
-        assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
-        # The phantom has no board.json — it never went through create_board().
-        assert not (boards / "deadslug" / "board.json").exists()
-    finally:
-        conn.close()
+    with pytest.raises(ValueError, match="does not exist"):
+        kb.connect(board="deadslug")
+    assert not (boards / "deadslug").exists()
 
 
 def test_alias_redirects_retired_slug_to_live_board(kanban_home):
@@ -145,9 +143,7 @@ def test_list_boards_skips_empty_phantom_without_board_json(kanban_home):
     conn.commit()
     conn.close()
 
-    # Phantom: exactly what connect() on a dead slug leaves behind.
-    phantom = kb.connect(board="phantom")
-    phantom.close()
+    _phantom(kanban_home, "phantom")
     assert (kanban_home / "kanban" / "boards" / "phantom" / "kanban.db").exists()
 
     slugs = [b.get("slug") for b in kb.list_boards()]

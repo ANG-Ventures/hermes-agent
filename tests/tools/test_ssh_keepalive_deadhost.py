@@ -23,8 +23,8 @@ from pathlib import Path
 
 import pytest
 
-from tools.environments import ssh as ssh_env
-from tools.environments.ssh import SSHEnvironment
+from terminal_backends import ssh as ssh_env
+from terminal_backends.ssh import SSHEnvironment
 
 _SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
 pytestmark = pytest.mark.skipif(

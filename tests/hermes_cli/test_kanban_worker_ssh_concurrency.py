@@ -49,6 +49,7 @@ FAKE_SSH = textwrap.dedent(r'''
                 sys.exit(0)
             i += 2
             continue
+        i += a == "--"  # ends the options since upstream's argv hardening
         rest = args[i + 1:]  # args[i] is user@host
         break
     path = opts.get("ControlPath")
@@ -74,10 +75,17 @@ FAKE_SSH = textwrap.dedent(r'''
 
 WORKER = textwrap.dedent(r'''
     import json, os, sys
+    from pathlib import Path
+    from terminal_backends import ssh as ssh_backend
     from hermes_cli import kanban_worker_hosts as kwh
     from hermes_cli import kanban_worker_pool as kwp
     from tools.terminal_tool import _get_env_config
     from tools.terminal_tool_backends import _create_environment, _ssh_config_from_config
+
+    # One private control dir per test: the real one ($XDG_RUNTIME_DIR) outlives it.
+    control_dir = Path(os.environ["TMPDIR"]) / "hermes-ssh"
+    control_dir.mkdir(mode=0o700, exist_ok=True)
+    ssh_backend._open_control_dir = lambda: (control_dir, False)
 
     host = kwp.PoolHost(name="ci-box", ssh_host="ci-box", ssh_user="kanbanw", slots=6,
                         capacity_pct=0.8, absence="required", profiles=("daedalus",),

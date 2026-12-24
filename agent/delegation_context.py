@@ -13,6 +13,9 @@ from contextvars import ContextVar, Token
 from typing import Iterator, Mapping, MutableMapping, overload
 
 _DELEGATED_CHILD_CONTEXT: ContextVar[bool] = ContextVar("hermes_delegated_child_context", default=False)
+# The delegation's own id, fixed at entry: compression rotates the child's session id mid-run, and
+# resources scoped to the delegation (execute_code kernels) must keep one owner across rotations.
+_DELEGATION_ID: ContextVar[str] = ContextVar("hermes_delegation_id", default="")
 # Any in-process execution that is NOT the dispatcher-owned worker (cron jobs). Kept separate
 # so delegate_task-specific behaviour (subprocess env scrubbing, its error strings) is unchanged.
 _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatcher_owned_context", default=False)
@@ -134,10 +137,11 @@ def spare_dispatched_workers(procs: list) -> list:
 
 
 @contextmanager
-def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
+def delegated_child_context(session_id: str | None = None, *, delegation_id: str | None = None) -> Iterator[None]:
     """Mark child execution and isolate its task-local session identity. Even a context
     entered without an id must restore the parent's session ContextVar (child
-    construction calls ``set_current_session_id``)."""
+    construction calls ``set_current_session_id``). ``delegation_id`` (default *session_id*)
+    names the delegation for :func:`current_delegation_id` and outlives session id rotations."""
     from gateway.session_context import resolve_current_session_id
 
     root_token = None
@@ -147,12 +151,14 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
         root = _ROOT_BY_CHILD.get(session_id or "") or resolve_current_session_id() or ""
         root_token = _DELEGATION_ROOT.set(root)
     token = _DELEGATED_CHILD_CONTEXT.set(True)
+    id_token = _DELEGATION_ID.set(delegation_id or session_id or "")
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
 
         with scoped_current_session_id(session_id):
             yield
     finally:
+        _DELEGATION_ID.reset(id_token)
         _DELEGATED_CHILD_CONTEXT.reset(token)
         if root_token is not None:
             _DELEGATION_ROOT.reset(root_token)
@@ -252,6 +258,11 @@ def claim_kanban_worker_authority() -> bool:
     return owner == str(os.getpid())
 
 
+def current_delegation_id() -> str:
+    """The innermost delegation's id as entered (``""`` outside one), unchanged by compression."""
+    return _DELEGATION_ID.get()
+
+
 def enter_non_dispatcher_owned_context() -> Token[bool]:
     """Token form of :func:`non_dispatcher_owned_context` for long try/finally scopes."""
     return _NON_DISPATCHER_OWNED_CONTEXT.set(True)
@@ -284,6 +295,26 @@ def is_dispatcher_owned_worker_context() -> bool:
     if is_delegated_child_process_context() or _NON_DISPATCHER_OWNED_CONTEXT.get():
         return False
     return owns_kanban_worker_authority()
+
+
+def explicit_board_intent_is_pinned() -> bool:
+    """Whether an explicit kanban ``board=`` argument must still resolve through
+    the dispatcher-injected env pins (``HERMES_KANBAN_DB`` & friends) rather than
+    its own board directory.
+
+    True for in-process delegate children, descendants carrying
+    :data:`DELEGATED_CHILD_ENV_MARKER`, and dispatched workers
+    (``HERMES_KANBAN_TASK`` set). The pins are the "workers physically cannot
+    see other boards" isolation, and :func:`kanban_path_is_fenced` checks the
+    pinned path / fenced root — an explicit board that resolved elsewhere would
+    also escape that fence. Outside these fences an explicit board is the
+    caller's own intent and wins.
+    """
+    if _DELEGATED_CHILD_CONTEXT.get():
+        return True
+    if os.environ.get(DELEGATED_CHILD_ENV_MARKER):
+        return True
+    return bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip())
 
 
 def owned_kanban_task() -> str:
@@ -326,12 +357,15 @@ def scrub_kanban_env(env: Mapping[str, str] | MutableMapping[str, str]) -> dict[
     onto its scratch root and unfence the real one).
     """
     cleaned = {k: v for k, v in env.items() if k not in KANBAN_ENV_KEYS}
+    # Only the gateway mints ``kanban`` sessions: a descendant ``hermes chat`` sending it is refused.
+    if cleaned.get("HERMES_SESSION_SOURCE") == "kanban":
+        del cleaned["HERMES_SESSION_SOURCE"]
     inherited = str(env.get(DELEGATED_CHILD_ENV_MARKER) or "")
     cleaned[DELEGATED_CHILD_ENV_MARKER] = inherited if inherited and inherited != "1" else _fenced_kanban_root()
     return cleaned
 
 
-def kanban_path_is_fenced(path: "os.PathLike[str] | str") -> bool:
+def kanban_path_is_fenced(path: os.PathLike[str] | str) -> bool:
     """Whether Kanban mutations at *path* (a board DB or board-metadata root) are denied for this
     process: always for an in-process delegate child (the parent's own board); for a spawned
     descendant only when *path* is the dispatcher-pinned ``HERMES_KANBAN_DB`` or lies under the

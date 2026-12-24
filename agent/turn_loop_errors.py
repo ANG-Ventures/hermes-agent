@@ -104,9 +104,9 @@ def handle_outer_loop_error(
     )
 
     if _is_local_processing_error:
-        error_msg = f"Error during local message processing after API call #{api_call_count}: {str(e)}"
+        error_msg = f"Error during local message processing after API call #{api_call_count}: {e!s}"
     else:
-        error_msg = f"Error during API call #{api_call_count}: {str(e)}"
+        error_msg = f"Error during API call #{api_call_count}: {e!s}"
     # t_110f649d: an exception message can echo request or tool text; every copy below (tool row, exit
     # reason, chat reply) is card-masked. The traceback in agent.log stays raw.
     from agent.redact_cards import mask_tool_result_content

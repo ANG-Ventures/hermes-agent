@@ -1561,7 +1561,7 @@ def test_refused_fork_completed_wake_delivered_after_its_pr_merged(env, row, del
 def test_wake_runner_turns_a_builder_refusal_into_no_child(monkeypatch):
     """``_run_child_once``: delegate_task reports the builder's refusal as an error result; the runner
     tells it from any other error by the recorded reason and raises, so no fallback child runs."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     from tools import delegate_tool_fork as fork
 
     def fake_delegate_task(**kw):
@@ -1602,7 +1602,7 @@ def test_context_overflow_child_requeues_wake_across_failed_home_admission(env, 
 @pytest.mark.parametrize("stop", [True, False])
 def test_child_stop_attribution_preserves_wake(env, stop):
     """Exercise delegate-result decoding as well as the durable failure handback."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from gateway.run import _INTERRUPT_REASON_STOP
 
     tid = _card(env)
@@ -1626,7 +1626,7 @@ def test_child_stop_attribution_preserves_wake(env, stop):
 def test_safeguard_refused_child_tells_owner_what_was_lost_and_keeps_card_state(env):
     """t_c4e82186: a child the provider's safety filter refused gets an owner line naming the card,
     what was not read and the command to read it; the card's state is untouched (deadman covers it)."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tid = _card(env)
     _worker_close(tid)
@@ -1654,7 +1654,7 @@ def test_safeguard_refused_child_tells_owner_what_was_lost_and_keeps_card_state(
 def test_shutdown_interrupted_child_leaves_claim_open_then_redispatches_on_next_boot(env, caplog, how):
     """t_abf5cae7: a drain-timeout interrupt is the restart's, not a child fault. No warning line,
     no re-delivered wake, the claim stays open; the next boot's reconcile redispatches it once."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
 
     tid = _card(env)
@@ -1695,7 +1695,7 @@ def test_shutdown_interrupted_child_leaves_claim_open_then_redispatches_on_next_
 def test_interrupt_outside_shutdown_still_fails_without_partial_output(env):
     """Watchdog/provider interrupts keep today's failed + warning path; the reason names the cause,
     never the child's partial output, and is never empty."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tid = _card(env)
     _worker_close(tid)

@@ -9,20 +9,27 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import dataclasses
 import functools
 import logging
 import time
-from contextlib import nullcontext, suppress
-from typing import TYPE_CHECKING, Any, Optional
+import uuid
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, Optional, cast
 
+from gateway.config import Platform
+from gateway.delivery import prime_revived_egress
+from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_busy import chat_queue_in_process
+from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
-    from gateway.run import GatewayRunner  # noqa: F401
-    from gateway.run_turn_runner import TurnRunner  # noqa: F401
+    from gateway.run import GatewayRunner
 
 # Log-record parity with the origin module.
+# A queued tick's admission commits right after its claim is saved; never release a claim younger than this.
+_QUEUED_TICK_GRACE_SECONDS = 30.0
+
 logger = logging.getLogger("gateway.run")
 
 # True while the post-turn hooks run as the adapter's post-delivery callback: that slot has already
@@ -49,6 +56,19 @@ def _goal_idle_wake_sub(prompt: str, mgr: Any, max_checkins: int) -> str:
     return "park expired"
 
 
+def _goal_reply(event: Any, is_internal: bool) -> str | tuple[tuple[int, str], ...]:
+    """The human portion of this turn, never a gateway wake, hidden prompt or prior transcript row."""
+    from gateway.response_filters import display_kind_for_event
+    if (event is None or is_internal or getattr(event, "inherit_channel_pin", False)
+            or display_kind_for_event(event) or (getattr(event, "metadata", None) or {}).get("turn_author")):
+        return ""
+    reply = getattr(event, "_goal_reply", None)
+    if reply is not None:
+        return reply
+    reply = getattr(event, "text", None)
+    return reply if isinstance(reply, str) else ""
+
+
 class GatewayGoalsMixin:
     """Goal/heartbeat continuation, post-turn hooks and loop-wakeup watcher methods for GatewayRunner."""
 
@@ -71,11 +91,11 @@ class GatewayGoalsMixin:
             return {}
 
     def _goal_max_turns_from_config(self) -> int:
-        """Configured /goal turn budget (default 20)."""
+        """Configured /goal turn budget."""
         try:
-            return int(self._goals_config().get("max_turns", 20) or 20)
+            return int(self._goals_config().get("max_turns", DEFAULT_MAX_TURNS) or DEFAULT_MAX_TURNS)
         except Exception:
-            return 20
+            return DEFAULT_MAX_TURNS
 
     def _goal_int_setting(self, key: str, default: int) -> int:
         """``goals.<key>`` as a non-negative int; ``default`` when unset or malformed (0 is honored)."""
@@ -90,7 +110,7 @@ class GatewayGoalsMixin:
         init on the loop thread and freezes the loop. The executor hop keeps the profile home
         override alive under multiplex; a failed warm-up is a bounded stall, never a crash."""
         try:
-            from hermes_cli.goals import _get_session_db as _warm_goals_db
+            from hermes_cli.goals.manager import _get_session_db as _warm_goals_db
 
             await self._run_in_executor_with_context(_warm_goals_db)
         except Exception as exc:
@@ -125,7 +145,7 @@ class GatewayGoalsMixin:
             hop.add_done_callback(_orphaned)
             raise
 
-    async def _session_entry_for_manager(self, event: "MessageEvent", label: str):
+    async def _session_entry_for_manager(self, event: MessageEvent, label: str):
         """Session entry for a /goal or /heartbeat manager, or None when lookup fails. Warms the
         SessionDB cache first (a cold cache drops the first write while the reply claims it was
         set). Internal events never touch activity (idle/daily reset clock)."""
@@ -139,7 +159,7 @@ class GatewayGoalsMixin:
             return None
         return session_entry if getattr(session_entry, "session_id", None) else None
 
-    async def _manager_for_event(self, event: "MessageEvent", kind: str, load):
+    async def _manager_for_event(self, event: MessageEvent, kind: str, load):
         """``(manager, session_entry)`` for *kind* ("goal"/"heartbeat"), or ``(None, None)``.
         ``load()`` imports the manager class and returns a ``session_id -> manager`` factory."""
         try:
@@ -153,7 +173,7 @@ class GatewayGoalsMixin:
         # Construction reads state.db (SessionDB.get_meta on the db lock): off the loop thread.
         return await self._run_in_executor_with_context(factory, session_entry.session_id), session_entry
 
-    async def _get_goal_manager_for_event(self, event: "MessageEvent"):
+    async def _get_goal_manager_for_event(self, event: MessageEvent):
         """Return ``(GoalManager, session_entry)`` for this event, or ``(None, None)``."""
         def _load():
             from hermes_cli.goals import GoalManager
@@ -161,7 +181,7 @@ class GatewayGoalsMixin:
             return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns)
         return await self._manager_for_event(event, "goal", _load)
 
-    async def _get_heartbeat_manager_for_event(self, event: "MessageEvent"):
+    async def _get_heartbeat_manager_for_event(self, event: MessageEvent):
         """Return ``(HeartbeatManager, session_entry)`` for this event, or ``(None, None)``."""
         def _load():
             from hermes_cli.heartbeat import HeartbeatManager
@@ -176,12 +196,16 @@ class GatewayGoalsMixin:
         The stored source's ``message_id`` is the message that registered the watch; a synthetic
         prompt is not a reply to it, so it is dropped or every progress bubble and final reply
         would quote that stale message (Telegram DM topics route anchorless via the topic id).
+        ``replace_source`` keeps the receiving-adapter provenance native admission reads.
         ``wake_kind`` / ``wake_sub`` name the wake for its progress header (``gateway.wake_kind``).
         """
+        from gateway.session_identity import replace_source
         from gateway.wake_kind import wake_meta
-        source = dataclasses.replace(source, message_id=None) if getattr(source, "message_id", None) else source
-        return MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
-                            wake_kind=wake_kind, metadata=wake_meta(sub=wake_sub))
+        source = replace_source(source, message_id=None) if getattr(source, "message_id", None) else source
+        return MessageEvent(
+            text=text, message_type=MessageType.TEXT, source=source, internal=internal,
+            inherit_channel_pin=True, wake_kind=wake_kind, metadata=wake_meta(sub=wake_sub),
+        )
 
     def _register_heartbeat_watch(self, quick_key: str, source: Any, session_id: str) -> None:
         """Track the canonical route and start the restart-recoverable poller."""
@@ -214,8 +238,33 @@ class GatewayGoalsMixin:
             session_id = current
             watch[quick_key] = (source, session_id)
         adapter = self._delivery_adapter_for(source)
-        if adapter is None or not adapter._message_handler:
+        from gateway.session_local import LocalSessionAdapter
+        from gateway.session_viewer_automation import viewer_driven
+        local = isinstance(adapter, LocalSessionAdapter)
+        # A local chat has no message handler: its owner admits the tick (``admit_heartbeat``).
+        if adapter is None or not (adapter._message_handler or local):
             return
+        if local and viewer_driven(adapter.authority, source.chat_id, "viewer_heartbeat"):
+            return  # the classic CLI's watchdog fires it: that CLI paints only the turns it submits
+        from agent.estop import check_paused
+
+        if check_paused("heartbeat", logger):
+            return  # `hermes pause`: leave the tick unclaimed so it fires after `hermes resume`
+        # Both lanes below answer through this adapter: warm a Relay's egress routing first.
+        self._prime_revived_route(adapter, source)
+        # Under an authority the tick is admitted to its FIFO. A route that has committed no human
+        # input yet (only slash commands) gives that admission no provenance to borrow, and the
+        # authority refuses a non-internal synthetic event too: the tick runs as an internal turn
+        # there, as a /loop tick does when ``admit_route_wake`` declines.
+        internal = False
+        if getattr(self, 'session_authority', None) is not None and not chat_queue_in_process(self, source):
+            from gateway.run_heartbeat_acceptance import admit_heartbeat
+            if await admit_heartbeat(self, adapter, source, session_id, quick_key):
+                return
+            if not await self._authorize_source_prepared(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    source, lambda: self._revived_sender_authorized(source, "heartbeat", session_id)):
+                return  # an internal turn skips the inbound allowlist: re-check the saved sender
+            internal = True
         if (
             self._is_session_running(quick_key)
             or quick_key in adapter._active_sessions
@@ -240,11 +289,11 @@ class GatewayGoalsMixin:
             return
         if not prompt:
             return
-        event = self._synthetic_prompt_event(source, prompt, wake_kind="heartbeat")
+        event = self._synthetic_prompt_event(source, prompt, internal=internal, wake_kind="heartbeat")
         event.metadata["gateway_session_key"] = quick_key
         event._heartbeat_execution_started = False
-        # Provenance read by display_kind_for_event / the turn's quiet surfaces; the event stays
-        # non-internal so authorization and the emergency stop still apply.
+        # Provenance read by display_kind_for_event / the turn's quiet surfaces; without an
+        # authority the event stays non-internal so authorization and the emergency stop still apply.
         event._heartbeat_session_id = session_id
         # A pinned route skips topic recovery: no await between the idle
         # check and adapter claim. FIFO alone never wakes an idle session.
@@ -257,6 +306,26 @@ class GatewayGoalsMixin:
                 task.add_done_callback(lambda done: settle_heartbeat_attempt(event, mgr))
             elif quick_key not in adapter._active_sessions:
                 await self._run_in_executor_with_context(mgr.abandon_fire)
+
+    def _revived_sender_authorized(self, source: Any, kind: str, session_id: str) -> bool:
+        """Whether the sender who saved this heartbeat or /loop may still start turns. Its internal
+        turn bypasses the inbound allowlist, so a sender the operator has since removed is re-checked
+        here with the same rule an ordinary message meets; a refusal is logged once per session."""
+        if self._is_user_authorized_for_source(source):
+            return True
+        warned = self.__dict__.setdefault("_revived_unauthorized_warned", set())
+        if (kind, session_id) not in warned:
+            warned.add((kind, session_id))
+            logger.warning("%s for session %s not fired: its sender is no longer authorized on %s",
+                           kind, session_id, getattr(getattr(source, "platform", None), "value", "?"))
+        return False
+
+    @staticmethod
+    def _prime_revived_route(adapter: Any, source: Any) -> None:
+        """Warm *adapter*'s per-chat egress routing (a Relay's) before a prompt revived from saved
+        state (heartbeat, /loop wakeup) answers through it. Those caches fill only on live inbound,
+        so after a restart the reply would leave without the chat's ``user_id`` and be declined."""
+        prime_revived_egress(adapter, MessageEvent(text="", source=source))
 
     def _start_heartbeat_poller(self) -> None:
         """Start the single gateway-wide heartbeat poll task (idempotent)."""
@@ -295,6 +364,16 @@ class GatewayGoalsMixin:
 
     async def _send_goal_status_notice(self, source: Any, message: str) -> None:
         """Send a /goal judge status line back to the originating chat/thread."""
+        if getattr(source, "platform", None) == Platform.LOCAL:
+            # The local adapter's send is a no-op (viewers read the event stream): main's TUI
+            # painted the verdict from ``status.update {kind: goal}``.
+            from gateway.session_authorities import active_authority
+            authority = active_authority(self)
+            live = authority.sessions.get(source.chat_id) if authority is not None else None
+            if live is not None:
+                live.event_stream.publish(source.chat_id, {"kind": "goal", "text": message},
+                                          event_type="status.update")
+            return
         adapter = self._goal_notice_adapter(source)
         if not adapter:
             return
@@ -307,7 +386,9 @@ class GatewayGoalsMixin:
                 "goal continuation: status send failed: %s", getattr(result, "error", "unknown error"),
             )
 
-    async def _defer_goal_status_notice_after_delivery(self, source: Any, message: str) -> None:
+    async def _defer_goal_status_notice_after_delivery(
+        self, source: Any, message: str, *, run_generation: int | None = None,
+    ) -> None:
         """Send a /goal status line after the main response is delivered.
 
         The adapter sends the agent response after this caller returns, so for reading order use
@@ -328,8 +409,13 @@ class GatewayGoalsMixin:
             session_key = self._session_key_for_source(source)
         if session_key and not _AFTER_DELIVERY.get() and hasattr(adapter, "register_post_delivery_callback"):
             try:
-                active = getattr(adapter, "_active_sessions", {}).get(session_key)
-                generation = getattr(active, "_hermes_run_generation", None) if active is not None else None
+                # Authority-run busy follow-ups have no per-turn adapter guard. Their own
+                # event's generation must win over the shared guard (or lack of one), or this
+                # /goal notice turns a generated bubble-cleanup slot into a generationless one.
+                generation = run_generation
+                if generation is None:
+                    active = getattr(adapter, "_active_sessions", {}).get(session_key)
+                    generation = getattr(active, "_hermes_run_generation", None) if active is not None else None
                 adapter.register_post_delivery_callback(session_key, _deliver, generation=generation)
                 return
             except Exception as exc:
@@ -349,14 +435,18 @@ class GatewayGoalsMixin:
         if not sid:
             return None
         await self._warm_goals_session_db(label)
+        # The manager loads its state from state.db on construction: off the loop, in this scope.
         return await self._run_in_executor_with_context(factory, sid)
 
     async def _post_turn_goal_continuation(
         self, *, session_entry: Any, source: Any, final_response: str, event: Any = None, goal_pin: Any = None,
-        turn_completed: bool = True,
+        turn_completed: bool = True, run_generation: int | None = None, turn_received_at: float | None = None,
+        stop_epoch: int | None = None, user_message: str | tuple[tuple[int, str], ...] = "",
     ) -> None:
         """Run the goal judge after a gateway turn (AFTER delivery) and, if still active, enqueue a
-        continuation through the adapter FIFO so a simultaneous real user message takes priority."""
+        continuation through the adapter FIFO so a simultaneous real user message takes priority.
+        A goal set after the turn arrived (a local mid-run /goal) is not judged by it: its client
+        submits the kickoff once the turn settles."""
         if goal_pin is GOAL_PIN_FAILED:  # the turn-end pin could not be read: never judge unpinned
             return
         def _load():
@@ -365,7 +455,10 @@ class GatewayGoalsMixin:
             return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns)
 
         mgr = await self._post_turn_manager(session_entry, "goal continuation", "goals", _load)
-        if mgr is None or not mgr.is_active():
+        # A goal paused waiting on the user is judged too: this reply may clear its blocker.
+        if mgr is None or not mgr.judges_after_turn():
+            return
+        if turn_received_at is not None and turn_received_at < mgr.state.created_at:
             return
         # The turn raised (e.g. agent construction failed): the reply is the gateway's error notice,
         # not agent output. Judging it re-queued a continuation that failed the same way every ~10 s
@@ -399,13 +492,14 @@ class GatewayGoalsMixin:
                 and not getattr(event, "_goal_chain_not_self", False)):
             return
 
-        _bg_procs, _active_deleg = None, 0
-        with suppress(Exception):
-            from hermes_cli.goals import count_active_delegations, gather_background_processes as _gather_bg
-            # Only THIS session's processes (gateway turns register under turn_ctx.session_id):
-            # subagents' pollers must not park the parent's goal.
-            _bg_procs = _gather_bg(owner_task_id=getattr(session_entry, "session_id", None) or None)
-            _active_deleg = count_active_delegations(getattr(session_entry, "session_id", None))
+        # A claimed event is constructed at dequeue. Only its original admission order
+        # tells us which parts were sent after the question, including across restarts.
+        if isinstance(user_message, tuple):
+            mark = mgr.state.blocker_seq if mgr.awaiting_user() else 0
+            user_message = "\n\n".join(text for seq, text in user_message
+                                       if mark is not None and seq > mark and isinstance(text, str))
+        elif mgr.awaiting_user() and not mgr.state.accepts_reply_at(turn_received_at):
+            user_message = ""
 
         # judge_goal() is a synchronous aux-LLM HTTP call (10-40 s; would block Discord heartbeats).
         # _run_in_executor_with_context carries the profile secret scope / aux runtime contextvars
@@ -452,19 +546,29 @@ class GatewayGoalsMixin:
                 and getattr(event, "_goal_chain_not_self", False)):
             _goal_turn, _real_event = False, True
             _user_spoke = _user_spoke or bool(getattr(event, "_goal_chain_person", False))
+
+        def judge():  # a goal replaced while the judge ran keeps its row: no stale save or continuation
+            with mgr.unless_replaced():
+                result = mgr.evaluate_after_turn(
+                    final_response or "", **({"baseline": goal_pin[0]} if goal_pin else {}),
+                    user_initiated=bool(user_message), user_message=user_message, real_event=_real_event,
+                    made_tool_calls=_made_tools, no_progress_turns=_no_progress,
+                    turn_effect=_effect, user_spoke=_user_spoke or _goal_turn,
+                    nudge_on_read_only_turns=_nudge_read_only, checkin_minutes=_checkin, max_checkins=_max_checkins,
+                    turn_completed=turn_completed, human_message=_user_spoke,
+                    max_incomplete_turns=self._goal_int_setting("max_incomplete_turns", DEFAULT_MAX_INCOMPLETE_TURNS),
+                    goal_self_turn=_self_turn,
+                )
+                if mgr.superseded:
+                    return mgr.continue_after_edit(result) or result
+                return result
         decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(
-                final_response or "", **({"baseline": goal_pin[0]} if goal_pin else {}), user_initiated=True, background_processes=_bg_procs,
-                active_delegations=_active_deleg, real_event=_real_event,
-                made_tool_calls=_made_tools, no_progress_turns=_no_progress,
-                turn_effect=_effect, user_spoke=_user_spoke or _goal_turn,
-                nudge_on_read_only_turns=_nudge_read_only, checkin_minutes=_checkin, max_checkins=_max_checkins,
-                turn_completed=turn_completed, human_message=_user_spoke,
-                max_incomplete_turns=self._goal_int_setting("max_incomplete_turns", DEFAULT_MAX_INCOMPLETE_TURNS),
-                goal_self_turn=_self_turn,
-            ),
+            judge,
         )
         _sid = getattr(session_entry, "session_id", "?")
+        if mgr.superseded:
+            logger.info("goal continuation for %s dropped: goal changed while the judge ran", _sid)
+            return
         if decision.get("held"):
             logger.info(
                 "goal continuation held for %s%s: turn effect %s, user_spoke=%s (next nudge: %s)",
@@ -485,47 +589,89 @@ class GatewayGoalsMixin:
             msg = ""
         # Deferred until the visible final response is delivered, else "✓ Goal achieved" precedes it.
         if msg and source is not None:
-            await self._defer_goal_status_notice_after_delivery(source, msg)
+            await self._defer_goal_status_notice_after_delivery(
+                source, msg, run_generation=run_generation)
         prompt = decision.get("continuation_prompt") or ""
         if not decision.get("should_continue") or not prompt or source is None:
             return
         # A /goal pause, clear or replacement that landed during the status send wins: enqueue only onto
         # the row this evaluation wrote, or a nonterminal edit of that same active goal (/subgoal during
         # the send: nothing else re-arms the loop). Identity is goal text + created_at, not the revision.
-        from hermes_cli.goals import _load_goal_raw, same_active_goal
+        from hermes_cli.goals.manager import _get_session_db, _load_goal_raw, _meta_key, same_active_goal
+        from hermes_cli.goals.rotation import live_session
         try:
             state_now, raw_now = await self._run_in_executor_with_context(
-                lambda: _load_goal_raw(mgr.session_id, strict=True))
+                lambda: _load_goal_raw(live_session(_get_session_db(), mgr.session_id, _meta_key), strict=True))
         except Exception as exc:
             logger.warning("goal continuation for %s dropped: goal re-read failed: %s", _sid, exc)
             return
         if raw_now is None or (raw_now != mgr._stored and not same_active_goal(state_now, mgr.state)):
             logger.info("goal continuation for %s dropped: goal changed during the status send", _sid)
             return
+        await self._queue_goal_continuation(source, prompt, state_now, stop_epoch)
+
+    async def _queue_goal_continuation(self, source: Any, prompt: str, state: Any, stop_epoch: int | None) -> None:
+        """Leave at most ONE continuation waiting per session and goal round: a trigger finding one
+        already queued is coalesced into it. A started continuation is no longer waiting, so it never
+        blocks the successor its own post-turn judgment asks for."""
+        runner = cast("GatewayRunner", self)
+        round_key = goal_round_key(state)
+        _quick_key = runner._session_key_for_source(source)
+        from gateway.session_ingress import executing_admission
+        if stop_epoch is not None and runner._route_stop_epoch(_quick_key) != stop_epoch:
+            return
+        # A recovered turn or delegation report has no adapter task to drain a follow-up.
+        # A chat on the fork's in-process queue always drains one: its continuation stays off the durable FIFO.
+        if source.platform == Platform.LOCAL or (
+                executing_admission.get() and source.platform != Platform.API_SERVER
+                and not chat_queue_in_process(self, source)):
+            from gateway.session_automation import admit_route_wake, goal_wake_round
+
+            def waiting(row) -> bool:  # runs inside the ordered admission write
+                is_goal, row_round = goal_wake_round(row.request_id)
+                # A pre-round (legacy) wake stands for any round: it is the one waiting.
+                return (is_goal and row.principal_id == "automation:" + _quick_key
+                        and (row_round == round_key or (row_round is None and row.payload.get("text") == prompt)))
+            try:
+                if await admit_route_wake(self, runner._delivery_adapter_for(source), source, prompt, "goal-continuation",
+                                          request_id=f"{round_key}:{uuid.uuid4().hex}", coalesce=waiting, stop_epoch=stop_epoch):
+                    return
+            except Exception:  # health: allow BLE001 -- best-effort like the FIFO enqueue below; traceback logged
+                logger.warning("goal continuation: admission failed", exc_info=True)
+                return
+            # Only a direct adapter handler without committed provenance needs the fallback.
+            if source.platform == Platform.LOCAL or not runner._adapter_drains_after_turn(_quick_key):
+                return
         # Enqueue via the adapter's FIFO so a user message already in flight preempts naturally.
         try:
-            adapter = self._delivery_adapter_for(source)
-            _quick_key = self._session_key_for_source(source)
-            if adapter and _quick_key:
-                # Synthetic continuation from the goal judge — not authored by the human. Without
-                # this flag the shared-multi-user sender prefix would stamp "[<user>] " onto it
-                # (impersonation; same class as the boot-resume ghost message, 2026-07-10).
-                _turn = self._synthetic_prompt_event(source, prompt, internal=True, wake_kind="goal", wake_sub="continue")
-                _turn._goal_self_continuation = True  # provenance for the self-chain hold (t_1e82dd00)
-                self._enqueue_fifo(_quick_key, _turn, adapter)
-        except Exception as exc:
+            adapter = runner._delivery_adapter_for(source)
+            if not adapter or not _quick_key:
+                return
+            pending = getattr(adapter, "_pending_messages", {}).get(_quick_key)
+            # Check and enqueue in one loop step: nothing can admit a second one in between.
+            if any(runner._is_goal_continuation_event(e) and getattr(e, "_goal_round", None) in (None, round_key)
+                   for e in (pending, *(runner._overflow_queue(_quick_key) or ()))):
+                return
+            # Synthetic continuation from the goal judge, not authored by the human. Without ``internal``
+            # the shared-multi-user sender prefix would stamp "[<user>] " onto it (impersonation; same
+            # class as the boot-resume ghost message, 2026-07-10).
+            followup = self._synthetic_prompt_event(source, prompt, internal=True, wake_kind="goal", wake_sub="continue")
+            followup._goal_self_continuation = True  # provenance for the self-chain hold (t_1e82dd00)
+            followup._goal_round = round_key
+            runner._enqueue_fifo(_quick_key, followup, adapter)
+        except Exception as exc:  # health: allow BLE001 -- best-effort follow-up after reply delivery
             logger.debug("goal continuation: enqueue failed: %s", exc)
 
     async def _post_turn_hooks_after_delivery(
         self, session_key: str, generation: int, *, agent_result: Any, source: Any, is_internal: bool,
-        event: Any = None,
+        event: Any = None, stop_epoch: int | None = None,
     ) -> None:
         """Run the post-turn hooks (the /goal judge) AFTER the reply is sent (t_3acac80f): as the
         adapter's post-delivery callback, which fires in the session task's finally after the send and
         before the session guard is released. The session stays busy while the judge runs, so a new
         message queues behind it and /stop cancels it with the turn. Inline when this turn is not the
         adapter's session task (a /retry or handoff turn) or the adapter has no callback slot."""
-        kwargs = dict(agent_result=agent_result, source=source, is_internal=is_internal, event=event)
+        kwargs = dict(agent_result=agent_result, source=source, is_internal=is_internal, event=event, stop_epoch=stop_epoch)
         adapter = self._delivery_adapter_for(source) if session_key else None
         owned = adapter is not None and getattr(adapter, "_session_tasks", {}).get(session_key) is asyncio.current_task()
         if not (owned and hasattr(adapter, "register_post_delivery_callback")):
@@ -542,10 +688,10 @@ class GatewayGoalsMixin:
         loop_judges: list = []
         _defer_token = _LOOP_JUDGE_DEFER.set(loop_judges)
         try:  # the class method: an instance override of _run_post_turn_hooks stands for the deferred judge
-            # is_internal=True: no routing touch before the send. That upsert is a state.db WRITE that waits out
+            # touch=False: no routing touch before the send. That upsert is a state.db WRITE that waits out
             # any foreign writer's hold (t_04b5d027: 4.05 s); the deferred judge's own lookup touches after it.
             await GatewayGoalsMixin._run_post_turn_hooks(
-                self, **{**kwargs, "is_internal": True}, parts=("loop completion",))
+                self, **kwargs, touch=False, parts=("loop completion",))
         except Exception as exc:
             logger.debug("post-turn hook failed: %s", exc)
         finally:
@@ -553,7 +699,7 @@ class GatewayGoalsMixin:
         _t1 = time.monotonic()
         # Pin the goal row as of turn end: a /goal set during the send is not judged on this reply.
         try:
-            from hermes_cli.goals import _load_goal_raw
+            from hermes_cli.goals.manager import _load_goal_raw
             sid = self.session_store.peek_session_id(session_key)
             if isinstance(sid, str) and sid:
                 kwargs["goal_pin"] = ((await self._run_in_executor_with_context(
@@ -593,39 +739,163 @@ class GatewayGoalsMixin:
         _hooks.post_delivery_timeout = None
         adapter.register_post_delivery_callback(session_key, _hooks, generation=generation)
 
+    async def _goal_continuation_is_current(self, event: Any, session_entry: Any) -> bool:
+        """At execution: False drops a queued /goal continuation wake whose goal is no longer active, is
+        parked on a wait barrier, moved to another round, or whose session still has a live delegation
+        (its completion wakes the parent, whose judgment queues the next one). Its still-queued
+        siblings on the same route (duplicates an older build stacked) are cancelled first, so a
+        backlog collapses to the one now running; user input and other producers are untouched."""
+        from gateway.session_automation import goal_wake_round
+        row_round = getattr(event, "_goal_round", None)
+        if not row_round:
+            if not getattr(event, "internal", False):
+                return True
+            is_goal, row_round = goal_wake_round(getattr(event, "message_id", None))
+            if not is_goal:
+                return True
+        if row_round is None:  # Only old builds could stack duplicates; never cancel a newer round.
+            await self._cancel_waiting_goal_wakes(session_entry.session_key)
+        sid = session_entry.session_id
+
+        def current() -> str:
+            from hermes_cli.goals import GoalManager, count_active_delegations
+            mgr = GoalManager(session_id=sid)
+            if mgr.state is None or not mgr.is_active():
+                return "goal no longer active"
+            if row_round is None and not event.text.partition("\n")[2].startswith(f"Goal: {mgr.state.goal}\n\n"):
+                return "legacy reminder for a replaced goal"
+            if row_round is not None and goal_round_key(mgr.state) != row_round:
+                return "goal replaced or a new round began"
+            with mgr.unless_replaced():  # is_waiting may clear an expired barrier
+                if mgr.is_waiting():
+                    return "goal parked on a wait barrier"
+            if count_active_delegations(sid):
+                return "a delegation of this session is still running"
+            if row_round and mgr.state.edited_round_key:
+                # The queued text predates the edit. Rebuild only this automatic wake, never user input.
+                event.text = mgr.next_continuation_prompt(queued=event.text)
+            return ""
+        try:
+            reason = await cast("GatewayRunner", self)._run_in_executor_with_context(current)
+        except Exception:  # health: allow BLE001 -- unreadable goal state never runs an automatic turn
+            logger.debug("goal continuation: execution recheck failed", exc_info=True)
+            reason = "goal state unreadable"
+        if reason:
+            logger.info("Dropping a queued goal continuation for session %s: %s", sid, reason)
+        return not reason
+
+    async def _cancel_waiting_goal_wakes(self, session_key: str) -> None:
+        from gateway.session_authorities import active_authority
+        from gateway.session_automation import _route_owner, authority_persistence, queued_goal_wakes, withdraw_queued
+        from gateway.session_detached import route_entry
+        authority = active_authority(self)
+        entry = route_entry(authority, session_key) if authority is not None else None
+        if entry is None or (store := authority_persistence(authority)) is None:
+            return
+        rows = await asyncio.to_thread(store.admissions.list, session_id=_route_owner(authority, entry))
+        for row in queued_goal_wakes(rows, session_key):
+            await withdraw_queued(authority, row)
+
     async def _run_post_turn_hooks(
         self, *, agent_result: Any, source: Any, is_internal: bool, event: Any = None, goal_pin: Any = None,
-        parts: tuple = ("goal continuation", "loop completion"),
+        parts: tuple = ("goal continuation", "loop completion"), stop_epoch: int | None = None, touch: bool = True,
     ) -> None:
         """Run goal and loop bookkeeping after an agent turn returns."""
+        from gateway.session_authorities import active_authority
+        from gateway.session_viewer_automation import viewer_driven
+        from gateway.platforms.base_post_delivery import turn_run_generation
+        if viewer_driven(active_authority(self), getattr(source, "chat_id", None)):
+            return  # the classic CLI viewer judges and continues through ``session.automation``
         final_text = self._final_text_for_post_turn_hooks(agent_result, event)
-        try:
-            session_entry = await self.async_session_store.get_or_create_session(
-                source, touch_activity=not is_internal,
-            )
-        except Exception as exc:
-            logger.debug("post-turn session resolution failed: %s", exc)
-            return
+        setup_ended = getattr(event, "_setup_ended", False) is True
+        if setup_ended:
+            session_entry = event._ended_setup_entry
+            if session_entry is None:
+                # Adapter ticks have no durable queue watcher to release their claim.
+                from types import SimpleNamespace
+                sid = getattr(event, "_loop_session_id", None)
+                if not (is_internal and sid and loop_tick_id(event)):
+                    return
+                session_entry = SimpleNamespace(session_id=sid)
+        else:
+            try:
+                session_entry = await self.async_session_store.get_or_create_session(
+                    source, touch_activity=touch and not is_internal,
+                )
+            except Exception as exc:
+                logger.debug("post-turn session resolution failed: %s", exc)
+                return
         # Blank failed turns still need goal failure accounting; blank successful turns can
-        # reset that streak without judging. An in-flight /loop tick must always be settled.
-        hooks = [("loop completion", self._post_turn_loop_completion)]
+        # reset that streak without judging. An in-flight /loop tick must always be settled. A failed
+        # turn with text (a refusal: its folder is gone) is no evidence either (the TUI's hook skips it
+        # the same way): the tick is released with no text, so a --until judge never grades it, and the
+        # goal at most counts it as incomplete.
+        failed = setup_ended or self._turn_failed()
+        # A turn the user stopped is no evidence either: its text is the interruption notice, so
+        # judging it re-admitted the continuation the user had just cancelled. The TUI's hook
+        # skips interrupted turns the same way; nor is a stop a failure the goal should count.
+        interrupted = self._turn_interrupted()
+        no_evidence = failed or interrupted
+        # The turn's tick claim; an unnamed internal wake (no message id) is None and may complete the
+        # tick, any other turn ("") never does while a claim is held. A slash tick's turn carries an empty
+        # claim: it was completed at dispatch.
+        meta = getattr(event, "metadata", None) or {}
+        unnamed = not getattr(event, "message_id", None) and LOOP_TICK_METADATA not in meta
+        tick = loop_tick_id(event) or (None if is_internal and unnamed else "")
+        hooks = [("loop completion", functools.partial(self._post_turn_loop_completion, turn_id=tick))]
         explicit_completed = (agent_result.get("completed") if isinstance(agent_result, dict)
                               else getattr(event, "_goal_turn_completed", None))
         from agent.turn_failure_copy import is_max_iteration_handoff
 
-        completed = explicit_completed is not False or is_max_iteration_handoff(agent_result)
+        completed = (explicit_completed is not False and not failed) or is_max_iteration_handoff(agent_result)
         unexecuted_wake = (getattr(event, "_goal_idle_wake", False) is True
                            and getattr(event, "_goal_execution_started", False) is not True)
-        if not unexecuted_wake and (final_text.strip() or explicit_completed is not None):
-            hooks.insert(0, ("goal continuation", self._post_turn_goal_continuation))
+        if (not unexecuted_wake and not setup_ended and not interrupted
+                and ((final_text.strip() and not failed) or explicit_completed is not None)):
+            hooks.insert(0, ("goal continuation", functools.partial(
+                self._post_turn_goal_continuation, event=event, goal_pin=goal_pin, turn_completed=completed,
+                stop_epoch=stop_epoch, user_message=_goal_reply(event, is_internal),
+                turn_received_at=getattr(event, "_received_at", None))))
         for label, hook in hooks:
             if label not in parts:
                 continue
             try:
-                extra = {"event": event, "goal_pin": goal_pin, "turn_completed": completed} if label == "goal continuation" else {}
-                await hook(session_entry=session_entry, source=source, final_response=final_text, **extra)
+                # Both hooks may defer a notice into this turn's post-delivery slot: each needs
+                # the turn's generation or the chained bubble cleanup loses it.
+                await hook(session_entry=session_entry, source=source,
+                           final_response="" if no_evidence else final_text,
+                           run_generation=turn_run_generation(event))
             except Exception as exc:
                 logger.debug("%s hook failed: %s", label, exc)
+        await self._publish_local_control(source, only_if_present=True)
+
+    async def _publish_local_control(self, source: Any, *, only_if_present: bool = False) -> None:
+        """A local (Desktop/Ink) session's goal or loop state just moved here: repaint its viewers' cards,
+        whose loop countdown runs off the snapshot's ``next_due_at``."""
+        if getattr(source, "platform", None) != Platform.LOCAL:
+            return
+        from gateway.session_authorities import active_authority
+        from gateway.session_control_actions import publish_async
+        await publish_async(active_authority(self), source.chat_id, only_if_present=only_if_present)
+
+    @staticmethod
+    def _turn_failed() -> bool:
+        """Whether the owner recorded this turn's result as failed (``session_ingress`` captures it
+        around ``_handle_message``; turns outside an owner capture nothing)."""
+        return GatewayGoalsMixin._turn_result_flag("failed")
+
+    @staticmethod
+    def _turn_interrupted() -> bool:
+        """Whether this turn was stopped (a person's Stop, ``/stop``, a restart) rather than answered:
+        every stop path finishes with ``{interrupted: True, completed: False}``."""
+        return GatewayGoalsMixin._turn_result_flag("interrupted")
+
+    @staticmethod
+    def _turn_result_flag(flag: str) -> bool:
+        from gateway.session_results import execution_result
+        captured = execution_result.get() or {}
+        result = captured.get("terminal_result", captured.get("result"))
+        return isinstance(result, dict) and bool(result.get(flag))
 
     @staticmethod
     def _final_text_for_post_turn_hooks(agent_result, event=None) -> str:
@@ -643,9 +913,11 @@ class GatewayGoalsMixin:
 
     async def _post_turn_loop_completion(
         self, *, session_entry: Any, source: Any, final_response: str,
+        run_generation: int | None = None, turn_id: str | None = None,
     ) -> None:
         """Complete a /loop wakeup tick after a gateway turn. No-op unless a tick is in flight
-        (``awaiting_response``, set when the wakeup was injected); applies the LOOP_COMPLETE marker
+        (``awaiting_response``, set when the wakeup was injected) and *turn_id* is its claim (None: an
+        unnamed internal wake, which may complete it); applies the LOOP_COMPLETE marker
         / --until judge / caps and schedules the next tick for the idle wakeup watcher."""
         def _load():
             from hermes_cli.loops import LoopManager
@@ -655,6 +927,8 @@ class GatewayGoalsMixin:
         state = mgr.state if mgr is not None else None
         if state is None or not state.awaiting_response:
             return
+        if getattr(state, "queued_turn", "") and turn_id is not None and turn_id != state.queued_turn:
+            return  # another turn (the reply the tick queued behind): only the tick's own turn completes it
         # The --until judge is a sync aux-LLM call — keep it off the event loop, but carry the
         # contextvars: a bare executor hop drops the profile HERMES_HOME override and secret scope,
         # so a served secondary's tick would be written into the DEFAULT profile's state.db.
@@ -665,7 +939,7 @@ class GatewayGoalsMixin:
             deferred.append((mgr, decision["judge_pending"], final_response or "", source))
         msg = decision.get("message") or ""
         if msg and source is not None:
-            await self._defer_goal_status_notice_after_delivery(source, msg)
+            await self._defer_goal_status_notice_after_delivery(source, msg, run_generation=run_generation)
 
     async def _post_turn_loop_judge(self, mgr: Any, pending: tuple, final_response: str, source: Any) -> None:
         """The --until judge for a tick settled before the send, run after it (t_d81971a0)."""
@@ -677,6 +951,96 @@ class GatewayGoalsMixin:
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(source, msg)
 
+    async def _release_dropped_queued_tick(self, sid: str, state: Any, now: float) -> None:
+        """A tick queued behind a busy reply whose admission left the queue without running (cancelled
+        with ``prompt.cancel``, refused) never reaches the post-turn hook: release its claim so the loop
+        fires again. Only that claim: a loop set since then keeps its own."""
+        turn_id = getattr(state, "queued_turn", "")
+        if not turn_id or now - state.last_fired_at <= _QUEUED_TICK_GRACE_SECONDS:
+            return
+        from gateway.session_authorities import active_authority, admission_owner
+        from gateway.session_persistence import authority_persistence
+        from hermes_cli.loops import LoopManager
+        authority = active_authority(self)
+        if authority is None or (store := authority_persistence(authority)) is None:
+            return
+
+        def release():
+            # The conversation's admissions, across compression and a local /new reset.
+            if any(claim_of_identity(row.request_id) == turn_id
+                   for row in store.admissions.list(session_id=admission_owner(authority, sid))):
+                return  # still queued or running
+            mgr = LoopManager(session_id=sid)
+            if mgr.owns_tick(turn_id):
+                mgr.abandon_tick()  # compare-and-set: a loop stopped or replaced since keeps its row
+
+        await self._run_in_executor_with_context(release)
+
+    def _loop_queues_behind_busy(self, state: Any) -> bool:
+        """An interval loop (not a slash-command loop) queues behind a busy reply under a session authority."""
+        return (state.mode == "interval" and not state.prompt.lstrip().startswith("/")
+                and getattr(self, "session_authority", None) is not None)
+
+    def _loop_route_source(self, route: dict, profile: Optional[str]) -> tuple[Any, Optional[str]]:
+        """``(source, session_key)`` a gateway-owned loop's route resolves to (source None: unroutable)."""
+        fields = {"platform": route.get("platform", ""), "chat_id": route.get("chat_id", ""),
+                  **{k: route.get(k, "") for k in ("chat_type", "thread_id", "user_id", "user_name")}}
+        source = self._build_process_event_source({"session_key": "", **fields})
+        if source is None:
+            return None, None
+        if profile and not getattr(source, "profile", None):
+            source.profile = profile  # session key + runtime scope of the injected turn
+        session_key = None
+        with suppress(Exception):
+            session_key = self._session_key_for_source(source)
+        if session_key:
+            # The chat's persisted origin when the route has one, re-pinned by ``_restored_source``
+            # like every other revival path, rather than the route snapshot alone.
+            source = self._build_process_event_source({"session_key": session_key, **fields}) or source
+        return source, session_key
+
+    def _orphaned_loop_source(self, sid: str, profile: Optional[str]) -> tuple[Any, Optional[str]]:
+        """``(source, session_key)`` of the open chat that owns ``sid``'s route-less loop, ``(None, None)`` while
+        it is not the gateway's. The routing entry's own restored origin and key are returned as they are, never
+        rebuilt from route fields: a key carries more than a route does (Slack's ``scope_id``, a Discord
+        auto-thread's prospective thread, a profile namespace), and a rebuilt one names a different chat.
+
+        The classic CLI saves its ``/loop`` without a route (``GatewayLoopManager.set``) and fires it from its own
+        idle hook. Once that CLI is gone (a closed terminal, a reboot) nothing fired it again: every other viewer
+        showed it "due — waiting for idle" for good. The chat the routing index maps ``sid`` to owns it then, as
+        ``run_heartbeat_restore`` does for heartbeats; a viewer still driving it keeps it, and a session that has
+        ended (the CLI quit) keeps its loop dormant rather than waking a closed conversation.
+        """
+        from gateway.session_authorities import active_authority
+        from gateway.session_viewer_automation import viewer_driven
+        from hermes_cli.goals.manager import _get_session_db
+        from persistence.core.identity import SessionId
+
+        store = getattr(self, "session_store", None)
+        entry = store.lookup_by_session_id(sid) if store is not None else None
+        if entry is None or entry.suspended:
+            return None, None
+        if (source := self._restored_source(entry)) is None:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return None, None
+        row = (db := _get_session_db()) and db.sessions.get(SessionId(sid))
+        if row is None or row.ended_at is not None or viewer_driven(active_authority(self), source.chat_id):
+            return None, None
+        if profile and not getattr(source, "profile", None):
+            source.profile = profile  # the injected turn's runtime scope, as ``_loop_route_source`` pins it
+        return source, entry.session_key
+
+    def _loop_tick_event(self, source: Any, wakeup: str, claim: Optional[str], sid: str, quiet: bool) -> Any:
+        """The adapter-path tick turn: internal, carrying its claim token, and heartbeat-quiet when asked.
+        A slash tick (completed at dispatch) carries ``""``: no claim to guard, and never another tick's."""
+        event = self._synthetic_prompt_event(source, wakeup, internal=True, wake_kind="loop")
+        if claim is not None:
+            event.metadata = {**(event.metadata or {}), LOOP_TICK_METADATA: claim}
+        if claim:
+            event._loop_session_id = sid
+        if quiet:
+            event._heartbeat_session_id = sid  # heartbeat's quiet delivery (no typing, chrome or notices)
+        return event
+
     async def _loop_wakeup_fire_one(
         self, sid: str, state: Any, now: float, warned_no_route: set, profile: Optional[str] = None,
     ) -> None:
@@ -684,19 +1048,31 @@ class GatewayGoalsMixin:
         the store being scanned (None = default); a ``profile`` persisted in the route wins."""
         from hermes_cli.loops import LoopManager, goal_blocks_loop_tick
 
-        if state.awaiting_response or now < state.next_due_at:
+        if not state.awaiting_response and now < state.next_due_at:
             return
         route = state.route or {}
-        platform_name = route.get("platform", "")
-        chat_id = route.get("chat_id", "")
-        if not platform_name or not chat_id:
-            return  # CLI / TUI-owned loop — their own schedulers drive it.
-        profile = route.get("profile") or profile
-        # The loop's OWN profile's adapter map, fail closed: ``self.adapters`` is the default profile's,
-        # so a secondary session's wakeup would inject via the default bot on a bare chat_id (a
-        # Telegram DM lands in the user's chat with the other bot).
-        adapters = self._adapters_for_profile(profile)
-        adapter = next((a for p, a in adapters.items() if p.value == platform_name), None)
+        if route.get("platform") and route.get("chat_id"):
+            # Off the loop (Aegis, 2026-09-23): the source resolver reads the session store, which
+            # under 6+ live turns convoyed behind the writer lock and blocked the loop for 10-50 s.
+            source, session_key = await self._run_in_executor_with_context(
+                self._loop_route_source, route, route.get("profile") or profile)
+        else:  # route-less: the classic CLI's, ours only once no viewer drives it and its chat is open
+            source, session_key = await self._run_in_executor_with_context(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                self._orphaned_loop_source, sid, profile)
+        if source is None:
+            return
+        platform_name = getattr(source.platform, "value", source.platform)
+        if state.awaiting_response:
+            # A claimed tick: its turn is queued or running. Once the chat is idle, a claim whose turn
+            # left the queue without running is released (a turn running now completes it itself).
+            if not (session_key and session_key in self._running_agents):
+                await self._release_dropped_queued_tick(sid, state, now)
+            return
+        # The restored source's receiving bot (a shared bot routing into a profile with its own keeps
+        # answering through the bot it arrived on), else the loop's own profile's adapter, fail closed,
+        # else the Relay fronting the platform: ``_delivery_adapter_for``, as heartbeats resolve it.
+        # ``self.adapters`` is the default profile's: a secondary's wakeup must never borrow it.
+        adapter = self._delivery_adapter_for(source)
         if adapter is None:
             if sid not in warned_no_route:
                 warned_no_route.add(sid)
@@ -704,32 +1080,28 @@ class GatewayGoalsMixin:
                     "loop wakeup: no adapter for platform %r (session %s, profile %s)", platform_name, sid, profile,
                 )
             return
-
-        # Off the loop (Aegis, 2026-09-23): the source resolver reads the session store, which
-        # under 6+ live turns convoyed behind the writer lock and blocked the loop for 10-50 s.
-        source = await self._run_in_executor_with_context(self._build_process_event_source, {
-            "session_key": "",
-            "platform": platform_name,
-            "chat_id": chat_id,
-            **{k: route.get(k, "") for k in ("chat_type", "thread_id", "user_id", "user_name")},
-        })
-        if source is None:
-            return
-        if profile and not getattr(source, "profile", None):
-            source.profile = profile  # session key + runtime scope of the injected turn
-        session_key = None
-        with suppress(Exception):
-            session_key = self._session_key_for_source(source)
-        if session_key and session_key in self._running_agents:
-            return  # busy — stays due, next scan retries
         if session_key and self._stop_latched(session_key):
             return  # /stop latched: hold the tick (stays due) instead of firing it into the held queue
+
         def _load():
-            # Both read state.db under the SessionDB lock; a writer holding it would freeze the loop.
+            # Both read state.db under the store's lock; a writer holding it would freeze the loop.
             return None if goal_blocks_loop_tick(sid) else LoopManager(session_id=sid)
 
         mgr = await self._run_in_executor_with_context(_load)
         if mgr is None or not mgr.is_due(now):
+            return
+        # An interval loop that comes due during a reply waits its turn behind it, as a heartbeat did:
+        # under a session authority its tick is admitted into the durable FIFO now. A self-paced or
+        # slash-command loop (and any loop without an authority, or on the in-process chat queue) waits for
+        # the chat to go idle: it stays due and the next scan retries.
+        busy = bool(session_key and session_key in self._running_agents)
+        if busy and (chat_queue_in_process(self, source) or not self._loop_queues_behind_busy(mgr.state)):
+            return
+        from agent.estop import check_paused
+
+        # Loop wakeups are injected as internal events, which bypass the inbound estop gate; without
+        # this a `hermes pause` would still start agent turns. Not claiming the tick keeps it due.
+        if check_paused("loop", logger):
             return
         # fire_tick()/complete_tick() are writes (BEGIN IMMEDIATE) taking the SessionDB writer lock; a slow
         # writer elsewhere holding it while the loop thread blocked froze the gateway until the watchdog
@@ -737,48 +1109,77 @@ class GatewayGoalsMixin:
         wakeup = await self._claim_off_loop(mgr.fire_tick, lambda w: w and mgr.abandon_tick())
         if not wakeup:
             return
+        # The claim token fire_tick wrote (one compare-and-set write with the claim) names the tick's turn:
+        # no other turn completes the tick, and a /loop stop or replace drops the claim and with it the turn.
+        claim = getattr(mgr.state, "queued_turn", "") or None
+        quiet = bool(getattr(mgr.state, "quiet", False))
+        slash = wakeup.lstrip().startswith("/")
         # #85957: after the parent turn's event.complete the CLIENT owns the next turn on this stateless
         # surface. Persist the completion as a durable delivery row — never self-post it as a new role=user
         # prompt.
         # #85957: same client-owns-the-turn rule as the raw-key branch above — persist the completion as a
         # delivery row, never self-post it as a new role=user prompt.
+        # After a restart nothing warmed this chat's Relay egress yet: the reply would be declined.
+        self._prime_revived_route(adapter, source)
         try:
             logger.info(
                 "loop wakeup #%s — injecting for %s chat=%s thread=%s",
                 mgr.state.ticks_fired if mgr.state else "?",
                 platform_name, source.chat_id, source.thread_id,
             )
-            event = self._synthetic_prompt_event(source, wakeup, internal=True, wake_kind="loop")
-            refused = []
-
-            def _admit(key: str) -> bool:
-                # The /stop check above precedes the fire_tick hop and the adapter's own awaits:
-                # re-check at the claim (same class as Prism eb13daf988ed).
-                if self._stop_latched(key):
-                    refused.append(key)
-                    return False
-                return True
-
-            event._admission_check = _admit
-            await adapter.handle_message(event)
-            if refused:  # nothing ran: roll the tick back (stays due)
+            from gateway.session_automation import admit_route_wake
+            if session_key and self._stop_latched(session_key):
+                # /stop landed during the fire_tick hop: nothing ran, so roll the tick back (stays due).
                 await self._run_in_executor_with_context(mgr.abandon_tick)
                 return
-            if getattr(event, "_dead_home_diverted", False) is True:
-                # t_9aadce69: diverted, no turn will complete this tick: settle it here (else it stays
-                # awaiting_response and every later scan skips the loop).
-                await self._run_in_executor_with_context(mgr.complete_tick, "")
-                return
-            # Slash-command loops dispatch through the command path and never hit the post-turn
-            # completion hook — complete the tick immediately (caps + scheduling).
-            if wakeup.lstrip().startswith("/"):
+            # Under a session authority the tick commits to the FIFO (never a classic turn beside an
+            # admitted one); a slash-command loop is a command and keeps the command path.
+            in_process = chat_queue_in_process(self, source)
+            if slash or in_process or not await admit_route_wake(
+                    self, adapter, source, wakeup, "loop-tick", request_id=claim,
+                    heartbeat_session_id=sid if quiet else None):
+                if busy:  # no committed input to queue behind yet: wait for idle (heartbeat's rule)
+                    await self._run_in_executor_with_context(mgr.abandon_tick)
+                    return
+                if not await self._authorize_source_prepared(source, lambda: self._revived_sender_authorized(source, "loop", sid)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    await self._run_in_executor_with_context(mgr.abandon_tick)  # nothing ran; re-checked at the next interval
+                    return
+                # A slash tick is completed below while its command's turn is only spawned: its claim is
+                # released by then, so the turn carries the empty one (the guard passes it, and its own
+                # post-turn hook never completes a later tick's claim).
+                event = self._loop_tick_event(source, wakeup, "" if slash else claim, sid, quiet)
+                refused = []
+
+                def _admit(key: str) -> bool:
+                    # The /stop check above precedes the adapter's own awaits: re-check at the claim
+                    # (same class as Prism eb13daf988ed).
+                    if self._stop_latched(key):
+                        refused.append(key)
+                        return False
+                    return True
+
+                event._admission_check = _admit
+                await adapter.handle_message(event)
+                if refused:  # nothing ran: roll the tick back (stays due)
+                    await self._run_in_executor_with_context(mgr.abandon_tick)
+                    return
+                if getattr(event, "_dead_home_diverted", False) is True:
+                    # t_9aadce69: diverted, no turn will complete this tick: settle it here (else it stays
+                    # awaiting_response and every later scan skips the loop).
+                    await self._run_in_executor_with_context(mgr.complete_tick, "")
+                    return
+            # A slash tick is completed here, at dispatch (caps + scheduling): a pure command never reaches
+            # the post-turn completion hook, and a skill's spawned turn reaches it with the empty claim.
+            if slash:
                 await self._run_in_executor_with_context(mgr.complete_tick, "")
         except Exception as exc:
             logger.warning("loop wakeup injection failed for %s: %s", sid, exc)
             with suppress(Exception):
                 await self._run_in_executor_with_context(mgr.abandon_tick)
+        # Viewers swap the countdown for "running now" (or re-anchor it after a slash tick settled).
+        await self._publish_local_control(source)
 
-    async def _loop_wakeup_watcher(self, interval: float = 15.0) -> None:
+    async def _loop_wakeup_watcher(self, interval: float = 5.0) -> None:
         """Fire due /loop wakeups for idle gateway sessions: a coarse ticker scans persisted loops
         (SessionDB ``loop:*`` rows) and injects each due prompt via the synthetic-message path.
         Deferrals: session running a turn (FIFO would race the live turn); active non-parked /goal

@@ -37,6 +37,8 @@ def _draining_runner(*, restart_requested: bool, mode: str = "queue"):
     adapter = RestartTestAdapter()
     runner, adapter = make_restart_runner(adapter)
     adapter.set_message_handler(runner._handle_message)
+    adapter.gateway_runner = runner  # as the running gateway wires it
+    runner.chat_queue_in_process = True
     runner._busy_input_mode = mode
     runner._draining = True
     runner._restart_requested = restart_requested

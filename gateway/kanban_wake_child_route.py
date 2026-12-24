@@ -96,7 +96,7 @@ def resolve_effort(value: Any, *, source: str = "") -> Optional[str]:
 
 
 def _delegation_cfg() -> dict:
-    from tools.delegate_tool_config import _load_config
+    from agent.subagents.config import _load_config
 
     cfg = _load_config()
     return cfg if isinstance(cfg, dict) else {}

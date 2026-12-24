@@ -18,8 +18,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from run_agent import AIAgent
-from tools import delegate_tool
-from tools.delegate_tool import delegate_task
+from agent.subagents import spawn as delegate_tool
+from agent.subagents.spawn import delegate_task
 
 from tests.tools.test_delegate_tool_fork_mode import _SEAT, _PIN, _patches, _warm_parent, _wire_agent
 
@@ -54,8 +54,8 @@ def _delegate(parent, **kw):
         st.enter_context(patch.object(AIAgent, "_create_request_anthropic_client", _req_client))
         st.enter_context(patch.object(AIAgent, "_persist_session", lambda self, *a, **k: None))
         st.enter_context(patch.object(AIAgent, "_save_trajectory", lambda self, *a, **k: None))
-        st.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
-        st.enter_context(patch("tools.delegate_tool._build_child_agent", side_effect=_build_and_wire))
+        st.enter_context(patch("agent.subagents.config._load_config", return_value={}))
+        st.enter_context(patch("agent.subagents.spawn._build_child_agent", side_effect=_build_and_wire))
         delegate_task(goal="verify the canary", parent_agent=parent, background=False, **kw)
     return captured
 

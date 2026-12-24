@@ -27,21 +27,20 @@ def _mk(root, rel, name=None):
 
 @contextmanager
 def _roots(local, *external):
-    with patch("tools.skill_manager_tool.SKILLS_DIR", local), \
+    with patch("tools.skills_tool.SKILLS_DIR", local), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[local, *external]):
         yield
 
 
 @contextmanager
 def _public_env(home, local, *external):
-    """Real guards, ledger and post-capture; only the approval gate, the cross-profile scan and
-    the sync push are off."""
+    """Real guards, ledger and post-capture; only the approval gate and the cross-profile scan
+    are off."""
     with ExitStack() as stack:
         stack.enter_context(_roots(local, *external))
         stack.enter_context(patch.object(smt, "HERMES_HOME", home))
         stack.enter_context(patch.object(smt, "_apply_skill_write_gate", return_value=None))
         stack.enter_context(patch.object(smt, "_find_skill_in_other_profiles", return_value=[]))
-        stack.enter_context(patch.object(smt, "_maybe_debounced_sync_push"))
         yield
 
 
@@ -59,10 +58,11 @@ def test_external_create_delete_rename_seen_on_next_lookup(tmp_path):
         _mk(local, "devops/beta")
         assert smt._find_skill("beta")["path"] == local / "devops" / "beta"
         d.rename(local / "devops" / "gamma")
-        assert smt._find_skill("alpha") is None
+        # the directory name is gone; the unchanged frontmatter name still finds it (upstream 19b5b411ab)
+        assert smt._find_skill("alpha")["path"] == local / "devops" / "gamma"
         assert smt._find_skill("gamma")["path"] == local / "devops" / "gamma"
         shutil.rmtree(local / "devops" / "gamma")
-        assert smt._find_skill("gamma") is None
+        assert smt._find_skill("gamma") is None and smt._find_skill("alpha") is None
 
 
 def test_categorized_external_and_excluded_names(tmp_path):

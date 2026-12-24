@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from toolsets import TOOLSETS, resolve_toolset, validate_toolset
+from tools.toolsets import TOOLSETS, resolve_toolset, validate_toolset
 
 # Derived from THIS file, never from an imported module: an editable-install
 # leak makes the import AND a module-derived root point at the sibling tree,

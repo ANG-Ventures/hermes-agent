@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 from run_agent import AIAgent
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 from tools import delegate_tool_fork as fork
 from tests.tools.test_delegate_tool_fork_mode import _make_parent, _patches
 from tests.integration.test_boomerang_parent_routing_http import hermetic_http_runtime
@@ -57,7 +57,7 @@ def test_fingerprint_mismatch_is_refused_without_a_rebuild(monkeypatch):
     try:
         with ExitStack() as stack:
             _patches(stack)
-            stack.enter_context(patch("tools.delegate_tool._load_config", return_value={"model": "wrong-worker", "fallback_providers": []}))
+            stack.enter_context(patch("agent.subagents.config._load_config", return_value={"model": "wrong-worker", "fallback_providers": []}))
             stack.enter_context(patch("run_agent.AIAgent", construct))
             stack.enter_context(pytest.raises(fork.ForkRefused))
             dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=None, model=None,
@@ -99,7 +99,7 @@ def test_pin_refused_fails_without_unowned_replacement(monkeypatch):
         with ExitStack() as stack:
             _patches(stack)
             stack.enter_context(patch("run_agent.AIAgent", CapturedAgent))
-            stack.enter_context(patch("tools.delegate_tool._load_config", return_value={"model": "wrong-worker", "fallback_providers": []}))
+            stack.enter_context(patch("agent.subagents.config._load_config", return_value={"model": "wrong-worker", "fallback_providers": []}))
             stack.enter_context(patch.object(AIAgent, "_anthropic_messages_create", send))
             child = dt._build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
                 max_iterations=4, task_count=1, parent_agent=parent, inherit_mode="fork", inherit_parent_route=True)
@@ -110,7 +110,7 @@ def test_pin_refused_fails_without_unowned_replacement(monkeypatch):
                                    "a brief-only child only when the person asked for one by name"
                                    " [lane=claude-alr reason=pin_refused]")
         assert len(captured) == 1 and len(requests) == 1
-        from tools import delegate_tool_registry as registry
+        from agent.subagents import registry as registry
         with registry._active_subagents_lock:
             assert child._subagent_id not in registry._active_subagents
         assert child not in parent._active_children

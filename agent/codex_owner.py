@@ -142,12 +142,15 @@ def resolve_runtime(*, force_refresh, refresh_if_expiring, refresh_skew_seconds)
             until = _exhausted_until(entry)
             if until is not None and until > time.time():
                 if not pool._codex_quota_restored_upstream(entry):
-                    blocked = auth.AuthError(
-                        "Codex credential is in cooldown.",
-                        provider=PROVIDER,
-                        code=auth.CODEX_RATE_LIMITED_CODE,
-                        relogin_required=False,
-                    )
+                    # The probe may have renewed the grant: judge the bearer the row holds now. A rejected one
+                    # needs a login; anything else is the quota wall, with the time left.
+                    from hermes_cli.auth_codex import _check_codex_mirrored_probe, _codex_quota_exhausted_error
+                    current = pool._find(lambda e, _id=entry.id: e.id == _id) or entry
+                    try:
+                        _check_codex_mirrored_probe(current.access_token)
+                        blocked = _codex_quota_exhausted_error(max(1, int(until - time.time())))
+                    except auth.AuthError as exc:
+                        blocked = exc
                     continue
                 # The probe refreshes an expired stored token first (#89415) and adopts the
                 # rotated pair into the pool; clear the cooldown on THAT row, not the stale
@@ -222,6 +225,15 @@ def _reserve(owner, entry):
     return path
 
 
+def _with_cleared_cooldowns(row, before, after):
+    """``row`` without the per-model cooldowns ``after`` cleared. ``to_dict()`` omits an empty cooldown map, so a
+    key-by-key update leaves the old one on disk: a reset or a fresh login would not lift the bench."""
+    for key in ("model_cooldowns", "model_cooldown_kinds"):
+        if before.get(key) and not after.get(key):
+            row.pop(key, None)
+    return row
+
+
 def load():
     from agent.credential_pool import CredentialPool, PooledCredential, label_from_token
 
@@ -268,7 +280,7 @@ def load():
         # Keep the established singleton freshness gate, but only against the
         # explicitly owned singleton, never a fallback from another store.
         if tokens.get("access_token") and "device_code" not in suppressed:
-            from agent.credential_pool import _upsert_entry
+            from agent.credential_pool.seeding import _upsert_entry
 
             entries = [PooledCredential.from_dict(PROVIDER, r) for r in raw]
             state = store["providers"][PROVIDER]
@@ -289,7 +301,8 @@ def load():
             )
             if seeded:
                 by_id = {r["id"]: r for r in raw}
-                raw = [dict(by_id.get(e.id, {}), **e.to_dict()) for e in entries]
+                raw = [_with_cleared_cooldowns(dict(by_id.get(e.id, {}), **row), by_id.get(e.id, {}), row)
+                       for e in entries for row in (e.to_dict(),)]
                 changed = True
         if changed:
             store.setdefault("credential_pool", {})[PROVIDER] = raw
@@ -337,6 +350,7 @@ def persist(pool, removed_ids=None):
                 # Preserve unknown fields and concurrent unchanged metadata.
                 delta = {k: v for k, v in after.items() if v != before.get(k)}
                 item.update(delta)
+                _with_cleared_cooldowns(item, before, after)
                 if any(disk.get(k) != before.get(k) for k in auth._POOL_STATUS_FIELDS):
                     item = auth._merge_disk_cooldown_state(item, disk, PROVIDER)
             merged.append(item)

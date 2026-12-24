@@ -42,9 +42,11 @@ import sys
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(REPO_ROOT))
+from hermes_agent.compat.paths import current_path, original_path
 
 SUPPRESS_MARKER = re.compile(r"#\s*windows-footgun\s*:\s*ok\b", re.IGNORECASE)
 
@@ -84,7 +86,7 @@ EXCLUDED_DIRS = {
     ".mypy_cache",
     ".pytest_cache",
     "site-packages",
-    "website/build",
+    "apps/docs/out",  # docs app's Next static export (local build output)
     "optional-skills",  # external skills
     # Byte copy of NousResearch/hermes-official-plugins google/ (pin in its VENDORED_FROM, t_22ae106a):
     # fixes land upstream and are re-vendored with scripts/vendor-google-plugin.sh.
@@ -150,7 +152,10 @@ class Footgun:
     # if the match is a REAL footgun (not a false positive). Use this when
     # the regex can't fully distinguish (e.g. open() where mode may contain
     # "b" for binary, or the line may have `encoding=` elsewhere).
-    post_filter: "callable | None" = None
+    post_filter: Callable[..., Any] | None = None
+    # Literal substrings of which at least one must appear for `pattern` to match.
+    needles: tuple[str, ...] = ()
+    needles_lower: bool = False
 
 
 FOOTGUNS: list[Footgun] = [
@@ -506,7 +511,7 @@ FOOTGUNS: list[Footgun] = [
     Footgun(
         name="module-level import of a POSIX-only stdlib module",
         # Only unindented imports: a top-level `import fcntl` fails at import time on Windows and takes
-        # every importer down with it (tools.bot_desktop.lease took computer_use down on native
+        # every importer down with it (bots.desktop.lease took computer_use down on native
         # Windows). Indented imports inside a function or a try/except ImportError are the fix shape.
         pattern=re.compile(
             r"^(?:import\s+(?:fcntl|pwd|grp|termios|resource|pty|tty)\b"
@@ -539,7 +544,7 @@ def should_scan_file(path: Path) -> bool:
             return False
     # Skip self and docs that intentionally mention the patterns
     rel = path.relative_to(REPO_ROOT).as_posix()
-    if rel in EXCLUDED_FILES:
+    if original_path(rel) in EXCLUDED_FILES:
         return False
     # Only scan text files (rough heuristic — .py, .md, .sh, .ps1, .yaml, etc.)
     if path.suffix in {".py", ".pyw", ".pyi"}:
@@ -575,6 +580,8 @@ def _strip_code(line: str) -> str:
     # Line starts with # — entirely a comment.
     if stripped.startswith("#"):
         return ""
+    if "#" not in line:
+        return line
     # Remove trailing "# ..." inline comment. Naive — doesn't handle `#`
     # inside strings — but on balance reduces noise far more than it adds.
     hash_idx = _find_unquoted_hash(line)
@@ -660,7 +667,7 @@ def _call_closes_on_line(line: str, open_paren_end: int) -> bool:
     return False
 
 
-def _looks_like_string_literal(line: str, match: "re.Match") -> bool:
+def _looks_like_string_literal(line: str, match: re.Match) -> bool:
     """Heuristic: is the ``text=True`` match inside a string literal?
 
     Catches the common case of docstrings/comments that mention ``text=True``
@@ -813,14 +820,91 @@ def _is_write_shaped(line: str) -> bool:
     return False
 
 
-def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footgun]]:
-    """Return a list of (line_number, line, footgun) for unsuppressed matches."""
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    matches: list[tuple[int, str, Footgun]] = []
+# The only non-ASCII code points that match ASCII letters under Python's re.IGNORECASE:
+# U+0130 'İ' / U+0131 'ı' -> 'i', U+212A 'K' -> 'k', U+017F 'ſ' -> 's'.
+_RE_IGNORECASE_ASCII_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u212a": "k", "\u017f": "s"})
 
+
+def _lower_for_re_ignorecase(text: str, *, is_ascii: bool) -> str:
+    return text.lower() if is_ascii else text.translate(_RE_IGNORECASE_ASCII_FOLD).lower()
+
+
+def _has_needle(fg: Footgun, text: str, text_lower: str) -> bool:
+    if not fg.needles:
+        return True
+    haystack = text_lower if fg.needles_lower else text
+    return any(n in haystack for n in fg.needles)
+
+
+def scan_file(path: Path, footguns: list[Footgun], *, text: str | None = None) -> list[tuple[int, str, Footgun]]:
+    """Return a list of (line_number, line, footgun) for unsuppressed matches."""
+    if text is None:
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            return []
+    path_str = str(path)
+    code_lines = _code_lines(text)
+    # One needle test per rule over everything the rules will see. A one-line triple-quoted
+    # string is cut out of `code`, joining what surrounds it, so the raw text is not enough.
+    all_code = "\n".join(code for _, _, code in code_lines)
+    file_is_ascii = all_code.isascii()
+    text_lower = _lower_for_re_ignorecase(all_code, is_ascii=file_is_ascii) if any(fg.needles_lower for fg in footguns) else ""
+    active_footguns = [
+        fg for fg in footguns
+        if not (fg.path_allowlist and any(s in path_str for s in fg.path_allowlist))
+        and _has_needle(fg, all_code, text_lower)
+    ]
+    if not active_footguns:
+        return []
+    need_line_lower = any(fg.needles_lower for fg in active_footguns)
+    matches: list[tuple[int, str, Footgun]] = []
+    for i, line, code in code_lines:
+        code_is_ascii = file_is_ascii or code.isascii()
+        code_lower = _lower_for_re_ignorecase(code, is_ascii=code_is_ascii) if need_line_lower else ""
+        for fg in active_footguns:
+            if not _has_needle(fg, code, code_lower):
+                continue
+            match = fg.pattern.search(code)
+            if not match:
+                continue
+            if fg.post_filter is not None:
+                try:
+                    if not fg.post_filter(match, line):
+                        continue
+                except (IndexError, AttributeError):
+                    # Post-filter assumed a named group that isn't there — skip.
+                    continue
+            matches.append((i, line.rstrip(), fg))
+
+    text_rule = next((fg for fg in footguns if fg.name == _SUBPROCESS_TEXT_RULE), None)
+    # Parse only files that contain ``text=True`` at all: ast.parse on every
+    # file doubled --all wall time and tripped the 60s full-repo-scan test.
+    if text_rule is not None and text_rule.pattern.search(text) and not (
+        text_rule.path_allowlist and any(s in path_str for s in text_rule.path_allowlist)
+    ):
+        # ast numbers lines on \r\n, \r and \n only; str.splitlines() also
+        # splits on \f, \v, \x1c... and would drift the report line.
+        lines = re.split(r"\r\n|\r|\n", text)
+        seen = {ln for ln, _, fg in matches if fg is text_rule}
+        for kw_line, first, last in _multiline_subprocess_text_true(text):
+            if kw_line in seen:
+                continue
+            # Suppression marker anywhere in the call's span counts.
+            if any(SUPPRESS_MARKER.search(ln) for ln in lines[first - 1:last]):
+                continue
+            line = lines[kw_line - 1]
+            if any(hint in line for hint in GUARD_HINTS):
+                continue
+            seen.add(kw_line)
+            matches.append((kw_line, line.rstrip(), text_rule))
+        matches.sort(key=lambda m: m[0])
+    return matches
+
+
+def _code_lines(text: str) -> list[tuple[int, str, str]]:
+    """``(lineno, line, code)`` for each line the rules see: ``code`` is what they match against."""
+    out: list[tuple[int, str, str]] = []
     # Track whether we're inside a triple-quoted string (docstring/raw block).
     # Simple state machine — handles both ''' and """, toggled by the FIRST
     # triple-quote we see; we don't try to handle nested or f-string cases.
@@ -841,7 +925,6 @@ def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footg
                 continue
         # Now check for docstring-open in the (possibly after-triple) portion.
         # Scan for the first unescaped '''/""" in the current code_for_scan.
-        stripped = code_for_scan.strip()
         for delim in ('"""', "'''"):
             if delim in code_for_scan:
                 # Count occurrences — even count means single-line docstring,
@@ -871,46 +954,36 @@ def scan_file(path: Path, footguns: list[Footgun]) -> list[tuple[int, str, Footg
         if any(hint in line for hint in GUARD_HINTS):
             continue
         code = _strip_code(code_for_scan)
-        if not code.strip():
-            continue
-        for fg in footguns:
-            if fg.path_allowlist and any(s in str(path) for s in fg.path_allowlist):
-                continue
-            match = fg.pattern.search(code)
-            if not match:
-                continue
-            if fg.post_filter is not None:
-                try:
-                    if not fg.post_filter(match, line):
-                        continue
-                except (IndexError, AttributeError):
-                    # Post-filter assumed a named group that isn't there — skip.
-                    continue
-            matches.append((i, line.rstrip(), fg))
+        if code.strip():
+            out.append((i, line, code))
+    return out
 
-    text_rule = next((fg for fg in footguns if fg.name == _SUBPROCESS_TEXT_RULE), None)
-    # Parse only files that contain ``text=True`` at all: ast.parse on every
-    # file doubled --all wall time and tripped the 60s full-repo-scan test.
-    if text_rule is not None and text_rule.pattern.search(text) and not (
-        text_rule.path_allowlist and any(s in str(path) for s in text_rule.path_allowlist)
-    ):
-        # ast numbers lines on \r\n, \r and \n only; str.splitlines() also
-        # splits on \f, \v, \x1c... and would drift the report line.
-        lines = re.split(r"\r\n|\r|\n", text)
-        seen = {ln for ln, _, fg in matches if fg is text_rule}
-        for kw_line, first, last in _multiline_subprocess_text_true(text):
-            if kw_line in seen:
-                continue
-            # Suppression marker anywhere in the call's span counts.
-            if any(SUPPRESS_MARKER.search(ln) for ln in lines[first - 1:last]):
-                continue
-            line = lines[kw_line - 1]
-            if any(hint in line for hint in GUARD_HINTS):
-                continue
-            seen.add(kw_line)
-            matches.append((kw_line, line.rstrip(), text_rule))
-        matches.sort(key=lambda m: m[0])
-    return matches
+
+_DEFAULT_NEEDLES: dict[str, tuple[tuple[str, ...], bool]] = {
+    "open() without encoding= on text mode": (("open",), False),
+    "os.fdopen() without encoding= on text mode": (("fdopen",), False),
+    "os.kill(pid, 0)": (("os.kill",), False),
+    "bare os.setsid": (("os.setsid",), False),
+    "bare os.killpg": (("os.killpg",), False),
+    "bare os.getuid / os.geteuid / os.getgid": (("os.getuid", "os.geteuid", "os.getgid", "os.getegid"), False),
+    "bare os.fork": (("os.fork",), False),
+    "bare signal.SIGKILL": (("signal.SIGKILL",), False),
+    "bare signal.SIGHUP / SIGUSR1 / SIGUSR2 / SIGALRM / SIGCHLD / SIGPIPE / SIGQUIT": (
+        ("signal.SIGHUP", "signal.SIGUSR1", "signal.SIGUSR2", "signal.SIGALRM", "signal.SIGCHLD", "signal.SIGPIPE", "signal.SIGQUIT"), False,
+    ),
+    "subprocess shebang script invocation": (("subprocess.",), False),
+    "wmic invocation without shutil.which guard": (("wmic",), False),
+    "hardcoded ~/Desktop (OneDrive trap)": (("Desktop",), False),
+    "asyncio add_signal_handler without try/except": ((".add_signal_handler",), False),
+    "subprocess text=True without explicit encoding=": (("text",), False),
+    "bare Path.read_text()/write_text() without encoding=": ((".read_text", ".write_text"), False),
+    "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": (("encoding",), True),
+    "write with encoding='utf-8-sig' (emits a BOM)": (("sig",), True),
+    "module-level import of a POSIX-only stdlib module": (("fcntl", "pwd", "grp", "termios", "resource", "pty", "tty"), False),
+}
+for _fg in FOOTGUNS:
+    if not _fg.needles and _fg.name in _DEFAULT_NEEDLES:
+        _fg.needles, _fg.needles_lower = _DEFAULT_NEEDLES[_fg.name]
 
 
 def get_staged_files() -> list[Path]:
@@ -978,6 +1051,52 @@ def print_rules() -> None:
         print()
 
 
+def _scan_and_format(
+    roots: Iterable[Path],
+    *,
+    root: Path = REPO_ROOT,
+    read_text=None,
+) -> tuple[int, str]:
+    out_lines: list[str] = []
+    total_matches = 0
+    files_scanned = 0
+    for path in iter_files(roots):
+        files_scanned += 1
+        text = read_text(path) if read_text is not None else None
+        matches = scan_file(path, FOOTGUNS, text=text)
+        for lineno, line, fg in matches:
+            rel = path.relative_to(root).as_posix()
+            out_lines.append(f"{rel}:{lineno}: [{fg.name}]")
+            out_lines.append(f"    {line.strip()}")
+            out_lines.append(f"    — {fg.message}")
+            out_lines.append(f"    Fix: {fg.fix.splitlines()[0]}")
+            out_lines.append("")
+            total_matches += 1
+    if total_matches:
+        out_lines.append(
+            f"\n✗ {total_matches} Windows footgun(s) found across "
+            f"{files_scanned} file(s) scanned."
+        )
+        out_lines.append(
+            "  If an individual match is a false positive or intentionally "
+            "platform-gated, suppress it with `# windows-footgun: ok` on "
+            "the same line.\n  Run with --list to see all rules."
+        )
+        return 1, "\n".join(out_lines)
+    return 0, f"✓ No Windows footguns found ({files_scanned} file(s) scanned)."
+
+
+ALL_ROOTS = (
+    "hermes_cli", "gateway", "tools", "browser", "speech", "approval", "bots",
+    "terminal_backends", "cron", "agent", "plugins", "scripts", "acp_adapter",
+)
+
+
+def run_all(root: Path = REPO_ROOT, *, read_text=None) -> tuple[int, str]:
+    roots = [root / current_path(top) for top in ALL_ROOTS]
+    return _scan_and_format([r for r in roots if r.exists()], root=root, read_text=read_text)
+
+
 def main(argv: list[str]) -> int:
     # Windows terminals default to cp1252, which can't encode the ✓/✗
     # characters used in the output. Reconfigure streams to UTF-8 so the
@@ -994,65 +1113,25 @@ def main(argv: list[str]) -> int:
         return 0
 
     if args.all:
-        # Scan main Python packages + scripts
-        roots = [
-            REPO_ROOT / "hermes_cli",
-            REPO_ROOT / "gateway",
-            REPO_ROOT / "tools",
-            REPO_ROOT / "cron",
-            REPO_ROOT / "agent",
-            REPO_ROOT / "plugins",
-            REPO_ROOT / "scripts",
-            REPO_ROOT / "acp_adapter",
-        ]
-        roots = [r for r in roots if r.exists()]
-    elif args.diff:
-        roots = get_diff_files(args.diff)
-    elif args.paths:
-        roots = [p.resolve() for p in args.paths]
+        rc, output = run_all(REPO_ROOT)
     else:
-        # Default: staged changes
-        roots = get_staged_files()
-        if not roots:
-            print(
-                "No staged files to scan. Pass --all for a full-repo scan, "
-                "--diff <ref> for a range diff, or paths explicitly.",
-                file=sys.stderr,
-            )
-            return 0
+        if args.diff:
+            roots = get_diff_files(args.diff)
+        elif args.paths:
+            roots = [p.resolve() for p in args.paths]
+        else:
+            roots = get_staged_files()
+            if not roots:
+                print(
+                    "No staged files to scan. Pass --all for a full-repo scan, "
+                    "--diff <ref> for a range diff, or paths explicitly.",
+                    file=sys.stderr,
+                )
+                return 0
+        rc, output = _scan_and_format(roots, root=REPO_ROOT)
 
-    total_matches = 0
-    files_scanned = 0
-    for path in iter_files(roots):
-        files_scanned += 1
-        matches = scan_file(path, FOOTGUNS)
-        for lineno, line, fg in matches:
-            rel = path.relative_to(REPO_ROOT).as_posix()
-            print(f"{rel}:{lineno}: [{fg.name}]")
-            print(f"    {line.strip()}")
-            print(f"    — {fg.message}")
-            print(f"    Fix: {fg.fix.splitlines()[0]}")
-            print()
-            total_matches += 1
-
-    if total_matches:
-        print(
-            f"\n✗ {total_matches} Windows footgun(s) found across "
-            f"{files_scanned} file(s) scanned.",
-            file=sys.stderr,
-        )
-        print(
-            "  If an individual match is a false positive or intentionally "
-            "platform-gated, suppress it with `# windows-footgun: ok` on "
-            "the same line.\n  Run with --list to see all rules.",
-            file=sys.stderr,
-        )
-        return 1
-
-    print(
-        f"✓ No Windows footguns found ({files_scanned} file(s) scanned)."
-    )
-    return 0
+    print(output, file=sys.stderr if rc != 0 else sys.stdout)
+    return rc
 
 
 if __name__ == "__main__":

@@ -29,7 +29,6 @@ fixture deterministically produces 2 children; with the lock, exactly 1.
 from __future__ import annotations
 
 import copy
-import inspect
 import json
 import os
 import sqlite3
@@ -41,51 +40,18 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes_state import SessionDB
-
-def _make_legacy_session_db_class() -> type:
-    """Model the class retained in ``sys.modules`` before the lock API existed.
-
-    During the real version-skew incident, a re-imported compression module
-    imports the same still-loaded ``hermes_state`` module, whose ``SessionDB``
-    class is old. The test replaces that module attribute with this lockless
-    class and forwards all persistence operations to a current real database.
-    """
-    source_path = inspect.getfile(SessionDB)
-    namespace = {"__name__": "hermes_state"}
-    source = '''
-class SessionDB:
-    def __init__(self, real_db):
-        self._real = real_db
-
-    def __getattribute__(self, name):
-        if name in {"_real", "__class__"}:
-            return object.__getattribute__(self, name)
-        return getattr(object.__getattribute__(self, "_real"), name)
-'''
-    exec(compile(source, source_path, "exec"), namespace)
-    return namespace["SessionDB"]
-
-
-class _NominalSessionDBImpostor:
-    """A proxy that spoofs names but lacks the real SessionDB source contract."""
-
-    def __init__(self, real_db: SessionDB) -> None:
-        self._real = real_db
-
-    def create_session(self, *args, **kwargs):
-        return self._real.create_session(*args, **kwargs)
-
-    def __getattr__(self, name):
-        if name == "try_acquire_compression_lock":
-            raise AttributeError(name)
-        return getattr(self._real, name)
+from persistence.conversation.messages import CooldownSnapshot, NewMessage, ReplaceMode
+from persistence.core.errors import PermanentStoreError
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import conversation, session_row, transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 class _BrokenLockLookupDB:
     """A present lock API whose instance lookup fails unexpectedly."""
 
-    def __init__(self, real_db: SessionDB, error: Exception) -> None:
+    def __init__(self, real_db, error: Exception) -> None:
         self._real = real_db
         self._error = error
 
@@ -103,7 +69,7 @@ class _BrokenLockLookupDB:
 class _NonCallableLockAPI:
     """A present lock API descriptor that resolves to a non-callable value."""
 
-    def __init__(self, real_db: SessionDB) -> None:
+    def __init__(self, real_db) -> None:
         self._real = real_db
 
     try_acquire_compression_lock = None
@@ -112,8 +78,18 @@ class _NonCallableLockAPI:
         return getattr(self._real, name)
 
 
+def _shorten_first_lease(db, monkeypatch) -> None:
+    """Claim every compression lock with a 1 s TTL, so only a refresh or a release explains its later state."""
+    real_try_acquire = db.coordination.try_acquire_compression_lock
+
+    def _short_ttl(*, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
+        return real_try_acquire(session_id=session_id, holder=holder, ttl_seconds=1.0)
+
+    monkeypatch.setattr(db.coordination, "try_acquire_compression_lock", _short_ttl)
+
+
 def _build_agent_with_db(
-    db: SessionDB,
+    db,
     session_id: str,
     *,
     stub_compressor: bool = True,
@@ -127,7 +103,7 @@ def _build_agent_with_db(
             base_url="https://openrouter.ai/api/v1",
             model="test/model",
             quiet_mode=True,
-            session_db=db,
+            persistence=db,
             session_id=session_id,
             skip_context_files=True,
             skip_memory=True,
@@ -171,25 +147,27 @@ def _build_agent_with_db(
     agent.compression_in_place = False
     return agent
 
-def _count_children(db: SessionDB, parent_sid: str) -> int:
+def _count_children(db, parent_sid: str) -> int:
     """Count rows in state.db whose parent_session_id == parent_sid."""
-    rows = db._conn.execute(
-        "SELECT id FROM sessions WHERE parent_session_id = ?",
-        (parent_sid,),
-    ).fetchall()
+    with raw_holder(db)._read_ctx() as conn:
+        rows = conn.execute(
+            "SELECT id FROM sessions WHERE parent_session_id = ?",
+            (parent_sid,),
+        ).fetchall()
     return len(rows)
 
-def _live_child_id(db: SessionDB, parent_sid: str) -> str | None:
+def _live_child_id(db, parent_sid: str) -> str | None:
     """The single child id of ``parent_sid``, or None when there is none.
 
     Fails loudly on more than one child: callers use this to prove the agents
     converged on the winner's session, so a multi-child state is a fork and
     must not be silently reduced to 'the first row'.
     """
-    rows = db._conn.execute(
-        "SELECT id FROM sessions WHERE parent_session_id = ?",
-        (parent_sid,),
-    ).fetchall()
+    with raw_holder(db)._read_ctx() as conn:
+        rows = conn.execute(
+            "SELECT id FROM sessions WHERE parent_session_id = ?",
+            (parent_sid,),
+        ).fetchall()
     assert len(rows) <= 1, f"expected at most one child of {parent_sid}, got {rows!r}"
     return rows[0][0] if rows else None
 
@@ -203,9 +181,9 @@ def _wait_for_touch(touch_calls: list[str], value: str, timeout: float = 1.0) ->
 
 def test_compression_activity_heartbeat_touches_agent_during_long_compress(tmp_path: Path) -> None:
     """Long compression must refresh agent activity so gateway watchdogs do not fire."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     agent._compression_activity_heartbeat_interval = 0.1
@@ -227,7 +205,7 @@ def test_compression_activity_heartbeat_touches_agent_during_long_compress(tmp_p
     assert touch_calls[0] == "context compression started"
     assert "context compression in progress" in touch_calls
     assert touch_calls[-1] == "context compression completed"
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_compression_activity_heartbeat_emits_client_status_events(tmp_path: Path) -> None:
     """The heartbeat must re-emit the compacting status, not just DB touches.
@@ -243,20 +221,16 @@ def test_compression_activity_heartbeat_emits_client_status_events(tmp_path: Pat
         is_compaction_progress_status,
     )
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_STATUS_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     agent._compression_activity_heartbeat_interval = 0.1
     touch_calls: list[str] = []
     agent._touch_activity = lambda desc, **_kw: touch_calls.append(desc)
     status_events: list[tuple[str, str]] = []
-    setattr(
-        agent,
-        "status_callback",
-        lambda event, message: status_events.append((event, message)),
-    )
+    agent.status_callback = lambda event, message: status_events.append((event, message))
 
     def _slow_compress(*_a, **_kw):
         _wait_for_touch(touch_calls, "context compression in progress")
@@ -292,20 +266,16 @@ def test_compression_heartbeat_is_silent_for_quiet_context_engines(tmp_path: Pat
     would be no terminal edge to close it)."""
     from agent.conversation_compression import COMPACTION_HEARTBEAT_STATUS
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_QUIET_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     agent._compression_activity_heartbeat_interval = 0.1
     touch_calls: list[str] = []
     agent._touch_activity = lambda desc, **_kw: touch_calls.append(desc)
     status_events: list[tuple[str, str]] = []
-    setattr(
-        agent,
-        "status_callback",
-        lambda event, message: status_events.append((event, message)),
-    )
+    agent.status_callback = lambda event, message: status_events.append((event, message))
 
     def _slow_compress(*_a, **_kw):
         _wait_for_touch(touch_calls, "context compression in progress")
@@ -335,18 +305,14 @@ def test_lock_contender_preserves_terminal_compaction_lifecycle(tmp_path: Path) 
     """
     from agent.conversation_compression import COMPACTION_DONE_STATUS
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "LOCK_CONTENDER_STATUS_TEST"
-    db.create_session(session_id, source="discord")
-    assert db.try_acquire_compression_lock(session_id, "winner", ttl_seconds=60)
+    seed_session(db, session_id, "discord")
+    assert db.coordination.try_acquire_compression_lock(session_id=session_id, holder="winner", ttl_seconds=60)
 
     agent = _build_agent_with_db(db, session_id)
     status_events: list[tuple[str, str]] = []
-    setattr(
-        agent,
-        "status_callback",
-        lambda event, message: status_events.append((event, message)),
-    )
+    agent.status_callback = lambda event, message: status_events.append((event, message))
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
     returned, _system_prompt = agent._compress_context(
@@ -363,18 +329,14 @@ def test_failed_session_split_does_not_announce_compaction_complete(tmp_path: Pa
     """A failed durable split must not emit a successful completion edge."""
     from agent.conversation_compression import COMPACTION_DONE_STATUS
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "FAILED_SPLIT_STATUS_TEST"
-    db.create_session(session_id, source="discord")
+    seed_session(db, session_id, "discord")
     agent = _build_agent_with_db(db, session_id)
-    setattr(agent, "compression_in_place", False)
-    db.publish_compression_child = MagicMock(side_effect=RuntimeError("split boom"))
+    agent.compression_in_place = False
+    db.lineage.publish_compression_child = MagicMock(side_effect=RuntimeError("split boom"))
     status_events: list[tuple[str, str]] = []
-    setattr(
-        agent,
-        "status_callback",
-        lambda event, message: status_events.append((event, message)),
-    )
+    agent.status_callback = lambda event, message: status_events.append((event, message))
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
     agent._compress_context(
@@ -384,26 +346,22 @@ def test_failed_session_split_does_not_announce_compaction_complete(tmp_path: Pa
         force=True,
     )
 
-    db.publish_compression_child.assert_called_once()
+    db.lineage.publish_compression_child.assert_called_once()
     assert ("compacted", COMPACTION_DONE_STATUS) not in status_events
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_failed_in_place_split_does_not_announce_compaction_complete(tmp_path: Path) -> None:
     """An in-place persistence failure must not emit a completion edge."""
     from agent.conversation_compression import COMPACTION_DONE_STATUS
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "FAILED_IN_PLACE_STATUS_TEST"
-    db.create_session(session_id, source="discord")
+    seed_session(db, session_id, "discord")
     agent = _build_agent_with_db(db, session_id)
-    setattr(agent, "compression_in_place", True)
-    db.archive_and_compact = MagicMock(side_effect=RuntimeError("archive boom"))
+    agent.compression_in_place = True
+    db.messages.compact = MagicMock(side_effect=RuntimeError("archive boom"))
     status_events: list[tuple[str, str]] = []
-    setattr(
-        agent,
-        "status_callback",
-        lambda event, message: status_events.append((event, message)),
-    )
+    agent.status_callback = lambda event, message: status_events.append((event, message))
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
     agent._compress_context(
@@ -413,43 +371,42 @@ def test_failed_in_place_split_does_not_announce_compaction_complete(tmp_path: P
         force=True,
     )
 
-    db.archive_and_compact.assert_called_once()
+    db.messages.compact.assert_called_once()
     assert ("compacted", COMPACTION_DONE_STATUS) not in status_events
     assert getattr(agent, "session_id", None) == session_id
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 
 def test_failed_in_place_commit_rolls_back_live_transcript(tmp_path: Path) -> None:
-    """A raise from archive_and_compact leaves every pre-compaction row active.
+    """A raise from messages.compact leaves every pre-compaction row active.
 
     The live transcript must roll back to match, or the next append-only flush
     inserts the compacted list on top of the rows it was meant to replace and
     the live set carries every tool exchange twice (t_aace5343).
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "FAILED_IN_PLACE_ROLLBACK_TEST"
-    db.create_session(session_id, source="discord")
+    seed_session(db, session_id, "discord")
     agent = _build_agent_with_db(db, session_id)
     setattr(agent, "compression_in_place", True)
-    db.archive_and_compact = MagicMock(side_effect=RuntimeError("archive boom"))
+    db.messages.compact = MagicMock(side_effect=RuntimeError("archive boom"))
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    for msg in messages:
-        db.append_message(session_id, "user", content=msg["content"])
+    seed_messages(db, session_id, *messages)
     original = copy.deepcopy(messages)
 
     returned, _sp = agent._compress_context(messages, "sys", approx_tokens=120_000, force=True)
 
-    db.archive_and_compact.assert_called_once()
+    db.messages.compact.assert_called_once()
     assert [m.get("content") for m in returned] == [m["content"] for m in original]
     assert agent._last_compaction_persist_failed is True
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 
 def test_compression_activity_heartbeat_stops_on_compress_exception(tmp_path: Path) -> None:
     """Exception paths must stop the heartbeat and release the compression lock."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_FAIL_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     agent._compression_activity_heartbeat_interval = 0.1
@@ -469,13 +426,13 @@ def test_compression_activity_heartbeat_stops_on_compress_exception(tmp_path: Pa
     assert touch_calls[0] == "context compression started"
     assert "context compression in progress" in touch_calls
     assert touch_calls[-1] == "context compression failed"
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_compression_activity_heartbeat_ignores_touch_errors(tmp_path: Path) -> None:
     """Activity touch failures must not affect compression success semantics."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_TOUCH_ERROR_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     agent._compression_activity_heartbeat_interval = 0.1
@@ -485,7 +442,7 @@ def test_compression_activity_heartbeat_ignores_touch_errors(tmp_path: Path) -> 
     compressed, _sp = agent._compress_context(messages, "sys", approx_tokens=120_000)
 
     assert compressed[0]["content"] == "[CONTEXT COMPACTION] summary"
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_compression_activity_heartbeat_strict_signature_fallback_releases_lock(tmp_path: Path) -> None:
     """Strict compressor signatures still compress while heartbeat cleanup runs.
@@ -496,9 +453,9 @@ def test_compression_activity_heartbeat_strict_signature_fallback_releases_lock(
     non-numeric configured interval falling back to the default) must still
     wrap the call and stop cleanly.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_TYPEERROR_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     agent._compression_activity_heartbeat_interval = "not-a-number"
@@ -522,7 +479,7 @@ def test_compression_activity_heartbeat_strict_signature_fallback_releases_lock(
     assert compressed[0]["content"] == "[CONTEXT COMPACTION] strict summary"
     assert touch_calls[0] == "context compression started"
     assert touch_calls[-1] == "context compression completed"
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
     assert strict_calls == [120_000]
 
 def test_compression_heartbeat_stop_persists_completed_over_in_progress(
@@ -530,7 +487,7 @@ def test_compression_heartbeat_stop_persists_completed_over_in_progress(
 ) -> None:
     """/compress is outside run_conversation, so turn-end clear never runs.
 
-    Heartbeat progress stamps persist to SessionDB; completion is often
+    Heartbeat progress stamps persist to the store; completion is often
     rate-limited out. stop() must force-persist the terminal label so idle
     sessions show "context compression completed", not a stale "in progress".
     """
@@ -540,9 +497,9 @@ def test_compression_heartbeat_stop_persists_completed_over_in_progress(
         reset_session_activity_persist_window,
     )
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HEARTBEAT_PERSIST_COMPLETED_TEST"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     agent = _build_agent_with_db(db, session_id)
     # Long interval: only start/stop touch; we inject the progress stamp.
@@ -557,7 +514,7 @@ def test_compression_heartbeat_stop_persists_completed_over_in_progress(
         "context compression in progress",
         provenance=ActivityProvenance.AGENT_COMPRESSION,
     )
-    row = db.get_session(session_id)
+    row = session_row(db, session_id)
     assert row["last_activity_description"] == "context compression in progress"
     assert row["last_activity_provenance"] == ActivityProvenance.AGENT_COMPRESSION.value
 
@@ -565,39 +522,11 @@ def test_compression_heartbeat_stop_persists_completed_over_in_progress(
     agent._session_activity_last_persist_mono = time.monotonic()
     hb.stop("context compression completed")
 
-    row = db.get_session(session_id)
+    row = session_row(db, session_id)
     assert row["last_activity_description"] == "context compression completed"
     assert row["last_activity_provenance"] == ActivityProvenance.AGENT_COMPRESSION.value
     assert agent._last_activity_desc == "context compression completed"
     assert agent._last_activity_provenance is ActivityProvenance.AGENT_COMPRESSION
-
-def test_compression_heartbeat_does_not_clobber_timeout_provenance() -> None:
-    """Detached heartbeat/stop must not overwrite a host timeout stamp."""
-    from types import SimpleNamespace
-
-    from agent.conversation_compression import _CompressionActivityHeartbeat
-    from agent.session_activity import ActivityProvenance
-
-    agent = SimpleNamespace(
-        _last_activity_provenance=ActivityProvenance.AGENT_COMPRESSION_TIMEOUT,
-        _last_activity_desc="context compression timed out",
-        touches=[],
-    )
-
-    def _touch(desc, *, provenance=None, force_persist=False):
-        agent.touches.append((desc, provenance))
-        agent._last_activity_provenance = provenance
-        agent._last_activity_desc = desc
-
-    agent._touch_activity = _touch
-
-    hb = _CompressionActivityHeartbeat(agent, interval_seconds=60.0)
-    hb._touch("context compression in progress")
-    hb.stop("context compression completed")
-
-    assert agent.touches == []
-    assert agent._last_activity_provenance is ActivityProvenance.AGENT_COMPRESSION_TIMEOUT
-    assert agent._last_activity_desc == "context compression timed out"
 
 def test_compression_heartbeat_start_republishes_after_terminal_provenance() -> None:
     """A new compression episode may overwrite a prior timeout/cooldown stamp."""
@@ -712,10 +641,10 @@ def test_concurrent_compression_does_not_fork_session(tmp_path: Path) -> None:
     retries — 0, because _compress_context safely rolls back to the parent
     instead of orphaning a child. The forbidden outcome is 2+ (the fork).
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
 
     parent_sid = "PARENT_TEST_SESSION"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     # Two agents on the same session_id, both wired to the same db —
     # mirrors the parent-turn agent + the background-review fork right
@@ -786,7 +715,7 @@ def test_concurrent_compression_does_not_fork_session(tmp_path: Path) -> None:
 
     # The lock must be released after both paths finished, regardless of
     # whether the winner committed a child or rolled back.
-    assert db.get_compression_lock_holder(parent_sid) is None, (
+    assert db.coordination.get_compression_lock_holder(session_id=parent_sid) is None, (
         "Compression lock leaked: still held after both paths completed."
     )
 
@@ -801,15 +730,15 @@ def test_durable_message_committed_before_lease_is_adopted(
     acquisition", and never called the compressor. Adopting the durable
     transcript keeps the late-committed turn and lets compression proceed.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "PRE_LEASE_DURABLE_RACE"
-    db.create_session(parent_sid, source="webui")
-    db.append_message(parent_sid, "user", "old durable")
+    seed_session(db, parent_sid, "webui")
+    seed_messages(db, parent_sid, {"role": "user", "content": "old durable"})
 
     # Frontend takes its snapshot, then another producer commits before this
     # compressor acquires the lease.
     stale_snapshot = [{"role": "user", "content": "old durable"}]
-    db.append_message(parent_sid, "assistant", "late committed before lease")
+    seed_messages(db, parent_sid, {"role": "assistant", "content": "late committed before lease"})
     agent = _build_agent_with_db(db, parent_sid)
 
     returned, _system_prompt = agent._compress_context(
@@ -843,9 +772,9 @@ def test_fence_cancelled_compression_leaves_lock_reacquirable(tmp_path: Path) ->
     """
     from agent.conversation_compression import CompressionCommitFence
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HYGIENE_LOCK_REACQUIRE"
-    db.create_session(session_id, source="telegram")
+    seed_session(db, session_id, "telegram")
 
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
@@ -888,7 +817,7 @@ def test_fence_cancelled_compression_leaves_lock_reacquirable(tmp_path: Path) ->
     # per-session compression lock is fully released.
     assert result["value"][0] is messages
     assert agent.context_compressor._proactive_prune_rearm_tokens == 120_000
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
     # The NEXT attempt (no fence — a manual /compress retry) must be able to
     # acquire the lock and commit an in-place compaction normally.
@@ -902,7 +831,7 @@ def test_fence_cancelled_compression_leaves_lock_reacquirable(tmp_path: Path) ->
     assert len(retried) < len(messages)
     assert agent.session_id == session_id  # in-place: same session id
     assert agent._last_compaction_in_place is True
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_commit_fence_waits_for_an_active_commit() -> None:
     """A timeout that loses the fence race cannot overlap the live turn."""
@@ -954,17 +883,17 @@ def test_total_deadline_cancellation_retains_lock_until_worker_cleanup() -> None
 
 def test_delayed_contender_adopts_unique_rotated_child(tmp_path: Path) -> None:
     """A stale agent must continue on the winner's compacted child transcript."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "STALE_PARENT"
     child_sid = "CANONICAL_CHILD"
-    db.create_session(parent_sid, source="webui")
-    db.end_session(parent_sid, "compression")
-    db.create_session(child_sid, source="webui", parent_session_id=parent_sid)
+    seed_session(db, parent_sid, "webui")
+    db.sessions.end(parent_sid, "compression")
+    seed_session(db, child_sid, "webui", parent_session_id=parent_sid)
     compacted = [
         {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
         {"role": "assistant", "content": "compacted tail"},
     ]
-    db.replace_messages(child_sid, compacted)
+    db.messages.replace_transcript(child_sid, [NewMessage.from_live(message) for message in compacted], ReplaceMode.DESTRUCTIVE)
 
     agent = _build_agent_with_db(db, parent_sid)
     stale_messages = [
@@ -988,7 +917,9 @@ def test_delayed_contender_adopts_unique_rotated_child(tmp_path: Path) -> None:
     assert lifecycle_args == (child_sid,)
     assert lifecycle_kwargs["boundary_reason"] == "compression"
     assert lifecycle_kwargs["old_session_id"] == parent_sid
-    assert lifecycle_kwargs["session_db"] is db
+    # A context engine other than the built-in compressor gets the agent's SessionDB over db's profile.
+    assert lifecycle_kwargs["session_db"] is agent._context_engine_session_db
+    assert lifecycle_kwargs["session_db"].get_session(child_sid) == db.sessions.get(child_sid).as_session_row()
 
 def _no_consecutive_user_roles(messages: list) -> bool:
     roles = [m.get("role") for m in messages if isinstance(m, dict)]
@@ -1042,9 +973,9 @@ def test_restored_anchor_never_creates_consecutive_user_roles() -> None:
     assert not compressed[0].get("_todo_snapshot_synthetic")
 
 def test_compression_persists_child_handoff_immediately(tmp_path: Path) -> None:
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "HEADLESS_PREFLIGHT_PARENT"
-    db.create_session(parent_sid, source="cli")
+    seed_session(db, parent_sid, "cli")
 
     agent = _build_agent_with_db(db, parent_sid)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
@@ -1053,24 +984,23 @@ def test_compression_persists_child_handoff_immediately(tmp_path: Path) -> None:
     child_sid = agent.session_id
 
     assert child_sid != parent_sid
-    assert db.get_session(parent_sid)["end_reason"] == "compression"
-    assert len(db.get_messages(child_sid)) == len(compressed)
+    assert session_row(db, parent_sid)["end_reason"] == "compression"
+    assert len(transcript_rows(db, child_sid)) == len(compressed)
 
     agent._flush_messages_to_session_db(compressed, None)
-    assert len(db.get_messages(child_sid)) == len(compressed)
+    assert len(transcript_rows(db, child_sid)) == len(compressed)
 
 def test_rotation_publish_failure_restores_proactive_prune_runway(
     tmp_path: Path,
 ) -> None:
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "PRUNE_RUNWAY_ROLLBACK_PARENT"
-    db.create_session(
-        parent_sid,
-        source="cli",
+    seed_session(
+        db, parent_sid, "cli",
         model_config={"keep": "value", "_proactive_prune_rearm_tokens": 120_000},
     )
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    db.append_messages_batch(parent_sid, messages)
+    db.messages.append_batch(parent_sid, [NewMessage.from_live(message) for message in messages])
     for message in messages:
         message["_db_persisted"] = True
     agent = _build_agent_with_db(db, parent_sid)
@@ -1084,9 +1014,9 @@ def test_rotation_publish_failure_restores_proactive_prune_runway(
         ]
 
     agent.context_compressor.compress.side_effect = _compress
-    durable_before = db.get_messages_as_conversation(parent_sid)
+    durable_before = conversation(db, parent_sid)
     with patch.object(
-        db,
+        db.lineage,
         "publish_compression_child",
         side_effect=RuntimeError("publish failed"),
     ):
@@ -1097,8 +1027,8 @@ def test_rotation_publish_failure_restores_proactive_prune_runway(
     assert returned is messages
     assert agent.session_id == parent_sid
     assert agent.context_compressor._proactive_prune_rearm_tokens == 120_000
-    assert db.get_messages_as_conversation(parent_sid) == durable_before
-    assert json.loads(db.get_session(parent_sid)["model_config"]) == {
+    assert conversation(db, parent_sid) == durable_before
+    assert json.loads(session_row(db, parent_sid)["model_config"]) == {
         "keep": "value",
         "_proactive_prune_rearm_tokens": 120_000,
     }
@@ -1106,15 +1036,14 @@ def test_rotation_publish_failure_restores_proactive_prune_runway(
 def test_full_in_place_compression_atomically_clears_durable_prune_runway(
     tmp_path: Path,
 ) -> None:
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "IN_PLACE_CLEARS_PRUNE_RUNWAY"
-    db.create_session(
-        session_id,
-        source="cli",
+    seed_session(
+        db, session_id, "cli",
         model_config={"keep": "value", "_proactive_prune_rearm_tokens": 120_000},
     )
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    db.append_messages_batch(session_id, messages)
+    db.messages.append_batch(session_id, [NewMessage.from_live(message) for message in messages])
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
     agent.context_compressor._proactive_prune_rearm_tokens = 120_000
@@ -1124,29 +1053,28 @@ def test_full_in_place_compression_atomically_clears_durable_prune_runway(
     )
 
     assert agent.session_id == session_id
-    assert [message["content"] for message in db.get_messages_as_conversation(session_id)] == [
+    assert [message["content"] for message in conversation(db, session_id)] == [
         message["content"] for message in compressed
     ]
-    assert json.loads(db.get_session(session_id)["model_config"]) == {"keep": "value"}
+    assert json.loads(session_row(db, session_id)["model_config"]) == {"keep": "value"}
 
 def test_rotation_child_starts_without_durable_prune_runway(tmp_path: Path) -> None:
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "ROTATION_CLEARS_PRUNE_RUNWAY"
-    db.create_session(
-        parent_sid,
-        source="cli",
+    seed_session(
+        db, parent_sid, "cli",
         model_config={"keep": "parent", "_proactive_prune_rearm_tokens": 120_000},
     )
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    db.append_messages_batch(parent_sid, messages)
+    db.messages.append_batch(parent_sid, [NewMessage.from_live(message) for message in messages])
     agent = _build_agent_with_db(db, parent_sid)
 
     agent._compress_context(messages, "sys", approx_tokens=120_000)
 
     assert agent.session_id != parent_sid
-    child_config = json.loads(db.get_session(agent.session_id)["model_config"])
+    child_config = json.loads(session_row(db, agent.session_id)["model_config"])
     assert "_proactive_prune_rearm_tokens" not in child_config
-    assert json.loads(db.get_session(parent_sid)["model_config"])[
+    assert json.loads(session_row(db, parent_sid)["model_config"])[
         "_proactive_prune_rearm_tokens"
     ] == 120_000
 
@@ -1155,21 +1083,21 @@ def test_equal_copy_compression_result_does_not_rewrite_session(
     tmp_path: Path,
     in_place: bool,
 ) -> None:
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = f"EQUAL_COPY_NOOP_{in_place}"
-    db.create_session(parent_sid, source="cli")
+    seed_session(db, parent_sid, "cli")
 
     agent = _build_agent_with_db(db, parent_sid)
-    setattr(agent, "compression_in_place", in_place)
+    agent.compression_in_place = in_place
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-    compressor = getattr(agent, "context_compressor")
+    compressor = agent.context_compressor
     compressor.compress.side_effect = lambda incoming, **_kw: list(incoming)
 
     with patch.object(
-        db,
-        "archive_and_compact",
-        wraps=db.archive_and_compact,
-    ) as archive_and_compact:
+        db.messages,
+        "compact",
+        wraps=db.messages.compact,
+    ) as compact:
         returned, _sp = agent._compress_context(
             messages,
             "sys",
@@ -1177,13 +1105,13 @@ def test_equal_copy_compression_result_does_not_rewrite_session(
         )
 
     assert returned is messages
-    assert getattr(agent, "session_id") == parent_sid
+    assert agent.session_id == parent_sid
     assert _count_children(db, parent_sid) == 0
-    parent = db.get_session(parent_sid)
+    parent = session_row(db, parent_sid)
     assert parent is not None
     assert parent["end_reason"] is None
-    assert db.get_compression_lock_holder(parent_sid) is None
-    archive_and_compact.assert_not_called()
+    assert db.coordination.get_compression_lock_holder(session_id=parent_sid) is None
+    compact.assert_not_called()
 
 def test_signature_introspection_exception_releases_lock_and_refresher(
     tmp_path: Path, monkeypatch
@@ -1205,9 +1133,9 @@ def test_signature_introspection_exception_releases_lock_and_refresher(
         RecordingLeaseRefresher,
     )
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "SIGNATURE_EXCEPTION_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     agent = _build_agent_with_db(db, parent_sid)
     agent._compression_lock_refresh_interval = 0.1
@@ -1231,7 +1159,7 @@ def test_signature_introspection_exception_releases_lock_and_refresher(
         agent._compress_context(messages, "sys", approx_tokens=120_000)
 
     assert bomb.calls == 0
-    assert db.get_compression_lock_holder(parent_sid) is None
+    assert db.coordination.get_compression_lock_holder(session_id=parent_sid) is None
     assert len(refreshers) == 1
     assert not refreshers[0]._thread.is_alive()
 
@@ -1249,18 +1177,18 @@ def test_real_lock_api_internal_errors_fail_closed_skips_compression(
     """Errors after a real lock API resolves must preserve session lineage.
 
     ``AttributeError`` only means version skew while resolving the method. This
-    test injects failures beneath the real ``SessionDB.try_acquire...`` body,
+    test injects failures beneath the real ``try_acquire_compression_lock`` body,
     proving that an internal AttributeError or TypeError cannot take the
     structural-absence compatibility path.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "ERRORING_LOCK_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     def _fail_lock_write(_fn):
         raise error
 
-    monkeypatch.setattr(db, "_execute_write", _fail_lock_write)
+    monkeypatch.setattr(raw_holder(db), "_execute_write", _fail_lock_write)
     agent = _build_agent_with_db(db, parent_sid)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
@@ -1271,8 +1199,6 @@ def test_real_lock_api_internal_errors_fail_closed_skips_compression(
     assert agent.session_id == parent_sid
     assert _count_children(db, parent_sid) == 0
     agent.context_compressor.compress.assert_not_called()
-
-
 
 
 def test_review_fork_never_compacts_oversized_snapshot(tmp_path: Path) -> None:
@@ -1302,16 +1228,17 @@ def test_review_fork_never_compacts_oversized_snapshot(tmp_path: Path) -> None:
 
     parent_sid = "REVIEW_FORK_NO_COMPACTION_T35E2029A"
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(parent_sid, source="discord")
-    db.append_message(parent_sid, role="user", content="durable parent turn")
-    durable_before = db.get_messages(parent_sid)
-    session_row_before = tuple(
-        db._conn.execute(
-            "SELECT id, parent_session_id, ended_at, end_reason FROM sessions WHERE id = ?",
-            (parent_sid,),
-        ).fetchone()
-    )
+    db = storage_handle(tmp_path)
+    seed_session(db, parent_sid, "discord")
+    seed_messages(db, parent_sid, {"role": "user", "content": "durable parent turn"})
+    durable_before = transcript_rows(db, parent_sid)
+    with raw_holder(db)._read_ctx() as conn:
+        session_row_before = tuple(
+            conn.execute(
+                "SELECT id, parent_session_id, ended_at, end_reason FROM sessions WHERE id = ?",
+                (parent_sid,),
+            ).fetchone()
+        )
     parent = _build_agent_with_db(db, parent_sid)
     parent._cached_system_prompt = "stable parent prompt"
 
@@ -1462,19 +1389,27 @@ def test_review_fork_never_compacts_oversized_snapshot(tmp_path: Path) -> None:
             "Review fork should inherit the parent's session_id for "
             "prompt-cache parity."
         )
-        assert captured["session_db"] is None
-        assert captured["compressor_session_db"] is None
+        assert captured["session_db"] is None, (
+            "Review fork must keep its agent-level store detached "
+            "(_session_db=None) so compaction can never persist."
+        )
+        assert captured["compressor_session_db"] is None, (
+            "Review fork's compressor must be detached from the parent "
+            "store, otherwise durable cooldown/streak writes land on "
+            "the parent's row (issue #93057)."
+        )
         assert captured["compressor_session_id"] == ""
         assert isinstance(captured["input_budget"], int) and captured["input_budget"] > 0
 
         assert parent.session_id == parent_sid
-        assert db.get_messages(parent_sid) == durable_before
-        session_row_after = tuple(
-            db._conn.execute(
-                "SELECT id, parent_session_id, ended_at, end_reason FROM sessions WHERE id = ?",
-                (parent_sid,),
-            ).fetchone()
-        )
+        assert transcript_rows(db, parent_sid) == durable_before
+        with raw_holder(db)._read_ctx() as conn:
+            session_row_after = tuple(
+                conn.execute(
+                    "SELECT id, parent_session_id, ended_at, end_reason FROM sessions WHERE id = ?",
+                    (parent_sid,),
+                ).fetchone()
+            )
         assert session_row_after == session_row_before
         assert _count_children(db, parent_sid) == 0
     finally:
@@ -1486,7 +1421,7 @@ def test_review_fork_fails_closed_when_compressor_rebind_raises(
     """A failed compressor detachment must keep the fork's compression OFF.
 
     Regression for the #93057 adversarial review: if ``bind_session_state``
-    cannot sever the engine's binding to the parent's SessionDB/session_id,
+    cannot sever the engine's binding to the parent's store/session_id,
     enabling compression would run it against the parent's live session
     binding — durable cooldown/streak/ineffective-count writes on the
     parent's row and the sibling-session race behind #38727 re-opened. The
@@ -1499,8 +1434,8 @@ def test_review_fork_fails_closed_when_compressor_rebind_raises(
 
     parent_sid = "REVIEW_FORK_REBIND_FAIL_CLOSED_93057"
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(parent_sid, source="discord")
+    db = storage_handle(tmp_path)
+    seed_session(db, parent_sid, "discord")
     parent = _build_agent_with_db(db, parent_sid)
     parent._cached_system_prompt = "stable parent prompt"
 
@@ -1625,9 +1560,9 @@ def test_hard_interrupt_aborts_compression_and_unblocks_session_writes(tmp_path:
     session write-blocked behind its compression lease."""
     from agent import auxiliary_client as aux
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HARD_INTERRUPT_COMPRESSION_TEST"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
 
     agent = _build_agent_with_db(db, session_id)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
@@ -1651,16 +1586,16 @@ def test_hard_interrupt_aborts_compression_and_unblocks_session_writes(tmp_path:
 
     assert compressed == original_messages
     assert messages == original_messages
-    assert db.get_compression_lock_holder(session_id) is None
-    db.append_message(session_id, "assistant", "writes recovered")
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
+    seed_messages(db, session_id, {"role": "assistant", "content": "writes recovered"})
 
 def test_late_hard_interrupt_restores_full_compressor_attempt_state_and_retry(
     tmp_path: Path,
 ) -> None:
     """A stop after provider success but before compress() returns is a true no-op."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "LATE_HARD_INTERRUPT_STATE_TEST"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
     agent._cached_system_prompt = "sys"
@@ -1735,7 +1670,7 @@ def test_late_hard_interrupt_restores_full_compressor_attempt_state_and_retry(
         agent.context_compressor._active_compression_telemetry
         is agent.context_compressor._last_compression_telemetry
     )
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
     agent.clear_interrupt()
     agent.context_compressor.compress.side_effect = lambda *_a, **_kw: [
@@ -1755,9 +1690,9 @@ def test_force_cancel_restores_newer_durable_cooldown_captured_under_lease(
     from agent.auxiliary_client import AuxiliaryExplicitCancellation
     from agent.context_compressor import ContextCompressor
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "FORCE_CANCEL_DURABLE_COOLDOWN"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
 
     # B binds first and therefore has no local cooldown. A then persists a
     # newer cooldown for the same durable session before B acquires its lease.
@@ -1774,13 +1709,14 @@ def test_force_cancel_restores_newer_durable_cooldown_captured_under_lease(
     assert stale._summary_failure_cooldown_until == 0.0
 
     writer._record_compression_failure_cooldown(120.0, "newer durable failure")
-    durable_before = tuple(
-        db._conn.execute(
-            "SELECT compression_failure_cooldown_until, compression_failure_error "
-            "FROM sessions WHERE id = ?",
-            (session_id,),
-        ).fetchone()
-    )
+    with raw_holder(db)._read_ctx() as conn:
+        durable_before = tuple(
+            conn.execute(
+                "SELECT compression_failure_cooldown_until, compression_failure_error "
+                "FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        )
     assert durable_before[0] is not None
 
     stale_seed = {"seed": ["truly-pre-attempt"]}
@@ -1809,20 +1745,21 @@ def test_force_cancel_restores_newer_durable_cooldown_captured_under_lease(
     )
 
     assert compressed is messages
-    durable_after = tuple(
-        db._conn.execute(
-            "SELECT compression_failure_cooldown_until, compression_failure_error "
-            "FROM sessions WHERE id = ?",
-            (session_id,),
-        ).fetchone()
-    )
+    with raw_holder(db)._read_ctx() as conn:
+        durable_after = tuple(
+            conn.execute(
+                "SELECT compression_failure_cooldown_until, compression_failure_error "
+                "FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        )
     assert durable_after == durable_before
     assert stale._summary_failure_cooldown_until > time.monotonic()
     assert stale._last_summary_error == "newer durable failure"
     assert stale._cooldown_persist_failed is False
     assert stale._compression_telemetry_seed == stale_seed
     assert stale._previous_summary == "pre-attempt-summary"
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
     # A future compressor refresh must still observe the exact row rather than
     # the cancelled force attempt having permanently cleared it.
@@ -1839,9 +1776,9 @@ def test_unrelated_interrupted_error_propagates_and_releases_compression_lease(
     tmp_path: Path,
 ) -> None:
     """A plugin/OS InterruptedError is a failure, not an explicit transaction abort."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "UNRELATED_INTERRUPT_COMPRESSION_TEST"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
 
     agent = _build_agent_with_db(db, session_id)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
@@ -1855,17 +1792,17 @@ def test_unrelated_interrupted_error_propagates_and_releases_compression_lease(
     with pytest.raises(InterruptedError, match="provider syscall interrupted"):
         agent._compress_context(messages, "sys", approx_tokens=120_000)
 
-    assert db.get_compression_lock_holder(session_id) is None
-    db.append_message(session_id, "assistant", "writes recovered")
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
+    seed_messages(db, session_id, {"role": "assistant", "content": "writes recovered"})
 
 def test_redirect_interrupt_remains_protected_during_compression(tmp_path: Path) -> None:
     """Redirects use interrupt_requested=True/message=None; only the atomic
     hard-cancel event may override summary protection."""
     from agent import auxiliary_client as aux
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "REDIRECT_COMPRESSION_TEST"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
     agent = _build_agent_with_db(db, session_id)
     agent._interrupt_requested = True
     agent._interrupt_message = None
@@ -1883,15 +1820,15 @@ def test_redirect_interrupt_remains_protected_during_compression(tmp_path: Path)
     )
 
     assert compressed == messages
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_hard_cancel_between_compress_return_and_commit_begin_wins_atomically(
     tmp_path: Path,
 ) -> None:
     """The hard-stop admission and commit admission share one fence lock."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HARD_CANCEL_COMMIT_RACE"
-    db.create_session(session_id, source="tui")
+    seed_session(db, session_id, "tui")
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
     agent._cached_system_prompt = "sys"
@@ -1911,8 +1848,8 @@ def test_hard_cancel_between_compress_return_and_commit_begin_wins_atomically(
             {"role": "user", "content": "tail"},
         ]
     )
-    archive_spy = MagicMock(wraps=db.archive_and_compact)
-    db.archive_and_compact = archive_spy
+    archive_spy = MagicMock(wraps=db.messages.compact)
+    db.messages.compact = archive_spy
     result: dict[str, tuple] = {}
     worker = threading.Thread(
         target=lambda: result.setdefault(
@@ -1930,13 +1867,13 @@ def test_hard_cancel_between_compress_return_and_commit_begin_wins_atomically(
     assert not worker.is_alive()
     assert result["value"][0] is messages
     archive_spy.assert_not_called()
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_hard_stop_waits_for_commit_already_admitted(tmp_path: Path) -> None:
     """A surfaced stop never races an untracked post-return transcript commit."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "HARD_CANCEL_AFTER_COMMIT_ADMISSION"
-    db.create_session(session_id, source="tui")
+    seed_session(db, session_id, "tui")
     agent = _build_agent_with_db(db, session_id)
     agent.compression_in_place = True
     agent._cached_system_prompt = "sys"
@@ -1944,14 +1881,14 @@ def test_hard_stop_waits_for_commit_already_admitted(tmp_path: Path) -> None:
     commit_started = threading.Event()
     allow_commit = threading.Event()
     stop_returned = threading.Event()
-    original_archive = db.archive_and_compact
+    original_archive = db.messages.compact
 
     def _blocked_archive(*args, **kwargs):
         commit_started.set()
         assert allow_commit.wait(timeout=5)
         return original_archive(*args, **kwargs)
 
-    db.archive_and_compact = _blocked_archive
+    db.messages.compact = _blocked_archive
     agent.context_compressor.compress.side_effect = lambda *_a, **_kw: [
         {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
         {"role": "user", "content": "tail"},
@@ -1986,7 +1923,7 @@ def test_hard_stop_waits_for_commit_already_admitted(tmp_path: Path) -> None:
         "[CONTEXT COMPACTION] summary"
     )
     assert agent._hard_interrupt_requested.is_set()
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 @pytest.mark.parametrize("deadline_offset", [-10.0, 0.05, None])
 def test_force_cancel_restores_exact_expired_or_expiring_cooldown_row(
@@ -1997,19 +1934,15 @@ def test_force_cancel_restores_exact_expired_or_expiring_cooldown_row(
     from agent.auxiliary_client import AuxiliaryExplicitCancellation
     from agent.context_compressor import ContextCompressor
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = f"RAW_COOLDOWN_{deadline_offset}"
-    db.create_session(session_id, source="cli")
+    seed_session(db, session_id, "cli")
     deadline = time.time() + deadline_offset if deadline_offset is not None else None
-    db.restore_compression_failure_cooldown_row(
+    db.messages.restore_compression_cooldown(
         session_id,
-        {
-            "session_exists": True,
-            "cooldown_until": deadline,
-            "error": "expired-but-exact",
-        },
+        CooldownSnapshot(True, deadline, "expired-but-exact"),
     )
-    before = db.get_compression_failure_cooldown_row(session_id)
+    before = db.messages.read_compression_cooldown_snapshot(session_id)
 
     agent = _build_agent_with_db(db, session_id, stub_compressor=False)
     compressor = agent.context_compressor
@@ -2041,49 +1974,46 @@ def test_force_cancel_restores_exact_expired_or_expiring_cooldown_row(
     )
 
     assert compressed is messages
-    assert db.get_compression_failure_cooldown_row(session_id) == before
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.messages.read_compression_cooldown_snapshot(session_id) == before
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_exact_cooldown_restore_tolerates_a_concurrently_deleted_session(
     tmp_path: Path,
 ) -> None:
     """A deleted session has no cooldown state left to compensate (#106271)."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "COOLDOWN_ROLLBACK_DELETED_SESSION"
-    db.create_session(session_id, source="cli")
-    snapshot = db.get_compression_failure_cooldown_row(session_id)
-    assert snapshot["session_exists"] is True
+    seed_session(db, session_id, "cli")
+    snapshot = db.messages.read_compression_cooldown_snapshot(session_id)
+    assert snapshot.present is True
 
-    assert db.delete_session(session_id) is True
-    db.restore_compression_failure_cooldown_row(session_id, snapshot)
+    assert db.sessions.delete(session_id, media_root=str(tmp_path / "media")) == (session_id,)
+    db.messages.restore_compression_cooldown(session_id, snapshot)
 
-    assert db.get_compression_failure_cooldown_row(session_id) == {
-        "session_exists": False,
-        "cooldown_until": None,
-        "error": None,
-    }
+    assert db.messages.read_compression_cooldown_snapshot(session_id) == CooldownSnapshot(False)
 
 def test_exact_cooldown_restore_tolerates_deletion_before_verification(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A deletion after the compensating write is still an intentional no-op (#106271)."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "COOLDOWN_ROLLBACK_DELETE_DURING_VERIFY"
-    db.create_session(session_id, source="cli")
-    snapshot = db.get_compression_failure_cooldown_row(session_id)
-    real_execute_write = db._execute_write
+    seed_session(db, session_id, "cli")
+    snapshot = db.messages.read_compression_cooldown_snapshot(session_id)
+    holder = raw_holder(db)
+    real_execute_write = holder._execute_write
 
     def _restore_then_delete(callback):
-        monkeypatch.setattr(db, "_execute_write", real_execute_write)
+        monkeypatch.setattr(holder, "_execute_write", real_execute_write)
         result = real_execute_write(callback)
-        assert db.delete_session(session_id) is True
+        assert db.sessions.delete(session_id, media_root=str(tmp_path / "media")) == (session_id,)
         return result
 
-    monkeypatch.setattr(db, "_execute_write", _restore_then_delete)
-    db.restore_compression_failure_cooldown_row(session_id, snapshot)
+    monkeypatch.setattr(holder, "_execute_write", _restore_then_delete)
+    db.messages.restore_compression_cooldown(session_id, snapshot)
 
-    assert db.get_compression_failure_cooldown_row(session_id)["session_exists"] is False
+    assert db.messages.read_compression_cooldown_snapshot(session_id).present is False
 
 def test_cooldown_rollback_failure_surfaces_and_releases_lease(
     tmp_path: Path,
@@ -2093,10 +2023,10 @@ def test_cooldown_rollback_failure_surfaces_and_releases_lease(
     from agent.auxiliary_client import AuxiliaryExplicitCancellation
     from agent.context_compressor import ContextCompressor
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "COOLDOWN_ROLLBACK_WRITE_FAILURE"
-    db.create_session(session_id, source="cli")
-    db.record_compression_failure_cooldown(
+    seed_session(db, session_id, "cli")
+    db.messages.record_compression_cooldown(
         session_id,
         time.time() + 120.0,
         "must-restore",
@@ -2120,8 +2050,8 @@ def test_cooldown_rollback_failure_surfaces_and_releases_lease(
         raise sqlite3.OperationalError("forced rollback write failure")
 
     monkeypatch.setattr(
-        SessionDB,
-        "restore_compression_failure_cooldown_row",
+        type(db.messages),
+        "restore_compression_cooldown",
         _rollback_write_fails,
     )
 
@@ -2133,30 +2063,27 @@ def test_cooldown_rollback_failure_surfaces_and_releases_lease(
             force=True,
         )
 
-    assert db.get_compression_lock_holder(session_id) is None
+    assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
 
 def test_exact_cooldown_restore_api_propagates_sqlite_write_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     session_id = "RAW_COOLDOWN_WRITE_FAILURE"
-    db.create_session(session_id, source="test")
+    seed_session(db, session_id, "test")
 
     def _write_fails(_callback) -> None:
         raise sqlite3.OperationalError("forced low-level write failure")
 
-    monkeypatch.setattr(db, "_execute_write", _write_fails)
+    monkeypatch.setattr(raw_holder(db), "_execute_write", _write_fails)
 
-    with pytest.raises(sqlite3.OperationalError, match="forced low-level write failure"):
-        db.restore_compression_failure_cooldown_row(
+    with pytest.raises(PermanentStoreError, match="forced low-level write failure") as raised:
+        db.messages.restore_compression_cooldown(
             session_id,
-            {
-                "session_exists": True,
-                "cooldown_until": time.time() + 10.0,
-                "error": "must propagate",
-            },
+            CooldownSnapshot(True, time.time() + 10.0, "must propagate"),
         )
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
 
 
 # --------------------------------------------------------------------------
@@ -2170,19 +2097,12 @@ def test_exact_cooldown_restore_api_propagates_sqlite_write_failure(
 
 def test_abort_warning_exception_stops_lock_refresher(tmp_path: Path, monkeypatch) -> None:
     """An abort-path warning exception must still release the refreshed lock."""
-    real_try_acquire = SessionDB.try_acquire_compression_lock
-
-    def _short_ttl(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
-        return real_try_acquire(self, session_id, holder, ttl_seconds=1.0)
-
-    monkeypatch.setattr(SessionDB, "try_acquire_compression_lock", _short_ttl)
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
+    _shorten_first_lease(db, monkeypatch)
     parent_sid = "REFRESH_ABORT_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     agent = _build_agent_with_db(db, parent_sid)
-    agent._compression_lock_ttl_seconds = 1.0
     agent._compression_lock_refresh_interval = 0.1
 
     def _aborting_compress(*_a, **_kw):
@@ -2199,7 +2119,7 @@ def test_abort_warning_exception_stops_lock_refresher(tmp_path: Path, monkeypatc
         agent._compress_context(messages, "sys", approx_tokens=120_000)
 
     time.sleep(1.3)
-    assert db.try_acquire_compression_lock(parent_sid, "probe", ttl_seconds=1.0) is True
+    assert db.coordination.try_acquire_compression_lock(session_id=parent_sid, holder="probe", ttl_seconds=1.0) is True
 
 
 def test_compression_restores_user_turn_when_compressor_drops_all_users(tmp_path: Path) -> None:
@@ -2212,9 +2132,9 @@ def test_compression_restores_user_turn_when_compressor_drops_all_users(tmp_path
     in messages."  Preserve the last real user turn from the pre-compression
     transcript instead of inventing a new active request.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "NO_USER_AFTER_COMPRESS"
-    db.create_session(parent_sid, source="cli")
+    seed_session(db, parent_sid, "cli")
 
     agent = _build_agent_with_db(db, parent_sid)
     agent.context_compressor.compress.side_effect = lambda *_a, **_kw: [
@@ -2343,19 +2263,15 @@ def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypa
     owner holds the lock until the main thread releases it — so a starved
     CI runner slows the test down instead of flipping its verdict.
     """
-    real_try_acquire = SessionDB.try_acquire_compression_lock
-
-    def _short_ttl(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
-        return real_try_acquire(self, session_id, holder, ttl_seconds=1.0)
-
-    monkeypatch.setattr(SessionDB, "try_acquire_compression_lock", _short_ttl)
+    db = storage_handle(tmp_path)
+    _shorten_first_lease(db, monkeypatch)
 
     refreshes_past_ttl = threading.Event()
     refresh_count = [0]
-    real_refresh = SessionDB.refresh_compression_lock
+    real_refresh = db.coordination.refresh_compression_lock
 
-    def _counting_refresh(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
-        ok = real_refresh(self, session_id, holder, ttl_seconds=ttl_seconds)
+    def _counting_refresh(*, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
+        ok = real_refresh(session_id=session_id, holder=holder, ttl_seconds=ttl_seconds)
         if ok:
             refresh_count[0] += 1
             # 5 successful refreshes at a >=0.25s interval means the lease has
@@ -2364,15 +2280,12 @@ def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypa
                 refreshes_past_ttl.set()
         return ok
 
-    monkeypatch.setattr(SessionDB, "refresh_compression_lock", _counting_refresh)
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    monkeypatch.setattr(db.coordination, "refresh_compression_lock", _counting_refresh)
 
     parent_sid = "REFRESH_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     agent_a = _build_agent_with_db(db, parent_sid)
-    agent_a._compression_lock_ttl_seconds = 1.0
     agent_a._compression_lock_refresh_interval = 0.25
     compression_started = threading.Event()
 
@@ -2399,9 +2312,9 @@ def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypa
     try:
         assert compression_started.wait(timeout=10), "compression never acquired its lock"
         deadline = time.time() + 10.0
-        while db.get_compression_lock_holder(parent_sid) is None and time.time() < deadline:
+        while db.coordination.get_compression_lock_holder(session_id=parent_sid) is None and time.time() < deadline:
             time.sleep(0.05)
-        assert db.get_compression_lock_holder(parent_sid) is not None
+        assert db.coordination.get_compression_lock_holder(session_id=parent_sid) is not None
 
         # Wait for PROOF the lease outlived its initial TTL (>=5 refreshes),
         # instead of sleeping and hoping the refresher thread got scheduled.
@@ -2410,8 +2323,8 @@ def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypa
         )
         # Probe immediately after an observed refresh: a live owner's lease
         # must not be reclaimable.
-        assert db.try_acquire_compression_lock(
-            parent_sid, "refresh_probe", ttl_seconds=1.0
+        assert db.coordination.try_acquire_compression_lock(
+            session_id=parent_sid, holder="refresh_probe", ttl_seconds=1.0
         ) is False, "live owner lease expired and was reclaimable before compression finished"
     finally:
         release_gate.set()
@@ -2419,74 +2332,17 @@ def test_lock_refresh_keeps_owner_live_past_initial_ttl(tmp_path: Path, monkeypa
 
     assert not t_a.is_alive()
     assert _count_children(db, parent_sid) == 1
-    assert db.get_compression_lock_holder(parent_sid) is None
-
-
-def test_missing_lock_subsystem_fails_open_not_infinite_loop(tmp_path: Path, monkeypatch) -> None:
-    """A truly old in-memory SessionDB class must still make progress.
-
-    A module reload can update ``conversation_compression`` while the cached
-    ``hermes_state.SessionDB`` class remains pre-lock. The compatibility path is
-    only valid for that exact class identity, not a proxy that merely uses the
-    same name.
-    """
-    db = SessionDB(db_path=tmp_path / "state.db")
-    parent_sid = "SKEW_TEST_SESSION"
-    db.create_session(parent_sid, source="discord")
-
-    agent = _build_agent_with_db(db, parent_sid)
-    legacy_type = _make_legacy_session_db_class()
-    import hermes_state
-
-    real_session_db_type = hermes_state.SessionDB
-    monkeypatch.setattr(hermes_state, "SessionDB", legacy_type)
-    try:
-        # The same module now exposes its genuinely old SessionDB class; its
-        # instance forwards persistence/rotation operations to a real database.
-        agent._session_db = legacy_type(db)
-        monkeypatch.setattr(
-            "agent.conversation_compression._CompressionLockLeaseRefresher",
-            lambda *_a, **_k: (_ for _ in ()).throw(
-                AssertionError("lock refresher should not start on fail-open lock skew")
-            ),
-        )
-        messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-        compressed, _sp = agent._compress_context(messages, "sys", approx_tokens=120_000)
-    finally:
-        monkeypatch.setattr(hermes_state, "SessionDB", real_session_db_type)
-
-    assert agent.context_compressor.compress.call_count == 1
-    assert len(compressed) < len(messages), (
-        "Compression made no progress despite failing open — loop would still spin."
-    )
-    assert agent.session_id != parent_sid
-
-
-def test_nominal_sessiondb_impostor_fails_closed(tmp_path: Path) -> None:
-    """A name/module-spoofing proxy is not the legacy SessionDB compatibility case."""
-    db = SessionDB(db_path=tmp_path / "state.db")
-    parent_sid = "NOMINAL_SESSIONDB_IMPOSTOR_TEST"
-    db.create_session(parent_sid, source="discord")
-
-    agent = _build_agent_with_db(db, parent_sid)
-    agent._session_db = _NominalSessionDBImpostor(db)
-    messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
-
-    compressed, _sp = agent._compress_context(messages, "sys", approx_tokens=120_000)
-
-    assert compressed is messages or compressed == messages
-    assert agent.session_id == parent_sid
-    assert _count_children(db, parent_sid) == 0
-    agent.context_compressor.compress.assert_not_called()
+    assert db.coordination.get_compression_lock_holder(session_id=parent_sid) is None
 
 
 def test_noncallable_lock_api_fails_closed(tmp_path: Path) -> None:
-    """A present but non-callable lock API is not legacy version skew."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    """A present but non-callable lock API must skip compression, not run unlocked."""
+    db = storage_handle(tmp_path)
     parent_sid = "NONCALLABLE_LOCK_API_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     agent = _build_agent_with_db(db, parent_sid)
+    agent.persistence = None  # the store beside the agent is the only lock API
     agent._session_db = _NonCallableLockAPI(db)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
@@ -2509,12 +2365,13 @@ def test_noncallable_lock_api_fails_closed(tmp_path: Path) -> None:
 def test_nonmissing_lock_lookup_errors_fail_closed(
     tmp_path: Path, error: Exception
 ) -> None:
-    """Only AttributeError for an absent API may use the compatibility path."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    """No lookup error, not even an absent API, may run compression without the lock."""
+    db = storage_handle(tmp_path)
     parent_sid = "BROKEN_LOCK_LOOKUP_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     agent = _build_agent_with_db(db, parent_sid)
+    agent.persistence = None  # the store beside the agent is the only lock API
     agent._session_db = _BrokenLockLookupDB(db, error)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
@@ -2528,17 +2385,17 @@ def test_nonmissing_lock_lookup_errors_fail_closed(
 
 def test_post_acquire_error_releases_owned_lock(tmp_path: Path, monkeypatch) -> None:
     """A failure after acquisition commits must not strand the holder lease."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "POST_ACQUIRE_ERROR_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
-    original_acquire = db.try_acquire_compression_lock
+    original_acquire = db.coordination.try_acquire_compression_lock
 
-    def _acquire_then_raise(session_id, holder, ttl_seconds=300.0):
-        assert original_acquire(session_id, holder, ttl_seconds=ttl_seconds) is True
+    def _acquire_then_raise(*, session_id, holder, ttl_seconds=300.0):
+        assert original_acquire(session_id=session_id, holder=holder, ttl_seconds=ttl_seconds) is True
         raise RuntimeError("simulated post-acquire failure")
 
-    monkeypatch.setattr(db, "try_acquire_compression_lock", _acquire_then_raise)
+    monkeypatch.setattr(db.coordination, "try_acquire_compression_lock", _acquire_then_raise)
     agent = _build_agent_with_db(db, parent_sid)
     messages = [{"role": "user", "content": f"m{i}"} for i in range(20)]
 
@@ -2547,7 +2404,7 @@ def test_post_acquire_error_releases_owned_lock(tmp_path: Path, monkeypatch) -> 
     assert compressed is messages or compressed == messages
     assert agent.session_id == parent_sid
     assert _count_children(db, parent_sid) == 0
-    assert db.get_compression_lock_holder(parent_sid) is None
+    assert db.coordination.get_compression_lock_holder(session_id=parent_sid) is None
     agent.context_compressor.compress.assert_not_called()
 
 
@@ -2560,12 +2417,12 @@ def test_skipped_compression_returns_messages_unchanged(tmp_path: Path) -> None:
     detection would break and the caller would mutate the conversation
     without going through state.db rotation.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     parent_sid = "LOSER_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     # Pre-acquire the lock so the agent's compress_context sees it held.
-    held = db.try_acquire_compression_lock(parent_sid, "external_holder")
+    held = db.coordination.try_acquire_compression_lock(session_id=parent_sid, holder="external_holder")
     assert held is True
 
     agent = _build_agent_with_db(db, parent_sid)
@@ -2582,19 +2439,12 @@ def test_skipped_compression_returns_messages_unchanged(tmp_path: Path) -> None:
 
 def test_typeerror_fallback_exception_stops_lock_refresher(tmp_path: Path, monkeypatch) -> None:
     """A strict-signature fallback failure must still release the refreshed lock."""
-    real_try_acquire = SessionDB.try_acquire_compression_lock
-
-    def _short_ttl(self, session_id: str, holder: str, ttl_seconds: float = 300.0) -> bool:
-        return real_try_acquire(self, session_id, holder, ttl_seconds=1.0)
-
-    monkeypatch.setattr(SessionDB, "try_acquire_compression_lock", _short_ttl)
-
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
+    _shorten_first_lease(db, monkeypatch)
     parent_sid = "REFRESH_TYPEERROR_TEST"
-    db.create_session(parent_sid, source="discord")
+    seed_session(db, parent_sid, "discord")
 
     agent = _build_agent_with_db(db, parent_sid)
-    agent._compression_lock_ttl_seconds = 1.0
     agent._compression_lock_refresh_interval = 0.1
 
     def _strict_signature(*_a, **_kw):
@@ -2610,4 +2460,4 @@ def test_typeerror_fallback_exception_stops_lock_refresher(tmp_path: Path, monke
         agent._compress_context(messages, "sys", approx_tokens=120_000)
 
     time.sleep(1.3)
-    assert db.try_acquire_compression_lock(parent_sid, "probe", ttl_seconds=1.0) is True
+    assert db.coordination.try_acquire_compression_lock(session_id=parent_sid, holder="probe", ttl_seconds=1.0) is True

@@ -1,12 +1,12 @@
-"""A failed no_agent cron's Cause and its "same error" key come from the FINDINGS it printed (t_c7381202).
+"""A failed no_agent cron's "same error" key comes from the FINDINGS it printed (t_c7381202).
 
-Before: browsers-pin-follow's notice quoted its routine first line ("bump: ... -> none") while the
-FINDINGS block further down named the fault, and the incident signature (first 200 chars) keyed on
-that same routine prefix.
+Before: the incident signature (first 200 chars) keyed on a routine status line ("bump: ... -> none")
+while the FINDINGS block further down named the fault. The findings text itself stays out of chat
+(operator ruling 5, t_03e5947d): test_cron_script_exit_house_page.py.
 """
 from cron.incidents import _error_signature
 from cron.jobs import _record_run_outcome
-from cron.scheduler import _repeated_script_error_page, _summarize_cron_failure_for_delivery
+from cron.scheduler import _repeated_script_error_page
 from cron.script_findings import failure_key, script_findings
 
 JOB = {"id": "b7f49d0deb15", "name": "browsers-pin-follow", "no_agent": True}
@@ -25,27 +25,9 @@ def _err(finding: str, status: str = "bump: pin 476b066d browsers main 476b066d 
     )
 
 
-def test_status_line_first_findings_later_quotes_the_finding():
-    lines = _summarize_cron_failure_for_delivery(JOB, _err("studio install deferred by an open lease")).splitlines()
-    assert lines[0] == "⚠️ **browsers-pin-follow** · rc=1"
-    assert lines[1] == "browsers-pin-follow: FINDINGS: studio install deferred by an open lease"
-    assert not any(ln.startswith("bump:") for ln in lines)
-
-
-def test_stuck_page_cause_is_the_finding():
-    err = _err("studio install deferred by an open lease")
-    job = dict(JOB, last_status="error", last_error=err, error_repeat_streak=2)
-    page = _repeated_script_error_page(job, err)
-    assert "stuck: same error 3 runs in a row" in page
-    assert "\nCause: browsers-pin-follow: FINDINGS: studio install deferred by an open lease\n" in page
-
-
-def test_inline_findings_and_several_items_are_quoted_capped():
+def test_inline_findings_and_several_items_are_one_line():
     inline = "Script exited with code 1\nstdout:\nhost-lanes-drift: read 4 host(s)\nhost-lanes-drift: FINDINGS: ace-ai:K37, ace-media:K1"
     assert script_findings(inline) == "host-lanes-drift: FINDINGS: ace-ai:K37, ace-media:K1"
-    many = _err("a " * 400)
-    cause = _summarize_cron_failure_for_delivery(JOB, many).splitlines()[1]
-    assert cause.startswith("browsers-pin-follow: FINDINGS: a a") and len(cause) <= 300 and cause.endswith("…")
     two = _err("first item").replace("  - first item\n", "  - first item\n  - second item\n")
     assert script_findings(two) == "browsers-pin-follow: FINDINGS: first item; second item"
 
@@ -75,10 +57,9 @@ def test_same_finding_under_a_changed_status_line_is_the_same_error():
 
 
 def test_no_findings_marker_keeps_the_old_rules():
-    # no marker: cause = first stdout line (house page, t_4bcf8c20), key = the error byte for byte
+    # no marker: key = the error byte for byte
     err = "Script exited with code 1\nstdout:\nseat-pace-forecast: 1 seat(s) over threshold (0 new)"
     assert script_findings(err) is None and failure_key(err) == err
-    assert _summarize_cron_failure_for_delivery(JOB, err).splitlines()[1] == "seat-pace-forecast: 1 seat(s) over threshold (0 new)"
     # prose that is not the marker
     for text in ("⚠️ FLEET MODEL DRIFT — 1 finding(s)", "fleet-port-lint --tick: NEW FINDINGS (2 class(es), listed above)",
                  "x: FINDINGS"):  # a block marker with no items

@@ -35,7 +35,7 @@ def served(tmp_path, monkeypatch):
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "board.db"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda *, home=None: root)
     # Under any systemd unit/scope (test-gate's `systemd-run --user --scope`, a systemd-hosted
     # runner) INVOCATION_ID makes _default_spawn take the managed-dispatch path, which refuses
     # this unclaimed task (no current run id). The test is about env/toolset parity, not topology.
@@ -68,7 +68,6 @@ def test_worker_for_served_profile_gets_its_own_env_and_toolset_pin(served, monk
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(kbd, "_open_worker_log", lambda task, board: open("/dev/null", "w"))
-    monkeypatch.setattr(kbd, "_hermes_argv", lambda: ["hermes"], raising=False)
     kbd._default_spawn(task, str(served.alpha), board=None)
 
     env = spawned["env"]
@@ -118,7 +117,7 @@ def test_notifier_pings_run_under_the_subscribers_profile(served, monkeypatch):
 
     async def fake_sleep(delay):
         if delay == 5:
-            return None
+            return
         runner._running = False
         await real_sleep(0)
 

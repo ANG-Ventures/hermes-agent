@@ -30,7 +30,10 @@ def test_turn_path_image_consume_is_gated_on_run_ownership():
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     calls = list(_consume_calls(tree))
     assert len(calls) == 1, "expected exactly one turn-path consume site"
-    guard = parents.get(calls[0])
-    assert isinstance(guard, ast.IfExp), "consume must be the body of an ownership conditional"
-    assert guard.body is calls[0]
-    assert "_run_still_current()" in ast.unparse(guard.test)
+    func = calls[0]
+    while not isinstance(func, ast.FunctionDef):
+        func = parents[func]
+    guards = [node for node in func.body if isinstance(node, ast.If) and node.lineno < calls[0].lineno
+              and ast.unparse(node.test) == "not ctx._run_still_current()"]
+    assert guards, "an invalidated run must return before the consume"
+    assert isinstance(guards[0].body[-1], ast.Return)

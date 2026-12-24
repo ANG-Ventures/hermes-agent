@@ -1,0 +1,38 @@
+[
+  {
+    "behaviour": "After a compaction inside a turn, the live session still knows the platform message id of the running prompt, so a restart redelivery does not run the turn a second time",
+    "test_id": "tests/tools/test_turn_user_anchor_identity.py::test_the_folded_prompt_row_stays_the_turn_row_for_every_reader",
+    "class": "MERGE",
+    "fix_commit": "cbb0ed42b5d03f973180c7b97596e61c6970e133"
+  },
+  {
+    "behaviour": "The kanban board's move table offers only moves this fork's server accepts",
+    "test_id": "tests/plugins/test_kanban_workflow_matrix.py::test_manual_moves_match_server",
+    "class": "MERGE",
+    "fix_commit": "6920121a00c9cdd5e1e462df8a97d9f56ab6ea86"
+  },
+  {
+    "behaviour": "The bundled mem0 memory provider has its dependency extra, so `hermes memory setup mem0` can prepare it",
+    "test_id": "tests/test_project_metadata.py::test_the_bundled_mem0_provider_keeps_its_extra",
+    "class": "MERGE",
+    "fix_commit": "dbf96c05345f812e0121a85de59ade315672de6c"
+  },
+  {
+    "behaviour": "The runtime status flush waits for the fork's ordered write lane (repaired in the assembly commit, pinned here)",
+    "test_id": "tests/gateway/test_runtime_status_write_off_loop.py::test_flush_waits_for_a_write_still_queued_on_the_ordered_lane",
+    "class": "MERGE",
+    "fix_commit": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce"
+  },
+  {
+    "behaviour": "The loud MISSED notice of an expired one-shot waits for the save that retires it (repaired in the assembly commit, pinned here)",
+    "test_id": "tests/cron/test_store_health_sqlite_split.py::test_the_missed_notice_goes_out_once_when_the_retirement_is_on_disk",
+    "class": "MERGE",
+    "fix_commit": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce"
+  },
+  {
+    "behaviour": "Only a real store outage lifts a one-shot's time limit; a restart catch-up still expires with its window (repaired in the assembly commit, pinned here)",
+    "test_id": "tests/cron/test_store_health_sqlite_split.py::test_a_restart_catch_up_that_did_not_start_still_expires_with_its_window",
+    "class": "MERGE",
+    "fix_commit": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce"
+  }
+]

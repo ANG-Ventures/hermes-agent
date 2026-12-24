@@ -1,5 +1,5 @@
 """t_6561e4ed: values scripts/op-cached-read served a session are masked in that session's assistant rows
-as the session store WRITES them (one choke point, hermes_state_messages._message_row_params) and in gateway
+as the session store WRITES them (one choke point, ``_message_row_params`` in persistence/sqlite/conversation/_store/messages.py) and in gateway
 file-log lines formatted on the listener thread. Nothing sent or shown on a platform is changed, streamed or
 not (Apollo design cut, Prism round 2 on #832).
 
@@ -20,6 +20,10 @@ import pytest
 
 from agent import secret_served
 from agent.secret_served import MASK
+from persistence.sqlite.conversation._store.messages import (
+    _mask_served_secrets, append_messages_batch, replace_messages,
+)
+from tests.fixtures.storage_holder import raw_holder
 
 SID = "20261209_170000_abcdef"
 VALUE = "BerryHex42"
@@ -93,8 +97,8 @@ def db(fleet):
 def db_agent(fleet, db):
     from run_agent import AIAgent
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -104,6 +108,10 @@ def db_agent(fleet, db):
         )
     agent.client = MagicMock()
     return agent, db
+
+
+def _holder(db):
+    return raw_holder(db._store)
 
 
 def _stored(db, sid=SID):
@@ -175,11 +183,11 @@ def test_every_store_writer_masks_assistant_rows(fleet, db):
     items = [{"type": "message", "role": "assistant", "id": "msg_1",
               "content": [{"type": "output_text", "text": REPLY}]}]
     db.append_message(SID, "assistant", content=REPLY, codex_message_items=items, api_content=REPLY)
-    db.append_messages_batch(SID, [{"role": "user", "content": REPLY},
-                                   {"role": "assistant", "content": "summary: " + REPLY}])
+    append_messages_batch(_holder(db), SID, [{"role": "user", "content": REPLY},
+                                            {"role": "assistant", "content": "summary: " + REPLY}])
     rows = db.get_messages(SID)
     assert [r["content"] for r in rows if r["role"] == "assistant"] == [MASKED, "summary: " + MASKED]
-    raw = db._read_all("SELECT role, content, api_content, codex_message_items FROM messages WHERE session_id = ?",
+    raw = _holder(db)._read_all("SELECT role, content, api_content, codex_message_items FROM messages WHERE session_id = ?",
                        (SID,))
     assistant_bytes = json.dumps([[r[k] for k in ("content", "api_content", "codex_message_items")]
                                   for r in raw if r["role"] == "assistant"])
@@ -187,8 +195,24 @@ def test_every_store_writer_masks_assistant_rows(fleet, db):
     # User and tool rows are the tool-result path's business (t_14d686fc), not this one.
     assert any(r["role"] == "user" and VALUE in r["content"] for r in raw)
     # Replace/compaction re-inserts keep it masked and never reintroduce the raw text.
-    db.replace_messages(SID, db.get_messages(SID))
+    replace_messages(_holder(db), SID, db.get_messages(SID))
     assert VALUE not in json.dumps([r["content"] for r in db.get_messages(SID) if r["role"] == "assistant"])
+
+
+def test_compaction_recognises_a_masked_row_from_the_callers_unmasked_copy(fleet, db):
+    """The live message keeps what the model said while its row is masked; carrying it through a compaction
+    must still name that row, not leave the old copy beside the carried one."""
+    from persistence.conversation.messages import HeldMessage, NewMessage
+    _serve(fleet, VALUE)
+    _tool_output_pass()
+    db.append_message(SID, "user", content="old question")
+    live = NewMessage("assistant", REPLY, message_uid="uid-reply")
+    db._store.messages.append_batch(SID, [live])
+    held = HeldMessage("assistant", REPLY, message_uid="uid-reply", persisted=True)
+    db._store.messages.compact(SID, [NewMessage("user", "summary"), live], carried=[held])
+    rows = _holder(db)._read_all("SELECT content, active, compacted FROM messages WHERE session_id = ? "
+                                 "AND role = 'assistant' ORDER BY id", (SID,))
+    assert [tuple(r) for r in rows] == [(MASKED, 0, 0), (MASKED, 1, 0)]
 
 
 def test_row_uses_its_own_session_and_its_gateway_key_not_process_state(fleet, db, monkeypatch):
@@ -216,7 +240,7 @@ def test_reply_without_a_served_value_is_byte_identical(fleet, db):
     text = "Nothing secret here: Berry and Hex are words, 42 a number."
     assert secret_served.redact_served_in_stored(text, SID, str(fleet / "profiles" / "worker")) is text
     msg = {"role": "assistant", "content": text}
-    db._mask_served_secrets(SID, msg)
+    _mask_served_secrets(_holder(db), SID, msg)
     assert msg["content"] is text
 
 
@@ -240,7 +264,7 @@ def test_codex_items_mask_only_text_fields_never_protocol_fields(fleet, db):
               "content": [{"type": "output_text", "text": "the word output_text here"}]}]
     db.append_message(SID, "assistant", content="ok", codex_message_items=items)
     db.append_message(SID, "assistant", content="ok", codex_message_items=json.dumps(items, separators=(",", ":")))
-    raw = db._read_all("SELECT codex_message_items FROM messages WHERE session_id = ? ORDER BY id", (SID,))
+    raw = _holder(db)._read_all("SELECT codex_message_items FROM messages WHERE session_id = ? ORDER BY id", (SID,))
     for row in raw:
         got = json.loads(row["codex_message_items"])
         assert got[0]["type"] == "message" and got[0]["content"][0]["type"] == "output_text"
@@ -292,7 +316,7 @@ def test_fleet_roots_compare_by_realpath_with_a_symlinked_home(tmp_path, monkeyp
 
 def test_a_masking_fault_never_fails_the_row_write(fleet, db, monkeypatch, caplog):
     """Item 4: the masker raising does not raise out of append_message; the row is written unmasked."""
-    import hermes_state_messages as vsm
+    from persistence.sqlite.conversation._store import messages as vsm
     _serve(fleet, VALUE)
     _tool_output_pass()
 
@@ -308,11 +332,11 @@ def test_a_masking_fault_never_fails_the_row_write(fleet, db, monkeypatch, caplo
     assert sum("masking an assistant row failed" in r.getMessage() for r in caplog.records) == 1
 
 
-def test_values_under_six_characters_are_not_masked(fleet):
+def test_values_under_eight_characters_are_not_masked(fleet):
     _serve(fleet, "4821")
-    _serve(fleet, "ab12c")
+    _serve(fleet, "ab12c-7")
     secret_served.served_values()
-    text = "Order 4821 shipped; ref ab12c."
+    text = "Order 4821 shipped; ref ab12c-7."
     assert secret_served.redact_served_in_stored(text, SID, str(fleet / "profiles" / "worker")) is text
 
 

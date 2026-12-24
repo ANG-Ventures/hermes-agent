@@ -60,7 +60,7 @@ def _resolved_agent():
     rt = resolve_runtime_provider(requested="relay")
     assert rt["provider"] == "custom" and rt["requested_provider"] == "relay"  # the premise of the bug
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):

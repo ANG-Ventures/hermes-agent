@@ -245,10 +245,6 @@
         "existing": true
       },
       {
-        "id": "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted",
-        "existing": true
-      },
-      {
         "id": "tests/agent/test_compression_boundary_hook.py::TestCompressionBoundaryHook::test_on_session_start_called_with_compression_boundary",
         "existing": true
       },
@@ -357,12 +353,6 @@
         "guarded_by": "tests/gateway/test_api_delegation_delivery_contract.py::test_detached_dispatch_requires_a_declared_consumer"
       },
       {
-        "consumer": "acp_adapter/session.py::SessionManager._restore (include_timestamp)",
-        "red": true,
-        "failure": "existing test red",
-        "guarded_by": "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted"
-      },
-      {
         "consumer": "hermes_cli/tools_config.py (context_engine toolset kept after a saved list)",
         "red": true,
         "failure": "existing test red",
@@ -400,7 +390,8 @@
       }
     ],
     "not_covered": [
-      "Measured: 22 host seams chosen by reading the host code. Other host lines that mention the engine, and the vendored plugin's own code, were not mutated."
+      "Measured: 22 host seams chosen by reading the host code. Other host lines that mention the engine, and the vendored plugin's own code, were not mutated.",
+      "the in-process ACP server's own session restore: removed upstream in 0c43b135941 (ruling R3-4), ACP sessions now live in the gateway"
     ]
   },
   {
@@ -416,7 +407,7 @@
         "existing": false
       },
       {
-        "id": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone",
+        "id": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_ships_no_bundled_gemini",
         "existing": true
       },
       {
@@ -447,7 +438,7 @@
         "consumer": "plugins/model-providers/google-ai-ultra/__init__.py (register_provider)",
         "red": true,
         "failure": "existing test red",
-        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone"
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_ships_no_bundled_gemini"
       },
       {
         "consumer": "plugins/model-providers/google-ai-ultra/__init__.py (slot client)",
@@ -471,7 +462,7 @@
         "consumer": "providers/base.py (single_use_refresh_token, proactive_refresh_margin_seconds)",
         "red": true,
         "failure": "existing test red",
-        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone"
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_ships_no_bundled_gemini"
       },
       {
         "consumer": "agent/agent_runtime_helpers.py (_provider_supplied_client call)",

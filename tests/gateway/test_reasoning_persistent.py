@@ -14,6 +14,7 @@ import yaml
 
 import gateway.run as gateway_run
 from agent.persistent_reasoning import persistent_config
+from agent.primary_auth_fallback import set_pending_fallback, take_pending_fallback
 from tests.gateway.test_reasoning_command import _make_event, _make_runner
 
 _ROUTES = {
@@ -194,13 +195,13 @@ async def test_gateway_selection_refuses_a_configured_fallback_route(tmp_path, m
     runner, cfg = _runner(tmp_path, monkeypatch, provider="openai", model="gpt-6.3-astra")
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: dict(_FALLBACK_ROUTE))
     before = cfg.read_bytes()
-    runner._pre_agent_fallback_notice = "untouched"
+    set_pending_fallback("untouched")
     event = _make_event("/reasoning persistent")
     key = runner._session_key_for_source(event.source)
     reply = await runner._handle_reasoning_command(event)
     assert key not in runner._session_reasoning_overrides
     assert "refused" in reply and "without a fallback" in reply
-    assert runner._pre_agent_fallback_notice == "untouched" and cfg.read_bytes() == before
+    assert take_pending_fallback() == ("untouched", None) and cfg.read_bytes() == before
     assert key not in runner._session_model_overrides
 
 

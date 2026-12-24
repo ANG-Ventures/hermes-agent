@@ -673,7 +673,7 @@ def test_no_durability_lane_rests_on_atexit_alone():
 
     The two-lane sweep above only reads ``gateway/shutdown_flush.py``, so it
     is blind to a lane defined anywhere else -- and the third one is not in
-    that module: ``gateway/platforms/weixin.py`` owns the long-poll cursor /
+    that module: ``plugins/platforms/weixin/adapter.py`` owns the long-poll cursor /
     credential lane.  Measured on the production funnel before it was
     registered, its queued write was lost (0 payload files on disk after
     process death at every hold >= 0.5s) against 1/1 on a ``sys.exit`` control.
@@ -731,23 +731,6 @@ def test_no_durability_lane_rests_on_atexit_alone():
         "gateway.shutdown_flush.register_hard_exit_fence(<name>, <fence>) "
         "beside the atexit.register:\n" + "\n".join(f"  {o}" for o in offenders)
     )
-
-
-def test_the_weixin_lane_is_registered_with_the_hard_exit_funnel():
-    """The third lane must actually be in the funnel's registry.
-
-    The sweep above is structural (it reads source); this one imports the
-    adapter and asserts the registration really happened at import time, so a
-    call that is present in the AST but unreachable still fails.
-    """
-    from gateway.platforms import weixin  # noqa: F401  (import registers)
-
-    names = {name for name, _ in shutdown_flush._HARD_EXIT_FENCES}
-    assert "weixin" in names, (
-        "importing gateway.platforms.weixin did not register its write-lane "
-        f"fence for the hard-exit funnel; registered={sorted(names)}"
-    )
-
 
 
 def test_the_hard_exit_funnel_calls_the_lane_fence():

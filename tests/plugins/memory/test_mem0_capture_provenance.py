@@ -208,7 +208,7 @@ def test_real_turn_hands_its_user_message_time_to_sync_turn(tmp_path, monkeypatc
     from agent.memory_manager import MemoryManager
     from run_agent import AIAgent
     from tests.agent.test_memory_provider import FakeMemoryProvider
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     got = []
 
@@ -229,13 +229,13 @@ def test_real_turn_hands_its_user_message_time_to_sync_turn(tmp_path, monkeypatc
                         "content": [{"type": "output_text", "text": "Noted.", "annotations": []}]}],
         })
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
         agent = AIAgent(
             api_key="test-key", base_url="http://127.0.0.1:1/v1", provider="openai-compat",
             model="test-model", api_mode="codex_responses", max_iterations=2, enabled_toolsets=[],
             quiet_mode=True, skip_context_files=True, skip_memory=True, save_trajectories=False,
-            session_db=db, session_id="sess-e2e",
+            persistence=db, session_id="sess-e2e",
         )
         agent._cached_system_prompt = "Stable synthetic system prompt."
         monkeypatch.setattr(agent, "_interruptible_streaming_api_call", respond)
@@ -249,10 +249,8 @@ def test_real_turn_hands_its_user_message_time_to_sync_turn(tmp_path, monkeypatc
                                         task_id="t1", **kw)
         assert result["completed"]
         mgr.flush_pending(timeout=10)
-        rows = db._conn.execute(
-            "SELECT timestamp FROM messages WHERE session_id = ? AND role = 'user'", ("sess-e2e",)).fetchall()
-        assert len(rows) == 1
-        row_ts = rows[0][0]
+        [row] = [r for r in db.messages.read_transcript("sess-e2e") if r.role == "user"]
+        row_ts = row.timestamp
     finally:
         db.close()
     assert len(got) == 1

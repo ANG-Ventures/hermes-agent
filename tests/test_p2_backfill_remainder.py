@@ -34,7 +34,7 @@ def test_missing_submodule_gitdir_is_not_reported_as_dead_worktree(tmp_path):
 
 # --- #64: the npm-install remedy must survive shell re-lexing
 @pytest.mark.asyncio
-async def test_whatsapp_npm_remedy_quotes_bridge_dir():
+async def test_whatsapp_npm_remedy_quotes_bridge_dir(tmp_path):
     from gateway.config import Platform
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
@@ -42,13 +42,17 @@ async def test_whatsapp_npm_remedy_quotes_bridge_dir():
     adapter.platform = Platform.WHATSAPP
     adapter.config = MagicMock()
     adapter._bridge_port = 19876
-    adapter._bridge_script = "/tmp/wa bridge;x/bridge.js"
-    adapter._session_path = Path("/tmp/test-wa-session")
+    bridge_dir = tmp_path / "wa bridge;x"  # must exist: connect() takes its install lock in it
+    bridge_dir.mkdir()
+    adapter._bridge_script = str(bridge_dir / "bridge.js")
+    adapter._session_path = tmp_path / "wa-session"
     adapter._bridge_log_fh = None
     adapter._bridge_log = None
     adapter._bridge_process = None
     adapter._reply_prefix = None
     adapter._send_read_receipts = False
+    adapter._web_version_pin = None
+    adapter._profile_home = tmp_path / "home"
     adapter._running = False
     adapter._fatal_error_code = None
     adapter._fatal_error_message = None
@@ -65,10 +69,10 @@ async def test_whatsapp_npm_remedy_quotes_bridge_dir():
          patch.object(Path, "exists", autospec=True, side_effect=_exists), \
          patch("subprocess.run", return_value=MagicMock(returncode=1, stderr="x")), \
          patch("gateway.status.acquire_scoped_lock", return_value=(True, None)), \
-         patch("gateway.status.release_scoped_lock"):
+         patch("gateway.status_scoped_locks.release_scoped_lock"):
         assert await adapter.connect() is False
     msg = adapter.fatal_error_message or ""
-    assert "cd '/tmp/wa bridge;x' && " in msg, msg
+    assert f"cd '{bridge_dir}' && " in msg, msg
 
 
 # --- #86: /kanban dashboard must not read config.yaml on the event loop

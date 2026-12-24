@@ -260,6 +260,165 @@ def test_a_killed_check_is_not_a_pass(tmp_path, monkeypatch):
     assert pr == PR and "not checked: the check was killed (signal 9)" in text
 
 
+def _hand_back(conn, tid):
+    with pytest.raises(kb.NotLandableError) as err:
+        kb.complete_task(conn, tid, summary="shipped", survivor_pr=PR)
+    return str(err.value)
+
+
+def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tmp_path, monkeypatch):
+    """t_911c959a: "not checked" came with "fix the PR, then hand back" and no way out, so a card whose checks always
+    need more than the limit was handed back for ever."""
+    import subprocess
+
+    from agent import shell_hook_spawner
+
+    refuses = {"rc": None}
+
+    def run(argv, timeout, env=None):
+        if refuses["rc"] is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 1, json.dumps({"landable": False, "text": "no proof"}), "")
+
+    _stub(tmp_path, monkeypatch, 0)
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    with kb.connect() as conn:
+        tid = _card(conn)
+        first, second, third = (_hand_back(conn, tid) for _ in range(3))
+        for text in (first, second, third):
+            assert "not checked: time limit" in text and "not a PR fault" in text and "fix the PR" not in text
+        assert "Hand back again to retry" in first and "kanban_block" not in first
+        for text in (second, third):
+            assert "kanban_block(" in text and "again to retry" not in text
+        # A real refusal in between ends the row, and keeps its own instruction.
+        refuses["rc"] = 1
+        real = _hand_back(conn, tid)
+        assert "fix the PR, then hand back" in real and "no proof" in real and "kanban_block" not in real
+        refuses["rc"] = None
+        assert "kanban_block" not in _hand_back(conn, tid)
+        # So does a block the operator lifted.
+        assert kb.block_task(conn, tid, reason="checks need more than 180 s", kind="capability")
+        assert kb.unblock_task(conn, tid)
+        kb.claim_task(conn, tid)
+        assert "kanban_block" not in _hand_back(conn, tid)
+
+
+@pytest.mark.parametrize("goal_mode", [False, True])
+def test_the_block_call_a_refusal_names_is_accepted_as_written(kanban_home, tmp_path, monkeypatch, goal_mode):
+    """Prism 73328670ec8a: the text said to call kanban_block "with the cause", which kanban_block refuses. Prism
+    9ad4da18b56d: the second such block goes to triage, and that ends the row like any other block."""
+    import ast
+
+    from agent import shell_hook_spawner
+    from tools import kanban_tools as kt
+
+    def run(argv, timeout, env=None):
+        raise OSError('no "spawner"\nsocket')
+
+    _stub(tmp_path, monkeypatch, 0)
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    monkeypatch.setenv("HERMES_PROFILE", "daedalus")
+    for var in ("HERMES_SESSION_ID", "HERMES_KANBAN_OWNER_PID"):  # set when a worker runs this file
+        monkeypatch.delenv(var, raising=False)
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="impl", assignee="daedalus", goal_mode=goal_mode)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        for landed in ("blocked", "triage"):
+            kb.claim_task(conn, tid)
+            monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb.get_task(conn, tid).current_run_id))
+            assert "kanban_block" not in _hand_back(conn, tid)
+            [line] = [ln for ln in _hand_back(conn, tid).splitlines() if ln.startswith("kanban_block(")]
+            args = {k.arg: ast.literal_eval(k.value) for k in ast.parse(line, mode="eval").body.keywords}
+            out = json.loads(kt._handle_block(args))
+            assert out.get("ok") is True, out
+            assert kb.get_task(conn, tid).status == landed
+            assert 'not checked: the check could not start (no "spawner" socket)' in args["reason"]
+            assert f"\nunblock_when: ruling:{tid}-pre-pr-check" in args["reason"]
+            if landed == "blocked":
+                assert kb.unblock_task(conn, tid)
+        # The operator resolves the triage card: the next refusal is a first one again.
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+        conn.commit()
+        kb.claim_task(conn, tid)
+        assert "kanban_block" not in _hand_back(conn, tid)
+
+
+def test_a_mixed_refusal_says_which_pr_to_fix():
+    text = str(kb.NotLandableError("t_x", [("o/r#7", kb._NotChecked("o/r#7: not checked: time limit")),
+                                           ("o/r#8", "o/r#8: no proof")], repeated=True))
+    assert text.index("fix the PR") < text.index("o/r#8: no proof") < text.index("nothing to fix") < text.index("o/r#7")
+    assert "kanban_block" not in text
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads everything")
+def test_an_unreadable_check_script_is_not_a_pass(tmp_path, monkeypatch):
+    """Python exits 2 on a script it cannot open, which read as a pass."""
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    script = Path(os.environ["KANBAN_PRE_PR_SCRIPT"])
+    script.chmod(0)
+    monkeypatch.setattr(shell_hook_spawner, "run", lambda *a, **k: pytest.fail("launched"))
+    got = kb._pre_pr_refusals(op.extract_pr_refs("o/r#7 o/r#8"), task_id="t_x", worker="")
+    assert [pr for pr, _ in got] == ["o/r#7", "o/r#8"]
+    assert all("not checked: the check script cannot be read" in text for _, text in got)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches every directory")
+def test_a_check_script_in_a_closed_directory_is_not_an_absent_one(tmp_path, monkeypatch):
+    """isfile() is False for both, so a directory the worker may not search passed every handoff (Prism 5b5294a983ed)."""
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    lib = tmp_path / "closed"
+    lib.mkdir()
+    script = Path(os.environ["KANBAN_PRE_PR_SCRIPT"]).rename(lib / "landable.py")
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(script))
+    monkeypatch.setattr(shell_hook_spawner, "run", lambda *a, **k: pytest.fail("launched"))
+    lib.chmod(0)
+    try:
+        got = kb._pre_pr_refusals(op.extract_pr_refs("o/r#7"), task_id="t_x", worker="")
+    finally:
+        lib.chmod(0o700)
+    assert [pr for pr, _ in got] == ["o/r#7"]
+    assert "not checked: the check script cannot be read" in got[0][1]
+
+
+@pytest.mark.parametrize("absent", ["no-such-dir/landable.py", "a-file/landable.py"])
+def test_an_absent_check_script_still_passes(tmp_path, monkeypatch, absent):
+    from agent import shell_hook_spawner
+
+    (tmp_path / "a-file").write_text("")
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(tmp_path / absent))
+    monkeypatch.setattr(shell_hook_spawner, "run", lambda *a, **k: pytest.fail("launched"))
+    assert kb._pre_pr_refusals(op.extract_pr_refs("o/r#7"), task_id="t_x", worker="") == []
+
+
+@pytest.mark.parametrize("left, launched", [(4.9, False), (5.1, True)])
+def test_no_check_is_started_with_less_time_than_a_launch_may_take(tmp_path, monkeypatch, left, launched):
+    """A launch with 1 ms left gave up on a healthy spawner and dropped it (15 of 25 tries), so later hook servers
+    started at low priority."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    clock, ran = [1000.0], []
+
+    def run(argv, timeout, env=None):
+        ran.append(argv[argv.index("--pr") + 1])
+        clock[0] += kb._PRE_PR_BUDGET_S - left
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"landable": True}), "")
+
+    monkeypatch.setattr(kb, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    got = kb._pre_pr_refusals(op.extract_pr_refs("o/r#7 o/r#8"), task_id="t_x", worker="")
+    assert ran == (["7", "8"] if launched else ["7"])
+    assert [pr for pr, text in got if "not checked: time limit" in text] == ([] if launched else ["o/r#8"])
+
+
 def test_pr_lookup_is_pinned_to_github_com(monkeypatch):
     """Prism 7cf1422cf1d2: the assignee env may carry GH_HOST; every extracted ref is a github.com ref."""
     seen = {}
@@ -283,7 +442,7 @@ def test_launch_profile_assignee_keeps_the_process_injected_token(kanban_home, m
     monkeypatch.setenv("GH_TOKEN", "injected-token")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     home = pa._assignee_profile_home("default") or str(kanban_home)
-    monkeypatch.setattr("tools.environments.local._is_routed_home", lambda h: False)
+    monkeypatch.setattr("terminal_backends.local._is_routed_home", lambda h: False)
     env = pa._gh_env(home)
     assert env is not None and env.get("GH_TOKEN") == "injected-token"
 

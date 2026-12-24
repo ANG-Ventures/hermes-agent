@@ -19,15 +19,15 @@ import json
 import time
 
 import pytest
+from tests._delegation_ledger import ledger_transaction
 
 
 @pytest.fixture
 def delegation_db(tmp_path, monkeypatch):
     """Point the durable delegation store at a temp HERMES_HOME."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
 
-    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     return ad
 
 
@@ -45,7 +45,7 @@ def _insert_pending(ad, delegation_id: str, *, attempts: int) -> None:
         "status": "success",
         "summary": "done",
     }
-    with ad._DB_LOCK, ad._connect() as conn:
+    with ad._DB_LOCK, ledger_transaction() as conn:
         conn.execute(
             """INSERT INTO async_delegations
                (delegation_id, origin_session, origin_ui_session_id, state,
@@ -58,7 +58,7 @@ def _insert_pending(ad, delegation_id: str, *, attempts: int) -> None:
 
 
 def _delivery_row(ad, delegation_id: str):
-    with ad._DB_LOCK, ad._connect() as conn:
+    with ad._DB_LOCK, ledger_transaction() as conn:
         return conn.execute(
             "SELECT delivery_state, delivery_attempts FROM async_delegations "
             "WHERE delegation_id=?",
