@@ -142,8 +142,10 @@ class Said(NamedTuple):
     heard: tuple = ()
 
 
-# A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message.
-_QUOTED = re.compile(r"^[ \t]*(?:>>>[\s\S]*|>.*)", re.MULTILINE)
+# A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message. The first one may
+# follow the command that leads the message (``/queue > ...``, ``/queue edit 1 > ...``).
+_LEAD = r"\A\s*/\S+\s+(?:add\s+|(?:edit|set)\s+\d+\s+)?"
+_QUOTED = re.compile(rf"(?:^[ \t]*|{_LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
 
 
 def _own_text(typed: Any) -> str:
@@ -163,14 +165,16 @@ def heard(event: Any, clips: Any) -> None:
                         for typed, own, _heard in getattr(event, "_said", None) or ())
 
 
-def retyped(event: Any, text: str) -> Any:
-    """``_said`` after ``/queue edit`` replaced the item's text: *text*, not what was sent, is what he
-    typed; the clips that were his own still are. No consent (a merged batch, a forward) stays no consent, and an
-    event nobody recorded stays unrecorded."""
+def retyped(event: Any, by: Any) -> Any:
+    """``_said`` of a queued *event* whose text ``/queue edit`` replaced: what the editing message *by* recorded as
+    typed, if the item's own sender sent it; anyone else's edit, or one nobody recorded, leaves no typed words. The
+    clips that were his own still are. No consent (a merged batch, a forward) stays no consent, and an event nobody
+    recorded stays unrecorded."""
     old = getattr(event, "_said", None)
     if getattr(event, "inbound_merged", False) or not old:
         return old and ()
-    return (Said(_own_text(text), tuple(c for part in old for c in part[1])),)
+    his = by is not None and by.sender_id() and str(by.sender_id()) == str(event.sender_id())
+    return (Said("\n".join(sender_words(by)) if his else "", tuple(c for part in old for c in part[1])),)
 
 
 def sender_words(event: Any) -> tuple:

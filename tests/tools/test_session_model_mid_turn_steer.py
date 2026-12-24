@@ -886,7 +886,7 @@ def _queued(e):
 
 def _queue_edited(e):
     e.text = "what did they say?"
-    e._said = inbound_record.retyped(e, e.text)
+    e._said = inbound_record.retyped(e, _typed("/queue edit 1 " + e.text))
     return e
 
 

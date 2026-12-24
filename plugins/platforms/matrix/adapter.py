@@ -2396,9 +2396,10 @@ class MatrixAdapter(BasePlatformAdapter):
             metadata={inbound_record.KEY: record} if record else {})
         if msg_event is None:
             return
+        sealed = inbound_record.seal_normalized(record, msg_event.text)
         if record:  # mention stripping can expose a card the raw-body mask missed: drop the words (f22e8d7647df)
-            msg_event.metadata[inbound_record.KEY] = inbound_record.seal_normalized(record, msg_event.text)
-        msg_event.record_said(msg_event.text, forwarded=record["forwarded"] if record else is_forwarded(source_content))
+            msg_event.metadata[inbound_record.KEY] = sealed
+        msg_event.record_said(msg_event.text if sealed is record else "", forwarded=record["forwarded"] if record else is_forwarded(source_content))
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
         else:

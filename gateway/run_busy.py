@@ -2894,7 +2894,7 @@ class GatewayBusySessionMixin:
             return await queue_mgmt.release(self, quick_key, source, adapter, busy=True)
         if op.is_management:
             await _busy_accepted()
-            return queue_mgmt.apply_management(self, op, quick_key, adapter)
+            return queue_mgmt.apply_management(self, op, quick_key, adapter, by=event)
         queued_text = op.text
         # A /queue carrying media or reply context is valid with no prompt text (image caption).
         has_media = bool(getattr(event, "media_urls", None))

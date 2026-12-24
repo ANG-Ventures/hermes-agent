@@ -32,8 +32,7 @@ def _got(a):
     return a.handle_message.await_args.args[0]
 
 
-async def slack(mp, tmp, foreign):
-    from tests.gateway.test_slack_forwarded_messages import _event, _share
+def _slack_adapter():
     from plugins.platforms.slack.adapter import SlackAdapter
     a = SlackAdapter(PlatformConfig(enabled=True, token="***"))
     a._app = MagicMock()
@@ -41,7 +40,12 @@ async def slack(mp, tmp, foreign):
     a._app.client.users_info = AsyncMock(return_value={"user": {"is_bot": False, "profile": {"display_name": "T"}, "real_name": "T"}})
     a._app.client.conversations_replies = AsyncMock(return_value={"ok": True, "messages": []})
     a._bot_user_id, a._running = "U_BOT", True
-    _cap(a)
+    return _cap(a)
+
+
+async def slack(mp, tmp, foreign):
+    from tests.gateway.test_slack_forwarded_messages import _event, _share
+    a = _slack_adapter()
     share = _share(text=ASK, fallback=ASK, message_blocks=[])
     await a._handle_slack_message(_event("<@U_BOT> " + ("look into this" if foreign else ASK), [share] if foreign else []))
     return _got(a)
@@ -49,14 +53,7 @@ async def slack(mp, tmp, foreign):
 
 async def slack_quote_block(mp, tmp, foreign):
     from tests.gateway.test_slack_forwarded_messages import _event, _rich, _text
-    from plugins.platforms.slack.adapter import SlackAdapter
-    a = SlackAdapter(PlatformConfig(enabled=True, token="***"))
-    a._app = MagicMock()
-    a._app.client = AsyncMock()
-    a._app.client.users_info = AsyncMock(return_value={"user": {"is_bot": False, "profile": {"display_name": "T"}, "real_name": "T"}})
-    a._app.client.conversations_replies = AsyncMock(return_value={"ok": True, "messages": []})
-    a._bot_user_id, a._running = "U_BOT", True
-    _cap(a)
+    a = _slack_adapter()
     await a._handle_slack_message(_event("<@U_BOT> look into this", [], blocks=[
         _rich({"type": "rich_text_quote", "elements": [_text(ASK)]})]))
     return _got(a)
@@ -208,9 +205,9 @@ async def a2a(mp, tmp, foreign):
     return MessageEvent(text=security.wrap_inbound("peer", ASK), source=_other(a.platform), message_id="t")
 
 
-def _other(platform, user="ace"):
+def _other(platform):
     from gateway.session import SessionSource
-    return SessionSource(platform=platform, chat_id="901", chat_type="dm", user_id=user)
+    return SessionSource(platform=platform, chat_id="901", chat_type="dm", user_id="ace")
 
 
 async def relay(mp, tmp, foreign):
@@ -380,8 +377,69 @@ async def test_durable_queue_text(tmp_path, monkeypatch, before):
 @pytest.mark.parametrize("forwarded", [False, True])
 def test_a_queue_edit_never_turns_an_unrecorded_event_into_consent(forwarded):
     event = MessageEvent(text="look", source=_source("901"), _said=() if forwarded else None)
-    event._said = inbound_record.retyped(event, ASK)
+    event._said = inbound_record.retyped(event, _typed(ASK))
     assert inbound_record.sender_words(event) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["busy", "idle"])
+@pytest.mark.parametrize("edit,counts", [
+    (_typed(f"/queue edit 1 {ASK}"), True), (_forward(f"/queue edit 1 {ASK}"), False),
+    (MessageEvent(text=f"/queue edit 1 {ASK}", source=_source("901")), False),
+    (_typed(f"/queue edit 1 {ASK}", user="bob"), False), (_typed(f"/queue edit 1 > {ASK}"), False),
+], ids=["his own", "a forward", "unrecorded", "another person", "a quote"])
+async def test_a_queue_edit_counts_only_as_its_own_senders_words(tmp_path, monkeypatch, path, edit, counts):
+    rig = _voice_rig(tmp_path, monkeypatch, None)
+    r, item = rig.runner, _typed("look into this")
+    r._session_state(rig.ka).conversation.held_queue = [item]
+    await (r._busy_queue_command if path == "busy" else lambda e, k, src: r._hm_cmd_queue(e, src, k))(edit, rig.ka, edit.source)
+    assert ASK in item.text
+    await _check(tmp_path, monkeypatch, item, counts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt,counts", [(ASK, True), (f"> {ASK}\nwhat is this?", False), (f"> which one?\n{ASK}", True)],
+                         ids=["asked", "quote first", "quote then asked"])
+async def test_a_quote_that_opens_a_discord_slash_queue_prompt(lane, tmp_path, monkeypatch, prompt, counts):
+    _r, adapter, channel, _s, _h, _received = lane
+    adapter._check_slash_authorization = AsyncMock(return_value=True)
+    adapter._defer_unless_expired = AsyncMock(return_value=False)
+    _cap(adapter)
+    slash = adapter._slash_proxy("queue", (("prompt", str, "", "x", None),), "/queue {prompt}", None)
+    slash = getattr(slash, "callback", slash)
+    user = SimpleNamespace(id=456, name="u", display_name="u", bot=False)
+    await slash(SimpleNamespace(channel=channel, channel_id=123, user=user), prompt=prompt)
+    event = _got(adapter)
+    queued = _voice_rig(tmp_path, monkeypatch, None).runner._queued_turn_event(event, event.get_command_args(), False)
+    await _check(tmp_path, monkeypatch, queued, counts)
+
+
+@pytest.mark.asyncio
+async def test_a_matrix_message_whose_record_was_sealed_records_no_words(tmp_path, monkeypatch):
+    """Mention stripping exposed a card number: the record dropped his words, so consent does not keep them either."""
+    from tests.gateway import test_matrix_inbound_record as x
+    monkeypatch.setattr(x.evidence, "_now", lambda: x.NOW)
+    a = x._group_adapter()
+    await a._on_room_message(x.event(body=f"{ASK} {x.BOT}{x.VISA}", **{"m.mentions": {"user_ids": [x.BOT]}}))
+    event = _got(a)
+    assert event.metadata[inbound_record.KEY]["redacted"] and x.VISA in event.text
+    assert not any(inbound_record.sender_words(event))
+    await _check(tmp_path, monkeypatch, event, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocks,counts", [
+    ([{"type": "paragraph", "text": ["Switch to ", {"type": "bold", "text": M}]}], True),
+    ([{"type": "paragraph", "text": ["see ", {"type": "url", "text": "docs", "url": f"https://x.com/switch to {M}"}]}], False),
+    *[([{"type": kind, "blocks": [{"type": "paragraph", "text": ASK}]}, {"type": "paragraph", "text": "what is this?"}], False)
+      for kind in ("blockquote", "expandable_blockquote")],
+    ([{"type": "pullquote", "text": ASK}, {"type": "paragraph", "text": "what is this?"}], False),
+    ([{"type": "list", "items": [{"label": "1.", "blocks": [{"type": "blockquote", "blocks": [{"type": "paragraph", "text": ASK}]}]}]}], False),
+], ids=["typed", "hidden url", "blockquote", "expandable", "pullquote", "quote in a list"])
+async def test_telegram_text_that_arrives_only_as_rich_blocks(tmp_path, monkeypatch, blocks, counts):
+    from tests.gateway.test_inbound_record import _event
+    event = _event(text=None, api_kwargs={"rich_message": {"blocks": blocks}})[1]
+    await _check(tmp_path, monkeypatch, event, counts)
 
 
 @pytest.mark.asyncio
@@ -434,10 +492,14 @@ async def _submit(tmp_path, mp, where, text, handler="_handle_message"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("typed,forwarded,counts", [
-    (ASK, False, True), ("listen to this", False, False), (ASK, True, False)], ids=["asked", "not asked", "forwarded clip"])
-async def test_telegram_text_then_at_once_a_voice_note(tmp_path, monkeypatch, typed, forwarded, counts):
-    """The voice note absorbs the text still in the batcher: both are his messages, each its own."""
+@pytest.mark.parametrize("typed,forwarded,spoken,counts", [
+    (ASK, None, "good morning", True), ("listen to this", None, f"don't use {M}", False),
+    (ASK, "voice", "good morning", True), ("listen to this", "voice", ASK, False),
+    ("look at this", "text", ASK, True), (ASK, "text", "good morning", False), (ASK, "both", ASK, False),
+], ids=["asked", "not asked", "asked, forwarded clip", "clip forwarded", "forward then his voice", "text forwarded", "both forwarded"])
+async def test_telegram_text_then_at_once_a_voice_note(tmp_path, monkeypatch, typed, forwarded, spoken, counts):
+    """The voice note absorbs the text still in the batcher. Each message counts on its own: one that he forwarded
+    adds no words and takes none away."""
     from tests.gateway import test_telegram_documents as d
     a = _cap(d.TelegramAdapter(PlatformConfig(enabled=True, token="t")))
     a._is_callback_user_authorized = lambda user_id, **_k: True
@@ -450,15 +512,15 @@ async def test_telegram_text_then_at_once_a_voice_note(tmp_path, monkeypatch, ty
 
     async def clip(_msg, event, *_a):
         event.media_urls, event.media_types = ["/tmp/own.ogg"], ["audio/ogg"]
-    a._cache_inbound_av = clip
+    a._cache_inbound_av, fwd = clip, SimpleNamespace(type="user")
     a._text_batch_delay_seconds = 5
-    await a._handle_text_message(d._make_update(msg(1, typed)), MagicMock())
+    await a._handle_text_message(d._make_update(msg(1, typed, fwd=fwd if forwarded in ("text", "both") else None)), MagicMock())
     assert a._pending_text_batches
-    voice = msg(2, voice=SimpleNamespace(), fwd=SimpleNamespace(type="user") if forwarded else None)
+    voice = msg(2, voice=SimpleNamespace(), fwd=fwd if forwarded in ("voice", "both") else None)
     await a._handle_media_message(d._make_update(voice), MagicMock())
     event = _got(a)
     assert not a._pending_text_batches and typed in event.text
-    await _check(tmp_path, monkeypatch, event, counts, said="good morning" if typed == ASK else f"don't use {M}")
+    await _check(tmp_path, monkeypatch, event, counts, said=spoken)
 
 
 @pytest.mark.asyncio
