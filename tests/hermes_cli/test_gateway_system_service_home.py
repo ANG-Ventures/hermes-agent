@@ -421,6 +421,7 @@ def test_a_later_user_unit_command_at_a_once_adopted_home_records_and_checks(ser
     for name in ("_preflight_user_systemd", "_ensure_linger_enabled"):
         monkeypatch.setattr(gw, name, lambda *a, **k: None)
     monkeypatch.setattr(gso, "home_may_install_service", lambda home: True)  # fork: a tmp home may not own a service
+    monkeypatch.setattr(gw, "is_container", lambda: False)  # a CI runner is a container, where a user unit is refused
     calls = []
     monkeypatch.setattr("hermes_cli.gateway_migrate.duplicate_credential_findings", lambda: calls.append(1) or [])
 
