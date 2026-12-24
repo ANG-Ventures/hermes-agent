@@ -1033,6 +1033,10 @@ _SLACK_CHAT_ID_RE = re.compile(r"^[CDG][A-Z0-9]{2,}$")
 _SLACK_THREAD_TS_RE = re.compile(r"^\d+\.\d+$")
 
 
+# Platforms whose chat ids are ``<tag>:<id>``: the tag is part of the id, not a key slot of its own.
+_TAGGED_CHAT_ID_PREFIXES = {"signal": ("group",), "simplex": ("group",), "yuanbao": ("group", "direct")}
+
+
 def _slack_chat_slot(parts: list[str]) -> int:
     """Index of the chat id in a Slack key: ``5`` when ``parts[4]`` is the workspace slot, else ``4``.
 
@@ -1078,6 +1082,8 @@ def parse_session_key(session_key: str) -> Optional[dict]:
         # any chat type (threaded messages keep the room's ``group``) and an ``@user`` never is.
         room, *rest = _matrix_ids(":".join(parts[4:]))
         parts[4:] = [room, *(i for i in rest if i.startswith("$"))]
+    elif len(parts) > 5 and parts[4] in _TAGGED_CHAT_ID_PREFIXES.get(parts[2], ()):
+        parts[4:6] = [f"{parts[4]}:{parts[5]}"]
     chat_at = _slack_chat_slot(parts) if parts[2] == Platform.SLACK.value else 4
     result = {"platform": parts[2], "chat_type": parts[3], "chat_id": parts[chat_at]}
     if chat_at == 5:
