@@ -440,8 +440,9 @@ def scan_source(rel: str, text: str) -> Counter:
         for child in ast.iter_child_nodes(node):
             named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             inner = f"{where}.{child.name}".lstrip(".") if named else where
-            name = child.id if isinstance(child, ast.Name) else child.attr if isinstance(child, ast.Attribute) else None
-            if alias.get(name, name) in GATES and isinstance(child.ctx, ast.Load):
+            name = (alias.get(child.id, child.id) if isinstance(child, ast.Name)  # an alias binds a bare name only
+                    else child.attr if isinstance(child, ast.Attribute) else None)
+            if name in GATES and isinstance(child.ctx, ast.Load):
                 found[(rel, where or "<module>")] += 1
             visit(child, inner)
 
@@ -479,3 +480,8 @@ def test_every_gate_call_site_is_accounted_for():
 ])
 def test_the_scan_sees_a_planted_site(source):
     assert scan_source("x.py", source) == {("x.py", "f"): 1}
+
+
+def test_a_method_that_shares_an_import_alias_is_not_a_site():
+    source = "from approval.gateway_wait import _await_gateway_decision as wait\ndef f(event):\n    event.wait(0)\n"
+    assert not scan_source("x.py", source)
