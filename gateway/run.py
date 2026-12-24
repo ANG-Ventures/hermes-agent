@@ -7880,6 +7880,9 @@ class GatewayRunner(
         ``_write_runtime_status_safe``) call the public writer directly, and a
         runner-owned lane would leave all of them unordered.
         """
+        if "active_agents" in kwargs:
+            self._published_work_count = kwargs["active_agents"]  # see _republish_dropped_work_count
+
         def _write() -> None:
             try:
                 from gateway.status import write_runtime_status
