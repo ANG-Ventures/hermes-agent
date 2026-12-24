@@ -556,7 +556,8 @@ def test_ordinary_value_is_never_masked(fleet, cls, shape, value):
 # All made up.
 _SECRETS = ["vQ7-mZp2!xRt9_LkW4sB8", "4242424242424242", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "JBSWY3DPEHPK3PXPJBSWY3DP",
             "a7f2-9kd4-x3m8", "123456789", "0123456789",
-            "https://example.com/s/9f8e7d6c5b4a39281706", "https://example.com/reset?code=ab12"]
+            "https://example.com/s/9f8e7d6c5b4a39281706", "https://example.com/reset?code=ab12",
+            "https://demo:Ab3dE5gH@example.test/dashboard", "https://demo:Ab3dE5gH@example.test"]
 
 
 @pytest.mark.parametrize("cls", _FLOOR_CLASSES)
@@ -566,6 +567,22 @@ def test_secret_shaped_value_is_still_masked(fleet, cls, value):
     _record(fleet, "v.json", value)
     _serve(fleet, "v.json", cls=cls)
     assert set(_all_paths(fleet, f"it is {value} here")) == {f"it is {_ss().MASK} here"}
+
+
+@pytest.mark.parametrize("cls", _FLOOR_CLASSES)
+@pytest.mark.parametrize("value", ["(805)555 0142", "+1(805)555 0142", "(805)555 0142\n$1,234.56 USD"])
+def test_pieces_of_an_ordinary_line_are_never_masked(fleet, cls, value):
+    """``(805)555`` has no ordinary shape of its own; it is no mask form when its whole line is a phone number."""
+    _record(fleet, "v.json", value)
+    _serve(fleet, "v.json", cls=cls)
+    text = f"call {value.splitlines()[0]} now"
+    assert set(_all_paths(fleet, text)) == {text}
+
+
+def test_secret_token_beside_an_ordinary_line_is_still_masked(fleet):
+    _record(fleet, "v.json", "(805)555 0142\ncode k7Qp2xRa")
+    _serve(fleet, "v.json", cls="password")
+    assert set(_all_paths(fleet, "is k7Qp2xRa here")) == {f"is {_ss().MASK} here"}
 
 
 def test_short_form_masks_only_as_its_own_token(fleet):

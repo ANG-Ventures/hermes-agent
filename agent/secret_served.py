@@ -100,7 +100,7 @@ _ORDINARY = tuple((name, re.compile(rx, re.I)) for name, rx in (
               r"|(?:\+?1)?[2-9]\d\d[2-9]\d{6}|\d{3}[-.]\d{4}"),
     ("email", r"[\w.%+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,24}"),
 ))
-_URL = re.compile(r"https?://[^/\s?#@]+([^\s?]*)", re.I)
+_URL = re.compile(r"https?://[^/\s?#@]+((?:[/#][^\s?]*)?)", re.I)  # no login: the host ends at / or #
 
 
 def _token_part(seg: str) -> bool:
@@ -270,7 +270,8 @@ def _forms(value: str, tokens: bool = True, notes: bool = False, skipped=None):
     ``notes``: only code-shaped tokens (``_code_token``). Each also as it reads inside JSON text when
     that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
-    toks = value.split() if tokens else ()
+    # An ordinary line is not split: "(805)555 0142" would leave "(805)555", which has no shape of its own.
+    toks = [t for ln in value.splitlines() if not _ordinary_shape(ln) for t in ln.split()] if tokens else ()
     if notes:
         toks = [t for t in toks if _code_token(t)]
     for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *toks):
