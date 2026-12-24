@@ -135,14 +135,15 @@ class Said(NamedTuple):
     (never a reply quote, attachment text or notice), the cache file names of his own ``clips`` (never one he replied
     to or forwarded; a name survives the move into a profile's cache) and what the gateway's STT step ``heard`` in
     them. ``MessageEvent._said`` holds one per message, written once by the adapter (``said``); ``()`` = nothing in
-    the event is its sender's, None = nobody recorded it, which consent reads as ``()``. Never in a transcript row, never logged."""
+    the event is its sender's, None = nobody recorded it, which consent reads as ``()``. Never in a transcript row,
+    never logged."""
     typed: str = ""
     clips: tuple = ()
     heard: tuple = ()
 
 
 # A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message.
-_QUOTED = re.compile(r"^[ \t]*(?:>>>[\s\S]*|>.*)", re.M)
+_QUOTED = re.compile(r"^[ \t]*(?:>>>[\s\S]*|>.*)", re.MULTILINE)
 
 
 def _own_text(typed: Any) -> str:

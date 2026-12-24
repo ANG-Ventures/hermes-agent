@@ -4,7 +4,6 @@ Each case takes the event the REAL adapter or gateway constructor hands on and o
 "model" calls the REAL tool. Discord, Telegram and Matrix record what a person typed. Every other adapter, every
 gateway-built event and everybody else's words must refuse: nothing reads the assembled turn text instead.
 """
-import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,10 +13,12 @@ import pytest
 from gateway import inbound_record
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
-from tests.gateway.test_discord_producer_matrix import lane  # noqa: F401
+from tests.gateway import test_discord_producer_matrix as producer
 from tests.tools.test_session_model_mid_turn_steer import _forward, _model_refused, _open, _turn, _typed, _voice_rig
-from tests.tools.test_session_model_speed import _not_a_kanban_worker, _source  # noqa: F401
+from tests.tools.test_session_model_speed import _not_a_kanban_worker, _source
+from tests.waiting import async_wait_until
 
+lane = producer.lane   # the fixture, bound here so a parameter of that name shadows no import
 M = "gpt-6-astra"
 ASK = f"Switch to {M}"
 
@@ -157,7 +158,7 @@ async def sms(mp, tmp, foreign):
     t = T()
     a = _cap(t._make_adapter())
     await a._handle_webhook(t._mock_request(urlencode({"From": "+15551234567", "To": "+15550001111", "Body": ASK, "MessageSid": "S"}).encode()))
-    await asyncio.sleep(0.05)
+    await async_wait_until(lambda: a.handle_message.await_args, timeout=10, what="the adapter's dispatch")
     return _got(a)
 
 
@@ -178,7 +179,7 @@ async def bluebubbles(mp, tmp, foreign):
     a = _cap(_make_adapter(mp, send_read_receipts=False))
     await a._handle_webhook(_FakeBlueBubblesRequest({"type": "new-message", "data": {
         "guid": "m", "text": ASK, "handle": {"address": "+15550000100"}, "isFromMe": False, "chats": [{"guid": "iMessage;-;x"}]}}))
-    await asyncio.sleep(0.05)
+    await async_wait_until(lambda: a.handle_message.await_args, timeout=10, what="the adapter's dispatch")
     return _got(a)
 
 
@@ -287,7 +288,7 @@ async def test_adapter(tmp_path, monkeypatch, build, foreign):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["typed", "forward", "quote block", "slash", "ask button"])
-async def test_discord(lane, tmp_path, monkeypatch, how):  # noqa: F811
+async def test_discord(lane, tmp_path, monkeypatch, how):
     from datetime import datetime
     _r, adapter, channel, _s, _h, received = lane
     author = SimpleNamespace(id=456, name="u", display_name="u", bot=False)
@@ -408,7 +409,6 @@ async def _submit(tmp_path, mp, where, text, handler="_handle_message"):
     from gateway.session_authority import LiveSession, initialize_session_authority
     from gateway.session_contract import SessionActor, SessionRef, Submission
     from tests.fixtures.storage_seed import seed_session
-    from tests.waiting import async_wait_until
     mp.setenv("HERMES_HOME", str(tmp_path))
     mp.setenv(f"{where.upper()}_ALLOW_ALL_USERS", "true")
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
