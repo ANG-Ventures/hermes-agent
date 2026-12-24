@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -145,8 +146,24 @@ def forward_board(link: Link) -> None:
 
 
 def send_transcript_home(link: Link, home: Path) -> None:
-    """NEXT CARD (spec phase 5): send ``home/state.db`` over ``link`` for the stub to import. Not built: the store stays
-    on this host, at the path in the card's ``loop_host_started`` event."""
+    """Send a snapshot of the per-run store over ``link`` for the stub to import. Never raises: a store that was not
+    imported stays on this host, at the path in the card's ``loop_host_started`` event."""
+    store = home / "state.db"
+    if not store.exists():
+        return
+    try:
+        from persistence_assembly import AdminUnsupported, open_store_admin
+        admin = open_store_admin(store)
+        with tempfile.TemporaryDirectory(prefix="transcript-", dir=home) as tmp:
+            copy = Path(tmp) / "state.db"           # one file: the live store keeps recent rows in its WAL
+            if isinstance(admin, AdminUnsupported) or not admin.backup_to(copy):
+                raise OSError("no snapshot of the store")
+            packed = base64.b64encode(gzip.compress(copy.read_bytes())).decode()
+        why = "" if link.request("transcript", store=packed) else "the stub refused it"
+    except Exception as exc:
+        why = f"{type(exc).__name__}: {exc}"
+    if why:
+        print(f"loop host: transcript not sent home ({why}); it stays at {store}", file=sys.stderr, flush=True)
 
 
 def make_home(start: dict, runs: Path) -> Path:

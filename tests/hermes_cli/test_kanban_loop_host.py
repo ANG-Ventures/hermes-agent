@@ -257,6 +257,111 @@ def test_a_closed_connection_ends_the_loops_group_and_board_calls_are_not_retrie
     assert "Not retried" in json.loads(out.read_text(encoding="utf-8"))["after"]
 
 
+# -- group 1b: the transcript comes home at exit ----------------------------------------------------------------------
+
+def _run_store(home_dir, big=""):
+    """A per-run store as a loop leaves it: one session continued by another after a compression."""
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    home_dir.mkdir(parents=True, exist_ok=True)
+    with open_persistence(profile_scope(home=home_dir)) as store:
+        store.sessions.create(NewSession(session_id="run-a", source="kanban"))
+        store.messages.append("run-a", NewMessage.from_live({"role": "user", "content": "work the card" + big}))
+        store.sessions.end("run-a", "compression")
+        store.sessions.create(NewSession(session_id="run-b", source="kanban", parent_session_id="run-a"))
+        store.messages.append("run-b", NewMessage.from_live({"role": "assistant", "content": "done here"}))
+        store.sessions.end("run-b", "cli_close")
+    return home_dir / "state.db"
+
+
+def _profile_rows(sql="SELECT s.id, s.parent_session_id, s.profile_name, s.source, s.end_reason, m.role, "
+                      "length(m.content) FROM sessions s LEFT JOIN messages m ON m.session_id = s.id ORDER BY m.id"):
+    import sqlite3
+    with contextlib.closing(sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "state.db")) as conn:
+        return conn.execute(sql).fetchall()
+
+
+def _packed(data):
+    import base64
+    import gzip
+    return {"op": "transcript", "store": base64.b64encode(gzip.compress(data)).decode()}
+
+
+def test_the_transcript_is_imported_once_over_the_one_connection(card, tmp_path, capsys):
+    big = "x" * (6 << 20)                               # over the 5 MiB a session file import takes
+    run_home = tmp_path / "run"
+    _run_store(run_home, big)
+    script = f"""
+        r.forward_board(link)
+        link.request("hello", home={str(run_home)!r}, transcript={str(run_home / "state.db")!r})
+        from hermes_cli import kanban_worker_exit
+        kanban_worker_exit.write_exit_status(0, model_turn_completed=True)
+        from pathlib import Path
+        r.send_transcript_home(link, Path({str(run_home)!r}))       # after the receipt, as main() does
+        seen["left"] = sorted(p.name for p in Path({str(run_home)!r}).iterdir() if "transcript" in p.name)
+        save()
+    """
+    want = [("run-a", None, "alpha", "kanban", "compression", "user", len("work the card" + big)),
+            ("run-b", "run-a", "alpha", "kanban", "cli_close", "assistant", len("done here"))]
+    code, seen = _serve(tmp_path, script)
+    assert (code, seen["left"]) == (0, [])
+    assert _profile_rows() == want
+    assert "transcript: 2 of 2 sessions imported" in capsys.readouterr().out
+    from persistence_assembly import open_persistence, profile_scope
+    with open_persistence(profile_scope()) as store:    # listed, readable and searchable, as a Studio run is
+        assert [str(e.session.session_id) for e in store.sessions.search_sessions(sources=["kanban"])] == ["run-b", "run-a"]
+        assert [h.session_id for h in store.search.search_messages("done here")] == ["run-b"]
+    assert _serve(tmp_path, script)[0] == 0             # the same store again adds nothing
+    assert _profile_rows() == want
+    assert "transcript: 0 of 2 sessions imported" in capsys.readouterr().out
+
+
+def test_a_truncated_or_unreadable_store_is_refused_whole(card, tmp_path, capsys):
+    import sqlite3
+    stub = stub_mod.Stub(COMMIT)
+    before = _run_store(tmp_path / "before").read_bytes()
+    stub.on_transcript(_packed(before))
+    rows = _profile_rows()
+    assert len(rows) == 2
+    capsys.readouterr()
+    other = _run_store(tmp_path / "other")
+    with contextlib.closing(sqlite3.connect(other)) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("UPDATE sessions SET id = 'other-' || id")
+        conn.execute("UPDATE messages SET session_id = 'other-' || session_id")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    whole = other.read_bytes()
+    no_tables = tmp_path / "empty.db"
+    with contextlib.closing(sqlite3.connect(no_tables)) as conn:
+        conn.execute("CREATE TABLE t (x)")
+        conn.commit()
+    cut = _packed(whole)
+    cut["store"] = cut["store"][:len(cut["store"]) // 8 * 4]
+    for bad in (_packed(whole[:len(whole) // 2]), _packed(whole[:-4096]), _packed(b""), _packed(b"no database" * 99),
+                _packed(no_tables.read_bytes()), cut, {"op": "transcript", "store": "%"}, {"op": "transcript"}):
+        stub.answer(bad)                                # never raises: the run's own exit stands
+        assert "transcript refused" in capsys.readouterr().out
+        assert _profile_rows() == rows
+    stub.on_transcript(_packed(whole))                  # the control: the same store, whole
+    assert len(_profile_rows()) == 4
+
+
+def test_a_transcript_that_cannot_be_sent_stays_and_does_not_change_the_exit(tmp_path, capsys):
+    from hermes_cli import kanban_loop_remote as remote
+
+    class Gone:
+        def request(self, op, **fields):
+            raise remote.LinkClosed(op)
+
+    remote.send_transcript_home(Gone(), tmp_path / "none")          # a run that ended before it had a store
+    assert capsys.readouterr().err == ""
+    store = _run_store(tmp_path / "run")
+    remote.send_transcript_home(Gone(), store.parent)
+    assert store.exists() and f"stays at {store}" in capsys.readouterr().err
+
+
 # -- group 2: what is sent ------------------------------------------------------------------------------------------
 
 def test_derived_config_has_no_cron_gateway_or_platform_block_and_no_mac_path():
@@ -345,6 +450,65 @@ def test_a_link_out_of_the_sent_files_is_skipped_and_named(card, home, tmp_path,
     for name in ("SOUL.md", ".no-bundled-skills", "plugins/whole-home", *(
             f"plugins/model-providers/{n}" for n in ("a.json", "b", "c.json", "auth.json"))):
         assert f"not sent: {name} " in log
+
+
+def _sent(profile):
+    import io
+    import tarfile
+    with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
+
+
+def test_a_dangling_link_is_skipped_and_named(card, home, tmp_path, capsys):
+    profile = home / "profiles" / "alpha"
+    lane = profile / "plugins" / "model-providers"
+    lane.mkdir(parents=True)
+    (lane / "lane.py").write_text("LANE", encoding="utf-8")
+    (lane / "gone.py").symlink_to("no-such-file.py")
+    (lane / "gone-outside").symlink_to(tmp_path / "no-such-dir")
+    (profile / "auth.json").write_text("TOKEN", encoding="utf-8")
+    (profile / "SOUL.md").unlink(missing_ok=True)
+    (profile / "SOUL.md").symlink_to("../absent/SOUL.md")
+    assert set(_sent(profile)) == {"config.yaml", "plugins/model-providers/lane.py"}
+    log = capsys.readouterr().out
+    for name in ("SOUL.md", "plugins/model-providers/gone.py", "plugins/model-providers/gone-outside"):
+        assert f"not sent: {name} " in log
+
+
+def test_a_soul_linked_to_another_profiles_soul_is_sent_and_auth_through_it_is_not(card, home, tmp_path, capsys):
+    profile, other = home / "profiles" / "alpha", home / "profiles" / "beta"
+    other.mkdir()
+    soul, theirs, auth = profile / "SOUL.md", other / "SOUL.md", other / "auth.json"
+    theirs.write_text("BETA SOUL", encoding="utf-8")
+    auth.write_text("TOKEN", encoding="utf-8")
+    soul.unlink(missing_ok=True)
+    soul.symlink_to("../beta/SOUL.md")
+    assert _sent(profile)["SOUL.md"] == b"BETA SOUL"
+    capsys.readouterr()
+
+    def refused():
+        assert "SOUL.md" not in _sent(profile)
+        assert "not sent: SOUL.md " in capsys.readouterr().out
+
+    theirs.unlink()
+    theirs.symlink_to("auth.json")                      # a soul that is a link to a credential
+    refused()
+    theirs.unlink()
+    os.link(auth, theirs)                               # the same file under the allowed name
+    refused()
+    theirs.unlink()
+    os.link(auth, home / "auth.json")
+    (home / "profiles" / "gamma").mkdir()
+    os.link(auth, home / "profiles" / "gamma" / "SOUL.md")
+    auth.unlink()                                       # only the root's auth.json is this file now
+    soul.unlink()
+    soul.symlink_to("../gamma/SOUL.md")
+    refused()
+    outside = tmp_path / "SOUL.md"
+    outside.write_text("ELSEWHERE", encoding="utf-8")
+    soul.unlink()
+    soul.symlink_to(outside)                            # a SOUL.md, but not a profile's
+    refused()
 
 
 def test_one_connection_names_the_commit(monkeypatch, tmp_path):
