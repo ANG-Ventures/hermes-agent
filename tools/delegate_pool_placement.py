@@ -725,11 +725,14 @@ def bound(lease: Optional[PoolLease]) -> Iterator[None]:
         yield
         return
     from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from hermes_scope import current_scope
     scope = _scope_with(lease.values)
     if scope is None:
         yield
         return
-    scope_token = set_terminal_scope(scope)
+    # The overlay is built on the bound profile's own policy, so that profile owns it.
+    owner = current_scope()
+    scope_token = set_terminal_scope(scope, profile_home=owner.home() if owner is not None else None)
     key_token = _env_key_var.set(lease.env_key)
     try:
         yield
