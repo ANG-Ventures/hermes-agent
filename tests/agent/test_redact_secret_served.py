@@ -12,6 +12,7 @@ import time
 import pytest
 
 from agent.redact import redact_sensitive_text, redact_terminal_output
+from agent.redact_vault_values import redact_registered_vault_values
 
 SID = "20261209_150000_abcdef"
 CODES = ["k7Qp2xRa", "m3Vt9LzB", "p8Wn4HcD", "r2Ys6JfE", "t5Xu1KgF", "w9Zb3MhG"]
@@ -82,11 +83,11 @@ def test_printable_class_not_registered(fleet):
 def test_short_value_not_registered(fleet):
     _record(fleet, "pin.json", "48213")
     _serve(fleet, "pin.json", cls="pin")
-    _record(fleet, "ans.json", "abc 12345 qwertyu")  # tokens under 6 chars are never registered alone
+    _record(fleet, "ans.json", "abc 12345 qw3rtyu9")  # tokens under 8 chars are never registered alone
     _serve(fleet, "ans.json")
-    out = redact_sensitive_text("pin 48213 abc then 12345 then qwertyu")
+    out = redact_sensitive_text("pin 48213 abc then 12345 then qw3rtyu9")
     assert out.startswith("pin 48213 abc then 12345 then ")
-    assert "qwertyu" not in out
+    assert "qw3rtyu9" not in out
 
 
 def test_page_secret_prose_tokens_not_masked(fleet):
@@ -102,21 +103,21 @@ def test_page_secret_prose_tokens_not_masked(fleet):
 
 def test_page_secret_digit_value_still_tokenized(fleet):
     # Backup codes and other digit-bearing page secrets keep per-token masking.
-    _record(fleet, "code.json", "AB12CD EF34GH")
+    _record(fleet, "code.json", "AB12CD78 EF34GH56")
     _serve(fleet, "code.json", cls="page-secret")
-    out = redact_sensitive_text("code AB12CD here")
-    assert "AB12CD" not in out
+    out = redact_sensitive_text("code AB12CD78 here")
+    assert "AB12CD78" not in out
 
 
-def test_letter_only_recovery_codes_still_tokenized(fleet):
-    # Prism d183e8180b3c: the digit gate is scoped to page-secret only. A recovery block of
-    # letter-only codes (class "recovery", not page-secret) must still mask code by code.
-    _record(fleet, "rec.json", "abcdefgh ijklmnop")
+def test_letter_only_recovery_codes_of_16_chars_still_tokenized(fleet):
+    # Prism d183e8180b3c: the digit gate is scoped to page-secret only. A recovery block of letter-only
+    # codes (class "recovery") still masks code by code, from 16 letters on (t_93a33a06: under 16 is a word).
+    _record(fleet, "rec.json", "abcdefghabcdefgh ijklmnopijklmnop")
     _serve(fleet, "rec.json", cls="recovery")
-    out = redact_sensitive_text("code abcdefgh here")
-    assert "abcdefgh" not in out
-    out2 = redact_sensitive_text("code ijklmnop here")
-    assert "ijklmnop" not in out2
+    out = redact_sensitive_text("code abcdefghabcdefgh here")
+    assert "abcdefghabcdefgh" not in out
+    out2 = redact_sensitive_text("code ijklmnopijklmnop here")
+    assert "ijklmnopijklmnop" not in out2
 
 
 def test_list_gains_a_line_mid_session(fleet):
@@ -174,10 +175,10 @@ def test_logs_never_carry_a_value(fleet, caplog):
 def test_session_key_named_list(fleet, monkeypatch):
     # op-cached-read prefers HERMES_SESSION_KEY and replaces non [\w.-] chars with "_".
     monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:discord:123")
-    _record(fleet, "k.json", "KeyNamedSecret")
+    _record(fleet, "k.json", "KeyNamedSecret-1")
     p = fleet / "state" / "secret-served" / "agent_main_discord_123.jsonl"
     p.write_text(json.dumps({"cache_file": "k.json", "class": "recovery", "ts": 1}) + "\n")
-    assert "KeyNamedSecret" not in redact_sensitive_text("v KeyNamedSecret")
+    assert "KeyNamedSecret-1" not in redact_sensitive_text("v KeyNamedSecret-1")
 
 
 def test_refreshed_record_keeps_earlier_value_masked(fleet):
@@ -379,10 +380,10 @@ def test_notes_tokens_never_masked_on_any_path_but_the_whole_note_is(fleet):
 def test_notes_codes_stay_masked_on_their_own(fleet):
     """Prism 97f116dfe0c6: a note can hold backup codes. A code-shaped token stays a mask form on its own;
     the note's words, model numbers, dates and addresses do not (t_0c30bfb4)."""
-    _record(fleet, "codes.json", "Backup codes: k7Qp2xRa m3Vt9LzB 48213907 a1b2c-3d4e5\n"
+    _record(fleet, "codes.json", "Backup codes: k7Qp2xRa m3Vt9LzB 482139075 a1b2c-3d4e5\n"
                                   "Hub BT-B10 set 2026-12-10 at 192.168.1.25, ok")
     _serve(fleet, "codes.json", cls="notes")
-    for code in ("k7Qp2xRa", "m3Vt9LzB", "48213907", "a1b2c-3d4e5"):
+    for code in ("k7Qp2xRa", "m3Vt9LzB", "482139075", "a1b2c-3d4e5"):
         assert code not in redact_sensitive_text(f"use {code} now")  # outbound reply / general exact pass
         assert code not in redact_terminal_output(f"code: {code}\n", "cat x")  # model-facing tool result
     plain = "Backup the hub BT-B10 on 2026-12-10 at 192.168.1.25, then the codes."
@@ -461,8 +462,8 @@ def test_free_text_of_a_non_token_class_never_masks_its_words(fleet, cls):
 @pytest.mark.parametrize("cls", ["unknown", "card", "a-class-this-build-never-heard-of"])
 def test_one_token_value_of_a_non_token_class_is_still_masked_whole(fleet, cls):
     """A field nobody classed usually holds one token (an app key, an account number): it is its own whole
-    value and stays masked, a word-shaped one included."""
-    for name, value in (("key.json", "sk-live-zzTOKENzz-0123456789"), ("word.json", "hunterhunter")):
+    value and stays masked."""
+    for name, value in (("key.json", "sk-live-zzTOKENzz-0123456789"), ("mixed.json", "hunter2hunter")):
         _record(fleet, name, value)
         _serve(fleet, name, cls=cls)
         assert value not in redact_sensitive_text(f"it is {value} here")
@@ -474,10 +475,10 @@ def test_one_token_value_of_a_non_token_class_is_still_masked_whole(fleet, cls):
 def test_token_classes_still_mask_token_by_token(fleet, cls):
     """The vault's token classes keep the per-token forms: every token of such a value is the secret
     (a letter-only code block, a passphrase), so the free-text rule must not reach them."""
-    _record(fleet, "tok.json", "abcdefgh ijklmnop")
+    _record(fleet, "tok.json", "abcdefghabcdefgh ijklmnopijklmnop")
     _serve(fleet, "tok.json", cls=cls)
-    assert "abcdefgh" not in redact_sensitive_text("code abcdefgh here")
-    assert "ijklmnop" not in redact_terminal_output("code ijklmnop here\n", "cat x")
+    assert "abcdefghabcdefgh" not in redact_sensitive_text("code abcdefghabcdefgh here")
+    assert "ijklmnopijklmnop" not in redact_terminal_output("code ijklmnopijklmnop here\n", "cat x")
 
 
 @pytest.mark.parametrize("cls", ["unknown", "notes"])
@@ -517,3 +518,78 @@ def test_free_text_fixed_width_hex_recovery_code_is_masked(fleet, cls):
     ("WF-7820", False), ("2026-12-10", False), ("deadbeef1234", False), ("ace-ai", False)])
 def test_code_token_hex_group_shape_is_narrow(tok, code):
     assert _ss()._code_token(tok) is code
+
+
+# ── t_93a33a06: the shape floor. Ordinary text is never a mask form, whatever class it was served under ──
+
+_FLOOR_CLASSES = ["password", "page-secret", "unknown"]
+_ORDINARY = [
+    ("word", "tulip"), ("word", "Hunterhunter"), ("word", "ABCDEFGHIJKLMNO"),
+    ("number", "482139"), ("number", "20261209"),
+    ("money", "$1,234.56"), ("money", "1234567.89"), ("money", "12,500 USD"),
+    ("date", "2026-12-10"), ("date", "12/10/2026"), ("date", "09/2031"), ("date", "December 2026"),
+    ("percent", "12.34567%"),
+    ("phone", "(805) 555-0142"), ("phone", "+1 805-555-0142"), ("phone", "8055550142"), ("phone", "+18055550142"),
+    ("email", "someone@example.com"),
+    ("url", "https://example.com/account/settings"), ("url", "https://example.com/help/reset-your-password-here"),
+    ("short", "ab12c-7"),
+]
+
+
+def _all_paths(root, text):
+    """``text`` after each pass that masks served values: reply / tool result / stored row / log line."""
+    home = str(root / "profiles" / "worker")
+    return (_ss().redact_served_values(text), redact_registered_vault_values(text),
+            _ss().redact_served_in_stored(text, SID, home), _ss().redact_served_in_log(text, (SID,), home))
+
+
+@pytest.mark.parametrize("cls", _FLOOR_CLASSES)
+@pytest.mark.parametrize("shape, value", _ORDINARY)
+def test_ordinary_value_is_never_masked(fleet, cls, shape, value):
+    _record(fleet, "v.json", value)
+    _serve(fleet, "v.json", cls=cls)
+    text = f"it is {value} here"
+    assert set(_all_paths(fleet, text)) == {text}
+    assert _ss()._ordinary_shape(value) == shape
+
+
+# All made up.
+_SECRETS = ["vQ7-mZp2!xRt9_LkW4sB8", "4242424242424242", "9f8e7d6c5b4a39281706f5e4d3c2b1a0", "JBSWY3DPEHPK3PXPJBSWY3DP",
+            "a7f2-9kd4-x3m8", "123456789", "0123456789",
+            "https://example.com/s/9f8e7d6c5b4a39281706", "https://example.com/reset?code=ab12"]
+
+
+@pytest.mark.parametrize("cls", _FLOOR_CLASSES)
+@pytest.mark.parametrize("value", _SECRETS)
+def test_secret_shaped_value_is_still_masked(fleet, cls, value):
+    """A link that carries a token (a query, or a mixed path segment of 16+) is masked whole."""
+    _record(fleet, "v.json", value)
+    _serve(fleet, "v.json", cls=cls)
+    assert set(_all_paths(fleet, f"it is {value} here")) == {f"it is {_ss().MASK} here"}
+
+
+def test_short_form_masks_only_as_its_own_token(fleet):
+    _record(fleet, "v.json", "k7Qp2xRa")
+    _serve(fleet, "v.json", cls="password")
+    for text in ("id xk7Qp2xRa9", "file /tmp/k7Qp2xRa/log", "job run-k7Qp2xRa-3", "name a_k7Qp2xRa"):
+        assert set(_all_paths(fleet, text)) == {text}
+    for text in ("pw=k7Qp2xRa", '{"pw":"k7Qp2xRa"}', "is k7Qp2xRa.", "u:k7Qp2xRa@host", "a\\nk7Qp2xRa\\n"):
+        assert set(_all_paths(fleet, text)) == {text.replace("k7Qp2xRa", _ss().MASK)}
+
+
+def test_long_form_masks_inside_a_longer_string(fleet):
+    _record(fleet, "v.json", _SECRETS[2])
+    _serve(fleet, "v.json", cls="key")
+    assert _SECRETS[2] not in _ss().redact_served_values(f"pre{_SECRETS[2]}post")
+
+
+def test_floor_counts_and_logs_class_and_shape_only(fleet, caplog):
+    before = _ss().WARNINGS.get("shape_floor", 0)
+    for name, value, cls in (("a.json", "tulip", "password"), ("b.json", "8055550142", "page-secret")):
+        _record(fleet, name, value)
+        _serve(fleet, name, cls=cls)
+    with caplog.at_level(logging.DEBUG, logger="agent.secret_served"):
+        _ss().served_values()
+    assert _ss().WARNINGS["shape_floor"] == before + 2
+    assert "shape_floor skipped page-secret/phone=1, password/word=1" in caplog.text
+    assert "tulip" not in caplog.text and "8055550142" not in caplog.text

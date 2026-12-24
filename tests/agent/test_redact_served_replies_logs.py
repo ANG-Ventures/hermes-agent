@@ -332,11 +332,11 @@ def test_a_masking_fault_never_fails_the_row_write(fleet, db, monkeypatch, caplo
     assert sum("masking an assistant row failed" in r.getMessage() for r in caplog.records) == 1
 
 
-def test_values_under_six_characters_are_not_masked(fleet):
+def test_values_under_eight_characters_are_not_masked(fleet):
     _serve(fleet, "4821")
-    _serve(fleet, "ab12c")
+    _serve(fleet, "ab12c-7")
     secret_served.served_values()
-    text = "Order 4821 shipped; ref ab12c."
+    text = "Order 4821 shipped; ref ab12c-7."
     assert secret_served.redact_served_in_stored(text, SID, str(fleet / "profiles" / "worker")) is text
 
 
