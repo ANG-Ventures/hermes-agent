@@ -1,9 +1,10 @@
-"""Refuse built-in-browser navigation to a site the fleet serves from a signed-in identity browser.
+"""Refuse built-in-browser navigation to a site the fleet route table marks identity-browser-only.
 
 The built-in browser has no account session, and shopping sites block it (eBay: 12 of 12 page loads,
 t_4b0d820b). The route decision belongs to the fleet home's ``scripts/browsers/browser_route.py pick``,
 which this module runs as a subprocess: the home tree is never imported, and an install without that
-script browses as before. Only a printed ``R2 <identity> <class>`` refuses; every lookup failure allows.
+script browses as before. Only ``R2 <identity> <class>`` followed by a ``refuse-builtin`` line refuses (the table
+marks shopping sites); a route without that line, or any lookup failure, allows.
 """
 from __future__ import annotations
 
@@ -19,11 +20,11 @@ from hermes_constants import get_default_hermes_root
 logger = logging.getLogger(__name__)
 
 _PICK_TIMEOUT_S = 5.0  # measured 0.2 s on the Studio; past this the lookup counts as failed
-_IDENTITY_ROUTE = re.compile(r"^R2 (id-[a-z0-9-]+) (read|act)$", re.MULTILINE)
+_REFUSED_ROUTE = re.compile(r"^R2 (id-[a-z0-9-]+) (read|act)\nrefuse-builtin$", re.MULTILINE)
 
 
 def identity_route_error(url: str) -> Optional[str]:
-    """The refusal text when the fleet route table gives ``url``'s site an identity browser, else None."""
+    """The refusal text when the fleet route table marks ``url``'s site refuse-builtin, else None."""
     script = get_default_hermes_root() / "scripts" / "browsers" / "browser_route.py"
     try:
         parts = urlsplit(url)
@@ -37,9 +38,9 @@ def identity_route_error(url: str) -> Optional[str]:
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         logger.warning("browser identity route lookup failed, navigation allowed: %s", type(e).__name__)
         return None
-    route = _IDENTITY_ROUTE.search(r.stdout)
+    route = _REFUSED_ROUTE.search(r.stdout)
     if route is None:
-        if r.returncode:
+        if r.returncode and not r.stdout.startswith("R2 "):
             logger.warning("browser identity route lookup gave no route (rc=%s), navigation allowed", r.returncode)
         return None
     identity, klass = route.groups()

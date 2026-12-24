@@ -759,7 +759,7 @@ def _attach_auto_snapshot(response: Dict[str, Any], nav_session_key: str) -> Non
 
 
 def _identity_route_error(url: str) -> Optional[str]:
-    """Refusal for a site with an identity browser. Never on an attached browser (identity lease,
+    """Refusal for a site marked refuse-builtin (shopping). Never on an attached browser (identity lease,
     ``/browser connect``, ``browser.cdp_url``): that may be the identity browser itself."""
     if _cdp._get_cdp_override_raw() or not _browser_cfg(
             "refuse_identity_sites", True, lambda v: is_truthy_value(v, default=True),

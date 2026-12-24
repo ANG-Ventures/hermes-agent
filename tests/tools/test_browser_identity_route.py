@@ -1,4 +1,4 @@
-"""browser_navigate refuses sites the fleet route table serves from an identity browser (t_6e974382).
+"""browser_navigate refuses sites the fleet route table marks refuse-builtin (t_6e974382).
 
 The route table is a stand-in script in a temp Hermes root, run for real as a subprocess."""
 
@@ -18,11 +18,17 @@ with open(__file__ + ".calls", "a") as f:
 if "broken.example" in site:
     print("browser_route pick: identity inventory unreadable; no route decided", file=sys.stderr)
     sys.exit(2)
+for host, identity in (("github.com", "id-github-kyzcreig"), ("google.com", "id-google-alex"),
+                       ("unflagged.example", "id-ebay-alex")):
+    if host in site:  # an identity browser, no refuse-builtin line (also all an older script prints)
+        print("R2 " + identity + " read")
+        sys.exit(0)
 if "ebay.com" not in site:
     print("R1")
     sys.exit(0)
 print("browser_route pick: also id-ebay-nick (--account to choose)", file=sys.stderr)
 print("R2 id-ebay-alex " + ("act" if "/cart" in site else "read"))
+print("refuse-builtin")
 sys.exit(3 if "notready" in site else 0)
 """
 
@@ -62,12 +68,19 @@ def calls(root):
 
 
 @pytest.mark.parametrize("path, klass", [("/itm/1", "read"), ("/cart", "act"), ("/notready", "read")])
-def test_mapped_site_is_refused_with_the_lease_command(opened, path, klass):
+def test_flagged_site_is_refused_with_the_lease_command(opened, path, klass):
     result = navigate("https://www.ebay.com" + path)
     assert result["success"] is False
     assert f"browserctl with id-ebay-alex --class {klass} -- <cmd>" in result["error"]
     assert "id-ebay-nick" in result["error"]
     assert opened == []
+
+
+@pytest.mark.parametrize("url", ["https://github.com/o/r", "https://www.google.com/", "https://unflagged.example/"])
+def test_mapped_site_without_the_flag_opens(opened, root, url):
+    assert navigate(url)["success"] is True
+    assert opened == [url]
+    assert calls(root) == [url]
 
 
 def test_unmapped_site_opens(opened, root):
