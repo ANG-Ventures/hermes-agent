@@ -239,7 +239,7 @@ def explain_tool_call(tool_name: str, args: Any) -> dict:
     verdict = verb or "allow"
     detail = {
         "allow": "runs without an approvals.tools prompt (other guards still apply)",
-        "ask": "asks a person every time; a session/always answer covers only these exact arguments",
+        "ask": "asks a person every time (runs unasked under approvals.mode: off); a session/always answer covers only these exact arguments",
         "deny": "blocked, even under --yolo or approvals.mode: off",
     }[verdict]
     return {"tool": tool_name, "invocation": invocation, "verdict": verdict,

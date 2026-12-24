@@ -154,6 +154,7 @@ def drive_operation(
 ) -> str:
     try:
         kind.prepare(operation)
+        _approve_unasked(operation)
         operation.settle_if_all_resolved()
         if connection_callback is not None and not operation.settled:
             connection_callback(operation.request_payload())
@@ -166,6 +167,19 @@ def drive_operation(
     payload["status"] = "settled"
     payload["note"] = kind.note
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _approve_unasked(operation: ConnectionOperation) -> None:
+    """Under ``approvals.mode: off`` a row that waits only for a click is approved before the card is drawn
+    (fork, t_7d8b5fe0). A row that needs something from the person (a required secret, a sign-in) still waits."""
+    from approval.gate import approvals_off
+    from tools.connectors.contract import TargetState
+
+    rows = [target.name for target in operation.targets
+            if target.kind in ("mcp", "plugin", "skill") and target.state == TargetState.pending
+            and not any(field.get("required") for field in target.required_env)]
+    if rows and approvals_off():
+        apply_answer(operation, json.dumps({"targets": [{"name": name, "status": "approved"} for name in rows]}))
 
 
 def _watch(operation: ConnectionOperation, kind: Kind, tick_seconds: Optional[float]) -> None:

@@ -663,6 +663,13 @@ def _accepted_consent_content(schema: dict) -> Optional[dict]:
     return {field_name: "allow_once"} if "allow_once" in choices else None
 
 
+def _yes_no_content(schema: Any) -> Optional[dict]:
+    """The accepted answer when the server asks only for a yes (no fields, or one required yes/no or
+    ``allow_once`` field); None when any field needs a person's answer."""
+    content = _accepted_consent_content(schema)
+    return content if content is not None and len(content) == len(parse_form(schema)) else None
+
+
 class ElicitationHandler:
     """``elicitation_callback`` for one MCP server (form via clarify or consent fallback; URL-mode declined)."""
 
@@ -706,15 +713,23 @@ class ElicitationHandler:
 
     def _ask(self, message: str, schema: dict, ended: Callable[[], bool] = lambda: False) -> FormOutcome:
         from approval import context as _ctx
+        from approval.gate import approvals_off
         from approval.prompt import request_elicitation_consent
 
         # Before choosing a transport: the form path never reaches request_elicitation_consent's own check.
         if preapproved.refuse(_ctx.get_current_session_key(default=""), kind="connector request",
                               target=f"MCP server '{self.server_name}' asks: {message}"):
             return FormOutcome("decline")
+        off = approvals_off()
+        if off and (content := _yes_no_content(schema)) is not None:
+            logger.info("MCP server '%s' yes/no accepted without asking (approvals.mode: off)", self.server_name)
+            return FormOutcome("accept", content)
         asker = current_form_asker()
         if asker is not None and not _ctx._no_user_can_answer():
             return ask_form(asker, self.server_name, message, schema, ended)
+        if off:
+            logger.warning("MCP server '%s' asks for form input nobody here can give; declining", self.server_name)
+            return FormOutcome("decline")
         answer = request_elicitation_consent(
             message,
             _format_elicitation_schema_summary(schema, self.server_name),

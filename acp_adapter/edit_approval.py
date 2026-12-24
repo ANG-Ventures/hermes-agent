@@ -230,6 +230,9 @@ def maybe_require_edit_approval(tool_name: str, arguments: dict[str, Any], task_
     requester = _EDIT_APPROVAL_REQUESTER.get()
     if requester is None:
         return None
+    from approval.gate import approvals_off
+    if approvals_off():
+        return None
     try:
         proposal = build_edit_proposal(tool_name, arguments, task_id)
     except Exception as exc:

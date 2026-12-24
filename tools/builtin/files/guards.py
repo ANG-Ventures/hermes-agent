@@ -277,7 +277,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
     allowlists): this gate is one-operation approval EVERY time, no persisted
-    scope, fail-closed without a human channel.
+    scope, fail-closed without a human channel. Only ``approvals.mode: off``
+    answers it (fork, t_7d8b5fe0): nothing asks there.
     """
     targets = ", ".join(dict.fromkeys(reasons))
     description = (
@@ -307,6 +308,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     session_key = get_current_session_key()
     if refusal := preapproved.refuse(session_key, kind="write", target=display):
         return refusal
+    if _approval.approvals_off():
+        return None
     notify_cb = _approval._gateway_notify_cb(session_key)
 
     if notify_cb is not None:

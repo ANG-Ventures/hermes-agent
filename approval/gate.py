@@ -462,6 +462,14 @@ def _bypass_honoured(approval_mode: str) -> bool:
     return _yolo_active() or approval_mode == "off"
 
 
+def approvals_off() -> bool:
+    """The one question every place that would stop for a person's yes asks first: ``approvals.mode: off``
+    means the action runs unasked, on every surface, headless ones included (fork, t_7d8b5fe0; the owner:
+    "I don't want approval prompts at all"). A preapproved-only chat still refuses. It answers prompts only:
+    ``approvals.deny``, the hardline floor and the other refusals never read it."""
+    return approval_context._get_approval_mode() == "off" and not preapproved.is_active(get_current_session_key())
+
+
 def _yolo_active() -> bool:
     """CLI ``--yolo`` (process-scoped, frozen at import) or gateway ``/yolo``
     (session-scoped). Hardline / deny-rule floors run BEFORE this everywhere."""
@@ -1592,15 +1600,16 @@ def _run_approval_gate(
     Unattended deny text is ``ctx.block_message(subject, noun, advice)`` unless the caller passes
     an explicit ``*_deny_message`` (the file-tool write gates word their own). ``pattern_keys``
     (default ``[pattern_key]``) are what a session/always answer persists. ``require_human`` (an
-    explicit ``approvals.tools: ask`` rule): neither yolo / mode=off nor an unattended approve-mode
-    answers it, nor an automated callback marked ``_is_auto_approve``; only a person does, else it blocks.
+    explicit ``approvals.tools: ask`` rule): neither yolo nor an unattended approve-mode answers it, nor an
+    automated callback marked ``_is_auto_approve``; only a person does, else it blocks. ``approvals.mode: off``
+    asks nobody, so there it runs (fork, t_7d8b5fe0); a rule that must hold under off is a ``deny``.
     ``once_only`` skips the session-cache short-circuit and offers neither session nor always.
     """
     # Hardline blocks are the caller's job BEFORE this gate, so yolo here only skips the recoverable approval layer.
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if not require_human and _bypass_honoured(approval_context._get_approval_mode()):
+    if approvals_off() or (not require_human and _bypass_honoured(approval_context._get_approval_mode())):
         return _approved()
     session_key = get_current_session_key()
     # A once-only action is asked every time: no earlier session or always grant on its key covers it.
