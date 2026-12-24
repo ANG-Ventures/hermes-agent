@@ -12,6 +12,27 @@ def droppable_goal_turn(runner: Any, event: Any) -> bool:
     return runner._is_goal_continuation_event(event) and not getattr(event, "_absorbed_person_input", False)
 
 
+def note_absorbed_person_input(existing: Any, event: Any) -> None:
+    """An internal head (or a /goal resume continuation, the loop's text too) that absorbs a person's message
+    now carries it: a person item for the drain's selection, skipped by the overflow eviction (queue_mgmt.is_person_item,
+    t_1eb0a176, R5). An incoming wake that carries one (a boot replay rebuilds the flag) passes it on (read 3 P3-1)."""
+    from hermes_cli.goals import is_goal_synthetic_event
+    goal_turn = is_goal_synthetic_event(existing)
+    if (getattr(existing, "internal", False) or goal_turn) and (
+            not getattr(event, "internal", False) or getattr(event, "_absorbed_person_input", False) is True):
+        if goal_turn and not getattr(existing, "_absorbed_person_input", False):
+            existing._goal_prompt = existing.text
+        existing._absorbed_person_input = True
+
+
+def without_goal_turns(runner: Any, events: list[Any]) -> list[Any]:
+    """The queued ``events`` that outlive the goal, each without the goal's prompt."""
+    kept = [e for e in events if not droppable_goal_turn(runner, e)]
+    for event in kept:
+        shed_goal_prompt(event)
+    return kept
+
+
 def shed_goal_prompt(event: Any) -> None:
     """Cut the ended goal's prompt from a turn kept for the person's message merged into it."""
     prompt = getattr(event, "_goal_prompt", None)

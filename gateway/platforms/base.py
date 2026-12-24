@@ -2052,24 +2052,12 @@ class EphemeralReply(str):
         return str.__str__(self)
 
 
-def _note_absorbed_person_input(existing: MessageEvent, event: MessageEvent) -> None:
-    """An internal head (or a /goal resume continuation, the loop's text too) that absorbs a person's message
-    now carries it: a person item for the drain's selection, skipped by the overflow eviction (queue_mgmt.is_person_item,
-    t_1eb0a176, R5). An incoming wake that carries one (a boot replay rebuilds the flag) passes it on (read 3 P3-1)."""
-    from hermes_cli.goals import is_goal_synthetic_event
-    goal_turn = is_goal_synthetic_event(existing)
-    if (getattr(existing, "internal", False) or goal_turn) and (
-            not getattr(event, "internal", False) or getattr(event, "_absorbed_person_input", False) is True):
-        if goal_turn and not getattr(existing, "_absorbed_person_input", False):
-            existing._goal_prompt = existing.text
-        existing._absorbed_person_input = True
-
-
 def merge_pending_message_event(pending_messages: dict[str, MessageEvent], session_key: str,
                                 event: MessageEvent, *, merge_text: bool = False) -> None:
     """Store or merge a pending event: photo bursts/albums merge into the queued event so the next
     turn sees the whole burst; with ``merge_text`` rapid TEXT follow-ups append instead of
     replace."""
+    from gateway.goal_chain import note_absorbed_person_input
     existing = pending_messages.get(session_key)
     if existing:
         existing_type = getattr(existing, "message_type", None)
@@ -2086,7 +2074,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
             inbound_record.mark_merged(existing, event)   # t_118d31b1 / Prism 7fb14e749eb2
-            _note_absorbed_person_input(existing, event)
+            note_absorbed_person_input(existing, event)
             existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if both_photo or incoming_has_media:
                 existing.extend_media(event)
@@ -2104,7 +2092,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
             inbound_record.mark_merged(existing, event)
-            _note_absorbed_person_input(existing, event)
+            note_absorbed_person_input(existing, event)
             existing._leftover_steer = False   # merged: no longer the steer alone, so it is prepared
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
