@@ -1535,6 +1535,15 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
     return grant(choice)
 
 
+def _unattended_platform_without_approver() -> bool:
+    """True on a webhook, msgraph_webhook or api_server session where nobody can answer a prompt, even
+    when the TurnRunner registered a notifier for the turn (see :func:`_presence`)."""
+    return _is_unattended_platform_approval_context() and (
+        _gateway_notify_cb(get_current_session_key()) is None
+        or _get_session_platform() in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS
+        or approval_context.is_api_turn_without_approver())
+
+
 def _presence(approval_callback=None) -> tuple:
     """``(approval_callback, is_cli, is_gateway, is_ask)`` for the current context.
 
@@ -1555,10 +1564,7 @@ def _presence(approval_callback=None) -> tuple:
     is_ask = env_var_enabled("HERMES_EXEC_ASK")
     if _is_single_query_approval_context() or _is_cron_approval_context() or _is_unattended_turn_approval_context():
         is_cli = is_gateway = is_ask = False
-    elif is_ask and _is_unattended_platform_approval_context() \
-            and (_gateway_notify_cb(get_current_session_key()) is None
-                 or _get_session_platform() in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS
-                 or approval_context.is_api_turn_without_approver()):
+    elif is_ask and _unattended_platform_without_approver():
         # start_gateway() sets HERMES_EXEC_ASK process-wide, so an api_server/webhook turn
         # inside that gateway still reads as "ask" here even though _is_gateway_approval_context()
         # already excluded the platform. /v1/runs and streaming chat register their notify
