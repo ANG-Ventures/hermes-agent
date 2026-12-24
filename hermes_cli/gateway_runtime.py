@@ -442,6 +442,9 @@ def _fenced_verdict(home: Path, timeout: float) -> GatewayDiscovery:
     return GatewayDiscovery("draining", reason_code="update_paused")
 
 
+#: Ensure's answer for an owner it may not stop: a gateway stops only through the lifecycle commands (t_2f060952).
+_LEFT_RUNNING_DETAIL = ("a gateway from another Hermes version owns this profile and was left running; "
+                        "to move it to this version run: hermes gateway restart")
 _REPLACE_FAILED_DETAIL = "an older Hermes gateway still owns this profile after a stop; run: hermes gateway stop"
 # ``draining`` reasons after which the owner is going away by itself: its own idle exit, or the
 # older-Hermes owner this call just stopped. Ensure waits it out and starts the current owner.
@@ -457,16 +460,19 @@ def run_elsewhere_verdict(home: str | Path) -> GatewayDiscovery | None:
 
 
 def _observe_replacing_stale(home: Path, deadline: float, replaced: set[Path] | None) -> GatewayDiscovery:
-    """Discovery, except that a gateway an older Hermes left on this home is stopped once (like
-    ``hermes gateway stop``) and reported as retiring; a refusal keeps ``incompatible`` + its remedy.
+    """Discovery. A gateway an older Hermes left on this home is reported ``incompatible`` with its remedy
+    and keeps running; only with a *replaced* set (``replace_existing=True``) is it stopped once (like
+    ``hermes gateway stop``) and reported as retiring.
     A profile a plugin runs elsewhere is refused before discovery, so ``ensure`` neither starts it
     nor attaches to a host gateway that has not dropped it yet."""
     from hermes_cli.gateway_runtime_service import remaining
     if (refused := run_elsewhere_verdict(home)) is not None:
         return refused
     observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
-    if replaced is None or observed.state != "incompatible" or observed.reason_code != "runtime_protocol":
+    if observed.state != "incompatible" or observed.reason_code != "runtime_protocol":
         return observed
+    if replaced is None:
+        return GatewayDiscovery("incompatible", reason_code="runtime_protocol", detail=_LEFT_RUNNING_DETAIL)
     if home in replaced:
         return GatewayDiscovery("incompatible", reason_code="runtime_protocol", detail=_REPLACE_FAILED_DETAIL)
     from hermes_cli import gateway_runtime_replace as replace
@@ -515,10 +521,12 @@ def _spawn_mode(sessions_only: bool) -> dict:
 
 def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = None,
                            idle_exit: bool = False, sessions_only: bool = False,
-                           replace_existing: bool = True) -> GatewayDiscovery:
+                           replace_existing: bool = False) -> GatewayDiscovery:
     """``_ensure_gateway_runtime`` under the request's ``lock_decision`` for *profile_home*: the
-    discoveries it runs for the resolved owner home reuse that decision. Update rollback sets
-    ``replace_existing=False``: it may restore an absent gateway, never stop a new owner."""
+    discoveries it runs for the resolved owner home reuse that decision. Fork rule (t_2f060952):
+    ``replace_existing`` is False for every client. The dashboard, Desktop, the TUI, chat, cron and
+    kanban all ensure, and with True (upstream's default) the first of them on a newer tree SIGTERMed
+    the running gateway. A gateway is stopped only by ``hermes gateway stop|restart|run|start``."""
     with lock_decision(profile_home) as repair:
         return _ensure_gateway_runtime(profile_home, timeout=timeout, idle_exit=idle_exit,
                                        sessions_only=sessions_only, repair=repair, replace_existing=replace_existing)
@@ -532,8 +540,10 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     burning CPU (a starved host), never past ``gateway_runtime_progress.MAX_ADAPTIVE_TIMEOUT``. An
     explicit ``timeout`` is a hard deadline (``hermes_cli.gateway_runtime_progress``).
 
-    Never installs anything. The one owner it replaces is a gateway an older Hermes left running on
-    this install's own home (``incompatible``/``runtime_protocol``, the upgrade case): it is stopped
+    Never installs anything, and by default never stops a running owner: one that speaks another
+    protocol is ``incompatible``/``runtime_protocol`` with the remedy in ``detail``. With
+    ``replace_existing`` the one it replaces is a gateway an older Hermes left running on
+    this install's own home (the upgrade case): it is stopped
     the way ``hermes gateway stop`` stops it, once, and the current one started like any absent
     owner. Another install's or a newer Hermes's gateway stays refused, with the reason in ``detail``
     (``hermes_cli.gateway_runtime_replace``). A profile a plugin runs elsewhere is never started or
@@ -546,7 +556,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     (``idle_exit``); this call waits for it to go and starts the replacement transparently.
     ``sessions_only`` (with ``idle_exit``): a daemon this call starts runs no messaging platform and no
     cron ticker (the dashboard's session relay). Any running owner is attached to unchanged, except
-    that a full-gateway caller (``idle_exit`` and ``sessions_only`` both False: Desktop, ``hermes webapp``)
+    that with ``replace_existing`` a full-gateway caller (``idle_exit`` and ``sessions_only`` both False)
     replaces a ready sessions-only owner once, then starts the full gateway like an absent one.
     """
     import time
