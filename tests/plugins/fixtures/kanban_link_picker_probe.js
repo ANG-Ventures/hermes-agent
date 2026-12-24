@@ -70,6 +70,7 @@ async function render(component, props, state, until) {
   for (let i = 0; i < 200; i++) {
     cells = state; at = 0; effects = [];
     tree = component(props);
+    if (tree.type.name === "KanbanPage") tree = tree.type(tree.props);  // the page behind the "Needs you" switch
     effects.forEach((run) => run());
     await new Promise((r) => setTimeout(r, 5));
     if (until && until(tree)) break;
