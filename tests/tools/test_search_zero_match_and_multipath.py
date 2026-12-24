@@ -271,20 +271,21 @@ class TestIgnoredMatchNote:
                 paths, _code = ops._rg_hint_paths(words, limit, timeout=30)
                 assert len(paths) == kept and {str(p) for p in (catch_all / "dark").iterdir()} >= set(paths)
 
-    def test_what_the_backends_shell_prints_first_does_not_join_a_refused_path(self, catch_all, monkeypatch):
+    @pytest.mark.parametrize("prefix", ["echo motd", "set -x"])
+    def test_what_the_backends_shell_prints_does_not_join_a_refused_path(self, catch_all, monkeypatch, prefix):
         from tools.environments.local import LocalEnvironment
         from tools.file_operations import ShellFileOperations
 
         monkeypatch.setenv("HERMES_HOME", str(catch_all / ".hermes"))
         (catch_all / ".hermes" / "vault").mkdir(parents=True)
-        (catch_all / ".hermes" / "vault" / "x.txt").write_text("NOTE_TOKEN = 1\n")
+        (catch_all / ".hermes" / "vault" / "x.py").write_text("NOTE_TOKEN = 1\n")
         inner = LocalEnvironment(str(catch_all))
 
         class Noisy:
             cwd, is_local = str(catch_all), False
 
             def execute(self, command, **kwargs):
-                return inner.execute(f"echo motd; {command}", **kwargs)
+                return inner.execute(f"{prefix}; {command}", **kwargs)
 
         ops = ShellFileOperations(Noisy())
         ops._rg_resolution_cache["rg"] = "rg"
@@ -337,6 +338,19 @@ class TestIgnoredMatchNote:
         r = json.loads(search_tool("NOTE_TOKEN", path=str(tmp_path / root), task_id=f"t-ig-ph-{mode}-{root}"))
         assert r["total_count"] >= 1
         assert ("Incomplete" in r.get("warning", "")) is noted and ".netrc" not in r.get("warning", "")
+
+    @pytest.mark.parametrize("home, root, noted", [("own", "own", False), ("own", "own/repo", True), ("", "own", True)])
+    def test_no_note_at_a_home_the_terminal_session_exported(self, tmp_path, home, root, noted):
+        from tools.environments.local import LocalEnvironment
+        from tools.file_operations import ShellFileOperations
+
+        (tmp_path / "own" / "repo").mkdir(parents=True)
+        for name in ("a.py", ".netrc", "repo/a.py", "repo/.hidden"):
+            (tmp_path / "own" / name).write_text("NOTE_TOKEN = 1\n")
+        env = LocalEnvironment(str(tmp_path))
+        env.execute(f"export HOME='{home and tmp_path / home}'")
+        r = ShellFileOperations(env).search("NOTE_TOKEN", path=str(tmp_path / root), target="content")
+        assert r.total_count >= 1 and ("Incomplete" in (r.warning or "")) is noted
 
     @pytest.mark.parametrize("root, noted", [("home/u", False), ("home", False), ("home/u/repo", True)])
     def test_no_note_at_a_remote_users_home(self, tmp_path, root, noted):

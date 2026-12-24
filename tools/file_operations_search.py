@@ -507,8 +507,9 @@ class SearchMixin:
         else:
             # Portable ``head -z``: swap NUL and newline around it. The first NUL fences off what the
             # backend's shell prints before rg starts, and a transport that drops NULs yields no path.
+            # stderr is dropped for the whole group: a ``set -x`` trace would join the first name.
             swap = "LC_ALL=C tr '\\000\\012' '\\012\\000'"
-            result = self._exec(f"printf '\\000'; {' '.join(words)} 2>/dev/null | {swap} | head -n {limit} | {swap}",
+            result = self._exec(f"{{ printf '\\000'; {' '.join(words)} | {swap} | head -n {limit} | {swap}; }} 2>/dev/null",
                                 timeout=timeout)
             names = (result.stdout or "").split("\0")[1:]
         names = names[:-1]  # what follows the last NUL is no name
@@ -754,12 +755,15 @@ class SearchMixin:
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal
-        command gets now, and every other one a home mode can give it (real or profile home)."""
-        from tools.environments.local import LocalEnvironment, _make_run_env
+        command gets now (a session's own ``export HOME`` included), and every other one a home mode
+        can give it (real or profile home)."""
+        from tools.environments.local import LocalEnvironment
+        from tools.terminal_tool_guards import _effective_local_run_env
 
         if isinstance(self.env, LocalEnvironment):
-            homes = {_make_run_env(self.env.env).get("HOME"), *_guard_homes()} - {None, ""}
-            return any(self._is_broad_local_search_root(path, home) for home in (None, *homes))
+            home = _effective_local_run_env(self.env).get("HOME")  # no str when exported empty
+            homes = {None, home if isinstance(home, str) and home else None, *_guard_homes()}
+            return any(self._is_broad_local_search_root(path, home) for home in homes)
         home = getattr(self, "_remote_home", None)
         if home is None:
             home = self._remote_home = posixpath.normpath(self._expand_path("~"))
