@@ -61,6 +61,36 @@ def test_declared_prs_are_the_route_and_close_set(kanban_home, metadata):
     assert comments == [f"survivor PR open; card closes on merged=true ({REPO}#{OWN})"]
 
 
+def _hand_back(metadata):
+    """A direct request-review hand-back (never through complete_task): the ended run's metadata."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="direct hand-back", assignee="daedalus")
+        kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary=SUMMARY, metadata=metadata, reviewer="human",
+                                 expected_run_id=kb.get_task(conn, tid).current_run_id) is True
+        assert kb.get_task(conn, tid).status == "review"
+        run = kb.latest_run(conn, tid)
+    assert run.outcome == "review_requested"
+    return run.metadata
+
+
+@pytest.mark.parametrize("metadata", [
+    {"pr_url": f"https://github.com/{REPO}/pull/{OWN}"},
+    {"pr_url": [f"https://github.com/{REPO}/pull/{OWN}"]},
+])
+def test_request_review_records_own_prs_like_the_complete_route(kanban_home, metadata):
+    """t_5076c217: the code lane finds a card's PR only by own_prs; a direct hand-back recorded pr_url alone."""
+    handed = _hand_back(dict(metadata))
+    assert handed["own_prs"] == [f"{REPO}#{OWN}"] == _route(dict(metadata))[0]["own_prs"]
+    assert handed["pr_url"] == metadata["pr_url"]
+    assert "auto_routed_open_prs" not in handed
+
+
+def test_request_review_without_a_pr_url_records_no_own_prs(kanban_home):
+    """The PRs the summary names are mentions: they are not declared, so nothing is recorded."""
+    assert _hand_back({"tests_run": 1}) == {"tests_run": 1}
+
+
 def test_no_declared_prs_falls_back_to_the_summary_scan(kanban_home):
     meta, comments = _route({"tests_run": 1})
     assert meta["auto_routed_open_prs"] == [f"{REPO}#{OWN}", f"{REPO}#{MENTIONED}"]
