@@ -113,5 +113,6 @@ def test_switch_off_allows(opened, root):
 def test_attached_browser_is_not_refused(opened, root, monkeypatch):
     """An identity lease or /browser connect may be the identity browser itself."""
     monkeypatch.setattr(browser_tool_cdp, "_get_cdp_override_raw", lambda: "http://127.0.0.1:9333")
+    monkeypatch.setattr(browser_tool, "_is_safe_url", lambda _url: True)  # attached: resolves DNS otherwise
     assert navigate("https://www.ebay.com/itm/1")["success"] is True
     assert calls(root) == []
