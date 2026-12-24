@@ -122,6 +122,7 @@ def test_a_recreated_sandbox_rereads_the_profiles_credentials(wire, profiles):
     with _scope(profiles("B", "VERCEL_TOKEN=vtok-B\n")), pytest.raises(ValueError, match=_REFUSAL):
         env._ensure_sandbox_ready()
     assert len(_creates(wire.requests)) == 2
+    env.cleanup()  # left open, its finalizer sends the stop later, into another test's record
 
 
 @pytest.mark.parametrize("dotenv", [
@@ -173,7 +174,7 @@ def test_backend_selection_agrees_with_the_constructor_for_a_routed_profile(wire
     with _scope(profiles("B", dotenv)):
         assert _check_vercel({"vercel_runtime": "", "container_disk": 51200}) is usable
         if usable:
-            vercel_sandbox.VercelSandboxEnvironment(persistent_filesystem=False)
+            vercel_sandbox.VercelSandboxEnvironment(persistent_filesystem=False).cleanup()
         else:
             with pytest.raises(ValueError, match=_REFUSAL):
                 vercel_sandbox.VercelSandboxEnvironment(persistent_filesystem=False)
