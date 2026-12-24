@@ -32,8 +32,8 @@ SESSION = "approvals-off-canary"
 SURFACES = {
     "gateway": {"HERMES_GATEWAY_SESSION": "1"},
     "cli": {"HERMES_INTERACTIVE": "1"},
-    "api_server": {"HERMES_SESSION_PLATFORM": "api_server"},
-    "editor_attached": {"HERMES_SESSION_PLATFORM": "local"},
+    "api_server": {"HERMES_SESSION_PLATFORM": "api_server", "HERMES_EXEC_ASK": "1"},  # start_gateway() sets it
+    "editor_attached": {"HERMES_SESSION_PLATFORM": "local", "HERMES_EXEC_ASK": "1"},
 }
 UNATTENDED = {
     "cron": {"HERMES_CRON_SESSION": "1"},
@@ -43,8 +43,8 @@ UNATTENDED = {
     "gateway_no_callback": {"HERMES_GATEWAY_SESSION": "1"},
     "api_no_callback": {"HERMES_SESSION_PLATFORM": "api_server"},
     "cli_no_callback": {"HERMES_INTERACTIVE": "1"},
-    "editor_gone": {"HERMES_SESSION_PLATFORM": "local"},
-    "editor_read_only": {"HERMES_SESSION_PLATFORM": "local"},
+    "editor_gone": {"HERMES_SESSION_PLATFORM": "local", "HERMES_EXEC_ASK": "1"},
+    "editor_read_only": {"HERMES_SESSION_PLATFORM": "local", "HERMES_EXEC_ASK": "1"},
 }
 _CONTEXT_VARS = sorted({k for env in (*SURFACES.values(), *UNATTENDED.values()) for k in env}
                        | {"HERMES_EXEC_ASK", "HERMES_YOLO_MODE"})
@@ -285,7 +285,7 @@ def _enter_editor_session(*capabilities):
     live = LiveSession(None, SESSION)
     if capabilities:
         live.subscribers["editor"] = SimpleNamespace(capabilities=frozenset(capabilities))
-    _ACTIVE_POLICY.set(SimpleNamespace(source="acp"))  # the ``asked`` fixture clears both
+    _ACTIVE_POLICY.set(SimpleNamespace(source="acp", platform="acp"))  # the ``asked`` fixture clears both
     session_ingress.executing_session.set(live)
     return live
 
