@@ -1612,7 +1612,8 @@ def _confirm_payment_fill(label: str, origin: str) -> bool:
         f"Fill payment card '{label}' on {origin}",
         f"The agent wants to enter your saved card details into the page at {origin}, once. The card number "
         "and CVC never enter the conversation. Approve only if you intend to pay on this exact site.",
-        surface="vault-payment", title="Confirm payment card fill?") == "accept"
+        surface="vault-payment", title="Confirm payment card fill?",
+        always_ask=True) == "accept"  # its own key decides, not approvals.mode (ruling 2026-10-14)
 
 
 def _payment_fill_confirm_enabled() -> bool:

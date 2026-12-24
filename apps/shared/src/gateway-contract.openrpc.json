@@ -9720,14 +9720,6 @@
           },
           "source": {
             "default": "cli",
-            "enum": [
-              "cli",
-              "tui",
-              "gui",
-              "acp",
-              "tool",
-              "oneshot"
-            ],
             "title": "Source",
             "type": "string"
           },
@@ -10027,6 +10019,18 @@
             ],
             "default": null,
             "title": "Cols"
+          },
+          "cache_scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cache Scope"
           }
         },
         "title": "CanonicalCreateParams",
@@ -10325,8 +10329,16 @@
             "type": "string"
           },
           "execution_generation": {
-            "title": "Execution Generation",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Execution Generation"
           },
           "hold_queue": {
             "anyOf": [
@@ -10342,8 +10354,7 @@
           }
         },
         "required": [
-          "session_id",
-          "execution_generation"
+          "session_id"
         ],
         "title": "CanonicalInterruptParams",
         "type": "object"
@@ -10900,6 +10911,29 @@
             ],
             "default": null,
             "title": "Restored"
+          },
+          "runs_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Runs On"
+          },
+          "boundary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalBoundary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "why": {
             "anyOf": [
@@ -13060,6 +13094,30 @@
             ],
             "default": null,
             "title": "Config Warning"
+          },
+          "turn_system_context": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn System Context"
+          },
+          "declared_cache_scope": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Declared Cache Scope"
           }
         },
         "required": [
@@ -13331,6 +13389,30 @@
             "default": false,
             "title": "Observe Computer",
             "type": "boolean"
+          },
+          "system_context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "System Context"
+          },
+          "room": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Room"
           }
         },
         "required": [

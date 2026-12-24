@@ -1235,6 +1235,7 @@ platform:
       negate: "否"
       other: "✏️ 其他（输入回答）"
       clarify_already_answered: "这个提示已经回答过了~"
+      clarify_not_delivered: "你的回答没有送达。请稍后再点一次。"
       answered_by: "{user} 已回答：{choice}"
       awaiting_typed: "等待 {user} 输入回答…"
     picker:

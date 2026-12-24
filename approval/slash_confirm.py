@@ -158,9 +158,13 @@ def typed_choice(raw: Any, allowed: Optional[Sequence[str]] = None) -> Optional[
 
 
 def gate_on(config: Any, key: str) -> bool:
-    """``approvals.<key>`` of an already-loaded *config* (default on); an unreadable one keeps the prompt."""
+    """``approvals.<key>`` of an already-loaded *config* (default on); an unreadable one keeps the prompt.
+    ``approvals.mode: off`` turns every such prompt off (fork, t_7d8b5fe0)."""
+    from approval.context import _normalize_approval_mode
     approvals = config.get("approvals") if isinstance(config, dict) else None
-    return bool(approvals.get(key, True)) if isinstance(approvals, dict) else True
+    if not isinstance(approvals, dict):
+        return True
+    return _normalize_approval_mode(approvals.get("mode")) != "off" and bool(approvals.get(key, True))
 
 
 def persist_opt_out(key: str) -> bool:

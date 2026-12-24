@@ -33,12 +33,12 @@ class DiscordAuthorizationMixin:
                 return False
             dm_guild = self._client.get_guild(dm_guild_id)
             return dm_guild is not None and self._guild_member_has_role(dm_guild, user_id, allowed_roles)
-        # Guild path: scoped to THIS guild. 1) Prefer the passed Member (correct guild by construction).
+        # Guild path: scoped to THIS guild. 1) A Member passed from this guild decides alone: its roles
+        # come with the interaction/message, while the cached Member can still hold a revoked one.
         direct_roles = getattr(author, "roles", None) if author is not None else None
         author_guild = getattr(author, "guild", None)
-        if direct_roles and (author_guild is None or author_guild.id == guild.id):
-            if any(getattr(r, "id", None) in allowed_roles for r in direct_roles):
-                return True
+        if direct_roles is not None and (author_guild is None or author_guild.id == guild.id):
+            return any(getattr(r, "id", None) in allowed_roles for r in direct_roles)
         # 2) Fallback: resolve Member in this guild only — NEVER scan other mutual guilds.
         return self._guild_member_has_role(guild, user_id, allowed_roles)
 

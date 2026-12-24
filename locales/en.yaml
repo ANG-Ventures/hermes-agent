@@ -1282,6 +1282,7 @@ platform:
       negate: "No"
       other: "✏️ Other (type answer)"
       clarify_already_answered: "This prompt has already been answered~"
+      clarify_not_delivered: "Your answer was not delivered. Tap again in a moment."
       answered_by: "Answered by {user}: {choice}"
       awaiting_typed: "Awaiting typed response from {user}…"
     # Model / choice pickers (select placeholders ≤ 150, option label/description ≤ 100).

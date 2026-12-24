@@ -1,5 +1,8 @@
 """Tests for blocked-command recovery guidance (parser-limit + backgrounding)."""
 
+import os
+
+import pytest
 
 from approval.gate import _hardline_block_result
 from approval.detection.patterns import _PARSER_LIMIT_DESCRIPTION
@@ -27,6 +30,23 @@ class TestParserLimitRecovery:
         # `bash <saved>` would run a script the guard never read: the hint must not offer it.
         assert f"bash {saved}" not in r["message"] and f"bash {saved}" not in body
         assert "Do not run the payload from a file" in r["message"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_saved_payload_is_owner_only(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        script_dir = tmp_path / ".hermes" / "cache" / "blocked-scripts"
+        script_dir.mkdir(parents=True)
+        script_dir.chmod(0o755)  # as an earlier version left it
+        old_umask = os.umask(0o022)
+        try:
+            r = _hardline_block_result(_PARSER_LIMIT_DESCRIPTION, "printf TOKEN_TEST_VALUE")
+        finally:
+            os.umask(old_umask)
+        assert r["approved"] is False
+        [saved] = script_dir.glob("blocked-*.sh")
+        assert "TOKEN_TEST_VALUE" in saved.read_text()
+        assert saved.stat().st_mode & 0o777 == 0o600
+        assert script_dir.stat().st_mode & 0o777 == 0o700
 
     def test_save_failure_still_gives_the_recovery_steps(self, monkeypatch):
         monkeypatch.setattr(approval_floors, "_save_blocked_payload", lambda c: None)

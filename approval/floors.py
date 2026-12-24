@@ -17,6 +17,7 @@ from approval import context as _ctx
 from approval.detection import parser_budget as _parser_budget
 from approval.detection.ansi_c import expand_ansi_c_quotes
 from utils import unlink_files_older_than
+from utils.spill_safety import ensure_spill_dir, write_text_exclusive
 from approval.detection.deny_projection import _deny_projection_variants
 from approval.detection.patterns import (
     _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _command_detection_variants)
@@ -56,6 +57,7 @@ def _match_user_deny_rule(command: str) -> str | None:
         for walk in walks:
             with _parser_budget.parser_budget(command):
                 for command_variant in walk():
+                    _parser_budget.check_time()
                     candidate = command_variant.lower().strip()
                     for pattern in globs:
                         if fnmatch.fnmatchcase(candidate, pattern.lower()):
@@ -99,11 +101,12 @@ def _save_blocked_payload(command: str) -> str | None:
     try:
         from hermes_constants import get_hermes_home
         script_dir = get_hermes_home() / "cache" / "blocked-scripts"
-        script_dir.mkdir(parents=True, exist_ok=True)
+        ensure_spill_dir(script_dir)  # owner-only: the command is saved unredacted
         # Opportunistic cleanup: blocked payloads older than 7 days.
         unlink_files_older_than(script_dir, "blocked-*.sh", 7 * 86400)
         path = script_dir / f"blocked-{int(time.time())}-{uuid.uuid4().hex[:8]}.sh"
-        path.write_text(
+        write_text_exclusive(
+            path,
             "#!/usr/bin/env bash\n"
             "# Auto-saved by Hermes: this command exceeded the inline command\n"
             "# parser limit and was blocked from direct execution. The approval\n"

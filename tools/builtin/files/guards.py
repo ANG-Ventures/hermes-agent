@@ -170,7 +170,7 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
 # ── Protected agent-instruction files (always-ask approval gate) ─────────
 # Files that steer FUTURE agent behavior are a prompt-injection persistence
 # vector (AGENTS.md / CLAUDE.md / SOUL.md / .cursorrules / project .hermes tree).
-# Writes ALWAYS require human approval — even under --yolo — and fail closed
+# Writes require human approval, even under --yolo (approvals.mode: off waives it with a person present), and fail closed
 # without a human channel. Basenames match in ANY directory, case-insensitively.
 # Ported from: RooCodeInc/Roo-Code RooProtectedController (Apache-2.0). Companion: the terminal-tool vector
 # is covered separately (#58631); this gate covers the write_file/patch vector. Symlink lesson from #41351:
@@ -277,7 +277,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
     allowlists): this gate is one-operation approval EVERY time, no persisted
-    scope, fail-closed without a human channel.
+    scope, fail-closed without a human channel. ``approvals.mode: off`` asks
+    nobody (``approval.gate.unasked_answer``).
     """
     targets = ", ".join(dict.fromkeys(reasons))
     description = (
@@ -307,6 +308,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     session_key = get_current_session_key()
     if refusal := preapproved.refuse(session_key, kind="write", target=display):
         return refusal
+    if (unasked := _approval.unasked_answer()) is not None:
+        return None if unasked else blocked.format(why=_NO_HUMAN)
     # A webhook turn has a notifier too, but nobody there can answer: refuse below instead of waiting.
     notify_cb = (None if _approval._unattended_platform_without_approver()
                  else _approval._gateway_notify_cb(session_key))

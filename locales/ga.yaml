@@ -1235,6 +1235,7 @@ platform:
       negate: "Níl"
       other: "✏️ Eile (clóscríobh freagra)"
       clarify_already_answered: "Tá an leid seo freagraithe cheana féin~"
+      clarify_not_delivered: "Níor seachadadh do fhreagra. Tapáil arís i gceann nóiméid."
       answered_by: "Freagraithe ag {user}: {choice}"
       awaiting_typed: "Ag fanacht le freagra clóscríofa ó {user}…"
     picker:

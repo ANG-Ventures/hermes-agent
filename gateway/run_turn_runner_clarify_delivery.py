@@ -248,6 +248,9 @@ async def deliver_clarify(runner, entry, send):
     opens its record for viewers and a later owner. Module-level so a turn stand-in needs only
     ``_approval_owner``."""
     result = await send
+    if result.success and (text := getattr(runner, "_clarify_context_text", "")):
+        runner._clarify_context_text = ""
+        runner._publish_execution("message.interim", {"text": text, "already_streamed": False})
     if runner._approval_owner is not None and result.success:
         authority, session_id, generation = runner._approval_owner
         from gateway import local_viewer_events
@@ -278,14 +281,18 @@ def clarify_context_sink(runner) -> Optional[Callable[..., None]]:
     from gateway.run_turn_progress import local_viewer_turn
     if local_viewer_turn(runner):  # a local viewer renders the transcript itself; its adapter sends nothing
         return None
-    if nobody_can_answer(runner):  # no question follows, so no explanation of one either
-        return None
     ctx = runner._ctx
 
     def send(text: str, *, already_streamed: bool = False) -> None:
         adapter = ctx._status_adapter
+        if getattr(getattr(ctx.source, "platform", None), "value", None) == "api_server":
+            # The API adapter's send() publishes nothing. ``deliver_clarify`` puts this on the session stream
+            # with the question, so a call that is rejected or reaches nobody shows no explanation either.
+            runner._clarify_context_text = "" if already_streamed else text
+            return
         if (already_streamed or adapter is None or not str(text or "").strip() or not ctx._run_still_current()
-                or not automatic_notices_allowed(ctx.source)):
+                or not automatic_notices_allowed(ctx.source)
+                or nobody_can_answer(runner)):  # no question follows, so no explanation of one either
             return
         from gateway.run import _interim_metadata
         fut = runner._schedule(

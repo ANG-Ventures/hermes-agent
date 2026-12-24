@@ -131,6 +131,27 @@ def is_viewer_turn_with_approver() -> bool:
         return any("session:approve" in member.capabilities for member in live.subscribers.values())
 
 
+def approver_attached() -> bool:
+    """Whether someone can answer the running turn, given its notifier is registered. A session run by the gateway
+    for a local client (ACP editor, Desktop, TUI, CLI: it has a launch policy) registers one for the whole turn and
+    keeps running after its last viewer left, so there a subscriber holding ``session:approve`` must be attached
+    now. A chat's notifier reaches its chat. An API turn: :func:`is_api_turn_without_approver`."""
+    if is_api_turn_without_approver():
+        return False
+    try:
+        from gateway.session_ingress import executing_session
+        from gateway.session_policy import active_policy
+    except ImportError:  # install without the gateway package: no such session is running
+        return True
+    if active_policy() is None:
+        return True
+    live = executing_session.get()
+    if live is None:
+        return False
+    with live.event_stream.lock:
+        return any("session:approve" in member.capabilities for member in live.subscribers.values())
+
+
 def is_api_turn_without_approver(capability: str = "session:approve") -> bool:
     """True while an api_server turn runs on the session authority with nobody to answer its approval
     (*capability* ``session:respond``: its clarify question).

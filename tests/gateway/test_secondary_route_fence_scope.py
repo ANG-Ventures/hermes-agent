@@ -459,6 +459,7 @@ async def test_a_malformed_retirement_value_fences_its_route_without_aborting_a_
             assert key not in _durable(store), f'a malformed value let a per-entry save restore {key}'
 
         raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute('DELETE FROM gateway_routing'))
+        store.drain_sessions_json_writes()  # fork: _save() queued the mirror; its writer thread holds the file lock
         store._save_sessions_json({key: _entry(key, sid).to_dict() for key, sid in routes.items()})
         _restart(store)
         assert set(store._entries) == {'agent:alpha:telegram:3'}, 'a malformed value aborted the import'

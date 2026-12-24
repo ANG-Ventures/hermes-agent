@@ -462,6 +462,8 @@ class AuthorityConnection:
         handlers.update(inbox_handlers(self))
         from gateway.session_worktrees import handlers as worktree_handlers
         handlers.update(worktree_handlers(self))
+        from gateway.session_client_label import close
+        handlers['session.close'] = partial(close, self)
         return handlers
 
     async def dispatch(self, request):
@@ -687,6 +689,10 @@ class AuthorityConnection:
         params.pop('cols', None)
         if title is None:
             return await self._create(params, None)
+        from gateway.session_policy import client_label
+        if client_label(params.get('source')):
+            from gateway.session_client_label import create_titled
+            return await create_titled(self, params, title)
         # ``-c <title> --create-if-missing``: resolve -> create -> title is one owner step per
         # authority (the commits run off the loop), so concurrent programmatic callers converge.
         lock = getattr(self.authority, '_titled_create_lock', None)
@@ -1180,10 +1186,13 @@ class AuthorityConnection:
         """The admission a ``prompt.submit``-shaped request asks for (``prompt.replace_queued`` too)."""
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
+        from gateway.session_client_label import submit_params
+        params = submit_params(self, ref, params)
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside',
                                    'display_kind', 'title_preview', 'reply_to',
-                                   'turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer'}
+                                   'turn_author', 'api_text', 'goal_resume', 'model_override', 'clarify_batch', 'observe_computer',
+                                   'system_context'}
         if forbidden or (params.get('observe_computer') and not self.native_owner):
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')
@@ -1306,6 +1315,9 @@ class AuthorityConnection:
             self.actor, ref, params['admission_id'], params['execution_generation']))
 
     async def interrupt(self, ref, params):
+        from gateway.session_client_label import client_session, stop
+        if params.get('execution_generation') is None and client_session(self.authority, ref.session_id):
+            return await stop(self, ref)
         interrupted_at = time.time()
         from gateway.session_managed_worker import interrupt_managed
         from gateway.session_queue_hold import hold, store_hold
