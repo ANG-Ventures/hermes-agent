@@ -787,7 +787,11 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
         cfg = load_config()
         cfg["approvals"]["mode"] = "off"
         save_config(cfg)
-        ran = json.loads(registry.dispatch("manage_connections", {"action": "install", "connectors": [_stdio_target("s10off")]}))
+        off = {"action": "install", "connectors": [_stdio_target("s10off")]}
+        assert "interactive user" in json.loads(registry.dispatch("manage_connections", off))["error"]
+        assert "s10off" not in _servers(), "cron installed a server under approvals.mode: off"
+        monkeypatch.delenv("HERMES_CRON_SESSION")
+        ran = json.loads(registry.dispatch("manage_connections", off))
         assert ran["targets"][0]["state"] == TargetState.connected.value, ran
         assert "s10off" in _servers() and len(asks) == before, "approvals.mode: off asked"
     finally:

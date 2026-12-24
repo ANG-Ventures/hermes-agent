@@ -231,9 +231,9 @@ def _prompt_inline_memory_approval(summary: str, detail: str) -> Optional[bool]:
     but nobody answers it: stage at once instead of waiting the approval timeout. See #15216.
     """
     from approval.context import _no_user_can_answer
-    from approval.gate import approvals_off
+    from approval.gate import approvals_off, nobody_to_answer
     if approvals_off():
-        return True
+        return None if nobody_to_answer() else True
     if _no_user_can_answer():
         return None
     try:

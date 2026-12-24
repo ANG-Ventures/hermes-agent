@@ -139,8 +139,10 @@ def install(items: list[dict[str, str]], *, session_id: Optional[str], tool_call
     from tools.connectors.catalog import open_runner
     from tools.connectors.gateway.config import operation_session_key
     from tools.connectors.operation import Target
-    from tools.connectors.run import Kind, run_operation
+    from tools.connectors.run import Kind, run_operation, unattended_card_refusal
 
+    if refusal := unattended_card_refusal():
+        return tool_error(refusal)
     seen, targets = set(), []
     for item in items:
         key = (item["kind"], str(item["id"]).strip())

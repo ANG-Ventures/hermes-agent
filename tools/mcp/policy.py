@@ -17,7 +17,7 @@ from typing import Any, Generator, Mapping, Optional
 
 from approval import preapproved
 from approval.context import get_current_session_key
-from approval.gate import is_approval_bypass_active, is_approved
+from approval.gate import approvals_off, is_approval_bypass_active, is_approved, nobody_to_answer
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_constants import get_hermes_home, hermes_home_key
 from tools.mcp.errors import _SessionRejectedBeforeDispatch, _is_auth_error
@@ -88,7 +88,8 @@ def _trust_approval_key(server_name: str, tool_name: str) -> str:
 
 
 def _trust_granted(server_name: str, tool_name: str) -> bool:
-    return is_approval_bypass_active() or is_approved(
+    # Under ``approvals.mode: off`` a run nobody watches gets no bypass here, as before (fork, t_7d8b5fe0).
+    return (is_approval_bypass_active() and not (approvals_off() and nobody_to_answer())) or is_approved(
         get_current_session_key(), _trust_approval_key(server_name, tool_name)
     )
 

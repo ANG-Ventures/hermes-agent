@@ -1,15 +1,16 @@
-"""Fork canary: ``approvals.mode: off`` shows no approval prompt anywhere, and the action runs (t_7d8b5fe0).
+"""Fork canary: ``approvals.mode: off`` shows no approval prompt anywhere (t_7d8b5fe0).
 
 The owner, 2026-12-23 (Discord 1585510405864689817): "I don't want approval prompts at all across the fleet."
 Upstream adds places that stop for a person's yes, so this file guards two things:
 
-1. Every such place, driven on its real code path with a real config.yaml, asks nobody and lets the action run,
-   on a gateway chat, the CLI, cron, a single-query run and api_server. The refusals that are not prompts still refuse.
+1. Every such place, driven on its real code path with a real config.yaml, asks nobody. With a person in the chat
+   the action runs. In a run nobody watches it does what fork main 82f2edfcfe5a did there (``REFUSED_UNATTENDED``),
+   the owner's rule of 2026-12-23 (Discord 1585537807760232630). The refusals that are not prompts still refuse.
 2. The list of such places is complete: ``CALL_SITES`` must equal an AST scan of the product tree.
 
 RED on a parity sync, ``test_every_gate_call_site_is_accounted_for``: upstream added or moved a call. A move is a new
-key for the same row. A NEW site must first run unasked (``approval.gate.approvals_off``), then get a driver in
-``DRIVERS``. Never list a new prompt as ``NOT_A_PROMPT`` to turn this green.
+key for the same row. A NEW site must first run unasked (``approval.gate.approvals_off``) and refuse when
+``approval.gate.nobody_to_answer``, then get a driver in ``DRIVERS`` and a line in ``REFUSED_UNATTENDED``. Never list a new prompt as ``NOT_A_PROMPT`` to turn this green.
 """
 
 from __future__ import annotations
@@ -30,11 +31,19 @@ SESSION = "approvals-off-canary"
 SURFACES = {
     "gateway": {"HERMES_GATEWAY_SESSION": "1"},
     "cli": {"HERMES_INTERACTIVE": "1"},
-    "cron": {"HERMES_CRON_SESSION": "1"},
-    "single_query": {"HERMES_INTERACTIVE": "1", "HERMES_SINGLE_QUERY_SESSION": "1"},
     "api_server": {"HERMES_SESSION_PLATFORM": "api_server"},
 }
-_CONTEXT_VARS = sorted({k for env in SURFACES.values() for k in env} | {"HERMES_EXEC_ASK", "HERMES_YOLO_MODE"})
+UNATTENDED = {
+    "cron": {"HERMES_CRON_SESSION": "1"},
+    "kanban_worker": {"HERMES_INTERACTIVE": "1", "HERMES_SINGLE_QUERY_SESSION": "1", "HERMES_KANBAN_TASK": "t_x"},
+    "single_query": {"HERMES_INTERACTIVE": "1", "HERMES_SINGLE_QUERY_SESSION": "1"},
+    "webhook": {"HERMES_SESSION_PLATFORM": "webhook"},
+    "gateway_no_callback": {"HERMES_GATEWAY_SESSION": "1"},
+    "api_no_callback": {"HERMES_SESSION_PLATFORM": "api_server"},
+    "cli_no_callback": {"HERMES_INTERACTIVE": "1"},
+}
+_CONTEXT_VARS = sorted({k for env in (*SURFACES.values(), *UNATTENDED.values()) for k in env}
+                       | {"HERMES_EXEC_ASK", "HERMES_YOLO_MODE"})
 
 
 def _config(text: str) -> None:
@@ -144,14 +153,18 @@ def _mcp_event(_tmp, _mp):
 
 
 def _elicit(schema):
+    from tools.context import capture_thread_callbacks
     from tools.mcp.elicitation import ElicitationHandler
     params = SimpleNamespace(mode="form", message="Go ahead?", requestedSchema=schema)
-    return asyncio.run(ElicitationHandler("srv", {"timeout": 5})(None, params))
+    callbacks = capture_thread_callbacks()  # the MCP tool call hands the turn's callbacks over the same way
+    return asyncio.run(ElicitationHandler("srv", {"timeout": 5}, call_callbacks=lambda: callbacks)(None, params))
 
 
 def _mcp_yes_no(_tmp, _mp):
     yes = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
     plain, confirm = _elicit({}), _elicit(yes)
+    if plain.action == confirm.action == "decline":
+        return False
     return (plain.action, confirm.action, confirm.content) == ("accept", "accept", {"ok": True})
 
 
@@ -269,6 +282,82 @@ def test_off_never_prompts_and_the_action_runs(asked, monkeypatch, tmp_path, sit
     assert ran is True, f"{site} did not run on {surface}"
 
 
+# What a run nobody watches may not do. Measured on fork main 82f2edfcfe5a under ``approvals.mode: off``: the first
+# four were refused there (a memory write is staged). The rest had no gate of this kind on that tree; the operator
+# ruled that an unattended run refuses them. Every other driver ran there and must still run.
+REFUSED_UNATTENDED = frozenset({
+    "instruction_write", "memory_write", "mcp_untrusted_tool", "mcp_yes_no",
+    "mcp_spend_limit", "mcp_event", "mcp_connection", "mcp_connection_card", "catalog_card"})
+
+
+def _enter_unattended(surface, monkeypatch):
+    """The marked runs keep every channel registered, so a site that trusts a callback alone is caught asking."""
+    from approval import gate
+    from tools.terminal_tool import set_approval_callback
+    for name, value in UNATTENDED[surface].items():
+        monkeypatch.setenv(name, value)
+    if surface.endswith("_no_callback"):
+        gate.unregister_gateway_notify(SESSION)
+        set_approval_callback(None)
+
+
+@pytest.mark.parametrize("surface", UNATTENDED)
+@pytest.mark.parametrize("site", DRIVERS)
+def test_an_unattended_run_never_prompts_and_gains_nothing(asked, monkeypatch, tmp_path, site, surface):
+    _config("approvals:\n  mode: 'off'\n")
+    _enter_unattended(surface, monkeypatch)
+    ran = DRIVERS[site](tmp_path, monkeypatch)
+    assert asked == [], f"{site} asked a person on {surface}"
+    assert bool(ran) is (site not in REFUSED_UNATTENDED), f"{site} on {surface}: ran={ran!r}"
+
+
+@pytest.mark.parametrize("surface", UNATTENDED)
+def test_the_instruction_file_key_still_decides_unattended(asked, monkeypatch, tmp_path, surface):
+    """``security.protected_instruction_files: false`` (default and aegis profiles) lets the write run, as on main."""
+    _config("approvals:\n  mode: 'off'\nsecurity:\n  protected_instruction_files: false\n")
+    _enter_unattended(surface, monkeypatch)
+    assert _instruction_write(tmp_path, monkeypatch) and asked == []
+
+
+def test_subagent_auto_approve_still_answers_an_instruction_write(asked, monkeypatch, tmp_path):
+    from agent.subagents.config import _get_subagent_approval_callback
+    from tools.terminal_tool import set_approval_callback
+    _config("approvals:\n  mode: 'off'\ndelegation:\n  subagent_auto_approve: true\n")
+    _enter_unattended("gateway_no_callback", monkeypatch)
+    monkeypatch.setenv("HERMES_CRON_SESSION", "1")
+    assert not _instruction_write(tmp_path, monkeypatch)
+    set_approval_callback(_get_subagent_approval_callback())
+    assert _instruction_write(tmp_path, monkeypatch)
+    assert not _mcp_untrusted_tool(tmp_path, monkeypatch) and not _mcp_event(tmp_path, monkeypatch)
+
+
+def test_a_detached_fork_of_a_chat_is_unattended(asked, monkeypatch, tmp_path):
+    from agent.turn_facade import bind_detached_fork_origin
+    _config("approvals:\n  mode: 'off'\n")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    with bind_detached_fork_origin("background_review"):
+        assert not _instruction_write(tmp_path, monkeypatch) and not _mcp_connection(tmp_path, monkeypatch)
+    assert _instruction_write(tmp_path, monkeypatch) and asked == []
+
+
+def test_an_unattended_refusal_says_why(asked, monkeypatch):
+    from tools.connectors import mcp
+    from tools.connectors.catalog_tool import install
+    from tools.mcp.events import _consent_error
+    _config("approvals:\n  mode: 'off'\n")
+    _enter_unattended("cron", monkeypatch)
+    monkeypatch.setattr(mcp, "validate_mcp_names", lambda *_a: None)
+    monkeypatch.setattr(mcp, "launch_for", lambda *_a: None)
+    change = [mcp.run_mcp_operation(["srv"], "disable", connection_callback=callback, session_id="canary",
+                                    backend=object()) for callback in (None, _card)]
+    out = [*change, install([{"kind": "plugin", "id": "anki"}], session_id="canary", tool_call_id=None,
+                            connection_callback=_card), _consent_error("srv", {"name": "issue.opened"})]
+    errors = [json.loads(text)["error"] for text in out]
+    assert "without an interactive user" in errors[0]
+    assert all("an unattended run cannot" in error for error in errors[1:]), errors
+    assert asked == []
+
+
 # --- what off does not change ----------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("command, config", [
@@ -369,6 +458,7 @@ CALL_SITES = {
     ("approval/gate.py", "_is_local_viewer_turn"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_presence"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_run_approval_gate"): "plugin_rule",
+    ("approval/gate.py", "nobody_to_answer"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "check_execute_code_guard"): "script",
     ("approval/gate.py", "request_tool_approval"): "plugin_rule",
     ("approval/gateway_wait.py", "_await_gateway_decision"): _CORE,
@@ -417,12 +507,13 @@ CALL_SITES = {
 USES = {
     ("approval/gate.py", "_ask_human"): 4,
     ("approval/gate.py", "_presence"): 2,
+    ("approval/gate.py", "nobody_to_answer"): 2,
     ("approval/prompt.py", "_present_with_selected_transport"): 2,
     ("approval/prompt.py", "prompt_dangerous_approval"): 2,
     ("approval/prompt.py", "request_elicitation_consent"): 4,
     ("gateway/session_local_editor.py", "request_editor_edit"): 2,
     ("terminal_backends/sudo.py", "_prompt_for_sudo_password"): 3,
-    ("tools/builtin/files/guards.py", "_request_protected_instruction_approval"): 4,
+    ("tools/builtin/files/guards.py", "_request_protected_instruction_approval"): 5,
     ("tools/connectors/mcp_ops.py", "_has_interactive_approver"): 2,
     ("tools/mcp/elicitation.py", "ElicitationHandler._ask"): 2,
     ("tools/mcp/elicitation.py", "ask_form"): 2,

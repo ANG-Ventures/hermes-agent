@@ -314,7 +314,7 @@ def request_elicitation_consent(message: str, description: str, *,
     once/deny. With it, the session and always choices are offered and recorded under
     that approval key; the caller checks ``approval.gate.is_approved`` before asking.
 
-    ``approvals.mode: off`` accepts without asking, headless sessions included (fork, t_7d8b5fe0).
+    ``approvals.mode: off`` never asks: it accepts, or declines in a run nobody watches (fork, t_7d8b5fe0).
     *always_ask* is for a caller with its own config key for the question (``vault.payment_fill_confirm``)."""
     from approval import gate as _a
     try:
@@ -323,8 +323,9 @@ def request_elicitation_consent(message: str, description: str, *,
         logger.warning("Elicitation consent: session lookup failed: %s", exc)
         return "decline"
     if not always_ask and _a.approvals_off():
-        logger.info("Elicitation consent (%s) accepted without asking (approvals.mode: off)", surface)
-        return "accept"
+        answer = "decline" if _a.nobody_to_answer() else "accept"
+        logger.info("Elicitation consent (%s): %s without asking (approvals.mode: off)", surface, answer)
+        return answer
     # A finite gateway turn (``chat -q`` / ``-z`` over the daemon) has no one to answer: parking the prompt
     # would detach the viewer mid-turn instead of failing closed like the in-process ``-q`` input() path.
     if _ctx._is_single_query_approval_context():

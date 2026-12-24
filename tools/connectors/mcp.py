@@ -31,7 +31,7 @@ from tools.connectors.mcp_ops import (
     validate_env_writable,
 )
 from tools.connectors.operation import ConnectionOperation, DetachedOperation, IllegalTransition, Target
-from tools.connectors.run import Kind, run_operation
+from tools.connectors.run import Kind, run_operation, unattended_card_refusal
 from tools.connectors.targets import McpTarget, hosted_names, misrouted_to_mcp_error
 from tools.registry import tool_error
 
@@ -756,6 +756,8 @@ def run_mcp_operation(
     # here, before either path, so it is reported as the chat's policy rather than "Denied by user".
     if refusal := preapproved.refuse(get_current_session_key(default=""), kind="connector request",
                                      target=f"MCP {action} {', '.join(names)}"):
+        return tool_error(refusal)
+    if connection_callback is not None and (refusal := unattended_card_refusal()):
         return tool_error(refusal)
     plans = _plans(action, normalized)
     runner = open_runner(action, backend, plans=plans, client_redirect_uri=client_redirect_uri)

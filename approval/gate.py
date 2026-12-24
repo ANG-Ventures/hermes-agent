@@ -466,8 +466,28 @@ def approvals_off() -> bool:
     """The one question every place that would stop for a person's yes asks first: ``approvals.mode: off``
     means the action runs unasked, on every surface, headless ones included (fork, t_7d8b5fe0; the owner:
     "I don't want approval prompts at all"). A preapproved-only chat still refuses. It answers prompts only:
-    ``approvals.deny``, the hardline floor and the other refusals never read it."""
+    ``approvals.deny``, the hardline floor and the other refusals never read it. An action an unattended run
+    must not take reads :func:`nobody_to_answer` as well."""
     return approval_context._get_approval_mode() == "off" and not preapproved.is_active(get_current_session_key())
+
+
+def nobody_to_answer() -> bool:
+    """True in a run no person is watching: cron, ``-q`` (every kanban worker), a webhook, a turn Hermes started
+    itself, a detached fork, or a session with no channel to a person. The owner, 2026-12-23 (Discord
+    1585537807760232630): such runs keep doing what they did before ``approvals.mode: off`` covered every gate. So
+    the gates that refused them (instruction files, untrusted MCP tools, a server's yes/no) still do, without a
+    prompt, and so do MCP connection changes, event subscriptions and spend limits (t_7d8b5fe0)."""
+    from agent.turn_facade import detached_fork_origin
+    if (_is_single_query_approval_context() or _is_cron_approval_context()
+            or _is_unattended_turn_approval_context() or detached_fork_origin()):
+        return True
+    platform = _get_session_platform()
+    if platform in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS:
+        return True
+    if _is_gateway_approval_context() or platform == "api_server":
+        return (_gateway_notify_cb(get_current_session_key()) is None
+                or approval_context.is_api_turn_without_approver())
+    return _resolve_cli_approval_callback() is None
 
 
 def _yolo_active() -> bool:

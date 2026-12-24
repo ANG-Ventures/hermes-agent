@@ -277,8 +277,8 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
     allowlists): this gate is one-operation approval EVERY time, no persisted
-    scope, fail-closed without a human channel. Only ``approvals.mode: off``
-    answers it (fork, t_7d8b5fe0): nothing asks there.
+    scope, fail-closed without a human channel. ``approvals.mode: off`` never asks
+    (fork, t_7d8b5fe0): the write runs, or is refused in a run nobody watches.
     """
     targets = ", ".join(dict.fromkeys(reasons))
     description = (
@@ -308,9 +308,12 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     session_key = get_current_session_key()
     if refusal := preapproved.refuse(session_key, kind="write", target=display):
         return refusal
-    if _approval.approvals_off():
-        return None
     notify_cb = _approval._gateway_notify_cb(session_key)
+    if _approval.approvals_off():
+        # ``delegation.subagent_auto_approve`` is the one unattended answer: a subagent's write ran before too.
+        subagent_yes = notify_cb is None and getattr(
+            _approval._resolve_cli_approval_callback(), "_is_auto_approve", False)
+        return None if subagent_yes or not _approval.nobody_to_answer() else blocked.format(why=_NO_HUMAN)
 
     if notify_cb is not None:
         approval_data = {

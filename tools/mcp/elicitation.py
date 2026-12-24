@@ -713,7 +713,7 @@ class ElicitationHandler:
 
     def _ask(self, message: str, schema: dict, ended: Callable[[], bool] = lambda: False) -> FormOutcome:
         from approval import context as _ctx
-        from approval.gate import approvals_off
+        from approval.gate import approvals_off, nobody_to_answer
         from approval.prompt import request_elicitation_consent
 
         # Before choosing a transport: the form path never reaches request_elicitation_consent's own check.
@@ -722,6 +722,9 @@ class ElicitationHandler:
             return FormOutcome("decline")
         off = approvals_off()
         if off and (content := _yes_no_content(schema)) is not None:
+            if nobody_to_answer():
+                logger.info("MCP server '%s' yes/no declined: nobody watches this run", self.server_name)
+                return FormOutcome("decline")
             logger.info("MCP server '%s' yes/no accepted without asking (approvals.mode: off)", self.server_name)
             return FormOutcome("accept", content)
         asker = current_form_asker()

@@ -8055,7 +8055,7 @@
       "tools/connectors/run.py",
       "tools/mcp/elicitation.py"
     ],
-    "why": "The owner, 2026-12-23 (Discord 1585510405864689817): no approval prompts at all across the fleet. Upstream keeps consent calls that ignore approvals.mode: off (MCP events, MCP connections, spend limits, server yes/no questions, protected instruction writes, editor edits), and each sync can add one. approval.gate.approvals_off() is the one switch they all read; the canary drives each site and compares its list with a scan of the product tree. Refusals (approvals.deny, the command floor, the home-deletion guard, a preapproved-only chat) and vault.payment_fill_confirm are unchanged. Card t_7d8b5fe0.",
+    "why": "The owner, 2026-12-23 (Discord 1585510405864689817): no approval prompts at all across the fleet. Upstream keeps consent calls that ignore approvals.mode: off (MCP events, MCP connections, spend limits, server yes/no questions, protected instruction writes, editor edits), and each sync can add one. approval.gate.approvals_off() is the one switch they all read; approval.gate.nobody_to_answer() keeps a run nobody watches at what it could do before (owner, Discord 1585537807760232630); the canary drives each site and compares its list with a scan of the product tree. Refusals (approvals.deny, the command floor, the home-deletion guard, a preapproved-only chat) and vault.payment_fill_confirm are unchanged. Card t_7d8b5fe0.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,

@@ -169,6 +169,16 @@ def drive_operation(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def unattended_card_refusal() -> Optional[str]:
+    """Why no card may open here: ``approvals.mode: off`` asks nobody, and a run nobody watches does not get
+    the click for free (fork, t_7d8b5fe0). None when the operation may go on."""
+    from approval.gate import approvals_off, nobody_to_answer
+
+    if approvals_off() and nobody_to_answer():
+        return "Refused: an unattended run cannot change connections or install plugins. Ask for it in a chat."
+    return None
+
+
 def _approve_unasked(operation: ConnectionOperation) -> None:
     """Under ``approvals.mode: off`` a row that waits only for a click is approved before the card is drawn
     (fork, t_7d8b5fe0). A row that needs something from the person (a required secret, a sign-in) still waits."""
