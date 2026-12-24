@@ -401,6 +401,11 @@ gateway:
   nothing is sent.
 - To stop it at once, create `state/owner-reach/OFF` under the root home. It is checked before every text and call.
   Every decision is one line in `state/owner-reach/ledger.jsonl`.
+- A message he sends that has not reached the gateway when the send starts can cross with the text or call, and so can
+  an answer or an `OFF` file that comes after the send has started. `hermes chat -q` and deleting a Discord message do
+  not count as activity.
+- Silence counts only up to the last confirmed read of every platform. While one is stalled, nothing is sent. Telegram
+  in webhook mode cannot confirm this, so nothing is sent while a gateway uses it.
 
 `owner_ids` is read from the root `config.yaml` when each gateway starts.
 

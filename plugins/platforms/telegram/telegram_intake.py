@@ -23,7 +23,7 @@ def effective_update_message(update: Any) -> Optional[Any]:
 
 class TelegramIntakeHealthMixin:
     _webhook_mode: bool
-    _polling_last_progress_monotonic: float | None
+    _updates_read_at: Optional[float] = None  # when the last answered getUpdates was asked for (monotonic)
     _updates_received_total: int
     _updates_dispatched_total: int
 
@@ -36,12 +36,10 @@ class TelegramIntakeHealthMixin:
             self.note_inbound(user.id, "update")
 
     @property
-    def intake_healthy(self: Any) -> bool:
-        """Polling answered lately and nothing it fetched still waits for a handler."""
-        if not self.is_connected or self.send_path_degraded:
-            return False
-        if self._webhook_mode:
-            return True
-        last = self._polling_last_progress_monotonic
-        return (last is not None and time.monotonic() - last < 90
-                and self._updates_received_total <= self._updates_dispatched_total)
+    def intake_age(self: Any) -> Optional[float]:
+        """An answer holds what came before its request, once nothing it brought still waits for a handler.
+        In webhook mode nothing tells whether Telegram still holds updates back."""
+        if (not self.is_connected or self.send_path_degraded or self._webhook_mode or self._updates_read_at is None
+                or self._updates_received_total > self._updates_dispatched_total):
+            return None
+        return time.monotonic() - self._updates_read_at

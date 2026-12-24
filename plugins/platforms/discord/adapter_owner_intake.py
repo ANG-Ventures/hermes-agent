@@ -3,9 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
-
-from gateway.owner_reach import owner_ids
+import time
+from typing import Any, Optional
 
 
 def _actor(event: str, data: dict) -> Any:
@@ -19,9 +18,13 @@ class DiscordOwnerIntakeMixin:
     _intake_session_open = False
 
     @property
-    def intake_healthy(self: Any) -> bool:
-        """Speech in a voice channel does not pass the gateway socket, so nothing is certain while in one."""
-        return self._intake_session_open and not self._voice_clients and self._read_websocket_health(self._client)[0]
+    def intake_age(self: Any) -> Optional[float]:
+        """Since the last heartbeat that Discord acknowledged was sent: events before it came ahead of the answer.
+        Speech in a voice channel does not pass the gateway socket, so nothing is certain while in one."""
+        client = self._client
+        if not self._intake_session_open or self._voice_clients or not self._read_websocket_health(client)[0]:
+            return None
+        return time.perf_counter() - client.ws._keep_alive._last_ack + client.latency
 
     async def _wait_for_resolved_usernames(self: Any) -> None:
         """Until raw usernames in DISCORD_ALLOWED_USERS are swapped for numeric IDs (otherwise
@@ -48,11 +51,11 @@ class DiscordOwnerIntakeMixin:
 
         @client.event
         async def on_socket_raw_receive(raw: Any) -> None:
-            self._note_frame(raw)
+            self.read_intake(self._note_frame, raw)
 
     def _note_frame(self: Any, raw: Any) -> None:
         """One frame as Discord sent it, before discord.py picks a handler for it."""
-        ids = owner_ids("discord")
+        ids = self.intake_owner_ids
         if not ids or not ('"MESSAGE_UPDATE"' in raw or any(i in raw for i in ids)):
             return
         frame = json.loads(raw)

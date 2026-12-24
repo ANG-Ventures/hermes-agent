@@ -1963,9 +1963,11 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             try:
                 # 45s outer cap guards TCP-level hangs the 30s long-poll timeout cannot catch.
                 # mautrix raises on every non-2xx, so a non-dict here is never an error object.
+                asked = time.monotonic()
                 sync_data = await asyncio.wait_for(client.sync(
                     since=next_batch, timeout=30000, full_state=self._needs_initial_sync), timeout=45.0)
                 if isinstance(sync_data, dict):
+                    self._sync_read_at = asked
                     next_batch = await self._absorb_sync(client, sync_data, since=next_batch) or next_batch
                     self._catch_up.flush_backlog()  # quiet room: most startup decrypts are done (a slow one may undercount)
                     await asyncio.sleep(0)  # let fresh invite joins start before the next sync
@@ -1988,7 +1990,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         The initial (full-state) sync also seeds the DM cache and dispatches so the OlmMachine sees
         to-device key shares queued while offline. The restart checkpoint advances only past
         batches whose events were all handed off."""
-        self.note_sync(sync_data)
+        self.read_intake(self.note_sync, sync_data)
         initial, self._needs_initial_sync = initial or self._needs_initial_sync, False
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})

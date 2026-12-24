@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import os
 import sys
 from datetime import datetime, timezone
@@ -1226,7 +1227,7 @@ async def test_every_raw_frame_that_names_the_owner_is_reported(monkeypatch):
     options = {}
     monkeypatch.setattr(discord_platform.commands, "Bot", lambda **kw: options.update(kw) or FakeBot(**kw))
     monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
-    monkeypatch.setattr("plugins.platforms.discord.adapter_owner_intake.owner_ids", lambda platform: frozenset({"42"}))
+    monkeypatch.setattr("gateway.owner_reach.owner_ids", lambda platform: frozenset({"42"}))
     seen, gaps = [], []
     monkeypatch.setattr("gateway.owner_reach.saw", lambda _adapter, user, kind: seen.append((str(user), kind)))
     monkeypatch.setattr("gateway.owner_reach.gap", gaps.append)
@@ -1259,10 +1260,13 @@ async def test_every_raw_frame_that_names_the_owner_is_reported(monkeypatch):
 
     await events["on_connect"]()
     monkeypatch.setattr(adapter, "_read_websocket_health", lambda client: (True, "healthy"))
-    assert adapter.intake_healthy
+    now = time.perf_counter()
+    adapter._client.ws = SimpleNamespace(_keep_alive=SimpleNamespace(_last_ack=now - 30))
+    adapter._client.latency = 0.5
+    assert 30.5 <= adapter.intake_age < 40
     adapter._voice_clients = {1: object()}  # speech does not pass this socket
-    assert not adapter.intake_healthy
+    assert adapter.intake_age is None
     adapter._voice_clients = {}
     await events["on_disconnect"]()
-    assert not adapter.intake_healthy
+    assert adapter.intake_age is None
     await adapter.disconnect()

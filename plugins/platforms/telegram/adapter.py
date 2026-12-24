@@ -1662,7 +1662,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # No proven progress yet: stall-watchdog age (#92991) restarts here; the conflict quiet window pauses.
         self._bank_conflict_quiet_window()
         self._polling_generation_started_monotonic = time.monotonic()
-        self._polling_last_progress_monotonic = None
+        self._polling_last_progress_monotonic = self._updates_read_at = None
         # Re-base the backlog per generation. On an in-place updater restart PTB keeps the old
         # update_queue, so old dispatches can briefly exceed received; the check treats that as no backlog.
         self._updates_received_total = self._updates_dispatched_total = 0
@@ -1685,7 +1685,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         mark_send_path_recovered(self)
         return True
 
-    def _observe_polling_request_result(self, request, generation, result):
+    def _observe_polling_request_result(self, request, generation, result, asked=None):
         """Record getUpdates progress from an observed do_request result (purely observational: PTB still
         parses the untouched payload and owns any resulting exception)."""
         status_code, payload = result
@@ -1698,6 +1698,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return
         if isinstance(envelope, dict) and envelope.get("ok") is True and "result" in envelope:
             if self._record_polling_progress(generation):
+                self._updates_read_at = asked
                 self._record_updates_received(envelope.get("result"))
 
     def _record_updates_received(self, result) -> None:
@@ -1881,9 +1882,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             __slots__ = ()
 
             async def do_request(self, *args, **kwargs):
-                generation = _POLLING_GENERATION_CONTEXT.get()
+                generation, asked = _POLLING_GENERATION_CONTEXT.get(), time.monotonic()
                 result = await super().do_request(*args, **kwargs)
-                adapter._observe_polling_request_result(self, generation, result)
+                adapter._observe_polling_request_result(self, generation, result, asked)
                 return result
 
         request.__class__ = _InstrumentedPollingRequest

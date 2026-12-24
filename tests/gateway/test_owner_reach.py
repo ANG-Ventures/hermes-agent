@@ -26,8 +26,12 @@ SOURCE = SessionSource(platform=Platform.DISCORD, chat_id="7", chat_name="G / #o
 
 class Clock:
     now = 1_800_000_000.0
+    set_back = 0.0  # how far the wall clock was set back; ``now`` itself only moves forward
 
     def __call__(self):
+        return self.now - self.set_back
+
+    def monotonic(self):
         return self.now
 
 
@@ -44,7 +48,7 @@ class Fleet:
         home = self.root if name == "default" else self.root / "profiles" / name
         home.mkdir(parents=True, exist_ok=True)
 
-        reach = OwnerReach(self.root, home, IDS, clock=self.clock)
+        reach = OwnerReach(self.root, home, IDS, clock=self.clock, monotonic=self.clock.monotonic)
 
         async def door(kind, q, text, send):
             self.sent.append((kind, text, q.link))
@@ -60,7 +64,7 @@ class Fleet:
         path = self.root / "state/ace-attention/ledger.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as fh:
-            fh.write(json.dumps({"kind": kind, "ts": self.clock.now, "question": question, **extra}) + "\n")
+            fh.write(json.dumps({"kind": kind, "ts": self.clock(), "question": question, **extra}) + "\n")
 
     async def settle(self):
         while tasks := [t for g in self.gateways.values() for t in g._tasks]:
@@ -76,7 +80,7 @@ class Fleet:
             await self.settle()
 
     async def ask(self, name="default", text="Ship it?", key="k1"):
-        await self.gateways[name].arm(key, text, SOURCE, since=self.clock.now, message_id="55")
+        await self.gateways[name].arm(key, text, SOURCE, since=self.clock(), message_id="55")
 
     def ledger(self):
         return [json.loads(line) for line in (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()]
@@ -400,12 +404,13 @@ async def test_the_real_watcher_from_config_to_door(tmp_path, monkeypatch, healt
         monkeypatch.setattr(owner_reach, name, value)
     config = SimpleNamespace(platforms={Platform.DISCORD: PlatformConfig(enabled=True)})
     runner = SimpleNamespace(
-        _running=True, config=config, adapters={Platform.DISCORD: SimpleNamespace(intake_healthy=healthy)},
-        _profile_adapters={}, _profile_failed_platforms={}, _primary_platform_states=lambda: {"discord": "connected"})
+        _running=True, config=config, adapters={Platform.DISCORD: SimpleNamespace(intake_age=0.0 if healthy else None)},
+        _profile_adapters={}, _profile_failed_platforms={}, _primary_profile_name="default", _served_profile_homes=None,
+        _primary_platform_states=lambda: {"discord": "connected"})
     task = asyncio.create_task(owner_reach.watch(runner))
     try:
         async with asyncio.timeout(30):
-            while owner_reach._active is None or not owner_reach._active._ticked:
+            while owner_reach._active is None or not owner_reach._active._read_until:
                 await asyncio.sleep(0)
             asked = owner_reach.Asked([{"question": "Ship?", "blocking": True}])
             await asked.posted(SOURCE, SendResult(success=True, message_id="55"))
@@ -452,15 +457,18 @@ def _runner(adapters, states=None, profiles=None):
     states = states or {p.value: "connected" for p in adapters}
     return SimpleNamespace(
         adapters=adapters, _profile_adapters=profiles or {}, _profile_failed_platforms={},
-        _primary_platform_states=lambda: states,
+        _primary_profile_name="default", _served_profile_homes={"default": None, **(profiles or {})},
+        _profile_configs=dict(profiles or {}), _unreadable_signatures=None, _primary_platform_states=lambda: states,
         _secondary_platform_states=lambda name: {p.value: "connected" for p in profiles[name]})
 
 
-HEARS, DEAF = SimpleNamespace(intake_healthy=True), SimpleNamespace(intake_healthy=False)
+HEARS, DEAF = SimpleNamespace(intake_age=0.0), SimpleNamespace(intake_age=None)
 
 
 def test_only_a_gateway_whose_every_platform_reports_is_certain():
-    deaf = owner_reach._deaf
+    def deaf(runner, ids):
+        return owner_reach._intake(runner, ids)[0]
+
     assert deaf(_runner({Platform.DISCORD: HEARS, Platform.API_SERVER: HEARS}), IDS) == ""
     assert deaf(_runner({}), IDS) == ""  # desktop, web and CLI only
     assert deaf(_runner({Platform.DISCORD: DEAF}), IDS) == "discord intake not certain"
@@ -473,13 +481,13 @@ def test_only_a_gateway_whose_every_platform_reports_is_certain():
 def test_a_bot_that_only_a_secondary_profile_runs_counts():
     """The shared config enables Discord; the default profile has no token and skips it."""
     skipped = {"discord": "not_configured"}
-    assert owner_reach._deaf(_runner({}, skipped, {"work": {Platform.DISCORD: HEARS}}), IDS) == ""
-    assert owner_reach._deaf(_runner({}, skipped, {"work": {Platform.DISCORD: DEAF}}), IDS) == "discord intake not certain"
+    assert owner_reach._intake(_runner({}, skipped, {"work": {Platform.DISCORD: HEARS}}), IDS) == ("", 0.0)
+    assert owner_reach._intake(_runner({}, skipped, {"work": {Platform.DISCORD: DEAF}}), IDS)[0] == "discord intake not certain"
 
 
 def test_an_adapter_reports_nothing_until_it_says_so():
     from gateway.platforms.base_owner_intake import OwnerIntakeMixin
-    assert OwnerIntakeMixin().intake_healthy is False
+    assert OwnerIntakeMixin().intake_age is None
 
 
 @pytest.fixture
@@ -561,7 +569,7 @@ async def test_the_gateway_listener_is_watched(seen):
 
 @pytest.mark.asyncio
 async def test_the_api_server_reports_a_request_before_checking_it(seen):
-    from gateway.platforms.api_server import owner_intake_middleware
+    from gateway.platforms.api_server_config_guard import owner_intake_middleware
 
     async def refused(request):
         raise PermissionError

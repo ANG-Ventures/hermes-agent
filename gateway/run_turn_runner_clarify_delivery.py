@@ -256,7 +256,7 @@ def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
         if not result.success:
             logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
         # Discord puts questions with and without buttons in two messages and names only one: no link then.
-        await asked.posted(ctx.source, result, exact=len({q["irreversible"] for q in questions}) == 1)
+        await asked.posted(ctx.source, result, exact=len({q.get("irreversible") for q in questions}) == 1)
     return post
 
 

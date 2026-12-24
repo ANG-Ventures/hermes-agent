@@ -266,7 +266,7 @@ class WebhookAdapter(BasePlatformAdapter):
     # emitting an interactive acknowledgement that abandons the task (#57056).
     interactive_resume: bool = False
     # ``gateway.owner_reach``: signed calls from other programs, never the owner's own hand.
-    intake_healthy = True
+    intake_age = 0.0
     # ``/p/<profile>/webhooks/<route>`` on the shared listener (``_resolve_request_profile``).
     serves_profile_prefix: bool = True
 

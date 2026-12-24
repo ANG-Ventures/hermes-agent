@@ -1,22 +1,36 @@
-"""What an adapter reports to ``gateway.owner_reach``: a person did something, and whether every event is seen."""
+"""What an adapter reports to ``gateway.owner_reach``: a person did something, and how far its input was read."""
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Optional
 
 from gateway import owner_reach
+from gateway.config import Platform
 
 
 class OwnerIntakeMixin:
+    platform: Platform
+
     @property
-    def intake_healthy(self) -> bool:
-        """True only from an adapter that reports every inbound event from one place, while none may be missing."""
-        return False
+    def intake_age(self) -> Optional[float]:
+        """Seconds since everything people had sent was certainly read here; None: unknown. Only an adapter that
+        reports every inbound event from one place may give a number."""
+        return None
+
+    @property
+    def intake_owner_ids(self) -> frozenset[str]:
+        """The owner's user ids on this platform; empty while owner reach is off."""
+        return owner_reach.owner_ids(self.platform.value)
+
+    def read_intake(self, read: Callable[..., None], *args: Any) -> None:
+        """Run ``read(*args)``, the adapter's own look at raw input. Never raises: a failure counts as a gap."""
+        owner_reach.read_input(read, *args)
 
     def note_inbound(self, user_id: Any, kind: str) -> None:
         """Call where all input of the platform passes, before any filter, merge or queue. Never raises."""
         owner_reach.saw(self, user_id, kind)
 
     def note_intake_gap(self, why: str) -> None:
-        """Events may be lost, or one came without saying who sent it."""
+        """Events may be lost, or one came without saying who sent it. Never raises."""
         owner_reach.gap(why)

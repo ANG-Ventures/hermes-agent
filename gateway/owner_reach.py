@@ -5,12 +5,15 @@ all happen later and lose what he sent. Any event from the owner on any gateway 
 
 Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
 Telegram's ``process_update``, Matrix's raw /sync answer, the HTTP and WebSocket listener for desktop, web and CLI, one
-middleware for the API server. An adapter with no such place keeps ``intake_healthy`` False and its gateway is "unknown".
+middleware for the API server. An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown".
 
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
-when it last ran, since when it has listened without a gap, and the owner's last event there. A text or call
-needs every live gateway on this host to have handled its events up to the due time. A gateway that restarted,
-reconnected or does not report since the question was asked means "unknown", and unknown means no text, no call.
+since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
+event there. A text or call needs every live gateway on this host to have been read up to the due time. A gateway that
+restarted, reconnected or does not report since the question was asked means "unknown", and so does a clock set back.
+Unknown means no text, no call.
+
+The hooks on the intake and turn paths (``_hook``) never raise into their caller; one that fails is a gap.
 
 Questions live in memory only, so a restart forgets them. Off switch: ``<root>/state/owner-reach/OFF``.
 Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty (read at gateway start).
@@ -19,6 +22,9 @@ Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
+import inspect
 import json
 import logging
 import os
@@ -94,8 +100,8 @@ def _rows(path: Path) -> list[dict]:
 
 class OwnerReach:
     def __init__(self, root: Path, home: Path, owner_ids: dict[str, frozenset[str]], *,
-                 clock: Callable[[], float] = time.time) -> None:
-        self.root, self.owner_ids, self.clock = root, owner_ids, clock
+                 clock: Callable[[], float] = time.time, monotonic: Callable[[], float] = time.monotonic) -> None:
+        self.root, self.owner_ids, self.clock, self.monotonic = root, owner_ids, clock, monotonic
         self.profile = "default" if home == root else home.name
         self.dir = root / "state" / "owner-reach"
         self.ledger = self.dir / "ledger.jsonl"
@@ -103,10 +109,11 @@ class OwnerReach:
         self.listening_since: Optional[float] = None
         self.deaf = "just started"  # why it last was not listening
         self.last_event: Optional[dict] = None
-        self._ticked = 0.0
+        self._clock_offset = clock() - monotonic()
+        self._read_until = 0.0
         self._heard_until = 0.0
         self._beat_lock = threading.Lock()
-        self._beat_written = 0.0
+        self._beats = self._beat_written = 0  # a count, so a clock set back cannot hold beats up
         self._event_beat = 0.0
         self._tasks: set[asyncio.Task] = set()
 
@@ -117,6 +124,7 @@ class OwnerReach:
 
     def saw(self, platform: str, kind: str, idle: float = 0.0) -> None:
         """The owner did something, ``idle`` seconds ago."""
+        self._check_clock()
         now = self.clock()
         at = now - idle
         if self.last_event is None or at >= self.last_event["at"]:
@@ -132,6 +140,17 @@ class OwnerReach:
         """Events of his may have been lost, or came without a name, up to now."""
         self.listening_since, self.deaf = None, why
 
+    def _check_clock(self) -> None:
+        """After the clock was set back, his answer can look older than the question: forget every question."""
+        offset = self.clock() - self.monotonic()
+        if offset < self._clock_offset - 1:
+            self.gap("the clock was set back")
+            self._read_until = self._heard_until = 0.0
+            dropped = list(self.questions.values())
+            self.questions.clear()
+            self._spawn(self._record_event(dropped, "unknown: the clock was set back"))
+        self._clock_offset = offset
+
     async def arm(self, key: str, text: str, source: Any, *, since: float, message_id: Optional[str]) -> None:
         platform = source.platform.value
         if not self.is_owner(platform, source.user_id):
@@ -139,6 +158,9 @@ class OwnerReach:
             return
         if self.last_event and self.last_event["at"] >= since:
             await self._log("cancelled", key, why="owner event before the question was posted")
+            return
+        if since > self.clock():
+            await self._log("cancelled", key, why="unknown: the clock was set back")
             return
         name = source.chat_name or source.chat_id
         where, link = f"Chat {name} on {platform.title()}", ""
@@ -156,15 +178,15 @@ class OwnerReach:
 
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
 
-    async def tick(self, deaf: str) -> None:
-        """``deaf``: why this gateway may be missing events right now, or ``""``."""
+    async def tick(self, deaf: str, age: float = 0.0) -> None:
+        """``deaf`` and ``age``: see ``_intake``."""
+        self._check_clock()
         if deaf:
             self.gap(deaf)
         elif self.listening_since is None:
             self.listening_since = self.clock()
-        # After a stall this tick can run before the message that waited with it. By the next tick the loop
-        # has read everything that had arrived at this one.
-        self._heard_until, self._ticked = self._ticked, self.clock()
+        # What was read by now may still wait for its handler, behind this tick. By the next tick it has run.
+        self._heard_until, self._read_until = self._read_until, self.clock() - age
         await self._beat()
         for q in list(self.questions.values()):
             if q.busy:
@@ -193,20 +215,27 @@ class OwnerReach:
 
     def _gateway_beat(self, home: Path, q: _Question) -> float | str | None:
         """Up to when the gateway has handled its events, a reason to drop ``q``, or None when it was down all along."""
-        from gateway.status import normalize_updated_at, read_runtime_status, runtime_status_pid_is_live
+        from gateway.status import (
+            live_gateway_pid_for_home, normalize_updated_at, read_runtime_status, runtime_status_pid_is_live)
         name = "default" if home == self.root else home.name
         own = name == self.profile
         path = home / "gateway_state.json"
         state = read_runtime_status(path)
         if not own:
             if state is None:
-                return f"unknown: {name} has an unreadable state file" if path.exists() else None
+                if path.exists():
+                    return f"unknown: {name} has an unreadable state file"
+                beat_path = self._beat_path(name)
+                reported = beat_path.exists() and json.loads(
+                    beat_path.read_text(encoding="utf-8-sig"))["at"] > q.since - BEAT_STALE_S
+                alive = reported or live_gateway_pid_for_home(home)
+                return f"unknown: {name} runs without a state file" if alive else None
             if not runtime_status_pid_is_live(state):
                 stamp = normalize_updated_at(state.get("updated_at"))
                 down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.since - BEAT_STALE_S
                 return None if down_before else f"unknown: {name} stopped after the question"
         beat = json.loads(self._beat_path(name).read_text(encoding="utf-8-sig"))
-        if beat["pid"] != (state["pid"] if state and not own else os.getpid()) or beat["at"] < self.clock() - BEAT_STALE_S:
+        if beat["pid"] != (state["pid"] if state and not own else os.getpid()) or abs(self.clock() - beat["at"]) > BEAT_STALE_S:
             return f"unknown: {name} does not report"
         event = beat["owner"]
         if event and event["at"] >= q.since:
@@ -249,6 +278,7 @@ class OwnerReach:
             if why:
                 await self._drop(q, why)
                 return
+            self._check_clock()
             why, _ = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
             if why or not self._open(q):
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
@@ -300,18 +330,19 @@ class OwnerReach:
         return self.dir / "gateways" / f"{name}.json"
 
     async def _beat(self) -> None:
-        beat = {"pid": os.getpid(), "at": self.clock(), "heard_until": self._heard_until,
+        self._beats += 1
+        beat = {"pid": os.getpid(), "n": self._beats, "at": self.clock(), "heard_until": self._heard_until,
                 "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event}
         await asyncio.to_thread(self._write_beat, beat)
 
     def _write_beat(self, beat: dict) -> None:
         with self._beat_lock:
-            if beat["at"] < self._beat_written:
+            if beat["n"] < self._beat_written:
                 return  # a newer beat, which carries this one's event, is already on disk
             path = self._beat_path(self.profile)
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json_write(path, beat, mode=0o600)
-            self._beat_written = beat["at"]
+            self._beat_written = beat["n"]
 
     async def _record_event(self, cancelled: list[_Question], why: str) -> None:
         await self._beat()
@@ -351,26 +382,59 @@ class OwnerReach:
 # ── the gateway's side ──────────────────────────────────────────────────────────────────────────
 
 _active: Optional[OwnerReach] = None
+_failed: set[str] = set()
 
 
-def saw(adapter: Any, user_id: Any, kind: str) -> None:
-    """A person did something on ``adapter``'s platform. Never raises into the platform handler."""
-    try:
-        if _active is not None and _active.is_owner(adapter.platform.value, user_id):
-            _active.saw(adapter.platform.value, kind)
-    except Exception:
-        logger.exception("owner reach: event not recorded")
-
-
-def saw_somebody(platform: str, kind: str, idle: float = 0.0) -> None:
-    """Input that carries no person to match (desktop, web, CLI, API server), so it may be him. Never raises."""
-    try:
+def _hook_failed(name: str) -> None:
+    if name not in _failed:
+        _failed.add(name)
+        logger.exception("owner reach: %s failed (logged once); nothing is sent for questions open now", name)
+    with contextlib.suppress(Exception):
         if _active is not None:
-            _active.saw(platform, kind, idle)
-    except Exception:
-        logger.exception("owner reach: event not recorded")
+            _active.gap(f"{name} failed")
 
 
+def _hook(fn: Callable) -> Callable:
+    """Every function that an intake or turn path calls: a failure here is ours alone. It counts as a gap."""
+    name = getattr(fn, "__qualname__", repr(fn))
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def guarded_async(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except Exception:  # health: allow BLE001 -- ours must never reach the caller; _hook_failed logs the traceback
+                _hook_failed(name)
+        return guarded_async
+
+    @functools.wraps(fn)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception:  # health: allow BLE001 -- ours must never reach the caller; _hook_failed logs the traceback
+            _hook_failed(name)
+    return guarded
+
+
+def read_input(read: Callable, *args: Any) -> None:
+    """Run an adapter's own reader of raw input as a hook."""
+    _hook(read)(*args)
+
+
+@_hook
+def saw(adapter: Any, user_id: Any, kind: str) -> None:
+    """A person did something on ``adapter``'s platform."""
+    if _active is not None and _active.is_owner(adapter.platform.value, user_id):
+        _active.saw(adapter.platform.value, kind)
+
+
+@_hook
+def saw_somebody(platform: str, kind: str, idle: float = 0.0) -> None:
+    """Input that carries no person to match (desktop, web, CLI, API server), so it may be him."""
+    if _active is not None:
+        _active.saw(platform, kind, idle)
+
+
+@_hook
 def saw_request(request: Any) -> None:
     """One frame from a desktop, web or CLI client, or from a worker, on the session socket."""
     method = request.get("method") if isinstance(request, dict) else None
@@ -389,21 +453,27 @@ def saw_request(request: Any) -> None:
 
 
 def watch_listener(scope: Any, receive: Any) -> Any:
+    return _watched(scope, receive) or receive
+
+
+@_hook
+def _watched(scope: Any, receive: Any) -> Any:
     """Everything else on the gateway's HTTP listener: a request that changes something, a key typed into a terminal."""
     path = scope.get("path", "")
     if scope["type"] == "http" and scope.get("method") not in ("GET", "HEAD", "OPTIONS") and path not in _AUTOMATIC_PATHS:
         saw_somebody("local", f"{scope.get('method')} {path}")
     if scope["type"] != "websocket" or path in _QUIET_SOCKETS:
-        return receive
+        return None
 
     async def watched() -> Any:
         message = await receive()
-        if message["type"] == "websocket.receive":
+        if message.get("type") == "websocket.receive":
             saw_somebody("local", path)
         return message
     return watched
 
 
+@_hook
 def gap(why: str) -> None:
     if _active is not None:
         _active.gap(why)
@@ -417,22 +487,26 @@ class Asked:
     """The blocking questions of one message, from the moment the agent asked them."""
 
     def __init__(self, questions: list[dict]) -> None:
-        self.questions = [q["question"] for q in questions if q.get("blocking")]
+        self.questions: list[str] = []
         self.key, self.since = uuid.uuid4().hex, time.time()
+        self._read(questions)
 
+    @_hook
+    def _read(self, questions: list[dict]) -> None:
+        self.questions = [q["question"] for q in questions if q.get("blocking")]
+
+    @_hook
     async def posted(self, source: Any, result: Any, *, exact: bool = True) -> None:
         """The message is in the chat: start the timer. ``exact``: ``result`` names the message with the question."""
         if _active is None or not self.questions or not result.success:
             return
         more = f" (and {len(self.questions) - 1} more)" if len(self.questions) > 1 else ""
-        try:
-            await _active.arm(self.key, self.questions[0] + more, source, since=self.since,
-                              message_id=result.message_id if exact and not result.continuation_message_ids else None)
-        except Exception:
-            logger.exception("owner reach: question not timed")
+        await _active.arm(self.key, self.questions[0] + more, source, since=self.since,
+                          message_id=result.message_id if exact and not result.continuation_message_ids else None)
         if not self.questions:  # closed meanwhile, on the agent thread
             self.closed()
 
+    @_hook
     def closed(self) -> None:
         """The question is no longer open: answered, cancelled or timed out."""
         self.questions = []
@@ -447,20 +521,27 @@ def configured_owner_ids() -> dict[str, frozenset[str]]:
     return {str(p): frozenset(map(str, v if isinstance(v, list) else [v])) for p, v in ids.items() if v}
 
 
-def _deaf(runner: Any, ids: dict[str, frozenset[str]]) -> str:
-    """Why this gateway may be missing something the owner does, or ``""``."""
+def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, float]:
+    """``(why this gateway may be missing something the owner does or "", seconds since all its input was read)``."""
+    primary = runner._primary_profile_name or "default"
+    for name in runner._served_profile_homes or {}:
+        if name != primary and (name not in runner._profile_configs or name in (runner._unreadable_signatures or {})):
+            return f"the config of profile {name} did not load", 0.0
     states = [runner._primary_platform_states()]
     states += [runner._secondary_platform_states(name) for name in runner._profile_adapters.keys() | runner._profile_failed_platforms.keys()]
     for name, state in (item for s in states for item in s.items()):
         if state in ("retrying", "unavailable"):
-            return f"{name} is {state}"
+            return f"{name} is {state}", 0.0
+    oldest = 0.0
     for adapters in (runner.adapters, *runner._profile_adapters.values()):
         for platform, adapter in adapters.items():
             if platform.value not in ids and platform.value not in NAMES_NOBODY:
-                return f"no owner id for {platform.value}"
-            if not adapter.intake_healthy:
-                return f"{platform.value} intake not certain"
-    return ""
+                return f"no owner id for {platform.value}", 0.0
+            age = adapter.intake_age
+            if age is None or age > BEAT_STALE_S:
+                return f"{platform.value} intake not certain", 0.0
+            oldest = max(oldest, age)
+    return "", oldest
 
 
 async def watch(runner: Any) -> None:
@@ -473,5 +554,5 @@ async def watch(runner: Any) -> None:
     reach = _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids)
     logger.info("owner reach: on (off switch: %s)", reach.dir / "OFF")
     while runner._running:
-        await reach.tick(_deaf(runner, ids))
+        await reach.tick(*_intake(runner, ids))
         await asyncio.sleep(TICK_S)

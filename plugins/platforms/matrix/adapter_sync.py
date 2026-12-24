@@ -1,7 +1,7 @@
 """Matrix sync-loop helpers split out of adapter.py: which sync errors are permanent, is it still syncing."""
 
 import time
-from typing import Any
+from typing import Any, Optional
 
 
 # Auth errcodes that genuinely require re-authentication (never retried).
@@ -36,7 +36,7 @@ def _is_permanent_matrix_auth_error(exc: BaseException) -> bool:
 
 class MatrixIntakeMixin:
     is_connected: bool
-    _last_sync_ts: float
+    _sync_read_at: Optional[float] = None  # when the last answered /sync was asked for (monotonic)
 
     def note_sync(self: Any, sync_data: dict[str, Any]) -> None:
         """Every event of one /sync answer as the homeserver sent it: encrypted ones name their sender too."""
@@ -54,6 +54,7 @@ class MatrixIntakeMixin:
                             self.note_inbound(person, str(event.get("type")))
 
     @property
-    def intake_healthy(self) -> bool:
-        """The 30 s long poll answered lately. A failing sync loop leaves the adapter "connected"."""
-        return self.is_connected and time.time() - self._last_sync_ts < 90
+    def intake_age(self) -> Optional[float]:
+        """An answer holds what came before its request. None is asked for while a batch is handled, and a failing
+        sync loop leaves the adapter "connected"."""
+        return time.monotonic() - self._sync_read_at if self.is_connected and self._sync_read_at is not None else None
