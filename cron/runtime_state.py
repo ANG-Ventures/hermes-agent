@@ -104,6 +104,8 @@ RUNTIME_FIELDS = frozenset({
     "replay_pending", "next_run_expr",
     # per-run fields of the merged upstream scheduler (hermes-home 19632)
     "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
+    # mark_job_run: the execution ids journal recovery can still replay; new on every canonical run (t_58184a24)
+    "canonical_completions",
 })
 REPEAT_COMPLETED = "repeat.completed"
 

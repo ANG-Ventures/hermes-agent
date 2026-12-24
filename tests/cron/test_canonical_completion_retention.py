@@ -24,3 +24,16 @@ def test_completion_ids_retire_with_their_journal(tmp_path, monkeypatch):
         # The still-journaled completion replayed by recovery is a no-op, not a second run.
         assert jobs.mark_job_run(job_id, True, execution_id='pending') is True
         assert jobs.get_job(job_id)['repeat']['completed'] == completed
+
+
+def test_completion_ids_never_reach_the_tracked_definitions(tmp_path, monkeypatch):
+    """t_58184a24: the ids change on every run; in jobs.json they held hermes-home's cron committer for hours."""
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('HERMES_CRON_DEFINITIONS_ONLY', '1')
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job_id = jobs.create_job(prompt='report', schedule='every 1m', deliver='local')['id']
+        _fire(job_id, 'run-1')
+        jobs.update_job(job_id, {'name': 'renamed'})  # a definition save rewrites the tracked file
+        text = next(tmp_path.rglob('jobs.json')).read_text(encoding='utf-8')
+        assert 'renamed' in text and 'canonical_completions' not in text
+        assert jobs.get_job(job_id)['canonical_completions'] == ['run-1']
