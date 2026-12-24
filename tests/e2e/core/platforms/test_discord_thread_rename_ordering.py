@@ -17,17 +17,18 @@ import pytest
 
 import plugins.platforms.discord.adapter as discord_platform
 from gateway.config import PlatformConfig
+from tests.e2e.core.platforms._sdk import require_sdk
 
 
 @pytest.mark.asyncio
 async def test_batched_thread_updates_retire_the_alias_through_connected_bot(monkeypatch: pytest.MonkeyPatch) -> None:
     # The parent E2E conftest installs SDK mocks. Require the real messaging
-    # extra here: an absent dependency must fail the owning CI lane, never skip.
+    # extra here: an absent dependency fails the owning CI lane (``require_sdk``).
     with patch.dict(sys.modules):
         for name in tuple(sys.modules):
             if name == "discord" or name.startswith("discord."):
                 del sys.modules[name]
-        discord = importlib.import_module("discord")
+        discord = require_sdk("discord")
         commands = importlib.import_module("discord.ext.commands")
         state_type = importlib.import_module("discord.state").ConnectionState
         monkeypatch.setattr(discord_platform, "discord", discord)

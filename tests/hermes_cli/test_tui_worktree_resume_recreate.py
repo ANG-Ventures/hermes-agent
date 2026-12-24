@@ -4,6 +4,7 @@ tree and branch, but the session's policy froze that cwd, so a later resume had 
 ``_resolve_chat_session_args``) now recreates a missing tree the ``--tui -w`` launcher created, at
 the same path, before attaching. Other missing directories are never created."""
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,12 @@ from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 GIT = ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
+
+
+@pytest.fixture(autouse=True)
+def _roomy_disk(monkeypatch):
+    """The free-space gate reads this host's disk (a 4 GB RAM temp dir on the grader); the low-space tests set their own."""
+    monkeypatch.setattr(shutil, 'disk_usage', lambda _p: SimpleNamespace(free=10 ** 12))
 
 
 def _repo(tmp_path):

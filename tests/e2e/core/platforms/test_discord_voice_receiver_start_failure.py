@@ -9,7 +9,6 @@ this (the Discord extra is outside the unit lane).
 
 from __future__ import annotations
 
-import importlib
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,6 +16,7 @@ import pytest
 
 import plugins.platforms.discord.adapter as discord_platform
 from gateway.config import PlatformConfig
+from tests.e2e.core.platforms._sdk import require_sdk
 
 
 @pytest.mark.asyncio
@@ -26,7 +26,7 @@ async def test_join_whose_receiver_cannot_start_raises_and_leaves(monkeypatch: p
         for name in tuple(sys.modules):
             if name == "discord" or name.startswith("discord."):
                 del sys.modules[name]
-        discord = importlib.import_module("discord")
+        discord = require_sdk("discord")
         monkeypatch.setattr(discord_platform, "discord", discord)
         monkeypatch.setattr(discord_platform, "DISCORD_AVAILABLE", True)
         channel = MagicMock(id=7)

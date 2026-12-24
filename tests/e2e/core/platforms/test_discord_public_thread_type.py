@@ -8,7 +8,6 @@ SDK contract; ``tests/gateway`` checks the same calls without the Discord extra.
 
 from __future__ import annotations
 
-import importlib
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +17,7 @@ import pytest
 
 import plugins.platforms.discord.adapter as discord_platform
 from gateway.config import PlatformConfig
+from tests.e2e.core.platforms._sdk import require_sdk
 
 
 class _RecordingHttp:
@@ -49,12 +49,12 @@ async def test_handoff_thread_is_created_public(
     monkeypatch: pytest.MonkeyPatch, channel_type: int, wire_types: list[Any], thread_id: str | None,
 ) -> None:
     # The parent E2E conftest installs SDK mocks. Require the real messaging
-    # extra here: an absent dependency must fail the owning CI lane, never skip.
+    # extra here: an absent dependency fails the owning CI lane (``require_sdk``).
     with patch.dict(sys.modules):
         for name in tuple(sys.modules):
             if name == "discord" or name.startswith("discord."):
                 del sys.modules[name]
-        discord = importlib.import_module("discord")
+        discord = require_sdk("discord")
         monkeypatch.setattr(discord_platform, "discord", discord)
         monkeypatch.setattr(discord_platform, "DISCORD_AVAILABLE", True)
         http = _RecordingHttp()

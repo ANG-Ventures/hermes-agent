@@ -826,6 +826,7 @@ def test_no_hidden_file_is_named_at_the_profile_home_in_any_home_mode(tmp_path, 
     (tmp_path / "link").symlink_to(home)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "vh"))
     monkeypatch.setenv("TERMINAL_HOME_MODE", mode)
+    monkeypatch.setattr("hermes_constants.is_container", lambda: False)  # "auto" means profile in a container
     assert (_make_run_env({}).get("HOME") == str(home)) is (mode in ("profile", "isolated"))
     _assert_home_not_named(lambda limit: _j(search_tool("NOTE_TOKEN", path=str(tmp_path / root), limit=limit,
                                                         task_id=f"t-ig-ph-{mode}-{root}")), noted)
