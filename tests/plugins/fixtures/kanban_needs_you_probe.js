@@ -38,4 +38,13 @@ assert(flat(spend).some((n) => n.tag === "img" && n.props.src === "https://x.tes
 assert(flat(spend).some((n) => n.props.href === "https://discord.com/channels/9/5"));
 const card = P.NeedsYouRow({ number: 2, row: row({ card: { id: "t_1", board: "ops" } }) });
 assert(flat(card).some((n) => n.props.href === "/kanban?task=t_1&board=ops"));  // no ``view``: it would reopen the list
+// The page says how many questions it leaves out, and why.
+const page = (data) => {
+  const state = [data, null];
+  return text(new Function("h", "cn", "useI18n", "useState", "useEffect", "Button", "NeedsYouRow",
+    ["tx", "needsYouExample", "NeedsYouView"].map(fn).join("\n") + "\nreturn NeedsYouView;")(
+    h, () => "", () => ({ t: null }), () => [state.shift(), () => {}], () => {}, "button", "row")({}));
+};
+assert(page({ rows: [], unread: [], left_out: ["2 not put to you", "1 other"] }).includes("Questions left out: 2 not put to you; 1 other"));
+assert(!page({ rows: [], unread: [], left_out: [] }).includes("left out"));
 console.log("PASS");

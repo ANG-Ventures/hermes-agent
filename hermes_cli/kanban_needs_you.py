@@ -1,7 +1,8 @@
-"""The dashboard's read-only "Needs you" list: open saved questions plus cards in the owner's lane.
+"""The dashboard's read-only "Needs you" list: open saved questions put to the owner plus cards in their lane.
 
 Questions come from every profile's ``gateway/ask_store`` directory, cards from every live board. Nothing
-here writes. What cannot be read is named in ``unread`` instead of being left out silently.
+here writes. What cannot be read is named in ``unread``, and questions not shown to be the
+owner's are counted in ``left_out``, instead of being dropped silently.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -65,26 +67,44 @@ def _homes() -> list[Path]:
     return [root, *sorted(p for p in (root / "profiles").glob("*") if p.is_dir())]
 
 
-def _questions(homes: list[Path], unread: list[str]) -> list[dict]:
-    owner = str(cfg_get(load_root_config(), "discord", "ask_owner_id") or "").strip()
-    rows = []
+def _questions(homes: list[Path], unread: list[str]) -> tuple[list[dict], list[str]]:
+    """The open questions put to the owner, and how many others were left out, by reason.
+
+    A record names the person asked by that platform's user id, so only ``<platform>.ask_owner_id`` can say
+    it is the owner. Whatever cannot be shown to be theirs is counted, never listed.
+    """
+    config = load_root_config()
+    rows, others, unparsed = [], 0, 0
+    no_owner: Counter[str] = Counter()
     for home in homes:
         for path, record in ask_store.records(ask_store.asks_dir(home)):
             if record is None:
                 unread.append(f"saved question {path.stem[:8]}")
                 continue
-            asked_of = str(record.get("user_id") or "")
-            on_discord = (parse_session_key(record["session_key"]) or {}).get("platform") == "discord"
-            if owner and on_discord and asked_of.isdigit() and asked_of != owner:
-                continue  # somebody else's question
+            still_open = [(i, q) for i, q in enumerate(record["questions"]) if ask_store.is_open(q)]
+            chat = parse_session_key(record["session_key"])
+            if chat is None:
+                unparsed += len(still_open)
+                continue
+            owner = str(cfg_get(config, chat["platform"], "ask_owner_id") or "").strip()
+            if not owner:
+                no_owner[chat["platform"]] += len(still_open)
+                continue
+            if str(record.get("user_id") or "") != owner:
+                others += len(still_open)
+                continue
             rows += [{
                 "id": f"{record['id']}:{i}", "question": q["question"],
                 "options": _options(q["choices"], recommend=not q.get("hands_on")),
-                "irreversible": bool(q["irreversible"]), "blocks": q.get("blocks") or None, "link": _link(q.get("link")),
+                "irreversible": q["irreversible"], "blocks": q.get("blocks") or None, "link": _link(q.get("link")),
                 "asked_at": record.get("asked_at") or path.stat().st_mtime, "card": None,
-                "session": {"key": record["session_key"]},
-            } for i, q in enumerate(record["questions"]) if ask_store.is_open(q)]
-    return rows
+                "session": (home, "key", record["session_key"]),
+            } for i, q in still_open]
+    reasons = [(others, "not put to you (to somebody else, or in a turn no person started)"),
+               *((n, f"from {platform}, where your user id is not set ({platform}.ask_owner_id)")
+                 for platform, n in sorted(no_owner.items())),
+               (unparsed, "whose chat could not be told from its record")]
+    return rows, [f"{n} {why}" for n, why in reasons if n]
 
 
 def _board_cards(slug: str, lane: str) -> list[dict]:
@@ -97,7 +117,7 @@ def _board_cards(slug: str, lane: str) -> list[dict]:
             "options": _options(["Done", "Not today"], recommend=False), "irreversible": False,
             "blocks": "; ".join(card["waiting"]) or None, "link": links[0] if links else None,
             "asked_at": card["created_at"], "card": {"id": card["id"], "board": slug},
-            "session": {"id": card["session_id"]},
+            "session": (None, "id", card["session_id"]),
         })
     return rows
 
@@ -127,34 +147,40 @@ def _chat(origin: Any) -> Optional[dict]:
 
 
 def _attach_chats(rows: list[dict], homes: list[Path], unread: list[str]) -> None:
-    """Replace each row's ``session`` with the ``chat`` it was asked in, looked up once per session."""
-    wanted = {next(iter(row["session"].items())) for row in rows}
+    """Replace each row's ``session`` (``(home, kind, value)``) with the ``chat`` it was asked in.
+
+    Profiles can share a session key, so a question's is looked up only in the profile that saved it. A card
+    names a session id, which is unique, without its profile (``home`` None): every profile is tried.
+    """
+    wanted = {row["session"] for row in rows}
     chats: dict[tuple, Optional[dict]] = {}
     for home in homes:
-        missing = [key for key in wanted if key[1] and key not in chats]
+        missing = [want for want in wanted if want[2] and want not in chats and want[0] in (None, home)]
         if not missing or not (home / "state.db").is_file():
             continue
         try:
             with open_persistence_reader(home) as store:
-                for kind, value in missing:
+                for want in missing:
+                    _, kind, value = want
                     ref = store.sessions.title_by_id_or_key(session_key=value) if kind == "key" else None
                     record = store.sessions.get(ref.session_id if ref else value) if ref or kind == "id" else None
                     if record is not None:
-                        chats[kind, value] = _chat(dict(record.origin) if record.origin else None)
+                        chats[want] = _chat(dict(record.origin) if record.origin else None)
         except (OSError, *STORE_FAILURES):
             logger.warning("needs-you: sessions of %s cannot be read", home, exc_info=True)
             unread.append(f"chats of {home.name}")
     for row in rows:
-        row["chat"] = chats.get(next(iter(row.pop("session").items())))
+        row["chat"] = chats.get(row.pop("session"))
 
 
 def collect(lane: str) -> dict:
-    """``{"rows": newest first, "unread": [what could not be read]}``."""
+    """``{"rows": newest first, "unread": [what could not be read], "left_out": [how many questions, why]}``."""
     homes, unread = _homes(), []
-    rows = _questions(homes, unread) + _cards(lane, unread)
+    questions, left_out = _questions(homes, unread)
+    rows = questions + _cards(lane, unread)
     _attach_chats(rows, homes, unread)
     rows.sort(key=lambda row: row["asked_at"], reverse=True)
-    return {"rows": rows, "unread": unread}
+    return {"rows": rows, "unread": unread, "left_out": left_out}
 
 
 def enabled() -> bool:

@@ -1748,6 +1748,8 @@
       error ? h("div", { className: "text-xs text-destructive" }, error) : null,
       data && data.unread.length ? h("div", { className: "hermes-kanban-needs-typed" },
         tx(t, "needsYou.unread", "Not shown, could not be read: "), data.unread.join(", ")) : null,
+      data && data.left_out.length ? h("div", { className: "hermes-kanban-needs-meta" },
+        tx(t, "needsYou.leftOut", "Questions left out: "), data.left_out.join("; ")) : null,
       !data && !error ? h("p", null, tx(t, "needsYou.loading", "Loading…")) : null,
       data && !rows.length ? h("p", null, tx(t, "needsYou.empty", "Nothing is waiting on you.")) : null,
       rows.length ? h("p", { className: "hermes-kanban-needs-meta" },

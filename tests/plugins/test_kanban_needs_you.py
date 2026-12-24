@@ -37,8 +37,11 @@ def client(home):
     return TestClient(app)
 
 
-def _on(home, extra=""):
-    (home / "config.yaml").write_text(f"dashboard:\n  kanban:\n    needs_you: human:alex\n{extra}")
+OWNER = "discord:\n  ask_owner_id: '42'\n"
+
+
+def _on(home, owners=OWNER, lane="human:alex"):
+    (home / "config.yaml").write_text(f"dashboard:\n  kanban:\n    needs_you: {lane}\n{owners}")
 
 
 def _save(home, asked_at, *questions, user_id="42", key="agent:main:discord:thread:5:5"):
@@ -55,6 +58,14 @@ def test_off_by_default(client, home):
     assert client.get("/api/plugins/kanban/config").json()["needs_you"] is False
 
 
+@pytest.mark.parametrize("lane, status", [
+    ("human", 200), ("Human:Alex", 200), ("'human:'", 404), ("coder", 404), ("humanoid", 404), ("true", 404)])
+def test_only_a_human_lane_switches_the_list_on(client, home, lane, status):
+    _on(home, lane=lane)
+    assert client.get(URL).status_code == status
+    assert client.get("/api/plugins/kanban/config").json()["needs_you"] is (status == 200)
+
+
 def test_open_questions_of_every_agent_newest_first(client, home):
     _on(home)
     _save(home, 100, {"question": "Old?"}, {"question": "Settled?", "closed_at": 5.0})
@@ -66,7 +77,7 @@ def test_open_questions_of_every_agent_newest_first(client, home):
     assert new["blocks"] == "The release" and new["irreversible"] is True
     assert new["link"] == {"url": "https://x.test/a.png", "image": True}
     assert [o["recommended"] for o in old["options"]] == [True, False]
-    assert data["unread"] == []
+    assert data["unread"] == [] and data["left_out"] == []
 
 
 def test_records_saved_before_the_list_existed_are_shown(client, home):
@@ -74,7 +85,7 @@ def test_records_saved_before_the_list_existed_are_shown(client, home):
     directory = ask_store.asks_dir(home)
     directory.mkdir(parents=True)
     (directory / "a.json").write_text(json.dumps({
-        "id": "a", "user_id": "42", "session_key": "k",
+        "id": "a", "user_id": "42", "session_key": "agent:main:discord:dm:5",
         "questions": [{"question": "Q?", "choices": ["A", "B"], "irreversible": False, "prefix": "", "answer": None}]}))
     (directory / "b.json").write_text("{broken")
     data = client.get(URL).json()
@@ -83,13 +94,50 @@ def test_records_saved_before_the_list_existed_are_shown(client, home):
     assert data["unread"] == ["saved question b"]
 
 
-def test_somebody_elses_question_is_left_out(client, home):
-    _on(home, "discord:\n  ask_owner_id: '42'\n")
+def test_only_questions_put_to_the_owner_on_that_platform_are_listed(client, home):
+    _on(home, OWNER + "slack:\n  ask_owner_id: U42\n")
     _save(home, 1, {"question": "Mine?"})
-    _save(home, 2, {"question": "Theirs?"}, user_id="77")
-    _save(home, 3, {"question": "From cron?"}, user_id="system:cron")
-    _save(home, 4, {"question": "Telegram?"}, user_id="77", key="agent:main:telegram:dm:77")  # another id space
-    assert [r["question"] for r in client.get(URL).json()["rows"]] == ["Telegram?", "From cron?", "Mine?"]
+    _save(home, 2, {"question": "Theirs?"}, {"question": "Theirs too?"}, {"question": "Settled?", "closed_at": 5.0}, user_id="77")
+    _save(home, 3, {"question": "Bot turn?"}, user_id="")
+    _save(home, 4, {"question": "Slack, mine?"}, user_id="U42", key="agent:main:slack:dm:T1AA:D1AA")
+    _save(home, 5, {"question": "Slack, theirs?"}, user_id="U77", key="agent:main:slack:dm:T1AA:D2AA")
+    _save(home, 6, {"question": "Telegram?"}, user_id="77", key="agent:main:telegram:dm:77")
+    _save(home, 7, {"question": "Same number elsewhere?"}, user_id="42", key="agent:main:telegram:dm:42")
+    _save(home, 8, {"question": "No chat?"}, key="k")
+    data = client.get(URL).json()
+    assert [r["question"] for r in data["rows"]] == ["Slack, mine?", "Mine?"]
+    assert data["left_out"] == [
+        "4 not put to you (to somebody else, or in a turn no person started)",
+        "2 from telegram, where your user id is not set (telegram.ask_owner_id)",
+        "1 whose chat could not be told from its record"]
+
+
+def test_without_an_owner_id_no_question_is_listed(client, home):
+    _on(home, owners="")
+    _save(home, 1, {"question": "Whose?"})
+    data = client.get(URL).json()
+    assert data["rows"] == []
+    assert data["left_out"] == ["1 from discord, where your user id is not set (discord.ask_owner_id)"]
+
+
+GOOD = {"question": "Q?", "choices": ["A", "B"], "irreversible": False, "prefix": "", "answer": None}
+
+
+@pytest.mark.parametrize("change", [
+    [], {}, None, 7, {"questions": []}, {"questions": {}}, {"questions": ["Q?"]}, {"id": None}, {"session_key": None},
+    {"asked_at": "today"}, {"asked_at": float("nan")},
+    *({"questions": [{k: v for k, v in GOOD.items() if k != gone}]} for gone in ("question", "choices", "irreversible", "answer")),
+    {"questions": [{**GOOD, "choices": []}]}, {"questions": [{**GOOD, "choices": [1, 2]}]},
+    {"questions": [{**GOOD, "blocks": {"a": 1}}]}])
+def test_a_saved_file_of_the_wrong_shape_is_named_not_fatal(client, home, change):
+    _on(home)
+    _save(home, 1, {"question": "Fine?"})
+    record = {"id": "bad", "user_id": "42", "session_key": "agent:main:discord:dm:5", "asked_at": 2.0, "questions": [GOOD]}
+    bad = {**record, **change} if change and isinstance(change, dict) else change
+    (ask_store.asks_dir(home) / "bad.json").write_text(json.dumps(bad))
+    data = client.get(URL).json()
+    assert [r["question"] for r in data["rows"]] == ["Fine?"]
+    assert data["unread"] == ["saved question bad"]
 
 
 def test_only_owner_cards_that_wait_on_the_owner(client, home):
@@ -121,18 +169,45 @@ def test_triage_shows_only_the_card_that_kept_blocking_on_the_owner(client, home
     assert [r["question"] for r in client.get(URL).json()["rows"]] == ["Pick a vendor"]
 
 
-def test_chat_link_comes_from_the_asking_session(client, home):
+KEY = "agent:main:discord:thread:5:5"
+
+
+def _session(home, name, scope):
     from persistence.conversation.sessions import NewSession
     from persistence_assembly import open_persistence, profile_scope
 
-    _on(home)
+    home.mkdir(parents=True, exist_ok=True)
     with open_persistence(profile_scope(home=home)) as store:
-        store.sessions.create(NewSession(
-            session_id="s1", source="discord", session_key="agent:main:discord:thread:5:5",
-            origin={"platform": "discord", "chat_id": "5", "chat_name": "Lab / #bench", "scope_id": "9"}))
-    _save(home, 1, {"question": "Q?"})
-    assert client.get(URL).json()["rows"][0]["chat"] == {
-        "name": "Lab / #bench", "url": "https://discord.com/channels/9/5"}
+        store.sessions.create(NewSession(session_id=f"s-{scope}", source="discord", session_key=KEY, origin={
+            "platform": "discord", "chat_id": "5", "chat_name": name, "scope_id": scope}))
+
+
+def test_chat_link_comes_from_the_profile_that_saved_the_question(client, home):
+    _on(home)
+    work = home / "profiles" / "work"
+    _session(home, "Root / #bench", "9")
+    _session(work, "Work / #bench", "8")
+    _save(home, 1, {"question": "Root?"})
+    _save(work, 2, {"question": "Work?"})
+    assert [r["chat"] for r in client.get(URL).json()["rows"]] == [
+        {"name": "Work / #bench", "url": "https://discord.com/channels/8/5"},
+        {"name": "Root / #bench", "url": "https://discord.com/channels/9/5"}]
+
+
+@pytest.mark.parametrize("asked_in, known_in", [(".", "profiles/work"), ("profiles/work", ".")])
+def test_another_profiles_chat_is_never_shown(client, home, asked_in, known_in):
+    _on(home)
+    _session(home / known_in, "Other / #bench", "8")
+    _save(home / asked_in, 1, {"question": "Q?"})
+    assert [r["chat"] for r in client.get(URL).json()["rows"]] == [None]
+
+
+def test_a_cards_chat_is_found_in_whichever_profile_has_the_session(client, home):
+    _on(home)
+    _session(home / "profiles" / "work", "Work / #bench", "8")
+    with kbc.connect(board="default") as conn:
+        kb.create_task(conn, title="Plug it in", assignee="human:alex", session_id="s-8")
+    assert [r["chat"]["name"] for r in client.get(URL).json()["rows"]] == ["Work / #bench"]
 
 
 @pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///etc/passwd", "https://", "https://[::1", None])

@@ -91,8 +91,25 @@ def save_typed(directory: Path, questions: list[dict], *, user_id: Any, session_
         write(directory / f"{record['id']}.json", record)
 
 
+def _well_formed(record: Any) -> bool:
+    """Whether a saved file has the shape ``new_record`` writes (``asked_at`` came later, so it may be absent)."""
+    if not isinstance(record, dict) or not isinstance(record.get("questions"), list) or not record["questions"]:
+        return False
+    asked_at = record.get("asked_at", 0)
+    return (isinstance(record.get("id"), str) and isinstance(record.get("session_key"), str)
+            and isinstance(asked_at, (int, float)) and 0 <= asked_at < 1e12  # also refuses NaN
+            and all(_well_formed_question(q) for q in record["questions"]))
+
+
+def _well_formed_question(q: Any) -> bool:
+    return (isinstance(q, dict) and "answer" in q and isinstance(q.get("question"), str)
+            and isinstance(q.get("irreversible"), bool) and isinstance(q.get("blocks") or "", str)
+            and isinstance(q.get("choices"), list) and bool(q["choices"])
+            and all(isinstance(choice, str) for choice in q["choices"]))
+
+
 def records(directory: Path) -> Iterator[tuple[Path, Optional[dict]]]:
-    """Every saved record; ``None`` for a file that cannot be read."""
+    """Every saved record; ``None`` for a file that cannot be read or is not a question record."""
     for path in sorted(directory.glob("*.json")):
         try:
             record = load(path)
@@ -100,8 +117,14 @@ def records(directory: Path) -> Iterator[tuple[Path, Optional[dict]]]:
             logger.warning("saved question %s cannot be read", path, exc_info=True)
             yield path, None
             continue
-        if record is not None:
+        if record is None:  # answered or closed meanwhile (or a bare ``null``)
+            if path.exists():
+                yield path, None
+        elif _well_formed(record):
             yield path, record
+        else:
+            logger.warning("saved question %s has the wrong shape", path)
+            yield path, None
 
 
 def close(directory: Path, refs: list[str], *, session_key: str) -> dict:

@@ -1311,7 +1311,7 @@ All routes are mounted under `/api/plugins/kanban/` and protected by the dashboa
 | `DELETE` | `/links?parent_id=…&child_id=…` | Remove a dependency |
 | `POST` | `/dispatch?max=…&dry_run=…` | Nudge the dispatcher — skip the 60 s wait. Honours `kanban.max_in_progress` and `kanban.max_in_progress_per_profile`; `max` replaces `kanban.max_spawn` only |
 | `GET` | `/config` | Read `dashboard.kanban` preferences from `config.yaml` — `default_tenant`, `lane_by_profile`, `include_archived_by_default`, `render_markdown`, and whether `needs_you` is on |
-| `GET` | `/needs-you` | Open saved questions and the owner's cards across every board and agent, newest first, plus `unread` (sources that could not be read). 404 while `dashboard.kanban.needs_you` is off |
+| `GET` | `/needs-you` | Open saved questions and the owner's cards across every board and agent, newest first, plus `unread` (sources that could not be read) and `left_out` (how many questions were left out, and why). 404 while `dashboard.kanban.needs_you` is off |
 | `WS` | `/events?since=<event_id>` | Live stream of `task_events` rows. Without `since` the stream starts at the board's current tail (the `/board` snapshot already holds the past); pass `since=<latest_event_id>` to catch up from there, or `since=0` to replay history |
 
 Every handler is a thin wrapper — the plugin is ~700 lines of Python (router + WebSocket tail + bulk batcher + config reader) and adds no new business logic. A tiny `_conn()` helper opens `kanban.db` through `connect()`, which initializes it on the first read or write in each process and skips the schema pass and integrity probe after that, so a fresh install works whether the user opened the dashboard first, hit the REST API directly, or ran `hermes kanban init`.
@@ -1336,10 +1336,19 @@ Each key is optional and falls back to the shown default.
 
 `dashboard.kanban.needs_you` is off by default. Set it to the lane your own cards are assigned to (`human` or `human:<name>`) in the main `config.yaml`, and the Kanban tab gets a **Needs you** button (`/kanban?view=needs-you` opens it directly). The list is read-only and shows, newest first:
 
-- every open question an agent asked with `clarify(wait=false)`, from every agent, with its options, what waits on it, its picture or page, and a link to the chat;
+- every open question an agent put to you with `clarify(wait=false)`, from every agent, with its options, what waits on it, its picture or page, and a link to the chat;
 - every card in your lane that is ready for you: not done, not scheduled for later, and not waiting on another card.
 
-You answer in the linked chat. A question that spends money or cannot be undone says so. With `discord.ask_owner_id` set, questions put to other people are left out.
+You answer in the linked chat. A question that spends money or cannot be undone says so.
+
+A question is listed only when it was put to you on that platform, so set your user ID for each platform you are asked on, in the main `config.yaml`. The page says how many questions it left out and why: they were put to somebody else, they came from a turn no person started, that platform has no ID set, or their chat could not be told. Without any ID, only cards are listed.
+
+```yaml
+discord:
+  ask_owner_id: "123456789012345678"   # also decides whose button tap counts
+telegram:
+  ask_owner_id: "987654321"            # any other platform works the same way; used by this list only
+```
 
 While the list is on, agents are told to say what waits on each question, and to close a question they settled another way. Running conversations can still ask, and pick up the changed `clarify` tool in their next session. Set the key back to `""` to turn all of it off.
 
