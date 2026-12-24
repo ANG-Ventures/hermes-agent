@@ -50,6 +50,7 @@ def _subagent_auto_approve(command: str, description: str, **kwargs) -> str:
 
 # No person answers this callback, so approval/gate.py refuses it for a ``require_human`` prompt (an explicit
 # ``approvals.tools: ask`` rule) instead of letting it stand in for the human.
+_subagent_auto_approve._answers_itself = _subagent_auto_deny._answers_itself = True  # ty: ignore[missing-attribute] -- read by gate.nobody_to_answer
 _subagent_auto_approve._is_auto_approve = True  # ty: ignore[missing-attribute] -- marker read via getattr in approval/gate.py
 
 def _get_subagent_approval_callback():

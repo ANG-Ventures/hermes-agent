@@ -757,7 +757,7 @@ def run_mcp_operation(
     if refusal := preapproved.refuse(get_current_session_key(default=""), kind="connector request",
                                      target=f"MCP {action} {', '.join(names)}"):
         return tool_error(refusal)
-    if connection_callback is not None and (refusal := unattended_card_refusal()):
+    if refusal := unattended_card_refusal():
         return tool_error(refusal)
     plans = _plans(action, normalized)
     runner = open_runner(action, backend, plans=plans, client_redirect_uri=client_redirect_uri)

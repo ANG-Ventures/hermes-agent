@@ -1335,6 +1335,9 @@ def _bg_review_auto_deny(command, description, **kwargs):
     return "deny"
 
 
+_bg_review_auto_deny._answers_itself = True  # ty: ignore[missing-attribute] -- read by gate.nobody_to_answer
+
+
 def _bg_review_skip_secret(var_name, prompt, metadata=None):
     """Non-interactive secret capture: a skill the review opens never asks the user for a key.
 

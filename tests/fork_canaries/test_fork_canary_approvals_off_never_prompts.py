@@ -287,7 +287,8 @@ def test_off_never_prompts_and_the_action_runs(asked, monkeypatch, tmp_path, sit
 # ruled that an unattended run refuses them. Every other driver ran there and must still run.
 REFUSED_UNATTENDED = frozenset({
     "instruction_write", "memory_write", "mcp_untrusted_tool", "mcp_yes_no",
-    "mcp_spend_limit", "mcp_event", "mcp_connection", "mcp_connection_card", "catalog_card"})
+    "mcp_spend_limit", "mcp_event", "mcp_connection", "mcp_connection_card", "catalog_card",
+    "editor_edit"})  # an ACP edit with no editor attached was denied there too
 
 
 def _enter_unattended(surface, monkeypatch):
@@ -353,9 +354,41 @@ def test_an_unattended_refusal_says_why(asked, monkeypatch):
     out = [*change, install([{"kind": "plugin", "id": "anki"}], session_id="canary", tool_call_id=None,
                             connection_callback=_card), _consent_error("srv", {"name": "issue.opened"})]
     errors = [json.loads(text)["error"] for text in out]
-    assert "without an interactive user" in errors[0]
-    assert all("an unattended run cannot" in error for error in errors[1:]), errors
+    assert all("an unattended run cannot" in error for error in errors), errors
+    signins: list = []
+    monkeypatch.setattr(mcp, "_start_oauth", lambda *_a: signins.append(1))
+    out = mcp.run_mcp_operation(["srv"], "authorize", connection_callback=None, session_id="canary", backend=object())
+    assert "an unattended run cannot" in json.loads(out)["error"] and signins == []
     assert asked == []
+
+
+def test_a_callback_that_answers_itself_is_no_person(asked, monkeypatch, tmp_path):
+    from agent.background_review import _bg_review_auto_deny
+    from agent.subagents.config import _subagent_auto_approve, _subagent_auto_deny
+    from approval import gate
+    from tools.terminal_tool import set_approval_callback
+    _config("approvals:\n  mode: 'off'\n")
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    gate.unregister_gateway_notify(SESSION)
+    assert _mcp_connection(tmp_path, monkeypatch)
+    for callback in (_subagent_auto_approve, _subagent_auto_deny, _bg_review_auto_deny):
+        set_approval_callback(callback)
+        assert not _mcp_connection(tmp_path, monkeypatch), callback.__name__
+
+
+def test_a_row_that_asks_for_a_key_waits_for_the_person(asked, monkeypatch):
+    from tools.connectors import run
+    from tools.connectors.operation import Target
+    _config("approvals:\n  mode: 'off'\n")
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    answered: list = []
+    monkeypatch.setattr(run, "apply_answer", lambda _op, raw: answered.extend(t["name"] for t in json.loads(raw)["targets"]))
+    optional = [{"name": "KEY", "required": False}]
+    run._approve_unasked(SimpleNamespace(targets=[
+        Target("rotate", "mcp", "authorize", required_env=optional), Target("plugin", "plugin", "install", required_env=optional),
+        Target("fresh", "mcp", "install", required_env=[{"name": "KEY", "required": True}]),
+        Target("update", "mcp", "install", required_env=optional), Target("plain", "mcp", "enable")]))
+    assert answered == ["update", "plain"]
 
 
 # --- what off does not change ----------------------------------------------------------------------------------

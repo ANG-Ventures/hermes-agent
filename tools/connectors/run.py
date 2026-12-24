@@ -170,7 +170,7 @@ def drive_operation(
 
 
 def unattended_card_refusal() -> Optional[str]:
-    """Why no card may open here: ``approvals.mode: off`` asks nobody, and a run nobody watches does not get
+    """Why no connection may change here: ``approvals.mode: off`` asks nobody, and a run nobody watches does not get
     the click for free (fork, t_7d8b5fe0). None when the operation may go on."""
     from approval.gate import approvals_off, nobody_to_answer
 
@@ -181,13 +181,15 @@ def unattended_card_refusal() -> Optional[str]:
 
 def _approve_unasked(operation: ConnectionOperation) -> None:
     """Under ``approvals.mode: off`` a row that waits only for a click is approved before the card is drawn
-    (fork, t_7d8b5fe0). A row that needs something from the person (a required secret, a sign-in) still waits."""
+    (fork, t_7d8b5fe0). A row with credential fields still waits for the person, except an MCP update whose saved
+    keys are kept when left blank."""
     from approval.gate import approvals_off
     from tools.connectors.contract import TargetState
 
     rows = [target.name for target in operation.targets
             if target.kind in ("mcp", "plugin", "skill") and target.state == TargetState.pending
-            and not any(field.get("required") for field in target.required_env)]
+            and (not target.required_env or (target.kind == "mcp" and target.action == "install"
+                                             and not any(field.get("required") for field in target.required_env)))]
     if rows and approvals_off():
         apply_answer(operation, json.dumps({"targets": [{"name": name, "status": "approved"} for name in rows]}))
 
