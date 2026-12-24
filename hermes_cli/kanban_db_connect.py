@@ -1171,7 +1171,7 @@ def _initialization_signature():
     root = Path(__file__).parent
     digest = hashlib.sha256()
     for name in ("kanban_db_connect.py", "kanban_db.py", "kanban_failure_ownership.py",
-                 "kanban_lifecycle_guards.py"):
+                 "kanban_lifecycle_guards.py", "kanban_records_schema.py"):
         digest.update((root / name).read_bytes())
     return digest.hexdigest()
 
@@ -1831,6 +1831,12 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     if "artifact_pointer" not in cols:
         # After boomerang_wake (fresh column order). t_328f78fc; backfill is the module's CLI.
         _add_column_if_missing(conn, "tasks", "artifact_pointer", "artifact_pointer TEXT")
+    # After artifact_pointer (fresh column order): the typed card records, D1 then D2 then D3 (t_f9dcfae5).
+    from hermes_cli import kanban_records_schema as _krs
+    _krs.migrate(conn)
+    if _table_exists(conn, "board_identity"):
+        slug = _kb.board_for_conn(conn)
+        _krs.ensure_identity(conn, slug if slug != _kb.PINNED_SLUG else None)
     # Every init while the pre-rename ``auto_handle`` column exists: pre-update code may
     # still write it after an earlier copy (Prism 4158abbc3b1b).
     _migrate_legacy_boomerang_column(conn, cols)
@@ -2002,7 +2008,8 @@ _REBUILD_SPECS = {
         " task_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,"
         " run_id INTEGER, session_ref TEXT,"
         " created_at INTEGER NOT NULL, grant_id TEXT,"
-        " cron_job TEXT, cron_execution_id TEXT, cron_receipt_sha256 TEXT)",
+        " cron_job TEXT, cron_execution_id TEXT, cron_receipt_sha256 TEXT,"
+        " actor_id TEXT, actor_kind TEXT, actor_proof TEXT, via_child INTEGER)",
         ("CREATE INDEX idx_comments_task ON task_comments(task_id, created_at)",),
     ),
     "task_runs": (
@@ -2013,7 +2020,8 @@ _REBUILD_SPECS = {
         " worker_pid INTEGER, worker_started_at INTEGER, max_runtime_seconds INTEGER,"
         " last_heartbeat_at INTEGER, started_at INTEGER NOT NULL,"
         " ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT,"
-        " error TEXT, resources TEXT NOT NULL DEFAULT '[]', host TEXT, no_worker_class TEXT)",
+        " error TEXT, resources TEXT NOT NULL DEFAULT '[]', host TEXT, no_worker_class TEXT,"
+        " role TEXT)",
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
@@ -2028,6 +2036,7 @@ _REBUILD_SPECS = {
         " delivery_metadata TEXT, created_at INTEGER NOT NULL,"
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_ping_event_id INTEGER NOT NULL DEFAULT 0,"
+        " conversation_id TEXT,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),

@@ -2467,6 +2467,8 @@ class MatrixAdapter(BasePlatformAdapter):
             metadata={inbound_record.KEY: record} if record and not mention_claimed else {},
             media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
         if msg_event is not None:
+            # The record's raw body still holds the reply quote: his words are the event's text and this file.
+            msg_event._said = inbound_record.said(msg_event.text, media_urls, forwarded=record and record.get("forwarded"))
             await self.handle_message(msg_event)
 
     @staticmethod

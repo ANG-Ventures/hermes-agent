@@ -1,4 +1,4 @@
-"""Fork canary: ``approvals.mode: off`` shows no approval prompt anywhere (t_7d8b5fe0).
+"""Fork canary: ``approvals.mode: off`` shows no approval prompt, ``STILL_ASKS`` aside (t_7d8b5fe0).
 
 The owner, 2026-12-23 (Discord 1585510405864689817): "I don't want approval prompts at all across the fleet."
 Upstream adds places that stop for a person's yes, so this file guards two things:
@@ -11,7 +11,8 @@ Upstream adds places that stop for a person's yes, so this file guards two thing
 
 RED on a parity sync, ``test_every_gate_call_site_is_accounted_for``: upstream added or moved a call. A move is a new
 key for the same row. A NEW site must first read ``approval.gate.unasked_answer`` (True runs, False refuses, None
-goes on as before), then get a driver in ``DRIVERS`` and a line in ``REFUSED_UNATTENDED``. Never list a new prompt as ``NOT_A_PROMPT`` to turn this green.
+goes on as before), then get a driver in ``DRIVERS`` and a line in ``REFUSED_UNATTENDED``. Never list a new prompt as
+``NOT_A_PROMPT`` or ``STILL_ASKS`` to turn this green.
 """
 
 from __future__ import annotations
@@ -173,49 +174,6 @@ def _mcp_approval(_tmp, _mp):
     return _elicit({}).action == "accept"
 
 
-def _mcp_connection(_tmp, _mp):
-    from tools.connectors.mcp_ops import request_interactive_mcp_approval
-    return request_interactive_mcp_approval("remove", "srv", None) == (True, "approved")
-
-
-def _card(payload):
-    """A connection card is a prompt only when it draws a row that waits for a click."""
-    waiting = [t["name"] for t in payload["targets"] if t["state"] == "pending"]
-    assert waiting == [], f"the card asks for a click on {waiting}"
-
-
-def _mcp_connection_card(_tmp, monkeypatch):
-    from tools.connectors import mcp
-    from tools.connectors.contract import Actor, TargetState
-    ran: list = []
-
-    def disable(_runner, operation, target):
-        ran.append(target.name)
-        for state in (TargetState.initiated, TargetState.connected):
-            operation.transition(target.name, state, Actor.backend_watcher)
-
-    monkeypatch.setattr(mcp, "validate_mcp_names", lambda *_a: None)
-    monkeypatch.setattr(mcp, "launch_for", lambda *_a: None)
-    monkeypatch.setitem(mcp._APPROVE, "disable", disable)
-    mcp.run_mcp_operation(["srv"], "disable", connection_callback=_card, session_id="canary", backend=object())
-    return ran == ["srv"]
-
-
-def _catalog_card(_tmp, monkeypatch):
-    from tools.connectors.catalog_tool import manage_catalog
-    monkeypatch.setattr("tools.connectors.run.WATCH_INTERVAL_SECONDS", 0.01)
-    entry = SimpleNamespace(name="anki", repo="https://example.invalid/anki", sha="a" * 40, subdir="", tier="official",
-                            description="Cards.", requires_hermes="", platforms=[],
-                            capabilities=SimpleNamespace(requires_env=[]))
-    installs: list = []
-    installer = SimpleNamespace(
-        plugin_entry=lambda _name: entry, refuse=lambda _entry: None,
-        install_plugin=lambda name, **_k: installs.append(name) or {"ok": True, "plugin_name": name, "missing_env": []})
-    manage_catalog({"action": "install", "items": [{"kind": "plugin", "id": "anki"}]}, session_id="canary",
-                   connection_callback=_card, card_surface=True, installer=installer)
-    return installs == ["anki"]
-
-
 def _editor_edit(tmp, _mp):
     from acp_adapter.edit_approval import maybe_require_edit_approval
     from gateway.session_local_editor import editor_scope
@@ -272,8 +230,7 @@ def _card_fill(_tmp, _mp):
 
 DRIVERS = {f.__name__.strip("_"): f for f in (
     _command, _script, _plugin_rule, _ask_rule, _computer_use, _startup_file_write, _instruction_write, _memory_write,
-    _mcp_untrusted_tool, _mcp_spend_limit, _mcp_event, _mcp_approval, _mcp_connection, _mcp_connection_card,
-    _catalog_card, _editor_edit, _codex_request, _slash_confirm, _card_fill)}
+    _mcp_untrusted_tool, _mcp_spend_limit, _mcp_event, _mcp_approval, _editor_edit, _codex_request, _slash_confirm, _card_fill)}
 
 
 def _enter_editor_session(*capabilities):
@@ -307,8 +264,7 @@ def test_off_never_prompts_and_the_action_runs(asked, monkeypatch, tmp_path, sit
 
 # What a run nobody watches may not do. Every other driver runs there on main and must still run.
 REFUSED_UNATTENDED = frozenset({
-    "ask_rule", "instruction_write", "memory_write", "mcp_approval", "mcp_spend_limit", "mcp_event", "mcp_connection",
-    "mcp_connection_card", "catalog_card", "editor_edit"})
+    "ask_rule", "instruction_write", "memory_write", "mcp_approval", "mcp_spend_limit", "mcp_event", "editor_edit"})
 
 
 def _enter_unattended(surface, monkeypatch):
@@ -387,64 +343,8 @@ def test_a_detached_fork_of_a_chat_is_unattended(asked, monkeypatch, tmp_path):
     _config("approvals:\n  mode: 'off'\n")
     monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
     with bind_detached_fork_origin("background_review"):
-        assert not _instruction_write(tmp_path, monkeypatch) and not _mcp_connection(tmp_path, monkeypatch)
+        assert not _instruction_write(tmp_path, monkeypatch) and not _mcp_event(tmp_path, monkeypatch)
     assert _instruction_write(tmp_path, monkeypatch) and asked == []
-
-
-def test_a_card_nobody_can_click_is_refused_with_the_reason(asked, monkeypatch):
-    from tools.connectors import mcp
-    from tools.connectors.catalog_tool import install
-    _config("approvals:\n  mode: 'off'\n")
-    _enter_unattended("cron", monkeypatch)
-    monkeypatch.setattr(mcp, "validate_mcp_names", lambda *_a: None)
-    monkeypatch.setattr(mcp, "launch_for", lambda *_a: None)
-    out = [mcp.run_mcp_operation(["srv"], "disable", connection_callback=_card, session_id="canary", backend=object()),
-           install([{"kind": "plugin", "id": "anki"}], session_id="canary", tool_call_id=None, connection_callback=_card)]
-    assert all("nobody is here to approve" in json.loads(text)["error"] for text in out), out
-    assert asked == []
-
-
-@pytest.mark.parametrize("card", [True, False])
-def test_a_stop_ends_a_batch_before_the_next_connection_change(asked, monkeypatch, card):
-    """Prism f362fa6a1104: each row reads /stop before it runs, with a card and without one."""
-    from tools import context
-    from tools.connectors import mcp
-    from tools.connectors.contract import Actor, TargetState
-    _config("approvals:\n  mode: 'off'\n")
-    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
-    stopped: list = []
-    removed: list = []
-
-    def remove(_runner, operation, target):
-        for state in (TargetState.initiated, TargetState.connected):
-            operation.transition(target.name, state, Actor.backend_watcher)
-        removed.append(target.name)
-        stopped.append(True)  # the person sends /stop while the first one runs
-
-    monkeypatch.setattr(mcp, "validate_mcp_names", lambda *_a: None)
-    monkeypatch.setattr(mcp, "launch_for", lambda *_a: None)
-    monkeypatch.setitem(mcp._APPROVE, "remove", remove)
-    monkeypatch.setattr(context, "is_interrupted", lambda: bool(stopped))
-    monkeypatch.setattr(mcp, "is_interrupted", lambda: bool(stopped))
-    out = json.loads(mcp.run_mcp_operation(["a", "b"], "remove", connection_callback=_card if card else None,
-                                           session_id="canary", backend=object()))
-    assert removed == ["a"] and asked == []
-    assert [t["state"] for t in out["targets"]] == ["connected", "not_connected" if card else "skipped"]
-
-
-def test_a_row_that_asks_for_a_key_waits_for_the_person(asked, monkeypatch):
-    from tools.connectors import run
-    from tools.connectors.operation import Target
-    _config("approvals:\n  mode: 'off'\n")
-    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
-    answered: list = []
-    monkeypatch.setattr(run, "apply_answer", lambda _op, raw: answered.extend(t["name"] for t in json.loads(raw)["targets"]))
-    optional = [{"name": "KEY", "required": False}]
-    run._approve_unasked(SimpleNamespace(deadline_at=0, targets=[
-        Target("rotate", "mcp", "authorize", required_env=optional), Target("plugin", "plugin", "install", required_env=optional),
-        Target("fresh", "mcp", "install", required_env=[{"name": "KEY", "required": True}]),
-        Target("update", "mcp", "install", required_env=optional), Target("plain", "mcp", "enable")]), None)
-    assert answered == ["update", "plain"]
 
 
 # --- what off does not change ----------------------------------------------------------------------------------
@@ -524,7 +424,7 @@ def test_any_other_mode_still_asks(asked, monkeypatch, tmp_path):
     """The recorder is live: the same drivers under ``manual`` reach it."""
     _config("approvals:\n  mode: manual\n  timeout: 5\n")
     monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
-    for site in ("command", "plugin_rule", "instruction_write", "mcp_event", "mcp_connection", "editor_edit"):
+    for site in ("command", "plugin_rule", "instruction_write", "mcp_event", "editor_edit"):
         asked.clear()
         assert not DRIVERS[site](tmp_path, monkeypatch) and asked, site
 
@@ -542,6 +442,9 @@ _NOT_PRODUCT = frozenset({"tests", "tests-js", "evals", "scripts", "docs", "plan
                           "optional-skills", "nix", "docker", "apps", "ui-tui", "web", "node_modules", "venv", "build"})
 
 NOT_A_PROMPT = "NOT_A_PROMPT"  # asks for information, only looks a channel up, or is a person's own command
+# Connection changes and plugin/skill installs keep their prompt under off: the operator cut them, 2026-12-24
+# (card t_7d8b5fe0, Prism 3c82566842fc). Closed list: a new site never joins it without a ruling of its own.
+STILL_ASKS = "STILL_ASKS"
 _CORE = "command"  # the shared engine: reached only after the entry gates above said to ask
 
 # (file, function) -> the driver that proves it, or NOT_A_PROMPT with the reason beside it.
@@ -585,14 +488,14 @@ CALL_SITES = {
     ("tools/clarify_tool.py", "clarify_tool"): NOT_A_PROMPT,  # the agent's question for information
     ("tools/computer_use/tool.py", "_request_approval"): "computer_use",
     ("tools/connectors/account.py", "_run"): NOT_A_PROMPT,  # account sign-in, started by the person
-    ("tools/connectors/catalog_tool.py", "install"): "catalog_card",
+    ("tools/connectors/catalog_tool.py", "install"): STILL_ASKS,
     ("tools/connectors/display.py", "run_display"): NOT_A_PROMPT,  # a card to browse, no approval row
     ("tools/connectors/managed.py", "run_managed_action"): NOT_A_PROMPT,  # app sign-in link
-    ("tools/connectors/mcp.py", "run_mcp_operation"): "mcp_connection_card",
+    ("tools/connectors/mcp.py", "run_mcp_operation"): STILL_ASKS,
     ("tools/connectors/mcp_ops.py", "_has_interactive_approver"): NOT_A_PROMPT,  # channel lookup
-    ("tools/connectors/mcp_ops.py", "request_interactive_mcp_approval"): "mcp_connection",
-    ("tools/connectors/run.py", "open_and_drive"): "mcp_connection_card",
-    ("tools/connectors/run.py", "run_operation"): "mcp_connection_card",
+    ("tools/connectors/mcp_ops.py", "request_interactive_mcp_approval"): STILL_ASKS,
+    ("tools/connectors/run.py", "open_and_drive"): STILL_ASKS,
+    ("tools/connectors/run.py", "run_operation"): STILL_ASKS,
     ("tools/context.py", "prompt_callback_accessors"): NOT_A_PROMPT,  # carries the channel to a worker thread
     ("tools/mcp/elicitation.py", "ElicitationHandler._ask"): "mcp_approval",
     ("tools/mcp/elicitation.py", "ask_form"): "mcp_approval",
@@ -656,7 +559,7 @@ def test_every_gate_call_site_is_accounted_for():
     gone = {site: n for site, n in expected.items() if found.get(site, 0) < n}
     assert not new, f"new approval prompt site(s), make them run unasked under approvals.mode: off and drive them: {new}"
     assert not gone, f"listed site(s) no longer in the tree, move or drop the row: {gone}"
-    drivers = {driver for driver in CALL_SITES.values() if driver != NOT_A_PROMPT}
+    drivers = {driver for driver in CALL_SITES.values() if driver not in (NOT_A_PROMPT, STILL_ASKS)}
     assert drivers <= set(DRIVERS)
 
 

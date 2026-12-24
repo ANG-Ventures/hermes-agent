@@ -49,6 +49,8 @@ Per-surface behavior:
 
 If the prompt times out part-way, answers the user already locked are kept: the tool result carries them with `"outcome": "timed_out"` and marks the rest `"status": "unanswered"`, so the agent can distinguish a deliberate skip from an absent user. On messaging platforms the result also carries a `"notice"` saying why the wait ended (`[user did not respond within Nm]`, or `[clarify prompt could not be delivered]` when the platform rejected the card — Hermes first retries the question as a plain numbered-list message, and only reports this when that fails too; `[clarify prompt could not be delivered: no chat surface]` when the run has no chat to prompt in), so an undelivered prompt is never reported as user inactivity.
 
+Where nobody can answer, `clarify` returns `"outcome": "undelivered"` at once, with a `"notice"` saying nobody can be asked, and sends nothing (with `wait=false` too). That covers every webhook and msgraph_webhook turn, and an API server turn with no client attached that could answer.
+
 ## `connections` toolset
 
 One tool for both kinds of external app. A target is a hosted connector account (`"gmail"` or

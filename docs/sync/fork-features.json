@@ -8068,7 +8068,7 @@
     "proposed_canary": "tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py (RED-proven t_2f060952: 7 of 7 red on 44c112094112)"
   },
   {
-    "feature": "approvals.mode off shows no approval prompt: with a person present the action runs unasked, and a new prompt site turns the canary red",
+    "feature": "approvals.mode off shows no approval prompt (connection changes and installs aside): with a person present the action runs unasked, and a new prompt site turns the canary red",
     "tests": [
       "tests/fork_canaries/test_fork_canary_approvals_off_never_prompts.py"
     ],
@@ -8083,12 +8083,9 @@
       "gateway/session_ingress_*.py",
       "gateway/session_local_editor.py",
       "tools/builtin/files/guards.py",
-      "tools/connectors/mcp.py",
-      "tools/connectors/mcp_*.py",
-      "tools/connectors/run.py",
       "tools/mcp/elicitation.py"
     ],
-    "why": "The owner, 2026-12-23 (Discord 1585510405864689817): no approval prompts at all across the fleet. Upstream keeps consent calls that ignore approvals.mode: off (MCP events, MCP connections, spend limits, server approvals, protected instruction writes, editor edits), and each sync can add one. approval.gate.unasked_answer() is the one switch they all read: run with a person present, refuse when nobody is (owner, Discord 1585537807760232630: unattended runs gain nothing), an ACP turn whose editor left included. The canary drives each site and compares its list with a scan of the product tree. A server's question, a lone yes/no field included, still reaches the person. Refusals (approvals.deny, the command floor, the home-deletion guard, a preapproved-only chat) and vault.payment_fill_confirm are unchanged. Card t_7d8b5fe0.",
+    "why": "The owner, 2026-12-23 (Discord 1585510405864689817): no approval prompts at all across the fleet. Upstream keeps consent calls that ignore approvals.mode: off (MCP events, spend limits, server approvals, protected instruction writes, editor edits), and each sync can add one. approval.gate.unasked_answer() is the one switch they all read: run with a person present, refuse when nobody is (owner, Discord 1585537807760232630: unattended runs gain nothing), an ACP turn whose editor left included. The canary drives each site and compares its list with a scan of the product tree. MCP connection changes and plugin or skill installs still ask (operator, 2026-12-24: cut from this change). A server's question, a lone yes/no field included, still reaches the person. Refusals (approvals.deny, the command floor, the home-deletion guard, a preapproved-only chat) and vault.payment_fill_confirm are unchanged. Card t_7d8b5fe0.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,

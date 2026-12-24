@@ -202,3 +202,22 @@ def test_rehome_leaves_the_card_untouched_when_the_profile_resolver_raises(board
     assert snapshot() == before
     assert before[0] == S_VCNA
     assert board == [], "no pointer line for a move that did not happen"
+
+
+def test_a_move_between_telegram_topics_keeps_the_new_topic_and_drops_the_old(board):
+    """Two topics of one Telegram chat differ only by ``thread_id`` (t_cb7634d6)."""
+    new, old = "11", "22"
+    target = hr.HomeTarget("telegram", "-100500", new)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="topic card", assignee="daedalus", session_id=S_VCNA)
+        before = [{"task_id": tid, "platform": "telegram", "chat_id": "-100500", "thread_id": t}
+                  for t in (new, old)]
+        with kb.write_txn(conn):
+            conn.executemany(
+                "INSERT INTO kanban_notify_subs (task_id, platform, chat_id, thread_id, created_at) "
+                "VALUES (:task_id, :platform, :chat_id, :thread_id, 0)", before)
+        assert [khm._same_chat(s, target) for s in before] == [True, False]
+        payload = khm.finish_move(conn, tid, prev_session=S_VCNA, sid=S_BOOK, target=target,
+                                  row=None, before=before)
+        assert [s["thread_id"] for s in kbn.list_notify_subs(conn, tid)] == [new]
+    assert [p["thread_id"] for p in payload["pointers"]] == [old]

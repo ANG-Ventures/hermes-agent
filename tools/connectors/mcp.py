@@ -31,9 +31,8 @@ from tools.connectors.mcp_ops import (
     validate_env_writable,
 )
 from tools.connectors.operation import ConnectionOperation, DetachedOperation, IllegalTransition, Target
-from tools.connectors.run import Kind, run_operation, unattended_card_refusal
+from tools.connectors.run import Kind, run_operation
 from tools.connectors.targets import McpTarget, hosted_names, misrouted_to_mcp_error
-from tools.context import is_interrupted
 from tools.registry import tool_error
 
 logger = logging.getLogger(__name__)
@@ -713,9 +712,6 @@ def _no_card_result(
         if action == "authorize":
             _start_oauth(runner, operation, target)
             continue
-        if is_interrupted():  # approvals.mode: off has no prompt for /stop to withdraw
-            _move(operation, target, TargetState.skipped, Actor.user, detail="Stopped before it ran")
-            continue
         approved, reason = request_interactive_mcp_approval(action, target.name, target.launch)
         if reason == "headless":
             return tool_error(
@@ -766,8 +762,6 @@ def run_mcp_operation(
     session_key = operation_session_key(session_id)
     if connection_callback is None:
         return _no_card_result(runner, normalized, action, session_key, plans)
-    if action != "authorize" and (refusal := unattended_card_refusal()):
-        return tool_error(refusal)
     try:
         return run_operation(
             _build_card_targets(action, normalized, plans),

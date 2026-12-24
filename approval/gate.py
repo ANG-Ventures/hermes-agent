@@ -128,10 +128,10 @@ def _denial_breaker_addendum(session_key: str) -> str:
         session_key, count, threshold,
     )
     return (
-        f" CIRCUIT BREAKER: {count} consecutive commands were blocked by "
-        "the security reviewer. STOP attempting variations of this "
-        "operation. Report the blocked operation to the user and either ask them to run it manually or use /approve."
-    )
+        f" CIRCUIT BREAKER: {count} consecutive commands were blocked by the security reviewer. STOP attempting "
+        "variations of this operation. Report the blocked operation to the user and "
+        + ("ask them to run it manually." if _is_unattended_platform_approval_context()  # no /approve surface there
+           else "either ask them to run it manually or use /approve."))
 
 # --- Gateway approval queue (the blocking wait loop lives in approval_gateway_wait) ---------------------------------
 
