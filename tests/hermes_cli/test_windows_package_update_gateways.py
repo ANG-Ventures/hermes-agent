@@ -277,7 +277,10 @@ def test_cancel_leaves_a_gateway_that_went_back_to_its_own_planned_restart(tmp_p
 
 @pytest.fixture
 def start(tmp_path, monkeypatch):
-    """Start a real process whose executable lies in this package's folder (a copy of ``sleep``)."""
+    """Start a real process whose executable lies in this package's folder: ``<member>/sleep``.
+
+    The copy keeps the name ``sleep``: where coreutils is one multi-call binary (uutils on Ubuntu
+    26.04, busybox) a copy under any other name exits at once with "unknown program"."""
     folder = tmp_path / "pf" / "WindowsApps" / OLD
     folder.mkdir(parents=True)
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
@@ -285,10 +288,12 @@ def start(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.executable", str(folder / "python"))
     procs = []
 
-    def _start(exe: str, seconds: float) -> subprocess.Popen:
-        if not (folder / exe).exists():
-            shutil.copy(shutil.which("sleep") or "/bin/sleep", folder / exe)
-        procs.append(subprocess.Popen([str(folder / exe), str(seconds)], stdin=subprocess.DEVNULL))
+    def _start(member: str, seconds: float) -> subprocess.Popen:
+        exe = folder / member / "sleep"
+        if not exe.exists():
+            exe.parent.mkdir()
+            shutil.copy(shutil.which("sleep") or "/bin/sleep", exe)
+        procs.append(subprocess.Popen([str(exe), str(seconds)], stdin=subprocess.DEVNULL))
         return procs[-1]
 
     yield _start
@@ -316,7 +321,7 @@ def test_store_counts_a_bundled_ancestor_above_desktop_but_not_the_helpers_launc
     gateway, app, launcher = (start(name, 600) for name in ("gateway", "Hermes", "launcher"))
     with monkeypatch.context() as patch:
         patch.setattr(psutil.Process, "parents", lambda self: [launcher, app, gateway])
-        assert release._package_processes(OLD, app.pid) == [{"pid": gateway.pid, "exe": "gateway"}]
+        assert release._package_processes(OLD, app.pid) == [{"pid": gateway.pid, "exe": "sleep"}]
 
 
 @pytest.mark.platforms("posix")
@@ -328,7 +333,7 @@ def test_store_wait_fails_on_a_package_process_no_profile_scan_found(tmp_path, s
     result = release.pause(app.pid, tmp_path / "pause.json", wait_seconds=1)
 
     assert stray.poll() is None  # reported, never stopped
-    assert (result["all_exited"], result["remaining"]) == (False, [{"pid": stray.pid, "exe": "gateway"}])
+    assert (result["all_exited"], result["remaining"]) == (False, [{"pid": stray.pid, "exe": "sleep"}])
 
 
 @pytest.mark.platforms("posix")
