@@ -198,6 +198,9 @@ class TestIgnoredMatchNote:
     @pytest.mark.parametrize("root", ["seen", "dark"])  # partial, zero-match
     @pytest.mark.parametrize("copies", [1, 60])  # 60: more refused files than a zero-match probe keeps lines
     def test_the_note_is_the_same_whether_or_not_a_refused_file_matches(self, catch_all, pattern, root, copies):
+        for i in range(10):
+            (catch_all / root / f"q{i}").mkdir()
+            (catch_all / root / f"q{i}" / "x.txt").write_text("NOTE_TOKEN = 1\n")
         refused = [catch_all / root / f"p{i}" / ".env" for i in range(copies)]
         hit, miss = self._warnings(refused, "NOTE_TOKEN = 1\n", pattern, f"t-ig-same-{pattern}-{root}-{copies}",
                                    catch_all / root)
