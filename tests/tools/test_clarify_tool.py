@@ -42,6 +42,12 @@ class TestClarifyToolBasics:
         assert "error" in result
         assert "responses" not in result
 
+    def test_headless_callback_answers_without_an_interactive_one(self):
+        question = [{"question": "Proceed?"}]
+        reply = _reply({}, outcome="undelivered")
+        assert json.loads(clarify_tool(question, headless_callback=lambda: reply))["outcome"] == "undelivered"
+        assert "not available" in json.loads(clarify_tool(question, headless_callback=lambda: None))["error"]
+
 
 class TestClarifyToolCallbackHandling:
     """Tests for callback error handling."""
