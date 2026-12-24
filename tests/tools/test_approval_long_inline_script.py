@@ -80,6 +80,34 @@ def test_unfinished_scan_is_refused_even_with_approvals_off(no_time, monkeypatch
     assert not (tmp_path / "cache" / "blocked-scripts").exists()
 
 
+@pytest.mark.parametrize("tirith", ["allow", "warn"])
+def test_unfinished_scan_asks_a_person_not_the_guardian(tirith, monkeypatch):
+    """The guardian would only read "ran out of time", so its approval cannot stand in for the scan."""
+    command = "npm uninstall -g left-pad"
+    guardian, asked = [], []
+    monkeypatch.setattr(approval, "_floor_block", lambda *_, **__: None)  # the hardline floor finished in time
+    monkeypatch.setattr(approval, "_get_approval_mode", lambda: "smart")
+    monkeypatch.setattr(approval, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(approval, "_presence", lambda callback: (callback, True, False, False))
+    monkeypatch.setattr(approval, "_tirith_scan", lambda _: {"action": tirith, "findings": [], "summary": "odd url"})
+    monkeypatch.setattr(approval, "_smart_verdict", lambda *a: guardian.append(a) or "approve")
+
+    def person(*args, **kwargs):
+        asked.append(args)
+        return "deny"
+
+    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", -1.0)
+    result = approval.check_all_command_guards(command, "local", approval_callback=person)
+    assert result["approved"] is False
+    assert (len(guardian), len(asked)) == (0, 1)
+
+    # A finished scan still goes to the guardian.
+    monkeypatch.setattr(detection, "_SCAN_TIME_LIMIT_S", float("inf"))
+    monkeypatch.setattr(approval, "_tirith_scan", lambda _: {"action": "warn", "findings": [], "summary": "odd url"})
+    assert approval.check_all_command_guards(command, "local", approval_callback=person)["approved"] is True
+    assert (len(guardian), len(asked)) == (1, 1)
+
+
 def test_unfinished_deny_rule_check_is_refused(no_time, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_config", lambda: {"deny": ["git push*"]})
     assert floors._match_user_deny_rule("ls") == detection._SCAN_TIME_DESCRIPTION
