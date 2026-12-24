@@ -5,12 +5,17 @@ prompting live here.
 """
 
 import functools
+import hashlib
 import logging
 import os
 import re
 import shlex
 import tempfile
+import threading
+import time
 import unicodedata
+from contextlib import contextmanager
+from re import _constants as _sre, _parser as _sre_parser
 
 logger = logging.getLogger("tools.approval")
 
@@ -131,10 +136,107 @@ HARDLINE_PATTERNS = [
 # Pre-compiled at module load so the hot-path matcher never pays the cold re.compile fan-out
 # (re._cache can be evicted by unrelated regex work).
 _RE_FLAGS = re.IGNORECASE | re.DOTALL
+# _CMDPOS as compiled. Its two adjacent `\s*` make a run of blank lines cubic (1,000 took over 10 s). This one
+# matches the same commands: a start followed by blank lines is left to the last newline of the run, which is a
+# start itself, and whitespace is never given back, because every command name begins with something else. The
+# source tables keep _CMDPOS: stored approval keys are cut from their text.
+_CMDPOS_LINEAR = (
+    r'(?:^|[\n`]|\$\()[^\S\n]*+(?!\n)'
+    r'(?:sudo\s++(?:-[^\s]+\s++)*)?(?:env\s++(?:\w+=\S*\s++)*)?(?:(?:exec|nohup|setsid|time)\s++)*'
+)
+# Parts of the tables that go back over the same text again and again, each with a form that matches exactly the same
+# commands and reads it once. A search cannot be interrupted, so the scan's time limit is only as good as these.
+_PATH_DIRS = r"""(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*"""
+# `.env.a.b.c`: the class holds the dot too, so each further part doubled the time.
+_DOTTED_TAIL = (r"""(?:\.[^/\s"\'`]+)*""", r"""(?:\.[^/\s"\'`]+)?""")
+_LINEAR_FORMS = [
+    (_CMDPOS, _CMDPOS_LINEAR),
+    _DOTTED_TAIL,
+    # After `.*` the optional quote and directories decide nothing.
+    (r"""\btee\b.*["\']?""" + _PROJECT_SENSITIVE_WRITE_TARGET.replace(*_DOTTED_TAIL),
+     r"\btee\b.*" + _PROJECT_SENSITIVE_WRITE_TARGET.replace(*_DOTTED_TAIL).replace(_PATH_DIRS, "")),
+    (r".*[;&|]+\s*\./", r".*[;&|]\s*\./"),
+    # The flag straight after `rm  `, or after arguments: whitespace need not be split in every way.
+    (r"""\brm\s+(?!--(?:\s|$))(?:(?!\s--(?:\s|$))[^\n"\';|&])*\s(?:-[a-z]*r[a-z]*\b|--recursive\b)""",
+     r"""\brm\s++(?:(?<=\s\s)|(?!--(?:\s|$))(?:(?!\s--(?:\s|$))[^\n"\';|&])*\s)(?:-(?=[a-z]*r)[a-z]*+\b|--recursive\b)"""),
+    (r"[^;|&\n]*?\s+(?:-s\b", r"[^;|&\n]*?(?<!\s)\s++(?:-s\b"),
+    (r"[^;|&\n]*?\s+-[a-z]*[sa][a-z]*\b", r"[^;|&\n]*?(?<!\s)\s++-(?=[a-z]*[sa])[a-z]*+\b"),
+    # Only the first of the two things looked for matters (for openssl the last before the pipe is as good as any).
+    (r"[^|]*\s+-[dD]\b[^|]*\|", r"(?>[^|]*\s-[dD]\b)[^|]*+\|"),
+    (r"[^;|&\n]*?(?:-d\b|--delete\b)[^;|&\n]*?(?:-f", r"(?>[^;|&\n]*?(?:-d\b|--delete\b))[^;|&\n]*?(?:-f"),
+    (r"[^;|&\n]*?(?:-f\b|--force\b)[^;|&\n]*?(?:-d", r"(?>[^;|&\n]*?(?:-f\b|--force\b))[^;|&\n]*?(?:-d"),
+    (r"\{[^}\s]*(?:delete|exec(?:dir)?)[^}\s]*\}", r"\{(?=[^}\s]*(?:delete|exec))[^}\s]*+\}"),
+]
+
+
+class _Rule:
+    """One detection pattern, asked only whether it matches.
+
+    ``A.*B`` matches exactly when some B follows the A that ends first, so the parts between top-level ``.*`` are
+    looked up one after another instead of trying every pair (three parts took minutes on 20 KB). A part that
+    opens with a fixed word, `>` or a command position is tried at each such place in turn, with the time limit
+    checked in between."""
+
+    _WORD = r"(?:\((?:\?:)?[\w|-]+\)|[\w-]+)(?![\w?*+{-])"
+    _LEAD_RE = re.compile(rf">|\\b{_WORD}|{re.escape(_CMDPOS_LINEAR)}(?P<command>{_WORD})")
+
+    def __init__(self, pattern: str):
+        for slow, linear in _LINEAR_FORMS:
+            pattern = pattern.replace(slow, linear)
+        self.pattern = pattern
+        *heads, last = self._split(self.pattern)
+        self._parts = []
+        # A head has to END as early as it can; `-[^\\s]*i` is the only kind that could run past its first match.
+        for part in (*(head.replace(r"[^\s]*i", r"[^\s]*?i") for head in heads), last):
+            lead = self._LEAD_RE.match(part)
+            if lead is None:
+                opening = None
+            elif lead["command"]:
+                opening = rf"(?:^|[\n`]|\$\()(?=[^\S\n]*+(?:sudo|env|exec|nohup|setsid|time|{lead['command']}))"
+            else:
+                opening = f"(?={lead.group()})"
+            self._parts.append((opening and re.compile(opening, _RE_FLAGS), re.compile(part, _RE_FLAGS)))
+
+    @staticmethod
+    def _split(pattern: str) -> list[str]:
+        parts, depth, start = [], 0, 0
+        for token in re.finditer(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\.\*(?![?+])|[()|]", pattern):
+            if token.group() == "(":
+                depth += 1
+            elif token.group() == ")":
+                depth -= 1
+            elif token.group() == "|" and depth == 0:
+                return [f"(?:{pattern})"]  # wrapped, so the first alternative is not taken for the opening word
+            elif token.group() == ".*" and depth == 0:
+                parts.append(pattern[start:token.start()])
+                start = token.end()
+        return [*parts, pattern[start:]]
+
+    def search(self, text: str) -> re.Match | None:
+        match, pos = None, 0
+        for number, (opening, part) in enumerate(self._parts, 1):
+            if opening is None:
+                match = part.search(text, pos)
+            else:
+                match = None
+                for at in opening.finditer(text, pos):
+                    # A later start can end sooner (a command inside another one's flag: "sudo -`dd -if=x dd y").
+                    if match and (number == len(self._parts) or at.start() >= match.end()):
+                        break
+                    _check_scan_time()
+                    found = part.match(text, at.start())
+                    if found and (match is None or found.end() < match.end()):
+                        match = found
+            if match is None:
+                return None
+            pos = match.end()
+        return match
+
+
 # Positionless hardline rules matched against quote-masked variants (see above).
 _QUOTE_MASKED_HARDLINE_DESCRIPTIONS = frozenset({"redirect to raw block device", "fork bomb"})
 HARDLINE_PATTERNS_COMPILED = [
-    (re.compile(p, _RE_FLAGS), d, d in _QUOTE_MASKED_HARDLINE_DESCRIPTIONS) for p, d in HARDLINE_PATTERNS
+    (_Rule(p), d, d in _QUOTE_MASKED_HARDLINE_DESCRIPTIONS) for p, d in HARDLINE_PATTERNS
 ]
 # Commands that hand a quoted argument to another shell to EXECUTE: quoted text is code, not
 # prose, so quote-masked hardline rules scan the raw string.
@@ -147,11 +249,20 @@ _SHELL_NAMES = ("bash", "sh", "zsh", "ksh", "dash")
 _SHELL_NAMES_RE = "|".join(_SHELL_NAMES)
 
 
+# Every spelling of a carrier name as a whole word or path end, quotes and backslashes allowed inside it.
+_CARRIER_HINT_RE = re.compile(
+    r"(?:^|[\s;&|<>()`'\"\\$/{:])(?:"
+    + "|".join(r"['\"\\]*".join(map(re.escape, name)) for name in sorted(_SHELL_CARRIER_NAMES))
+    + r")(?:$|[\s;&|<>()`'\"\\$])", re.IGNORECASE)
+
+
 def _contains_shell_carrier(command: str) -> bool:
     """Return whether any command-position word is a shell-carrying command."""
+    if not (_CARRIER_HINT_RE.search(command) or _MAY_EXPAND_RE.search(command)):
+        return False  # answered without reading every command word: a long script asks this for each variant
     return any(
-        os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() in _SHELL_CARRIER_NAMES
-        for _, _, word in _iter_shell_command_word_spans(command)
+        os.path.basename(executable).lower() in _SHELL_CARRIER_NAMES
+        for _, _, _, executable in _iter_shell_command_words(command)
     )
 
 
@@ -173,7 +284,7 @@ def _mask_quoted_prose(command: str) -> str:
 
 # ---- Sudo stdin guard: without SUDO_PASSWORD configured, an explicit "sudo -S" is the LLM piping
 # a guessed password via stdin (brute-force vector). Unconditional block.
-_SUDO_STDIN_RE = re.compile(r'(?:^|[;&|`\n]|&&|\|\||\$\()\s*sudo\s+-S\b', re.IGNORECASE)
+_SUDO_STDIN_RE = re.compile(r'(?:^|[;&|`\n]|\$\()[^\S\n]*+sudo\s+-S\b', re.IGNORECASE)
 
 
 def _check_sudo_stdin_guard(command: str) -> tuple:
@@ -204,7 +315,18 @@ def _reboot_shutdown_allowed() -> bool:
 
 
 def detect_hardline_command(command: str) -> tuple:
-    """Check hardline patterns (NEVER bypassable, even in YOLO) -> (is_hardline, description)."""
+    """Check hardline patterns (NEVER bypassable, even in YOLO) -> (is_hardline, description).
+
+    A scan that runs out of time REFUSES. Asking would not do: yolo, mode=off and cron approve mode skip
+    the prompt, so the part of the floor that was never checked would run there."""
+    try:
+        with _scan_time_limit():
+            return _detect_hardline_command(command)
+    except _ScanTimeExceeded:
+        return (True, _SCAN_TIME_DESCRIPTION)
+
+
+def _detect_hardline_command(command: str) -> tuple:
     if _command_parser_limit_exceeded(command):
         return (True, _PARSER_LIMIT_DESCRIPTION)
     command = _mask_data_heredoc_bodies(command)
@@ -216,9 +338,12 @@ def detect_hardline_command(command: str) -> tuple:
     _, malformed_grep = _grep_safe_detection_variant(_mask_quoted_newlines(command))
     if malformed_grep:
         return (True, _MALFORMED_EXEC_DESCRIPTION)
+    rules = _LiveRules(_HARDLINE_TABLE)
     for command_variant in _command_detection_variants(command):
-        variant_lower = command_variant.lower()
-        for pattern_re, description, quote_masked in HARDLINE_PATTERNS_COMPILED:
+        variant_lower = prose_is_code = masked_lower = None
+        for pattern_re, description, quote_masked in rules.for_variant(command_variant):
+            if variant_lower is None:
+                variant_lower = command_variant.lower()
             if not pattern_re.search(variant_lower):
                 continue
             # Positionless rules see quoted prose as DATA, except under shell carriers
@@ -227,9 +352,14 @@ def detect_hardline_command(command: str) -> tuple:
             # Asked only after a raw match: masking keeps the quotes and `$(`/`)`/backticks around what
             # it blanks, and no rule can match across those, so it never adds a match. The carrier
             # lookup reads every command word and was 96% of a 26 s scan (t_c8c14453).
-            if (quote_masked and not _contains_shell_carrier(command_variant)
-                    and not pattern_re.search(_mask_quoted_prose(command_variant).lower())):
-                continue
+            if quote_masked:
+                if masked_lower is None:
+                    masked_lower = _mask_quoted_prose(command_variant).lower()
+                if not pattern_re.search(masked_lower):
+                    if prose_is_code is None:
+                        prose_is_code = _contains_shell_carrier(command_variant)
+                    if not prose_is_code:
+                        continue
             if allow_reboot and description in _REBOOT_HARDLINE_DESCS:
                 continue  # fork opt-in: handled by the DANGEROUS_PATTERNS layer instead
             return (True, description)
@@ -487,7 +617,7 @@ DANGEROUS_PATTERNS = [
 ]
 
 
-DANGEROUS_PATTERNS_COMPILED = [(re.compile(p, _RE_FLAGS), d) for p, d in DANGEROUS_PATTERNS]
+DANGEROUS_PATTERNS_COMPILED = [(_Rule(p), d) for p, d in DANGEROUS_PATTERNS]
 # Dynamic-word rules look for glob/brace characters, which are ordinary data inside quotes
 # (`find . -name 'log-del*'`), so they scan the quote-masked variant like the positionless hardline rules.
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
@@ -523,6 +653,143 @@ def _approval_key_aliases(pattern_key: str) -> set[str]:
 
 
 # ---- Detection ----------------------------------------------------------------------------
+# CPU seconds one detection pass may use. CPU and not wall clock, so a busy host does not change a verdict.
+# Checked between steps: a single regex search cannot be interrupted, so a pass can overrun by one step.
+_SCAN_TIME_LIMIT_S = 10.0
+_SCAN_TIME_DESCRIPTION = "command safety scan ran out of time"
+_scan_clock = threading.local()
+
+
+class _ScanTimeExceeded(Exception):
+    """The command was NOT fully scanned. Every entry point turns this into a refusal or a prompt."""
+
+
+@contextmanager
+def _scan_time_limit():
+    """Bound the detection work done in this block; a nested block keeps the outer limit."""
+    if getattr(_scan_clock, "deadline", None) is not None:
+        yield
+        return
+    _scan_clock.deadline = time.thread_time() + _SCAN_TIME_LIMIT_S
+    try:
+        yield
+    finally:
+        _scan_clock.deadline = None
+
+
+def _check_scan_time() -> None:
+    deadline = getattr(_scan_clock, "deadline", None)
+    if deadline is not None and time.thread_time() > deadline:
+        raise _ScanTimeExceeded
+
+
+def _required_fragments(nodes, prefix: str = "") -> list[str]:
+    """Short regexes that each match somewhere in any text the parsed pattern *nodes* matches.
+
+    Read off the pattern's own parse tree (literals, ``\\b`` and ``\\s`` that cannot be skipped), so a new rule needs
+    no entry anywhere. Anything not understood is left out, which only makes the rule run more often."""
+    fragments, run = [], prefix
+    queue = list(reversed(nodes))
+    while queue:
+        op, arg = queue.pop()
+        if op is _sre.SUBPATTERN:
+            queue.extend(reversed(arg[3]))
+        elif op is _sre.LITERAL:
+            run += re.escape(chr(arg))
+        elif op is _sre.AT and arg is _sre.AT_BOUNDARY:
+            run += r"\b"
+        elif op is _sre.IN and arg == [(_sre.CATEGORY, _sre.CATEGORY_SPACE)]:
+            run += r"\s"
+        else:
+            if op in (_sre.MAX_REPEAT, _sre.MIN_REPEAT, _sre.POSSESSIVE_REPEAT) and arg[0] >= 1:
+                nested = _required_fragments(arg[2], run)  # its first round follows the run directly
+                fragments += nested
+                run = "" if nested else run
+            elif op is _sre.BRANCH:
+                choices = [_required_fragments(choice, run) for choice in arg[1]]
+                if all(choices):
+                    fragments.append("|".join(dict.fromkeys(max(choice, key=len) for choice in choices)))
+            elif op is _sre.ASSERT:
+                fragments += _required_fragments(arg[1])
+            fragments.append(run)
+            run = ""
+    fragments.append(run)
+    return [fragment for fragment in dict.fromkeys(fragments)
+            if all(len(re.sub(r"\\[bs]|\\", "", choice)) >= 2 for choice in fragment.split("|"))]
+
+
+class _RuleTable:
+    """A compiled rule list with the fragments each rule requires, worked out on first use."""
+
+    def __init__(self, rules):
+        self.rules = rules
+
+    @functools.cached_property
+    def needs(self) -> list[tuple[tuple, frozenset]]:
+        return [(rule, frozenset(
+            re.compile(fragment, re.IGNORECASE)
+            for fragment in _required_fragments(_sre_parser.parse(rule[0].pattern, _RE_FLAGS))
+        )) for rule in self.rules]
+
+    @functools.cached_property
+    def fragments(self) -> frozenset:
+        return frozenset().union(*(needed for _, needed in self.needs))
+
+    @functools.cached_property
+    def margin(self) -> int:
+        """Longer than any text a fragment can match, plus the neighbour a ``\\b`` looks at."""
+        return max(_sre_parser.parse(fragment.pattern).getwidth()[1] for fragment in self.fragments) + 1
+
+
+_HARDLINE_TABLE, _DANGEROUS_TABLE = _RuleTable(HARDLINE_PATTERNS_COMPILED), _RuleTable(DANGEROUS_PATTERNS_COMPILED)
+
+
+class _LiveRules:
+    """The rules that could match one of a series of similar texts.
+
+    A long script can yield a thousand variants of itself that each differ from the last in one place. A
+    rule cannot match before every fragment it requires has turned up, and a fragment can only turn up where a
+    variant differs from the one before it, so only that place is read. Rules keep their order; the order picks
+    the reason."""
+
+    def __init__(self, table: _RuleTable):
+        self._table = table
+        self._missing = table.fragments
+        self._previous = ""
+
+    def for_variant(self, text: str):
+        _check_scan_time()
+        # U+0130 is the one character lowercasing turns into two, so it can create a word boundary.
+        if "\u0130" in text:
+            candidates = self._table.rules
+        else:
+            margin = self._table.margin
+            start, end = _changed_span(self._previous, text)
+            changed = text[max(0, start - margin):end + margin]
+            self._missing = frozenset(fragment for fragment in self._missing if not fragment.search(changed))
+            self._previous = text
+            candidates = [rule for rule, needed in self._table.needs if needed.isdisjoint(self._missing)]
+        for rule in candidates:
+            yield rule
+            _check_scan_time()
+
+
+def _changed_span(old: str, new: str) -> tuple[int, int]:
+    """``(start, end)`` in *new* outside which it equals *old*: a common head and a common tail."""
+    shorter = min(len(old), len(new))
+    low, high = 0, shorter
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if old[low:middle] == new[low:middle] else (low, middle - 1)
+    start = low
+    low, high = 0, shorter - start
+    while low < high:
+        middle = (low + high + 1) // 2
+        same = old[len(old) - middle:len(old) - low] == new[len(new) - middle:len(new) - low]
+        low, high = (middle, high) if same else (low, middle - 1)
+    return start, len(new) - low
+
+
 def _normalize_command_for_detection(command: str) -> str:
     """Normalize a command before pattern matching so ANSI escapes, null bytes, Unicode fullwidth
     forms, and shell splicing tricks cannot bypass detection."""
@@ -546,12 +813,18 @@ def _normalize_command_for_detection(command: str) -> str:
     return re.sub(r'\$\{IFS\b[^}]*\}|\$IFS\b', ' ', command)
 
 
+_CAPITAL_FLAG_RE = re.compile(r"(?<!\S)-[^\sA-Z]*+[A-Z]\S*+")
+
+
 def _lower_preserving_flags(command: str) -> str:
     """Lowercase a detection variant for the pattern pass while keeping dash-prefixed tokens
     byte-for-byte, so case-dependent flags keep their distinction. All dangerous patterns are
     compiled case-insensitively, so preserved flag case is invisible to them except where a
     pattern explicitly scopes a case-sensitive group. Non-flag tokens (command words, quoted
     prose, paths) are lowercased exactly as before; separators and whitespace are untouched."""
+    if command.isascii():  # lowercasing keeps every offset, so only the flags with a capital are put back
+        flags = [(m.start(), m.end(), m.group()) for m in _CAPITAL_FLAG_RE.finditer(command)]
+        return _splice(command.lower(), flags)
     return ''.join(t if t.startswith('-') else t.lower() for t in re.split(r'(\s+)', command))
 
 
@@ -570,8 +843,8 @@ def _home_prefix_fold_regex(path: str):
     components = [c for c in re.split(r"[/\\]+", path) if c] if path else []
     if len(components) < 2:
         return None
-    # Optional leading root separator; a Windows drive letter is a component.
-    return re.compile(r"[/\\]*" + r"[/\\]+".join(re.escape(c) for c in components) + _PATH_TAIL)
+    # Optional leading root separators, read once per run of them; a Windows drive letter is a component.
+    return re.compile(r"(?<![/\\])[/\\]*+" + r"[/\\]+".join(re.escape(c) for c in components) + _PATH_TAIL)
 
 
 def _fold_home_prefixes(command: str, paths, replacement: str) -> str:
@@ -801,8 +1074,8 @@ def _quoted_grep_pattern_spans(command: str) -> tuple[list[tuple[int, int]], boo
     for segment in _iter_top_level_shell_segments(command):
         segment_at = command.find(segment, offset)
         offset = segment_at + len(segment)
-        for start, _, word in _iter_shell_command_word_spans(segment):
-            if os.path.basename(_deobfuscate_shell_word_for_detection(word)).lower() not in {"grep", "egrep"}:
+        for start, _, _, executable in _iter_shell_command_words(segment):
+            if os.path.basename(executable).lower() not in {"grep", "egrep"}:
                 continue
             tokens = _shell_tokens_with_spans(segment, start)
             if tokens is None:
@@ -998,11 +1271,12 @@ def _read_tool_exec_flag(tool: str, args: list[str]) -> tuple[str, str] | None:
 def _execution_flag_findings(command: str):
     """Yield scoped execution mechanisms and any executable payloads."""
     for segment in _iter_top_level_shell_segments(command):
-        for start, _, word in _iter_shell_command_word_spans(segment):
-            executable = _deobfuscate_shell_word_for_detection(word)
-            tokens = _shell_segment_tokens(segment, start)
+        for start, _, _, executable in _iter_shell_command_words(segment):
             executable_name = os.path.basename(executable).lower()
             family = _interpreter_family(executable)
+            if family is None and executable_name not in _SHELL_NAMES and executable_name not in _READ_TOOL_EXEC_FLAGS:
+                continue
+            tokens = _shell_segment_tokens(segment, start)
             if tokens is None:
                 if family is not None or executable_name in _READ_TOOL_EXEC_FLAGS:
                     yield (_MALFORMED_EXEC_DESCRIPTION, None)
@@ -1025,15 +1299,17 @@ def _execution_flag_findings(command: str):
                         yield (f"arbitrary program execution via {executable_name} {finding[0]}", finding[1])
 
 
+_SPACE_RUN_RE = re.compile(r"\s*+")
+
+
 def _skip_shell_whitespace(command: str, pos: int) -> int:
-    while pos < len(command) and command[pos].isspace():
-        pos += 1
-    return pos
+    return _SPACE_RUN_RE.match(command, pos).end()
 
 
 def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str = "",
                 brace: bool = False, stop_unterminated: bool = False, naive_backtick: bool = False,
-                comments: bool = False):
+                comments: bool = False, paren_ends: dict[int, int | None] | None = None,
+                skip_runs: dict[str | None, re.Pattern] | None = None):
     """Yield ``(kind, i, j, quote)`` lexical steps over ``text[start:end]`` without expanding.
 
     The single quote/escape state machine behind every detection scanner. ``kind`` is ``"char"``
@@ -1045,11 +1321,14 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
     adds unquoted ``${...}``. An unterminated substitution falls through as plain chars unless
     *stop_unterminated*, which yields ``("subst", i, None, quote)`` and ends the scan (the caller
     descends to *end* itself). *naive_backtick* closes a backtick at the next backtick even if
-    escaped (the quoted-prose masker's historical behavior)."""
+    escaped (the quoted-prose masker's historical behavior). *paren_ends*: see _scan_dollar_paren_end.
+    *skip_runs* names, per quote state, plain text to jump over without yielding it."""
     n = len(text) if end is None else end
     quote: str | None = None
     i = start
     while i < n:
+        if skip_runs and (i := skip_runs[quote].match(text, i, n).end()) >= n:
+            return
         ch = text[i]
         kind, j = "char", i + 1
         if comments and quote is None and _is_shell_comment_start(text, i):
@@ -1066,7 +1345,7 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
             if ch == "`":
                 close = text.find("`", i + 1) + 1 or None if naive_backtick else _scan_backtick_end(text, i)
             elif text[i + 1] == "(":
-                close = _scan_dollar_paren_end(text, i)
+                close = _scan_dollar_paren_end(text, i, paren_ends)
             else:
                 close = text.find("}", i + 2) + 1 or None
             if close is not None:
@@ -1085,7 +1364,17 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
 _DOUBLE_QUOTED_REST_RE = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
 _WORD_RUN_RE = re.compile(r"[^\s;&|<>()'\"\\$`]*+")
 _PAREN_BODY_RUN_RE = re.compile(r"[^)'\"\\$]*+")
-_BACKTICK_BODY_RE = re.compile(r"(?:\\.|[^`\\])*`", re.DOTALL)
+_BACKTICK_BODY_RE = re.compile(r"[^`\\]*+(?:\\.[^`\\]*+)*+`", re.DOTALL)
+
+
+def _skip_quoted(text: str, i: int) -> int:
+    """Index after the escape or quoted string at ``i``; an unclosed quote runs to the end."""
+    if text[i] == "\\":
+        return i + 2
+    if text[i] == "'":
+        return text.find("'", i + 1) + 1 or len(text)
+    closed = _DOUBLE_QUOTED_REST_RE.match(text, i + 1)
+    return closed.end() if closed else len(text)
 
 
 def _next_unquoted_stop(text: str, i: int, run_re: re.Pattern) -> int:
@@ -1093,28 +1382,30 @@ def _next_unquoted_stop(text: str, i: int, run_re: re.Pattern) -> int:
     Same quote and escape rules as ``_scan_shell``; *run_re* must stop at both quotes and the backslash."""
     n = len(text)
     while (i := run_re.match(text, i).end()) < n:
-        ch = text[i]
-        if ch == "\\":
-            i += 2
-        elif ch == "'":
-            i = text.find("'", i + 1) + 1 or n
-        elif ch == '"':
-            closed = _DOUBLE_QUOTED_REST_RE.match(text, i + 1)
-            i = closed.end() if closed else n
-        else:
+        if text[i] not in "\\'\"":
             return i
+        i = _skip_quoted(text, i)
     return n
 
 
-def _scan_dollar_paren_end(command: str, start: int) -> int | None:
-    """Return the offset after a balanced ``$(...)`` command substitution."""
-    depth = 1
+def _scan_dollar_paren_end(command: str, start: int, ends: dict[int, int | None] | None = None) -> int | None:
+    """Return the offset after a balanced ``$(...)`` command substitution. *ends* remembers the answer for this
+    one and those nested in it (same quote state, so the same answer), so deep nesting is read once."""
+    if ends is None:
+        ends = {}
+    elif start in ends:
+        return ends[start]
+    opened = [start]
     i = start + 2
     while (i := _next_unquoted_stop(command, i, _PAREN_BODY_RUN_RE)) < len(command):
-        depth += command.startswith("$(", i) - (command[i] == ")")
+        if command.startswith("$(", i):
+            opened.append(i)
+        elif command[i] == ")":
+            ends[opened.pop()] = i + 1
+            if not opened:
+                return i + 1
         i += 1
-        if depth == 0:
-            return i
+    ends.update(dict.fromkeys(opened))
     return None
 
 
@@ -1126,20 +1417,84 @@ def _scan_backtick_end(command: str, start: int) -> int | None:
 
 def _read_shell_word(command: str, pos: int) -> tuple[int, int, str]:
     """Read one shell word without executing expansions."""
-    start = end = _skip_shell_whitespace(command, pos)
-    while (end := _next_unquoted_stop(command, end, _WORD_RUN_RE)) < len(command):
-        if command[end] == "`":
-            close = _scan_backtick_end(command, end)
-        elif command.startswith("$(", end):
-            close = _scan_dollar_paren_end(command, end)
-        elif command.startswith("${", end):
-            close = command.find("}", end + 2) + 1
-        elif command[end] == "$":
-            close = None
-        else:
-            break
-        end = close or end + 1  # an unterminated substitution is plain text
-    return (start, end, command[start:end])
+    return _ShellWords(command).read(pos)
+
+
+class _ShellWords:
+    """Reads the words of one text, remembering how each ended.
+
+    An inline script full of backticks holds hundreds of command positions whose "word" runs to the end of the
+    script. Two of them meet as soon as both stand unquoted at the same offset, and go on identically from there."""
+
+    def __init__(self, command: str):
+        self.command = command
+        self.paren_ends: dict[int, int | None] = {}
+        self._word_ends: dict[int, int] = {}  # unquoted offset -> end of the word it is in
+        self._stripped: dict[int, dict[int, tuple[str, int]]] = {}  # word end -> offset -> (stripped text, from)
+        self._expands = _MAY_EXPAND_RE.search(command) is not None
+        self._quoting = _QUOTING_RE.search(command) is not None
+
+    def read(self, pos: int) -> tuple[int, int, str]:
+        command, known = self.command, self._word_ends
+        start = end = _skip_shell_whitespace(command, pos)
+        passed = []
+        while end < len(command):
+            if end in known:
+                end = known[end]
+                break
+            passed.append(end)
+            end = _WORD_RUN_RE.match(command, end).end()
+            if end == len(command):
+                break
+            ch = command[end]
+            if ch in "\\'\"":
+                end = min(_skip_quoted(command, end), len(command))
+                continue
+            if ch == "`":
+                close = _scan_backtick_end(command, end)
+            elif command.startswith("$(", end):
+                close = _scan_dollar_paren_end(command, end, self.paren_ends)
+            elif command.startswith("${", end):
+                close = command.find("}", end + 2) + 1
+            elif ch == "$":
+                close = None
+            else:
+                break
+            end = close or end + 1  # an unterminated substitution is plain text
+        known.update(dict.fromkeys(passed, end))
+        return (start, end, command[start:end])
+
+    def deobfuscate(self, start: int, end: int, word: str) -> str:
+        """``_deobfuscate_shell_word_for_detection(word)`` for the word read at ``start:end``."""
+        if self._expands:
+            return _deobfuscate_shell_word_for_detection(word)
+        if not self._quoting:
+            return word
+        stripped = self._strip(start, end)
+        if stripped == word or not _QUOTING_RE.search(stripped):
+            return stripped
+        return _strip_shell_word_syntax(stripped)
+
+    def _strip(self, start: int, end: int) -> str:
+        """``_strip_shell_word_syntax(command[start:end])``, reusing the tail an earlier word already stripped."""
+        command, seen = self.command, self._stripped.setdefault(end, {})
+        parts, offsets, length, i, tail = [], {}, 0, start, ""
+        while i < end:
+            if i in seen:
+                text, offset = seen[i]
+                tail = text[offset:]
+                break
+            offsets[i] = length
+            run = _PLAIN_RUN_RES[None].match(command, i, end).end()
+            after = min(_skip_quoted(command, run), end) if run < end else end
+            part = command[i:run] + _strip_shell_word_syntax(command[run:after])
+            parts.append(part)
+            length += len(part)
+            i = after
+        stripped = "".join(parts) + tail
+        if len(offsets) > 64 or not seen:  # a short way to a known tail is not worth keeping a copy for
+            seen.update((at, (stripped, offset)) for at, offset in offsets.items())
+        return stripped
 
 
 def _literal_command_substitution_output(script: str) -> str | None:
@@ -1164,10 +1519,19 @@ def _literal_command_substitution_output(script: str) -> str | None:
 
 
 # The only substitutions _literal_command_substitution_output resolves: their first word is echo or printf,
-# perhaps spelled with quotes or backslashes in it. Checked at the opener, before the body is scanned or split:
-# a long inline script is often read as ONE word holding hundreds of backticks (t_c8c14453).
+# perhaps spelled with quotes or backslashes in it, and nothing but plain words (see _SIMPLE_SHELL_LITERAL_RE)
+# follows up to the closer. Checked at the opener, before the body is scanned or split: a long inline script is
+# often read as ONE word holding hundreds of backticks (t_c8c14453).
 _LITERAL_SUBSTITUTION_RE = re.compile(
-    r"(?:\$\(|`)[\s'\"\\]*(?:" + "|".join(r"['\"\\]*".join(name) for name in ("echo", "printf")) + ")", re.IGNORECASE)
+    r"(?:\$\(|`)[\s'\"\\]*(?:" + "|".join(r"['\"\\]*".join(name) for name in ("echo", "printf"))
+    + r""")(?=[\sA-Za-z0-9_./:@%+=,'"\\-]*+[`)])""", re.IGNORECASE)
+
+
+# Whether _replace_simple_shell_expansions could change any word of a text, before or after its quotes are dropped:
+# dropping them can join a split `$(` or `${`, everything else the two look for already reads across quotes.
+_MAY_EXPAND_RE = re.compile(r"\$['\"\\]*+\{|" + _LITERAL_SUBSTITUTION_RE.pattern.replace(r"\$\(", r"\$['\"\\]*+\("),
+                            re.IGNORECASE)
+_QUOTING_RE = re.compile(r"['\"\\]")
 
 
 def _replace_simple_command_substitutions(word: str) -> str:
@@ -1273,13 +1637,14 @@ def _mask_data_heredoc_bodies(command: str) -> str:
     return "".join(parts) + command[previous:]
 
 
-def _iter_shell_command_starts(command: str):
+def _iter_shell_command_starts(command: str, words: _ShellWords | None = None):
+    words = words or _ShellWords(command)
     starts = [0]
 
     def scan(start: int, end: int) -> None:
         skip = -1
         for kind, i, j, quote in _scan_shell(command, start, end, subst="uq", stop_unterminated=True,
-                                            comments=True):
+                                            comments=True, paren_ends=words.paren_ends):
             if kind == "subst":
                 # Record a nested $(...)/backtick command start and scan its body.
                 inner = i + (1 if command[i] == "`" else 2)
@@ -1299,13 +1664,17 @@ def _iter_shell_command_starts(command: str):
 
     scan(0, len(command))
     seen = set()
+    blank_from, blank_to = 1, 0  # the last whitespace run read (none yet): every blank line is a start of its own
     for start in starts:
-        start = _skip_shell_whitespace(command, start)
+        _check_scan_time()
+        if not blank_from <= start <= blank_to:
+            blank_from, blank_to = start, _skip_shell_whitespace(command, start)
+        start = blank_to
         if start >= len(command) or start in seen or _is_shell_comment_start(command, start):
             continue
         seen.add(start)
         yield start
-        _, end, word = _read_shell_word(command, start)
+        _, end, word = words.read(start)
         if word in _SHELL_COMMAND_TRANSITIONS:
             starts.append(end)
 
@@ -1357,19 +1726,27 @@ def _mask_quoted_newlines_span(command: str, start: int, end: int) -> str:
 
 def _iter_shell_command_word_spans(command: str):
     """Yield command-position words that may be executable names."""
-    for pos in _iter_shell_command_starts(command):
+    for start, end, word, _ in _iter_shell_command_words(command):
+        yield (start, end, word)
+
+
+def _iter_shell_command_words(command: str):
+    """``_iter_shell_command_word_spans`` with each word's deobfuscated spelling."""
+    words = _ShellWords(command)
+    for pos in _iter_shell_command_starts(command, words):
         wrapper, positionals = None, 0
         options, skip_arg = True, False
         while pos < len(command):
             redirect = _SHELL_REDIRECTION_RE.match(command, _skip_shell_whitespace(command, pos))
             if redirect:
-                _, pos, _ = _read_shell_word(command, redirect.end())
+                _, pos, _ = words.read(redirect.end())
                 continue
-            word_start, word_end, word = _read_shell_word(command, pos)
+            _check_scan_time()
+            word_start, word_end, word = words.read(pos)
             if word_start == word_end:
                 break
             pos = word_end
-            deobfuscated = _deobfuscate_shell_word_for_detection(word)
+            deobfuscated = words.deobfuscate(word_start, word_end, word)
             name = os.path.basename(deobfuscated).lower()
             if skip_arg:
                 skip_arg = False
@@ -1394,17 +1771,23 @@ def _iter_shell_command_word_spans(command: str):
                 continue
             if _ENV_ASSIGNMENT_RE.fullmatch(word):
                 continue
-            yield (word_start, word_end, word)
+            yield (word_start, word_end, word, deobfuscated)
             if name not in _COMMAND_WRAPPER_WORDS:
                 break
             wrapper, options = name, True
             positionals = _COMMAND_WRAPPER_POSITIONAL_ARGS.get(name, 0)
 
 
+# Characters that neither end a command nor open a quote, an escape, a substitution or a comment.
+_SEGMENT_RUN_RES = {None: re.compile(r"[^;&|\n)`'\"\\$#]*+"), "'": re.compile(r"[^']*+"),
+                    '"': re.compile(r'[^"\\$`]*+')}
+
+
 def _shell_command_segment(command: str, start: int) -> str:
     """Bound a candidate to its command, preserving quoted argument bytes."""
     end = len(command)
-    for kind, i, _, quote in _scan_shell(command, start, subst="uq", brace=True, comments=True):
+    for kind, i, _, quote in _scan_shell(command, start, subst="uq", brace=True, comments=True,
+                                         skip_runs=_SEGMENT_RUN_RES):
         if kind == "comment" or (kind == "char" and quote is None and command[i] in ";&|\n)`"):
             end = i
             break
@@ -1490,6 +1873,17 @@ def _env_split_payload(tokens: list[str]) -> str | None:
     return None
 
 
+def _collapse_unquoted_whitespace(text: str) -> str:
+    """Each unquoted run of whitespace as one space; quoted prose is data."""
+    parts, i = [], 0
+    while i < len(text):
+        run = _PLAIN_RUN_RES[None].match(text, i).end()
+        parts.append(re.sub(r"\s+", " ", text[i:run]))
+        i = _skip_quoted(text, run) if run < len(text) else run
+        parts.append(text[run:i])
+    return "".join(parts)
+
+
 def _deny_command_variants(command: str):
     """Add executable projections without reparsing normalized argument data.
 
@@ -1504,19 +1898,9 @@ def _deny_command_variants(command: str):
         if source in seen:
             continue
         seen.add(source)
-        for start, end, word in _iter_shell_command_word_spans(source):
+        for start, end, _, executable in _iter_shell_command_words(source):
             segment = _shell_command_segment(source, start)
-            executable = _deobfuscate_shell_word_for_detection(word)
-            tail = segment[end - start:]
-            # Collapse only unquoted inter-word whitespace; quoted prose is data.
-            parts = []
-            for kind, i, j, quote in _scan_shell(tail):
-                if kind == "char" and quote is None and tail[i].isspace():
-                    if not parts or parts[-1] != " ":
-                        parts.append(" ")
-                else:
-                    parts.append(tail[i:j])
-            tail = "".join(parts)
+            tail = _collapse_unquoted_whitespace(segment[end - start:])
             for name in dict.fromkeys((executable, os.path.basename(executable))):
                 candidate = name + tail
                 yield candidate
@@ -1596,11 +1980,13 @@ def _command_detection_variants(command: str):
     # backtick word and the command inside it), so apply them sorted; spans overlapping an applied
     # one wait for the next round, one combined variant per nesting level.
     pending = sorted(
-        ((word_start, word_end, deobfuscated) for word_start, word_end, word in _iter_shell_command_word_spans(normalized)
-         if (deobfuscated := _deobfuscate_shell_word_for_detection(word)) and deobfuscated != word),
+        ((word_start, word_end, deobfuscated)
+         for word_start, word_end, word, deobfuscated in _iter_shell_command_words(normalized)
+         if deobfuscated and deobfuscated != word),
         key=lambda span: span[:2],
     )
     while pending:
+        _check_scan_time()
         applied, carry, cursor = [], [], 0
         for span in pending:
             if span[0] < cursor:
@@ -1653,15 +2039,29 @@ def _is_shell_token_spliced_gateway_lifecycle(command: str) -> bool:
 
 
 def detect_dangerous_command(command: str) -> tuple:
-    """Check dangerous patterns -> (is_dangerous, pattern_key, description)."""
+    """Check dangerous patterns -> (is_dangerous, pattern_key, description).
+
+    A scan that runs out of time ASKS: the hardline floor has its own complete answer by then, and asking is
+    the strictest thing this layer does. The key names this exact command, so approving it "for the session"
+    or "always" never approves the next command that could not be scanned."""
+    try:
+        with _scan_time_limit():
+            return _detect_dangerous_command(command)
+    except _ScanTimeExceeded:
+        digest = hashlib.sha256(command.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        return (True, f"{_SCAN_TIME_DESCRIPTION}: {digest}", _SCAN_TIME_DESCRIPTION)
+
+
+def _detect_dangerous_command(command: str) -> tuple:
     if _command_parser_limit_exceeded(command):
         return (True, _PARSER_LIMIT_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION)
     if _is_verification_artifact_cleanup(command):
         return (False, None, None)
+    rules = _LiveRules(_DANGEROUS_TABLE)
     for command_variant in _command_detection_variants(command):
-        command_lower = _lower_preserving_flags(command_variant)
+        command_lower: str | None = None
         masked_lower: str | None = None
-        for pattern_re, description in DANGEROUS_PATTERNS_COMPILED:
+        for pattern_re, description in rules.for_variant(command_variant):
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS:
                 if masked_lower is None:
                     # Masked prose is a long run of spaces, on which these rules backtrack for seconds.
@@ -1671,7 +2071,10 @@ def detect_dangerous_command(command: str) -> tuple:
                     ))
                 if pattern_re.search(masked_lower):
                     return (True, description, description)
-            elif pattern_re.search(command_lower):
+                continue
+            if command_lower is None:
+                command_lower = _lower_preserving_flags(command_variant)
+            if pattern_re.search(command_lower):
                 return (True, description, description)
     normalized = _normalize_command_for_detection(command)
     for description, _ in _execution_flag_findings(normalized):

@@ -15,7 +15,8 @@ import time
 import uuid
 from tools import approval_context as _ctx
 from tools.approval_detection import (
-    _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _deny_command_variants)
+    _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _SCAN_TIME_DESCRIPTION, _ScanTimeExceeded,
+    _deny_command_variants, _scan_time_limit)
 
 logger = logging.getLogger("tools.approval")
 
@@ -26,7 +27,8 @@ def _match_user_deny_rule(command: str) -> str | None:
     BEFORE the yolo / mode=off bypass ("never let the agent run this, even under
     yolo"). Case-insensitive, run over the same normalized/deobfuscated variants
     the dangerous-pattern detector uses so quoting tricks (``r\\m``,
-    ``git st""atus``) can't sidestep a rule."""
+    ``git st""atus``) can't sidestep a rule. A command too slow to compare in full is
+    refused, and ``_SCAN_TIME_DESCRIPTION`` is returned in place of a glob."""
     try:
         deny_patterns = _ctx._get_approval_config().get("deny") or []
     except Exception:
@@ -34,16 +36,24 @@ def _match_user_deny_rule(command: str) -> str | None:
     globs = [p.strip() for p in deny_patterns if isinstance(p, str) and p.strip()]
     if not globs:
         return None
-    for command_variant in _deny_command_variants(command):
-        candidate = command_variant.lower().strip()
-        for pattern in globs:
-            if fnmatch.fnmatchcase(candidate, pattern.lower()):
-                return pattern
+    try:
+        with _scan_time_limit():
+            for command_variant in _deny_command_variants(command):
+                candidate = command_variant.lower().strip()
+                for pattern in globs:
+                    if fnmatch.fnmatchcase(candidate, pattern.lower()):
+                        return pattern
+    except _ScanTimeExceeded:
+        return _SCAN_TIME_DESCRIPTION
     return None
 
 
 def _user_deny_block_result(pattern: str) -> dict:
     """Build the standard block result for an ``approvals.deny`` match."""
+    if pattern == _SCAN_TIME_DESCRIPTION:
+        return {"approved": False, "user_deny": True, "message": (
+            f"BLOCKED: {pattern} before this command was compared with every approvals.deny rule in "
+            "config.yaml, so it was not run. Write the script to a file with write_file and run that file.")}
     return {"approved": False, "user_deny": True, "message": (
         f"BLOCKED: this command matches the user-defined deny rule "
         f"'{pattern}' (approvals.deny in config.yaml). It cannot be "
@@ -104,9 +114,9 @@ def _hardline_block_result(description: str, command: str = "") -> dict:
         "approvals.mode=off, or cron approve mode. If you genuinely "
         "need to run it, run it yourself in a terminal outside the agent."
     )
-    # The parser-limit block is almost always a giant inline payload, not a forbidden operation, and is typically
-    # followed by blind rephrase retries — point at the saved script (or the write_file recipe).
-    if description in (_PARSER_LIMIT_DESCRIPTION, _MALFORMED_EXEC_DESCRIPTION):
+    # The parser-limit block (like a scan that ran out of time) is almost always a giant inline payload, not a
+    # forbidden operation, and is typically followed by blind rephrase retries — point at the saved script (or the write_file recipe).
+    if description in (_PARSER_LIMIT_DESCRIPTION, _MALFORMED_EXEC_DESCRIPTION, _SCAN_TIME_DESCRIPTION):
         saved = _save_blocked_payload(command) if command else None
         if saved:
             message += _RECOVERY_PREFIX + (

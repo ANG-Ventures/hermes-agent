@@ -141,6 +141,9 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bhermes\b[^\n;|&]*\bgateway)"
     r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bgateway\b[^\n;|&]*\bhermes)"
 )
+# Every branch above names hermes. Asked first: a long line of `kill` without it is read once per `kill`
+# (100 KB took over a minute, inside the command safety scan).
+_NAMES_HERMES_RE = re.compile(r"(?i)hermes")
 
 
 # A lifecycle command wrapped in an ssh invocation targets a *remote* host's
@@ -1052,7 +1055,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # Collapse POSIX shell line-continuations first (#62891) so a multi-line
     # invocation cannot slip past the `[^\\n]*` branches.
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    for match in _GATEWAY_LIFECYCLE_PATTERN.finditer(normalized):
+    for match in _GATEWAY_LIFECYCLE_PATTERN.finditer(normalized) if _NAMES_HERMES_RE.search(normalized) else ():
         # ssh-wrapped remote lifecycle commands are legitimate fleet ops.
         if _match_is_ssh_remote(normalized, match.start()):
             continue
@@ -1111,7 +1114,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     #     blocked) and the match must be the Branch-A `hermes …` form.
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
-        if not joined:
+        if not _NAMES_HERMES_RE.search(joined):
             continue
         if _SSH_COMMAND_RE.search(joined) and not _LOOPBACK_HOST_RE.search(joined):
             continue
