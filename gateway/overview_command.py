@@ -40,7 +40,7 @@ def overview_script(root: Optional[Path] = None) -> Path:
 def overview_child_env() -> dict:
     """Env for session-overview.py: the active (served) profile's home and its own credentials. The target home is
     named explicitly (the bound override, else this process's home) so the secret scope is that profile's."""
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
     from hermes_constants import get_hermes_home
 
     return served_profile_child_env(target_home=get_hermes_home(), inherit_credentials=True)

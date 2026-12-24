@@ -87,8 +87,8 @@ def _make_turn_runner(
         source=source,
         _run_still_current=lambda: current,
         _loop_for_step=loop,
-        _status_adapter=adapter if snapshot is None else snapshot,
-        _current_status_adapter=lambda: owner._adapter_for_source(source),
+        _status_adapter_pinned=adapter if snapshot is None else snapshot,
+        _status_adapter_resolver=lambda: owner._adapter_for_source(source),
         _status_chat_id=source.chat_id,
         _status_thread_metadata={"thread_id": "dm"},
     )
@@ -241,22 +241,25 @@ def test_route_drop_missing_adapter_warns_exact_reason(caplog):
     assert "route-change status dropped: reason=no_status_adapter" in caplog.text
 
 
-def test_route_drop_adapter_resolution_failure_warns_exact_reason(caplog):
-    runner = _make_turn_runner(_RecordingAdapter())
+def test_route_change_uses_the_pinned_adapter_when_resolution_fails(caplog):
+    """A registry lookup that raises mid-reconnect falls back to the adapter pinned at turn start."""
+    pinned = _RecordingAdapter()
 
     def fail_resolution():
         raise RuntimeError("registry unavailable")
 
-    runner._ctx._current_status_adapter = fail_resolution
-    with caplog.at_level(logging.WARNING, logger="gateway.run"):
-        accepted = runner._status_callback_sync("lifecycle", ROUTE_MESSAGE)
+    async def scenario():
+        runner = _make_turn_runner(pinned, loop=asyncio.get_running_loop())
+        runner._ctx._status_adapter_resolver = fail_resolution
+        accepted = await asyncio.to_thread(runner._status_callback_sync, "lifecycle", ROUTE_MESSAGE)
+        await _wait_until(lambda: bool(pinned.send_calls))
+        return accepted
 
-    assert accepted is False
-    assert (
-        "route-change status dropped: reason=adapter_resolution_failed"
-        in caplog.text
-    )
-    assert "reason=no_status_adapter" not in caplog.text
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        assert asyncio.run(scenario()) is True
+
+    assert [call[1] for call in pinned.send_calls] == [ROUTE_MESSAGE]
+    assert "route-change status dropped" not in caplog.text
 
 
 def test_route_drop_stale_run_warns_exact_reason(caplog):

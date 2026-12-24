@@ -14,8 +14,8 @@ answer is identical on every connection topology.
 
 import pytest
 
-import tui_gateway.server as server
-from toolsets import TOOLSETS
+from tui_gateway import server
+from tools.toolsets import TOOLSETS
 
 GUI_TOOLS = {
     "annotate_preview",
@@ -44,7 +44,7 @@ class TestDesktopUiToolset:
 
     def test_stays_off_the_core_tool_list(self):
         """Core ships on every API call — a GUI-only tool must not be there."""
-        from toolsets import _HERMES_CORE_TOOLS
+        from tools.toolsets import _HERMES_CORE_TOOLS
 
         assert GUI_TOOLS.isdisjoint(_HERMES_CORE_TOOLS)
 
@@ -86,6 +86,7 @@ class TestResolverPlumbing:
         no_desktop_env.setattr(cc, "coding_selection", lambda **_: ["coding"])
 
         assert server._load_enabled_toolsets("desktop") == [
+            "catalog",
             "coding",
             "desktop_ui",
             "project",
@@ -154,7 +155,8 @@ class TestDisabledToolsetsHonored:
         no_desktop_env.setattr(cc, "coding_selection", lambda **_: ["coding"])
 
         assert server._load_enabled_toolsets("tui") == ["coding"]
-        assert server._load_enabled_toolsets("desktop") == ["coding", "desktop_ui"]
+        # v0.21.6 also gives the desktop its plugin catalog tools; ``project`` stays out.
+        assert sorted(server._load_enabled_toolsets("desktop")) == ["catalog", "coding", "desktop_ui"]
 
     def test_no_denylist_keeps_fold_in(self, no_desktop_env):
         cc = self._patch_cfg(no_desktop_env, self._cfg([]))
@@ -165,13 +167,13 @@ class TestDisabledToolsetsHonored:
 
     def test_final_session_tools_exclude_denied(self, no_desktop_env):
         """Real resolver + real get_tool_definitions: the schema the model sees."""
-        import model_tools
+        from tools import schemas as tool_schemas
 
         cc = self._patch_cfg(no_desktop_env, self._cfg(["project"]))
         no_desktop_env.setattr(cc, "coding_selection", lambda **_: None)
 
         def names(disabled, **kw):
-            defs = model_tools.get_tool_definitions(
+            defs = tool_schemas.get_tool_definitions(
                 enabled_toolsets=server._load_enabled_toolsets("clanker-warm-client"),
                 disabled_toolsets=disabled,
                 quiet_mode=True,
@@ -212,3 +214,42 @@ class TestDisabledToolsetsHonored:
             server._make_agent("sid-1", "key-1")
 
         assert mock_agent.call_args.kwargs["disabled_toolsets"] == ["project"]
+
+
+class TestExplicitEmptySelection:
+    """#82010: an explicitly saved empty platform_toolsets list is a zero-tool state.
+
+    ``platform_toolsets.cli: []`` used to fall open — the resolver returned an empty set and
+    the gateway converted it to None, which downstream means 'no restriction' (every
+    toolset). Only an ABSENT key means that; the explicit empty list must return [].
+    """
+
+    @staticmethod
+    def _config(no_desktop_env, platform_toolsets):
+        import agent.coding_context as cc
+        import hermes_cli.config as config_mod
+
+        no_desktop_env.setattr(cc, "coding_selection", lambda **_: None)
+        no_desktop_env.setattr(
+            config_mod, "load_config", lambda: {"platform_toolsets": platform_toolsets}
+        )
+
+    def test_explicit_empty_list_yields_no_toolsets(self, no_desktop_env):
+        self._config(no_desktop_env, {"cli": []})
+
+        assert server._load_enabled_toolsets("desktop") == []
+        assert server._load_enabled_toolsets("tui") == []
+
+    def test_absent_key_keeps_the_default_selection(self, no_desktop_env):
+        self._config(no_desktop_env, {})
+
+        result = server._load_enabled_toolsets("tui")
+        assert result  # the platform default applies — not the zero state, not None-as-all
+
+    def test_named_selection_is_honored(self, no_desktop_env):
+        self._config(no_desktop_env, {"cli": ["memory"]})
+
+        result = server._load_enabled_toolsets("tui")
+        assert result is not None
+        assert "memory" in result
+        assert "terminal" not in result

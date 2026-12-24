@@ -29,6 +29,8 @@ its ``trigger``. The payload is the event payload, plus two keys the caller reso
   Anything else (False / None / missing) leaves today's rows deciding (t_6e9f48cc).
 - ``human_reviewer``: True only when the handback's reviewer (the event's ``reviewer``, else the
   card's assignee) is the human sentinel and the row's stop file is absent (t_efb6f435).
+- ``operator_read``: True only when the card body says ``operator-read: required`` and that row's stop
+  file is absent (t_e5ac47cf).
 - ``park_return``: True only when the event is the board's ``lifecycle_entry_repair`` re-entry into
   review, its reviewer is the human sentinel and the row's stop file is absent (t_ff6f4be4).
 
@@ -127,6 +129,13 @@ _TABLE: tuple = (
     # rows: a returned park is not a fresh handback, whatever state its PR is in.
     _Row(3, "review_park_return", lambda c: _is_review(c) and c.payload.get("park_return") is True,
          AUTO, MODE_FORK),
+    # Tier 3 — a handback to a HUMAN reviewer on a card that says ``operator-read: required``: the operator
+    # must read it whatever a child finds, and a child cannot approve it, so the home session is woken at
+    # once (t_e5ac47cf: on hermes-home#19510 the child's read held that wake back 15.7 min). Above the
+    # all-answered row for the same reason. A dirty PR keeps its rows: it goes back before any read.
+    _Row(3, "own_repo_review_operator_read",
+         lambda c: _own_review(c) and c.payload.get("human_reviewer") is True
+         and c.payload.get("operator_read") is True and _pr_state(c) in ("green", "pending", "red"), SURFACE),
     # Tier 3 — a mechanical own-repo handback: every open Prism key is answered in the
     # handback text, so posting those lines, the coverage and the enqueue is not a verdict
     # (t_6e9f48cc). Above the green and red rows: the queue owns CI (a red row's existing

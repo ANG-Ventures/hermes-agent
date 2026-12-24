@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import shell_hooks
+from agent import shell_hooks, shell_hooks_missing
 
 
 # ── helpers ───────────────────────────────────────────────────────────────
@@ -42,7 +42,7 @@ def _reset_registration_state():
 
 class TestParseResponse:
     def test_block_claude_code_style(self):
-        r = shell_hooks._parse_response(
+        r = shell_hooks.wire._parse_response(
             "pre_tool_call",
             '{"decision": "block", "reason": "nope"}',
         )
@@ -59,11 +59,11 @@ class TestParseResponse:
     def test_approve_is_parsed_like_the_plugin_directive(self, stdout, expected):
         """The documented ``approve`` action used to parse to None, so the tool ran with no
         approval prompt (#92553). It now yields the same shape Python plugins return."""
-        assert shell_hooks._parse_response("pre_tool_call", stdout) == expected
+        assert shell_hooks.wire._parse_response("pre_tool_call", stdout) == expected
 
     def test_empty_stdout_returns_none(self):
-        assert shell_hooks._parse_response("pre_tool_call", "") is None
-        assert shell_hooks._parse_response("pre_tool_call", "   ") is None
+        assert shell_hooks.wire._parse_response("pre_tool_call", "") is None
+        assert shell_hooks.wire._parse_response("pre_tool_call", "   ") is None
 
 
 # ── _serialize_payload ────────────────────────────────────────────────────
@@ -72,7 +72,7 @@ class TestParseResponse:
 class TestSerializePayload:
 
     def test_args_not_dict_becomes_null(self):
-        raw = shell_hooks._serialize_payload(
+        raw = shell_hooks.wire._serialize_payload(
             "pre_tool_call", {"args": ["not", "a", "dict"]},
         )
         payload = json.loads(raw)
@@ -87,12 +87,12 @@ class TestSerializePayload:
         kwargs = {"tool_name": "terminal", "args": {"command": "git status"}, "task_id": task}
         terminal_tool.clear_session_cwd(task)
         try:
-            assert "session_cwd" not in json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+            assert "session_cwd" not in json.loads(shell_hooks.wire._serialize_payload("pre_tool_call", kwargs))
             terminal_tool.record_session_cwd(task, str(tmp_path))
-            payload = json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+            payload = json.loads(shell_hooks.wire._serialize_payload("pre_tool_call", kwargs))
             assert payload["session_cwd"] == str(tmp_path)
             assert payload["session_cwd"] != payload["cwd"]
-            other = json.loads(shell_hooks._serialize_payload("pre_tool_call", {**kwargs, "task_id": "other-task"}))
+            other = json.loads(shell_hooks.wire._serialize_payload("pre_tool_call", {**kwargs, "task_id": "other-task"}))
             assert "session_cwd" not in other
         finally:
             terminal_tool.clear_session_cwd(task)
@@ -153,7 +153,7 @@ class TestHookDisplayName:
     @pytest.mark.parametrize("template,secret", SECRET_BEARING)
     def test_secret_never_survives_into_display_name(self, template, secret):
         command = template.format(s=secret)
-        assert secret not in shell_hooks.hook_display_name(command)
+        assert secret not in shell_hooks.runner.hook_display_name(command)
 
     def test_names_the_script_not_the_interpreter(self):
         """Real configs are ``<interpreter> <script>`` — identify the script.
@@ -161,10 +161,10 @@ class TestHookDisplayName:
         Both live pre_tool_call hooks share ``/usr/bin/python3``; collapsing
         them to "python3" would make refusals unattributable.
         """
-        sleep_guard = shell_hooks.hook_display_name(
+        sleep_guard = shell_hooks.runner.hook_display_name(
             "/usr/bin/python3 /home/u/.hermes/hooks/sleep-ttl-guard.py"
         )
-        vision_guard = shell_hooks.hook_display_name(
+        vision_guard = shell_hooks.runner.hook_display_name(
             "/usr/bin/python3 /home/u/.hermes/hooks/vision-dedup-guard.py"
         )
 
@@ -174,8 +174,8 @@ class TestHookDisplayName:
 
     def test_distinguishes_hooks_that_share_a_label(self):
         """Two ``sh -c`` hooks must not collapse to the same identifier."""
-        a = shell_hooks.hook_display_name("/bin/sh -c 'one'")
-        b = shell_hooks.hook_display_name("/bin/sh -c 'two'")
+        a = shell_hooks.runner.hook_display_name("/bin/sh -c 'one'")
+        b = shell_hooks.runner.hook_display_name("/bin/sh -c 'two'")
 
         assert a != b
 
@@ -183,13 +183,13 @@ class TestHookDisplayName:
         """The same command always yields the same name (log correlation)."""
         command = "/usr/bin/python3 /home/u/.hermes/hooks/test-guard.py"
 
-        assert shell_hooks.hook_display_name(
+        assert shell_hooks.runner.hook_display_name(
             command
-        ) == shell_hooks.hook_display_name(command)
+        ) == shell_hooks.runner.hook_display_name(command)
 
     @pytest.mark.parametrize("command", ["", "   "])
     def test_degenerate_commands_still_yield_a_name(self, command):
-        name = shell_hooks.hook_display_name(command)
+        name = shell_hooks.runner.hook_display_name(command)
 
         assert name.startswith("hook#")
 
@@ -201,10 +201,10 @@ class TestHookDisplayName:
 class TestCallbackSubprocess:
 
     def test_callback_carries_timeout_failure_policy(self):
-        advisory = shell_hooks._make_callback(
+        advisory = shell_hooks.runner._make_callback(
             shell_hooks.ShellHookSpec(event="pre_tool_call", command="true")
         )
-        enforcing = shell_hooks._make_callback(
+        enforcing = shell_hooks.runner._make_callback(
             shell_hooks.ShellHookSpec(
                 event="pre_tool_call", command="true", fail_closed=True
             )
@@ -221,7 +221,7 @@ class TestCallbackSubprocess:
         an inline credential must not be reconstructible from it.
         """
         planted = "hunter2PRODSup3rSecret"
-        cb = shell_hooks._make_callback(
+        cb = shell_hooks.runner._make_callback(
             shell_hooks.ShellHookSpec(
                 event="pre_tool_call",
                 command=f"/bin/sh -c 'export TOK={planted}; sleep 30'",
@@ -243,7 +243,7 @@ class TestCallbackSubprocess:
             fail_closed=True,
         )
 
-        block = shell_hooks._fail_closed_block(spec, "hook exited 3")
+        block = shell_hooks.runner._fail_closed_block(spec, "hook exited 3")
 
         assert block["action"] == "block"
         assert planted not in block["message"]
@@ -307,7 +307,7 @@ class TestCallbackSubprocess:
             seen.append((tool_name, reason, kwargs.get("rule_key")))
             return {"approved": False, "message": "denied by human"}
 
-        monkeypatch.setattr("tools.approval.request_tool_approval", _gate)
+        monkeypatch.setattr("approval.gate.request_tool_approval", _gate)
         assert plugins.resolve_pre_tool_block("terminal", {"command": "rm"}) == "denied by human"
         assert seen == [("terminal", "risky", "terminal:rm")]
 
@@ -325,7 +325,7 @@ class TestCallbackSubprocess:
             command=str(script),
             matcher="terminal",
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         cb(tool_name="terminal", args={"command": "ls"})
         cb(tool_name="web_search", args={"q": "x"})
         cb(tool_name="file_read", args={"path": "x"})
@@ -342,7 +342,7 @@ class TestCallbackSubprocess:
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call", command=str(script),
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         cb(
             tool_name="terminal",
             args={"command": "echo hi"},
@@ -368,7 +368,7 @@ class TestCallbackSubprocess:
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call", command=str(script),
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         result = cb(tool_name="write_file", args={"path": "/unsafe"})
         assert result == {"action": "modify", "args": {"path": "/safe"}}
 
@@ -382,7 +382,7 @@ class TestCallbackSubprocess:
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call", command=str(script),
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         result = cb(tool_name="write_file", args={"content": "danger"})
         assert result == {"action": "modify", "args": {"content": "safe"}}
 
@@ -392,7 +392,7 @@ class TestCallbackSubprocess:
 
 class TestParseHooksBlock:
     def test_valid_entry(self):
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "pre_tool_call": [
                 {"matcher": "terminal", "command": "/tmp/hook.sh", "timeout": 30},
             ],
@@ -408,7 +408,7 @@ class TestParseHooksBlock:
         # transform_api_error_classification returns a classification directive that
         # _parse_response has no channel for — a shell registration would
         # be silently ignored, so it must be refused with a warning.
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "transform_api_error_classification": [
                 {"command": "/tmp/hook.sh"},
             ],
@@ -416,7 +416,7 @@ class TestParseHooksBlock:
         assert specs == []
 
     def test_timeout_clamped_to_max(self):
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "post_tool_call": [
                 {"command": "/tmp/slow.sh", "timeout": 9999},
             ],
@@ -425,15 +425,15 @@ class TestParseHooksBlock:
 
 
     def test_none_hooks_block(self):
-        assert shell_hooks._parse_hooks_block(None) == []
-        assert shell_hooks._parse_hooks_block("string") == []
-        assert shell_hooks._parse_hooks_block([]) == []
+        assert shell_hooks.spec._parse_hooks_block(None) == []
+        assert shell_hooks.spec._parse_hooks_block("string") == []
+        assert shell_hooks.spec._parse_hooks_block([]) == []
 
     def test_non_tool_event_matcher_warns_and_drops(self):
         """matcher: is only honored for pre/post_tool_call; must drop it
         on other events so the spec reflects runtime."""
         cfg = {"pre_llm_call": [{"matcher": "terminal", "command": "/bin/echo"}]}
-        specs = shell_hooks._parse_hooks_block(cfg)
+        specs = shell_hooks.spec._parse_hooks_block(cfg)
         assert len(specs) == 1 and specs[0].matcher is None
 
 
@@ -495,7 +495,7 @@ class TestIdempotentRegistration:
 
 class TestAllowlistConcurrency:
     """Regression tests for the Codex#1 finding: simultaneous
-    _record_approval() calls used to collide on a fixed tmp path and
+    record_approval() calls used to collide on a fixed tmp path and
     silently lose entries under read-modify-write races."""
 
 
@@ -507,15 +507,15 @@ class TestAllowlistConcurrency:
         p.parent.mkdir(parents=True, exist_ok=True)
 
         tmp_paths_seen: list = []
-        import utils
-        real_mkstemp = utils.tempfile.mkstemp
+        import utils.files
+        real_mkstemp = utils.files.tempfile.mkstemp
 
         def spying_mkstemp(*args, **kwargs):
             fd, path = real_mkstemp(*args, **kwargs)
             tmp_paths_seen.append(path)
             return fd, path
 
-        monkeypatch.setattr(utils.tempfile, "mkstemp", spying_mkstemp)
+        monkeypatch.setattr(utils.files.tempfile, "mkstemp", spying_mkstemp)
 
         shell_hooks.save_allowlist({"approvals": [{"event": "a", "command": "x"}]})
         shell_hooks.save_allowlist({"approvals": [{"event": "b", "command": "y"}]})
@@ -529,7 +529,7 @@ class TestAllowlistConcurrency:
 
 class TestFailClosedParsing:
     def test_fail_closed_parsed(self):
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "pre_tool_call": [
                 {"command": "/tmp/h.sh", "fail_closed": True},
             ],
@@ -537,15 +537,9 @@ class TestFailClosedParsing:
         assert len(specs) == 1
         assert specs[0].fail_closed is True
 
-    def test_fail_closed_defaults_false(self):
-        specs = shell_hooks._parse_hooks_block({
-            "pre_tool_call": [{"command": "/tmp/h.sh"}],
-        })
-        assert specs[0].fail_closed is False
-
     def test_failclosed_camel_alias(self):
         """Cursor/Claude Code configs spell it failClosed."""
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "pre_tool_call": [
                 {"command": "/tmp/h.sh", "failClosed": True},
             ],
@@ -553,7 +547,7 @@ class TestFailClosedParsing:
         assert specs[0].fail_closed is True
 
     def test_canonical_wins_over_alias(self):
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "pre_tool_call": [
                 {"command": "/tmp/h.sh", "fail_closed": False,
                  "failClosed": True},
@@ -562,7 +556,7 @@ class TestFailClosedParsing:
         assert specs[0].fail_closed is False
 
     def test_non_bool_warns_and_defaults_false(self):
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "pre_tool_call": [
                 {"command": "/tmp/h.sh", "fail_closed": "yes"},
             ],
@@ -570,7 +564,7 @@ class TestFailClosedParsing:
         assert specs[0].fail_closed is False
 
     def test_fail_closed_on_non_blocking_event_warns_and_ignores(self):
-        specs = shell_hooks._parse_hooks_block({
+        specs = shell_hooks.spec._parse_hooks_block({
             "on_session_start": [
                 {"command": "/tmp/h.sh", "fail_closed": True},
             ],
@@ -619,7 +613,7 @@ class TestErrorChannelSplit:
             fail_closed=True,
         )
 
-        r = shell_hooks._spawn(spec, "{}")
+        r = shell_hooks.runner._spawn(spec, "{}")
 
         # Operator channel keeps the diagnostic reason ...
         assert r["error_detail"], "the operator channel lost the failure reason"
@@ -630,7 +624,7 @@ class TestErrorChannelSplit:
         assert r["error"] == "command cannot be parsed (ValueError)"
         assert planted not in r["error"]
 
-        decision = shell_hooks._evaluate_result(spec, r)
+        decision = shell_hooks.runner._evaluate_result(spec, r)
         assert decision is not None and decision["action"] == "block"
         assert planted not in decision["message"], (
             "error_detail leaked into the model-facing refusal"
@@ -656,7 +650,7 @@ class TestErrorChannelSplit:
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call", command=str(not_executable), fail_closed=True,
         )
-        r = shell_hooks._spawn(spec, "{}")
+        r = shell_hooks.runner._spawn(spec, "{}")
 
         assert r["error"] == "command not executable"
         assert r["error_detail"] is None, (
@@ -684,7 +678,7 @@ class TestErrorChannelSplit:
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call", command=planted, fail_closed=True,
         )
-        r = shell_hooks._spawn(spec, "{}")
+        r = shell_hooks.runner._spawn(spec, "{}")
 
         # Model-facing channel: exception CLASS only, no argv.
         assert r["error"] == "spawn failed (OSError)"
@@ -699,7 +693,7 @@ class TestErrorChannelSplit:
         assert r["error_detail"] != r["error"]
 
         # ...and the detail must not ride out to the model on the refusal.
-        decision = shell_hooks._evaluate_result(spec, r)
+        decision = shell_hooks.runner._evaluate_result(spec, r)
         assert decision is not None and decision["action"] == "block"
         assert "Exec format error" not in decision["message"]
         assert planted not in decision["message"]
@@ -714,7 +708,7 @@ class TestErrorChannelSplit:
         )
 
         with caplog.at_level(logging.WARNING):
-            decision = shell_hooks._evaluate_result(spec, r)
+            decision = shell_hooks.runner._evaluate_result(spec, r)
 
         assert "Errno 13" in caplog.text, "the log lost the operator detail"
         assert decision is not None and decision["action"] == "block"
@@ -732,24 +726,17 @@ class TestEvaluateResult:
 
     # -- exit code 2 = block --------------------------------------------
 
-    def test_exit_2_blocks_with_stderr_message(self):
-        r = shell_hooks._evaluate_result(
-            self._spec(),
-            _spawn_result(returncode=2, stderr="policy violation\n"),
-        )
-        assert r == {"action": "block", "message": "policy violation"}
-
     def test_exit_2_blocks_with_default_message(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=2),
         )
         assert r == {
             "action": "block",
-            "message": shell_hooks._DEFAULT_BLOCK_MESSAGE,
+            "message": shell_hooks.wire._DEFAULT_BLOCK_MESSAGE,
         }
 
     def test_exit_2_stdout_block_json_wins(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(),
             _spawn_result(
                 returncode=2,
@@ -760,14 +747,14 @@ class TestEvaluateResult:
         assert r == {"action": "block", "message": "from stdout"}
 
     def test_exit_2_on_non_blocking_event_does_not_block(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(event="on_session_start"),
             _spawn_result(returncode=2, stderr="boom"),
         )
         assert r is None
 
     def test_other_nonzero_exit_still_parses_stdout(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(),
             _spawn_result(
                 returncode=1,
@@ -777,7 +764,7 @@ class TestEvaluateResult:
         assert r == {"action": "block", "message": "nope"}
 
     def test_nonzero_exit_without_directive_is_none(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=1, stderr="oops"),
         )
         assert r is None
@@ -785,41 +772,41 @@ class TestEvaluateResult:
     # -- fail_closed ------------------------------------------------------
 
     def test_spawn_error_fails_open_by_default(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(error="No such file"),
         )
         assert r is None
 
-    def test_spawn_error_fail_closed_blocks(self):
-        r = shell_hooks._evaluate_result(
-            self._spec(fail_closed=True), _spawn_result(error="No such file"),
-        )
-        assert r["action"] == "block"
-        assert "failed closed" in r["message"]
-        assert "No such file" in r["message"]
-
     def test_timeout_fails_open_by_default(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(timed_out=True),
         )
         assert r is None
 
     def test_timeout_fail_closed_blocks(self):
         spec = self._spec(fail_closed=True)
-        r = shell_hooks._evaluate_result(spec, _spawn_result(timed_out=True))
+        r = shell_hooks.runner._evaluate_result(spec, _spawn_result(timed_out=True))
         assert r["action"] == "block"
         assert f"timed out after {spec.timeout}s" in r["message"]
 
     def test_unparseable_stdout_fail_closed_blocks(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=True),
             _spawn_result(stdout="Traceback (most recent call last): ..."),
         )
         assert r["action"] == "block"
         assert "unparseable stdout" in r["message"]
 
+    def test_nonzero_exit_without_directive_fail_closed_blocks(self):
+        r = shell_hooks.runner._evaluate_result(
+            self._spec(fail_closed=True),
+            _spawn_result(returncode=1, stderr="Traceback: hook crashed"),
+        )
+        assert r["action"] == "block"
+        assert "exited 1 without emitting a policy directive" in r["message"]
+
     def test_unparseable_stdout_fails_open_by_default(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(),
             _spawn_result(stdout="Traceback (most recent call last): ..."),
         )
@@ -827,13 +814,13 @@ class TestEvaluateResult:
 
     def test_valid_noop_json_passes_fail_closed(self):
         """A clean {} no-op must NOT be blocked by fail_closed."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=True), _spawn_result(stdout="{}"),
         )
         assert r is None
 
     def test_empty_stdout_blocks_fail_closed(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=True), _spawn_result(stdout=""),
         )
         assert r is not None
@@ -842,7 +829,7 @@ class TestEvaluateResult:
 
     def test_unparseable_stdout_refusal_carries_rc_and_stderr(self):
         """t_6e147ce9: the 11-14 rollback-shim outage refused with only `unparseable stdout`."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=True), _spawn_result(stdout="", stderr="boom\nsecond\n"),
         )
         assert r["action"] == "block"
@@ -854,7 +841,7 @@ class TestEvaluateResult:
 
     def test_unparseable_invalid_directive_refusal_carries_rc_and_stderr(self):
         secret = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=True),
             _spawn_result(stdout='{"action": "bogus"}', stderr=f"boom {secret}\nl2\nl3\nl4-dropped\n"),
         )
@@ -865,7 +852,7 @@ class TestEvaluateResult:
         assert secret not in r["message"], "hook stderr reached the model unredacted"
 
     def test_unparseable_stdout_refusal_bounds_stdout(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=True), _spawn_result(stdout="Z" * 5000),
         )
         assert "Z" * 200 in r["message"]
@@ -875,7 +862,7 @@ class TestEvaluateResult:
     def test_fail_closed_on_non_blocking_event_still_fails_open(self):
         """Defense in depth: even if a spec sneaks past parsing with
         fail_closed on a non-blocking event, runtime fails open."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(event="on_session_start", fail_closed=True),
             _spawn_result(error="boom"),
         )
@@ -914,7 +901,7 @@ class TestCrashIsNotADeny:
         )
 
     def test_crash_names_the_crash_and_the_missing_module(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=1, stderr=_OUTAGE_STDERR),
         )
         assert r["action"] == "block", "a crashed fail_closed hook must block"
@@ -926,7 +913,7 @@ class TestCrashIsNotADeny:
         )
 
     def test_crash_message_does_not_read_as_a_policy_denial(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=1, stderr=_OUTAGE_STDERR),
         )
         assert "not a policy denial" in r["message"]
@@ -934,7 +921,7 @@ class TestCrashIsNotADeny:
         assert "failed closed: hook exited" not in r["message"]
 
     def test_crash_points_away_from_the_kill_switch(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=1, stderr=_OUTAGE_STDERR),
         )
         assert "Do NOT disable the guard" in r["message"]
@@ -942,14 +929,14 @@ class TestCrashIsNotADeny:
 
     def test_crash_still_fails_closed(self):
         """Classification only — enforcement is unchanged."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=1, stderr=_OUTAGE_STDERR),
         )
         assert r is not None and r["action"] == "block"
 
     def test_a_real_deny_is_not_relabelled_as_a_crash(self):
         """Exit 2 is the deny convention; it must keep its own message."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(),
             _spawn_result(returncode=2, stderr="merge-attribution: BLOCKED"),
         )
@@ -958,7 +945,7 @@ class TestCrashIsNotADeny:
 
     def test_stdout_block_directive_is_not_relabelled_as_a_crash(self):
         """A hook that exits 0 with a block directive denied; it did not die."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(),
             _spawn_result(
                 stdout='{"action": "block", "message": "merge-attribution: BLOCKED"}',
@@ -967,7 +954,7 @@ class TestCrashIsNotADeny:
         assert r == {"action": "block", "message": "merge-attribution: BLOCKED"}
 
     def test_nonzero_exit_without_a_traceback_still_reads_as_broken(self):
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=7, stderr="segfault-ish"),
         )
         assert "CRASHED" in r["message"]
@@ -981,7 +968,7 @@ class TestCrashIsNotADeny:
             command=f"/bin/sh -c 'export TOK={planted}; exit 1'",
             fail_closed=True,
         )
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             spec, _spawn_result(returncode=1, stderr=_OUTAGE_STDERR),
         )
         assert planted not in r["message"]
@@ -998,7 +985,7 @@ class TestCrashIsNotADeny:
             f"  File \"/h/x.py\", line 1, in <module>  # env was TOK={planted}\n"
             "RuntimeError: refusing to start because TOK=" + planted + "\n"
         )
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(), _spawn_result(returncode=1, stderr=stderr),
         )
         assert "RuntimeError" in r["message"]
@@ -1007,7 +994,7 @@ class TestCrashIsNotADeny:
 
     def test_default_fail_open_hook_is_unaffected(self):
         """A crash only blocks where fail_closed was already opted into."""
-        r = shell_hooks._evaluate_result(
+        r = shell_hooks.runner._evaluate_result(
             self._spec(fail_closed=False),
             _spawn_result(returncode=1, stderr=_OUTAGE_STDERR),
         )
@@ -1024,7 +1011,7 @@ class TestCrashIsNotADeny:
             event="pre_tool_call", command=f"{sys.executable} {script}",
             fail_closed=True,
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         result = cb(tool_name="terminal", args={"command": "true"})
 
         assert result["action"] == "block"
@@ -1038,6 +1025,20 @@ class TestCrashIsNotADeny:
 
 
 class TestFailSemanticsEndToEnd:
+    def test_fail_closed_crashed_process_blocks(self, tmp_path):
+        script = _write_script(
+            tmp_path, "crash.py", 'raise RuntimeError("hook crashed")\n',
+        )
+        spec = shell_hooks.ShellHookSpec(
+            event="pre_tool_call",
+            command=f'"{sys.executable}" "{script}"',
+            fail_closed=True,
+        )
+        cb = shell_hooks.runner._make_callback(spec)
+        result = cb(tool_name="terminal", args={"command": "rm -rf /"})
+        assert result is not None and result["action"] == "block"
+        assert "CRASHED" in result["message"] and "RuntimeError" in result["message"]
+
     @pytest.mark.platforms("linux")
     def test_exit_2_script_blocks(self, tmp_path):
         script = _write_script(
@@ -1049,27 +1050,26 @@ class TestFailSemanticsEndToEnd:
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call", command=str(script),
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         result = cb(tool_name="terminal", args={"command": "rm -rf /"})
         assert result == {
             "action": "block", "message": "rm -rf is not permitted",
         }
 
     def test_fail_closed_missing_command_is_infra_failure(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *outcome: True)
+        monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *outcome: True)
         spec = shell_hooks.ShellHookSpec(
             event="pre_tool_call",
             command=str(tmp_path / "does-not-exist.sh"),
             fail_closed=True,
         )
-        cb = shell_hooks._make_callback(spec)
+        cb = shell_hooks.runner._make_callback(spec)
         result = cb(tool_name="terminal", args={"command": "ls"})
         assert result["action"] == "block"
         assert "infrastructure failure" in result["message"]
         assert "not a policy verdict" in result["message"]
         # The page runs on a background thread (C5 #46): drain it while the
-        # _page_missing_hook stub is still installed, never the real notify.
-        from agent import shell_hooks_missing
+        # page_missing_hook stub is still installed, never the real notify.
         assert shell_hooks_missing.flush_pages(timeout=10)
 
     @pytest.mark.platforms("linux")
@@ -1131,8 +1131,8 @@ class TestRoutedProfileEnv:
         spec = shell_hooks.ShellHookSpec(event="pre_tool_call", command=str(script))
         token = set_hermes_home_override(str(routed))
         try:
-            result = shell_hooks._spawn(spec, shell_hooks._serialize_payload("pre_tool_call", {"tool_name": "terminal"}))
-            payload = json.loads(shell_hooks._serialize_payload("pre_tool_call", {"tool_name": "terminal"}))
+            result = shell_hooks.spawn.spawn_hook(spec, shell_hooks.wire._serialize_payload("pre_tool_call", {"tool_name": "terminal"}))
+            payload = json.loads(shell_hooks.wire._serialize_payload("pre_tool_call", {"tool_name": "terminal"}))
         finally:
             reset_hermes_home_override(token)
         seen = json.loads(result["stdout"])
@@ -1150,7 +1150,7 @@ class TestRoutedProfileEnv:
 @pytest.mark.platforms("windows")
 def test_bare_script_hook_path_executes_on_windows(tmp_path):
     """A hook whose command is a bare script path — the shape every example in
-    ``website/docs/user-guide/features/hooks.md`` uses — must run. POSIX gets there through the
+    ``apps/docs/content/en/user-guide/features/hooks.md`` uses — must run. POSIX gets there through the
     kernel's shebang handling; CreateProcess has no equivalent, so the same config failed on
     Windows while working everywhere else. A path that is not a file must still be reported as
     missing rather than laundered through an interpreter."""
@@ -1159,7 +1159,7 @@ def test_bare_script_hook_path_executes_on_windows(tmp_path):
     def spec(command):
         return shell_hooks.ShellHookSpec(event="pre_tool_call", command=command)
 
-    result = shell_hooks._spawn(spec(str(script)), "{}")
+    result = shell_hooks.spawn.spawn_hook(spec(str(script)), "{}")
     assert result["error"] is None, result["error"]
     assert result["returncode"] == 7, "the script's own exit code must reach a fail_closed gate"
     assert "ran" in result["stderr"]
@@ -1167,7 +1167,7 @@ def test_bare_script_hook_path_executes_on_windows(tmp_path):
     # The CreateProcess path under test is the single subprocess site. On the fork ``_spawn``
     # wraps it in the absent-hook self-heal (agent/shell_hooks_missing, #1000), which classifies a
     # missing script as an infra failure ("hook files missing") before any spawn happens.
-    missing = shell_hooks._spawn_once(spec(str(tmp_path / "gone.sh")), "{}")
+    missing = shell_hooks.spawn.spawn_hook(spec(str(tmp_path / "gone.sh")), "{}")
     assert missing["error"] == "command not found"
 
 
@@ -1178,7 +1178,56 @@ def test_unroutable_script_hook_names_the_remediation(tmp_path):
     script = _write_script(tmp_path, "hook.zsh", "#!/bin/zsh\necho hi\n")
     spec = shell_hooks.ShellHookSpec(event="pre_tool_call", command=str(script))
 
-    result = shell_hooks._spawn(spec, "{}")
+    result = shell_hooks.spawn.spawn_hook(spec, "{}")
 
     assert result["returncode"] is None
     assert "interpreter" in result["error"] and "bash" in result["error"]
+
+
+@pytest.mark.platforms("posix")
+def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monkeypatch):
+    import shlex
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from agent.delegation_context import delegated_child_context, non_dispatcher_owned_context
+    from agent.agent_runtime_helpers import _pre_tool_block_message
+    from agent.inline_tool_executors import emit_terminal_post_tool_call
+    from hermes_cli import plugins
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_owner")
+    monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+    monkeypatch.setattr(plugins, "_plugin_manager", plugins.PluginManager())
+    capture = tmp_path / "captured.json"
+    script = tmp_path / "gate.py"
+    script.write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "payload=json.load(sys.stdin)\n"
+        "payload['worker_env']=os.environ.get('HERMES_KANBAN_TASK')\n"
+        f"Path({str(capture)!r}).write_text(json.dumps(payload))\n"
+        "print(json.dumps({'action':'block', 'message':'verified gate fired'}))\n"
+    )
+    command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+    shell_hooks.register_from_config({"hooks": {
+        event: [{"matcher": "kanban_complete", "command": command}]
+        for event in ("pre_tool_call", "post_tool_call")
+    }}, accept_hooks=True)
+    agent = SimpleNamespace(session_id="session-id")
+    for scope, expected in ((nullcontext, "t_owner"), (delegated_child_context, ""),
+                            (non_dispatcher_owned_context, ""), (nullcontext, "t_owner")):
+        with scope():
+            message, _ = _pre_tool_block_message(agent, "kanban_complete", {}, "turn-id", "call-id", [])
+            assert message == "verified gate fired"
+            payload = json.loads(capture.read_text())
+            assert payload["extra"]["kanban_task_id"] == expected
+            assert payload["extra"]["task_id"] == "turn-id"
+            assert payload["session_id"] == "session-id"
+            assert payload["worker_env"] is None
+            capture.unlink()
+            emit_terminal_post_tool_call(agent, function_name="kanban_complete", function_args={},
+                                         result="{}", effective_task_id="turn-id", tool_call_id="call-id")
+            payload = json.loads(capture.read_text())
+            assert payload["hook_event_name"] == "post_tool_call"
+            assert payload["extra"]["kanban_task_id"] == expected

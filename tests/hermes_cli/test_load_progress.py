@@ -22,10 +22,10 @@ def setup_function(_fn):
 
 
 @pytest.fixture(autouse=True)
-def _no_live_watcher(monkeypatch):
-    """get_loading_progress() starts the real SSE watcher; with no managed router its first
-    loop is _clear_snapshot(), which races the snapshot these tests just built (red on
-    #1624 slice 14: assert 'm1' in {})."""
+def _no_sse_watcher(monkeypatch):
+    """These tests feed ``_apply_event`` by hand. The real watcher thread that
+    ``get_loading_progress`` would start finds no managed router and its first
+    pass clears the snapshot, racing the test's own read."""
     monkeypatch.setattr(lp, "_ensure_watcher", lambda: None)
 
 
@@ -106,7 +106,7 @@ def test_stale_entries_expire():
 
 
 def test_load_notice_for_managed_model(tmp_path, monkeypatch):
-    from agent.chat_completion_helpers import _managed_local_load_notice
+    from agent.chat_completion_local import _managed_local_load_notice
 
     state = tmp_path / "server.json"
     state.write_text(json.dumps({"base_url": "http://127.0.0.1:18434/v1",
@@ -138,7 +138,7 @@ def test_load_notice_for_managed_model(tmp_path, monkeypatch):
 
 
 def test_prefill_notice_for_managed_model(tmp_path, monkeypatch):
-    from agent.chat_completion_helpers import _managed_local_load_notice
+    from agent.chat_completion_local import _managed_local_load_notice
 
     state = tmp_path / "server.json"
     state.write_text(json.dumps({"base_url": "http://127.0.0.1:18434/v1",
@@ -171,7 +171,7 @@ def test_load_notice_outranks_prefill(tmp_path, monkeypatch):
     """While a load entry exists the load notice wins — prefill can't start
     before the model is resident, so a simultaneous claim means the load
     snapshot is authoritative."""
-    from agent.chat_completion_helpers import _managed_local_load_notice
+    from agent.chat_completion_local import _managed_local_load_notice
 
     state = tmp_path / "server.json"
     state.write_text(json.dumps({"base_url": "http://127.0.0.1:18434/v1",

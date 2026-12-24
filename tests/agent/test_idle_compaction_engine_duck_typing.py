@@ -26,13 +26,13 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from hermes_state import SessionDB
-
 from tests.agent.test_idle_compaction_lock_and_guards import (
     _history,
     _prep_idle_agent,
     _run_prologue,
 )
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _engine_like_compressor(*, target_ratio: float | None = 0.30) -> MagicMock:
@@ -66,8 +66,8 @@ def _engine_like_compressor(*, target_ratio: float | None = 0.30) -> MagicMock:
 
 
 def _prep_engine_agent(tmp_path: Path, sid: str, **kw):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(sid, source="cli")
+    db = storage_handle(tmp_path)
+    seed_session(db, sid, "cli")
     agent = _prep_idle_agent(db, sid)
     agent.context_compressor = _engine_like_compressor(**kw)
     # Route the idle path's compress call through the mock like the base

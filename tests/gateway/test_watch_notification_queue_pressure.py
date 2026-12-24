@@ -66,7 +66,7 @@ class _Clock:
 @pytest.mark.asyncio
 async def test_process_emitting_500_matches_in_10s_queues_a_bounded_number(monkeypatch, tmp_path):
     """Real producer (ProcessRegistry._check_watch_patterns) + real gateway drain, 2 s ticks."""
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     registry = pr.ProcessRegistry()
     session = pr.ProcessSession(id="proc_chatty", command="chatty", session_key=KEY, watch_patterns=["MATCH"])
     clock = _Clock()

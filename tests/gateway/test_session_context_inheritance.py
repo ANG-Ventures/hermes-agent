@@ -1,6 +1,6 @@
 """Cross-session ContextVar *inheritance* leak guard.
 
-Companion to ``tests/tools/test_local_env_session_leak.py``. That file covers
+Companion to ``tests/terminal_backends/test_local_env_session_leak.py``. That file covers
 the ``os.environ``-mirror leak (a subprocess inheriting a foreign *global* when
 this task's ContextVar is ``_UNSET``). THIS file covers a distinct, subtler
 variant that the ``_UNSET``-strip guard does NOT catch:
@@ -45,8 +45,8 @@ from gateway.session_context import (
     reset_session_vars,
     set_session_vars,
 )
-from tools.environments.local import _make_run_env
-from tools.thread_context import propagate_context_to_thread
+from terminal_backends.local import _make_run_env
+from tools.context import propagate_context_to_thread
 
 SESSION_VARS = list(_VAR_MAP.keys())
 

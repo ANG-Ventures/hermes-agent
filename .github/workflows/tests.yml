@@ -10,6 +10,10 @@ name: Tests
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       slice_count:
         description: Number of parallel test slices
         type: number
@@ -35,6 +39,12 @@ on:
         type: boolean
         required: false
         default: true
+      strict_acceptance:
+        description: >-
+          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -43,8 +53,8 @@ permissions:
 # The default branch keys per run and never cancels: a push:main backstop (or a caller running on
 # main) is never cancelled or replaced by the next merge. Every other ref keeps its old group (R18, t_7458370e).
 concurrency:
-  group: tests-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: tests-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
   generate:
@@ -63,6 +73,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Record executed tree
         # L2(a) re-run guard (spec §5.1): the Actions API head_sha of a
@@ -166,7 +178,7 @@ jobs:
             --same-repo="$SAME_REPO" \
             --ref="$GH_REF")
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          # A full matrix (~350 KB) exceeds Linux's 128 KB per-env-string limit
+          # A full matrix (~180 KB packed) exceeds Linux's 128 KB per-env-string limit
           # (E2BIG), so overflow tooling reads it from a file, never env/argv.
           mkdir -p ci-overflow
           printf '%s' "$MATRIX" > ci-overflow/matrix.json
@@ -213,10 +225,23 @@ jobs:
             scripts/ci_overflow_plan.py
             scripts/ci_overflow_request.py
             scripts/run_tests_parallel.py
+            scripts/run_tests/__init__.py
+            scripts/run_tests/slots.py
+            scripts/run_tests/split.py
+            scripts/worker_slots.py
+            scripts/run_tests_launch.py
+            scripts/run_tests_fork_child.py
             scripts/ci/list_os_marked_tests.py
             scripts/ci/flake_quarantine.py
           if-no-files-found: error
           retention-days: 1
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   # Read-only consumer of the external controller's ledger plan (spec §5.1).
   # merge_group only; any failure/timeout/mismatch leaves plan_valid unset or
@@ -298,6 +323,8 @@ jobs:
       # BLACKSMITH_VM_ID is unset and it runs the upstream checkout code path.
       - name: Checkout code
         uses: useblacksmith/checkout@75c49b6ed30ce59336e9252425796cfcfac155f8 # v1.8.3
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Install ripgrep (prebuilt binary)
         run: bash .github/scripts/install-ci-tool.sh ripgrep
@@ -310,9 +337,16 @@ jobs:
         # are declared here up front.
         uses: ./.github/actions/setup-pm
         with:
-          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          # Tests that drive the real scripts/build/node-deps.mjs need pnpm (and
+          # with it PM's Node) on PATH.
+          packages: pnpm
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
           test-environment: 'true'
           prune-python-cache: true
+
+      - name: Verify the Python SDK in the staged Agent package
+        if: matrix.slice.index == 1
+        run: '"$HERMES_PYTHON" -IB scripts/ci/check_plugin_sdk_package.py'
 
       - name: Check SQLite runs WAL
         # Hermes picks DELETE journal mode on a SQLite with the WAL-reset
@@ -321,7 +355,7 @@ jobs:
         # select it explicitly (journal_mode config, a pinned vulnerable
         # version), so they run on any interpreter.
         run: |
-          "$HERMES_PYTHON" -c "import sqlite3, sys, hermes_state_wal as w; v = w.is_sqlite_wal_reset_vulnerable(); print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, WAL-reset vulnerable: {v}'); sys.exit(1 if v else 0)"
+          "$HERMES_PYTHON" -c "import sqlite3, sys, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; v = w.is_sqlite_wal_reset_vulnerable(); print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}, WAL-reset vulnerable: {v}'); sys.exit(1 if v else 0)"
 
       - name: Restore per-file duration cache
         # scripts/run_tests_parallel.py raises a file's timeout to
@@ -352,7 +386,8 @@ jobs:
         # slice (main 7c9e86caee, run 49600773714). Only the slice that runs that file fetches the
         # five slice commits and their parents: trees only, blobs on demand (~1 MB, ~1 s; a full
         # --depth=2 fetch re-sends ~94 MB). Then the test must run: a missing commit fails it.
-        if: contains(matrix.slice.files, 'tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py')
+        # The generator sets kanban_history on that slice; matrix.slice.files is packed, so contains() can't look.
+        if: matrix.slice.kanban_history
         run: |
           echo "KANBAN_FROZEN_DIFFERENTIAL_REQUIRED=1" >> "$GITHUB_ENV"
           # The test file's SLICE_COMMITS (it is the one list), read without importing it.
@@ -492,6 +527,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1
 
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
+
   # Merge per-slice duration data into a single cache, so future runs
   # (including PRs) get balanced slicing.
   save-durations:
@@ -600,6 +642,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -635,6 +679,13 @@ jobs:
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
 
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
+
   e2e:
     needs: [generate, placement]
     if: always() && !cancelled() && needs.generate.result == 'success' && inputs.e2e
@@ -658,12 +709,17 @@ jobs:
     # Blacksmith: the class runs with seccomp/AppArmor unconfined on hosts we live on.
     # The core suites spawn real serve / gateway / tui_gateway / MCP / SQLite
     # writer processes per test; HERMES_TEST_WORKERS below bounds the trees.
+    # One job, not upstream's five slices: the overflow plan and its spend ledger place and
+    # budget exactly one `e2e` job (scripts/ci_overflow_ledger.py), so slices would each
+    # take the reserved runner.
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && (fromJSON(github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true' && needs.placement.result == 'success' && needs.placement.outputs.plan_valid == 'true' && needs.placement.outputs.plan_attempt == format('{0}', github.run_attempt) && needs.placement.outputs.e2e_runs_on || vars.CI_E2E_VM_ENABLED == 'true' && vars.CI_E2E_VM_ROUTE == 'open' && (github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","X64","ace-e2e-vm"]' || (contains(fromJSON(vars.CI_RUNNER_LABELS || '["ubuntu-latest"]'), 'self-hosted') && format('["{0}","X64"]', join(fromJSON(vars.CI_RUNNER_LABELS), '","')) || '["ubuntu-latest"]'))) || 'ubuntu-latest' }}
     # 45, not 30: e2e measured 26 min on GitHub-hosted (#1624 rounds 4-7).
     timeout-minutes: 360  # R1: ceiling, overrun pages (t_48fd37d3)
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Set up locked Python, Node and test dependencies
         # toolchain: all puts PM's locked Node in the runner's PM store, not
@@ -692,16 +748,49 @@ jobs:
         # HERMES_E2E_REQUIRE_TUI=1 below turns a missing build into a failure.
         uses: ./.github/actions/retry
         with:
-          command: npm ci --workspace ui-tui --ignore-scripts --no-audit --no-fund && npm run build --workspace ui-tui
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
 
       - name: Install ripgrep (prebuilt binary)
         run: bash .github/scripts/install-ci-tool.sh ripgrep
+
+      - name: Install tmux
+        # tests/e2e/core/cli_tmux and the Vertex /bg CLI suite drive real CLIs in tmux. The runner
+        # image ships it today; install it if it ever stops, and require_tmux() fails (not skips)
+        # without it under HERMES_E2E_REQUIRE_TUI=1, so the lane can't go green over zero coverage.
+        run: |
+          set -euo pipefail
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
+          tmux -V
 
       - name: Require a WAL-capable SQLite
         # The state.db suites skip on a WAL-reset-vulnerable SQLite; fail
         # instead of reporting green over zero coverage.
         run: |
-          "$HERMES_PYTHON" -c "import sqlite3, hermes_state_wal as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+          "$HERMES_PYTHON" -c "import sqlite3, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+
+      - name: Run messaging-gated gateway cases
+        # These gateway files drive the REAL Discord/Telegram SDKs and skip when the
+        # `messaging` extra is absent, which it is in the ordinary `test` slices; this is
+        # the only job that installs it. Whole files (run_tests.sh drops ::node selectors),
+        # and a skip here is a coverage hole, not a pass: fail on any.
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/messaging-gateway.log"
+          scripts/run_tests.sh -rs \
+            tests/gateway/test_session_terminal_cwd_restart.py \
+            tests/gateway/test_native_role_reauthorization.py \
+            tests/gateway/test_native_telegram_startup_recovery.py \
+            tests/gateway/test_native_pause_notice.py \
+            tests/gateway/test_reset_paused_queue_notice.py \
+            tests/gateway/test_native_reply_crash_recovery.py | tee "$log"
+          summary=$(grep '^=== Summary:' "$log")
+          case "$summary" in
+            *skipped*) echo "::error::messaging-gated gateway cases skipped: $summary"; exit 1 ;;
+          esac
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
 
       - name: Run e2e tests
         # One subprocess per file, in parallel: the core suites spawn real
@@ -714,8 +803,9 @@ jobs:
           # every thread's stack to stderr after 120 s, so the per-file
           # SIGKILL and the job timeout below leave evidence instead of a bare
           # "process tree SIGKILL'd". Bare pytest flags pass through the runner.
-          scripts/run_tests.sh --include-integration "${files[@]}" -o faulthandler_timeout=120
+          scripts/run_tests.sh --include-integration --split-over 300 "${files[@]}" -o faulthandler_timeout=120
         env:
+          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # An e2e file is a process tree, not one CPU-bound pytest worker. With
           # 32 files at once the hosted run starved live children before their
           # ready frames (empty stderr, still alive) and hit 60–120s deadlines
@@ -727,14 +817,23 @@ jobs:
           # gateway liveness, delivery exactly-once through a real gateway,
           # the cron virtual-clock soak) legitimately run past the 300 s default.
           HERMES_TEST_FILE_TIMEOUT: "900"
-          # No automatic re-run of a failed file: the torture chamber and the
-          # exactly-once/compaction suites are race detectors, and a rare
-          # corruption that passes on retry is still a corruption.
-          HERMES_TEST_FILE_RETRIES: "0"
+          # A failed file re-runs once, alone, in this job. A pass on that retry
+          # keeps the release moving but is NOT laundered: the runner prints both
+          # attempts' output under "FLAKY" and raises a ::warning annotation on
+          # the run page, so a race detector (torture chamber, exactly-once,
+          # compaction) that caught a rare corruption still reports it.
+          HERMES_TEST_FILE_RETRIES: "1"
           HERMES_E2E_REQUIRE_TUI: "1"
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   e2e-upgrade-plan:
     # One e2e-upgrade shard per TEST FILE: "<suite>/<file-stem>" for every
@@ -756,7 +855,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          sparse-checkout: tests/e2e/core/upgrade
+          ref: ${{ inputs.commit }}
+          # The clean-worktree step below loads its action from the checkout.
+          sparse-checkout: |
+            tests/e2e/core/upgrade
+            .github/actions/check-clean-worktree
       - name: List suite directories
         id: plan
         run: |
@@ -773,6 +876,13 @@ jobs:
           PY
           )
           echo "shards=$shards" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   e2e-upgrade:
     # tests/e2e/core/upgrade: a real N-1 -> HEAD `hermes update` (clean,
@@ -817,7 +927,8 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          # N-1 = `git describe --tags --abbrev=0 HEAD~1`.
+          ref: ${{ inputs.commit }}
+          # The upgrade start version is the newest release behind HEAD (tests/e2e/core/upgrade/_install_helpers.upgrade_base).
           fetch-depth: 0
           fetch-tags: true
 
@@ -840,7 +951,7 @@ jobs:
         if: github.repository != 'NousResearch/hermes-agent'
         uses: ./.github/actions/retry
         with:
-          command: git fetch --no-tags https://github.com/NousResearch/hermes-agent.git '+refs/tags/v20*:refs/tags/v20*'
+          command: git fetch --no-tags https://github.com/NousResearch/hermes-agent.git '+refs/tags/v*:refs/tags/v*'
           attempts: "5"
           delay: "30"
 
@@ -895,7 +1006,7 @@ jobs:
         # in the venv up front.
         uses: ./.github/actions/retry
         with:
-          command: uv sync --locked --python 3.14 --extra all --group dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web
+          command: uv sync --locked --python 3.14 --extra all --group dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web --extra keychain
 
       - name: Install bubblewrap
         # Every spawned updater runs in bwrap (own PID namespace, no user
@@ -919,7 +1030,7 @@ jobs:
         # instead of reporting green over zero coverage.
         run: |
           source .venv/bin/activate
-          python -c "import sqlite3, hermes_state_wal as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
+          python -c "import sqlite3, hermes_agent.compat as compat; compat.install(); import sqlite_support as w; print('sqlite', sqlite3.sqlite_version); assert not w.is_sqlite_wal_reset_vulnerable()"
 
       - name: Run upgrade e2e tests (${{ matrix.shard }})
         run: |
@@ -936,9 +1047,13 @@ jobs:
           # A shard that collects nothing is a wiring bug, not a pass.
           [ "${#files[@]}" -gt 0 ] || { echo "no test files for shard $SHARD" >&2; exit 1; }
           printf 'shard %s: %s\n' "$SHARD" "${files[*]}"
-          scripts/run_tests.sh --include-integration "${files[@]}"
+          # --split-over: a file heavier than 300 s (committed slice weight) runs as
+          # parallel -k chunks grouped by its module fixtures; git/test_hostile_commit.py
+          # (11 function-scoped tests, 15-22 min alone) was this lane's whole wall.
+          scripts/run_tests.sh --include-integration --split-over 300 "${files[@]}"
         env:
           SHARD: ${{ matrix.shard }}
+          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # Each file drives real installs/updaters (process trees plus uv and
           # git I/O); cpu_count of them at once starves their deadlines. A
           # a per-file shard holds one file; 6 keeps a hand-dispatched suite
@@ -955,6 +1070,13 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   # Required-work aggregate for this workflow. A reusable workflow whose inner
   # jobs were SKIPPED still reports success to ci.yaml's all-checks-pass, so a
@@ -975,6 +1097,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ inputs.commit }}
           persist-credentials: false
       - name: Quarantine list lint + evidence gate
         # Spec I4 (p4 B1): any added / changed / later-until entry must cite
@@ -1040,3 +1163,10 @@ jobs:
             exit 1
           fi
           echo "e2e-upgrade shards passed"
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree

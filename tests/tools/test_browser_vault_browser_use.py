@@ -15,7 +15,8 @@ from types import SimpleNamespace
 import pytest
 
 from tools import browser_tool as bt, browser_use_cli as bu, browser_vault_tool as vault
-from tools.browser_supervisor import CDPSupervisor, SUPERVISOR_REGISTRY
+from browser.supervisor import CDPSupervisor, SUPERVISOR_REGISTRY
+from tests.vault_page_binding import SyntheticBackend
 
 TASK = "fixture-task"
 VALUE = "NONSECRET FIXTURE STREET"
@@ -71,8 +72,7 @@ def bu_pages(monkeypatch):
 
         meta = SimpleNamespace(id="fixture-address", kind="address", fill_supported=True,
                                origin="https://site.example.test", allowed_origins=(), label="Fixture")
-        backend = SimpleNamespace(name="fixture", needs_unlock=False, get_meta=lambda _: meta,
-                                  resolve_secret=lambda _: {"address_line1": VALUE})
+        backend = SyntheticBackend(meta, {"address_line1": VALUE})
         monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _: backend)
         try:
             yield SimpleNamespace(current=current, wrong=wrong, daemons=daemons, backend=backend,
@@ -254,6 +254,7 @@ def test_real_harness_handler_holds_daemon_selection_lease(bu_pages, real_harnes
     only there. A same-target navigation (new document) or a tab switch during the op refuses."""
     from tools import browser_use_target as target
     monkeypatch.setattr(target, "_routes", {})
+    monkeypatch.setattr(bu, "is_browser_use_cli_mode", lambda: True)  # an unset browser.backend means the built-in tools
     assert "/current" in real_harness(_SWITCH.format(suffix="/current"))
     switched, leased, drivers = [], [], []
     acquire, pin = target.acquire_lease, vault._pin_page

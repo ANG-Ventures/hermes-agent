@@ -19,7 +19,7 @@ from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner, _profile_runtime_scope
 from gateway.session import SessionSource
-from tools import write_approval as wa
+from approval import write_approval as wa
 
 
 class _Runner(GatewayRunner):

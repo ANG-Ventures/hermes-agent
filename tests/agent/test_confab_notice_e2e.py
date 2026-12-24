@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -36,6 +37,11 @@ from agent.confab_notice import (
     is_metadata_only_tool_notice,
 )
 from hermes_state import SessionDB
+
+
+def _sans_archive_paths(content):
+    """The builtin summary lists the archived tool outputs by file path, and each arm archives its own files."""
+    return re.sub(r"\S*/pruned/\S+", "<archive>", content) if isinstance(content, str) else content
 
 VALID_NOTICE = {
     "version": 1,
@@ -412,7 +418,7 @@ class TestConfabNoticeEndToEnd:
         assert ids(event2) == ids(control2)
         assert ids([m for m in event_rows if not is_metadata_only_tool_notice(m)]) == ids(control_rows)
         def transcript(rows):
-            return [(m.get("role"), m.get("content"), m.get("tool_calls"), m.get("tool_call_id"))
+            return [(m.get("role"), _sans_archive_paths(m.get("content")), m.get("tool_calls"), m.get("tool_call_id"))
                     for m in rows if not is_metadata_only_tool_notice(m)]
         assert transcript(event_rows) == transcript(control_rows)
         assert transcript(event1) == transcript(control1)
@@ -518,7 +524,7 @@ class TestConfabNoticeEndToEnd:
         control1, control2, control_rows = run("control")
         event1, event2, event_rows = run("event")
         def projection(rows):
-            return [(m.get("role"), m.get("content"), m.get("tool_calls"), m.get("tool_call_id"))
+            return [(m.get("role"), _sans_archive_paths(m.get("content")), m.get("tool_calls"), m.get("tool_call_id"))
                     for m in rows if not is_metadata_only_tool_notice(m)]
         assert projection(event1) == projection(control1)
         assert projection(event2) == projection(control2)
@@ -528,15 +534,18 @@ class TestConfabNoticeEndToEnd:
         index = event_indices[0]
         summary = next(i for i, m in enumerate(event_rows)
                        if "compacted summary" in str(m.get("content")))
+        # A tail that opens on an assistant tool call carries the summary in that same row: an event
+        # from the dropped middle then sits right before the row, after the whole protected head.
+        past_head = index > summary or (index == summary - 1 and bool(event_rows[summary].get("tool_calls")))
         if event_position == 1:
             if any(m.get("content") == "start" for m in control_rows):
                 assert index == 1, "head event moved behind its original successor"
                 assert event_rows[index - 1]["content"] == "start"
                 assert event_rows[index + 1]["content"] == "Done."
             else:
-                assert index > summary, "event with no surviving head neighbour entered the head"
+                assert past_head, "event with no surviving head neighbour entered the head"
         elif event_position in (3, 7):
-            assert index > summary, "dropped-middle event moved into the protected head"
+            assert past_head, "dropped-middle event moved into the protected head"
         else:
             predecessor = history[event_position - 1]["content"]
             successor = history[event_position]["content"]
@@ -544,7 +553,7 @@ class TestConfabNoticeEndToEnd:
                 assert event_rows[index - 1]["content"] == predecessor
                 assert event_rows[index + 1]["content"] == successor
             else:
-                assert index > summary, "event from the dropped middle entered protected head"
+                assert past_head, "event from the dropped middle entered protected head"
 
     # Called by the small per-layout/engine test files: each completes within
     # CI's five-minute per-file ceiling, while retaining every position.

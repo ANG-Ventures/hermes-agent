@@ -122,8 +122,8 @@ class SessionRoomShapeMixin:
             from gateway.session import _canonical_participant
 
             counterpart = _canonical_participant(source) or ""
+        self._ensure_loaded()
         with self._lock:
-            self._ensure_loaded_locked()
             aliases = [
                 (key, entry) for key, entry in self._entries.items()
                 if key != session_key and key.startswith(lane) and key.count(":") >= 4
@@ -133,4 +133,9 @@ class SessionRoomShapeMixin:
             ]
             if not aliases:
                 return 0
-            return self._fold_alias_groups_locked({session_key: aliases})
+            merged, retired_keys = self._fold_alias_groups({session_key: aliases}, self._entries)
+            if not merged:
+                return 0
+            save = self._retired_routes_save_locked(retired_keys)
+        self._persist_routing_data(*save, retired_keys=retired_keys)
+        return merged

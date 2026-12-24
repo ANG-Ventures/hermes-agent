@@ -52,9 +52,7 @@ def _build_artifact(kind: str, tmp_path, *, nix_build: bool) -> subprocess.Compl
         [
             sys.executable,
             "-c",
-            "from setuptools.build_meta import build_{kind}; build_{kind}(r'{out}')".format(
-                kind=kind, out=tmp_path
-            ),
+            f"from setuptools.build_meta import build_{kind}; build_{kind}(r'{tmp_path}')",
         ],
         cwd=src,
         env=env,

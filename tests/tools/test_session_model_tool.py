@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import hermes_yaml as yaml
 
-from gateway.config import Platform
+from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from tools import session_model_tool as smt
@@ -78,7 +78,11 @@ async def test_preview_and_typed_model_resolve_from_the_same_channel_route(tmp_p
     from hermes_cli.model_switch import ModelSwitchResult
 
     runner, key = _runner(tmp_path, monkeypatch)
-    runner._channel_override_for = lambda source: SimpleNamespace(provider="nous", model=None)
+    override = ChannelOverride(provider="nous")
+    runner.config = GatewayConfig(platforms={
+        SOURCE.platform: PlatformConfig(enabled=True, channel_overrides={SOURCE.chat_id: override})})
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider",
+                        lambda provider, **_kw: {"provider": provider, "base_url": "", "api_key": ""})
     calls = []
 
     def _fake_switch(**kwargs):
@@ -298,9 +302,9 @@ async def test_boundary_runs_the_real_reasoning_handler(tmp_path, monkeypatch):
     assert runner._queue_agent_route_request(key, ["/reasoning high"]) is None
     stale = asyncio.Event()
     stale._hermes_run_generation = 2
-    await adapter._fire_post_delivery_callback(adapter_key, stale)  # an older run ending: not ours
+    await adapter._fire_post_delivery_callback(adapter_key, stale._hermes_run_generation)  # an older run ending: not ours
     assert applied == []
-    await adapter._fire_post_delivery_callback(adapter_key, running)  # this turn's reply delivered
+    await adapter._fire_post_delivery_callback(adapter_key, running._hermes_run_generation)  # this turn's reply delivered
     assert applied == [(key, "high", False)]
 
 
@@ -511,7 +515,28 @@ def test_set_refuses_global_scope(monkeypatch):
 
 
 def test_tool_is_in_the_core_bundle():
-    from toolsets import TOOLSETS, _HERMES_CORE_TOOLS
+    from tools.toolsets import TOOLSETS, _HERMES_CORE_TOOLS
 
     assert "session_model" in _HERMES_CORE_TOOLS
     assert TOOLSETS["session_model"]["tools"] == ["session_model"]
+
+
+def test_local_surfaces_never_offer_it_and_chats_do():
+    """The owner's CLI/TUI/desktop/editor sessions run in the gateway process since v0.23.0, so the check_fn alone
+    would offer it there and change the tools array (prompt cache) when a session moves between surfaces."""
+    from hermes_cli.tools_config import _get_platform_tools
+    from tools.toolsets import resolve_toolset
+
+    saved = {"platform_toolsets": {p: ["terminal", "session_model"] for p in ("cli", "telegram")}}
+    for config in ({}, saved):
+        assert "session_model" not in _get_platform_tools(config, "cli")
+        assert "session_model" in _get_platform_tools(config, "telegram")
+    assert "session_model" not in {*resolve_toolset("coding"), *resolve_toolset("hermes-acp")}
+
+
+def test_the_agent_cannot_select_persistent_reasoning_by_either_argument():
+    """Only a typed /reasoning turns the 24 h mode on (t_470c9456), even when the message names it."""
+    said = "please use persistent reasoning"
+    assert smt.normalize_effort("persistent", said)[0] is None
+    _model, level, _dropped, refusal = smt._split_reasoning("opus --reasoning persistent", said)
+    assert level is None and refusal

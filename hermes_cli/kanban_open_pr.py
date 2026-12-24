@@ -175,6 +175,16 @@ def extract_pr_refs(
     return out
 
 
+def own_pr_slugs(metadata: Optional[dict], *, survivor_pr=None, proven=()) -> list:
+    """The ``own_prs`` value a hand-back records: the declared fleet PRs, then the ``proven`` refs, as
+    ``owner/repo#N``, deduped. The one writer of that shape for the open-PR route and a direct
+    ``request_review`` (t_5076c217)."""
+    out: dict = {}
+    for ref in [*split_fleet(extract_pr_refs(metadata=metadata, survivor_pr=survivor_pr))[0], *proven]:
+        out.setdefault((ref.repo.lower(), ref.number), f"{ref.repo}#{ref.number}")
+    return list(out.values())
+
+
 def open_refs(refs, *, query_fn: Optional[QueryFn] = None,
               limit: int = MAX_LOOKUPS_PER_COMPLETION) -> list:
     """The subset of ``refs`` whose state is OPEN. Lookup errors fail open."""

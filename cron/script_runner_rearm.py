@@ -556,6 +556,7 @@ def _detach(argv_tail: List[str], rel: str, what: str) -> bool:
     try:
         subprocess.Popen([sys.executable, str(script), *argv_tail], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         # detached-spawn: ok — the notice must outlive the watchdog's os._exit
                          start_new_session=True)
         logger.warning("script runner %s dispatched via %s", what, rel)
         return True

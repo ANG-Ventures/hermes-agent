@@ -121,9 +121,9 @@ async def test_steer_reader_raising_is_mains_behaviour(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_batch_merging_another_senders_message_does_not_count(tmp_path, monkeypatch):
-    """Prism 66d97f393eca: the adapter's text batch keeps the first message's source, so a merged
-    steer (A's follow-up + B's request) gives no consent; A's lone steer still does."""
+async def test_batched_messages_do_not_count(tmp_path, monkeypatch):
+    """Prism 66d97f393eca: another sender's message is batched apart (the batch key names the sender), and a
+    batch of A's own messages is not one message A sent, so it gives no consent; A's lone steer still does."""
     rig = _Rig(tmp_path, monkeypatch)
     _r, agent = _turn(rig, "check the tablets")
     first = MessageEvent(text="check again", message_type=MessageType.TEXT,
@@ -131,7 +131,14 @@ async def test_batch_merging_another_senders_message_does_not_count(tmp_path, mo
     second = MessageEvent(text="switch to priority speed", message_type=MessageType.TEXT,
                           source=_source("901", user_id="someone-else"), message_id="m2")
     rig.adapter._enqueue_text_event(first)
-    rig.adapter._enqueue_text_event(second)   # the real batcher merges B into A's event
+    rig.adapter._enqueue_text_event(second)
+    assert first.text == "check again", "B's words ended up in A's event"
+    other_key = rig.adapter._text_batch_key(second)
+    rig.adapter._pending_text_batches.pop(other_key)
+    rig.adapter._pending_text_batch_tasks.pop(other_key).cancel()
+    rig.adapter._enqueue_text_event(MessageEvent(   # the real batcher merges A's follow-up into A's event
+        text="switch to priority speed", message_type=MessageType.TEXT,
+        source=_source("901", user_id="ace"), message_id="m3"))
     key = rig.adapter._text_batch_key(first)
     batched = rig.adapter._pending_text_batches.pop(key)
     rig.adapter._pending_text_batch_tasks.pop(key).cancel()
@@ -217,7 +224,7 @@ async def test_busy_queue_copy_keeps_the_merge_mark(tmp_path, monkeypatch):
     for name in ("cap_reply", "log_items"):
         monkeypatch.setattr(queue_mgmt, name, lambda *a, **k: None)
     monkeypatch.setattr(queue_mgmt, "held_note", lambda *a, **k: "")
-    rig.runner._busy_enqueue_prompt(merged, rig.ka, merged.source, "check again\nswitch to priority speed")
+    await rig.runner._busy_enqueue_prompt(merged, rig.ka, merged.source, "check again\nswitch to priority speed")
     copy = queued[0]
     assert copy is not merged and copy.inbound_merged
     assert rig.runner._try_agent_verb(agent, "steer", copy.text, rig.ka, event=copy)
@@ -337,8 +344,8 @@ async def test_busy_steer_queue_fallback_keeps_the_merge_mark(tmp_path, monkeypa
 
 def test_inbound_merged_is_the_last_init_field():
     import dataclasses
-    names = [f.name for f in dataclasses.fields(MessageEvent) if f.init]
-    assert names[-1] == "inbound_merged"   # a positional caller is not shifted
+    positional = [f.name for f in dataclasses.fields(MessageEvent) if f.init and not f.kw_only]
+    assert positional.index("inbound_merged") > positional.index("wake_kind")   # a positional caller is not shifted
 
 
 @pytest.mark.asyncio

@@ -429,15 +429,15 @@
         "existing": false
       },
       {
-        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+        "id": "tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions",
         "existing": true
       },
       {
-        "id": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+        "id": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_platform_only_query_matches_platform_sessions",
         "existing": true
       },
       {
-        "id": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+        "id": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_channel_and_thread_names_match",
         "existing": true
       }
     ],
@@ -455,7 +455,7 @@
         "removed": "the pinned key",
         "red": true,
         "failure": "AssertionError: assert {'current': F...ount': 1, ...} == {'current': F...ount': 1, ...}",
-        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions",
         "existing": true
       },
       {
@@ -463,7 +463,7 @@
         "removed": "platform name match",
         "red": true,
         "failure": "AssertionError: assert [] == ['dc']",
-        "red_test": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+        "red_test": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_platform_only_query_matches_platform_sessions",
         "existing": true
       },
       {
@@ -471,7 +471,7 @@
         "removed": "channel / thread name match",
         "red": true,
         "failure": "AssertionError: assert [] == ['s1']",
-        "red_test": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+        "red_test": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_channel_and_thread_names_match",
         "existing": true
       }
     ],
@@ -515,7 +515,7 @@
         "existing": true
       },
       {
-        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+        "id": "tests/tui_gateway/test_tui_gateway_server_history_guards.py::test_interrupt_only_clears_own_session_pending",
         "existing": true
       },
       {
@@ -553,7 +553,7 @@
         "removed": "the _interrupt_session_turn call",
         "red": true,
         "failure": "assert (False)",
-        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server_history_guards.py::test_interrupt_only_clears_own_session_pending",
         "existing": true
       }
     ],

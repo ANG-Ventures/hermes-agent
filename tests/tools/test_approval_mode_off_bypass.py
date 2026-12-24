@@ -2,16 +2,15 @@
 happen to spell out the config check.
 
 Incident (fork, 2026-09-08): after an upstream parity merge, two gate sites in
-``tools/approval.py`` (``_run_approval_gate`` and ``check_dangerous_command``)
+``tools/approval.py``, now ``approval/gate.py`` (``_run_approval_gate`` and ``check_dangerous_command``)
 checked only ``_YOLO_MODE_FROZEN or is_current_session_yolo_enabled()`` while
 two others also checked ``_get_approval_mode() == "off"``. Result: a user with
 ``approvals: {mode: 'off'}`` in config.yaml still got Discord approval buttons
 for dangerous terminal commands, every time the fork re-synced.
 
 Two contracts here:
-1. AST: no bypass site in approval.py may hand-roll the yolo check — every
-   ``_YOLO_MODE_FROZEN or is_current_session_yolo_enabled()`` expression must
-   go through ``is_approval_bypass_active*`` (which folds in mode=off).
+1. AST: no gate in ``approval/gate.py`` may check yolo on its own. ``_yolo_active()`` is called only
+   by ``_bypass_honoured``, which folds in mode=off, and the flags are read only by the helpers.
 2. Behavior: with mode=off, a command that matches DANGEROUS_PATTERNS is
    approved without ever reaching a human callback.
 """
@@ -22,45 +21,23 @@ import pathlib
 
 import pytest
 
-APPROVAL_PY = pathlib.Path(__file__).resolve().parents[2] / "tools" / "approval.py"
+GATE_PY = pathlib.Path(__file__).resolve().parents[2] / "approval" / "gate.py"
+_YOLO_NAMES = {"_YOLO_MODE_FROZEN", "is_current_session_yolo_enabled", "_yolo_active"}
+_BYPASS_HELPERS = {"_yolo_active", "_bypass_honoured", "is_approval_bypass_active_for_session"}
 
 
-def _yolo_boolop_sites(tree: ast.AST) -> list[int]:
-    """Line numbers of ``_YOLO_MODE_FROZEN or is_current_session_yolo_enabled()``
-    BoolOps that are NOT inside ``is_approval_bypass_active_for_session``."""
-    sites: list[int] = []
-    allowed_funcs = {"is_approval_bypass_active_for_session"}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or node.name in allowed_funcs:
-            continue
-        for sub in ast.walk(node):
-            if not (isinstance(sub, ast.BoolOp) and isinstance(sub.op, ast.Or)):
-                continue
-            names = set()
-            for v in sub.values:
-                if isinstance(v, ast.Name):
-                    names.add(v.id)
-                elif isinstance(v, ast.Call) and isinstance(v.func, ast.Name):
-                    names.add(v.func.id)
-            if "_YOLO_MODE_FROZEN" in names and "is_current_session_yolo_enabled" in names:
-                sites.append(sub.lineno)
-    return sites
-
-
-def test_no_handrolled_yolo_bypass_outside_the_canonical_helper():
-    tree = ast.parse(APPROVAL_PY.read_text())
-    sites = _yolo_boolop_sites(tree)
-    assert sites == [], (
-        "hand-rolled yolo bypass (drops approvals.mode=off) at approval.py lines "
-        f"{sites}; use is_approval_bypass_active() instead"
-    )
+def test_no_gate_checks_yolo_outside_the_bypass_helpers():
+    sites = [(node.name, sub.lineno) for node in ast.parse(GATE_PY.read_text(encoding="utf-8")).body
+             if isinstance(node, ast.FunctionDef) and node.name not in _BYPASS_HELPERS | _YOLO_NAMES
+             for sub in ast.walk(node) if isinstance(sub, ast.Name) and sub.id in _YOLO_NAMES]
+    assert sites == [], f"yolo check that drops approvals.mode=off: {sites}; use _bypass_honoured() instead"
 
 
 def test_mode_off_bypasses_dangerous_command_gate(monkeypatch):
-    import tools.approval as ap
+    import approval.gate as ap
 
     monkeypatch.setattr(ap, "_YOLO_MODE_FROZEN", False)
-    monkeypatch.setattr(ap, "_get_approval_mode", lambda: "off")
+    monkeypatch.setattr(ap.approval_context, "_get_approval_mode", lambda: "off")
     monkeypatch.setattr(ap, "is_session_yolo_enabled", lambda _k: False)
     calls: list = []
     monkeypatch.setattr(ap, "_run_approval_gate", lambda **kw: calls.append(kw) or {"approved": False, "message": "asked"})
@@ -81,10 +58,10 @@ def test_mode_off_bypasses_shared_gate(monkeypatch):
     to pin a gateway context: without the mode=off bypass the test would
     await a Discord button (the 2026-09-20 symptom).
     """
-    import tools.approval as ap
+    import approval.gate as ap
 
     monkeypatch.setattr(ap, "_YOLO_MODE_FROZEN", False)
-    monkeypatch.setattr(ap, "_get_approval_mode", lambda: "off")
+    monkeypatch.setattr(ap.approval_context, "_get_approval_mode", lambda: "off")
     monkeypatch.setattr(ap, "is_session_yolo_enabled", lambda _k: False)
     monkeypatch.setattr(ap, "is_current_session_yolo_enabled", lambda: False)
     monkeypatch.setattr(ap, "get_current_session_key", lambda default="": "test-session")

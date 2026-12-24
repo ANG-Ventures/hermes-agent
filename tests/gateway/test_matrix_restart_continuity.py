@@ -207,7 +207,13 @@ def server():
 
 
 @pytest.fixture
-def fake_mods(server):
+def fake_mods(server, monkeypatch):
+    import plugins.platforms.matrix.adapter as matrix_mod
+
+    async def download(client, url, limit):  # the adapter streams the body under a size cap, not client.download_media
+        return await client.download_media(url)
+
+    monkeypatch.setattr(matrix_mod, "download_mxc_capped", download)
     mods = _make_fake_mautrix()
     mods["mautrix.client"].Client = lambda **kw: FakeClient(server, **kw)
 

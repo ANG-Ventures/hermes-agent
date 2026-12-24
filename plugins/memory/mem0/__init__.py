@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_provider import MemoryProvider, is_trivial_prompt, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
-from tools.daemon_pool import DaemonThreadPoolExecutor
+from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 _RERANK_DEFAULT_DEADLINE_MS = 8647.166891023517
 
 
-# Daemon workers (tools.daemon_pool): the shared fleet executor whose workers neither block
+# Daemon workers (agent.daemon_pool): the shared fleet executor whose workers neither block
 # interpreter exit nor register in ``_threads_queues``; it also tracks CPython 3.14's worker
 # signature (``_create_worker_context`` replaced ``_initializer``/``_initargs``), which the former
 # private copy here did not — every prefetch submit raised AttributeError on 3.14.
@@ -122,7 +122,7 @@ _QUERY_CAP_CHARS = 4000
 _QUERY_CAP_HALF = 2000
 
 # Current-turn recall (t_0b8b363a): the turn waits at most this long, from the moment the search
-# starts, for its own mem0 search (search plus the Gate B cosine step). mem0.json prefetch_wait_s.
+# starts, for its own mem0 search. mem0.json prefetch_wait_s.
 _PREFETCH_WAIT_DEFAULT_S = 1.5
 # The document block is warmed from the previous message; one line says so to the model.
 _DOCS_PREVIOUS_LABEL = "(Matched to an earlier message, not this one.)"
@@ -170,7 +170,7 @@ class _TurnSearch:
     ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
 
     __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "fallback", "consumed")
+                 "done", "result", "error", "answered", "consumed")
 
     def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
                  status: str = "started", reason: str = ""):
@@ -185,7 +185,6 @@ class _TurnSearch:
         self.result = ""
         self.error: Optional[BaseException] = None
         self.answered = False   # the store answered the /search
-        self.fallback = ""      # the rows before Gate B, set when the store answered
         self.consumed = False
 
 
@@ -1186,19 +1185,13 @@ class Mem0MemoryProvider(MemoryProvider):
     # The mem0 /search score is RRF-fused + reranked → saturates ~1.0 for ANY query, so it
     # CANNOT gate relevance. A live benchmark (§0) ALSO proved client-side cosine can't
     # separate vague-ack junk (0.32-0.46) from on-topic memories (0.41-0.51) — they overlap.
-    # So the fix is TWO layers:
-    #   GATE A (primary): query-specificity. A pure-acknowledgment turn ("yes please","ok")
-    #     has ZERO content tokens after stripping a filler wordlist → inject NOTHING (there
-    #     is no recall intent for a memory to be relevant to). This is what kills the bug.
-    #   GATE B (weak secondary): a LOW cosine floor (0.25, below the on-topic band) that only
-    #     trims a truly-orthogonal candidate slipping into a substantive query's top-5.
-    # Both fail OPEN to today's behavior on any error; both stamp a greppable outcome.
+    # So the fix is GATE A, query-specificity: a pure-acknowledgment turn ("yes please","ok")
+    # has ZERO content tokens after stripping a filler wordlist → inject NOTHING (there
+    # is no recall intent for a memory to be relevant to). This is what kills the bug.
+    # It fails OPEN on any error and stamps a greppable outcome. (A second step, a low cosine floor,
+    # was deleted in t_5f3780d2: it removed 0 of 1,253 labelled memories and 0 of 970 live.)
 
-    _PREFETCH_FLOOR_DEFAULT_COSINE = 0.10    # Gate B fallback (benchmarked 2026-07-06: 0.10=recall .959/prec .983; operational value in mem0.json, D-6)
-    _PREFETCH_FLOOR_COSINE_CLAMP = 0.95      # D-7: an impossible threshold can never fully starve recall
     _PREFETCH_FLOOR_DEFAULT_MIN_CONTENT = 1  # Gate A fallback; PINNED at 1 (INV-7 — a 1-content-token command must pass)
-    _PREFETCH_FLOOR_MAX_EMBED_TIMEOUT_S = 3.0
-    _PREFETCH_FLOOR_MIN_EMBED_TIMEOUT_S = 1.0
 
     # -- L2 rerank-score gate (spec 2026-07-07) --------------------------------------------
     # The mem0 /search response already returns a per-row `rerank_score` (the cross-encoder's
@@ -1207,7 +1200,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # from off-topic junk (-6..-11) — measured live 2026-07-07. This gate drops any candidate
     # below `min_rerank`. Default threshold 0.0 (keep only what the reranker rates positively).
     # Config-gated (default OFF), fails OPEN (a missing rerank_score → keep all), exact-token
-    # queries bypass (rerank unreliable for IP/email/port, same carve-out as Gate B).
+    # queries bypass (rerank unreliable for IP/email/port).
     _PREFETCH_RERANK_DEFAULT_MIN = 0.0
     # Specificity-tiered relaxation (2026-08-19): live near-miss triage showed the single
     # floor conflates two classes. Terse/context-dependent turns ("Yes do both") produce
@@ -1260,7 +1253,7 @@ class Mem0MemoryProvider(MemoryProvider):
         (canary pattern, like _rerank_killed) so enable/threshold flips take effect on the
         next turn with no gateway restart. Fail-safe: a missing file / read / PARSE error
         (incl. a mid-write truncated mem0.json) → {} → floor stays ENABLED at the default
-        threshold (the safer behavior), never crashes recall."""
+        token count (the safer behavior), never crashes recall."""
         try:
             from hermes_constants import get_hermes_home
             cfg_path = get_hermes_home() / "mem0.json"
@@ -1330,90 +1323,6 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return False
 
-    def _prefetch_embed_timeout(self, budget_s: float) -> float:
-        """INV-5/RC-2: give the floor embed at most min(3s, real time left before the join
-        ceiling), floored at 1s. Below the floor, the caller skips the embed and fails open."""
-        try:
-            b = float(budget_s)
-        except (TypeError, ValueError):
-            b = self._PREFETCH_FLOOR_MAX_EMBED_TIMEOUT_S
-        return max(self._PREFETCH_FLOOR_MIN_EMBED_TIMEOUT_S,
-                   min(self._PREFETCH_FLOOR_MAX_EMBED_TIMEOUT_S, b))
-
-    def _prefetch_floor_cosine(self) -> float:
-        """Gate B threshold, clamped to [0, 0.95] with warn-on-out-of-range (D-7). A garbage
-        or out-of-range value never fully starves recall."""
-        cfg = self._prefetch_floor_cfg()
-        raw = cfg.get("min_cosine", self._PREFETCH_FLOOR_DEFAULT_COSINE)
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            logger.warning("mem0.prefetch_floor min_cosine=%r not a number; using default %.2f",
-                           raw, self._PREFETCH_FLOOR_DEFAULT_COSINE)
-            return self._PREFETCH_FLOOR_DEFAULT_COSINE
-        clamped = max(0.0, min(self._PREFETCH_FLOOR_COSINE_CLAMP, val))
-        if clamped != val:
-            logger.warning("mem0.prefetch_floor min_cosine=%s out of range; clamped to %.2f",
-                           val, clamped)
-        return clamped
-
-    def _apply_gate_b_cosine(self, query, results, *, budget_s: float, hard_deadline: bool = False):
-        """GATE B (weak secondary): drop candidates whose real cosine-to-query is below the
-        low floor (default 0.25). Returns (kept_results, outcome) where outcome ∈ {disabled,
-        ran_kept_N_of_M, failed_open}. ALWAYS fails OPEN (returns the full ``results``) on any
-        path that can't produce a trustworthy cosine — only ever REMOVES a proven-low-cosine
-        candidate, never loses one to its own infra failure (INV-2)."""
-        try:
-            if not self._prefetch_floor_enabled():
-                return results, "disabled"
-            # Exact-token queries (IP/port/email) BYPASS Gate B (D-5): cosine is
-            # known-unreliable for that class, so flooring risks a false-drop.
-            if self._is_exact_token_query(query):
-                return results, "disabled"
-            texts = [r.get("memory", "") for r in results]
-            if not any(texts):
-                return results, "disabled"
-            # Below the min timeout there is no time to embed before the join ceiling —
-            # fail open fast rather than issue a doomed call (INV-5).
-            if budget_s is not None and float(budget_s) < self._PREFETCH_FLOOR_MIN_EMBED_TIMEOUT_S:
-                logger.info("mem0.prefetch_floor outcome=failed_open reason=no_budget of=%d", len(results))
-                return results, "failed_open"
-            budget = self._prefetch_embed_timeout(budget_s)
-            # hard_deadline (current-turn): the embed exchange ends within ``budget`` in total.
-            vecs = (self._dedup_embed([query] + texts, timeout=budget, hard=True) if hard_deadline
-                    else self._dedup_embed([query] + texts, timeout=budget))
-            if not vecs or len(vecs) != len(texts) + 1:
-                logger.info("mem0.prefetch_floor outcome=failed_open reason=embed of=%d", len(results))
-                return results, "failed_open"
-            floor = self._prefetch_floor_cosine()
-            qv = vecs[0]
-            # Score every candidate so the telemetry can show the actual relevance
-            # DISTRIBUTION (not just a kept/total count). This is the signal that answers
-            # "is recall injecting junk?" — a `ran_kept_5_of_5` with a top cosine of 0.12 is
-            # junk that slipped the floor; the same count with a 0.55 top is genuinely on-topic.
-            scored = [(r, self._dedup_cos(qv, cv)) for r, cv in zip(results, vecs[1:])]
-            kept = [r for r, c in scored if c >= floor]
-            cosines = sorted((round(c, 3) for _, c in scored), reverse=True)
-            # min/median/max over ALL candidates + how many cleared the floor. The query text is
-            # logged in full (qtext=, single-user system); memory ROW text is still not logged.
-            cmax = cosines[0] if cosines else 0.0
-            cmin = cosines[-1] if cosines else 0.0
-            cmed = cosines[len(cosines) // 2] if cosines else 0.0
-            logger.info(
-                "mem0.prefetch_floor outcome=ran_kept_%d_of_%d floor=%.2f "
-                "cos_max=%.3f cos_med=%.3f cos_min=%.3f cos=%s q=%s qtext=%s",
-                len(kept), len(results), floor, cmax, cmed, cmin,
-                ",".join(f"{c:.3f}" for c in cosines),
-                self._prefetch_query_hash(query),
-                self._prefetch_query_text(query),
-            )
-            return kept, f"ran_kept_{len(kept)}_of_{len(results)}"
-        except Exception as e:
-            # Any unforeseen error → fail open (INV-2), never break recall.
-            logger.info("mem0.prefetch_floor outcome=failed_open reason=exc:%s of=%d",
-                        type(e).__name__, len(results) if results else 0)
-            return results, "failed_open"
-
     # -- L2 rerank-score gate (spec 2026-07-07) ------------------------------------------------
     def _prefetch_cfg_block(self, key: str) -> dict:
         """Fresh read of a named config block from mem0.json each call (canary pattern), so
@@ -1428,7 +1337,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return {}
 
     def _rerank_gate_enabled(self) -> bool:
-        """Default-OFF (unlike the cosine floor which is default-on): the rerank gate ships inert
+        """Default-OFF (unlike Gate A which is default-on): the rerank gate ships inert
         and is enabled by data. Read fresh each call (canary pattern) so a flip takes effect on
         the next turn with no restart."""
         cfg = self._prefetch_cfg_block("prefetch_rerank_gate")
@@ -1843,18 +1752,12 @@ class Mem0MemoryProvider(MemoryProvider):
         except (TypeError, ValueError, AttributeError):
             return 5
 
-    def _dedup_embed(self, texts, *, timeout: float = 15, hard: bool = False):
+    def _dedup_embed(self, texts):
         """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
 
         Returns a list of vectors aligned to ``texts``, or None on any failure (the
         caller fails-open to WRITE). Uses the OpenAI embeddings REST API directly with
         the key already in the runtime env — no new dependency, no SDK.
-
-        ``timeout`` (keyword-only, default 15s = legacy dedup behavior) bounds the socket
-        read. The per-turn prefetch relevance floor passes a SMALLER budget-derived value
-        so a slow embed can never blow the prefetch join ceiling (INV-5). Dedup callers
-        keep the 15s default → byte-identical to before this widening. ``hard=True`` (the
-        current-turn floor) makes ``timeout`` the bound on the whole exchange, not per socket read.
         """
         import urllib.request as _u
         # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
@@ -1870,11 +1773,8 @@ class Mem0MemoryProvider(MemoryProvider):
         req = _u.Request("https://api.openai.com/v1/embeddings", data=body, method="POST",
                          headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
-            if hard:
-                data = json.loads(_read_by_deadline(req, deadline=time.monotonic() + timeout).decode("utf-8"))
-            else:
-                with _u.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+            with _u.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
             return [d["embedding"] for d in data.get("data", [])]
         except Exception:
             return None
@@ -2268,14 +2168,10 @@ class Mem0MemoryProvider(MemoryProvider):
         The store exchange ends by started + _TURN_SEARCH_DEADLINE_S whatever the store does."""
         def _answered() -> None:
             job.answered = True
-
-        def _candidates(text: str) -> None:
-            job.fallback = text
-            job.answered = True
         try:
             job.result = self._mem0_prefetch_leg(
-                job.query, gate_b_budget=lambda: job.deadline - time.monotonic(), on_answer=_answered,
-                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False, on_candidates=_candidates)
+                job.query, on_answer=_answered,
+                deadline=job.started + _TURN_SEARCH_DEADLINE_S, log_qtext=False)
         except Exception as e:
             job.error = e
             logger.debug("mem0 turn search failed: %s", _error_fields(e))
@@ -2304,13 +2200,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 t0 = time.monotonic()
                 finished = handle.done.wait(timeout=max(0.0, handle.deadline - t0))
                 waited = time.monotonic() - t0
-                if not finished and handle.answered:
-                    # The store answered and Gate B is still running: its fail-open rows, and the
-                    # store counts as up (a slow embed is not a store failure).
-                    mem0_text = handle.fallback
-                    self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited, " gate_b=unfinished")
-                elif not finished:
+                if not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
                     self._recall_side()._record_failure()
                     self._log_turn_wait(handle, "timeout", waited)
@@ -2368,19 +2258,14 @@ class Mem0MemoryProvider(MemoryProvider):
         mem0_block = f"## Mem0 Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
-    def _mem0_prefetch_leg(self, query: str, *, gate_b_budget: Callable[[], float],
-                           on_answer: Optional[Callable[[], None]] = None,
-                           deadline: Optional[float] = None, log_qtext: bool = True,
-                           on_candidates: Optional[Callable[[str], None]] = None) -> str:
-        """The mem0 half of a prefetch: Gate A, one /search, L2, L3, Gate B. Returns the memory
+    def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[], None]] = None,
+                           deadline: Optional[float] = None, log_qtext: bool = True) -> str:
+        """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
         lines to inject ("" = inject nothing). A store error raises; the caller records it.
-        ``gate_b_budget()`` is the time Gate B may spend, read when Gate B starts.
         ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs).
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
-        /search exchange ends, and Gate B's embed ends within its own budget; ``log_qtext=False``
-        logs the query's length instead of its text on the success line. ``on_candidates(text)`` gets
-        the rows as they stand before Gate B (current-turn jobs: the fallback if Gate B is still running
-        when the turn stops waiting)."""
+        /search exchange ends; ``log_qtext=False`` logs the query's length instead of its text on
+        the success line."""
         query = _cap_query(query)
         # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
         # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
@@ -2419,14 +2304,9 @@ class Mem0MemoryProvider(MemoryProvider):
             keyword_search=self._keyword_search, top_k=5, **_bound)
         self._observe_rerank_response(response, requested=_pf_rerank)
         results = self._drop_forgotten(self._unwrap_results(response))
-        # `floor_outcome` reports GATE B's verdict specifically. Only claim
-        # "no_results" when the SEARCH itself came back empty; otherwise leave it
-        # "not_run" so a later gate either overwrites it or it honestly reports that
-        # Gate B never executed. Previously this was unconditionally initialized to
-        # "no_results", so when L2 emptied `results` Gate B was skipped and the stale
-        # initializer survived — making every full-L2-drop indistinguishable from a
-        # genuinely empty search, and rendering any downstream "did recall have
-        # candidates?" check undecidable.
+        # `floor_outcome` is kept for the daily digest, whose pattern needs the field:
+        # "no_results" = the SEARCH itself came back empty, "not_run" = it returned rows
+        # (whatever L2/L3 then dropped).
         _floor_outcome = "no_results" if not results else "not_run"
         _injected = 0
         # L2 RERANK GATE (PRIMARY, spec 2026-07-07): the cross-encoder's per-row
@@ -2442,21 +2322,7 @@ class Mem0MemoryProvider(MemoryProvider):
         _gap_outcome = "gap_disabled"
         if results:
             results, _gap_outcome = self._apply_rerank_gap(query, results)
-        if on_candidates is not None:
-            # The store answered: hand over the rows Gate B would fail open to, before it runs.
-            on_candidates("\n".join(f"- {r.get('memory')}" for r in results or [] if r.get("memory")))
-        # GATE B (cosine, weak SECONDARY): a substantive query passed Gate A, so
-        # trim any truly-orthogonal candidate (cos < low floor) that slipped into
-        # the top-5. Budget = gate_b_budget(): the time left before the caller's ceiling
-        # (the 10s join ceiling −0.5s, or the turn's prefetch_wait_s deadline); a slow/failed
-        # embed or too little time fails OPEN to the un-floored results. Empty→inject
-        # nothing (D-4).
-        if results:
-            _floor_budget = gate_b_budget()
-            results, _floor_outcome = self._apply_gate_b_cosine(
-                query, results, budget_s=_floor_budget, hard_deadline=deadline is not None
-            )
-        # Gate B may drain ALL candidates (empty results); make "inject nothing"
+        # L2 may drain ALL candidates (empty results); make "inject nothing"
         # EXPLICIT like Gate A does — never rely on _prefetch_result being pre-cleared
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
@@ -2464,14 +2330,9 @@ class Mem0MemoryProvider(MemoryProvider):
         text = "\n".join(f"- {l}" for l in lines)
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
-        # substantive turn (past Gate A), regardless of whether Gate B ran, was
-        # disabled, or exact-token-bypassed. `injected` is the number of memory lines
-        # placed in front of the model. `floor_outcome` reports GATE B's verdict ONLY
-        # ("no_results" = search returned nothing; "not_run" = an earlier gate emptied
-        # the candidates so Gate B was skipped) — it does NOT summarize the whole
-        # pipeline. To judge WHY a turn injected nothing, read `rr_outcome` and the
-        # `mem0.prefetch_rerank` line's scores; `floor_outcome` alone cannot
-        # distinguish "nothing matched" from "L2 rejected everything".
+        # substantive turn (past Gate A). `injected` is the number of memory lines
+        # placed in front of the model. To judge WHY a turn injected nothing, read
+        # `rr_outcome` and the `mem0.prefetch_rerank` line's scores.
         # Query text logged in full (qtext=); memory ROW text is not. Top-level recall row.
         if log_qtext:
             logger.info(
@@ -2515,11 +2376,8 @@ class Mem0MemoryProvider(MemoryProvider):
         def _run_once(run_query: str, epoch: int, run_sid: str):
             t_start = time.monotonic()
             if not current:
-                _join_to = (self._config.get("prefetch_join_timeout_s", 10) if self._config else 10) or 10
                 try:
-                    text = self._mem0_prefetch_leg(
-                        run_query,
-                        gate_b_budget=lambda: float(_join_to) - (time.monotonic() - t_start) - 0.5)
+                    text = self._mem0_prefetch_leg(run_query)
                     # INV-3a: commit the mem0 block FIRST — it is never dropped because the
                     # document leg is slow. The document leg is strictly additive and runs after.
                     with self._prefetch_lock:

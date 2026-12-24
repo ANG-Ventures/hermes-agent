@@ -46,7 +46,7 @@ def pool(monkeypatch):
     monkeypatch.setattr(kwh, "prepare_remote_workspace", lambda host, ws: rec["probe"].append((host.name, ws)))
     import hermes_cli.kanban_headroom as kh
     monkeypatch.setattr(kh, "release_alloc", lambda rid: rec["release"].append(rid) or True)
-    import tools.terminal_tool_lifecycle as ttl
+    import terminal_backends.lifecycle as ttl
     monkeypatch.setattr(ttl, "cleanup_vm", lambda key, **_kw: rec["cleanup"].append(key))
     monkeypatch.setattr(dpp, "_remove_workspace", lambda lease: rec["rm"].append(lease.workspace))
     monkeypatch.setattr(dpp, "_renew_loop", lambda lease: None)
@@ -70,7 +70,7 @@ def test_knob_off_fails_open_loudly(pool, monkeypatch):
 
 
 def test_mode_reads_the_delegation_knob(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.config as dt
     monkeypatch.setattr(dt, "_load_config", lambda: {"pool_placement": "opt_in"})
     assert dpp.mode() == dpp.MODE_OPT_IN
     monkeypatch.setattr(dt, "_load_config", lambda: {"pool_placement": " Default "})
@@ -132,7 +132,7 @@ def test_two_leases_for_one_child_id_share_no_key(pool, monkeypatch):
 
 
 def test_bound_scope_and_env_key_are_the_childs_only(pool, monkeypatch):
-    from tools.terminal_scope import terminal_env
+    from terminal_backends.terminal_scope import terminal_env
     from tools.terminal_tool import _resolve_container_task_id
 
     monkeypatch.setenv("TERMINAL_ENV", "local")
@@ -168,7 +168,7 @@ def test_concurrent_children_each_run_in_their_own_workspace(pool, monkeypatch, 
     # on the local backend; each lease points TERMINAL_CWD at its own directory.
     import json
 
-    from tools.approval_context import set_current_session_key
+    from approval.context import set_current_session_key
     from tools.terminal_tool import get_session_cwd, record_session_cwd, terminal_tool
 
     monkeypatch.setattr(dpp, "_workspace_for", lambda cid: str(tmp_path / f"delegate-{cid}"))
@@ -211,7 +211,7 @@ def test_concurrent_children_each_run_in_their_own_workspace(pool, monkeypatch, 
 
 
 def test_refusal_scope_stays_refused(pool):
-    from tools.terminal_scope import (TerminalPolicyRefusal, TerminalPolicyUnavailable, reset_terminal_scope,
+    from terminal_backends.terminal_scope import (TerminalPolicyRefusal, TerminalPolicyUnavailable, reset_terminal_scope,
                                       set_terminal_scope, terminal_env)
     lease, _, _out = dpp.acquire("sa-1", "pool")
     tok = set_terminal_scope(TerminalPolicyRefusal("profile config unreadable"))
@@ -234,7 +234,7 @@ def test_release_is_idempotent(pool):
 
 
 def _child_that_reports(seen):
-    from tools.terminal_scope import terminal_env
+    from terminal_backends.terminal_scope import terminal_env
     from tools.terminal_tool import _resolve_container_task_id, get_session_cwd
 
     def _answers(self):
@@ -247,7 +247,7 @@ def _child_that_reports(seen):
 
 
 def test_run_single_child_places_and_releases_on_success(fleet_home, pool):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {}
     parent = _Agent(None, depth=0)
@@ -263,7 +263,7 @@ def test_run_single_child_places_and_releases_on_success(fleet_home, pool):
 
 
 def test_run_single_child_releases_when_the_child_raises(fleet_home, pool):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     def _raise(self):
         raise RuntimeError("model exploded")
@@ -277,7 +277,7 @@ def test_run_single_child_releases_when_the_child_raises(fleet_home, pool):
 
 
 def test_run_single_child_without_placement_is_unchanged(fleet_home, pool):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {}
     parent = _Agent(None, depth=0)
@@ -289,7 +289,7 @@ def test_run_single_child_without_placement_is_unchanged(fleet_home, pool):
 
 
 def test_schema_advertises_the_field():
-    import tools.delegate_tool as dt
+    import tools.delegate_task_tool as dt
     prop = dt.DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]["placement"]
     assert prop["enum"] == ["pool", "studio"] and "pool_placement" in prop["description"]
 
@@ -427,7 +427,7 @@ def test_default_mode_leases_for_every_child_that_does_not_say_studio(by_default
 
 @pytest.mark.parametrize("fork", [False, True])
 def test_default_mode_runs_an_unmarked_child_on_the_pool(fleet_home, by_default, fork):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {}
     parent = _Agent(None, depth=0)
@@ -441,7 +441,7 @@ def test_default_mode_runs_an_unmarked_child_on_the_pool(fleet_home, by_default,
 
 
 def test_studio_with_a_reason_runs_here_and_says_why(fleet_home, by_default):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {}
     task = {"goal": "g", "placement": "studio", "studio_reason": "reads\n state.db"}
@@ -459,7 +459,7 @@ def test_studio_with_a_reason_runs_here_and_says_why(fleet_home, by_default):
 
 @pytest.mark.parametrize("reason", [None, "", " \n", 7])
 def test_studio_without_a_reason_is_refused_before_any_child_is_built(by_default, monkeypatch, reason):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", lambda **_kw: pytest.fail("a child was built"))
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a: {})
@@ -504,7 +504,7 @@ def test_a_child_that_says_pool_also_stays_with_its_parent_on_a_pool_host(by_def
 def test_the_schema_correction_turn_runs_on_the_childs_pool_host(fleet_home, by_default):
     """Prism fd7e79f9a66c: the correction turn ran outside the lease's scope, so its commands ran here.
     Prism 417a7145d704: it also ran without the child's identity, so execute_code opened a second, empty kernel."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     from agent.delegation_context import is_delegated_child_context
     from tools.code_kernel import _resolve_owner
 
@@ -559,7 +559,7 @@ def test_default_mode_waits_for_a_host_and_takes_it(quick_wait, monkeypatch):
 
 def test_default_mode_never_runs_a_child_here_when_the_pool_is_out(fleet_home, quick_wait, monkeypatch):
     """Owner ruling, Discord 1585232323077607447: no fail-open to the Studio. The child fails with the host states."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     asks = _refuse(monkeypatch)
     parent = _Agent(None, depth=0)
@@ -643,7 +643,7 @@ def test_a_cancelled_waiter_stops_and_pages_nobody(quick_wait, monkeypatch):
 
 
 def test_the_wait_is_ten_minutes_unless_configured(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.config as dt
 
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     monkeypatch.setattr(dt, "_load_config", lambda: {})
@@ -708,7 +708,7 @@ def test_dispatch_warning_names_the_fault_and_is_silent_when_the_pool_can_take_t
 
 
 def test_schema_says_the_pool_is_the_default_only_in_default_mode(monkeypatch):
-    import tools.delegate_tool as dt
+    import tools.delegate_task_tool as dt
 
     def texts():
         out = dt._build_dynamic_schema_overrides()

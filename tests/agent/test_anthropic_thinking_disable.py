@@ -7,8 +7,8 @@ thinking off is trying to stop paying for.  The disable has to be sent:
 
     thinking: {"type": "disabled"}
 
-Reasoning-mandatory families (claude-fable) reject that with an HTTP 400
-("Thinking is mandatory for this model"), so they keep the omission — a
+Reasoning-mandatory families (claude-fable, claude-mythos, claude-opus-5-5)
+reject that with an HTTP 400, so they keep the omission — a
 silently-ignored disable is a much better failure than a dead turn.
 
 Legacy manual-thinking Claude (<= 4.5) needs no disable at all: thinking is
@@ -59,10 +59,22 @@ class TestThinkingOffIsSentExplicitly:
         assert kwargs["thinking"] == {"type": "disabled"}
         assert "output_config" not in kwargs
 
-    def test_mandatory_thinking_models_keep_the_omission(self) -> None:
-        """claude-fable answers a disable with HTTP 400, so don't send one."""
-        kwargs = _kwargs("anthropic/claude-fable-5", {"enabled": False})
-        assert "thinking" not in kwargs
+    @pytest.mark.parametrize("model", ["anthropic/claude-fable-5", "claude-opus-5-5", "anthropic/claude-opus-5.5",
+                                       "claude-mythos-5-1", "anthropic/claude-mythos-5.1",
+                                       "claude-fable-5-2"])
+    def test_mandatory_thinking_models_keep_the_omission(self, model: str) -> None:
+        """Fable, Mythos and Opus 5.5 answer a disable with HTTP 400, so don't send one."""
+        assert "thinking" not in _kwargs(model, {"enabled": False})
+        assert "thinking" not in _kwargs(model, {"enabled": False}, preserve_dots=True)
+
+    @pytest.mark.parametrize("model", ["claude-opus-5-6", "anthropic/claude-opus-5.6",
+                                       "claude-sonnet-5-6", "anthropic/claude-sonnet-5.6"])
+    def test_the_5_6_generation_sends_the_vendor_replacement_for_off(self, model: str) -> None:
+        """Fork: 5.6 also answers a disable with HTTP 400, and "off" goes out as adaptive at effort low, the
+        vendor's replacement (``_OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS``); upstream omits the field."""
+        for kwargs in (_kwargs(model, {"enabled": False}), _kwargs(model, {"enabled": False}, preserve_dots=True)):
+            assert kwargs["thinking"] == {"type": "adaptive"}
+            assert kwargs["output_config"]["effort"] == "low"
 
     @pytest.mark.parametrize("model", ["claude-mythos-5-2", "claude-alx-0/claude-mythos-5-2"])
     def test_mythos_5_2_keeps_the_omission(self, model: str) -> None:
@@ -70,6 +82,13 @@ class TestThinkingOffIsSentExplicitly:
         ("thinking.type.disabled" is not supported for this model), t_837dca62."""
         kwargs = _kwargs(model, {"enabled": False})
         assert "thinking" not in kwargs
+
+    @pytest.mark.parametrize("model", ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"])
+    def test_between_tools_is_the_off_switch_where_disabled_400s(self, model: str) -> None:
+        """Sonnet 5.5 400s on ``disabled``; its documented lowest setting is ``between_tools``.
+        Sonnet 5 still takes the plain disable."""
+        assert _kwargs(model, {"enabled": False})["thinking"] == {"type": "between_tools"}
+        assert _kwargs("claude-sonnet-5", {"enabled": False})["thinking"] == {"type": "disabled"}
 
     def test_legacy_manual_thinking_models_keep_the_omission(self) -> None:
         """Pre-4.6 thinking is opt-in via budget_tokens: absence IS off."""
@@ -110,6 +129,12 @@ class TestEnablePathIsUnchanged:
     def test_haiku_still_never_gets_thinking_on_the_enable_path(self) -> None:
         kwargs = _kwargs("anthropic/claude-haiku-4.5", {"enabled": True, "effort": "high"})
         assert "thinking" not in kwargs
+
+    def test_haiku_55_thinks_adaptively(self) -> None:
+        """Haiku 5.5 is an adaptive-thinking model (Anthropic/Bedrock model tables); a blanket 'haiku'
+        skip sent it no thinking at all."""
+        kwargs = _kwargs("anthropic/claude-haiku-5.5", {"enabled": True, "effort": "high"})
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
 
     def test_no_reasoning_config_sends_no_thinking_field(self) -> None:
         assert "thinking" not in _kwargs("anthropic/claude-opus-5", None)

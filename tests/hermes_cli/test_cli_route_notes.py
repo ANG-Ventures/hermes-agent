@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import queue
 import sys
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,13 @@ import tests.agent.test_route_notes as T
 from agent import route_identity as ri
 
 LEGACY = "[Note: model was just switched"
+
+
+@pytest.fixture(autouse=True)
+def _in_process_agent(monkeypatch):
+    """Only a kanban worker still builds ``AIAgent`` in the CLI process (operator ruling, slice 2 lane 19);
+    any other classic CLI sends its turns to the shared gateway, whose agent writes the note."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_53ad66c4")
 
 
 def _make_cli():
@@ -72,6 +80,13 @@ class CliLadder:
         return model, str(content)
 
 
+_real_sleep = time.sleep
+
+
+def _short_sleep(seconds):
+    _real_sleep(min(seconds, 0.001))
+
+
 def _turn(cli, ladder, text):
     from agent import fallback_policy
     from run_agent import AIAgent
@@ -81,13 +96,16 @@ def _turn(cli, ladder, text):
         for p in (
             patch.object(cli, "_ensure_runtime_credentials", return_value=True),
             patch.object(cli, "_sync_fallback_chain_with_config"),
-            patch("model_tools.get_tool_definitions", return_value=[]),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=[]),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch.object(AIAgent, "_interruptible_api_call", side_effect=ladder),
             patch.object(AIAgent, "_save_trajectory"),
             patch.object(AIAgent, "_cleanup_task_resources"),
             patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
-            patch("agent.agent_runtime_helpers.time.sleep"),
+            # Process-wide, so background loops sleep through it too: a real 1 ms, never a recording mock
+            # (a loop spinning on one grew the process by 1 GiB). The wall-clock backoff is skipped whole.
+            patch("agent.agent_runtime_helpers.time.sleep", _short_sleep),
+            patch("agent.turn_api_error.interruptible_backoff_sleep", return_value=None),
             patch("agent.auxiliary_client.resolve_provider_client",
                   side_effect=lambda provider, model=None, **k: (fb_client, model)),
             patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),

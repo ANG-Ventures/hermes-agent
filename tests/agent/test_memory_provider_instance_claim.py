@@ -280,6 +280,7 @@ def _stub_agent(session_id):
     agent = SimpleNamespace(
         enabled_toolsets=None, disabled_toolsets=None, session_id=session_id, _session_db=None,
         session_cwd=None, _emit_warning=lambda *_: None, _emit_status=lambda *_: None,
+        _emit_startup_warning=lambda *_: None, _emit_notice=lambda *_: None,
     )
     from agent.agent_init import _GATEWAY_IDENTITY_PARAMS
     for ident in _GATEWAY_IDENTITY_PARAMS:
@@ -289,8 +290,8 @@ def _stub_agent(session_id):
 
 @pytest.fixture
 def no_tool_injection(monkeypatch):
-    import agent.memory_manager as mm
-    monkeypatch.setattr(mm, "inject_memory_provider_tools", lambda agent: None)
+    import agent.memory_manager_tools as mmt
+    monkeypatch.setattr(mmt, "inject_memory_provider_tools", lambda agent: None)
 
 
 def test_agent_whose_provider_instance_is_refused_runs_without_it(homes, monkeypatch, caplog, no_tool_injection):

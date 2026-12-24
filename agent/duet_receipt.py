@@ -6,6 +6,8 @@ not tokens. The turn's spend rides the 200 (plain and streamed) as response head
 
   x-duet-spent-usd   the turn's spend in USD (duet-box ``spentUsd``: the seat's credit used between this
                      message's send and its result); empty when the box could not decide it
+  x-duet-spent-basis: turn   this step has no amount yet: the Duet turn is still open (its tool calls wait for us), and the
+                     receipt of its last step carries what the whole turn cost (t_dc7b6a1d)
   x-duet-seat / x-duet-channel / x-duet-message   the receipt identity (one Duet room per turn); the body's
                      ``id`` is ``chatcmpl-<x-duet-message>``
   x-duet-repeat: 1   a cached replay of a turn the shim already answered (same identity, same spend)
@@ -30,9 +32,10 @@ from typing import Any, Optional
 
 PROVIDER = "claude-duet"
 SOURCE = "x-duet-spent-usd"
-SPENT, SEAT, CHANNEL, MESSAGE, REPEAT = (
-    "x-duet-spent-usd", "x-duet-seat", "x-duet-channel", "x-duet-message", "x-duet-repeat")
-HEADER_NAMES = (SPENT, SEAT, CHANNEL, MESSAGE, REPEAT)
+SPENT, SEAT, CHANNEL, MESSAGE, REPEAT, BASIS = (
+    "x-duet-spent-usd", "x-duet-seat", "x-duet-channel", "x-duet-message", "x-duet-repeat", "x-duet-spent-basis")
+HEADER_NAMES = (SPENT, SEAT, CHANNEL, MESSAGE, REPEAT, BASIS)
+CARRIED = "carried_by_final"   # the reason of a step whose amount the turn's final receipt has
 # One Duet turn spends about $1 of seat credit (shim done rows: $1.11-$1.17). A receipt above this is
 # not a turn's spend, and huge values (1e1000000) overflow the turn sum and SQLite REAL.
 MAX_SPENT_USD = Decimal("1000")
@@ -138,7 +141,7 @@ def parse(headers: Any, response_id: Any) -> dict[str, Any]:
         return rec
     raw = str(headers.get(SPENT) or "").strip()
     if not raw:
-        rec["reason"] = "spent_missing"
+        rec["reason"] = CARRIED if str(headers.get(BASIS) or "").strip() == "turn" else "spent_missing"
         return rec
     try:
         amount = Decimal(raw)
@@ -184,7 +187,8 @@ def price_receipt_calls(calls: list[dict]) -> tuple[Decimal, int, int]:
     amount adds nothing. When valid receipts of one identity disagree, that whole identity is unknown
     and adds nothing, whatever the call order. A replay (``x-duet-repeat``) is counted only as a
     duplicate of an undisputed receipt seen in this turn; alone it may already be counted elsewhere, so
-    it is unknown. Any refused or absent receipt is unknown."""
+    it is unknown. A step carried by the turn's final receipt (CARRIED) is known when a counted receipt of the same
+    seat and channel follows it, and adds nothing. Any other refused or absent receipt is unknown."""
     total = Decimal("0")
     known = unknown = 0
     amounts: dict[tuple, set] = {}
@@ -206,7 +210,19 @@ def price_receipt_calls(calls: list[dict]) -> tuple[Decimal, int, int]:
             known += counts[key]
         else:
             unknown += counts[key]   # disputed identity: none of its amounts is trusted
+    carried, later = set(), set()   # the calls (by id()) a later counted receipt of their room carries
+    for call in reversed(calls):
+        r = call.get("duet_receipt")
+        if isinstance(r, dict):
+            room = (r.get("seat"), r.get("channel"))
+            if r.get("ok") and (*room, r["message"]) in seen:
+                later.add(room)
+            elif r.get("reason") == CARRIED and room in later:
+                carried.add(id(call))
     for call in rest:
+        if id(call) in carried:
+            known += 1
+            continue
         r = call.get("duet_receipt")
         if isinstance(r, dict) and r.get("reason") == "repeat" and r.get("spent_usd") is not None:
             key = (r.get("seat"), r.get("channel"), r.get("message"))

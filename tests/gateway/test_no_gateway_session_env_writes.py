@@ -41,7 +41,7 @@ _ALLOWED_PREFIXES = (
 # still caught (Greptile P2).
 _GATEWAY_GUARD_RE = re.compile(r"_HERMES_GATEWAY")
 _IMPORT_FALLBACK_FILES = (
-    "agent/agent_init.py",
+    "agent/agent_init_session.py",
     "agent/conversation_compression.py",
 )
 

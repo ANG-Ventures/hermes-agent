@@ -6,11 +6,12 @@ from copy import deepcopy
 import providers
 from providers.base import ProviderProfile
 from agent import models_dev
+from tests.provider_generation import keep_generation
 
 
 def _isolated_registry(monkeypatch, catalog=None):
-    monkeypatch.setattr(providers, "_REGISTRY", {})
-    monkeypatch.setattr(providers, "_ALIASES", {})
+    keep_generation(monkeypatch, empty=("_REGISTRY", "_ALIASES"))
+    monkeypatch.setattr(providers, "_SOURCES", {})
     monkeypatch.setattr(providers, "_discovered", True)
     monkeypatch.setattr(models_dev, "_registry_models", lambda *a, **k: catalog)
 
@@ -60,7 +61,7 @@ def test_partial_plugin_metadata_preserves_unknowns_and_catalog_fields(monkeypat
     original = deepcopy(catalog)
     _isolated_registry(monkeypatch, catalog)
     monkeypatch.setitem(models_dev.PROVIDER_TO_MODELS_DEV, "fixture-provider", "fixture-provider")
-    monkeypatch.setattr(models_dev, "_load_model_overrides", lambda: {})
+    monkeypatch.setattr(models_dev, "_load_model_overrides", dict)
     providers.register_provider(ProviderProfile(name="fixture-provider", model_capabilities={
         "known": {"context_window": 64000},
         "unknown": {"context_window": 48000},
@@ -72,3 +73,21 @@ def test_partial_plugin_metadata_preserves_unknowns_and_catalog_fields(monkeypat
     assert unknown.context_window == 48000
     assert unknown.supports_reasoning is None and unknown.supports_vision is None
     assert catalog == original
+
+
+def test_provider_wide_vision_flag_gates_tool_results_not_attachments(monkeypatch):
+    """``ProviderProfile.supports_vision`` is a provider-wide tool-result wire capability; per-model attachment
+    routing comes from ``model_capabilities`` first. Fork: an explicit ``True`` is also the last-resort answer
+    for a model no catalog knows (``_probe_provider_profile``: the fleet's Claude relay lanes)."""
+    from agent.image_routing import decide_image_input_mode
+    from tools.vision_tools import _supports_media_in_tool_results
+
+    _isolated_registry(monkeypatch)
+    monkeypatch.setattr(models_dev, "_load_model_overrides", dict)
+    providers.register_provider(ProviderProfile(
+        name="fixture-relay", supports_vision=True,
+        model_capabilities={"seeing": {"supports_vision": True}}))
+
+    assert _supports_media_in_tool_results("fixture-relay", "undeclared") is True
+    assert decide_image_input_mode("fixture-relay", "undeclared", {}) == "native"
+    assert decide_image_input_mode("fixture-relay", "seeing", {}) == "native"

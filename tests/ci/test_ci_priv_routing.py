@@ -22,9 +22,7 @@ STATUS = {"always": True, "cancelled": False, "failure": False, "success": True}
 JOBS = [
     ("rust-tests.yml", "bootstrap-installer"),
     ("js-tests.yml", "check"),
-    ("js-tests.yml", "ui-tests"),
-    ("docker-lint.yml", "hadolint"),
-    ("e2e-desktop.yml", "e2e"),
+    ("repo-guards.yml", "hadolint"),
 ]
 CONTAINER_SHARDS = ["hosts/test_libc_musl", "core/test_fresh_process_entrypoints"]
 

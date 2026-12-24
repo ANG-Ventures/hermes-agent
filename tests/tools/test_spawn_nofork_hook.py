@@ -151,7 +151,7 @@ def test_check_output_and_call(spawns):
 
 def test_env_passed_through_exactly(spawns):
     env = {"PATH": "/usr/bin:/bin", "T_AA2E2D4E": "va lue=with=equals", "EMPTY": "",
-           "NON_UTF8": os.fsdecode(b"caf\xe9\xff")}
+           "NON_UTF8": os.fsdecode(b"caf\xe9\xff"), "HERMES_DISABLE_LAZY_INSTALLS": "1"}  # the suite fence adds it
 
     def call():
         return subprocess.run(["/usr/bin/env", "-0"], env=env, capture_output=True, timeout=10)

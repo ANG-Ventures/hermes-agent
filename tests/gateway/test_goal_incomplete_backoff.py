@@ -7,7 +7,7 @@ import pytest
 
 from gateway.run_goals import GatewayGoalsMixin
 from gateway.run_turn import RouteOrigin
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 @pytest.mark.asyncio
@@ -38,8 +38,8 @@ async def test_incomplete_turns_park_backoff_reset_and_notify_once(tmp_path, mon
             source=source, is_internal=event.internal, event=event, parts=("goal continuation",))
         return await asyncio.to_thread(goals.GoalManager, "incomplete")
 
-    with patch("hermes_cli.goals.time.time", side_effect=lambda: clock), patch(
-        "hermes_cli.goals.judge_goal", return_value=("continue", "next", False, None, False)
+    with patch("hermes_cli.goals.manager.time.time", side_effect=lambda: clock), patch(
+        "hermes_cli.goals.manager.judge_goal", return_value=("continue", "next", False, None, False)
     ) as judge:
         for _ in range(2):
             mgr = await turn()
@@ -106,7 +106,7 @@ async def test_delivery_preserves_completion_before_returning_text():
     from gateway.run_turn import GatewayTurnMixin
 
     event = SimpleNamespace()
-    with patch("gateway.run_turn.diagnostic_wake_muted", return_value=True):
+    with patch("gateway.run_turn_persistence.diagnostic_wake_muted", return_value=True):
         for completed in (False, True):
             await GatewayTurnMixin()._hmwa_deliver_turn_response(
                 event, None, None, "test", 1, {"completed": completed}, [], "", "", False)
@@ -234,7 +234,7 @@ async def test_iteration_handoff_is_counted_not_retried(tmp_path, monkeypatch, d
     event = SimpleNamespace(text="[Continuing toward your standing goal]\nGoal: ship it", internal=True)
     result = {"completed": False, "failed": failed, "interrupted": interrupted,
               "turn_exit_reason": "max_iterations_reached(1/1)", "final_response": "saved implementation"}
-    with patch("gateway.run_turn.diagnostic_wake_muted", return_value=True):
+    with patch("gateway.run_turn_persistence.diagnostic_wake_muted", return_value=True):
         await GatewayTurnMixin()._hmwa_deliver_turn_response(
             event, None, None, "test", 1, result, [], "", "", False)
     event._streamed_final_response = result["final_response"] if delivery == "streamed" else ""
@@ -310,7 +310,7 @@ async def test_run_sync_iteration_handoff_reaches_goal_judge(tmp_path, monkeypat
     runner._delivery_adapter_for = lambda source: None
     runner._session_key_for_source = lambda source: "test"
     event = SimpleNamespace(text="[Continuing toward your standing goal]\nGoal: ship it", internal=True)
-    with patch("gateway.run_turn.diagnostic_wake_muted", return_value=True):
+    with patch("gateway.run_turn_persistence.diagnostic_wake_muted", return_value=True):
         await GatewayTurnMixin()._hmwa_deliver_turn_response(
             event, None, None, "test", 1, result, [], "", "", False)
     mgr = await asyncio.to_thread(goals.GoalManager, "runsync")
@@ -375,7 +375,7 @@ async def test_executed_failures_consume_turn_budget(tmp_path, monkeypatch):
         return await asyncio.to_thread(goals.GoalManager, "fail-budget")
 
     wakes = 0
-    with patch("hermes_cli.goals.time.time", side_effect=lambda: clock), patch.object(goals, "judge_goal") as judge:
+    with patch("hermes_cli.goals.manager.time.time", side_effect=lambda: clock), patch.object(goals, "judge_goal") as judge:
         mgr.evaluate_after_turn("", turn_completed=False, max_incomplete_turns=1)
         mgr = await asyncio.to_thread(goals.GoalManager, "fail-budget")
         assert mgr.state.turns_used == 1
@@ -393,7 +393,7 @@ async def test_executed_failures_consume_turn_budget(tmp_path, monkeypatch):
 
 _CHILD = r"""
 import sys, time
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 mgr = goals.GoalManager("orphan")
 if sys.argv[1] == "fail":
     mgr.set("ship it")

@@ -101,7 +101,7 @@ def test_fallback_resyncs_runtime_globals_to_fallback_model(monkeypatch):
         api_key="primary-key",
         api_mode="anthropic_messages",
     )
-    assert ac._RUNTIME_MAIN_MODEL == "claude-opus-4-8"
+    assert ac._runtime_main_value("model") == "claude-opus-4-8"
 
     agent = _fake_agent(
         model="claude-opus-4-8", provider="claude-pool",
@@ -116,13 +116,13 @@ def test_fallback_resyncs_runtime_globals_to_fallback_model(monkeypatch):
 
     # ... and the aux-routing globals MUST follow, so a compression call whose
     # model is dropped in _resolve_auto reads gpt-5.5, NOT the stale Claude name.
-    assert ac._RUNTIME_MAIN_PROVIDER == "openai-codex", ac._RUNTIME_MAIN_PROVIDER
-    assert ac._RUNTIME_MAIN_MODEL == "gpt-5.5", (
-        f"runtime global still stale: {ac._RUNTIME_MAIN_MODEL!r} "
+    assert ac._runtime_main_value("provider") == "openai-codex", ac._runtime_main_value("provider")
+    assert ac._runtime_main_value("model") == "gpt-5.5", (
+        f"runtime main still stale: {ac._runtime_main_value('model')!r} "
         "(this is the codex-400 bug)"
     )
     # The fallback model name is never a Claude name on the codex endpoint.
-    assert "claude" not in ac._RUNTIME_MAIN_MODEL.lower()
+    assert "claude" not in ac._runtime_main_value("model").lower()
 
 
 def test_restore_primary_resyncs_runtime_globals_back(monkeypatch):
@@ -179,5 +179,5 @@ def test_restore_primary_resyncs_runtime_globals_back(monkeypatch):
     assert restored is True
     assert a.model == "claude-opus-4-8" and a.provider == "claude-pool"
     # Globals must be back on the primary.
-    assert ac._RUNTIME_MAIN_PROVIDER == "claude-pool", ac._RUNTIME_MAIN_PROVIDER
-    assert ac._RUNTIME_MAIN_MODEL == "claude-opus-4-8", ac._RUNTIME_MAIN_MODEL
+    assert ac._runtime_main_value("provider") == "claude-pool", ac._runtime_main_value("provider")
+    assert ac._runtime_main_value("model") == "claude-opus-4-8", ac._runtime_main_value("model")

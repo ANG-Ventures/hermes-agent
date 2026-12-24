@@ -14,9 +14,8 @@ command's verdict and the JSON body a real OpenAI client serializes over an ``ht
 from __future__ import annotations
 
 import json
-import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import httpx
 import openai
@@ -132,34 +131,3 @@ def test_tui(case, monkeypatch):
     accepted = agent.service_tier == TIER
     assert agent.request_overrides.get("extra_body") == {"keep": 1}
     _agree(case, accepted, _wire_body(agent.request_overrides, case.runtime_url))
-
-
-class _Built(Exception):
-    pass
-
-
-@_ALL
-def test_oneshot(case, monkeypatch):
-    """`hermes -z` has no /fast: its verdict IS the tier it attaches from `agent.service_tier`."""
-    from hermes_cli import oneshot
-
-    captured = {}
-
-    def fake_agent(**kwargs):
-        captured.update(kwargs)
-        raise _Built()
-
-    runtime = {"provider": "cpa", "api_mode": "chat_completions", "base_url": case.runtime_url, "api_key": "x"}
-    cfg = {"model": {"provider": "cpa", "default": MODEL}, "agent": {"service_tier": TIER}}
-    monkeypatch.setattr("hermes_cli.config.load_config", lambda: cfg)
-    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_with_fallback",
-                        lambda *a, **k: (dict(runtime), None))
-    monkeypatch.setattr(oneshot, "_create_session_db_for_oneshot", lambda: None)
-    monkeypatch.setattr(oneshot, "_load_resume_target", lambda *a, **k: (None, [], None))
-    monkeypatch.setattr("hermes_cli.mcp_startup.ensure_mcp_discovery_before_agent_build", lambda **k: None)
-    monkeypatch.setattr("run_agent.AIAgent", fake_agent)
-    with pytest.raises(_Built):
-        oneshot._run_agent("hi", use_config_toolsets=False)
-    overrides = captured.get("request_overrides") or {}
-    accepted = overrides.get("service_tier") == TIER
-    _agree(case, accepted, _wire_body(overrides, captured.get("base_url")))

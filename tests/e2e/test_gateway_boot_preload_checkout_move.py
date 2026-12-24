@@ -53,6 +53,8 @@ gateway.run.main()
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="process-tree cleanup uses /proc"),
     pytest.mark.live_system_guard_bypass,
+    pytest.mark.slow_test(180, reason="a tree copy, two commits of it, a gateway boot and five turns: about 41 s on a "
+                          "32-thread pool host, past 60 s on both 4-vCPU canary runs of the 2026-12-23 sync"),
 ]
 
 

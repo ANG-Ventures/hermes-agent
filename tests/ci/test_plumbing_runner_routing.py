@@ -20,11 +20,9 @@ HOSTED_LINUX = re.compile(r"^ubuntu-(latest|\d\d\.\d\d)$")
 # literal hosted. On the private mirror GitHub refuses them (no hosted budget), which the
 # mirror reports as "not started", never as a green.
 NEEDS_ROOT_OR_DOCKER = {
-    ("docker-lint.yml", "hadolint"),          # hadolint-action is a container action
+    ("repo-guards.yml", "hadolint"),          # docker run hadolint
     ("rust-tests.yml", "bootstrap-installer"),  # sudo apt-get webkit2gtk
     ("js-tests.yml", "check"),                # sudo apt-get xvfb/gtk
-    ("js-tests.yml", "ui-tests"),             # sudo apt-get xvfb/gtk
-    ("e2e-desktop.yml", "e2e"),               # sudo apt-get gtk/nss/xvfb
 }
 _USES = re.compile(r"^\./\.github/workflows/([A-Za-z0-9._-]+\.ya?ml)$")
 
@@ -120,7 +118,6 @@ def test_only_the_big_jobs_read_the_big_runner_var():
         ("ci.yaml", "detect"),
         ("tests.yml", "generate"),
         ("ci.yaml", "all-checks-pass"),
-        ("ci.yaml", "ci-timings"),
         ("tests.yml", "save-durations"),
         # osv-scanner.yml's emit-status wrapper was retired with the per-PR OSV
         # run (upstream; the scan is weekly against main, no review_status job).

@@ -105,7 +105,8 @@ class _Rig:
 
     async def deliver(self, running):
         """The adapter's own post-delivery step after the turn's reply is sent."""
-        await self.adapter._fire_post_delivery_callback(self.adapter._source_session_key(self.a), running)
+        await self.adapter._fire_post_delivery_callback(
+            self.adapter._source_session_key(self.a), running._hermes_run_generation)
 
     def next_turn_overrides(self, key):
         tier = self.runner._resolve_session_service_tier(session_key=key)

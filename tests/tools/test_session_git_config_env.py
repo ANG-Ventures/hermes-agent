@@ -14,10 +14,10 @@ import json
 import pytest
 
 import tools.terminal_tool as tt
-from tools.environments.base_session_env import (
+from terminal_backends.environment_session_env import (
     SESSION_GIT_CONFIG_COVERAGE, SESSION_GIT_CONFIG_ENV_NAMES, SESSION_GIT_ENV_NAMES, _cwd_marker,
     _git_cfg_changed, _split_git_cfg, _split_git_env)
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 # What scripts/fleet-worker-shell.sh exports at a pool-host login (values shaped like the real ones).
 _LOGIN = {
@@ -77,9 +77,9 @@ def _tool(monkeypatch, env, command, task_id="t"):
 
 
 def _payload(task_id="t"):
-    from agent import shell_hooks
+    from agent.shell_hooks import wire
     kwargs = {"tool_name": "terminal", "args": {"command": "git push origin feat"}, "task_id": task_id}
-    return json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+    return json.loads(wire._serialize_payload("pre_tool_call", kwargs))
 
 
 def _changed(payload):
@@ -277,7 +277,7 @@ class TestEpilogueKeepsItsProperties:
     def test_nameref_scrub_only_where_bash_has_namerefs(self):
         """``unset -n`` is a usage error before bash 4.3 (macOS /bin/bash 3.2), and a usage error of a special
         builtin exits a POSIX-mode shell: it must sit behind the readonly BASH_VERSINFO check (Prism c1ab60bb04f8)."""
-        from tools.environments.base_session_env import _git_cfg_digest_script
+        from terminal_backends.environment_session_env import _git_cfg_digest_script
         script = _git_cfg_digest_script()
         guard = "if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 403 )); then \\unset -n "
         assert guard in script

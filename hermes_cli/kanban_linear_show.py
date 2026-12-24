@@ -107,15 +107,17 @@ def format_text(view: Dict[str, Any]) -> str:
         f"  schema:    {view['schema']}",
         f"  status:    {task['status']} (staged)",
         "  assignee:  (none: unassigned)" if task["assignee"] is None else f"  assignee:  {_quoted(task['assignee'])}",
-        f"  issue:     {stage['issue_id']}",
+        f"  issue:     {stage['issue_id'] or '(none in Linear)'}",
         f"  origin:    {stage['origin']}",
         f"  enrollment: {_safe(enr['enrollment_id'])} / {_safe(enr['workspace_id'])} / {_safe(enr['team_id'])}",
         f"  parents:   {_links(view['parent_links'])}",
         f"  children:  {_links(view['child_links'])}",
         "",
     ]
-    body = task["body"]
-    if body is None:
+    body, rec = task["body"], view.get("recovery", {})
+    if rec.get("stub"):
+        lines.append("Body: (withheld)")
+    elif body is None:
         lines.append("Body: (null: the issue has no description)")
     elif body == "":
         lines.append('Body: ""  (empty)')
@@ -123,8 +125,7 @@ def format_text(view: Dict[str, Any]) -> str:
         parts = body.split("\n")
         lines.append(f"Body ({len(parts)} line{'s' if len(parts) != 1 else ''}, escaped; '|' starts each line):")
         lines.extend(f"  |{_safe(part)}" for part in parts)
-    if "recovery" in view:
-        rec = view["recovery"]
+    if rec:
         lines += ["", "Recovery completeness: unknown", "  Body: " + rec["card_body"],
                   f"  Comments [{rec['comment_coverage']}]: {rec['comment_text']} "
                   f"({rec['unbound_comments']} unbound, not imported)"]
@@ -134,6 +135,13 @@ def format_text(view: Dict[str, Any]) -> str:
                      for c in view["comments"])
         removed = [{"id": link["id"], "kind": link["kind"] or "kind unavailable"} for link in rec["removed_links"]]
         lines.append("  Removed parents: " + _links(removed))
+        if "withheld_texts" in rec:
+            lines.append("  Withheld (refused by the send filter, not recovered): "
+                         + ", ".join(f"{t['field']} ({t['code']})" for t in rec["withheld_texts"]))
+        if rec.get("stub"):
+            lines.append("  Waiting behind this card, not recovered: comments "
+                         + (", ".join(map(str, rec["waiting_comments"])) or "(none)")
+                         + "; links from " + (", ".join(rec["waiting_parents"]) or "(none)"))
     lines += ["", "Unavailable (not held by a stage; not shown, not inferred):",
               "  " + ", ".join(view["unavailable"])]
     return "\n".join(lines)

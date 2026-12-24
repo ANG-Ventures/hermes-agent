@@ -10,9 +10,6 @@
 .github/workflows/js-tests.yml
 .github/workflows/override-lint.yml
 .github/workflows/docs-site-checks.yml
-.github/workflows/case-collision-check.yml
-.github/workflows/contributor-check.yml
-.github/workflows/history-check.yml
 .github/workflows/fleet-secret-scan.yml
 .github/workflows/fleet-sast.yml
 .github/workflows/cancel-superseded-pr-ci.yml

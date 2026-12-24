@@ -8,7 +8,6 @@ model / API quota / browser pool from being overwhelmed by a fan-out.
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 
 import pytest
@@ -23,33 +22,8 @@ def isolated_kanban_home_with_profiles(monkeypatch):
         with open(os.path.join(test_home, "profiles", prof, "config.yaml"), "w") as fh:
             fh.write("{}\n")  # identity marker: a bare dir is not a profile
     monkeypatch.setenv("HERMES_HOME", test_home)
-    # Purge so `from hermes_cli import kanban_db` re-resolves against the fresh
-    # HERMES_HOME. RESTORE afterwards: an unrestored purge hands every later
-    # importer a brand-new module object, so a subsequent test that captured a
-    # reference to (or monkeypatched) one of these silently operates on an
-    # orphaned copy — the bug class fixed in PR #538.
-    _saved_modules = {
-        name: mod
-        for name, mod in sys.modules.items()
-        if name.startswith("hermes_cli")
-        or name.startswith("hermes_state")
-        or name == "hermes_constants"
-    }
-    for mod in _saved_modules:
-        del sys.modules[mod]
     from hermes_cli import kanban_db
-    from hermes_cli import kanban_db_dispatch as kbd
-    # The purge above also discards the module object that tests/conftest.py's
-    # autouse memory-guard fixture patched, so this fresh import carries the
-    # REAL ``_system_memory_sample``. On a loaded CI runner (<15% MemAvailable
-    # => "elevated") the dispatcher then caps to ONE spawn per tick and
-    # ``count("alpha") == 2`` fails — heavy-ci nightly 2026-09-02 (assert 1 == 2).
-    # Re-apply the seam on the module we actually yield.
-    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {}, raising=False)
-    try:
-        yield kanban_db
-    finally:
-        sys.modules.update(_saved_modules)
+    yield kanban_db
 
 
 def _fake_spawn(*args, **kwargs):
@@ -94,7 +68,7 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     from hermes_cli import kanban_db_dispatch as kbd
     with kbc.connect_closing() as conn:
         kb.create_board(slug="default", name="Test")
-        ids = [kb.create_task(conn, title=f"a{i}", assignee="alpha") for i in range(3)]
+        [kb.create_task(conn, title=f"a{i}", assignee="alpha") for i in range(3)]
 
     # First tick: cap=1, only 1 alpha dispatched
     with kbc.connect_closing() as conn:

@@ -16,8 +16,8 @@ from __future__ import annotations
 import pytest
 
 from agent.route_identity import ROUTE_NOTE_OPENER
-from tests.gateway.test_hosted_room_discussion import (  # noqa: F401  (room_db is a fixture)
-    _append_user, _events, _next_task, _settle_next, room_db,
+from tests.gateway.test_hosted_room_discussion import (  # noqa: F401  (room_db and store are fixtures)
+    _append_user, _events, _next_task, _settle_next, room_db, store_fixture,
 )
 
 

@@ -63,16 +63,16 @@ def test_gpt61_sol_900k_resolves_to_900k_window():
     assert _verified_codex_ctx_for_slug("gpt-6.1-sol-900k") < 922_000
 
 
-def test_bare_gpt61_sol_keeps_advertised_272k():
+def test_bare_gpt61_sol_keeps_the_advertised_window():
     assert _verified_codex_ctx_for_slug("gpt-6.1-sol") is None
-    assert _codex_ctx("gpt-6.1-sol") == 272_000
+    assert _codex_ctx("gpt-6.1-sol") == 500_000
 
 
 @pytest.mark.parametrize("slug", ["gpt-6.1-sol-pro", "gpt-6.1-sol-fast", "gpt-6.1", "gpt-6.1-luna"])
 def test_no_prefix_leak(slug):
     assert is_codex_900k_base(slug) is False
     assert is_codex_context_variant(f"{slug}-900k") is False
-    assert strip_codex_context_variant_suffix(f"{slug}-900k") == f"{slug}-900k"
+    assert strip_codex_context_variant_suffix(f"{slug}-900k") == slug  # syntactic strip
 
 
 def test_picker_surfaces_gpt61_sol_900k():

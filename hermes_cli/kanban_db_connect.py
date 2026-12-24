@@ -24,6 +24,7 @@ import time
 import socket
 from dataclasses import dataclass
 from dataclasses import field
+from agent.deadline import poll_until
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,9 @@ from typing import Optional
 # Connection helpers
 # ---------------------------------------------------------------------------
 _INITIALIZED_PATHS: set[str] = set()
+# resolved path -> (st_dev, st_ino, PRAGMA schema_version) of the file the init pass ran on. A
+# backup restored at the same path is a different file (or schema) and must be migrated again.
+_INITIALIZED_FILES: dict[str, tuple[int, int, int]] = {}
 _INIT_LOCK = threading.RLock()
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _INIT_DEADLINE = ContextVar("kanban_init_deadline", default=None)
@@ -144,7 +148,7 @@ def _try_lock_nb(handle) -> bool:
         import msvcrt
 
         handle.seek(0)
-        getattr(msvcrt, "locking")(handle.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     else:
         import fcntl
 
@@ -161,7 +165,7 @@ def _unlock(handle) -> None:
         import msvcrt
 
         handle.seek(0)
-        getattr(msvcrt, "locking")(handle.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         import fcntl
 
@@ -202,19 +206,21 @@ def _cross_process_init_lock(path: Path):
     handle = lock_path.open("a+b")
     acquired = False
     try:
-        deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
         holder = None
-        while True:
+
+        def _try_lock() -> bool:
+            nonlocal holder
             try:
-                acquired = _try_lock_nb(handle)
+                if _try_lock_nb(handle):
+                    return True
             except OSError:
-                acquired = False
-            if acquired or time.monotonic() >= deadline:
-                break
+                pass
             if holder is None:
                 holder = _read_init_holder(handle)
                 _kb._log.warning("kanban init waiting on %s holder=%s", lock_path, holder)
-            time.sleep(_INIT_LOCK_POLL_SECONDS)
+            return False
+
+        acquired = poll_until(_try_lock, _INIT_LOCK_TIMEOUT_SECONDS, _INIT_LOCK_POLL_SECONDS)
         if acquired:
             _stamp_init_holder(handle)
         if not acquired:
@@ -1105,6 +1111,24 @@ def _schema_is_present(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
+def _file_identity(path: Path, conn: sqlite3.Connection) -> Optional[tuple[int, int, int]]:
+    """Which file, at which schema, ``conn`` has open. ``None`` when unreadable."""
+    try:
+        st = path.stat()
+        (schema_version,) = conn.execute("PRAGMA schema_version").fetchone()
+    except (OSError, sqlite3.DatabaseError):
+        return None
+    return st.st_dev, st.st_ino, schema_version
+
+
+def _is_initialized_file(path: Path, resolved: str, conn: sqlite3.Connection) -> bool:
+    """Whether ``conn`` sees the same file, at the same schema, this process initialized.
+    A swapped file (backup restore, external re-create) gets a new inode; one rewritten in
+    place or migrated by another process gets a new schema cookie."""
+    identity = _INITIALIZED_FILES.get(resolved)
+    return identity is not None and identity == _file_identity(path, conn) and _schema_is_present(conn)
+
+
 def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
     """Open ``path`` with the kanban PRAGMA set, then run ``under_lock(conn)``.
     WAL activation and ``under_lock`` share the ``_INIT_LOCK`` critical section:
@@ -1118,8 +1142,8 @@ def _open_configured(path: Path, under_lock) -> tuple[sqlite3.Connection, Any]:
         conn.text_factory = _kb._lossy_text
         with _INIT_LOCK:
             # WAL doesn't work on network filesystems; the helper falls back to
-            # DELETE with one ERROR log (see hermes_state_wal._WAL_INCOMPAT_MARKERS).
-            from hermes_state_wal import apply_wal_with_fallback
+            # DELETE with one ERROR log (see sqlite_support._WAL_INCOMPAT_MARKERS).
+            from sqlite_support import apply_wal_with_fallback
             apply_wal_with_fallback(conn, db_label=f"kanban.db ({path.name})")
             # FULL (not NORMAL): fsync before each checkpoint to narrow the
             # crash window that can leave a b-tree page header torn.
@@ -1239,6 +1263,54 @@ def read_scope(enabled=True):
         _READ_ONLY.reset(token)
 
 
+def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
+    """Refuse to create a fresh DB for a board that is not live.
+
+    ``board=None`` (or ``default``) is unaffected — except that a None board
+    can still *resolve* through the context board (``--board`` scope,
+    ``scoped_current_board``) or a ``HERMES_KANBAN_DB`` pin to a named board dir;
+    an ``archived`` tombstone in that dir gets the same refusal. For any other
+    slug whose DB file does not exist yet, opening it would mkdir the board
+    directory and leave an empty DB-only stub — exactly how archived boards
+    (moved to ``_archived/`` with an ``archived`` tombstone ``board.json``) and
+    hard-deleted boards (no directory left at all) used to reappear as empty
+    active boards via stale dashboard/gateway read paths (#43243). Creation
+    is the job of :func:`kanban_db.create_board` (which writes the metadata
+    first); read paths get an actionable error instead of a resurrected board.
+    """
+    if path.exists():
+        return  # existing DB: a plain open, never a resurrection
+    if board is None or _kb._kanban_path_override("HERMES_KANBAN_DB"):
+        # The path was named by the pin (it outranks ``board``) or by the
+        # context board, not by this slug: refuse only an ``archived``
+        # tombstone beside it (a fresh home has no board.json next to its
+        # kanban.db, so creation still self-heals).
+        tombstone = path.parent / "board.json"
+        if tombstone.exists():
+            import json
+            try:
+                raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return
+            if isinstance(raw, dict) and raw.get("archived"):
+                raise ValueError(
+                    f"kanban board {path.parent.name!r} is archived; "
+                    "refusing to recreate its database"
+                )
+        return
+    try:
+        slug = _kb._normalize_board_slug(board)
+    except ValueError:
+        return  # malformed slug: let the later open surface the error
+    if not slug or slug == _kb.DEFAULT_BOARD:
+        return
+    meta = _kb.read_board_metadata(slug)
+    if meta.get("archived"):
+        raise ValueError(f"kanban board {slug!r} is archived; refusing to recreate its database")
+    if not _kb.board_metadata_path(slug).exists():
+        raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
+
+
 def _connect_readonly(path):
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -1306,6 +1378,7 @@ def connect(
         # Reads must not enter schema/backfill write transactions. Never create a
         # missing board or migrate on a descendant's behalf; the owner initializes it.
         return _kb._connect_delegated_child(path)
+    _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, skip the
@@ -1315,26 +1388,26 @@ def connect(
     # nothing for it to protect (no schema/migration writes).
     resolved = str(path.resolve())
     if resolved in _INITIALIZED_PATHS:
-        conn, schema_present = _open_configured(path, _schema_is_present)
-        if schema_present:
+        conn, same_file = _open_configured(path, lambda c: _is_initialized_file(path, resolved, c))
+        if same_file:
             try:
                 _kb._install_status_audit_marker(conn)
             except Exception:
                 conn.close()
                 raise
             return conn
-        # Cache says "initialized", file says otherwise: it was deleted or
-        # replaced under a live process and the open silently recreated an empty
-        # DB. Left alone, every query fails with "no such table: tasks" for the
-        # rest of the process's life. Drop the stale entry and re-init.
+        # Cache says "initialized", but the file is not the one this process initialized: it was
+        # deleted, replaced (a backup restore) or migrated externally. Left alone, queries fail with
+        # "no such table: tasks" (empty re-create) or "no such table: task_runs" (an older board)
+        # for the rest of the process's life. Drop the stale entry and re-init.
         conn.close()
         with _INIT_LOCK:
             # Drop the stale cache entry and fall through to the full init path, which re-runs the header
             # and integrity probes and the schema script under the cross-process lock. See #83445.
             _INITIALIZED_PATHS.discard(resolved)
         _kb._log.warning(
-            "kanban DB %s lost its schema after this process initialized it "
-            "(deleted or replaced externally); re-initializing.",
+            "kanban DB %s changed after this process initialized it "
+            "(deleted, replaced or migrated externally); re-initializing.",
             path,
         )
 
@@ -1342,7 +1415,7 @@ def connect(
         # Read-only file/sidecar preflight first, so a stray read-only kanban.db
         # fails actionably instead of "attempt to write a readonly database".
         # See #12508.
-        from hermes_state import preflight_db_writability
+        from sqlite_support import preflight_db_writability
         preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
         # Cheap byte-level header check before any sqlite connection, then the
         # full integrity probe (cached per path via _INITIALIZED_PATHS).
@@ -1380,6 +1453,11 @@ def connect(
                 from hermes_cli.kanban_lifecycle_guards import install
                 install(conn)
                 _record_initialization(conn)
+            # After the last DDL, also when another process already migrated the
+            # board: the identity carries the schema cookie.
+            identity = _file_identity(path, conn)
+            if identity is not None:
+                _INITIALIZED_FILES[resolved] = identity
             _INITIALIZED_PATHS.add(resolved)
             _kb._install_status_audit_marker(conn)
 
@@ -1436,6 +1514,7 @@ def init_db(
         return path
     _kb._assert_live_board_write_allowed(path)  # before the mkdir, not after
     _kb._refuse_noncanonical_board_path(path)
+    _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
     with _INIT_LOCK:
@@ -1768,6 +1847,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     for name, table, column, ddl in _TICK_INDEXES:
         if column in _column_names(conn, table):
             conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}{ddl}")
+    # Diagnostics read a card's history without its heartbeat log.
+    if "kind" in _column_names(conn, "task_events"):
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_non_heartbeat "
+                     "ON task_events(task_id, id) WHERE kind != 'heartbeat'")
 
 
 _TICK_INDEXES = (
@@ -2157,6 +2240,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     (``complete_task`` & co.) must never run under an open outer transaction,
     since those side effects would fire while the outer txn can still roll back.
     """
+    from hermes_cli.kanban_linear_checkpoint import name_refusal
+
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
     if getattr(conn, "in_transaction", False):
         if not allow_nested:
@@ -2171,11 +2256,12 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         mark = _post_commit_mark(conn)
         try:
             yield conn
-        except Exception:
+        except Exception as exc:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute(f"ROLLBACK TO {savepoint}")
                 conn.execute(f"RELEASE {savepoint}")
             _post_commit_truncate(conn, mark)
+            name_refusal(conn, exc)
             raise
         else:
             conn.execute(f"RELEASE {savepoint}")
@@ -2189,12 +2275,13 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         yield conn
         if guarded_before is not None:
             _kb._record_pending_foreign_action(conn, guarded_before)
-    except Exception:
+    except Exception as exc:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("ROLLBACK")
         _post_commit_drop(conn)
+        name_refusal(conn, exc)
         raise
     else:
         try:
@@ -2217,4 +2304,4 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
-from hermes_cli import kanban_db as _kb  # noqa: E402
+from hermes_cli import kanban_db as _kb

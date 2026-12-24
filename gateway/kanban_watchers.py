@@ -16,6 +16,7 @@ refusal paging) as the loop bodies ``GatewayRunner`` runs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import math
 import os
@@ -37,10 +38,16 @@ from gateway.kanban_watchers_common import (
     _wake_downgrade_reason,
     logger,
 )
-from gateway.kanban_watchers_dispatcher import _default_profile_secret_scope
+from gateway.kanban_watchers_dispatcher import (
+    _default_profile_secret_scope,
+    _DispatcherSettings,
+    _KanbanDispatcher,
+)
 from gateway.kanban_watchers_notifier import (
+    diagnostic_event,
     _adapter_for_subscription,
     _safe_review_reason,
+    _refused_subscriber,
     _served_profile_scope,
     _wake_scope_id,
 )
@@ -252,19 +259,29 @@ class _SessionOriginReader:
 
         self._lock = threading.Lock()
         self._dbs: dict[str, Any] = {}
+        # The file each handle was opened on: the handle itself no longer carries its identity.
+        self._identities: dict[str, Any] = {}
         # Prism c1643c48add2: set by close(). A ``_collect`` worker that is still running when the
         # watcher's ``finally`` closes the reader must not park a fresh registry reference here
         # where nothing would release it; after close, get_session() takes and returns one per call.
         self._closed = False
 
+    @staticmethod
+    def _file_identity(key: str) -> Optional[tuple]:
+        """``(st_dev, st_ino)`` of the file at *key*; None when it is missing or the filesystem has no inodes."""
+        try:
+            st = os.stat(key)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino) if st.st_ino else None
+
     def _handle(self, key: str):
         """``(db, owned)``: the cached handle (``owned`` False), or, after ``close()``, a fresh
         reference the caller must release (``owned`` True)."""
-        from hermes_state_common import stat_db_file_identity
-
+        identity = self._file_identity(key)
         with self._lock:
-            db = self._dbs.get(key)
-        if db is not None and getattr(db, "_db_file_identity", None) == stat_db_file_identity(Path(key)):
+            db, opened_on = self._dbs.get(key), self._identities.get(key)
+        if db is not None and opened_on == identity:
             return db, False
         if db is not None:
             self._drop(key, db)
@@ -273,6 +290,8 @@ class _SessionOriginReader:
         db = acquire(Path(key))
         with self._lock:
             other = None if self._closed else self._dbs.setdefault(key, db)
+            if other is db:
+                self._identities[key] = identity
         if other is None:  # closed: the caller owns this reference and releases it itself
             return db, True
         if other is not db:
@@ -734,6 +753,10 @@ def _release_refusal_pages(board: str, event_ids) -> None:
         kb.release_workspace_refusal_pages(conn, event_ids)
 
 
+# Sender name of the dispatcher's own pages in notify.py's send ledger.
+_DISPATCHER_PRODUCER = "kanban-dispatcher"
+
+
 def _alert_notify_script() -> Optional[Path]:
     """notify.py under the RUNNING Hermes root (same resolver as the kanban
     CLI's alerts), never a hardcoded ``~/.hermes``: a redirected/sandboxed
@@ -767,6 +790,7 @@ def _send_workspace_refusal_alert(board: str, summary: str) -> bool:
                 "--channel", "discord", "--profile", "default", "--sev", "error",
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -815,6 +839,7 @@ def _send_proc_slot_alert(gate) -> bool:
                 "--channel", "discord", "--profile", "default", "--sev", "error",
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -966,17 +991,6 @@ class _GuardStuckNotifier:
             # later streak reset on the same PR still finds it (Prism #1530 r2).
             # observe() persists it (the ledger differs from its snapshot).
             last = self._sent[key] = legacy_at
-        return last
-        legacy = key.split("|pr=", 1)[0] + f"|{item['guarded_since']}"
-        # Consume it: the legacy key names no PR, so it may silence only the
-        # first PR observed for this streak; a PR the card acquires later in
-        # the SAME streak (same guarded_since) still pages (Prism #1530).
-        last = self._sent.pop(legacy, None)
-        if last is not None:
-            # Migrate: the canonical per-PR key now carries the page time, so a
-            # later streak reset on the same PR still finds it (Prism #1530 r2).
-            # observe() persists it (the ledger differs from its snapshot).
-            self._sent[key] = last
         return last
 
     def _load(self) -> dict[str, float]:
@@ -1211,6 +1225,7 @@ def _send_guard_stuck_alert(board: str, item: dict) -> bool:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", "default", "--sev", "error"],
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
         )
@@ -1477,14 +1492,15 @@ _NEEDS_INPUT_PRODUCER = "kanban-needs-ruling"
 
 
 def _notify_send(script: Path, message: str, extra: list, *, profile: str = "default",
-                 producer: Optional[str] = None) -> bool:
+                 producer: str = "gateway") -> bool:
+    """``producer`` is the sender name notify.py books; the default covers callers outside the kanban watchers."""
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", profile, *extra],
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
-            env=dict(os.environ, NOTIFY_PRODUCER=producer) if producer else None,
+            env=dict(os.environ, NOTIFY_PRODUCER=producer),
         )
     except Exception:
         logger.exception("kanban dispatcher: needs-input page failed")
@@ -1727,8 +1743,8 @@ class GatewayKanbanWatchersMixin:
             return set()
         found: set[_WakeRoutingIdentity] = set()
         try:
+            store._ensure_loaded()  # noqa: SLF001 -- a first load is storage I/O: never under the lock
             with store._lock:  # noqa: SLF001 -- documented private access
-                store._ensure_loaded_locked()  # noqa: SLF001
                 entries = dict(store._entries)  # noqa: SLF001
         except Exception as exc:
             logger.debug(
@@ -2017,8 +2033,10 @@ class GatewayKanbanWatchersMixin:
             source, identity = self._build_wake_source(
                 plat, adapter, sub, profile=profile or None,
             )
+            from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
             text, wake_metadata = obligation_wake(text)
+            wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its
             # text's own bracket tag), optional ``wake_kind`` from the vocabulary (default
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
@@ -2734,6 +2752,33 @@ class GatewayKanbanWatchersMixin:
                             board_slug,
                         )
                         continue
+                    # Per-subscription failure-counter key. Hoisted out of the
+                    # event loop: the wake self-post path (in the loop's
+                    # ``else`` clause) needs it even when every event in the
+                    # claim was skipped before reaching the send site.
+                    sub_key = (
+                        sub["task_id"], sub["platform"],
+                        sub["chat_id"], sub.get("thread_id") or "",
+                    )
+                    _refused = await asyncio.to_thread(
+                        _refused_subscriber, self, plat, sub, sub_profile or None)
+                    if _refused:
+                        # Never ping or wake an unserved profile (#154610): parked keeps its
+                        # subscription, deleted drops it after MAX_SEND_FAILURES refusals.
+                        if _refused == "deleted":
+                            sub_fail_counts[sub_key] = sub_fail_counts.get(sub_key, 0) + 1
+                        if _refused == "deleted" and sub_fail_counts[sub_key] >= MAX_SEND_FAILURES:
+                            logger.warning(
+                                "kanban notifier: dropping subscription %s on %s: profile %r is deleted",
+                                sub["task_id"], platform_str, sub_profile,
+                            )
+                            await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
+                            sub_fail_counts.pop(sub_key, None)
+                        else:
+                            await _to_thread_process_service(
+                                self._kanban_rewind, sub, d["cursor"], d.get("old_cursor", 0), board_slug,
+                            )
+                        continue
                     if (
                         lifecycle_channel is not None
                         and _route_mode == _hr.ROUTE_HOME
@@ -2757,14 +2802,6 @@ class GatewayKanbanWatchersMixin:
                         continue
                     title = (task.title if task else sub["task_id"])[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
-                    # Per-subscription failure-counter key. Hoisted out of the
-                    # event loop: the wake self-post path (in the loop's
-                    # ``else`` clause) needs it even when every event in the
-                    # claim was skipped before reaching the send site.
-                    sub_key = (
-                        sub["task_id"], sub["platform"],
-                        sub["chat_id"], sub.get("thread_id") or "",
-                    )
                     mode = sub.get("delivery_mode") or "notify"
                     # Contention gate (t_74bf5296): under measured host load
                     # or a capped waker lane, THIS event's wake is sent as a
@@ -3755,6 +3792,11 @@ class GatewayKanbanWatchersMixin:
                                     max((ev.created_at for ev in d["events"]), default=None),
                                     _synth,
                                 )]},
+                                # The receipt an idle classic CLI needs to open the turn (LOCAL only).
+                                display_text=_synth.partition("\n")[0],
+                                notification_category="diagnostic" if plat == _Platform.LOCAL and all(
+                                    diagnostic_event(ev) for ev in d["events"] if ev.kind in _wake_kinds
+                                ) else "result",
                             )
                             _mark_red_carried()
                             logger.info(
@@ -3899,22 +3941,28 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_sub_op(self, board: Optional[str], op: str, sub: dict, **extra: Any) -> None:
         """Sync helper (runs in to_thread): call ``kanban_db_notify.<op>`` for one subscription on its board."""
+        from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
         from hermes_cli import kanban_db_notify as _kbn
         from hermes_cli.kanban_db_ioerr import note_board_ioerr
-        conn = None
-        try:
-            conn = _kbc.connect(board=board)
-            getattr(_kbn, op)(
-                conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-                thread_id=sub.get("thread_id") or "", **extra,
-            )
-        except Exception as exc:
-            note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
-            raise
-        finally:
-            if conn is not None:
-                conn.close()
+        # Cursor writes are machine flow: the sub's board slug must resolve
+        # through the env pin on a dispatcher-pinned box (same as the notifier
+        # tick), or advance/rewind land on a per-slug DB the notifier never
+        # reads and cursors silently reset.
+        with _kb.pin_first_board_resolution():
+            conn = None
+            try:
+                conn = _kbc.connect(board=board)
+                getattr(_kbn, op)(
+                    conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "", **extra,
+                )
+            except Exception as exc:
+                note_board_ioerr(exc, where=f"notifier:{op}", board=board, conn=conn)
+                raise
+            finally:
+                if conn is not None:
+                    conn.close()
 
     def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None) -> None:
         self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor)
@@ -3978,24 +4026,27 @@ class GatewayKanbanWatchersMixin:
             return
 
         from urllib.parse import quote as _quote
+        from gateway.platforms.docker_media_paths import stage_docker_media
 
-        # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
-        image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
-        other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
-        if image_paths:
-            try:
-                batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
-            except Exception as exc:
-                logger.warning("kanban notifier: image batch upload failed: %s", exc)
-        for path in other_paths:
-            try:
-                if Path(path).suffix.lower() in _VIDEO_EXTS:
-                    await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
-                else:
-                    await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
-            except Exception as exc:
-                logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
+        async with contextlib.AsyncExitStack() as cleanup:
+            _, candidates = await stage_docker_media([], candidates, cleanup)
+            # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
+            image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
+            other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
+            if image_paths:
+                try:
+                    batch = [(f"file://{_quote(p)}", "") for p in image_paths]
+                    await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("kanban notifier: image batch upload failed: %s", exc)
+            for path in other_paths:
+                try:
+                    if Path(path).suffix.lower() in _VIDEO_EXTS:
+                        await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
+                    else:
+                        await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Own leadership until the watcher and any in-flight service work exit."""
@@ -4049,6 +4100,9 @@ class GatewayKanbanWatchersMixin:
         A missing lock backend never authorizes unprotected dispatch.
         No separate `hermes kanban daemon` process needed. When false, the
         loop exits immediately and an external daemon is expected.
+
+        Config is read once at boot (restart to apply), except the auto-decompose
+        toggle and the concurrency caps, which are re-read every tick.
 
         Each tick calls :func:`kanban_db.dispatch_once` inside
         ``asyncio.to_thread`` so the SQLite WAL lock never blocks the
@@ -4329,6 +4383,15 @@ class GatewayKanbanWatchersMixin:
                         max_in_progress_per_profile,
                     )
 
+        # The boot-resolved caps in upstream's holder: ``refresh_caps`` re-reads the three
+        # concurrency caps before every tick, the rest stays as read here.
+        _caps = _KanbanDispatcher(_kb, _DispatcherSettings(
+            interval=interval, max_spawn=max_spawn, max_in_progress=max_in_progress,
+            failure_limit=failure_limit, stale_timeout_seconds=stale_timeout_seconds,
+            reconcile_orphans=reconcile_orphans, default_assignee=default_assignee,
+            max_in_progress_per_profile=max_in_progress_per_profile,
+        ))
+
         # kanban.dispatch_load_gate: the spawn gate, admission.admit_class("kanban") over this
         # host's own sample (t_b20850d2: no load1 / CPU keys); never reclaims.
         try:
@@ -4505,12 +4568,12 @@ class GatewayKanbanWatchersMixin:
                 return _kbd.dispatch_once(
                     conn,
                     board=slug,
-                    max_spawn=max_spawn,
-                    max_in_progress=max_in_progress,
+                    max_spawn=_caps.settings.max_spawn,
+                    max_in_progress=_caps.settings.max_in_progress,
                     failure_limit=failure_limit,
                     stale_timeout_seconds=stale_timeout_seconds,
                     default_assignee=default_assignee,
-                    max_in_progress_per_profile=max_in_progress_per_profile,
+                    max_in_progress_per_profile=_caps.settings.max_in_progress_per_profile,
                     spawn_paused=spawn_paused,
                     spawn_limit=spawn_limit,
                     reconcile_orphans=reconcile_orphans,
@@ -4946,6 +5009,10 @@ class GatewayKanbanWatchersMixin:
                     # flipping kanban.auto_decompose=false to STOP runaway fan-out
                     # takes effect on the next tick, not on gateway restart (#49638).
                     _ad_enabled, _ad_per_tick = _read_auto_decompose_settings()
+                    # Same agreement for the concurrency caps: an edit to
+                    # kanban.max_in_progress must apply without a restart, which
+                    # is what strands in-flight workers.
+                    await service(_caps.refresh_caps, _load_config)
                     if _ad_enabled:
                         await service(_auto_decompose_tick, _ad_per_tick)
                     results = await service(_tick_once_scoped)

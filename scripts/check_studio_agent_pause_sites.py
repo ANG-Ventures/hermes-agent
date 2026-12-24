@@ -55,14 +55,14 @@ class Exempt(NamedTuple):
 _CHILD = (("tools/delegate_pool_placement.py", "_pause_applies"),)
 _UNIT = (("tools/async_delegation_kanban.py", "ineligible_reason"), ("hermes_cli/kanban_pause_hold.py",
                                                                      "local_destination_wait"))
-_DETACHED = (("tools/delegate_tool.py", "_studio_paused"),)
+_DETACHED = (("agent/subagents/spawn.py", "_studio_paused"),)
 _CHAT = "a conversation turn somebody is waiting for"
 _TYPED = "a command somebody typed; a detached job that runs it is held by hermes-home detached-run.py"
 _NO_AGENT = "starts no agent"
 
 SITES: Dict[Key, Union[Gated, Exempt]] = {
     # delegate_task children, direct and second-level; boomerang forks and boomerang wakes are delegate_task calls
-    ("agent", "tools/delegate_tool.py", "_build_child_agent"): Gated(_CHILD),
+    ("agent", "agent/subagents/spawn.py", "_build_child_agent"): Gated(_CHILD),
     ("agent", "tools/delegation_unit_worker.py", "build_parent"): Gated(_UNIT),
     ("agent", "tools/delegate_detached.py", "build_parent_and_runner"): Gated(_DETACHED),
     ("proc", "tools/delegate_detached.py", "spawn_child"): Gated(_DETACHED),
@@ -81,26 +81,27 @@ SITES: Dict[Key, Union[Gated, Exempt]] = {
     ("proc", "cron/scheduler.py", "_launch_external_cron_worker"): Gated((
         ("cron/scheduler_tick.py", "_tick_admitted"),)),
     # conversations
-    ("agent", "acp_adapter/session.py", "_make_agent"): Exempt(_CHAT),
     ("agent", "gateway/platforms/api_server.py", "_create_agent"): Exempt(_CHAT),
-    ("agent", "gateway/run_turn.py", "_build_hyg_agent"): Exempt(_CHAT),
-    ("agent", "gateway/run_turn.py", "run_sync"): Exempt(_CHAT),
-    ("agent", "gateway/run_turn_runner.py", "_build_fresh_agent"): Exempt(_CHAT),
+    ("agent", "gateway/run_turn_hygiene.py", "_build_hyg_agent"): Exempt(_CHAT),
+    ("agent", "gateway/run_background.py", "run_sync"): Exempt(_CHAT),
+    ("agent", "gateway/session_execution.py", "_build_fresh_agent"): Exempt(_CHAT),
+    ("agent", "gateway/session_tui_side.py", "_side_agent"): Exempt(_CHAT),
     ("agent", "gateway/slash_commands_session.py", "_build_tmp_agent"): Exempt(_CHAT),
-    ("agent", "plugins/platforms/feishu/feishu_comment.py", "_run_comment_agent"): Exempt(_CHAT),
-    ("proc", "plugins/platforms/a2a/adapter.py", "_forward_to_profile"): Exempt(_CHAT),
     ("agent", "tui_gateway/methods_prompt.py", "body"): Exempt(_CHAT, 2),
-    ("agent", "tui_gateway/server.py", "_make_agent"): Exempt(_CHAT),
+    ("agent", "tui_gateway/agent_factory.py", "_make_agent"): Exempt(_CHAT),
     ("proc", "agent/transports/codex_app_server.py", "__init__"): Exempt("the model transport of an agent that runs"),
     # commands
     ("agent", "batch_runner.py", "_process_single_prompt"): Exempt(_TYPED),
     ("agent", "hermes_cli/cli_agent_setup_mixin.py", "_init_agent"): Exempt(_TYPED),
     ("agent", "hermes_cli/cli_commands_mixin.py", "produce"): Exempt(_TYPED),
-    ("agent", "hermes_cli/oneshot.py", "_run_agent"): Exempt(_TYPED),
     ("agent", "run_agent.py", "main"): Exempt(_TYPED),
     # no model loop
+    ("agent", "gateway/run_auto_resume.py", "_stand_in_parent"): Exempt(
+        "a route-only parent that never runs a turn; its child is a delegate_task child"),
     ("agent", "gateway/kanban_boomerang_wake.py", "_db_parent"): Exempt(
         "a route-only parent that never runs a turn; its child is a delegate_task child"),
+    ("agent", "gateway/session_cold_review.py", "cold_review_parent"): Exempt(
+        "a parent that never runs a turn; its reviewer is a delegate_task child or a gated background review"),
     ("agent", "hermes_cli/prompt_size.py", "_build_inspection_agent"): Exempt(_NO_AGENT),
     ("proc", "agent/anthropic_credentials.py", "run_oauth_setup_token"): Exempt(_NO_AGENT),
     ("proc", "agent/transports/codex_app_server.py", "check_codex_binary"): Exempt(_NO_AGENT),

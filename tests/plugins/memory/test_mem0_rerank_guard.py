@@ -573,7 +573,7 @@ def test_default_page_uses_required_discord_alert_destination(monkeypatch):
     )
     monkeypatch.setitem(
         sys.modules,
-        "tools.send_message_tool",
+        "gateway.outbound.send",
         SimpleNamespace(
             send_message_tool=lambda args: calls.append(args) or json.dumps({"success": True})
         ),
@@ -602,7 +602,7 @@ def test_default_page_requires_positive_delivery_ack(monkeypatch, response):
     )
     monkeypatch.setitem(
         sys.modules,
-        "tools.send_message_tool",
+        "gateway.outbound.send",
         SimpleNamespace(send_message_tool=lambda args: response),
     )
 

@@ -17,6 +17,9 @@ def test_shell_runner_executes_tests_and_propagates_failure(tmp_path):
         "def test_canary():\n"
         f"    Path({str(marker)!r}).write_text('executed')\n"
         "    assert os.environ['PATHEXT'] == '.COM;.EXE;.BAT;.CMD'\n"
+        "    assert os.environ['ProgramFiles(x86)'] == 'Program Files (x86)'\n"
+        "    assert os.environ['COMSPEC'] == 'cmd.exe'\n"
+        "    assert os.environ['SYSTEMDRIVE'] == 'C:'\n"
         "    assert False, 'runner failure propagation canary'\n",
         encoding="utf-8",
     )
@@ -25,7 +28,10 @@ def test_shell_runner_executes_tests_and_propagates_failure(tmp_path):
         ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
         cwd=tmp_path, capture_output=True, text=True, timeout=180,
         env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
-             "PATHEXT": ".COM;.EXE;.BAT;.CMD"},
+             # Git for Windows' bash uppercases these names; vswhere discovery and cmd.exe need them.
+             "PATHEXT": ".COM;.EXE;.BAT;.CMD", "PROGRAMFILES(X86)": "Program Files (x86)",
+             "COMSPEC": "cmd.exe", "SYSTEMDRIVE": "C:"},
+             check=False,
     )
     assert marker.read_text(encoding="utf-8") == "executed", result.stdout + result.stderr
     assert result.returncode != 0, result.stdout + result.stderr
@@ -55,6 +61,31 @@ def test_shell_runner_keeps_the_uv_link_mode_setup_pm_chose(tmp_path):
 
 
 @pytest.mark.platforms("posix")
+def test_shell_runner_forwards_the_upgrade_suite_ref_knobs(tmp_path):
+    """tests/e2e/core/upgrade reads its start, install and object-store refs inside the runner's
+    `env -i`; a dropped one silently runs the default refs instead (#150040)."""
+    knobs = {"HERMES_E2E_UPGRADE_BASE": "v0.23.0", "HERMES_E2E_N1_REF": "v0.22.7",
+             "HERMES_E2E_INSTALL_REF": "0123abcd", "HERMES_E2E_GIT_OBJECTS": str(tmp_path / "objects"),
+             "HERMES_E2E_KEEP_ROOT": "1"}
+    case = tmp_path / "test_upgrade_knobs_canary.py"
+    case.write_text(
+        "import os\n"
+        "def test_canary():\n"
+        f"    expected = {knobs!r}\n"
+        "    assert {k: os.environ.get(k) for k in expected} == expected\n",
+        encoding="utf-8",
+    )
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=180,
+        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0", **knobs},
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.platforms("posix")
 def test_precompiled_bytecode_survives_the_first_cli_launch(tmp_path):
     # A CLI launch deletes every __pycache__ when the checkout changed since the last launch. On a
     # fresh CI checkout that threw away the runner's precompiled bytecode, and every process the e2e
@@ -63,8 +94,9 @@ def test_precompiled_bytecode_survives_the_first_cli_launch(tmp_path):
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
     (repo / "hermes_cli").mkdir()
-    for name in ("scripts/run_tests.sh", "scripts/_activation.sh", "scripts/persist_git_alternates.sh",
-                 "hermes_cli/main_web_build.py", "hermes_cli/checkout_bytecode.py"):
+    (repo / "scripts/run_tests").mkdir()
+    for name in ("scripts/run_tests.sh", "scripts/_activation.sh", "scripts/persist_git_alternates.sh", "scripts/run_tests/precompile.py",
+                 "hermes_cli/main_web_build.py", "hermes_cli/checkout_bytecode.py", "hermes_cli/_early_recovery.py", "hermes_cli/_subprocess_compat.py"):
         shutil.copy(root / name, repo / name)
     (repo / "hermes_cli/__init__.py").write_text("", encoding="utf-8")
     # Importing the real main restores an interrupted update's files, so the runner must not import it.

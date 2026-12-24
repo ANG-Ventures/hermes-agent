@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +103,9 @@ class _QueuedFuture:
 
     def add_done_callback(self, fn):
         self._callbacks.append(fn)
+
+    def cancelled(self):
+        return False
 
     def wrap(self, fn):
         def run():

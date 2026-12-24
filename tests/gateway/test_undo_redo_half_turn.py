@@ -20,7 +20,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = SessionDB(db_path=tmp_path / "state.db")
     session_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    session_store._db = db
+    session_store.test_db = db  # the same state.db the store opens; rows are seeded and read through it
     hermes_undo._session_db = db
     hermes_undo.clear_state()
     yield session_store
@@ -55,27 +55,27 @@ def _runner(store):
 def test_cold_restart_redo_branches_touch_zero_rows(store):
     src = _source("restart")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
-    before = store._db.get_messages(entry.session_id, include_inactive=True)
+    _seed(store.test_db, entry.session_id)
+    before = store.test_db.get_messages(entry.session_id, include_inactive=True)
 
     store.rewind_session(entry.session_id, 1)
-    after_undo = store._db.get_messages(entry.session_id, include_inactive=True)
+    after_undo = store.test_db.get_messages(entry.session_id, include_inactive=True)
     hermes_undo.clear_state(entry.session_id)
     cold = store.restore_session(entry.session_id, 1)
 
     assert cold["reactivated_count"] == 0
     assert cold["message"] == "nothing to redo (redo history doesn't survive a restart)"
-    assert store._db.get_messages(entry.session_id, include_inactive=True) == after_undo
+    assert store.test_db.get_messages(entry.session_id, include_inactive=True) == after_undo
 
     fresh = store.get_or_create_session(_source("never-undone"))
-    _seed(store._db, fresh.session_id)
-    fresh_before = store._db.get_messages(fresh.session_id, include_inactive=True)
+    _seed(store.test_db, fresh.session_id)
+    fresh_before = store.test_db.get_messages(fresh.session_id, include_inactive=True)
     hermes_undo.clear_state(fresh.session_id)
     bare = store.restore_session(fresh.session_id, 1)
 
     assert bare["reactivated_count"] == 0
     assert bare["message"] == "nothing to redo"
-    assert store._db.get_messages(fresh.session_id, include_inactive=True) == fresh_before
+    assert store.test_db.get_messages(fresh.session_id, include_inactive=True) == fresh_before
     assert before != after_undo
 
 
@@ -116,7 +116,7 @@ def test_no_active0_reconstruction_in_gateway_redo_paths():
 def test_cached_agent_evicted_after_undo_and_after_redo(store):
     src = _source("evict")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
     cache_key = build_session_key(src)
     runner._agent_cache[cache_key] = ("stale-before-undo", "sig")
@@ -125,10 +125,10 @@ def test_cached_agent_evicted_after_undo_and_after_redo(store):
 
     assert "Undid" in undo_msg or "Removed" in undo_msg
     assert cache_key not in runner._agent_cache
-    # load_transcript loads with include_timestamp=True (LCM ingest path); compare
-    # against the canonical reader using the same flag so the equality holds.
-    assert store.load_transcript(entry.session_id) == store._db.get_messages_as_conversation(
-        entry.session_id, include_timestamp=True
+    # load_transcript reads row timestamps (the default) and the live-replay
+    # repair; compare against the canonical reader using the same flags so the equality holds.
+    assert store.load_transcript(entry.session_id) == store.test_db.get_messages_as_conversation(
+        entry.session_id, repair_alternation=True
     )
 
     runner._agent_cache[cache_key] = ("stale-before-redo", "sig")
@@ -136,15 +136,15 @@ def test_cached_agent_evicted_after_undo_and_after_redo(store):
 
     assert "Redid" in redo_msg
     assert cache_key not in runner._agent_cache
-    assert store.load_transcript(entry.session_id) == store._db.get_messages_as_conversation(
-        entry.session_id, include_timestamp=True
+    assert store.load_transcript(entry.session_id) == store.test_db.get_messages_as_conversation(
+        entry.session_id, repair_alternation=True
     )
 
 
 def test_null_content_tail_confirmation_does_not_stringify_none(store):
     src = _source("null-tail")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     db.append_message(entry.session_id, "user", "run tool")
     assistant = db.append_message(
         entry.session_id,
@@ -167,7 +167,7 @@ def test_undo_output_shows_new_tail_preview_at_user_message(store):
     """/undo lands the thread at the prior user message; the reply text names it."""
     src = _source("tail-user")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     db.append_message(entry.session_id, "user", "what's the plan for the homelab DNS?")
     db.append_message(entry.session_id, "assistant", "Here is a long answer. " * 200)
     runner = _runner(store)
@@ -185,7 +185,7 @@ def test_undo_output_shows_new_tail_preview_at_user_message(store):
 def test_redo_output_shows_new_tail_preview_at_assistant_reply(store):
     src = _source("tail-asst")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     db.append_message(entry.session_id, "user", "q")
     db.append_message(entry.session_id, "assistant", "the assistant reply we restore")
     runner = _runner(store)
@@ -202,7 +202,7 @@ def test_redo_output_shows_new_tail_preview_at_assistant_reply(store):
 def test_undo_to_empty_thread_reports_start_of_thread(store):
     src = _source("tail-empty")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     db.append_message(entry.session_id, "user", "only message")
     db.append_message(entry.session_id, "assistant", "only reply")
     runner = _runner(store)
@@ -219,7 +219,7 @@ def test_tail_preview_notext_fallback_for_tool_only_tail(store):
     """A tail with no renderable text names the party instead of stringifying None."""
     src = _source("tail-notext")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     # user -> assistant(text) -> user -> assistant(tool-call only) -> tool
     db.append_message(entry.session_id, "user", "q1")
     db.append_message(entry.session_id, "assistant", "a1 text")
@@ -245,7 +245,7 @@ def test_tail_preview_read_failure_omits_suffix_not_empty(store, monkeypatch):
     suffix, never claim the thread is at its start (Greptile #224 P1)."""
     src = _source("tail-readfail")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     db.append_message(entry.session_id, "user", "q1")
     db.append_message(entry.session_id, "assistant", "a1")
     db.append_message(entry.session_id, "user", "q2")
@@ -268,6 +268,7 @@ def test_tail_preview_read_failure_omits_suffix_not_empty(store, monkeypatch):
     info = hermes_undo.tail_preview(entry.session_id)
     assert info["error"] is True
     assert info["empty"] is False
+    monkeypatch.setattr(store, "_persistence_for_session_id", boom)  # the handle the suffix reads through
     suffix = runner._undo_tail_suffix(entry.session_id)
     assert suffix == ""
     assert "start of the thread" not in suffix
@@ -278,7 +279,7 @@ def test_tail_preview_unexpected_role_bounds_to_message(store):
     function) must not leak a raw i18n key path (Greptile #224 P1)."""
     src = _source("tail-role")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     db.append_message(entry.session_id, "user", "q")
     db.append_message(entry.session_id, "assistant", "a")
     # A row with an unusual role at the tail.
@@ -301,7 +302,7 @@ def test_tail_preview_strips_injected_gateway_markers(store):
     """
     src = _source("tail-marker")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     marker = (
         "[Triggering message id: `1526623289844170812` — use as `message_id` "
         "for reply/react/pin via the discord tools.]\n\n"
@@ -327,7 +328,7 @@ def test_tail_preview_strips_both_marker_and_reply_pointer(store):
     fully cleaned so the preview begins at the user's own words."""
     src = _source("tail-marker2")
     entry = store.get_or_create_session(src)
-    db = store._db
+    db = store.test_db
     prefix = (
         "[Triggering message id: `123` — use as `message_id` for reply/react/pin "
         'via the discord tools.]\n\n[Replying to: "some earlier quoted thing"]\n\n'
@@ -350,7 +351,7 @@ def test_tail_preview_strips_both_marker_and_reply_pointer(store):
 def test_undo_n_reports_requested_count_when_history_is_deep_enough(store):
     src = _source("undo-n")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
 
     msg = asyncio.run(runner._handle_undo_command(_event("/undo 3", src)))
@@ -361,7 +362,7 @@ def test_undo_n_reports_requested_count_when_history_is_deep_enough(store):
 def test_undo_n_beyond_history_reports_clamped_half_turns(store):
     src = _source("undo-clamp")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)  # 4 half-turns
+    _seed(store.test_db, entry.session_id)  # 4 half-turns
     runner = _runner(store)
 
     msg = asyncio.run(runner._handle_undo_command(_event("/undo 9", src)))
@@ -373,7 +374,7 @@ def test_undo_n_beyond_history_reports_clamped_half_turns(store):
 def test_redo_n_beyond_undo_stack_reports_ops_actually_redone(store):
     src = _source("redo-clamp")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
 
     asyncio.run(runner._handle_undo_command(_event("/undo", src)))
@@ -386,7 +387,7 @@ def test_redo_n_beyond_undo_stack_reports_ops_actually_redone(store):
 def test_redo_n_within_undo_stack_reports_each_op(store):
     src = _source("redo-n")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
 
     asyncio.run(runner._handle_undo_command(_event("/undo", src)))

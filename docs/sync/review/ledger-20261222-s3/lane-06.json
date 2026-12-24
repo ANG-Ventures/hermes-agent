@@ -1,0 +1,109 @@
+{
+ "lane": "06",
+ "card": "t_dd7fefd8",
+ "branch": "parity/s3/lane-06",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "agent/subagents/background.py",
+  "agent/delegation_context.py",
+  "tests/tools/test_async_delegation.py",
+  "tests/tools/test_finite_delegation_outcomes.py",
+  "tests/hermes_cli/test_finite_chat_delegation.py"
+ ],
+ "deleted": [
+  "tests/gateway/test_stop_ends_background_delegations.py",
+  "tests/tools/test_async_delegation_fd_leak.py"
+ ],
+ "extra_edits": [
+  "agent/subagents/redaction.py",
+  "persistence/authority/delegation_mirror.py",
+  "persistence/core/backend.py",
+  "persistence/sqlite/_backend.py",
+  "persistence/sqlite/authority/delegation_mirror.py",
+  "tests/_delegation_ledger.py",
+  "tests/contracts/_reference/authority/delegation_mirror.py",
+  "tests/contracts/authority/test_delegation_mirror_contract.py",
+  "tests/gateway/test_admitted_completion_sweep.py",
+  "tests/gateway/test_async_delegation_receipt_hygiene.py",
+  "tests/gateway/test_coalesced_receipt_cancellation.py",
+  "tests/gateway/test_completion_claim_cancellation.py",
+  "tests/gateway/test_completion_delivery.py",
+  "tests/gateway/test_completion_executor_shutdown.py",
+  "tests/gateway/test_completion_receipt_profile_scope.py",
+  "tests/gateway/test_goal_idle_wake_off_loop.py",
+  "tests/gateway/test_stop_keeps_background_delegations.py",
+  "tests/gateway/test_stop_survives_delegation_lock_timeout.py",
+  "tests/hermes_cli/test_kanban_orphan_create.py",
+  "tests/tools/test_async_delegation_boot_scoped_cancel.py",
+  "tests/tools/test_async_delegation_boundaries.py",
+  "tests/tools/test_async_delegation_cancel_attribution.py",
+  "tests/tools/test_async_delegation_cancel_terminal.py",
+  "tests/tools/test_async_delegation_compaction.py",
+  "tests/tools/test_async_delegation_lock_contention.py",
+  "tests/tools/test_async_delegation_numeric_binding_boundary.py",
+  "tests/tools/test_async_delegation_parking.py",
+  "tests/tools/test_async_delegation_persistence.py",
+  "tests/tools/test_async_delegation_registry_boundaries.py",
+  "tests/tools/test_async_delegation_terminal_receipts.py",
+  "tests/tools/test_async_delegation_tombstone_start_phase.py",
+  "tests/tools/test_background_delegation_survives_turn_interrupt.py",
+  "tests/tools/test_delegate_admission_rejection.py",
+  "tests/tools/test_delegate_background_admission.py",
+  "tests/tools/test_delegate_detached.py",
+  "tests/tools/test_delegate_late_completion.py",
+  "tests/tools/test_delegate_sign_grant_background.py",
+  "tests/tools/test_delegate_sign_grant_close.py",
+  "tests/tools/test_delegation_unit_worker.py",
+  "tools/async_delegation_store.py"
+ ],
+ "followups": [
+  {
+   "lane": "44",
+   "file": "persistence/authority/coordination.py",
+   "function": "DELEGATION_MAX_DELIVERY_ATTEMPTS, class DeliveryState",
+   "change": "set DELEGATION_MAX_DELIVERY_ATTEMPTS = 10 (fork value, R6; upstream 8) and add the member PARKED = \"parked\". Without PARKED, reading a parked row raises."
+  },
+  {
+   "lane": "44",
+   "file": "persistence/sqlite/authority/coordination.py",
+   "function": "recover_abandoned_delegations",
+   "change": "the UPDATE also sets delivery_claim=NULL, delivery_claimed_at=NULL, and its WHERE gains: AND delivery_state IN ('pending', 'dropped') AND (delivery_claim IS NULL OR delivery_claimed_at < ?), with the extra last parameter now - DELEGATION_CLAIM_STALE_SECONDS."
+  },
+  {
+   "lane": "none",
+   "file": "tests/contracts/_reference/authority/coordination_delegations.py",
+   "function": "DelegationLedger.recover_abandoned_delegations",
+   "change": "same rule in the reference store: skip a row whose delivery_state is not pending/dropped or whose claim is not stale; clear delivery_claim and delivery_claimed_at on the update."
+  },
+  {
+   "lane": "34",
+   "file": "gateway/session_persistence.py",
+   "function": "_save_entry",
+   "change": "DEADLOCK on /stop: with lock_held=True the last branch calls _save_entries(), which takes _lock again. Add before the else: elif lock_held: self._persist_routing_data(*self._snapshot_routing_locked()). Read at lane-34-wip; told on t_0b4af8c7."
+  },
+  {
+   "lane": "34",
+   "file": "gateway/session_persistence.py",
+   "function": "_settle_loaded_routes",
+   "change": "_seed_chat_model_pins(entries), _redirect_legacy_alias_routes(entries) and _find_session_key_conflict(entries=entries) do not exist in that form in gateway/session.py (_seed_chat_model_pins_locked(), _redirect_legacy_alias_routes_locked() -> int, _find_session_key_conflict(candidate=None)). Lane 34 has to settle names and arguments. Told on t_0b4af8c7."
+  },
+  {
+   "lane": "49",
+   "file": "tests/test_one_bound_per_limit.py",
+   "function": "test_cron_cap_lookup_failure_runs_the_claimed_job_inline",
+   "change": "monkeypatch.setattr(dt, \"_get_max_async_children\", _boom) becomes monkeypatch.setattr(ct, \"_get_max_async_children\", _boom): tools/cronjob_tools.py now binds the name at import. With it: 18 passed."
+  },
+  {
+   "lane": "27",
+   "file": "tests/tools/test_async_delegation_ack_no_boot_replay.py",
+   "function": "the three subprocess strings",
+   "change": "`from tools import async_delegation as ad` becomes `from agent.subagents import background as ad`, and `with ad._transaction() as conn:` becomes `from tests._delegation_ledger import ledger_transaction` plus `with ledger_transaction() as conn:`. The first change was run (1 of 2 passes); the second was not."
+  },
+  {
+   "lane": "none",
+   "file": "tests/tui_gateway/test_restored_delegation_transport.py",
+   "function": "imports",
+   "change": "the integration tip bbff98420ae1 has the guard for one attempt per process; repoint tools.async_delegation -> agent.subagents.background, tools.process_registry -> terminal_backends.process_registry, tools.process_registry_notifications -> agent.completion_notices.rendering. With that the tip's version passes 4 of 4."
+  }
+ ]
+}

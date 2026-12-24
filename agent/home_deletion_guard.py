@@ -798,7 +798,7 @@ def _python_target(args: list[_Word]) -> tuple[Optional[str], Optional[str]]:
 
 
 def _analyze_shell(text: str, table: dict, cwd: str, ctx: _Ctx, depth: int) -> Optional[str]:
-    from tools.shell_heredoc import strip_inert_heredoc_bodies
+    from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
     if not _RELEVANT_RE.search(_join_continuations(text)):  # `r\<newline>m` is `rm`
         return None
@@ -1079,6 +1079,8 @@ def snapshot_exports(path: str) -> dict:
                 if in_array:
                     in_array = False  # the one `[0]="x" [1]="y"` element segment
                     continue
+                if not out and (_assignment(head) or ("",))[0] == "__hermes_sgen":
+                    continue  # the secret-handoff generation line the dump opens with
                 break  # past the export dump (functions/aliases follow)
             in_array = False
             for parts in seg[1:]:

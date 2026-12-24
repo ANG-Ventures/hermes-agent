@@ -1,0 +1,40 @@
+{
+ "lane": "07",
+ "branch": "parity/s1/lane-07",
+ "base": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+ "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+ "resolved": [
+  "tests/tools/test_browser_real_profile.py",
+  "tests/tools/test_delegation_recovery_diagnostics.py",
+  "tools/browser_use_cli.py",
+  "tools/computer_use/tool.py",
+  "tools/delegate_tool.py",
+  "tools/delegation_live_log.py",
+  "tools/mcp_tool_handlers.py",
+  "tools/mcp_tool_transport.py",
+  "tools/process_registry.py",
+  "tools/skill_manager_guards.py",
+  "tools/skill_manager_tool.py",
+  "tools/skill_usage.py",
+  "tools/skills_hub_github.py",
+  "tools/skills_tool.py",
+  "tools/tour_tool.py",
+  "tools/tts_tool.py",
+  "tools/vision_tools.py",
+  "tools/voice_mode.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tools/process_registry_termination.py"
+ ],
+ "followups": [
+  "tools/skill_search.py needs, in `_current_scope`, `roots, _active = st._skill_search_dirs()` and `all_dirs = [d for _t, d in roots]` in place of the three-value unpack. Without it every skill_search call raises ValueError. Checked in the probe tree.",
+  "tests/tools/test_skill_manage_library_fallback.py needs its four `_skill_search_dirs` fakes to return `(roots, local)`, with roots as `(tier, dir)` pairs, for example `([(TIER_LOCAL, local), (TIER_EXTERNAL, shared / \"devops\")], local)`; the empty-loadout case returns `([], local)`.",
+  "tests/tools/test_skill_search.py needs two changes. test_redirect_to_name_skill_view_finds_ambiguous_is_ignored pins the replaced cross-tier refusal: put both copies in one tier. The org-mirror case near line 741 lost its subject: remove it.",
+  "tests/tools/test_skill_manager_index.py line 44 and scripts/bench_skill_manager_index.py line 68 patch `_maybe_debounced_sync_push`, which is gone: drop those lines.",
+  "tests/tools/test_delegate_stale_heartbeat_collect.py (new from upstream) expects upstream's heartbeat verdict. By reading, the two tests that call `delegate_tool._run_single_child` should fail on the fork supervisor; the third, a batch test, was not analysed. Decide with the grace question above.",
+  "agent/curator.py line 326 needs `import hermes_yaml as yaml`. Older than this merge: the runtime dependencies no longer include PyYAML, and where it is missing `_read_harness_manifests` reports the manifests as unreadable, so every background review write and delete is refused. Seen with the worker venv on msa2-4.",
+  "tools/delegate_tool_admission.py calls `update_manifest_statuses` without `home`. If the parent's home differs from the ambient one, a refused batch leaves its manifest at `running`. Pass the home from delegate_tool.py.",
+  "hermes_cli/git_credentials.py `_gh_cli_token` should check `gh_is_shim_fronted` itself, so git clones do not call the gh shim either."
+ ]
+}

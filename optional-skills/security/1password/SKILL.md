@@ -1,7 +1,7 @@
 ---
 name: 1password
 description: Fleet service-token op CLI secret reads, writes, injection.
-version: 1.0.0
+version: 1.2.0
 author: arceus77-7, enhanced by Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -9,13 +9,6 @@ metadata:
   hermes:
     tags: [security, secrets, 1password, op, cli]
     category: security
-setup:
-  help: "Create a service account at https://my.1password.com → Settings → Service Accounts"
-  collect_secrets:
-    - env_var: OP_SERVICE_ACCOUNT_TOKEN
-      prompt: "1Password Service Account Token"
-      provider_url: "https://developer.1password.com/docs/service-accounts/"
-      secret: true
 ---
 
 # 1Password CLI
@@ -32,6 +25,13 @@ Fleet default: use the service-account token. Do not use desktop auth, `op signi
 - Desktop app integration only for explicit non-fleet/manual setup
 - `tmux` only for explicit desktop app flow, never for normal fleet service-account use
 
+Commands the model runs (terminal, `execute_code`, MCP servers) do not inherit 1Password credentials:
+not `OP_SERVICE_ACCOUNT_TOKEN`, not the Connect settings (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`) and not
+the `op signin` session variables (`OP_SESSION`, `OP_SESSION_<account>`), even when they are in `.env`,
+the environment Hermes was started from, or `terminal.env_passthrough`. Pass the service-account token inline on
+each `op` command, read from the token file, as in the examples below. Hermes' own 1Password lookups (`op://`
+references for its provider keys, `hermes secrets onepassword setup`) keep them.
+
 ## When to Use
 
 - Install or configure 1Password CLI
@@ -44,7 +44,8 @@ Fleet default: use the service-account token. Do not use desktop auth, `op signi
 
 ### Service Account (fleet default)
 
-Use the fleet service-account token via `OP_SERVICE_ACCOUNT_TOKEN`. Set it in `${HERMES_HOME:-~/.hermes}/.env` (the skill will prompt for this on first load); the fleet keeps a copy at `/Users/alexgierczyk/.openclaw/.op-service-token` on Mac Studio with sandboxed agent homes.
+Use the fleet service-account token via `OP_SERVICE_ACCOUNT_TOKEN`. The fleet keeps it at `/Users/alexgierczyk/.openclaw/.op-service-token` on Mac Studio with sandboxed agent homes; read it from that file inline, as below, because a token in the environment or in `.env` does not reach the Hermes terminal.
+A copy in `${HERMES_HOME:-~/.hermes}/.env` (the skill will prompt for this on first load) lets Hermes resolve `op://` references for its own provider keys at startup (`hermes secrets onepassword setup`).
 No desktop app needed. Supports `op read`, `op item get|create|edit`, `op inject`, and `op run`.
 
 ```bash
@@ -57,9 +58,12 @@ OP_SERVICE_ACCOUNT_TOKEN="$(cat "$TOKEN_FILE")" gtimeout 15 op whoami
 
 1. Enable in 1Password desktop app: Settings → Developer → Integrate with 1Password CLI
 2. Ensure app is unlocked
-3. Run `op signin` and approve the biometric prompt
+3. Run `op signin` and approve the prompt in the app; it asks again once that approval expires
 
-### Connect Server (self-hosted)
+### Connect Server (self-hosted; your own shell)
+
+Like the service-account token, the Connect settings are not inherited by the Hermes terminal. Set them
+in your own shell, outside Hermes:
 
 ```bash
 export OP_CONNECT_HOST="http://localhost:8080"
@@ -94,6 +98,8 @@ op --version
 Hermes terminal commands are non-interactive by default. For fleet use, export `OP_SERVICE_ACCOUNT_TOKEN` inline and wrap networked `op` calls with `gtimeout 15` on macOS or `timeout 15` on Linux.
 
 The tmux desktop-auth flow below is only for explicit non-fleet/manual setups. It is not needed when using `OP_SERVICE_ACCOUNT_TOKEN`.
+Session variables from an `op signin` run before Hermes started, a service-account token and
+the Connect settings are never inherited here (see Requirements). Sign in inside the tmux session.
 
 ```bash
 SOCKET_DIR="${TMPDIR:-${HERMES_HOME:-$HOME/.hermes}/cache/scratch}/hermes-tmux-sockets"
@@ -159,11 +165,12 @@ op run -- sh -c '[ -n "$DB_PASSWORD" ] && echo "DB_PASSWORD is set" || echo "DB_
 - If `op` hangs, inspect and clean stale CLI state before declaring the token bad: `ps -ef | grep '[ /]op '`, kill stale `op`/`op daemon` processes if needed, and remove `~/.config/op/op-daemon.sock`.
 - Validate with `op whoami` using `OP_SERVICE_ACCOUNT_TOKEN`. Do not infer token validity from random 1Password HTTP endpoints; many return 401/403/HTML for valid service-account tokens.
 - Interactive `op signin`, desktop app integration, `op account add`, and tmux auth flows are for non-fleet/manual setups only.
+- In the desktop app flow, if a command fails with "account is not signed in", run `op signin` again in the same tmux session.
 
 ## CI / Headless note
 
-For non-interactive use, authenticate with `OP_SERVICE_ACCOUNT_TOKEN` and avoid interactive `op signin`.
-Service accounts require CLI v2.18.0+.
+For non-interactive use outside Hermes, authenticate with `OP_SERVICE_ACCOUNT_TOKEN` or a Connect server and
+avoid interactive `op signin`. Service accounts require CLI v2.18.0+. The Hermes terminal inherits neither: pass the token inline as above.
 
 ## References
 

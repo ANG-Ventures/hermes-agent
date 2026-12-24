@@ -113,7 +113,9 @@ def _counts(home, runner):
     path = home / runner._STUCK_LOOP_FILE
     if not path.exists():
         return {}
-    return json.loads(path.read_text())
+    # An entry carries replay marks beside its count once a turn was replayed or struck.
+    raw = json.loads(path.read_text())
+    return {key: value["count"] if isinstance(value, dict) else value for key, value in raw.items()}
 
 
 @pytest.mark.asyncio
@@ -204,13 +206,10 @@ async def test_genuine_stuck_loop_suspends_through_teardown(teardown_runner):
     )
 
     # Now the startup-side suspend must fire for it.
-    mock_entry = MagicMock()
-    mock_entry.suspended = False
-    runner.session_store._entries = {sk: mock_entry}
-    runner.session_store._save = MagicMock()
+    # The strike binds to the conversation it hit, so this reads the route's real entry.
     suspended = runner._suspend_stuck_loop_sessions()
     assert suspended == 1
-    assert mock_entry.suspended is True
+    assert runner.session_store._entries[sk].suspended is True
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,10 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "surfaces": ["gateway", "discord"]
+    "surfaces": [
+      "gateway",
+      "discord"
+    ]
   },
   {
     "feature": "wake headers name their kind from producer metadata: '🔔 kanban wake · review · t_X', '🔔 goal wake · check-in 1/3', loop/delegation/process/restart/watcher/heartbeat/webhook; the card id comes only from card_id metadata, never the wake text",
@@ -38,8 +41,11 @@
       "gateway/kanban_watchers_*.py",
       "gateway/kanban_wake_defer.py",
       "gateway/run_notifications.py",
+      "gateway/run_notifications_*.py",
       "gateway/run_startup.py",
-      "locales/*.yaml"
+      "gateway/run_startup_*.py",
+      "locales/*.yaml",
+      "gateway/run_plugin_injection.py"
     ],
     "why": "2026-11-08: 38 /goal idle check-ins rendered '🔔 wake · internal · t_c676b4f3' because wake_progress_header (fork PR #2127) guessed the label from a leading [tag] and took the FIRST t_xxxxxxxx in the body; the goal text named a card and Ace read it as a kanban wake (Ace 17:53/18:05 PT, discord 1569168012643410073 / 1569170967492562995). Every producer now stamps MessageEvent.wake_kind / deliver_wake(wake_kind=) and puts wake_sub / wake_name / card_id in metadata; run_turn spreads wake_display_metadata(event) into persist_user_display_metadata, which the header reads. The text tag survives only as a WARNING-logged legacy fallback. Upstream has the header's ancestor but none of the kinds: resolving response_filters.py, run_goals.py or run_turn.py toward upstream drops the label silently, and an upstream wake producer added by a parity merge renders unlabeled. Card t_17ba87a6.",
     "lifecycle": "fork-permanent",
@@ -64,13 +70,17 @@
       "tools/process_registry_*.py",
       "tools/terminal_tool_background.py",
       "gateway/run_notifications.py",
+      "gateway/run_notifications_*.py",
       "agent/delegation_context.py"
     ],
     "why": "Child process notifications must not pin human chats to child sessions or leak child execution context through explicit parent handoff. Preserve actual watcher delivery, unread results, closure and compression boundaries.",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "surfaces": ["gateway", "tools"]
+    "surfaces": [
+      "gateway",
+      "tools"
+    ]
   },
   {
     "feature": "chat model pins and cross-session reply mismatch announcements",
@@ -97,8 +107,19 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "ChatModelPins/pin-mismatch symbols: fork 15 hits in gateway/, upstream 0; gateway/chat_model_pins.py absent upstream."},
-    "surfaces": ["gateway", "cli"]
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "ChatModelPins/pin-mismatch symbols: fork 15 hits in gateway/, upstream 0; gateway/chat_model_pins.py absent upstream."
+    },
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
   },
   {
     "feature": "cron-subagent approval gate reads ContextVar not raw env",
@@ -108,13 +129,22 @@
     "paths": [
       "tools/approval.py",
       "tools/approval_*.py",
-      "gateway/session_context.py"
+      "gateway/session_context.py",
+      "gateway/session_context_*.py"
     ],
     "why": "ABSORBED 2026-08-31 (was fork-permanent). Upstream's _is_cron_approval_context() is already ContextVar-first (get_session_env('HERMES_CRON_SESSION')) with a raw-env fallback; the fork's ONLY remaining delta is a logger.error in the except branch (commentary, not mechanism). RENAMED-MECHANISM TRAP: greps for the fork's helpers (_bind_child_cron_session / _is_cron_child / set_cron_session) return 0 hits upstream, which reads as 'not absorbed' — WRONG. Upstream closes the same cross-executor hole generically via contextvars.copy_context()+ctx.run at BOTH delegate spawn sites, and via propagate_context_to_thread() in tools/async_delegation.py. MEASURED on origin/main: parent-in-cron=True; child via copy_context().run=True (marker SURVIVES); child via BARE submit=False (RED control, proves the boundary is real); end-to-end cron_mode=deny child decision approved=False/BLOCKED. Residual (audited, NOT a gap): agent/subagent_lifecycle.py:259 submits bare and does lose the marker, but falls through to interactive approval with no callback => FAILS CLOSED (approved=False under BOTH cron_mode=deny AND approve). No excessive-agency hole; optional consistency ticket only. DO NOT re-open as an upstream PR. Adjudicated 2026-08-31 against origin/main @ a0a63a1bc2 in a hermetic worktree (uv sync --extra all --extra dev). Evidence: /tmp/up-discord/REPORT-discord-platform-fixes.md + rerunnable probes.",
     "lifecycle": "absorbed",
     "upstream_ref": "tools/approval.py::_is_cron_approval_context + contextvars.copy_context() at tools/delegate_tool.py:2960,:4153",
     "absorbed_date": "2026-08-31",
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "ABSORBED-UPSTREAM", "evidence": "Reconfirmed (absorbed 2026-08-31, ownership already transferred). _is_cron_approval_context present on both (6/6 hits); upstream extraction 7926cf5e59 (2026-09-02) kept it ContextVar-first. No new D2 item."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "ABSORBED-UPSTREAM",
+      "evidence": "Reconfirmed (absorbed 2026-08-31, ownership already transferred). _is_cron_approval_context present on both (6/6 hits); upstream extraction 7926cf5e59 (2026-09-02) kept it ContextVar-first. No new D2 item."
+    },
     "surfaces": [
       "cron",
       "gateway"
@@ -136,7 +166,15 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "Fork INVOCATION_ID/darwin exit-code branch in gateway/run_shutdown.py: fork 1, upstream 0. Deliberate deployment divergence (do not upstream), unchanged."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "Fork INVOCATION_ID/darwin exit-code branch in gateway/run_shutdown.py: fork 1, upstream 0. Deliberate deployment divergence (do not upstream), unchanged."
+    },
     "surfaces": [
       "gateway"
     ]
@@ -159,7 +197,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "agent/fork_ext/compaction_ext.py absent upstream; upstream has no hygiene-success announce (only test_hygiene_warning_lifecycle cooldown/notice sink)."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "agent/fork_ext/compaction_ext.py absent upstream; upstream has no hygiene-success announce (only test_hygiene_warning_lifecycle cooldown/notice sink)."
+    },
     "surfaces": [
       "gateway",
       "discord",
@@ -181,7 +227,15 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "toolsets.py 'moa' and mixture_of_agents: fork present, upstream 0 hits; tools/mixture_of_agents_tool.py absent upstream."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "toolsets.py 'moa' and mixture_of_agents: fork present, upstream 0 hits; tools/mixture_of_agents_tool.py absent upstream."
+    },
     "surfaces": [
       "agent"
     ]
@@ -201,7 +255,15 @@
     "lifecycle": "absorbed",
     "upstream_ref": "https://github.com/NousResearch/hermes-agent/pull/52844",
     "absorbed_date": "2026-06-26",
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "ABSORBED-UPSTREAM", "evidence": "Reconfirmed (upstream #52844, parallel invention converged 2026-07-16). Upstream adapter still threads drop_pending_updates through _start_polling_resilient; fork keeps only the guard tests. No new D2 item."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "ABSORBED-UPSTREAM",
+      "evidence": "Reconfirmed (upstream #52844, parallel invention converged 2026-07-16). Upstream adapter still threads drop_pending_updates through _start_polling_resilient; fork keeps only the guard tests. No new D2 item."
+    },
     "surfaces": [
       "telegram"
     ]
@@ -239,7 +301,18 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "PARTIAL-UPSTREAM", "residual": ["cron/fork_ext/scheduler_ext.py::resolve_job_script_timeout (per-job/interval script-timeout ceiling; caller cron/scheduler.py:2242; upstream 0 hits)"], "evidence": "PARTIAL. Per-job reasoning: production on fork calls upstream's cron/scheduler.py::_resolve_job_reasoning_config (4e1dd1a74b, Victor Kyriazakos, 2026-08-20); fork scheduler_ext.resolve_cron_reasoning_config has no production caller (golden runner only). Global script-timeout chain: ledger F07-cron_tools_auth_misc.md row cron/scheduler_script.py::_get_script_timeout NO-PORT-NEEDED (upstream _timeout_from_env_or_config is the identical chain); fork get_script_timeout has no production caller. Residual live fork delta: resolve_job_script_timeout (per-job/interval ceiling, called from cron/scheduler.py:2242), upstream 0 hits."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "PARTIAL-UPSTREAM",
+      "residual": [
+        "cron/fork_ext/scheduler_ext.py::resolve_job_script_timeout (per-job/interval script-timeout ceiling; caller cron/scheduler.py:2242; upstream 0 hits)"
+      ],
+      "evidence": "PARTIAL. Per-job reasoning: production on fork calls upstream's cron/scheduler.py::_resolve_job_reasoning_config (4e1dd1a74b, Victor Kyriazakos, 2026-08-20); fork scheduler_ext.resolve_cron_reasoning_config has no production caller (golden runner only). Global script-timeout chain: ledger F07-cron_tools_auth_misc.md row cron/scheduler_script.py::_get_script_timeout NO-PORT-NEEDED (upstream _timeout_from_env_or_config is the identical chain); fork get_script_timeout has no production caller. Residual live fork delta: resolve_job_script_timeout (per-job/interval ceiling, called from cron/scheduler.py:2242), upstream 0 hits."
+    },
     "surfaces": [
       "cron"
     ],
@@ -277,7 +350,15 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "agent/fork_ext/relay_headers.py absent upstream; upstream X-Hermes-Session-Id hits are session-id sanitizing, not pool affinity/lane stamping."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "agent/fork_ext/relay_headers.py absent upstream; upstream X-Hermes-Session-Id hits are session-id sanitizing, not pool affinity/lane stamping."
+    },
     "surfaces": [
       "agent"
     ],
@@ -300,7 +381,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "gateway/fork_ext/restart_codec.py absent upstream; codec symbols fork 16, upstream 0."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "gateway/fork_ext/restart_codec.py absent upstream; codec symbols fork 16, upstream 0."
+    },
     "surfaces": [
       "gateway"
     ]
@@ -335,7 +424,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "gateway/fork_ext/restart_policy.py absent upstream; restart_policy/initiator symbols in gateway/ fork 24, upstream 0."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "gateway/fork_ext/restart_policy.py absent upstream; restart_policy/initiator symbols in gateway/ fork 24, upstream 0."
+    },
     "surfaces": [
       "gateway"
     ]
@@ -355,7 +452,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "persisted_route_lookup / PersistedSessionRouteLookup: fork 12/31 hits, upstream 0. Upstream hermes_cli/route_identity.py is base-URL normalization, a different concern."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "persisted_route_lookup / PersistedSessionRouteLookup: fork 12/31 hits, upstream 0. Upstream hermes_cli/route_identity.py is base-URL normalization, a different concern."
+    },
     "surfaces": [
       "gateway"
     ]
@@ -367,7 +472,7 @@
       "tests/tools/test_tool_search.py::TestRegression_ToolsetScoping::test_search_catalog_is_scoped_to_session_toolsets",
       "tests/tools/test_tool_search.py::TestRegression_ToolsetScoping::test_scoped_deferrable_names_helper",
       "tests/hermes_cli/test_capability_gap.py::test_drill_shape_through_the_bridge_dispatch",
-      "tests/tools/test_delegate_toolset_scope.py::TestToolsetIntersection::test_strip_blocked_removes_delegation",
+      "tests/agent/subagents/test_delegate_toolset_scope.py::TestToolsetIntersection::test_strip_blocked_removes_delegation",
       "tests/hermes_cli/test_capability_gap.py::test_drill_shape_through_the_real_scope_branch",
       "tests/hermes_cli/test_capability_gap.py::test_named_scope_reason_is_recorded_through_tool_executor",
       "tests/fork_canaries/test_fork_canary_tool_scope_gate.py::test_out_of_scope_call_is_blocked_before_plugins_and_never_runs"
@@ -375,6 +480,7 @@
     "paths": [
       "agent/fork_ext/tool_gate.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "model_tools.py",
       "tests/golden/tool_gate/"
     ],
@@ -382,7 +488,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "EQUIVALENT-UPSTREAM", "evidence": "Scope gate: production dispatch on fork uses agent/tool_executor.py::_tool_search_scoped_names + model_tools.py scoped_deferrable_names check, byte-identical to upstream (7427b9d581, teknium1, 2026-05-29). fork_ext/tool_gate.py tool_search_scoped_names / resolve_tool_search_unwrap / strip_blocked_delegate_toolsets have no production caller; only pre_tool_block_from_builtin_gate (a 5-line passthrough) is live. code_execution exemption is moot on both trees: DELEGATE_BLOCKED_TOOLS (identical F/U) does not contain execute_code, so _strip_blocked_tools never strips code_execution. The listed canary tests exist on upstream and exercise upstream code."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "EQUIVALENT-UPSTREAM",
+      "evidence": "Scope gate: production dispatch on fork uses agent/tool_executor.py::_tool_search_scoped_names + model_tools.py scoped_deferrable_names check, byte-identical to upstream (7427b9d581, teknium1, 2026-05-29). fork_ext/tool_gate.py tool_search_scoped_names / resolve_tool_search_unwrap / strip_blocked_delegate_toolsets have no production caller; only pre_tool_block_from_builtin_gate (a 5-line passthrough) is live. code_execution exemption is moot on both trees: DELEGATE_BLOCKED_TOOLS (identical F/U) does not contain execute_code, so _strip_blocked_tools never strips code_execution. The listed canary tests exist on upstream and exercise upstream code."
+    },
     "surfaces": [
       "agent",
       "delegation"
@@ -391,8 +505,8 @@
   {
     "feature": "state pure fork helpers preserve denorm gate and platform session search",
     "tests": [
-      "tests/hermes_state/test_session_list_denorm_reland.py::test_session_list_denorm_flag_is_live_config_only",
-      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle"
+      "tests/persistence_sqlite/core/test_session_list_denorm_reland.py::test_session_list_denorm_flag_is_live_config_only",
+      "tests/persistence_sqlite/conversation_store/test_title_search.py"
     ],
     "paths": [
       "hermes_state_ext.py",
@@ -402,7 +516,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "session_list_denorm: fork 21 hits, upstream 0; hermes_state_ext.py absent upstream."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "session_list_denorm: fork 21 hits, upstream 0; hermes_state_ext.py absent upstream."
+    },
     "surfaces": [
       "state"
     ]
@@ -425,7 +547,15 @@
     "lifecycle": "absorbed",
     "upstream_ref": "https://github.com/NousResearch/hermes-agent/pull/65895",
     "absorbed_date": "2026-07-16",
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "ABSORBED-UPSTREAM", "evidence": "Reconfirmed (upstream #65895 / 7d27a31ce7, 2026-07-16). class ComputeHost present on both; upstream copy canonical. No new D2 item."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "ABSORBED-UPSTREAM",
+      "evidence": "Reconfirmed (upstream #65895 / 7d27a31ce7, 2026-07-16). class ComputeHost present on both; upstream copy canonical. No new D2 item."
+    },
     "surfaces": [
       "gateway"
     ]
@@ -453,7 +583,15 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "hermes_undo.py absent upstream; /redo CommandDef fork-only (3109924754, Kyzcreig, 2026-06-15). Upstream has its own coarser user-turn /undo row; the fork's half-turn rewind + redo branch is the contracted delta (its tests pass on fork/main)."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "hermes_undo.py absent upstream; /redo CommandDef fork-only (3109924754, Kyzcreig, 2026-06-15). Upstream has its own coarser user-turn /undo row; the fork's half-turn rewind + redo branch is the contracted delta (its tests pass on fork/main)."
+    },
     "surfaces": [
       "cli",
       "gateway",
@@ -482,7 +620,18 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "PARTIAL-UPSTREAM", "residual": ["gateway/slash_commands_session.py::_handle_branch_command fork deltas folded into upstream's handler: _branch_point_len stamp (upstream 0 hits), _branch_post_thread_intro, running-agent release on thread branch"], "evidence": "Upstream dbcbd9d9db (teknium1, 2026-09-20, #66023; design by Angello Picasso #66014/#66024): /branch opens a sibling thread by default on Discord/Telegram/Slack/Matrix, --here keeps in-place. Third-party parallel invention, not our submission. Converged THIS sync: ledger CI6-M1-gatewaya.md row test_branch_thread_command.py dropped the fork's Discord-only _handle_branch_command shadow and folded fork deltas (_branch_point_len, thread intro, running-agent release) into upstream's handler; GatewayRunner MRO resolves _handle_branch_command to gateway.slash_commands_session (upstream). Registry row + fork alias are upstream's."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "PARTIAL-UPSTREAM",
+      "residual": [
+        "gateway/slash_commands_session.py::_handle_branch_command fork deltas folded into upstream's handler: _branch_point_len stamp (upstream 0 hits), _branch_post_thread_intro, running-agent release on thread branch"
+      ],
+      "evidence": "Upstream dbcbd9d9db (teknium1, 2026-09-20, #66023; design by Angello Picasso #66014/#66024): /branch opens a sibling thread by default on Discord/Telegram/Slack/Matrix, --here keeps in-place. Third-party parallel invention, not our submission. Converged THIS sync: ledger CI6-M1-gatewaya.md row test_branch_thread_command.py dropped the fork's Discord-only _handle_branch_command shadow and folded fork deltas (_branch_point_len, thread intro, running-agent release) into upstream's handler; GatewayRunner MRO resolves _handle_branch_command to gateway.slash_commands_session (upstream). Registry row + fork alias are upstream's."
+    },
     "surfaces": [
       "cli",
       "gateway",
@@ -508,7 +657,15 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "CommandDef('merge'): fork 1, upstream 0."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "CommandDef('merge'): fork 1, upstream 0."
+    },
     "surfaces": [
       "gateway",
       "discord"
@@ -532,7 +689,19 @@
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "PARTIAL-UPSTREAM", "residual": ["route-aware ultrafast capability: hermes_cli/models.py::resolve_fast_mode_capability (upstream 0 hits)", "gateway/slash_commands.py::_handle_fast_command shadow handler wins the MRO (defect, follow-up t_0b4d7394)"], "evidence": "/fast is upstream's command (8779a268a7, Teknium, 2026-04-10); fork registry row is byte-identical to upstream (normal/fast/auto/cold). Upstream now has session scope + --global (slash_commands_model.py _apply_fast_selection). Fork delta = ultrafast tier + route-aware capability. DEFECT found: GatewayRunner MRO resolves _handle_fast_command to the fork's gateway/slash_commands.py copy, which rejects 'auto'/'cold' the registry advertises (probe on 2d966948b0: '/fast auto' -> 'Unknown argument: auto'). Same shadow-handler class CI6-M1 fixed for /branch; follow-up card filed."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "PARTIAL-UPSTREAM",
+      "residual": [
+        "route-aware ultrafast capability: hermes_cli/models.py::resolve_fast_mode_capability (upstream 0 hits)",
+        "gateway/slash_commands.py::_handle_fast_command shadow handler wins the MRO (defect, follow-up t_0b4d7394)"
+      ],
+      "evidence": "/fast is upstream's command (8779a268a7, Teknium, 2026-04-10); fork registry row is byte-identical to upstream (normal/fast/auto/cold). Upstream now has session scope + --global (slash_commands_model.py _apply_fast_selection). Fork delta = ultrafast tier + route-aware capability. DEFECT found: GatewayRunner MRO resolves _handle_fast_command to the fork's gateway/slash_commands.py copy, which rejects 'auto'/'cold' the registry advertises (probe on 2d966948b0: '/fast auto' -> 'Unknown argument: auto'). Same shadow-handler class CI6-M1 fixed for /branch; follow-up card filed."
+    },
     "surfaces": [
       "cli",
       "gateway"
@@ -574,7 +743,18 @@
     "lifecycle": "absorbed",
     "upstream_ref": "cc8e5ec2af (scalar coercion, byte-identical upstream); remainder = our open upstream PR #72014",
     "absorbed_date": "2026-08-31",
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "PARTIAL-UPSTREAM", "residual": ["plugins/platforms/discord/adapter.py quoted-bot-mention exemption in free-response channels (upstream PR #72014 open)"], "evidence": "Reconfirmed partial absorption: scalar coercion upstream (cc8e5ec2af). Quoted-mention remainder still fork-only ('quoted' in discord plugin: fork 1, upstream 0); our upstream PR #72014 still OPEN (REST read 2026-10-03). No new D2 item."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "PARTIAL-UPSTREAM",
+      "residual": [
+        "plugins/platforms/discord/adapter.py quoted-bot-mention exemption in free-response channels (upstream PR #72014 open)"
+      ],
+      "evidence": "Reconfirmed partial absorption: scalar coercion upstream (cc8e5ec2af). Quoted-mention remainder still fork-only ('quoted' in discord plugin: fork 1, upstream 0); our upstream PR #72014 still OPEN (REST read 2026-10-03). No new D2 item."
+    },
     "surfaces": [
       "discord"
     ],
@@ -602,13 +782,22 @@
       "tests/plugins/test_telegram_intake_sentinel_wiring_ptb.py::test_effect_sentinel_logs_when_group_zero_filters_the_update_out"
     ],
     "paths": [
-      "plugins/platforms/telegram/adapter.py"
+      "plugins/platforms/telegram/adapter.py",
+      "plugins/platforms/telegram/adapter_*.py"
     ],
     "why": "PR #639 (fork/main 6cc7ca42ee). A user DM was fetched by the poller, offset-confirmed to Telegram (pending_update_count back to 0), and never reached any handler — gateway healthy throughout, ZERO log evidence, unattributable after the fact. An observation-only TypeHandler in group -1 sees every update before any filter/auth-prefilter/batching can discard it, giving per-update attribution plus WARNING-level gap detection with the exact missing update_id range. THE GROUP -1 PRIORITY IS THE WHOLE FEATURE: at group>=0 a handler can discard an update before the sentinel observes it, reopening the exact blind spot. Census: OUTSTANDING upstream. The complement canary locks the no-false-alarm rules (contiguous / first-update / duplicate+reordered) that the shipped file does not. The registration priority is driven through the real PTB Application (call_site_tests).",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "intake sentinel symbols: fork present, upstream 0."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "intake sentinel symbols: fork present, upstream 0."
+    },
     "surfaces": [
       "telegram"
     ],
@@ -627,7 +816,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "vendor checks in tools/cronjob_tools.py: fork 37 hits, upstream 0."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "vendor checks in tools/cronjob_tools.py: fork 37 hits, upstream 0."
+    },
     "surfaces": [
       "cron",
       "cli",
@@ -647,7 +844,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "Upstream tests/plugins/test_telegram_polling_progress_ptb.py lacks the MagicMock-eviction helper (diff shows fork-only _evict_mocked_telegram)."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "Upstream tests/plugins/test_telegram_polling_progress_ptb.py lacks the MagicMock-eviction helper (diff shows fork-only _evict_mocked_telegram)."
+    },
     "surfaces": [
       "telegram",
       "ci"
@@ -677,7 +882,7 @@
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_render_session_key",
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_render_source"
     ],
-    "call_site": "gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line",
+    "call_site": "gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_runtime_footer_line",
     "call_site_tests": [
       "tests/gateway/test_footer_consumer_in_turn.py::test_rendered_footer_leads_with_provider_model",
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_wiring_provider",
@@ -707,7 +912,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": "https://github.com/NousResearch/hermes-agent/pull/99292",
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "provider_model/context_full/reasoning absent from upstream gateway/runtime_footer.py. upstream_ref #80661 CLOSED unmerged 2026-08-31, superseded by #99292 (OPEN, REST read 2026-10-03); upstream_ref updated."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "provider_model/context_full/reasoning absent from upstream gateway/runtime_footer.py. upstream_ref #80661 CLOSED unmerged 2026-08-31, superseded by #99292 (OPEN, REST read 2026-10-03); upstream_ref updated."
+    },
     "surfaces": [
       "gateway",
       "discord",
@@ -728,17 +941,33 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/slash_commands.py",
-      "gateway/slash_commands_*.py"
+      "gateway/slash_commands_*.py",
+      "agent/agent_init_fallback.py",
+      "agent/route_binding.py"
     ],
     "why": "The September 2026 visibility audit found the re-init recovery helper orphaned from TurnRunner, and overlapping upstream/fork recovery notices emitting twice. The 503 no-eligible-sub x3 then 429 fallback branch itself already announced; do not replace the common emitter with per-error-branch notices. Manual switches must use their current command source, not the cached agent's previous-turn callback, and show the actual pre-switch route. Upstream has a buffered fallback notice and a single generic recovery notice; port the richer transition contract, not deletion of upstream's only notice.",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "Route-transition announce contract (route_change/announce symbols fork 100, upstream 14 unrelated route_changed client hits); fork tests pass on fork/main."},
-    "surfaces": ["gateway", "discord", "telegram", "cli"]
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "Route-transition announce contract (route_change/announce symbols fork 100, upstream 14 unrelated route_changed client hits); fork tests pass on fork/main."
+    },
+    "surfaces": [
+      "gateway",
+      "discord",
+      "telegram",
+      "cli"
+    ]
   },
   {
     "feature": "reasoning-effort-only changes announce with symmetric before/after identity",
@@ -755,16 +984,32 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "gateway/run.py",
       "gateway/run_*.py",
-      "gateway/session_state.py"
+      "gateway/session_state.py",
+      "agent/agent_init_fallback.py",
+      "agent/route_binding.py"
     ],
     "why": "Effort is part of the visible (provider, model, effort) identity, not merely a decorative rider. Equal provider/model must not suppress a changed effort; fallback and restore show both sides. Persist actual served effort for rebuilds, retain legacy rows without inventing unknown history, announce cached-agent config changes, and avoid replaying an already-delivered /reasoning announcement on re-init. Tests drive real fallback/restore and TurnRunner, not just an isolated formatter.",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "Effort-only announce (from_effort/effort_only): fork present, upstream 0."},
-    "surfaces": ["gateway", "discord", "telegram", "cli"]
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "Effort-only announce (from_effort/effort_only): fork present, upstream 0."
+    },
+    "surfaces": [
+      "gateway",
+      "discord",
+      "telegram",
+      "cli"
+    ]
   },
   {
     "feature": "Claude Code CLI subscription usage caps classify as a quota, not a transport fault",
@@ -773,7 +1018,9 @@
     ],
     "paths": [
       "agent/error_classifier.py",
+      "agent/error_classifier_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/conversation_loop.py",
@@ -783,8 +1030,22 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "CLI 'session limit' cap classification in agent/: fork 4, upstream 0."},
-    "surfaces": ["gateway", "discord", "telegram", "cli", "cron"]
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "CLI 'session limit' cap classification in agent/: fork 4, upstream 0."
+    },
+    "surfaces": [
+      "gateway",
+      "discord",
+      "telegram",
+      "cli",
+      "cron"
+    ]
   },
   {
     "feature": "model-provider plugin discovery never runs at import (lazy _PROVIDER_PREFIXES / URL map / CANONICAL_PROVIDERS / _PROVIDER_LABELS / _KNOWN_PROVIDER_NAMES)",
@@ -802,7 +1063,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": "https://github.com/NousResearch/hermes-agent/pull/122138",
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "Upstream still calls sync_plugin_provider_catalog() at module import (hermes_cli/models_catalog_static.py:405) and keeps eager _PROVIDER_PREFIXES; fork has no module-level call. Our upstream PR #122138 still OPEN."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "Upstream still calls sync_plugin_provider_catalog() at module import (hermes_cli/models_catalog_static.py:405) and keeps eager _PROVIDER_PREFIXES; fork has no module-level call. Our upstream PR #122138 still OPEN."
+    },
     "surfaces": [
       "cli",
       "gateway",
@@ -835,7 +1104,15 @@
     "lifecycle": "upstream-intended",
     "upstream_ref": "https://github.com/NousResearch/hermes-agent/pull/123349",
     "absorbed_date": null,
-    "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "provider_seam/GuardedDict: fork 242 hits, upstream 0 (2 unrelated test names). Our upstream PR #123349 still OPEN. Note: ledger F07-cron_tools_auth_misc.md row hermes_cli/model_switch_providers.py::list_authenticated_providers DROPPED the per-picker snapshot() pinning (facades remain the seam; refresh('picker') kept)."},
+    "parity_census": {
+      "sync": "2026-10-01",
+      "date": "2026-10-03",
+      "fork_sha": "2d966948b0",
+      "upstream_sha": "612d8e44a2",
+      "card": "t_c5133ddc",
+      "verdict": "KEPT-FORK",
+      "evidence": "provider_seam/GuardedDict: fork 242 hits, upstream 0 (2 unrelated test names). Our upstream PR #123349 still OPEN. Note: ledger F07-cron_tools_auth_misc.md row hermes_cli/model_switch_providers.py::list_authenticated_providers DROPPED the per-picker snapshot() pinning (facades remain the seam; refresh('picker') kept)."
+    },
     "surfaces": [
       "cli",
       "gateway",
@@ -875,10 +1152,12 @@
       "agent/chat_completion_helpers_*.py",
       "agent/chat_completion_stream_monitor.py",
       "agent/error_classifier.py",
+      "agent/error_classifier_*.py",
       "agent/turn_api_request.py",
       "agent/turn_context.py",
       "agent/turn_context_*.py",
-      "hermes_cli/config_defaults.py"
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "2026-10-11 01:59-02:34 PT (the 02:14 cascade): a fable turn walked alr -> dtlr -> btpr -> bpr and the user got zero bytes for 34 minutes, because every lane kept its own clock (relay per_attempt_timeout_s 420 s, stale floor 600-840 s) and nothing spanned the chain. One clock now arms when a call starts waiting, posts a still-waiting line every fallback.still_waiting_notice_seconds (120) and cuts the attempt once fallback.no_first_byte_budget_seconds (600) is spent with a usable lane ahead. Upstream has none of these modules; a parity merge resolving chat_completion_helpers.py / turn_api_request.py / error_classifier.py toward upstream drops the arm/cut/classify call sites with no import error. Canaries d-cut, f-credit, g-field in tests/fork_canaries/test_fork_canary_fallback_recovery.py. t_e35032e2 (2026-10-15): on the buffering claude relay lanes (agent.fork_ext.relay_headers._POOL_CAPABILITY_PROVIDERS: alr/dtlr/btpr/bpr faces) the notice reads 'turn in progress on <lane> (buffering lane, first byte not visible until the turn ends): Ns elapsed; long outputs run 2-4 min; cut at <budget>s; ahead: ...' because the relay holds the whole body and a healthy 4k-19k token turn ran 90-257 s with upstream ttfb 1-7 s. Wording only: clock, cadence, cut and banner class are unchanged; other lanes keep the 'still waiting for a first reply' text.",
     "lifecycle": "upstream-intended",
@@ -1076,7 +1355,7 @@
       "tests/fork_canaries/test_fork_canary_delegation_fallback_contract.py"
     ],
     "paths": [
-      "tools/delegate_tool_config.py",
+      "agent/subagents/config.py",
       "hermes_cli/fallback_config.py",
       "hermes_cli/config.py",
       "hermes_cli/config_*.py",
@@ -1110,8 +1389,9 @@
       "gateway/run_turn_runner_*.py",
       "gateway/stream_consumer.py",
       "gateway/stream_consumer_*.py",
-      "tools/process_registry_notifications.py",
-      "hermes_cli/config_defaults.py"
+      "agent/completion_notices/*.py",
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "Measured 2026-10-17: on internal turns (kanban wakes, background completions, deadman pages) the gateway's loose rule dropped any reply with NO_REPLY on its own first/last line: 555 replies / ~24k words in 7 days, nothing logged. #2060 (t_bb4059d2) delivers prose beside the marker unless it is a one-line note of <= display.internal_silence_short_note_words (12) words, strips the marker lines, and logs every verdict ('silence marker on a long internal reply: delivering N words' / 'suppressed an N-word note'); #2066 covers native-stream transports. Live E2E on the puppet lane: main swallowed the long arm, the PR delivered it. A parity merge that takes upstream's is_autonomous_silence_response for internal turns brings the swallow back silently.",
     "lifecycle": "upstream-intended",
@@ -1134,7 +1414,8 @@
       "plugins/platforms/whatsapp/adapter.py",
       "gateway/status.py",
       "gateway/status_*.py",
-      "gateway/run_startup.py"
+      "gateway/run_startup.py",
+      "gateway/run_startup_*.py"
     ],
     "why": "Measured 2026-10-18: 7 gateways (aegis, argus, athena, cadmus, daedalus, daedalus-opus, momus) booted DEGRADED with whatsapp: fatal whatsapp_not_paired since >=2026-09-26 although none ever had WhatsApp. Their config carried only whatsapp: {gateway_restart_notification: false}. config_env._plugin_is_configured probes is_connected with a transient enabled=True, and whatsapp's _is_connected returned True for 'enabled and any extra', so the probe defeated the #31116 gate. _is_connected now means opt-in: WHATSAPP_ENABLED truthy; an explicit YAML enabled: true is already enabled and never probed; a leftover paired creds.json is not an opt-in (removing WHATSAPP_ENABLED is the documented disable, Prism #2069 r1). Swept every registered plugin's is_connected with the same transient view + behaviour keys: only whatsapp hit. Second half: the startup status write reloaded gateway_state.json and kept bare-key platform entries from the previous pid, so whatsapp: fatal outlived the disable; write_runtime_status(drop_stale_platforms=True) at startup drops entries whose writer (writer_pid + writer_start_time) is no longer running; a live writer keeps its entries (Prism #2069 r1). Parity-merge risk: upstream's whatsapp _is_connected carries the same 'enabled and extra' shape; a merge taking it brings the DEGRADED boot back with every upstream test green.",
     "lifecycle": "upstream-intended",
@@ -1325,11 +1606,12 @@
     ],
     "paths": [
       "hermes_cli/goal_turn_effects.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "gateway/run_goals.py",
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
-      "hermes_cli/config_defaults.py"
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "Ace 2026-10-22 13:43/14:06 PT (#github-alternatives, ruling option b): a goal armed with --checkin-minutes 30 got '[Continuing toward your standing goal]' every 2-6 min on a busy board (session 20261018_220948_05ec4d95, 12:12..13:48) because every kanban wake / review-deadman page / NO_REPLY answer was followed by a continuation turn that re-read unchanged state. Not a spacing timer: the continuation edge is gated on the turn's tool-call effect class; judge done/blocked/wait/budget verdicts still run every turn. Kill switch goals.nudge_on_read_only_turns: true.",
     "lifecycle": "fork-permanent",
@@ -1406,7 +1688,7 @@
   {
     "feature": "SessionDB periodic PASSIVE WAL checkpoint runs on its own connection, off SessionDB._lock",
     "tests": [
-      "tests/hermes_state/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock"
+      "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock"
     ],
     "paths": [
       "hermes_state.py",
@@ -1431,7 +1713,8 @@
       "tests/cron/test_claim_heartbeat_lock_free.py::test_fence_revalidates_definition_after_unlocked_row_read"
     ],
     "paths": [
-      "cron/jobs.py"
+      "cron/jobs.py",
+      "cron/jobs_*.py"
     ],
     "why": "2026-10-26 Apollo gateway (pid 23958): after #2287 py-spy still showed 14-21 threads waiting on cron _jobs_lock (6x fire_claim_fence, 3x heartbeat_fire_claim per dump), stalling cron dispatch. Fixed by hermes-agent#2320 (merge 0a77dddc9c6c, 2026-10-26): heartbeat_fire_claim/heartbeat_run_claim -> _refresh_claim_unlocked (owner-guarded UPDATE in its own BEGIN IMMEDIATE), fire_claim_fence reads _fast_job_view, _cached_definition parses jobs.json once per stamp; json mode keeps the locked path. Upstream has no _refresh_claim_unlocked (0 hits in upstream/main cron/jobs.py) and no runtime_state.db (#2287): PR shape is a re-author on top of an upstream port of #2287; repro = hold _jobs_lock and assert a heartbeat completes.",
     "lifecycle": "upstream-intended",
@@ -1523,9 +1806,7 @@
     "paths": [
       "gateway/pairing.py",
       "plugins/platforms/discord/adapter.py",
-      "plugins/platforms/discord/adapter_*.py",
-      "gateway/platforms/yuanbao.py",
-      "gateway/platforms/yuanbao_*.py"
+      "plugins/platforms/discord/adapter_*.py"
     ],
     "why": "2026-10-26 23:54 Apollo gateway (pid 95445) PHASE=event_loop_blocked 10 s: Discord on_message -> _discord_message_admission -> _is_pairing_approved_user -> PairingStore().__init__ -> _migrate_split_pairing_dirs (resolve/exists/mkdir/glob/json) on the loop for every admitted message. Fixed by hermes-agent#2368 (merge 6212a72bc961, 2026-10-27): migration latched per (home, active) only after success, new shared_pairing_store() keyed on the freshly resolved pairing dir, Discord admission + component auth and Yuanbao DM pairing switched to it; fail-closed unchanged. Upstream has gateway/pairing.py without shared_pairing_store (0 hits): PR shape is the pairing.py latch + shared store and the two adapter call sites; repro = 20 admission checks -> 1 migration.",
     "lifecycle": "upstream-intended",
@@ -1554,7 +1835,7 @@
       "tests/tools/test_async_delegation_compaction.py::test_compacted_other_attempt_writes_its_result_without_reopening"
     ],
     "paths": [
-      "tools/async_delegation.py",
+      "agent/subagents/background.py",
       "tools/async_delegation_*.py"
     ],
     "why": "2026-10-26 Apollo gateway py-spy: state/async-delegations.json had grown to ~10 MB for ~150 records and every locked_registry() enter re-ran json.loads (24-81 ms) plus a per-record sha256 (claim_completion_delivery enters once per delivered event): 13% of gateway GIL samples. Fixed by hermes-agent#2323 (merge efabaac983b5, 2026-10-27): _load caches on (mtime_ns, size, ino, sha256) and skips parse+checksum on a hit (content-hash confirm inside 2 s of mtime), write=True callers get a private copy, delivered terminal outbox bodies are compacted with payload_sha256 (live copy 10.1 MB -> 2.8 MB, pending events byte-identical). Upstream has no tools/async_delegation_store.py (path absent in upstream/main): PR shape is a re-author against upstream's delegation store; repro = 100 read enters on a 10 MB registry -> 1 parse. Not registered: test_unchanged_registry_parses_and_checksums_once (the 100-enters = 1-parse guard) is RED on fork/main itself on macOS: the harness per-test RSS budget trips at 1.00-1.03 GiB grown (limit 1.00 GiB) before its assertion runs.",
@@ -1599,7 +1880,8 @@
       "tests/cron/test_mirror_flush_single_flight.py::test_sibling_process_flushed_while_we_waited_skips_load_under_lock"
     ],
     "paths": [
-      "cron/jobs.py"
+      "cron/jobs.py",
+      "cron/jobs_*.py"
     ],
     "why": "2026-10-26 18:00 PT Apollo gateway (pid 4484) 12 py-spy dumps: 15-19 threads blocked on cron _jobs_lock in every dump, cron at 57% of GIL samples; the holder was always maybe_flush_runtime_mirror, and each queued thread re-ran load_jobs + _parse_jobs_file on the 1.36 MB jobs.json after the first flush had already written. Fixed by hermes-agent#2362 (merge 6c2250156a76, 2026-10-27): module _mirror_flush_gate taken non-blocking before _jobs_lock (force=True waits), then dirty_since + file stamp re-read under the lock before any load. Upstream has no maybe_flush_runtime_mirror / runtime_state.db (0 hits in upstream/main cron/): PR shape rides on an upstream port of #2287; repro = 8 threads leaving sections after the window -> 1 write, 0 re-reads.",
     "lifecycle": "upstream-intended",
@@ -1706,7 +1988,7 @@
       "gateway/run_goals.py",
       "gateway/run_inbound.py",
       "gateway/run_inbound_*.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "hermes_state.py",
       "hermes_state_*.py"
     ],
@@ -1816,9 +2098,10 @@
     "paths": [
       "gateway/session_recovery.py",
       "gateway/run_goals.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "hermes_cli/loops.py",
-      "hermes_cli/config_defaults.py"
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "Studio 2026-11-08 17:56 PT: 205 active goals, 190 on session ids no routing key pointed at (187 older than 7 days, oldest 2026-05-12); they never woke anyone but every 15 s idle-wake scan reloaded them. Apollo hand-cleared 187; nothing stopped regrowth. Ace 18:05 PT asked for GC that a fork update cannot drop. Card t_92fc3ff0. Upstream PR shape: retire in SessionStore's reset transition + reaper beside the goal idle-wake watcher.",
     "lifecycle": "upstream-intended",
@@ -1847,6 +2130,7 @@
       "gateway/run_inbound_*.py",
       "cli.py",
       "tui_gateway/methods_tools.py",
+      "tui_gateway/methods_tools_*.py",
       "tui_gateway/methods_slash.py",
       "tui_gateway/server.py",
       "tui_gateway/server_*.py",
@@ -1874,7 +2158,9 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/agent_init.py",
-      "hermes_cli/config_defaults.py"
+      "agent/agent_init_*.py",
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "Diverges upstream d99e2a29d6 (_canonicalize_tool_call_arguments, sort_keys=True). The claude-apx seat proxy splices the generated tool_use bytes back only on the instance holding the record, so a sorted caller sent different bytes from each instance of one seat and split the prompt cache (t_0299a988: 92.8% of replaced blocks differ by key order only; t_bcf59edc: 126 of 725 calls read under 20% after a door switch). The stored arguments are provider bytes on every path and json.loads keeps their order, so the unsorted form is still a pure function of the stored string. On a parity merge keep the sort_keys parameter, the keep-order memo key, both call sites and the switch read beside prompt_caching.cache_ttl in agent_init (merged config, so the managed overlay and env values count) (t_3b409d8a).",
     "lifecycle": "fork-permanent",
@@ -1890,6 +2176,7 @@
     "feature": "the gateway imports every first-party module at boot, before MCP discovery, so a checkout moved under it cannot mix code versions; HERMES_GATEWAY_BOOT_PRELOAD=0 turns it off",
     "tests": [
       "tests/fork_canaries/test_fork_canary_gateway_boot_preload.py",
+      "tests/fork_canaries/test_fork_canary_boot_preload_imports_clean.py",
       "tests/gateway/test_boot_preload.py",
       "tests/e2e/test_gateway_boot_preload_checkout_move.py"
     ],
@@ -1917,9 +2204,11 @@
     ],
     "paths": [
       "agent/memory_manager.py",
+      "agent/memory_manager_*.py",
       "agent/redact_cards.py",
       "agent/tool_dispatch_helpers.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "agent/transports/codex_event_projector.py",
       "agent/transports/hermes_tools_mcp_server.py",
       "agent/turn_context.py",
@@ -2017,6 +2306,7 @@
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/client_lifecycle.py",
@@ -2043,7 +2333,7 @@
       "gateway/run_turn_runner.py",
       "gateway/run_turn_runner_*.py",
       "hermes_cli/cli_agent_setup_mixin.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tui_gateway/session_auto_continue.py",
       "tui_gateway/session_workdir.py"
@@ -2080,7 +2370,9 @@
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/codex_runtime.py",
@@ -2118,6 +2410,7 @@
       "agent/chat_completion_helpers_*.py",
       "agent/context_ceilings.py",
       "agent/error_classifier.py",
+      "agent/error_classifier_*.py",
       "agent/fallback_capability.py",
       "agent/turn_api_request.py",
       "agent/turn_overflow.py"
@@ -2267,6 +2560,7 @@
     ],
     "paths": [
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/compaction_stats.py",
       "agent/compression_duration_log.py",
       "agent/conversation_compression.py",
@@ -2329,11 +2623,13 @@
     ],
     "paths": [
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/content_class.py",
       "agent/context_compressor.py",
       "agent/context_compressor_*.py",
-      "agent/context_engine.py",
+      "agent/context_engine/*.py",
       "agent/context_engine_*.py",
       "agent/conversation_compression.py",
       "agent/conversation_compression_*.py",
@@ -2341,6 +2637,7 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
       "tui_gateway/session_compression.py"
     ],
     "why": "A switch from a 1M to a 272K model kept the old trigger, and the rough estimate over-counts about 21 percent, so compaction fired 130K tokens early or not at all. Audit t_11272f83, id A14.",
@@ -2362,7 +2659,7 @@
     ],
     "paths": [
       "agent/codex_owner.py",
-      "agent/credential_pool.py",
+      "agent/credential_pool/*.py",
       "agent/credential_pool_*.py",
       "hermes_cli/auth_codex.py",
       "hermes_cli/auth_codex_*.py"
@@ -2386,6 +2683,7 @@
     ],
     "paths": [
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/codex_tier_notice.py",
       "agent/model_metadata.py",
       "agent/model_metadata_*.py",
@@ -2411,6 +2709,7 @@
     ],
     "paths": [
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/model_slots.py",
       "agent/turn_context.py",
       "agent/turn_context_*.py",
@@ -2453,8 +2752,11 @@
     ],
     "paths": [
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/moa_loop.py",
@@ -2465,6 +2767,7 @@
       "agent/usage_pricing.py",
       "agent/usage_pricing_*.py",
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/scheduler.py",
       "cron/scheduler_*.py",
       "cron/scheduler_preflight.py",
@@ -2482,12 +2785,12 @@
       "hermes_cli/model_switch.py",
       "hermes_cli/model_switch_*.py",
       "tools/cronjob_tools.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_config.py",
+      "agent/subagents/config.py",
       "tools/kanban_tools.py",
       "tools/kanban_tools_*.py",
-      "tools/x_search_tool.py"
+      "plugins/web/xai/x_search.py"
     ],
     "why": "2026-10-11: a card pinned to an id no lane serves got HTTP 404 on every dispatch for 8 h. Every writer validates the id through one resolver before it is stored. Audit t_11272f83, id A18.",
     "lifecycle": "fork-permanent",
@@ -2518,6 +2821,7 @@
     "paths": [
       "cron/fork_ext/fable_refusal.py",
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/scheduler.py",
       "cron/scheduler_*.py",
       "gateway/kanban_watchers.py",
@@ -2530,7 +2834,7 @@
       "hermes_cli/kanban_ops.py",
       "hermes_cli/kanban_output.py",
       "hermes_cli/model_policy.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py"
     ],
     "why": "Owner ruling: Fable and Mythos are orchestrator-only. The gate has to hold at card create, at override and at dispatch, and a cron run never uses Fable as primary or fallback (2026-12-22). Audit t_11272f83, id A19.",
@@ -2601,7 +2905,7 @@
       "gateway/slash_commands_session.py",
       "hermes_cli/cli_agent_setup_mixin.py",
       "hermes_cli/cli_commands_mixin.py",
-      "tools/delegate_tool_config.py"
+      "agent/subagents/config.py"
     ],
     "why": "Persistent reasoning is a session mode with its own wire shape. Treated as an effort level it reaches routes that reject it or is saved as the default. Audit t_11272f83, id A21.",
     "lifecycle": "upstream-intended",
@@ -2726,6 +3030,7 @@
     "paths": [
       "agent/auxiliary_attempt.py",
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/context_compressor.py",
       "agent/context_compressor_*.py",
       "agent/conversation_compression.py",
@@ -2747,6 +3052,7 @@
     ],
     "paths": [
       "agent/auxiliary_client.py",
+      "agent/auxiliary_client_*.py",
       "agent/fork_ext/gemini_bridge_claims.py"
     ],
     "why": "Auxiliary calls to gemini-bridge were recorded without a profile or task until the client sent the claim headers. Audit t_11272f83, id A28.",
@@ -2761,12 +3067,12 @@
   {
     "feature": "Relay lane identity and per-model relay capacity evidence",
     "tests": [
-      "tests/tools/test_delegate_child_cache_ttl.py",
+      "tests/agent/subagents/test_delegate_child_cache_ttl.py",
       "tests/agent/test_tool_args_key_order.py",
       "tests/agent/test_relay_lane_quota_state.py",
       "tests/agent/test_model_metadata_local_ctx.py",
       "tests/agent/test_model_metadata_local_ctx.py::TestRelayLaneSkipsLocalReprobe::test_relay_lane_with_known_window_makes_no_http_call",
-      "tests/tools/test_delegate_child_cache_ttl.py::test_explicit_1h_kept_on_subscription_lane",
+      "tests/agent/subagents/test_delegate_child_cache_ttl.py::test_explicit_1h_kept_on_subscription_lane",
       "tests/agent/test_banner_quota_cause_and_seat_bound.py",
       "tests/agent/test_wait_notice_capacity.py",
       "tests/fork_canaries/test_fork_canary_relay_door_lane_identity.py::test_a_credit_lane_door_failure_leaves_the_pooled_lanes_usable",
@@ -2779,13 +3085,13 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/conversation_loop.py",
-      "agent/credential_pool.py",
+      "agent/credential_pool/*.py",
       "agent/credential_pool_*.py",
       "agent/fork_ext/relay_capacity.py",
       "agent/model_metadata.py",
       "agent/model_metadata_*.py",
       "agent/relay_lanes.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py"
     ],
     "why": "Every Claude relay lane reaches the same subscriptions, so a per-lane quota verdict in the harness is wrong; the relay's own answer decides. Audit t_11272f83, id A29.",
@@ -2855,7 +3161,7 @@
       "tests/agent/test_shell_hooks_missing.py"
     ],
     "paths": [
-      "agent/shell_hooks.py",
+      "agent/shell_hooks/*.py",
       "agent/shell_hooks_*.py",
       "agent/shell_hooks_missing.py"
     ],
@@ -2925,7 +3231,7 @@
     ],
     "paths": [
       "run_agent.py",
-      "tools/delegate_tool_progress.py",
+      "agent/subagents/progress.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool.py",
@@ -2948,19 +3254,24 @@
       "tests/agent/test_empty_tool_name_loop_dampening.py",
       "tests/agent/test_tool_result_call_order.py",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_budget_replaced_tool_result_reload_replays_what_was_sent",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_interrupted_command_notice_is_not_hidden_by_the_spill_sidecar",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_interrupted_command_notice_survives_the_spill",
+      "tests/agent/test_turn_budget_durable_rows.py",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_dedupe_keeps_a_full_output_whose_newer_copy_replays_truncated",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_persisted_corruption_marker_clears_the_stored_sidecar",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar",
-      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_a_replacement_that_reaches_no_row_is_logged_once",
-      "tests/tools/test_tool_result_storage.py::TestSpillover::test_a_reused_call_id_keeps_the_earlier_spill"
+      "tests/tools/test_tool_result_storage.py::TestSpillover::test_a_reused_call_id_keeps_the_earlier_spill",
+      "tests/fork_canaries/test_fork_canary_spilled_result_replay.py::test_a_spilled_result_is_byte_stable_over_two_reloads",
+      "tests/fork_canaries/test_fork_canary_spilled_result_replay.py::test_a_row_the_earlier_release_stamped_still_replays_the_reference"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/session_persistence.py",
-      "tools/tool_result_storage.py"
+      "tools/results.py",
+      "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
+      "session_rules/tool_outcomes.py"
     ],
     "why": "A batch with one invalid call sent its results out of call order (relay 400), and steered or tool turns were stored with different bytes than were sent, so each next turn lost the prompt cache. Audit t_11272f83, id A35.",
     "lifecycle": "upstream-intended",
@@ -2997,7 +3308,8 @@
       "agent/turn_final_response.py",
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
-      "hermes_cli/config_defaults.py"
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "\"Operation interrupted\" rows were replayed as model text, and a model that copied a failed-turn notice had it delivered as its reply. Audit t_11272f83, id A36.",
     "lifecycle": "upstream-intended",
@@ -3019,6 +3331,7 @@
       "agent/session_persistence.py",
       "agent/tool_dispatch_helpers.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "agent/turn_context.py",
       "agent/turn_context_*.py",
       "agent/turn_iteration_prep.py"
@@ -3098,7 +3411,9 @@
     ],
     "paths": [
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/anthropic_adapter.py",
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
@@ -3113,7 +3428,7 @@
       "hermes_cli/models_*.py",
       "hermes_cli/models_catalog_static.py",
       "hermes_cli/oneshot.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tui_gateway/methods_config.py",
       "tui_gateway/methods_config_*.py",
@@ -3143,6 +3458,7 @@
     ],
     "paths": [
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/build_stage_clock.py",
       "agent/session_persistence.py",
       "agent/system_prompt.py",
@@ -3173,7 +3489,8 @@
     "paths": [
       "agent/turn_recovery.py",
       "agent/turn_recovery_*.py",
-      "agent/error_classifier.py"
+      "agent/error_classifier.py",
+      "agent/error_classifier_*.py"
     ],
     "why": "One malformed message array failed on every provider in the chain, and a relay's 503 with Retry-After was retried at once instead of waited out. Audit t_11272f83, id A42.",
     "lifecycle": "upstream-intended",
@@ -3382,6 +3699,7 @@
     "paths": [
       "cron/executions.py",
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/lanes.py",
       "cron/scheduler.py",
       "cron/scheduler_*.py",
@@ -3420,6 +3738,7 @@
     ],
     "paths": [
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/runtime_state.py",
       "cron/store_pair.py",
       "hermes_cli/backup.py",
@@ -3449,6 +3768,7 @@
     ],
     "paths": [
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/lifecycle_journal.py",
       "hermes_cli/cron.py",
       "hermes_cli/cron_*.py"
@@ -3539,6 +3859,7 @@
     "paths": [
       "cron/incidents.py",
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/scheduler.py",
       "cron/scheduler_*.py",
       "cron/script_findings.py"
@@ -3559,6 +3880,7 @@
     "paths": [
       "cron/job_env.py",
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/scheduler_script.py"
     ],
     "why": "A job's env field was never read, so a reaper armed through env ran in dry mode. Audit t_11272f83, id C07.",
@@ -3623,7 +3945,8 @@
       "tests/cron/test_registry_rewind.py"
     ],
     "paths": [
-      "cron/jobs.py"
+      "cron/jobs.py",
+      "cron/jobs_*.py"
     ],
     "why": "Interval jobs re-armed from their finish time and drifted a tick per run; a restored older jobs.json fired occurrences that had already run. Audit t_11272f83, id C10.",
     "lifecycle": "upstream-intended",
@@ -3683,6 +4006,7 @@
       "agent/turn_context.py",
       "agent/turn_context_*.py",
       "cron/jobs.py",
+      "cron/jobs_*.py",
       "cron/scheduler.py",
       "cron/scheduler_*.py",
       "tools/cronjob_tools.py"
@@ -3795,7 +4119,8 @@
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
       "gateway/turn_admission.py",
-      "hermes_cli/config_defaults.py"
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "2026-09-21: boot resumes took every executor slot and people's messages waited more than 30 minutes. Audit t_11272f83, id G04.",
     "lifecycle": "upstream-intended",
@@ -3841,7 +4166,8 @@
       "tests/gateway/test_watchdog_interrupted_turn_notice.py",
       "tests/gateway/test_turn_error_pager.py",
       "tests/gateway/test_async_delegation_session_binding.py",
-      "tests/gateway/test_async_delegation_session_binding.py::test_kanban_wake_dropped_by_child_refusal_pages"
+      "tests/gateway/test_async_delegation_session_binding.py::test_kanban_wake_pinned_to_a_child_reaches_its_human_owner",
+      "tests/gateway/test_async_delegation_session_binding.py::test_page_dropped_wake_once_per_room_episode"
     ],
     "paths": [
       "gateway/platforms/base.py",
@@ -3877,8 +4203,10 @@
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
       "plugins/platforms/matrix/adapter.py",
+      "plugins/platforms/matrix/adapter_*.py",
       "plugins/platforms/matrix/evidence.py",
-      "plugins/platforms/telegram/adapter.py"
+      "plugins/platforms/telegram/adapter.py",
+      "plugins/platforms/telegram/adapter_*.py"
     ],
     "why": "A replayed or shared-thread message could not be attributed to its sender. The adapter's own evidence is stored on the user row. Audit t_11272f83, id G07.",
     "lifecycle": "upstream-intended",
@@ -3906,7 +4234,7 @@
       "gateway/run_turn_runner_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
-      "tools/delegate_tool_child_run.py"
+      "agent/subagents/child_run.py"
     ],
     "why": "A 20-minute delegate call looked like a hang, and after a mid-turn reconnect the bubble kept editing through a dead adapter. Audit t_11272f83, id G08.",
     "lifecycle": "upstream-intended",
@@ -3961,6 +4289,29 @@
     ],
     "why": "On a busy session /model answered only after its save finished, and --reasoning was dropped without a word while the model switched. Audit t_11272f83, id G10.",
     "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "A steer nobody read in a cut turn: next turn exactly once after a new message, a restart or a timeout; dropped and logged on the person's Stop",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_steer_cut_turn.py",
+      "tests/gateway/test_stop_keeps_background_processes.py",
+      "tests/gateway/test_stop_keeps_background_delegations.py"
+    ],
+    "paths": [
+      "agent/interrupt_control.py",
+      "agent/turn_interrupt_exit.py",
+      "gateway/queue_mgmt.py",
+      "gateway/run_agent_cache.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py"
+    ],
+    "why": "Upstream moved the interrupt exit and the steer drain in parity slice 3 (lane 35). A steer dropped, doubled beside a queued copy, or handed back after a Stop shows only in chat. Stop also leaves background units and processes running (ruling R3-5).",
+    "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
     "surfaces": [
@@ -4030,7 +4381,7 @@
       "gateway/slash_commands_*.py",
       "hermes_state.py",
       "hermes_state_*.py",
-      "hermes_state_gateway.py"
+      "persistence/sqlite/gateway/*.py"
     ],
     "why": "A turn the person ended with /stop resumed by itself after a restart, and a stale resume could clear a newer stop. Audit t_11272f83, id G13.",
     "lifecycle": "upstream-intended",
@@ -4055,12 +4406,14 @@
     "paths": [
       "agent/session_persistence.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/run_startup.py",
       "gateway/run_turn_runner.py",
       "gateway/run_turn_runner_*.py",
-      "hermes_cli/config_defaults.py"
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py"
     ],
     "why": "2026-09-21 ruling: an interrupted turn always continues after a restart, except one ended with /stop. Audit t_11272f83, id G14.",
     "lifecycle": "upstream-intended",
@@ -4082,7 +4435,7 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/run_notifications.py",
-      "hermes_cli/goals.py",
+      "hermes_cli/goals/*.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool_background.py"
@@ -4105,7 +4458,7 @@
     "paths": [
       "gateway/run_inbound.py",
       "gateway/run_inbound_*.py",
-      "tools/transcription_cloud.py"
+      "speech/transcription/cloud.py"
     ],
     "why": "A voice note that arrived while speech-to-text was starting, or that was cut by /stop, disappeared without a word. Audit t_11272f83, id G16.",
     "lifecycle": "upstream-intended",
@@ -4126,7 +4479,8 @@
     ],
     "paths": [
       "gateway/run_busy.py",
-      "gateway/run_notifications.py"
+      "gateway/run_notifications.py",
+      "gateway/run_notifications_*.py"
     ],
     "why": "2026-11-18: one refused watch event was re-injected every 2 s for 2 h while the session sat at its 32-item cap. Audit t_11272f83, id G17.",
     "lifecycle": "upstream-intended",
@@ -4161,11 +4515,9 @@
     "tests": [
       "tests/gateway/test_unavailable_skill_index.py",
       "tests/gateway/test_sessions_json_write_off_loop.py",
-      "tests/gateway/test_no_sync_fs_walk_on_loop.py",
-      "tests/gateway/test_weixin_state_write_off_loop.py"
+      "tests/gateway/test_no_sync_fs_walk_on_loop.py"
     ],
     "paths": [
-      "gateway/platforms/weixin.py",
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/session.py",
@@ -4196,7 +4548,7 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "tools/environments/local.py",
-      "tools/environments/local_*.py",
+      "terminal_backends/local*.py",
       "tools/spawn_nofork.py"
     ],
     "why": "A child forked without exec inherited the asyncio wakeup fd, so a SIGTERM sent to the child ran the gateway's own shutdown handler. Audit t_11272f83, id G20.",
@@ -4304,6 +4656,7 @@
       "gateway/admitted_completion_sweep.py",
       "gateway/dead_home_wake.py",
       "gateway/run_notifications.py",
+      "gateway/run_notifications_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py"
     ],
@@ -4379,14 +4732,11 @@
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_chat_turn]",
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_subagent]",
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
-      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
-      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
-      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]",
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged",
       "tests/gateway/test_plugin_command_channel_context.py::test_plugin_command_sees_channel_context"
     ],
     "paths": [
-      "tools/send_message_tool.py"
+      "gateway/outbound/send.py"
     ],
     "why": "A send_message with no target went to the home channel, sometimes a different server, and plugin commands showed another channel's figures. Audit t_11272f83, id G28.",
     "lifecycle": "upstream-intended",
@@ -4445,7 +4795,7 @@
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
       "tools/discord_tool.py",
-      "tools/environments/local_env_policy.py"
+      "terminal_backends/local_env_policy.py"
     ],
     "why": "A reply to a page in a pages-only channel opened a session on the channel itself; native slash events in a thread carried no parent id. Audit t_11272f83, id D03.",
     "lifecycle": "upstream-intended",
@@ -4472,7 +4822,8 @@
       "gateway/run_adapters.py",
       "gateway/session.py",
       "gateway/session_*.py",
-      "hermes_state_messages.py",
+      "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py"
     ],
@@ -4492,9 +4843,7 @@
       "tests/gateway/test_discord_format.py",
       "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_backticked_angle_url_is_unwrapped",
       "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_backticked_url_without_angles_is_unwrapped_and_angled",
-      "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_real_inline_code_is_preserved",
-      "tests/gateway/test_discord_split_cap.py::TestCapSplitChunks::test_over_cap_keeps_head_and_tail",
-      "tests/gateway/test_discord_split_cap.py::TestSendCap::test_send_caps_split_flood_and_keeps_conclusion"
+      "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_real_inline_code_is_preserved"
     ],
     "paths": [
       "gateway/platforms/base.py",
@@ -4505,7 +4854,8 @@
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
       "plugins/platforms/line/adapter.py",
-      "plugins/platforms/slack/adapter.py"
+      "plugins/platforms/slack/adapter.py",
+      "plugins/platforms/slack/adapter_*.py"
     ],
     "why": "Long replies lost their conclusion to a head-only cap, and links wrapped in backticks could not be clicked. Audit t_11272f83, id D05.",
     "lifecycle": "upstream-intended",
@@ -4527,7 +4877,7 @@
       "gateway/platforms/base_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
-      "plugins/platforms/discord/standalone_rate_limit.py"
+      "plugins/platforms/discord/standalone_rest.py"
     ],
     "why": "Native slash commands answered twice, and the standalone sender dropped a message on a 429. Audit t_11272f83, id D06.",
     "lifecycle": "upstream-intended",
@@ -4543,7 +4893,7 @@
     "tests": [
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_get_file_timeout_retries_then_caches_without_resend_prompt",
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_bad_request_surfaces_immediately_without_retry",
-      "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_download_timeout_stops_after_three_exponential_attempts",
+      "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_voice_download_timeout_stops_after_three_attempts",
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_media_download_uses_dedicated_generous_timeouts",
       "tests/gateway/test_telegram_documents.py::TestDocumentDownloadBlock::test_oversized_voice_short_circuits_before_download_or_retry",
       "tests/gateway/test_telegram_network_reconnect.py::test_network_retry_tunables_default",
@@ -4551,7 +4901,8 @@
       "tests/gateway/test_telegram_network_reconnect.py::test_network_retry_tunables_ignore_garbage"
     ],
     "paths": [
-      "plugins/platforms/telegram/adapter.py"
+      "plugins/platforms/telegram/adapter.py",
+      "plugins/platforms/telegram/adapter_*.py"
     ],
     "why": "A voice note download failed three times at the 5 s JSON timeout, and a short DNS outage ended the platform after about 7 minutes. Audit t_11272f83, id T02.",
     "lifecycle": "upstream-intended",
@@ -4580,7 +4931,8 @@
       "gateway/session_recovery.py",
       "gateway/session_room_shape.py",
       "gateway/slash_commands_session.py",
-      "plugins/platforms/matrix/adapter.py"
+      "plugins/platforms/matrix/adapter.py",
+      "plugins/platforms/matrix/adapter_*.py"
     ],
     "why": "2026-10-28: a third member joined a Matrix DM, the route key changed shape and every later message died with SessionKeyConflict. Audit t_11272f83, id X01.",
     "lifecycle": "upstream-intended",
@@ -4859,7 +5211,7 @@
       "hermes_cli/kanban_drained_pin.py",
       "hermes_cli/kanban_pause_hold.py",
       "hermes_cli/kanban_unknown_pin.py",
-      "tools/async_delegation.py",
+      "agent/subagents/background.py",
       "tools/async_delegation_*.py"
     ],
     "why": "A paused host kept receiving cards, and a pin to a draining host waited 25 minutes with the wrong reason. Audit t_11272f83, id K04.",
@@ -4958,7 +5310,7 @@
       "tests/kanban/test_workspace_reclaim.py::test_held_done_card_is_captured_verified_and_deleted",
       "tests/kanban/test_workspace_reclaim.py::test_capture_whose_sha_does_not_verify_keeps_the_tree",
       "tests/kanban/test_workspace_reclaim.py::test_tree_changed_after_capture_is_held",
-      "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_before_deleting_it",
+      "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_and_keeps_the_tree",
       "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_failure_is_commented_and_never_blocks",
       "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_push_keeps_remote_url_out_of_argv",
       "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_ignores_preconfigured_alias_on_the_workspace_repo[pushurl]",
@@ -5187,7 +5539,6 @@
       "tests/hermes_cli/test_kanban_cohort_death.py",
       "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed",
       "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove",
-      "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
       "tests/plugins/test_kanban_comment_provenance_api.py::test_dashboard_post_comment_stamps_its_own_session"
     ],
     "paths": [
@@ -5570,6 +5921,7 @@
       "gateway/kanban_watchers_common.py",
       "gateway/run_busy.py",
       "gateway/run_shutdown.py",
+      "gateway/run_shutdown_*.py",
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
       "hermes_cli/kanban.py",
@@ -5639,6 +5991,7 @@
     ],
     "paths": [
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "agent/turn_tool_round.py",
       "hermes_cli/kanban_browser_gate.py",
       "hermes_cli/kanban_browser_lease.py",
@@ -5658,7 +6011,7 @@
       "tools/browser_vault_tool.py",
       "tools/capability_gap_hooks.py",
       "tools/computer_use/tool.py",
-      "tools/environments/ssh.py",
+      "terminal_backends/ssh.py",
       "tools/rail_preflight.py",
       "tools/skills_tool.py",
       "tools/skills_tool_*.py",
@@ -5762,9 +6115,9 @@
       "gateway/run_inbound.py",
       "gateway/run_inbound_*.py",
       "hermes_cli/boomerang_command.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_child_run.py",
+      "agent/subagents/child_run.py",
       "tools/delegate_tool_fork.py",
       "tools/delegate_tool_routing.py"
     ],
@@ -5789,8 +6142,7 @@
       "tests/tools/test_delegation_unit_worker.py",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_dispatchers_command_line_runs_the_unit",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
-      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[8192-invalidating stale cache]",
-      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[131072-Reconciling stale]",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_codex_route_log_hides_the_url_password",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_client_log_hides_the_url_password",
       "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_env_refresh_log_hides_the_url_password",
@@ -5808,12 +6160,12 @@
       "hermes_cli/main.py",
       "hermes_cli/main_*.py",
       "hermes_cli/subcommands/delegation_unit.py",
-      "tools/async_delegation.py",
+      "agent/subagents/background.py",
       "tools/async_delegation_*.py",
       "tools/async_delegation_kanban.py",
       "tools/async_delegation_store.py",
       "tools/delegate_detached.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tools/delegation_unit_worker.py"
     ],
@@ -5842,13 +6194,13 @@
       "gateway/run.py",
       "gateway/run_*.py",
       "tools/delegate_pool_placement.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
       "tools/delegate_tool_admission.py",
       "tools/delegate_tool_sign_grant.py",
-      "tools/environments/delegated_child_qos.py",
+      "terminal_backends/delegated_child_qos.py",
       "tools/environments/local.py",
-      "tools/environments/local_*.py",
+      "terminal_backends/local*.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool.py",
@@ -5877,10 +6229,11 @@
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "run_agent.py",
-      "tools/delegate_tool.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_registry.py"
+      "agent/subagents/registry.py"
     ],
     "why": "A child that passed its wait limit was reported dead while it was still working, and its late result was dropped. Audit t_11272f83, id L04.",
     "lifecycle": "upstream-intended",
@@ -5903,6 +6256,7 @@
     ],
     "paths": [
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/turn_context.py",
       "agent/turn_context_*.py",
       "tools/memory_tool.py",
@@ -5957,6 +6311,113 @@
     ]
   },
   {
+    "feature": "A foreground terminal command in a chat turn returns its output (cap under the executor deadline)",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_gateway_foreground_terminal.py"
+    ],
+    "paths": [
+      "tools/terminal_tool.py",
+      "tools/terminal_tool_*.py",
+      "terminal_backends/process_registry_wait.py"
+    ],
+    "why": "Parity slice 3, lane 45: the fork's cap imported a name upstream had moved, and every foreground command in a gateway failed while the unit tests of both halves were green. Operator must-run line of card t_5e11545a.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "Boot resume reads the stored tail: finished sessions are not resumed, attempts are capped",
+    "tests": [
+      "tests/gateway/test_boot_resume_skips_finished_sessions.py",
+      "tests/gateway/test_boot_resume_attempt_cap.py"
+    ],
+    "paths": [
+      "gateway/run.py",
+      "gateway/run_*.py",
+      "gateway/auto_resume.py"
+    ],
+    "why": "Parity slice 3: runner._session_db became a storage handle without get_messages; the gate swallowed the AttributeError and resumed every session. The tests pinned the old stand-in and stayed green; they now read the runner's own handle (t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "The turn wrapper's session rebind keeps who asked and the turn's event",
+    "tests": [
+      "tests/gateway/test_approval_requester_queued_follow_up.py",
+      "tests/gateway/test_turn_origin.py"
+    ],
+    "paths": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
+      "gateway/session_context.py",
+      "gateway/session_context_*.py"
+    ],
+    "why": "The fork's _run_agent resets the session variables and binds them again from the source. Upstream added the actor and the event to that set; without the carry-over an approval names the wrong person and a wake has no origin (parity slice 3, t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "ntfy measures a prompt in bytes, so a command its send would cut is never offered for approval",
+    "tests": [
+      "tests/gateway/test_exec_approval_cutting_text_prompt.py::test_ntfy_counts_bytes_so_a_command_it_would_cut_is_never_offered_for_approval"
+    ],
+    "paths": [
+      "plugins/platforms/ntfy/adapter.py"
+    ],
+    "why": "The fork's ntfy send keeps head and tail of a body over 4096 bytes; upstream's approval prompt fits itself in the adapter's length unit, which was characters. A multi-byte command lost its middle beside /approve (parity slice 3, t_5e11545a).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "An internal wake reaches the model as written: no sender label, no @file expansion",
+    "tests": [
+      "tests/gateway/test_internal_wake_text_is_data.py"
+    ],
+    "paths": [
+      "gateway/run_inbound.py",
+      "gateway/run_inbound_*.py"
+    ],
+    "why": "Assembly ledger of parity slice 3, NO-GUARD line [04]: a label makes the wake speak as a person, and an @file in a child's result would attach a file (t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "A restart waits only for a delegation it would lose",
+    "tests": [
+      "tests/gateway/test_delegation_active_work_drain.py"
+    ],
+    "paths": [
+      "gateway/run_shutdown.py",
+      "gateway/run_shutdown_*.py"
+    ],
+    "why": "Assembly ledger of parity slice 3, NO-GUARD line [12]: kanban, detached and recorded units are adopted or re-dispatched by the next boot (t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
     "feature": "Terminal guards: pkill argument order, polling loops, script snapshots, shell lint on write, caps under the executor deadline",
     "tests": [
       "tests/tools/test_pkill_argorder_guard.py",
@@ -5968,10 +6429,10 @@
       "tests/tools/test_gateway_foreground_deafness.py::TestPollingLoopGuard::test_gateway_turn_refuses_the_incident_loop"
     ],
     "paths": [
-      "tools/file_operations_lint.py",
+      "tools/builtin/files/lint.py",
       "tools/file_operations_lint_*.py",
       "tools/file_operations_lint_shell.py",
-      "tools/file_tools_write_guards.py",
+      "tools/builtin/files/guards.py",
       "tools/pkill_argorder_guard.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py",
@@ -5994,36 +6455,35 @@
   {
     "feature": "ssh terminal backend: a timed-out command kills its remote group; keepalive fails a dead host fast",
     "tests": [
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_keepalive_flags",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_placed_worker_shell_carries_task_and_host_workspace",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_unplaced_or_delegated_shell_gets_no_kanban_identity",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_run_bash_tags_remote_command_with_its_run_token",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_kill_process_kills_the_client_then_the_remote_group",
-      "tests/tools/test_ssh_environment.py::TestBuildSSHCommand::test_force_kill_runs_a_kill_only_remote_kill_off_thread",
-      "tests/tools/test_ssh_environment.py::test_pidfile_location",
-      "tests/tools/test_ssh_environment.py::test_failed_runtime_write_removes_empty_file_before_fallback",
-      "tests/tools/test_ssh_environment.py::test_remote_group_kill_reaps_the_whole_tree",
-      "tests/tools/test_ssh_environment.py::test_runtime_dir_case_arms_parse_inside_command_substitution",
-      "tests/tools/test_ssh_environment.py::test_remote_deadline_hangs_up_the_command_and_spares_nohup",
-      "tests/tools/test_ssh_environment.py::test_remote_deadline_passes_stdin_and_status_and_leaves_no_watchdog",
-      "tests/tools/test_ssh_environment.py::test_remote_deadline_without_a_positive_timeout_sets_no_deadline",
-      "tests/tools/test_ssh_environment.py::test_finished_command_leaves_no_pidfile_and_kill_is_a_noop",
-      "tests/tools/test_ssh_environment.py::test_next_command_sweeps_a_pidfile_the_command_left",
-      "tests/tools/test_ssh_environment.py::test_kill_dollar_dollar_still_ends_the_command",
-      "tests/tools/test_ssh_environment.py::test_stale_pidfile_sweep_removes_dead_keeps_live_and_foreign",
-      "tests/tools/test_ssh_environment.py::test_stale_pidfile_sweep_without_dir_is_a_noop",
-      "tests/tools/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_env_with_a_live_foreground_command_is_not_reaped",
-      "tests/tools/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_sharing_a_busy_envs_master_is_not_reaped",
-      "tests/tools/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_without_a_command_is_still_reaped",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_dropped_connection_kills_the_remote_command_and_names_it",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_unreachable_host_still_names_the_failure",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_no_marker_and_nothing_running_is_named_without_claiming_a_lost_link",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_completed_command_with_cwd_marker_costs_no_probe",
-      "tests/tools/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_other_exit_codes_cost_no_probe",
-      "tests/tools/test_ssh_environment.py::test_remote_group_kill_reports_whether_it_killed_a_live_command"
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_keepalive_flags",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_placed_worker_shell_carries_task_and_host_workspace",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_unplaced_or_delegated_shell_gets_no_kanban_identity",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_run_bash_tags_remote_command_with_its_run_token",
+      "tests/terminal_backends/test_ssh_environment.py::TestBuildSSHCommand::test_kill_reaches_the_remote_group_and_the_client",
+      "tests/terminal_backends/test_ssh_environment.py::test_pidfile_location",
+      "tests/terminal_backends/test_ssh_environment.py::test_failed_runtime_write_removes_empty_file_before_fallback",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_group_kill_reaps_the_whole_tree",
+      "tests/terminal_backends/test_ssh_environment.py::test_runtime_dir_case_arms_parse_inside_command_substitution",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_deadline_hangs_up_the_command_and_spares_nohup",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_deadline_passes_stdin_and_status_and_leaves_no_watchdog",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_deadline_without_a_positive_timeout_sets_no_deadline",
+      "tests/terminal_backends/test_ssh_environment.py::test_finished_command_leaves_no_pidfile_and_kill_is_a_noop",
+      "tests/terminal_backends/test_ssh_environment.py::test_next_command_sweeps_a_pidfile_the_command_left",
+      "tests/terminal_backends/test_ssh_environment.py::test_kill_dollar_dollar_still_ends_the_command",
+      "tests/terminal_backends/test_ssh_environment.py::test_stale_pidfile_sweep_removes_dead_keeps_live_and_foreign",
+      "tests/terminal_backends/test_ssh_environment.py::test_stale_pidfile_sweep_without_dir_is_a_noop",
+      "tests/terminal_backends/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_env_with_a_live_foreground_command_is_not_reaped",
+      "tests/terminal_backends/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_sharing_a_busy_envs_master_is_not_reaped",
+      "tests/terminal_backends/test_ssh_environment.py::TestIdleReaperSparesARunningCommand::test_idle_env_without_a_command_is_still_reaped",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_dropped_connection_kills_the_remote_command_and_names_it",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_unreachable_host_still_names_the_failure",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_no_marker_and_nothing_running_is_named_without_claiming_a_lost_link",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_completed_command_with_cwd_marker_costs_no_probe",
+      "tests/terminal_backends/test_ssh_environment.py::TestLostConnectionIsNamedAndTheRemoteCommandDecided::test_other_exit_codes_cost_no_probe",
+      "tests/terminal_backends/test_ssh_environment.py::test_remote_group_kill_reports_whether_it_killed_a_live_command"
     ],
     "paths": [
-      "tools/environments/ssh.py"
+      "terminal_backends/ssh.py"
     ],
     "why": "A timed-out command kept running on the remote host, and a dead pool host held a tool call for the whole timeout. Audit t_11272f83, id L08.",
     "lifecycle": "upstream-intended",
@@ -6054,14 +6514,13 @@
   {
     "feature": "MCP: a write refused with \"session not found\" is resent; in-flight call fails fast when its session is lost",
     "tests": [
-      "tests/tools/test_mcp_tool_session_expired.py",
+      "tests/tools/mcp/test_mcp_fork_contracts.py",
       "tests/tools/test_mcp_http_inflight_session_loss.py",
-      "tests/tools/test_mcp_tool_session_expired.py::test_write_refused_by_404_is_resent_once"
+      "tests/tools/mcp/test_mcp_fork_contracts.py::test_write_refused_by_404_is_resent_once"
     ],
     "paths": [
-      "tools/mcp_tool_handlers.py",
-      "tools/mcp_tool_transport.py",
-      "tools/mcp_tool_health.py"
+      "tools/mcp/handlers.py",
+      "tools/mcp/*.py"
     ],
     "why": "After an MCP server restart a refused write was lost, and an in-flight call hung for the full tool timeout. Audit t_11272f83, id L10.",
     "lifecycle": "upstream-intended",
@@ -6077,7 +6536,7 @@
     "tests": [
       "tests/tools/test_registry_unknown_args.py",
       "tests/tools/test_code_kernel_parallel_rpc.py",
-      "tests/tools/test_file_operations.py::TestWriteFilePostWriteVerification::test_write_file_fails_when_content_clobbered",
+      "tests/tools/builtin/files/test_fork_file_tools.py::test_write_file_fails_when_content_clobbered",
       "tests/tools/test_vision_native_fast_path.py::TestHandleVisionAnalyzeFastPath::test_path_aliases_resolve_like_image_url"
     ],
     "paths": [
@@ -6088,7 +6547,7 @@
       "tools/registry.py",
       "tools/vision_tools.py",
       "tools/vision_tools_*.py",
-      "tools/file_operations.py",
+      "tools/builtin/files/operations.py",
       "tools/file_operations_*.py"
     ],
     "why": "A misspelled argument was dropped in silence and the tool ran with defaults; a write that did not persist reported success. Audit t_11272f83, id L11.",
@@ -6242,7 +6701,7 @@
       "hermes_cli/setup_*.py",
       "hermes_cli/update_cmd.py",
       "hermes_cli/update_cmd_*.py",
-      "hermes_state_repair.py",
+      "persistence/sqlite/_state/repair.py",
       "tools/self_repo_guard.py"
     ],
     "why": "A printed remedy with a leading dash or a space failed when it was pasted. Audit t_11272f83, id S05.",
@@ -6265,7 +6724,7 @@
       "gateway/goal_status_delivery.py",
       "gateway/run_goals.py",
       "hermes_cli/goal_judge_chain.py",
-      "hermes_cli/goals.py"
+      "hermes_cli/goals/*.py"
     ],
     "why": "A judge timeout stopped a goal loop although a fallback was configured, and a parked goal posted a line on every check. Audit t_11272f83, id S06.",
     "lifecycle": "upstream-intended",
@@ -6280,10 +6739,10 @@
   {
     "feature": "state.db write lock: holder ledger, hold history, side checkpointer",
     "tests": [
-      "tests/hermes_state/test_writer_autocheckpoint_off.py",
-      "tests/hermes_state/test_write_lock_hold_history.py",
-      "tests/hermes_state/test_write_lock_holder_ledger.py",
-      "tests/hermes_state/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock::test_the_interval_writer_does_not_wait_for_the_checkpoint"
+      "tests/persistence_sqlite/core/test_writer_autocheckpoint_off.py",
+      "tests/persistence_sqlite/core/test_write_lock_hold_history.py",
+      "tests/persistence_sqlite/core/test_write_lock_holder_ledger.py",
+      "tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py::TestCheckpointNeverHoldsTheWriteLock::test_the_interval_writer_does_not_wait_for_the_checkpoint"
     ],
     "paths": [
       "agent/turn_explainers.py",
@@ -6291,8 +6750,8 @@
       "gateway/run_*.py",
       "hermes_state.py",
       "hermes_state_*.py",
-      "hermes_state_lockowners.py",
-      "hermes_state_maintenance.py"
+      "persistence/sqlite/_state/lockowners.py",
+      "persistence/sqlite/_state/*.py"
     ],
     "why": "2026-10-18: three surfaces failed with \"database is locked\" and nothing named the holder. Audit t_11272f83, id S07.",
     "lifecycle": "upstream-intended",
@@ -6308,14 +6767,14 @@
     "feature": "Session list and search: platform name match, archive retires routing, trigram gate",
     "tests": [
       "tests/tui_gateway/test_desktop_auto_resume.py",
-      "tests/hermes_state/test_session_list_denorm_acceptance.py",
-      "tests/test_hermes_state_core.py",
-      "tests/test_hermes_state_maintenance.py::TestCompressionChainProjection",
-      "tests/hermes_state/test_archive_retires_routing.py",
+      "tests/persistence_sqlite/core/test_session_list_denorm_acceptance.py",
+      "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py",
+      "tests/persistence_sqlite/conversation_store/test_compression_chain_projection.py",
+      "tests/persistence_sqlite/core/test_archive_retires_routing.py",
       "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_info_says_the_session_is_pinned",
-      "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
-      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
-      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+      "tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions",
+      "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_platform_only_query_matches_platform_sessions",
+      "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_channel_and_thread_names_match",
       "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_list_says_which_sessions_are_pinned"
     ],
     "paths": [
@@ -6323,15 +6782,16 @@
       "gateway/run_turn_runner_*.py",
       "hermes_state.py",
       "hermes_state_*.py",
-      "hermes_state_compression.py",
-      "hermes_state_gateway.py",
-      "hermes_state_maintenance.py",
-      "hermes_state_messages.py",
-      "hermes_state_portability.py",
-      "hermes_state_profile_repair.py",
-      "hermes_state_schema.py",
-      "hermes_state_sessions.py",
-      "hermes_state_usage.py",
+      "persistence/sqlite/conversation/_store/compression.py",
+      "persistence/sqlite/gateway/*.py",
+      "persistence/sqlite/_state/*.py",
+      "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
+      "persistence/sqlite/conversation/_store/portability.py",
+      "persistence/sqlite/_state/repair.py",
+      "persistence/sqlite/_schema*.py",
+      "persistence/sqlite/conversation/_store/sessions.py",
+      "persistence/sqlite/conversation/_store/usage.py",
       "tui_gateway/methods_session.py",
       "tui_gateway/methods_session_*.py",
       "tui_gateway/server.py",
@@ -6359,6 +6819,7 @@
       "hermes_cli/auth.py",
       "hermes_cli/auth_*.py",
       "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
       "hermes_cli/lazy_registry.py",
       "hermes_cli/models.py",
       "hermes_cli/models_*.py"
@@ -6393,7 +6854,7 @@
   {
     "feature": "A test process is refused the live home, state.db and board (hermes_test_context); cwd probe survives a dead mount",
     "tests": [
-      "tests/hermes_state/test_session_db_leak_sweep.py",
+      "tests/persistence_sqlite/core/test_holder_leak_sweep.py",
       "tests/test_proc_cwd.py",
       "tests/hermes_cli/test_managed_scope_test_context.py",
       "tests/hermes_cli/test_kanban_worker_leftover_reap.py",
@@ -6404,8 +6865,9 @@
       "hermes_cli/kanban_db_*.py",
       "hermes_cli/managed_scope.py",
       "hermes_constants_scratch.py",
+      "hermes_constants_scratch_*.py",
       "hermes_proc_cwd.py",
-      "hermes_state_guard.py",
+      "persistence/sqlite/_state/guard.py",
       "hermes_test_context.py"
     ],
     "why": "A pytest run that opened the live board or state.db changed production data; psutil cwd() on a dead NFS mount froze the dispatcher. Audit t_11272f83, id S11.",
@@ -6430,7 +6892,7 @@
       "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_in_process_turn",
       "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_the_footer_rides_the_final_message_as_metadata",
       "tests/tui_gateway/test_tui_gateway_server.py::test_session_resume_does_not_rebind_after_client_gone_interrupt_claim",
-      "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+      "tests/tui_gateway/test_tui_gateway_server_history_guards.py::test_interrupt_only_clears_own_session_pending",
       "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_no_footer_unless_it_is_switched_on"
     ],
     "paths": [
@@ -6457,10 +6919,10 @@
       "tests/acp_adapter/test_acp_delegate_inline.py"
     ],
     "paths": [
-      "acp_adapter/server.py",
-      "tools/delegate_tool.py",
+      "acp_adapter/*.py",
+      "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "tools/delegate_tool_dispatch.py"
+      "agent/subagents/*.py"
     ],
     "why": "An ACP client has no consumer for a background completion, so the child's result was never shown. Audit t_11272f83, id U02.",
     "lifecycle": "upstream-intended",
@@ -6485,6 +6947,7 @@
       "gateway/kanban_watchers.py",
       "gateway/kanban_watchers_*.py",
       "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
       "hermes_cli/kanban.py",
       "hermes_cli/kanban_*.py",
       "hermes_cli/kanban_db.py",
@@ -6572,6 +7035,7 @@
     ],
     "paths": [
       "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
       "hermes_cli/kanban.py",
       "hermes_cli/kanban_*.py",
       "hermes_cli/kanban_db.py",
@@ -6645,7 +7109,8 @@
     "paths": [
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
-      "agent/error_classifier.py"
+      "agent/error_classifier.py",
+      "agent/error_classifier_*.py"
     ],
     "why": "A pool box that accepted a request and stalled cost three full retries before failover, and lane errors were classed from their HTTP status alone. Audit t_11272f83, id A49.",
     "lifecycle": "fork-permanent",
@@ -6703,7 +7168,7 @@
       "tests/context_engine/test_anchored_trigger_no_double_skew.py"
     ],
     "paths": [
-      "agent/context_engine.py",
+      "agent/context_engine/*.py",
       "agent/context_engine_*.py",
       "agent/turn_api_call.py",
       "agent/turn_context.py",
@@ -6727,6 +7192,7 @@
     ],
     "paths": [
       "gateway/run_shutdown.py",
+      "gateway/run_shutdown_*.py",
       "tools/process_registry.py",
       "tools/process_registry_*.py"
     ],
@@ -6768,6 +7234,7 @@
     "paths": [
       "gateway/platforms/api_server_runs.py",
       "gateway/run_shutdown.py",
+      "gateway/run_shutdown_*.py",
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
       "gateway/slash_commands_session.py",
@@ -6789,8 +7256,8 @@
       "tests/tools/test_docker_mounted_host_session_cwd.py"
     ],
     "paths": [
-      "tools/environments/base_output.py",
-      "tools/environments/base_session_env.py"
+      "terminal_backends/environment_output.py",
+      "terminal_backends/environment_session_env.py"
     ],
     "why": "Worker identity variables leaked from one execution into every later shell of the same backend, and the terminal returned empty output with exit 0 for every command. Audit t_11272f83, id L13.",
     "lifecycle": "upstream-intended",
@@ -7012,7 +7479,6 @@
       "tests/agent/test_commit_memory_session_context_engine.py::test_commit_memory_session_notifies_context_engine",
       "tests/gateway/test_undo_redo_half_turn.py::test_cached_agent_evicted_after_undo_and_after_redo",
       "tests/gateway/test_api_delegation_delivery_contract.py::test_detached_dispatch_requires_a_declared_consumer",
-      "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted",
       "tests/agent/test_compression_boundary_hook.py::TestCompressionBoundaryHook::test_on_session_start_called_with_compression_boundary",
       "tests/agent/test_api_content_midturn_lcm_compaction.py::test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent[live-shape]",
       "tests/agent/test_fallback_unclassified_dead_letter.py::test_body_scrub_drops_leak_corpus",
@@ -7021,15 +7487,18 @@
     "paths": [
       "acp_adapter/session.py",
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "agent/conversation_compression.py",
       "agent/conversation_compression_*.py",
       "agent/fallback_events.py",
       "agent/tool_executor.py",
+      "agent/tool_executor_*.py",
       "gateway/auto_resume.py",
       "gateway/platforms/api_server.py",
       "gateway/platforms/api_server_*.py",
       "gateway/platforms/api_server_openai_routes.py",
       "gateway/session_transcript.py",
+      "gateway/session_transcript_*.py",
       "hermes_cli/cli_agent_setup_mixin.py",
       "hermes_cli/cli_session_mixin.py",
       "hermes_cli/goal_turn_effects.py",
@@ -7048,11 +7517,36 @@
     ]
   },
   {
+    "feature": "A session stored before message uids existed is compacted and resumed without a duplicate live message or old rows left in the live history",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py::test_a_held_message_is_live_once_after_compaction_and_resume"
+    ],
+    "paths": [
+      "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
+      "persistence/sqlite/_schema.py",
+      "persistence/sqlite/_schema_*.py",
+      "agent/conversation_compression.py",
+      "agent/conversation_compression_*.py",
+      "hermes_state.py",
+      "hermes_state_*.py"
+    ],
+    "why": "Operator ruling for parity slice 3 (lane 23 decision 1, 2026-12-23): upstream's compactor matches a held message to its stored row by message_uid only, and the fork's match by unique text was not carried. Rows written before the column have no uid until the bounded backfill reaches them, so the case that match served is pinned: compaction in place and into a new segment, uids minted or still missing, held with the stored time and with include_timestamp=False.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py (RED-proof: see card t_b61ffeec)"
+  },
+  {
     "feature": "google-ai-ultra provider from the vendored google plugin: registration, its own client, refresh before expiry, rotated refresh token stored",
     "tests": [
       "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it",
       "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_with_time_left_is_used_as_is",
-      "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone",
+      "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_ships_no_bundled_gemini",
       "tests/plugins/model_providers/test_google_ai_ultra.py::test_explicit_effort_wins_over_suffix",
       "tests/plugins/model_providers/test_google_ai_ultra.py::test_pool_refreshes_ultra_rows_ahead_of_expiry_and_keeps_grants_unforked",
       "tests/agent/test_provider_client_seam.py::test_an_out_of_tree_profile_supplies_the_client_through_create_openai_client",
@@ -7060,8 +7554,10 @@
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/auxiliary_client.py",
-      "agent/credential_pool.py",
+      "agent/auxiliary_client_*.py",
+      "agent/credential_pool/*.py",
       "agent/credential_pool_*.py",
       "agent/credential_pool_plugin.py",
       "hermes_cli/auth_oauth_grants.py",
@@ -7122,6 +7618,7 @@
     ],
     "paths": [
       "gateway/run_shutdown.py",
+      "gateway/run_shutdown_*.py",
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
       "gateway/slash_commands_session.py"
@@ -7140,7 +7637,6 @@
       "tests/agent/test_tool_row_sidecar_hygiene.py::test_every_rewrite_of_a_message_handles_its_sidecar",
       "tests/agent/test_tool_row_sidecar_hygiene.py::test_the_scan_goes_red_on_a_planted_rewrite",
       "tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped",
-      "tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar",
       "tests/gateway/test_api_server_responses_history_cap.py::test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar",
       "tests/gateway/test_api_server_responses_history_cap.py::test_cap_keeps_the_path_of_a_spilled_output",
       "tests/gateway/test_api_server_responses_history_cap.py::test_no_cap_leaves_a_wrong_spill_path",
@@ -7157,8 +7653,6 @@
       "agent/conversation_compression.py",
       "agent/conversation_compression_*.py",
       "gateway/platforms/api_server_openai_routes.py",
-      "gateway/platforms/yuanbao.py",
-      "gateway/platforms/yuanbao_*.py",
       "plugins/context_engine/lcm/bypass.py",
       "plugins/context_engine/lcm/compaction.py",
       "plugins/context_engine/lcm/engine.py",
@@ -7173,6 +7667,274 @@
     "surfaces": [
       "gateway",
       "cli"
+    ]
+  },
+  {
+    "feature": "tui_gateway/server.py overrides of split-sibling helpers are re-read when upstream changes the sibling body",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_tui_server_overrides.py"
+    ],
+    "paths": [
+      "tui_gateway/server.py",
+      "tui_gateway/*.py"
+    ],
+    "why": "server.py redefines helpers that upstream moved into split siblings (compress, busy submit, inflight failure, compute-host submit). The redefinition always wins, so an upstream fix to the sibling merges without a conflict and never runs. Found in parity slice 1 (2026-12-22, lane 03).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tui"
+    ]
+  },
+  {
+    "feature": "chats keep the fork's in-process queue while upstream's session authority runs: gateway.chat_queue_in_process, on unless set to false",
+    "tests": [
+      "tests/gateway/test_chat_queue_in_process_switch.py"
+    ],
+    "paths": [
+      "gateway/run_busy.py",
+      "gateway/run_runtime.py",
+      "gateway/run_runtime_*.py",
+      "gateway/run_runtime_init.py",
+      "gateway/run_config_loaders.py",
+      "gateway/run_plugin_injection.py",
+      "gateway/wake.py",
+      "gateway/wake_*.py",
+      "gateway/platforms/base.py",
+      "gateway/platforms/base_*.py"
+    ],
+    "why": "Upstream v0.23.0's shared runtime takes every busy message before the fork's handler, with no conflict and no config key. Queue verbs, /stop hold, steer placement, person-first order and the restart spool work on the in-process queue only (operator ruling, parity slice 2, lanes 09, 11 and 13).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a dispatcher-spawned kanban worker runs its turn in its own process, with the placement, browser lease and capability modes of its spawn, and registers its own shell hooks",
+    "tests": [
+      "tests/hermes_cli/test_kanban_worker_real_spawn_env.py",
+      "tests/hermes_cli/test_agent_host_shell_hook_coverage.py"
+    ],
+    "paths": [
+      "hermes_cli/kanban_db_dispatch.py",
+      "hermes_cli/cli_agent_setup_mixin.py",
+      "hermes_cli/main.py",
+      "hermes_cli/main_*.py"
+    ],
+    "why": "Upstream v0.23.0 makes the classic CLI a viewer of the shared gateway and launches workers through a gateway client: the spawn environment and the worker's pre_tool_call policy hooks would be dropped (operator ruling, parity slice 2, lane 19).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a background terminal command started for a bot DM carries completion_required",
+    "tests": [
+      "tests/tools/test_terminal_background_real_local.py"
+    ],
+    "paths": [
+      "tools/terminal_tool.py",
+      "tools/terminal_tool_*.py",
+      "tools/terminal_tool_background.py",
+      "tools/process_registry.py",
+      "tools/process_registry_*.py",
+      "tools/bot_mode_dm.py",
+      "tools/bot_mode_dm_*.py"
+    ],
+    "why": "terminal_tool passed completion_required to a function that did not take it, so bot DM delivery of a background command raised TypeError. Found and repaired in parity slice 2 (lane 08).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tools",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "gh credential probes skip a gh binary that is fronted by the fleet gh-shim, which refuses `gh auth token`",
+    "tests": [
+      "tests/hermes_cli/test_gh_shim.py"
+    ],
+    "paths": [
+      "hermes_cli/gh_shim.py",
+      "hermes_cli/git_credentials.py",
+      "hermes_cli/github_api.py"
+    ],
+    "why": "The check lived in hermes_cli/copilot_auth.py, which upstream deleted with the Copilot provider in v0.23.0; it moved to gh_shim.py in parity slice 2 (lane 01).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "an ACP agent that stops with a refusal returns text that carries the refusal marker",
+    "tests": [
+      "tests/agent/test_acp_refusal_marker.py"
+    ],
+    "paths": [
+      "agent/acp_client.py"
+    ],
+    "why": "Upstream v0.23.0 replaced agent/copilot_acp_client.py with agent/acp_client.py; the fork change was carried to the new file by hand in parity slice 2 (lane 01).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "agent"
+    ]
+  },
+  {
+    "feature": "language servers are capped per host, not per session",
+    "tests": [
+      "tests/agent/lsp/test_host_cap.py"
+    ],
+    "paths": [
+      "agent/lsp/*.py"
+    ],
+    "why": "Had no registry row (parity slice 2, lane 01).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "agent"
+    ]
+  },
+  {
+    "feature": "classic CLI reads through the gateway store: every --resume/undo transcript read, the interrupted-session nudge and the prompt refresh epoch are answered",
+    "tests": [
+      "tests/hermes_cli/test_surface_label_reader_fork_reads.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_session_store.py",
+      "hermes_cli/cli_agent_setup_mixin.py",
+      "hermes_cli/cli_session_mixin.py"
+    ],
+    "why": "Parity slice 3 broke all three without a failing import: a late --resume died, /undo N kept the undone turns, and the nudge was silently absent (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "a reply that resolves a paused goal is never judged against the goal that replaced it",
+    "tests": [
+      "tests/hermes_cli/test_goal_loop_rotation_race.py"
+    ],
+    "paths": [
+      "hermes_cli/goals/manager.py"
+    ],
+    "why": "Upstream's refreshing check_blocker plus the fork's stale-write retry judged the replacement goal on a turn it never saw (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "classic CLI: the route baseline follows a compression child, /reasoning persistent is session-only on the primary route, -z reports the tier the provider served",
+    "tests": [
+      "tests/hermes_cli/test_parity_s3_cli_guards.py"
+    ],
+    "paths": [
+      "hermes_cli/cli_abandoned_turn.py",
+      "hermes_cli/cli_commands_mixin.py",
+      "hermes_cli/oneshot.py"
+    ],
+    "why": "Re-applied by hand in parity slice 3 lane 10 with no test naming them (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "gateway service: an operator-owned LaunchDaemon is never written, and the migration preflight logs a sibling's missing token at DEBUG",
+    "tests": [
+      "tests/hermes_cli/test_parity_s3_cli_guards.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_launchd.py",
+      "hermes_cli/gateway_launchd_*.py",
+      "hermes_cli/gateway_migrate.py",
+      "hermes_cli/gateway_migrate_*.py"
+    ],
+    "why": "Re-applied by hand in parity slice 3 lane 11 with no test naming them (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "a kanban worker's CLI store answers the resume, title and empty-session calls",
+    "tests": [
+      "tests/hermes_cli/test_worker_session_store.py"
+    ],
+    "paths": [
+      "hermes_cli/worker_session_store.py",
+      "cli.py",
+      "hermes_cli/cli_agent_setup_mixin.py"
+    ],
+    "why": "Parity slice 3 left workers on upstream's plugin stand-in, which raises AttributeError for each (t_4ef80608).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "A heredoc written to a file and then run in the same command asks, and a floor command inside a data heredoc asks",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_heredoc_write_then_run.py"
+    ],
+    "paths": [
+      "approval/detection/fetch_exec.py",
+      "approval/detection/patterns.py",
+      "approval/gate.py"
+    ],
+    "why": "Upstream reads the body of a cat heredoc as data. Ruling 2 of lane 13 (parity slice 3, 2026-12-23) accepts that only while a command that writes such a body and then runs the file still asks, whatever the file is called. The first slice 3 merge also approved a root delete, mkfs or reboot in a data heredoc without a word, because each of the two scans left it to the other.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "The five fork tool modules stay in the fixed module list, so every fork tool is registered",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_tool_modules.py"
+    ],
+    "paths": [
+      "tools/registry.py",
+      "tools/browser_tool.py",
+      "tools/browser_tool_*.py",
+      "tools/mem0_remember_tool.py",
+      "tools/mixture_of_agents_tool.py",
+      "tools/session_model_tool.py",
+      "tools/skill_search.py"
+    ],
+    "why": "Upstream replaced the scan of tools/ with a fixed list in tools/registry.py. A fork module missing from it is silently absent: no import error, the model just has no such tool. Operator must-run of lane 45 (parity slice 3, 2026-12-23).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
     ]
   },
   {
@@ -7201,5 +7963,108 @@
     "surfaces": [
       "gateway"
     ]
+  },
+  {
+    "feature": "user model-provider plugins may share helper modules beside them",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_provider_shared_helpers.py"
+    ],
+    "paths": [
+      "providers/plugin_reload.py",
+      "providers/__init__.py"
+    ],
+    "why": "Upstream imports each $HERMES_HOME provider package from a frozen copy of that package alone. The fleet's packages in plugins/model-providers/ import _*.py helpers beside them, read lane-names.json there and reach the home's config/ and scripts/ through __file__. On the 2026-12-23 parity tree (b6868ab42406) 256 of 306 providers were gone, with 180,000 tests green. The copy now carries the helpers (one frozen version per process), links the data files and the home's config/ and scripts/, and keeps the folder's depth. Card t_d029360a.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ]
+  },
+  {
+    "feature": "Text a stop, watchdog or lease loss writes is never the person's next message; the turn it cut resumes after the restart",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_stop_text_not_a_message.py"
+    ],
+    "paths": [
+      "agent/interrupt_control.py",
+      "agent/turn_finalizer.py",
+      "agent/turn_facade_lease.py",
+      "agent/codex_runtime_*.py",
+      "agent/codex_runtime.py",
+      "gateway/run_*.py",
+      "gateway/run.py",
+      "gateway/run_turn_*.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_turn_runner_*.py",
+      "gateway/run_runtime_*.py",
+      "gateway/run_runtime.py",
+      "gateway/run_shutdown_*.py",
+      "gateway/run_shutdown.py",
+      "gateway/session_runtime_workers.py"
+    ],
+    "why": "Parity 2026-12-22 rehearsal: upstream's session runtime repeats its own stop sentence into a turn still running at the drain limit. The gateway knew control text by a list of sentences, so it stored \"Profile runtime is stopping\" as a user message, answered it after the restart and dropped the interrupted turn's resume. The interrupt's category now travels on the result as interrupt_reason. On a merge keep it on every result that carries interrupt_message, and keep a repeated shutdown stop from relabelling the first. Card t_fcf117f4.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "names and log lines the fleet's own scripts depend on",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_fleet_script_contract.py"
+    ],
+    "paths": [
+      "hermes_state.py",
+      "hermes_state_*.py",
+      "hermes_cli/auth.py",
+      "hermes_cli/auth_*.py",
+      "hermes_cli/debug.py",
+      "hermes_cli/debug_*.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
+      "gateway/restart_when_idle.py"
+    ],
+    "why": "hermes-home and hermes-skills scripts import these names and parse these log lines, and no test here runs those scripts. On the 2026-12-23 parity tree (05acd4a9e1c9) the weekly state.db prune, the no-reply watch, Spotify casting and the redaction of a model prompt were broken with 180,000 tests green. Upstream hashes the sender and chat in the inbound line; the fork keeps them, by operator ruling. Card t_37b02caa.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ]
+  },
+  {
+    "feature": "No client stops a running gateway: the dashboard, Desktop, the TUI, chat, cron and kanban report a gateway of another version and leave it running",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py",
+      "tests/fork_canaries/test_fork_canary_gateway_stop_callers.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_runtime.py",
+      "hermes_cli/gateway_runtime_*.py",
+      "hermes_cli/web_server_app.py",
+      "apps/desktop/electron/local-gateway.ts",
+      "hermes_cli/web_server_session_relay.py",
+      "hermes_cli/web_server_session_relay_*.py",
+      "hermes_cli/gateway_client.py",
+      "hermes_cli/webapp_launcher.py"
+    ],
+    "why": "2026-12-23 22:22:44: the dashboard restarted on parity tree 44c112094112, its session relay called ensure_gateway_runtime, and ensure sent SIGTERM to the default gateway because it still ran the old code. No restart was approved. Upstream defaults replace_existing to True; the fork defaults it to False and `gateway ensure` never passes True. The same stop sat in hermes webapp, Desktop's first attach, the Desktop backend's orphan reap and the webhook toggle; all removed. On a parity merge keep that default and those removals. Card t_2f060952.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "tui"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py (RED-proven t_2f060952: 7 of 7 red on 44c112094112)"
   }
 ]

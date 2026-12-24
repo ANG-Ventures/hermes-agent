@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 import agent.redact as redact
-from agent import secret_served as ss
+from agent import redact_vault_values, secret_served as ss
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_intake as kli
@@ -232,11 +232,11 @@ def test_triage_says_when_the_stores_cannot_be_read(board):
 
 @pytest.mark.parametrize("text", [
     BODY, "eyJ" + "a" * 30 + "." + "b" * 20, "Authorization: Bearer " + "q1W2" * 8, "x-api-key: abcdef",
-    "Bearer " + "q1W2" * 8, "postgres://u:pw123@db/x", "https://" + "tok3n" * 4 + "@github.com/x", "call +14155550123",
-    "ssn 123-45-6789", "-----" + "BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "12345678:" + "Ab3" * 12,
+    "Bearer " + "q1W2" * 8, "postgres://u:pw123@db/x", "https://" + "tok3n" * 4 + "@github.com/x",     "ssn 123-45-6789", "-----" + "BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "12345678:" + "Ab3" * 12,
     "API_KEY=" + "Ab3" * 8, "password: hunter2", '{"token": "' + "Ab3" * 8 + '"}', "a=1&token=zzz",
     '{\n "ssn": [\n  123456789\n ]\n}', "Nothing here.", "a plain list: 1, 2, 3"])
 def test_a_rule_is_named_exactly_when_the_redactor_changes_the_text(text):
+    """But for the harmless shapes and phone numbers it spares: tests/agent/test_redact_egress_decision.py."""
     assert bool(redact.egress_rules(text)) == (redact.redact_for_egress(text) != text)
 
 
@@ -251,10 +251,23 @@ def test_the_pattern_rules_do_not_depend_on_what_the_session_was_served(board, m
     assert redact.egress_rules(text) == before
 
 
+def test_a_text_held_for_a_harmless_shape_leaves_at_the_next_sync_and_a_known_value_in_that_shape_does_not(board):
+    """t_9ab6df44: no release is needed, for a text refused under the old rules (its row is planted) or a new one."""
+    episode = f"Inbox episode: inbox-ack:8183784c2d88:1798003578:{'0a1b2c3d' * 8}"
+    body = f"SUMMARY calls=12 sim_pass=12, call +14155550123, Put `X_API_KEY=local-eval-key` in it. {episode}"
+    card, known = _card(body=body), _card(title="Known", body="Put `X_API_KEY=local-test-key` in it.")
+    _plant("card", card, "body", body)
+    _vault("local-test-key")
+    out = cli("linear-sync")["stdout"]
+    assert _state(card) == lo.CONFIRMED and _refused(card) not in out, out
+    assert [i["description"] for i in board.issues.values()] == [body]
+    assert _refused(known) in out and "local-test-key" not in board.sent_text()
+
+
 # --- ruling R1: a known secret is what the vault calls one, in every process ----------------------------------------
 
-@pytest.mark.parametrize("value,cls", [(LABEL, "unknown"), (LABEL, ""), (LABEL, "unclassified"), ("Kd7Qx2m", "password"),
-                                       ("Kestrelville", "card")])
+@pytest.mark.parametrize("value,cls", [(LABEL, "unknown"), (LABEL, ""), (LABEL, "unclassified"),
+                                       ("https://wall.example.com/?view=Kd7Qx2m", "password"), ("Kestrel-ville", "card")])
 def test_a_value_merely_served_to_the_asking_session_does_not_refuse_a_text(board, monkeypatch, value, cls):
     body = f"the wall screen is {value}"
     card = _card(body=body)
@@ -596,7 +609,7 @@ def test_a_known_value_is_refused_by_name(board, monkeypatch, where):
     if where == "vault":
         _vault(OPAQUE)
     elif where == "registered":
-        monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+        monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})
         redact.register_credential_redaction_value("mcp:demo.token", OPAQUE)
     else:
         _serve(value, "s-here" if where == "this_session" else "s-elsewhere")
@@ -763,12 +776,12 @@ def test_the_stores_must_be_readable_to_release(board):
 def test_a_value_only_another_process_knew_is_never_releasable(board, monkeypatch, body):
     """E1's other half: process A registered the value, B did not; B sees a clean text, or only the false match."""
     card = _card(body=body)
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})
     if body.startswith(BODY):                                                # B refused it first: the row predates A
         assert _refused(card) in cli("linear-sync")["stdout"]
     redact.register_credential_redaction_value("mcp:demo.token", OPAQUE)     # A
     assert _refused(card) in cli("linear-sync")["stdout"]
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})          # B
+    monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})          # B
     step = _release(card)
     assert step["exit"] == 2 and "linear_known_secret" in step["stderr"], step
     assert _refused(card) in cli("linear-sync")["stdout"] and OPAQUE not in board.sent_text()

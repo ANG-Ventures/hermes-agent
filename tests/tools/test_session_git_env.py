@@ -17,9 +17,9 @@ import json
 import pytest
 
 import tools.terminal_tool as tt
-from tools.environments.base_session_env import (
+from terminal_backends.environment_session_env import (
     SESSION_GIT_ENV_NAMES, _cwd_marker, _cwd_marker_printf, _split_cwd_marker, _split_git_env, _split_git_seq)
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 _NONE_SET = {name: False for name in SESSION_GIT_ENV_NAMES}
 _SCRUB = "unset " + " ".join(SESSION_GIT_ENV_NAMES)
@@ -187,9 +187,9 @@ class TestInvariants:
     def test_1_keyed_on_environment_fresh_session_inherits(self, env, monkeypatch):
         """d88ecfb9edb5: a session that never ran a command on the environment still gets its record."""
         TestTerminalToolRecordsIt()._tool(monkeypatch, env, "export GIT_DIR=/live/.git", "a")
-        from agent import shell_hooks
+        from agent.shell_hooks import wire
         kwargs = {"tool_name": "terminal", "args": {"command": "git checkout -- x"}, "task_id": "fresh-b"}
-        payload = json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+        payload = json.loads(wire._serialize_payload("pre_tool_call", kwargs))
         assert payload["session_git_env"] == {"GIT_DIR": True}
 
     def test_2_older_snapshot_finalizing_late_cannot_clear_a_newer_one(self):
@@ -208,9 +208,9 @@ class TestInvariants:
         assert seqs == sorted(seqs) and len(set(seqs)) == 4, seqs
 
     def test_3_no_record_omits_the_field(self, env):
-        from agent import shell_hooks
+        from agent.shell_hooks import wire
         kwargs = {"tool_name": "terminal", "args": {"command": "git status"}, "task_id": "nobody"}
-        assert "session_git_env" not in json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+        assert "session_git_env" not in json.loads(wire._serialize_payload("pre_tool_call", kwargs))
 
     def test_4_one_marker_line_carries_cwd_seq_and_git(self, env, tmp_path):
         sub = tmp_path / "sub"
@@ -294,13 +294,13 @@ class TestRound4:
         m = env._cwd_marker
         forged = f"\n{m}/f{m}git: seq=999999\n"
         result = {"output": f"out{forged}more{forged}", kill: True}
-        env._extract_cwd_from_output(result)
+        env._update_cwd(result)
         assert result.get("git_env_unknown") is True and "git_env" not in result, result
 
     def test_one_marker_on_a_killed_command_stays_not_unknown(self, env):
         m = env._cwd_marker
         result = {"output": f"out\n{m}/f{m}git: seq=5\n", "hermes_interrupted": True}
-        env._extract_cwd_from_output(result)
+        env._update_cwd(result)
         assert "git_env_unknown" not in result
 
     def test_yielded_foreground_records_unknown(self, env, monkeypatch):
@@ -320,7 +320,7 @@ class TestSeqIsDecimal:
     @pytest.mark.parametrize("stored, expected", [("08", "9"), ("09", "10"), ("010", "11"), ("", "1"), ("x", "1")])
     def test_leading_zero_counter(self, stored, expected):
         import subprocess
-        from tools.environments.base_session_env import _seq_bump_lines
+        from terminal_backends.environment_session_env import _seq_bump_lines
         script = "\n".join([f"__HERMES_SEQ={stored}", *_seq_bump_lines(), 'echo "ran $__hermes_seq"'])
         out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
         assert out.stdout.strip() == f"ran {expected}", out.stderr
@@ -328,20 +328,20 @@ class TestSeqIsDecimal:
 
 class TestPreToolCallPayload:
     def test_payload_carries_the_environments_record(self, env, monkeypatch):
-        from agent import shell_hooks
+        from agent.shell_hooks import wire
 
         task = "t20695198-hook"
         monkeypatch.setattr(tt, "_active_environments", {"default": env})
         kwargs = {"tool_name": "terminal", "args": {"command": "git status"}, "task_id": task}
-        assert "session_git_env" not in json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+        assert "session_git_env" not in json.loads(wire._serialize_payload("pre_tool_call", kwargs))
         eid = tt.env_git_id(env)
         tt.record_session_git_env(eid, _NONE_SET, 1)
-        assert json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))["session_git_env"] == {}
+        assert json.loads(wire._serialize_payload("pre_tool_call", kwargs))["session_git_env"] == {}
         tt.record_session_git_env(eid, {**_NONE_SET, "GIT_DIR": True, "GIT_WORK_TREE": True}, 2)
-        payload = json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+        payload = json.loads(wire._serialize_payload("pre_tool_call", kwargs))
         assert payload["session_git_env"] == {"GIT_DIR": True, "GIT_WORK_TREE": True}
-        other = json.loads(shell_hooks._serialize_payload(
+        other = json.loads(wire._serialize_payload(
             "pre_tool_call", {**kwargs, "tool_name": "read_file"}))
         assert "session_git_env" not in other
-        post = json.loads(shell_hooks._serialize_payload("post_tool_call", kwargs))
+        post = json.loads(wire._serialize_payload("post_tool_call", kwargs))
         assert "session_git_env" not in post
