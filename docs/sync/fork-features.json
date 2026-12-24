@@ -5309,7 +5309,7 @@
       "tests/kanban/test_workspace_reclaim.py::test_held_done_card_is_captured_verified_and_deleted",
       "tests/kanban/test_workspace_reclaim.py::test_capture_whose_sha_does_not_verify_keeps_the_tree",
       "tests/kanban/test_workspace_reclaim.py::test_tree_changed_after_capture_is_held",
-      "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_before_deleting_it",
+      "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_and_keeps_the_tree",
       "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_failure_is_commented_and_never_blocks",
       "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_push_keeps_remote_url_out_of_argv",
       "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_ignores_preconfigured_alias_on_the_workspace_repo[pushurl]",
