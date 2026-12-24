@@ -114,6 +114,9 @@ _FORK_FORWARDED = {
     "_deployed_hermes_home_root": ("persistence.sqlite._state.guard", "_deployed_hermes_home_root"),
     "_production_state_roots": ("persistence.sqlite._holder", "_production_state_roots"),
     "_STATE_DB_GUARD_BYPASS": ("persistence.sqlite._holder", "_STATE_DB_GUARD_BYPASS"),
+    "_AUTO_PRUNE_STALE_OPEN_SOURCES": (
+        "persistence.sqlite.conversation._store.core", "_AUTO_PRUNE_STALE_OPEN_SOURCES"),
+    "_sql_session_last_active": ("persistence.sqlite.conversation._store.sql_common", "_sql_session_last_active"),
     "_STATE_DB_GUARD_BYPASS_ENV": ("persistence.sqlite._state.guard", "_STATE_DB_GUARD_BYPASS_ENV"),
 }
 
@@ -228,12 +231,26 @@ def _search_sort(sort: "Optional[str]", orders: "Any") -> "Any":
     return {order.value: order for order in orders}.get(key, orders.RELEVANCE)
 
 
+class _ForkForwardedAttribute:
+    """Fork: a class attribute that reads the ``_FORK_FORWARDED`` name it is assigned to."""
+
+    def __set_name__(self, owner: "type", name: "str") -> None:
+        self._name = name
+
+    def __get__(self, instance: "Any", owner: "Any" = None) -> "Any":
+        module, attr = _FORK_FORWARDED[self._name]
+        return getattr(_importlib.import_module(module), attr)
+
+
 class _SessionDB:
     """``SessionDB`` over one store handle: ``open_persistence`` for a writable store (``db_path`` must name a
     ``state.db``), ``open_persistence_reader`` with ``read_only``. Each method forwards to the handle's repositories
     and returns the dict, list or scalar shapes the old class returned. ``close()`` releases the handle; a writable
     ``SessionDB`` used afterwards opens the same store again with a warning, a read-only one raises. A writable one
     collected unclosed has its handle released on the reaper thread."""
+
+    # Fork: the fleet's state-db-close-orphans.py passes this list to ``sweep_orphaned_sessions``.
+    _AUTO_PRUNE_STALE_OPEN_SOURCES = _ForkForwardedAttribute()
 
     def __init__(self, db_path: "Optional[Path]" = None, read_only: "bool" = False) -> None:
         from persistence_assembly import profile_scope
@@ -563,6 +580,11 @@ class _SessionDB:
         if deleted_ids is not None:
             deleted_ids.extend(outcome.deleted_ids)
         return outcome.count
+
+    @_held
+    def sweep_orphaned_sessions(self, **kwargs: "Any") -> "list[str]":
+        """Fork: called by the fleet's state-db-close-orphans.py before each weekly prune."""
+        return [str(session_id) for session_id in self._store.maintenance.sweep_orphaned_sessions(**kwargs)]
 
     # -- state_meta ------------------------------------------------------------------------
     @_held

@@ -92,15 +92,14 @@ def _live_system_guard(request, monkeypatch):
     # the live psutil walk below. Static set keeps the fast path cheap.
     #
     # Fork hardening (#546 / t_24f73ced): the snapshot is taken LAZILY, on the first guarded
-    # signal, and keeps only children created before this fixture started: psutil's children()
-    # walks every pid on the host (~45-110 ms per test on a 1.1k-process Mac), and almost no test
-    # signals anything. Each entry keeps its create_time, so a recycled pid never matches.
+    # signal: psutil's children() walks every pid on the host (~45-110 ms per test on a
+    # 1.1k-process Mac), and almost no test signals anything. Every descendant alive then is ours,
+    # whenever it started: the signal may kill its parent, and init then adopts it (t_37b02caa).
+    # Each entry keeps its create_time, so a recycled pid never matches.
     try:
         import psutil as _psutil
     except Exception:
         _psutil = None
-    import time as _time
-    _fixture_started_at = _time.time()
     _initial_children_memo = []
 
     def _initial_children() -> dict:
@@ -110,11 +109,9 @@ def _live_system_guard(request, monkeypatch):
                 try:
                     for c in _psutil.Process(test_pid).children(recursive=True):
                         try:
-                            created = c.create_time()
+                            snap[c.pid] = c.create_time()
                         except Exception:
                             continue
-                        if created <= _fixture_started_at:
-                            snap[c.pid] = created
                 except Exception:
                     snap = {}
             _initial_children_memo.append(snap)
