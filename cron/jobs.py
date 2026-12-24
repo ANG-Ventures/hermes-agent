@@ -2004,7 +2004,8 @@ def _runtime_from_mirror(jobs: list[dict[str, Any]],
             _rs.apply_runtime(record, copy.deepcopy(runtime))
             if file_ids:
                 ids = runtime.get(_rs.COMPLETIONS) or []
-                record[_rs.COMPLETIONS] = [i for i in file_ids if i not in ids] + ids
+                # The file's last id is the latest run: older builds saved it there on every run.
+                record[_rs.COMPLETIONS] = [i for i in ids if i not in file_ids] + file_ids
             out.append(record)
     return out
 

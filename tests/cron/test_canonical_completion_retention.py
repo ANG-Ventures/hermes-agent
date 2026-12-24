@@ -131,6 +131,8 @@ def test_lost_database_recovers_the_mirror_runtime_of_a_job_whose_file_holds_onl
         _lose_database(store)
 
         jobs.load_jobs()
+        # The last id names the latest run (delivery_outcome settles only that one): jobs.json's, not a stale mirror's.
+        assert jobs.get_job(job_id)['canonical_completions'][-1] == 'run-1'
         jobs.update_job(job_id, {'name': 'renamed'})
         jobs.maybe_flush_runtime_mirror(force=True)
 
