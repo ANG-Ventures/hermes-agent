@@ -7529,15 +7529,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 or self._derive_auto_thread_name(message.content or "")
             ) if auto_threaded_channel is not None else None,
         )
-        media_urls, media_types, media_text_inlined, pending_text_injection = await self._collect_attachment_media(
-            list(message.attachments))
-        sender_media_count = len(media_urls)
-        if snapshot_attachments or referenced_attachments:   # forwarded or replied to: not the sender's own
-            _urls, _types, _inlined, _injection = await self._collect_attachment_media(
-                snapshot_attachments + referenced_attachments, others_files)
-            media_urls, media_types = media_urls + _urls, media_types + _types
-            media_text_inlined = media_text_inlined + _inlined
-            pending_text_injection = "\n\n".join(filter(None, (pending_text_injection, _injection))) or None
+        media_urls, media_types, media_text_inlined, pending_text_injection, sender_media_count = (
+            await self._collect_turn_media(message, snapshot_attachments + referenced_attachments, others_files))
         event_text, media_text_inlined = inline_document_text(normalized_content, pending_text_injection, media_text_inlined)
         # ── History backfill ─────────────────────────────────────────
         # With require_mention, messages between bot turns never reach the transcript; fetch

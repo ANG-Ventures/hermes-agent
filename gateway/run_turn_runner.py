@@ -1497,7 +1497,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 from gateway.response_filters import silence_allowed
                 # Where a bare marker would become the "needed a reply" warning, the agent ends a
                 # marker that follows a written reply on that reply, before transform/persistence.
-                agent._silence_marker_needs_reply = not silence_allowed(
+                agent._turn_sender_words, agent._silence_marker_needs_reply = ctx.sender_words, not silence_allowed(
                     ctx.persist_user_display_kind, ctx.reply_expected)
                 if (not agent._silence_marker_needs_reply and not ctx.mute_notification_reply
                         and ctx.source.platform == Platform.LOCAL and _accepts_keyword(agent.run_conversation, "hold_silence_reply")):
@@ -1505,7 +1505,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 try:
                     if turn_abandoned(ctx):  # history and attachment preparation can outlive the turn
                         raise TurnAbandoned(ctx.session_key)
-                    agent._turn_sender_words = ctx.sender_words   # read by the session_model tool's consent
                     result = agent.run_conversation(api_message, **kwargs)
                 finally:
                     agent._silence_marker_needs_reply = False

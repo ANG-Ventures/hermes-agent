@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbox_log
+from gateway import inbound_record, inbox_log
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
@@ -365,7 +365,6 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
 def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, event: Any) -> bool:
     """``verb(text)`` (the agent's ``steer``/``redirect``) and, when accepted, record the entry with *event*'s
     inbound record (``None`` for a steer with no platform message), which the steer row then carries."""
-    from gateway import inbound_record
     record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
     with lock if lock is not None else contextlib.nullcontext():
@@ -384,16 +383,13 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
 
 
 def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
-    """``(sender id, raw typed text)`` of a person's plain text message, or ``(sender id, his words)`` of one
-    whose own voice clip the gateway transcribed (``inbound_record.sender_words``), else None: no other
-    attachment, image or inlined file text counts as the sender's words for session_model. A batch that merged
-    several messages is refused: its text need not all be the sender's (the batch keeps the first source).
-    Where the adapter kept an inbound record (Telegram), a forwarded message is refused and the text is the
-    record's raw message text, not the event text the adapter expanded (hidden link targets)."""
+    """``(sender id, raw typed text)`` of a person's plain text message, or with his own transcribed voice clip
+    ``(sender id, inbound_record.sender_words)``, else None: no other attachment or inlined file text counts for
+    session_model. A batch that merged several messages is refused: its text need not all be the sender's. With an
+    inbound record (Telegram) a forward is refused and the text is the raw one, not the expanded (hidden links)."""
     try:
         if not internal and getattr(event, "_own_transcripts", None):
-            from gateway import inbound_record
-            sender, words = getattr(event.source, "user_id", None), inbound_record.sender_words(event)
+            sender, words = event.source.user_id, inbound_record.sender_words(event)
             return (str(sender), words) if sender and words else None
         if (internal or event is None or getattr(event, "internal", False)
                 or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
@@ -434,7 +430,6 @@ def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
-    from gateway import inbound_record
     with lock:
         for drained_text, entries in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:

@@ -152,7 +152,7 @@ def test_cron_seed_converges_to_inbound(lane, monkeypatch):
 async def test_event_says_which_clips_are_the_senders(lane, own, quoted, forwarded, count, clips):
     """t_73b5f25b: session_model consent counts the sender's own clip, never one he replied to or forwarded."""
     from gateway import inbound_record
-    runner, adapter, channel, source, human, received = lane
+    _runner, adapter, channel, _source, _human, received = lane
 
     def att(name):
         return SimpleNamespace(content_type="audio/ogg", filename=f"{name}.ogg", url=f"/tmp/{name}.ogg", size=1,

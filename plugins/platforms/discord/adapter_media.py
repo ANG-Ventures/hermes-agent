@@ -77,6 +77,17 @@ def _ogg_opus_duration(data: bytes) -> Optional[float]:
 class DiscordMediaMixin:
     REPLY_FILE_MAX_BYTES = _DISCORD_REPLY_FILE_MAX_BYTES
 
+    async def _collect_turn_media(self, message: Any, others: list, files_only: list) -> tuple:
+        """``_collect_attachment_media`` of the sender's own attachments, then of *others* (forwarded or replied
+        to), plus how many of ``media_urls`` are the sender's own (t_73b5f25b)."""
+        urls, types, inlined, injection = await self._collect_attachment_media(list(message.attachments))
+        own = len(urls)
+        if others:
+            more = await self._collect_attachment_media(others, files_only)
+            urls, types, inlined = urls + more[0], types + more[1], inlined + more[2]
+            injection = "\n\n".join(filter(None, (injection, more[3]))) or None
+        return urls, types, inlined, injection, own
+
     def reply_message_count(self, content: str, metadata: Optional[dict[str, Any]] = None) -> int:
         """Messages ``send(content)`` would post (its 2,000-char split of the formatted text)."""
         formatted = self.format_message(content)

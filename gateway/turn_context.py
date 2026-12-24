@@ -88,6 +88,7 @@ class TurnContext:
     title_user_message: Optional[str] = None
     persist_user_message: Optional[Any] = None
     # inbound_record.sender_words of the message that opened the turn; None when it had no transcribed clip.
+    # The runner hands it to the session_model tool's consent as ``agent._turn_sender_words``.
     sender_words: Optional[str] = None
     persist_user_timestamp: Optional[float] = None
     # display_kind of the persisted user row for a self-injected turn; DB-only, never sent.
