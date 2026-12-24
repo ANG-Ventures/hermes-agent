@@ -716,16 +716,22 @@ def find_script_receipt(
 
 def finish_execution(
     execution_id: str, *, success: bool, error: Optional[str] = None,
-    delivery_outcome: Optional[str] = None, cancelled: bool = False,
+    delivery_outcome: Optional[str] = None, cancelled: bool = False, findings: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Write a terminal result once; terminal attempts cannot be rewritten.
 
     Only the owning process may finish its attempt; receipt recovery for a departed owner
     settles through ``recover_receipted_execution``.
+
+    ``findings``: the script ended on its row's declared ``findings_rc``
+    (``jobs.is_declared_findings_exit``). The run did its work, so the row is ``completed``; its
+    ``error`` keeps the exit line behind ``findings: `` (t_6dd0fb05).
     """
     now = _hermes_now().isoformat()
-    status = "cancelled" if cancelled else ("completed" if success else "failed")
+    status = "cancelled" if cancelled else ("completed" if success or findings else "failed")
     detail = None if success else (str(error) if error else "unknown failure")
+    if findings and detail is not None:
+        detail = f"findings: {detail}"
     if detail is not None:
         # executions.db is durable like jobs.json: scrub raw error text before it lands on disk.
         from cron.jobs_error_text import sanitize_persisted_error

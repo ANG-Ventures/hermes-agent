@@ -2703,7 +2703,10 @@ def _run_no_agent_job(
             f"{output}\n\n"
             f"Time: {now_iso}"
         )
-        return False, f"{header}**Status:** script failed\n\n{output}\n", alert, output
+        exited = _SCRIPT_EXIT_RE.match(output)
+        findings = exited and is_declared_findings_exit(job, output)
+        status = f"findings (exit {exited.group(1)})" if exited and findings else "script failed"
+        return False, f"{header}**Status:** {status}\n\n{output}\n", alert, output
 
     # wakeAgent=false is a silent signal, same as empty stdout.
     if not _parse_wake_gate(output):
@@ -4044,7 +4047,10 @@ def _process_one_job(
 
         mark_job_run(job["id"], success, error, delivery_error=delivery_error, **_defer_kw)
         if execution_id:
-            finish_execution(execution_id, success=success, error=error)
+            if not success and is_declared_findings_exit(job, error):
+                finish_execution(execution_id, success=False, error=error, findings=True)
+            else:
+                finish_execution(execution_id, success=success, error=error)
         return {
             "processed": True,
             "success": success,
