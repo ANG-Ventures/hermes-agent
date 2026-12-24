@@ -532,6 +532,7 @@ _ORDINARY = [
     ("date", "2026-12-10T224100+0000"),
     ("percent", "12.34567%"),
     ("phone", "(805) 555-0142"), ("phone", "+1 805-555-0142"), ("phone", "8055550142"), ("phone", "+18055550142"),
+    ("phone", "+44 20 7946 0958"), ("phone", "+44 (0)20-7946.0958"), ("phone", "+442079460958"),
     ("email", "someone@example.com"),
     ("url", "https://example.com/account/settings"), ("url", "https://example.com/help/reset-your-password-here"),
     ("short", "ab12c-7"),
@@ -591,6 +592,41 @@ def test_secret_after_a_timestamp_is_still_masked(fleet, cls, line):
     assert set(_all_paths(fleet, f"use {secret} now")) == {f"use {_ss().MASK} now"}
 
 
+@pytest.mark.parametrize("cls", _FLOOR_CLASSES)
+@pytest.mark.parametrize("value", ["2026-12-10T22:41:00-987654321", "2026-12-10T22:41:00/987654321"])
+def test_digits_after_a_timestamp_are_not_its_fraction(fleet, cls, value):
+    """Prism fc353997ba50: only a literal dot starts fractional seconds."""
+    _record(fleet, "v.json", value)
+    _serve(fleet, "v.json", cls=cls)
+    assert set(_all_paths(fleet, f"it is {value} here")) == {f"it is {_ss().MASK} here"}
+
+
+@pytest.mark.parametrize("cls", _FLOOR_CLASSES)
+@pytest.mark.parametrize("value", ["(805)555 0142\n$1,234.56 USD", "(805)555 0142\n\n  $1,234.56 USD\n"])
+def test_block_of_ordinary_lines_is_never_masked(fleet, cls, value):
+    _record(fleet, "v.json", value)
+    _serve(fleet, "v.json", cls=cls)
+    for text in (f"it is {value} here", json.dumps({"v": value})):
+        assert set(_all_paths(fleet, text)) == {text}
+
+
+def test_block_with_one_secret_line_is_still_masked_whole(fleet):
+    _record(fleet, "v.json", "(805)555 0142\nk7Qp2xRa")
+    _serve(fleet, "v.json", cls="password")
+    assert set(_all_paths(fleet, "is (805)555 0142\nk7Qp2xRa here")) == {f"is {_ss().MASK} here"}
+
+
+def test_plus_number_outside_8_to_15_digits_is_no_phone():
+    assert _ss()._ordinary_shape("+4242 4242 4242 4242") == ""
+    assert _ss()._ordinary_shape("442079460958") == ""  # bare digits are not relaxed
+
+
+def test_block_of_short_codes_is_still_masked_whole(fleet):
+    _record(fleet, "v.json", "k7Q-p2\nm3V-t9")
+    _serve(fleet, "v.json", cls="recovery")
+    assert set(_all_paths(fleet, "is k7Q-p2\nm3V-t9 here")) == {f"is {_ss().MASK} here"}
+
+
 def test_secret_token_beside_an_ordinary_line_is_still_masked(fleet):
     _record(fleet, "v.json", "(805)555 0142\ncode k7Qp2xRa")
     _serve(fleet, "v.json", cls="password")
@@ -604,6 +640,16 @@ def test_short_form_masks_only_as_its_own_token(fleet):
         assert set(_all_paths(fleet, text)) == {text}
     for text in ("pw=k7Qp2xRa", '{"pw":"k7Qp2xRa"}', "is k7Qp2xRa.", "u:k7Qp2xRa@host", "a\\nk7Qp2xRa\\n"):
         assert set(_all_paths(fleet, text)) == {text.replace("k7Qp2xRa", _ss().MASK)}
+
+
+@pytest.mark.parametrize("around", ["\u00ab%s\u00bb", "a\n%s\n", "a\t%s\t", 'a"%s"'])
+def test_short_form_beside_a_json_escape_is_masked(fleet, around):
+    """Prism 9984ed033b25: the b of ``\\u00ab`` ends an escape, it is no letter before the value. The tool-result
+    pass may rewrite the escapes, so only the secret is compared."""
+    _record(fleet, "v.json", "k7Qp2xRa")
+    _serve(fleet, "v.json", cls="password")
+    for out in _all_paths(fleet, json.dumps({"pw": around % "k7Qp2xRa"})):
+        assert "k7Qp2xRa" not in out and _ss().MASK in out
 
 
 def test_long_form_masks_inside_a_longer_string(fleet):

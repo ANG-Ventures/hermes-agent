@@ -61,8 +61,8 @@ _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
 _DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
 # bcdef-83925, 4f2a-9c1e-77b0: equal-width hex groups of 4+ chars, a recovery code (needs a digit and a letter)
 _HEX_GROUPS = re.compile(r"[0-9A-Fa-f]{4,}(?:-[0-9A-Fa-f]{4,})+")
-# 2026-12-10[T22:41:00[.123]Z], nothing after it. The fraction's dot reads as "-" from _ordinary_shape.
-_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt]\d\d:?\d\d(?::?\d\d(?:[.-]\d{1,9})?)?(?:[Zz]|[+-]\d\d:?\d\d)?)?"
+# 2026-12-10[T22:41:00[.123]Z], nothing after it
+_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt]\d\d:?\d\d(?::?\d\d(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d\d:?\d\d)?)?"
                    r"|(\d{1,2})-(\d{1,2})-(\d{4})")
 
 
@@ -100,7 +100,8 @@ _ORDINARY = tuple((name, re.compile(rx, re.I)) for name, rx in (
     # stays masked. 555-0142 and (805)555 are what is left of a phone number once it is split into tokens.
     ("phone", r"(?:\+?1[\s.-]*)?(?:\(\d{3}\)[\s.-]*|\d{3}[\s.-]+)\d{3}[\s.-]*\d{4}"
               r"|(?:\+?1)?[2-9]\d\d[2-9]\d{6}|\d{3}[-.]\d{4}"
-              r"|(?:\+?1[.-]?)?(?:\(\d{3}\)[.-]?|\d{3}[.-])\d{3}"),
+              r"|(?:\+?1[.-]?)?(?:\(\d{3}\)[.-]?|\d{3}[.-])\d{3}"
+              r"|\+(?:[\s.()-]*\d){8,15}"),  # any country, only with its +
     ("email", r"[\w.%+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,24}"),
 ))
 _URL = re.compile(r"https?://[^/\s?#@]+((?:[/#][^\s?]*)?)", re.I)  # no login: the host ends at / or #
@@ -119,7 +120,7 @@ def _ordinary_shape(cand: str) -> str:
         for name, rx in _ORDINARY:
             if rx.fullmatch(t):
                 return name
-        if _is_date(re.sub(r"[/.]", "-", t)):
+        if _is_date(re.sub(r"[/.]", "-", t[:10]) + t[10:]):  # the date's separators, not its time's
             return "date"
         m = _URL.fullmatch(t)
         if m and not any(map(_token_part, re.split(r"[/#]", m.group(1)))):
@@ -273,12 +274,15 @@ def _forms(value: str, tokens: bool = True, notes: bool = False, skipped=None):
     ``notes``: only code-shaped tokens (``_code_token``). Each also as it reads inside JSON text when
     that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
+    # A block of ordinary lines is ordinary too. "short" is no ordinary text: a block of short codes stays a form.
+    lines = [_ordinary_shape(ln) for ln in value.splitlines() if ln.strip()]
+    block = "block" if all(s and s != "short" for s in lines) else ""
     # An ordinary line is not split: "12.34567 %" would leave "12.34567", which has no shape of its own.
     toks = [t for ln in value.splitlines() if not _ordinary_shape(ln) for t in ln.split()] if tokens else ()
     if notes:
         toks = [t for t in toks if _code_token(t)]
     for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *toks):
-        shape = _ordinary_shape(cand)
+        shape = _ordinary_shape(cand) or (block if cand.strip() == value.strip() else "")
         if shape:
             if skipped is not None and cand.strip():
                 skipped[cand.strip()] = shape
@@ -570,8 +574,8 @@ def _switch_on(home: str = "") -> bool:
     return on
 
 
-# Not next to a word character, nor joined to one by - or /. The n of a JSON ``\\n`` is not one.
-_BEFORE = r"(?:(?<![A-Za-z0-9_])(?<![A-Za-z0-9_][/-])|(?<=\\[nrt]))"
+# Not next to a word character, nor joined to one by - or /. The end of a JSON ``\\n`` or ``\\u00ab`` is not one.
+_BEFORE = r"(?:(?<![A-Za-z0-9_])(?<![A-Za-z0-9_][/-])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4}))"
 _AFTER = r"(?![A-Za-z0-9_]|[/-][A-Za-z0-9_])"
 
 
