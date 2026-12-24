@@ -235,12 +235,19 @@ def spawn(argv, env, stderr, cwd=None, timeout=_REPLY_TIMEOUT_S):
             if not isinstance(exc, (OSError, EOFError)):
                 raise
         finally:
-            for fd in (in_r, out_w, status_w) if pid else fds:
-                os.close(fd)
+            if not pid:
+                for fd in fds:
+                    os.close(fd)
         if not pid:
             return None
-        return SpawnedProcess(pid, process, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"),
-                              os.fdopen(status_r, "rb"))
+        try:
+            for fd in (in_r, out_w, status_w):
+                os.close(fd)
+            return SpawnedProcess(pid, process, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"),
+                                  os.fdopen(status_r, "rb"))
+        except BaseException:  # Ctrl-C here: the caller never gets a handle to end the process with
+            _kill_group(pid)
+            raise
     finally:
         _lock.release()
 

@@ -723,6 +723,8 @@ and hosted-room approval restrictions still apply.
 Answer a canonical clarification with `request_id`, `execution_generation`, and
 `answer` (a string). This authenticated endpoint and WebSocket `clarify.respond`
 resolve the same waiting tool; answering does not submit another inference turn.
+Only turns with an open approval channel can ask: `/v1/runs`, streaming Chat Completions, and `/api/sessions/{id}/chat/stream`. Non-streaming Chat Completions, `/v1/responses` (streaming or not), and `/api/sessions/{id}/chat` have none of their own, so unless an attached viewer can answer approvals, a flagged command there is decided at once by [`approvals.unattended_mode`](../security.md): the default `deny` refuses it and the tool result says so.
+
 MCP trust-gate consent — a write-capable tool on a server configured `trust: untrusted` — surfaces the same way: the run emits an `approval.request` event and parks in `waiting_for_approval` until this endpoint resolves it (`once` runs the tool, `deny` blocks it).
 
 ## Jobs API (background scheduled work)
