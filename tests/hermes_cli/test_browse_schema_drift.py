@@ -536,6 +536,17 @@ from fastapi import HTTPException
 from hermes_cli.web_server_sessions import _open_session_db_at_path
 
 phase = sys.argv[2]
+tick_s = 0.01
+if phase == "ddl-macos-barriers":
+    # macOS sets its write barriers on the fresh connection, and the first of them to need the schema
+    # parses all of it. Run them on every host, on a disk slow enough that the parse outlasts boot's wait.
+    import contextlib
+    import sqlite_support
+    def darwin_pragma(conn, pragma):
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute(pragma)
+    sqlite_support._darwin_pragma = darwin_pragma
+    tick_s = 0.05
 original = ssr.connect_tracked
 
 class SlowConnection:
@@ -549,7 +560,7 @@ class SlowConnection:
         return getattr(self._conn, name)
     def set_progress_handler(self, handler, n):
         def slow():
-            time.sleep(0.01)
+            time.sleep(tick_s)
             return handler() if handler is not None else 0
         return self._conn.set_progress_handler(slow, 5)
     def close(self):
@@ -583,7 +594,7 @@ except HTTPException as exc:
 
 
 @pytest.mark.platforms("linux", "macos")
-@pytest.mark.parametrize("phase", ["ddl"])
+@pytest.mark.parametrize("phase", ["ddl", "ddl-macos-barriers"])
 def test_slow_browse_reconcile_gives_up_inside_its_budget_and_boot_waits_it_out(tmp_path, phase):
     """R2-2: the busy timeout bounds lock contention, not SQL execution. A slow DDL must be
     interrupted at the browse budget (rolled back, retryable 503), and gateway boot's wait must

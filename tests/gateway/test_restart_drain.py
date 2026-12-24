@@ -618,7 +618,7 @@ async def test_posix_detached_restart_logs_helper_output_and_exit_status(monkeyp
     hermes_arg = shlex.quote(str(hermes_bin))
 
     monkeypatch.setattr(gateway_run, "_resolve_hermes_bin", lambda: [str(hermes_bin)])
-    monkeypatch.setattr(gateway_run.os, "getpid", lambda: 321)
+    monkeypatch.setattr(gateway_run.os, "getpid", lambda: 99_999_999)  # beyond any kernel's pid range: the probe below really waits on it
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     def fake_popen(cmd, **kwargs):
