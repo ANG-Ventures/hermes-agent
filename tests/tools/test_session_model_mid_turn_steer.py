@@ -657,7 +657,8 @@ async def test_an_edited_queued_caption_replaces_the_sent_one(tmp_path, monkeypa
     rig = _voice_rig(tmp_path, monkeypatch, "what do you think")
     event = _voice(sent, metadata=_tg(sent, message_id="m9", kind="voice"))
     rig.adapter._pending_messages = {rig.ka: event}
-    queue_mgmt.apply_management(rig.runner, queue_mgmt.QueueOp(kind="edit", index=1, text=edited), rig.ka, rig.adapter)
+    queue_mgmt.apply_management(rig.runner, queue_mgmt.QueueOp(kind="edit", index=1, text=edited), rig.ka, rig.adapter,
+                                by=_typed(f"/queue edit 1 {edited}"))
     assert event.text == edited and inbound_record.display_metadata(event)["inbound_record"]["text"] == sent
     out, seen = await _open(rig, event, followup=True, model=_MODEL)
     assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), (out, seen)
