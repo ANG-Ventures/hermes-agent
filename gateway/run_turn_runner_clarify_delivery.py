@@ -278,14 +278,13 @@ def clarify_context_sink(runner) -> Optional[Callable[..., None]]:
     from gateway.run_turn_progress import local_viewer_turn
     if local_viewer_turn(runner):  # a local viewer renders the transcript itself; its adapter sends nothing
         return None
-    if nobody_can_answer(runner):  # no question follows, so no explanation of one either
-        return None
     ctx = runner._ctx
 
     def send(text: str, *, already_streamed: bool = False) -> None:
         adapter = ctx._status_adapter
         if (already_streamed or adapter is None or not str(text or "").strip() or not ctx._run_still_current()
-                or not automatic_notices_allowed(ctx.source)):
+                or not automatic_notices_allowed(ctx.source)
+                or nobody_can_answer(runner)):  # asked per send, as the tool does: no question, no explanation
             return
         from gateway.run import _interim_metadata
         fut = runner._schedule(

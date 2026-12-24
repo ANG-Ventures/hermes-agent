@@ -25,12 +25,14 @@ QUESTION = {"question": "Merge it?", "choices": ["Yes", "No"], "irreversible": F
 class _ClarifyAgent:
     wait = True
     results: list = []
+    before_prose = staticmethod(lambda: None)
     before_clarify = staticmethod(lambda: None)
 
     def __init__(self, **_kwargs):
         self.tools = []
 
     def run_conversation(self, *_args, **_kwargs):
+        type(self).before_prose()
         # Prose written beside the clarify call, as the agent's stream delivery hands it over.
         if self.clarify_context_callback is not None:
             self.clarify_context_callback("Here is why I ask.")
@@ -157,6 +159,23 @@ async def test_who_can_answer_is_read_at_the_call_not_at_turn_start(run_clarify,
         assert len(waits) == 1 and result["responses"][0]["user_response"] == "Yes"
     else:  # the client could answer a prompt, but the API has no chat to post a later question to
         assert waits == [] and "no chat to post the question to" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answerable", [True, False])
+async def test_explanation_goes_out_only_with_its_question(run_clarify, monkeypatch, answerable):
+    """An API viewer attaches or detaches after turn start, before the prose and its clarify call."""
+    turn = _api_turn(capabilities=[] if answerable else ["session:respond"])
+    capabilities = turn["live"].subscribers["viewer"].capabilities
+    change = capabilities.add if answerable else capabilities.discard
+    monkeypatch.setattr(_ClarifyAgent, "before_prose", staticmethod(lambda: change("session:respond")))
+    token = api_execution.set(turn)
+    try:
+        adapter, _, waits = await run_clarify(Platform.API_SERVER)
+    finally:
+        api_execution.reset(token)
+    explained = any(sent["content"] == "Here is why I ask." for sent in adapter.sent)
+    assert (explained, len(waits)) == ((True, 1) if answerable else (False, 0))
 
 
 @pytest.mark.asyncio
