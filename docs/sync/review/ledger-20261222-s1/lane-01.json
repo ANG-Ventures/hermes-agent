@@ -1,0 +1,41 @@
+{
+ "lane": "01",
+ "branch": "parity/s1/lane-01",
+ "base": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+ "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+ "resolved": [
+  "agent/memory_manager.py",
+  "plugins/memory/mem0/README.md",
+  "plugins/memory/mem0/__init__.py",
+  "tests/agent/test_memory_user_id.py",
+  "tests/plugins/memory/test_multiplex_memory_identity_scope.py",
+  "tests/plugins/memory/test_provider_threads_inherit_profile.py",
+  "tests/plugins/test_plugin_paths_follow_profile.py",
+  "tests/tools/test_spawn_site_child_env.py"
+ ],
+ "deleted": [
+  "evals/memory/honcho_current_query.py",
+  "plugins/memory/honcho/__init__.py",
+  "plugins/memory/honcho/oauth.py",
+  "tests/honcho_plugin/test_auth_recovery.py",
+  "tests/honcho_plugin/test_pin_peer_name.py",
+  "tests/honcho_plugin/test_session.py",
+  "tests/plugins/memory/test_memory_lazy_install.py",
+  "tests/plugins/memory/test_openviking_provider.py",
+  "tests/tools/test_tirith_security.py",
+  "tools/tirith_security.py"
+ ],
+ "extra_edits": [
+  "plugins/memory/mem0/plugin.yaml"
+ ],
+ "followups": [
+  "Home Assistant rollout (rollout card): before the first gateway or agent start on the merged tree, every HERMES_HOME (default and each profile) that uses Home Assistant needs all of: (a) `<home>/plugins/homeassistant/` holding NousResearch/hermes-homeassistant at ba30cb0cf86c52bdb5cde98974bc062e97966529 (2.0.1), the pin in plugin-catalog/homeassistant.yaml; (b) `homeassistant` enabled in that home's plugin config; (c) `aiohttp>=3.9,<4` in the selected Python environment (the `homeassistant` extra is gone; other extras still pin 3.14.3); (d) git tag v0.21.6 (or v0.21.5) in the runtime checkout and reachable from HEAD. `hermes [-p <profile>] plugins install homeassistant`, run from the merged tree before the restart, does (a) to (c) over the network. The directory in (a) is what stops the install at boot: left_core_migration.plugin_present() checks only that. A home counts as using it if HASS_TOKEN is in its .env or process environment, the platform is on, or the homeassistant toolset is listed.",
+  "Home Assistant rollout, item (d) in detail: the plugin declares requires_hermes >=0.21.5 and plugins_loader refuses it below that. The version comes from the highest stable tag merged into HEAD (hermes_cli/version_info.py). The fork remote has no v0.21.5 or v0.21.6 tag; without one the fallback is v2026.5.7, whose pyproject says 0.13.0, so the plugin is skipped and the ha_* tools are missing. Push v0.21.6 to the fork, fetch it on each host, and land the slice as a real two-parent merge (a squash makes the tag unreachable).",
+  "tests/gateway/test_c7_durable_state_backfill.py (no lane): drop test_k102_honcho_memo_never_stores_values_under_another_contents_digest; it imports plugins.memory.honcho, which is gone.",
+  "tests/gateway/test_session_key_producer_contract.py (no lane): drop the plugins/platforms/homeassistant/adapter.py row from ALLOWED_CHANNEL_LITERALS and test_homeassistant_single_producer_matches_chat_info; the adapter left core.",
+  "tests/tools/test_approval_config_readonly.py (no lane): merged without a conflict but broken. test_config_readers_never_call_deepcopy_variant still calls _load_security_config(), whose import upstream removed (NameError). Drop the `sec = ...` and tirith_enabled lines and lower the readonly count from 5 to 4.",
+  "tests/hermes_cli/test_kanban_worker_chat_identity.py (no lane): `_ensure_tirith_security=noop` at line 80 is a dead stub; harmless, can go.",
+  "docs/sync/fork-features.json (no lane): add a fork-permanent row for the fork mem0 provider (paths plugins/memory/mem0/**, including plugin.yaml; canaries from tests/plugins/memory/test_mem0_selfhost.py and test_mem0_prefetch_current_turn.py). git deleted plugin.yaml in this slice without a conflict.",
+  "tests (no lane): add a case for the scrub order in MemoryManager.prefetch_all: a message whose quoted reply holds a secret must give on_turn_start() and prefetch_all() the same query. No current test covers it."
+ ]
+}

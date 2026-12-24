@@ -24,7 +24,7 @@ import pytest
 from run_agent import AIAgent
 from tests.tools.test_delegate_tool_fork_evidence import _PARENT_TOOL_OUTPUT, _delegate, _parent_with_tool_round
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _build, _patches
-from tools.delegate_tool_child_run import _build_result_entry, _ChildRun, _SchemaOutcome, _validate_child_output_schema
+from agent.subagents.child_run import _build_result_entry, _ChildRun, _SchemaOutcome, _validate_child_output_schema
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url
 
@@ -37,6 +37,7 @@ def _cli():
     cli.config = {}
     cli._pending_agent_seed = None
     cli._pending_resume_sessions = None
+    cli._should_exit = False
     return cli
 
 
@@ -100,39 +101,27 @@ def test_fork_child_result_reports_only_its_own_work(provider):
 
 
 def test_schema_retry_of_a_fork_child_reports_only_its_own_work(provider):
-    """RED-PROVABLE: drop the ``strip_inherited_from_result`` line in ``_validate_child_output_schema``.
-
-    Today the retry call passes no history, so the strip is a second guard. The test makes the retry return the
-    inherited rows (as a loop that keeps its own transcript would) and checks the guard holds."""
+    """RED-PROVABLE: in ``_append_retry_messages`` take ``retry_result["messages"]`` whole instead of the
+    ``strip_inherited_from_result`` rows. The retry continues the child's conversation, inherited rows included."""
     requests, replies = provider
     replies[:] = ["not json", '{"ok": true}']
     child, result = _run_child(_parent_with_tool_round())
     child._delegate_output_schema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
-    first_turn = child.run_conversation
-
-    def _continue(user_message, **kw):
-        return first_turn(user_message, conversation_history=copy.deepcopy(child._fork_history), **kw)
-
-    child.run_conversation = _continue
     outcome = _validate_child_output_schema(child, result, 0, "canary-child", None)
     entry = _build_result_entry(child, result, 0, 1.0, outcome)
     assert len(requests) == 2 and entry["schema_valid"] is True, entry
+    assert _PARENT_TOOL_OUTPUT in json.dumps(requests[1]["messages"], default=str), "the retry started cold"
     assert entry["tool_trace"] == [], "the schema retry credited the child with the parent's tool calls"
 
 
 def test_live_schema_retry_of_a_fork_child_reports_only_its_own_work(monkeypatch):
-    """RED-PROVABLE: drop the ``strip_inherited_from_result`` line in ``delegate_tool._apply_output_schema``.
-
-    Same second guard as above, on the path ``delegate_task`` runs today: the correction turn is made to return
-    the inherited rows."""
+    """RED-PROVABLE: as above, on the path ``delegate_task`` runs today."""
     parent = _parent_with_tool_round()
-    real_turn, retries = AIAgent.run_conversation, []
+    real_turn, turns = AIAgent.run_conversation, []
 
     def _turn(self, user_message, **kw):
-        history = getattr(self, "_fork_history", None)
-        if history and "conversation_history" not in kw:
-            retries.append(user_message)
-            kw["conversation_history"] = copy.deepcopy(history)
+        if getattr(self, "_fork_history", None):
+            turns.append(user_message)
         return real_turn(self, user_message, **kw)
 
     monkeypatch.setattr(AIAgent, "run_conversation", _turn)
@@ -140,5 +129,5 @@ def test_live_schema_retry_of_a_fork_child_reports_only_its_own_work(monkeypatch
     out, _requests, _hooks = _delegate(parent, replies=("not json", '{"ok": true}'), inherit_context=True,
                                        inherit_mode="fork", output_schema=schema)
     entry = out["results"][0]
-    assert len(retries) == 1 and entry["schema_valid"] is True, entry
+    assert len(turns) == 2 and entry["schema_valid"] is True, entry
     assert entry["tool_trace"] == [], "the live schema retry credited the child with the parent's tool calls"

@@ -15,8 +15,8 @@ import pytest
 from hermes_cli import kanban_browser_lease as kbl
 from hermes_cli import kanban_worker_hosts as kwh
 from hermes_cli import kanban_worker_pool as kwp
-from tools.environments import ssh as ssh_env
-from tools.environments.ssh import SSHEnvironment
+from terminal_backends import ssh as ssh_env
+from terminal_backends.ssh import SSHEnvironment
 
 DISPATCH_NAME = "BROWSER_DISPATCH_" + "TOKEN"  # the env-var name D17 forbids in any worker surface
 
@@ -109,13 +109,13 @@ def test_dispatch_token_name_not_in_placement_env_or_allowlist():
 
 def _capture(monkeypatch):
     import subprocess
-    import tools.env_passthrough as env_passthrough
+    import terminal_backends.env_passthrough as env_passthrough
     monkeypatch.setattr(env_passthrough, "get_all_passthrough", lambda: frozenset())
     # Same seams as tests/tools/test_ssh_environment.py: no real ssh during SSHEnvironment.__init__.
-    monkeypatch.setattr("tools.environments.ssh.subprocess.run", lambda *a, **k: subprocess.CompletedProcess([], 0))
-    monkeypatch.setattr("tools.environments.ssh.subprocess.Popen",
+    monkeypatch.setattr("terminal_backends.ssh.subprocess.run", lambda *a, **k: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr("terminal_backends.ssh.subprocess.Popen",
                         lambda *a, **k: MagicMock(stdout=iter([]), stderr=iter([]), stdin=MagicMock()))
-    monkeypatch.setattr("tools.environments.base.time.sleep", lambda _: None)
+    monkeypatch.setattr("terminal_backends.environment.time.sleep", lambda _: None)
     captured = {}
 
     def fake_popen(cmd, stdin_data=None, **kw):

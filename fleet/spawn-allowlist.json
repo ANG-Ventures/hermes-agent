@@ -27,6 +27,54 @@
    "expires": "2027-01-15"
   },
   {
+   "path": "hermes_cli/cli_init_mixin.py",
+   "scope": "CLIInitMixin._ensure_gateway_session.<lambda>",
+   "kind": "named",
+   "count": 1,
+   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: GatewaySessionStore.open_session creates a chat session row over RPC; the lint matches browserd's open_session by name",
+   "expires": "2027-01-15"
+  },
+  {
+   "path": "hermes_cli/gateway_connections_ssh_transport.py",
+   "scope": "run_ssh",
+   "kind": "ssh",
+   "count": 1,
+   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: the user's own Desktop connection to the one host they configured",
+   "expires": "2027-01-15"
+  },
+  {
+   "path": "hermes_cli/update_cmd_posix_pause.py",
+   "scope": "_start_job",
+   "kind": "kickstart",
+   "count": 1,
+   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: `hermes update` restarts the launchd gateway job it paused on this machine",
+   "expires": "2027-01-15"
+  },
+  {
+   "path": "scripts/ci/lint_docker.sh",
+   "scope": "run_hadolint",
+   "kind": "docker-run",
+   "count": 1,
+   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway hadolint container inside the CI job's own runner",
+   "expires": "2027-01-15"
+  },
+  {
+   "path": "scripts/ci/linux_x64_userland.sh",
+   "scope": "<top>",
+   "kind": "docker-run",
+   "count": 3,
+   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: build containers inside the CI job's own runner",
+   "expires": "2027-01-15"
+  },
+  {
+   "path": "scripts/ci/start_test_sshd.sh",
+   "scope": "<top>",
+   "kind": "docker-run",
+   "count": 1,
+   "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway sshd container on 127.0.0.1 for the SSH backend tests",
+   "expires": "2027-01-15"
+  },
+  {
    "path": "hermes_cli/gateway_launchd.py",
    "scope": "_launchctl_kickstart_current",
    "kind": "kickstart",
@@ -147,7 +195,7 @@
    "expires": "2027-01-15"
   },
   {
-   "path": "tools/environments/ssh.py",
+   "path": "terminal_backends/ssh.py",
    "scope": "SSHEnvironment._ssh_bulk_download",
    "kind": "ssh",
    "count": 1,
@@ -155,7 +203,7 @@
    "expires": "2027-01-15"
   },
   {
-   "path": "tools/environments/ssh.py",
+   "path": "terminal_backends/ssh.py",
    "scope": "SSHEnvironment._ssh_bulk_upload",
    "kind": "ssh",
    "count": 2,
@@ -163,7 +211,7 @@
    "expires": "2027-01-15"
   },
   {
-   "path": "tools/environments/ssh.py",
+   "path": "terminal_backends/ssh.py",
    "scope": "SSHEnvironment.cleanup",
    "kind": "ssh",
    "count": 1,

@@ -166,7 +166,7 @@ def _gateway_platform_keys():
 
     bundled, _aliases = Platform._scan_bundled_plugin_platforms()
     keys = {p.value for p in Platform} | set(bundled)
-    assert {"discord", "api_server", "homeassistant", "email"} <= keys   # the walk found the registry
+    assert {"discord", "api_server", "telegram", "email"} <= keys   # the walk found the registry
     return keys | {"cli"}
 
 

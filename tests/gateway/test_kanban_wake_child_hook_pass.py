@@ -40,7 +40,7 @@ def _hooks(monkeypatch, refuse=False):
 
 
 def _delegate(monkeypatch, result=None):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     calls = []
 

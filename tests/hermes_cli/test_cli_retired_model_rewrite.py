@@ -64,9 +64,10 @@ def test_oneshot_path_sends_the_successor(home, monkeypatch):
     seen = {}
     monkeypatch.setattr(cli_main, "_confirm_startup_expensive_model_override", lambda a: None)
     monkeypatch.setattr(cli_main, "_resolve_chat_session_args", lambda a, use_tui: None)
-    monkeypatch.setattr(cli_main, "_run_and_exit_oneshot", lambda prompt, **kw: seen.update(kw))
+    monkeypatch.setattr("hermes_cli.gateway_chat_startup.launch_gateway_chat", lambda a: seen.update(model=a.model) or 0)
     args = SimpleNamespace(oneshot="hi", model="claude-opus-4-8", provider="claude-api-proxy-f2", source=None)
-    cli_main._run_oneshot_from_args(args)
+    with pytest.raises(SystemExit):
+        cli_main._run_oneshot_from_args(args)
     assert seen["model"] == "claude-opus-5-5"
 
 

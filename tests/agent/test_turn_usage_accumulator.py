@@ -18,7 +18,7 @@ def test_turn_calls_initialized_local_not_agent_attr():
     the fork's local var did.
     """
     src = inspect.getsource(cl._LoopState)
-    assert "_turn_calls: List[Dict[str, Any]] = field(default_factory=list)" in src, (
+    assert "_turn_calls: list[dict[str, Any]] = field(default_factory=list)" in src, (
         "per-turn accumulator not initialized on _LoopState"
     )
     assert "agent._turn_calls" not in inspect.getsource(cl), (
@@ -61,7 +61,7 @@ def test_append_inside_success_block_only(tmp_path):
     db = SessionDB(db_path=tmp_path / "state.db")
     try:
         with (
-            patch("model_tools.get_tool_definitions", return_value=[]),
+            patch("tools.schemas.get_tool_definitions", return_value=[]),
             patch("run_agent.check_toolset_requirements", return_value={}),
             patch("run_agent.OpenAI"),
             patch.object(lifecycle, "invoke_hook", _fake_invoke_hook),

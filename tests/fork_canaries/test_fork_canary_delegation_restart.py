@@ -24,10 +24,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.tools.test_delegation_unit_worker import Model, _parent, home, unit  # noqa: F401 -- fixtures
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import delegate_detached as dd
 from tools import delegation_unit_worker as duw
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 _SECRET = "hunter2"
 _URL = f"http://ace:{_SECRET}@127.0.0.1:9/v1"
@@ -47,7 +47,7 @@ def _completions():
 def test_the_dispatchers_command_line_runs_the_unit(unit, monkeypatch, capsys):  # noqa: F811
     """RED-PROVABLE: drop ``build_delegation_unit_parser(subparsers)`` from ``hermes_cli/main.py``: argparse
     refuses the command the dispatcher spawns."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from hermes_cli.main import _build_cli_parser, _parse_cli_args
 
     model = Model()
@@ -75,6 +75,9 @@ def test_the_gateway_delivers_a_finished_units_answer(unit, monkeypatch):  # noq
 
         def _current_boot_id(self):
             return "200:2.0"
+
+        def _retain_background_task(self, task):
+            return task
 
         def _sweep_orphaned_completion_ledgers(self):  # a different recovery path; it must not deliver the unit
             pass
@@ -111,7 +114,7 @@ def test_a_detached_unit_runs_outside_the_gateway_process(home, tmp_path, monkey
     and dies with the gateway."""
     from gateway import status as gateway_status
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     from tests.tools.test_delegate_detached import _fake_child
 
     procs = []

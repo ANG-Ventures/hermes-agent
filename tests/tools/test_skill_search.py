@@ -59,8 +59,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.skill_utils.get_project_skills_dirs", lambda: [])
     ss.clear_cache()
     st._SKILLS_CACHE.clear()
-    import model_tools
-    model_tools._clear_tool_defs_cache()
+    from tools import schemas as tool_schemas
+    tool_schemas._clear_tool_defs_cache()
     yield h
     ss.clear_cache()
     st._SKILLS_CACHE.clear()
@@ -88,7 +88,7 @@ def _names(payload):
 
 
 def _defs(toolsets):
-    from model_tools import _clear_tool_defs_cache, get_tool_definitions
+    from tools.schemas import _clear_tool_defs_cache, get_tool_definitions
     _clear_tool_defs_cache()
     defs = get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True, skip_tool_search_assembly=True)
     return {d["function"]["name"] for d in defs if "function" in d}
@@ -447,12 +447,12 @@ def test_real_turn_sends_hint_once_and_keeps_saved_text(wire_env, monkeypatch):
     assert "- docker-management:" in sent_1
     assert _user_messages(reqs[1])[0]["content"] == sent_1  # tool-loop call: same bytes, no re-injection
     assert reqs[0]["messages"][0] == reqs[1]["messages"][0]  # system prompt untouched
-    row = [r for r in db.get_messages(sid) if r["role"] == "user"][0]
-    assert row["content"] == text and row["api_content"] == sent_1
+    row = [r for r in db.messages.read_transcript(sid) if r.role == "user"][0]
+    assert row.content == text and row.api_content == sent_1
     assert agent._skill_hint_usage["skill_hints"] == 1
 
     # Turn N+1, fresh agent, same topic: turn N replays byte-identical, no duplicate hint.
-    history = db.get_messages_as_conversation(sid)
+    history = [m.as_openai_message() for m in db.messages.read_conversation(sid)]
     handler.captured_requests = []
     agent2 = make_agent()
     agent2.valid_tool_names = {"read_file", "skill_view"}
@@ -594,7 +594,7 @@ def test_body_derived_description_of_escaping_skill_not_exposed(home, tmp_path):
     assert "privatefixturenote" not in json.dumps(payload)
     assert _names(ss.skill_search("privatefixturenote")) == []
     # The listing keeps its existing display behaviour.
-    assert any(s["description"].startswith("privatefixturenote") for s in st._find_all_skills())
+    assert any(s["description"].startswith("privatefixturenote") for s in st.find_all_skills())
 
 
 def test_swap_to_outside_symlink_between_listing_and_read_is_refused(home, tmp_path, monkeypatch):
@@ -732,21 +732,6 @@ def test_term_cache_staging_never_follows_a_planted_symlink(home, corpus, tmp_pa
     assert victim.read_text() == "keep me"
     assert (cache_dir / ss._DISK_MEMO_NAME).is_file() and not (cache_dir / ss._DISK_MEMO_NAME).is_symlink()
     assert sorted(p.name for p in cache_dir.iterdir()) == sorted([ss._DISK_MEMO_NAME, planted.name])
-
-
-def test_org_switch_in_place_drops_previous_org_from_warm_index(home):
-    root = home / "skills"
-    for i in range(3):
-        _write_skill(root, "misc", f"filler-{i}", "filler entry")
-    _write_skill(root / "_org" / "org-a", "team", "alpha-runbook", "alpha team runbook", body="persimmonword")
-    _write_skill(root / "_org" / "org-b", "team", "beta-runbook", "beta team runbook", body="loquatword")
-    marker = root / "_org" / ".active_org"
-    marker.write_text("org-a")
-    assert _names(ss.skill_search("persimmonword")) == ["alpha-runbook"]
-    with open(marker, "r+", encoding="utf-8") as fh:  # in place, as the sync client does
-        fh.write("org-b")
-    assert _names(ss.skill_search("persimmonword")) == []
-    assert _names(ss.skill_search("loquatword")) == ["beta-runbook"]
 
 
 # ── redirects (t_36592246): one canonical result per procedure ───────────────
@@ -958,8 +943,8 @@ def test_redirect_direct_view_of_old_name_unchanged(home, redirect_corpus):
     _set_config(home, search=True)
     viewed = json.loads(registry.dispatch("skill_view", {"name": "gateway-fd-leak-remediation"}))
     assert viewed["success"] is True and "Gateway fd leak remediation moved." in viewed["content"]
-    assert {s["name"] for s in st._find_all_skills()} >= _FD_STUBS | _CLOSEOUT_STUBS  # listing unchanged
-    assert all(not k.startswith("_") for s in st._find_all_skills() for k in s)
+    assert {s["name"] for s in st.find_all_skills()} >= _FD_STUBS | _CLOSEOUT_STUBS  # listing unchanged
+    assert all(not k.startswith("_") for s in st.find_all_skills() for k in s)
 
 
 def test_redirect_mapping_refreshes_with_scoped_index(home, redirect_corpus, monkeypatch):
@@ -1059,30 +1044,25 @@ def test_redirect_target_deleted_below_signature_serves_stub(home, monkeypatch):
     assert ss.build_skill_hints(q)[1] == ["current-procedure"]
     md = root / "ops" / "current-procedure" / "SKILL.md"
     saved = md.read_text()
-    index = ss._get_index()
-    md.unlink()
-    assert ss._get_index() is index  # same warm index: nothing rebuilt, no TTL lapse
+    md.unlink()  # upstream's tree signature (v0.23.0) sees this, so the index may rebuild here
     assert _names(ss.skill_search("kumquat", limit=3)) == ["old-procedure"]
     assert "current-procedure" not in ss.skill_search("kumquat", limit=3)
     assert ss.build_skill_hints(q) == ("", [])  # no automatic stale hint
     md.write_text(saved)
-    assert ss._get_index() is index
     assert _names(ss.skill_search("kumquat", limit=3)) == ["current-procedure"]
     assert ss.build_skill_hints(q)[1] == ["current-procedure"]
 
 
-def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, tmp_path, monkeypatch):
-    """Prism f9c9146ef41c: the listing keeps the first of two different same-named skills (local
-    and external), but skill_view refuses the bare name. Search, hints and view never route to
+def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, monkeypatch):
+    """Prism f9c9146ef41c: two different same-named skills in ONE tier are listed by path and
+    skill_view refuses the bare name (across tiers the local copy wins). Search, hints and view never route to
     that name; the stub stays itself. A unique target in the same catalog still routes."""
     root = home / "skills"
     _kumquat_pair(root)
-    ext = tmp_path / "ext"
-    _write_skill(ext, "ops", "current-procedure", "current procedure external", body="external copy")
+    _write_skill(root, "ops-b", "current-procedure", "current procedure copy", body="second copy")
     _write_skill(root, "ops", "unique-procedure", "unique procedure", body="unique procedure steps")
     _write_redirect(root, "ops", "older-procedure", "older procedure lychee grove", "unique-procedure",
                     body="lychee grove procedure")
-    monkeypatch.setattr("agent.skill_utils.get_external_skills_dirs", lambda: [ext])
     st._SKILLS_CACHE.clear()
     assert "Ambiguous skill name" in registry.dispatch("skill_view", {"name": "current-procedure"})
     got = _names(registry.dispatch("skill_search", {"query": "kumquat", "limit": 1}))

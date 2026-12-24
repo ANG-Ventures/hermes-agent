@@ -11,17 +11,17 @@ import pytest
 
 from gateway.session_context import restore_session_vars, set_session_vars
 from tests.tools.test_delegate_apiserver_background import _fake_parent, _patch_delegate
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 
 
 @pytest.fixture
 def admission(monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     dt = _patch_delegate(monkeypatch)
-    monkeypatch.setattr(dt, "_load_config", lambda: {})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {})
     monkeypatch.setattr("tools.async_delegation_kanban.ineligible_reason", lambda **kw: "test")
     tokens = set_session_vars(platform="telegram", chat_id="admission-test",
                               session_key="admission-test", session_id="parent-test",
@@ -97,7 +97,7 @@ def test_interactive_admission_returns_without_executing_child(admission, monkey
         assert parent._active_children == []
         assert len(closed) == 1
         assert not ad._records
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         assert process_registry.completion_queue.empty()
         assert ad.enqueue_pending_outbox(current_boot_id="replay") == 0
     finally:
@@ -107,7 +107,7 @@ def test_interactive_admission_returns_without_executing_child(admission, monkey
 
 
 def test_background_dispatch_leaves_parent_free_and_delivers_once(admission):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     dt, release, entered = admission
     parent = _fake_parent()
@@ -134,14 +134,16 @@ async def test_http_parent_followup_before_child_release(admission, monkeypatch,
     from gateway.config import PlatformConfig
     from gateway.platforms.api_server import APIServerAdapter
     from gateway.wake import persist_delegation_delivery
-    from hermes_state import SessionDB
-    from tools.process_registry import process_registry
+    from persistence_assembly import open_persistence, profile_scope
+    from terminal_backends.process_registry import process_registry
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_session
 
     dt, release, entered = admission
     if refuse:
         monkeypatch.setattr(dt, "_get_max_async_children", lambda: 0)
-    db = SessionDB(db_path=tmp_path / "http-state.db")
-    db.create_session("http-parent", source="api_server")
+    db = open_persistence(profile_scope(home=tmp_path / "http"))
+    seed_session(db, "http-parent", "api_server")
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "fixture-key"}))
     adapter._session_db = db
     replies = []
@@ -186,7 +188,7 @@ async def test_http_parent_followup_before_child_release(admission, monkeypatch,
             for _ in range(2):
                 await persist_delegation_delivery(adapter, text="CHILD_COMPLETION",
                                                   session_id="http-parent", evt=event)
-            assert sum(m["content"] == "CHILD_COMPLETION" for m in db.get_messages("http-parent")) == 1
+            assert sum(m["content"] == "CHILD_COMPLETION" for m in transcript_rows(db, "http-parent")) == 1
             assert process_registry.completion_queue.empty()
 
     try:
@@ -198,7 +200,7 @@ async def test_http_parent_followup_before_child_release(admission, monkeypatch,
 
 def test_exact_cap_pending_obligation_is_preserved_on_refusal(admission, monkeypatch):
     from tests.tools.test_async_delegation_terminal_receipts import dispatch, registry_record
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     dt, release, entered = admission
     identifier, worker, _ = dispatch(monkeypatch, session_key="another-session")
@@ -216,7 +218,7 @@ def test_exact_cap_pending_obligation_is_preserved_on_refusal(admission, monkeyp
 
 def test_exact_cap_settled_history_makes_room_without_losing_pending_obligation(admission, monkeypatch):
     from tests.tools.test_async_delegation_terminal_receipts import dispatch, registry_record
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     dt, release, entered = admission
     # Restore the real executor before admitting the sentinel child.
@@ -248,10 +250,10 @@ def test_exact_cap_settled_history_makes_room_without_losing_pending_obligation(
 
 
 @pytest.mark.parametrize("target,label", [
-    ("tools.delegate_tool._teardown", "child_0"),
-    ("tools.delegation_live_log.update_manifest_statuses", "manifest"),
+    ("agent.subagents.spawn._teardown", "child_0"),
+    ("agent.subagents.live_log.update_manifest_statuses", "manifest"),
     ("hermes_cli.observability.shared_metrics_loop.finish_delegation_unit", "metrics"),
-    ("tools.async_delegation.acknowledge_outbox_event", "outbox_ack"),
+    ("agent.subagents.background.acknowledge_outbox_event", "outbox_ack"),
 ])
 def test_cleanup_fault_preserves_truthful_nonstart(admission, monkeypatch, target, label):
     dt, release, entered = admission
@@ -270,7 +272,7 @@ def test_cleanup_fault_preserves_truthful_nonstart(admission, monkeypatch, targe
 
 @pytest.mark.parametrize("held", [False, True])
 def test_rejection_cleanup_distinguishes_closed_from_deferred(monkeypatch, held):
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     from tools.delegate_tool_admission import reject_background_admission
 
     child = Mock()

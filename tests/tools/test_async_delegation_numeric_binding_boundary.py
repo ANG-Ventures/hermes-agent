@@ -24,8 +24,9 @@ from pathlib import Path
 import pytest
 
 from tests.tools import test_async_delegation_terminal_receipts as helpers
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_store as store
+from tests._delegation_ledger import ledger_path, ledger_transaction
 
 SQLITE_INT_MAX = 2 ** 63 - 1
 SQLITE_INT_MIN = -(2 ** 63)
@@ -88,7 +89,7 @@ def test_unbindable_no_envelope_timestamp_quarantines_and_spares_sibling(
         after = json.loads(store.registry_path().read_text())
         assert bad in after["records"]
         assert after["records"][bad]["terminal"]["completed_at"] == bad_value
-        assert Path(ad._db_path()).resolve().is_relative_to(tmp_path.resolve())
+        assert Path(ledger_path()).resolve().is_relative_to(tmp_path.resolve())
     finally:
         ad._reset_for_tests()
 
@@ -271,7 +272,7 @@ def test_bindable_timestamp_still_restores_both_records(monkeypatch, tmp_path, g
         after = json.loads(store.registry_path().read_text())
         assert after["records"][first]["terminal"]["completed_at"] == good_value
         if good_value is not None:
-            with ad._transaction() as conn:
+            with ledger_transaction() as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
                     "SELECT completed_at FROM async_delegations WHERE delegation_id=?",

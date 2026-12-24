@@ -41,7 +41,7 @@ def _agent():
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI"),
     ):
@@ -98,7 +98,7 @@ def test_provider_error_turn_leaves_a_turns_row(home, err):
         patch("time.sleep"),
         # The backoff loop spins on time.time(); skip the wait itself.
         patch("agent.turn_api_error.interruptible_backoff_sleep", return_value=None),
-        patch("agent.turn_recovery.interruptible_backoff_sleep", return_value=None),
+        patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", return_value=None),
         patch("agent.chat_completion_helpers.should_use_direct_api_call", return_value=True),
         patch("agent.chat_completion_helpers.direct_api_call", side_effect=_fail),
     ):

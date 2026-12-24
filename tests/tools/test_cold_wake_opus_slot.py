@@ -15,7 +15,7 @@ import pytest
 from gateway import kanban_boomerang_wake as ah
 from tests.tools.test_boomerang_busy_parent_fork import _wake_build
 from tests.tools.test_delegate_tool_fork_mode import _warm_parent
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
 
@@ -61,7 +61,7 @@ def _resolve(runner):
 def _cold_child(runner):
     parent, mode = _resolve(runner)
     assert mode == ah.MODE_FRESH
-    with patch("tools.delegate_tool._load_config", return_value={}):
+    with patch("agent.subagents.config._load_config", return_value={}):
         child = _build_child_agent(task_index=0, goal="read the card", context=ah.FRESH_BRIEF, toolsets=None, model=None,
                                    max_iterations=5, task_count=1, parent_agent=parent, inherit_parent_route=True)
     try:
@@ -108,7 +108,7 @@ def _dead(*_a, **_k):
 def _dispatched(monkeypatch, runner, *, card=None, wake_child=None):
     """``(children started, failure reasons)`` of one cold wake through the real dispatcher; every child fails."""
     from gateway import kanban_wake_child_route as wcr
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     children, reasons = [], []
     claim = {"key": "c1", "task_id": "t_1", "delegation_id": "d1", "home_sid": HOME.session_id, "wake_model": card}

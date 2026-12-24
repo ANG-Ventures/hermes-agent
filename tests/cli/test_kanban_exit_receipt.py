@@ -112,7 +112,7 @@ def test_cli_receipt_marks_a_successful_model_response(cli_worker, monkeypatch):
 
 
 def test_goal_continuation_quota_escapes_before_judge_block(cli_worker, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     task = SimpleNamespace(title="task", body="", goal_max_turns=3)
     monkeypatch.setattr(kb, "get_task", lambda *a: task)
     monkeypatch.setattr(cli, "_goal_loop_run_id", lambda *a: 1)

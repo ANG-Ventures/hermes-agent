@@ -11,8 +11,8 @@ import pytest
 
 from tools import browser_lease
 from tools import browser_tool_session as bts
-from tools.bot_desktop import placement, runtime, sandbox_host
-from tools.environments import streams
+from bots.desktop import placement, runtime, sandbox_host
+from terminal_backends import streams
 
 
 @pytest.fixture
@@ -21,7 +21,7 @@ def ssh_login(monkeypatch):
     monkeypatch.setattr(placement, "_setting", lambda: "auto")
     monkeypatch.setattr(placement, "_terminal_backend", lambda: "ssh")
     monkeypatch.setattr(runtime, "published_env", lambda: {})
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     env = SSHEnvironment.__new__(SSHEnvironment)
     env.user, env.host = "alexgierczyk", "mbp-2026"
     monkeypatch.setattr(runtime, "_sandbox_env", lambda *, create: env)

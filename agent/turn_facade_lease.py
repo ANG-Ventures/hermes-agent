@@ -9,11 +9,17 @@ bodies run on per-handle workers), not per-turn threads.
 """
 import logging
 import os
+import sqlite3
 import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+
+from agent.agent_init_session import agent_interface
+from agent.interrupt_control import interrupt_result_fields
+from persistence.core.errors import STORE_FAILURES
+from process_identity import holder_namespace_token
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
@@ -23,11 +29,19 @@ _REASON_LEASE_LOST = "session turn lease lost"
 
 LEASE_TTL_SECONDS = 300.0
 LEASE_WAIT_SECONDS = 1800.0
-# A refresh that RAISES is retried. Lock contention (state.db "database is locked") is retried past
-# expiry while a lock-free read shows the row is still ours; anything else interrupts the turn only
-# this close to the lease's expiry.
+STOPPED_BEFORE_START = "Stopped before this turn started. Your message was not processed."
+# SessionDB's default write patience: a renewal waits this long for the write lock, never past the authority.
+_REFRESH_WRITE_PATIENCE_S = 20.0
+# Headroom before expiry for one BEGIN IMMEDIATE blocked in the writer's 1s busy handler, plus jitter.
+_REFRESH_EXPIRY_MARGIN_S = 2.0
+# Fork: a refresh that RAISES is retried inside the tick. Lock contention (state.db "database is locked")
+# is retried past expiry while a lock-free read shows the row is still ours; anything else interrupts the
+# turn only this close to the lease's expiry.
 LEASE_REFRESH_SAFETY_MARGIN_SECONDS = 30.0
 _REFRESH_RETRY_BACKOFF_SECONDS = (5.0, 10.0, 20.0, 30.0)
+# The pace of a release the store refused (a full disk, a held writer): until it lands, the next turn
+# on this session waits on a lease no turn holds.
+_RELEASE_RETRY_S = 1.0
 
 
 def _now() -> float:
@@ -39,9 +53,9 @@ def _is_lock_contention(exc: BaseException) -> bool:
     about who owns the row: an expired row stays this holder's until a successor claims it, and
     the holder-qualified UPDATE answers that once the lock clears. Interrupting on it killed nine
     kanban workers in two bursts on 2026-11-10 (t_61a89317) while sibling workers held the writer."""
-    from hermes_state import classify_persistence_error
+    from storage_errors import is_lock_contention
 
-    return classify_persistence_error(exc) == "locked"
+    return is_lock_contention(exc)
 
 
 class DurableTurnLease:
@@ -52,11 +66,17 @@ class DurableTurnLease:
     written only under ``_lock``.
     """
 
-    def __init__(self, agent, db, session_id: str, holder: str) -> None:
+    def __init__(self, agent, db, session_id: str, holder: str, *, expires_at: Optional[float] = None,
+                 persistence=None) -> None:
         self.agent = agent
         self.db = db
+        self.persistence = persistence  # the owner's interface handle; None when ``db`` is a client store
         self.session_id = session_id  # id at admission; release always targets this row
         self.holder = holder
+        # Wall clock, same as the row's expires_at, never later than it: the row's committed expiry at
+        # admission, then a timestamp taken BEFORE each successful renewal (the store stamps expiry
+        # before its lock wait). Only a successful renewal moves it.
+        self._authority_deadline = time.time() + LEASE_TTL_SECONDS if expires_at is None else expires_at
         self.stop = threading.Event()
         self.refresh_interval = float(getattr(agent, "_session_turn_lease_refresh_interval", 60.0))
         self._lock = threading.Lock()
@@ -121,17 +141,41 @@ class DurableTurnLease:
         in-flight tick finishes before ``clear_interrupt`` runs."""
         for handle in self.timer_handles:
             handle.cancel(wait=timeout)
+        # The watchdog holds this lease's bound methods: drop it so the finished turn frees by refcount.
+        self.timer_handles, self.watchdog = [], None
+
+    def _release_row(self) -> None:
+        if self.persistence is not None:
+            self.persistence.coordination.release_turn_lease(session_id=self.session_id, holder=self.holder)
+        else:
+            self.db.release_session_turn_lease(self.session_id, self.holder)
 
     def release(self) -> None:
-        """Release the row and drop the agent's holder attrs (only if they still name this lease)."""
+        """Release the row and drop the agent's holder attrs (only if they still name this lease).
+        A refused release retries on the shared scheduler (``_retry_release``)."""
         agent = self.agent
         try:
-            self.db.release_session_turn_lease(self.session_id, self.holder)
+            self._release_row()
         except Exception:
-            logger.error("Failed to release session turn lease: %s", self.session_id, exc_info=True)
+            logger.error("Failed to release session turn lease (retrying every %.0fs until it lands or "
+                         "expires): %s", _RELEASE_RETRY_S, self.session_id, exc_info=True)
+            from agent.periodic_scheduler import schedule
+            schedule(self._retry_release, _RELEASE_RETRY_S)
         if getattr(agent, "_active_session_turn_lease_holder", None) == self.holder:
             agent._active_session_turn_lease_holder = None
             agent._active_session_turn_lease_ttl_seconds = None
+
+    def _retry_release(self) -> Optional[bool]:
+        """One retry of a refused release; False stops it. The release is holder-qualified, so a late
+        one never frees a successor's lease, and past the row's expiry any acquirer reclaims it."""
+        if time.time() >= self._authority_deadline:
+            return False
+        try:
+            self._release_row()
+        except (OSError, sqlite3.Error, *STORE_FAILURES):
+            return None  # still refused: the next tick tries again
+        logger.info("Released session turn lease after a refused release: %s", self.session_id)
+        return False
 
     def is_turn_active(self) -> bool:
         with self._lock:
@@ -190,7 +234,7 @@ class DurableTurnLease:
         if not message:
             return
         agent = self.agent
-        from tools.interrupt import set_interrupt as _set_interrupt
+        from tools.context import set_interrupt as _set_interrupt
 
         with getattr(agent, "_pending_redirect_lock", None) or nullcontext():
             if getattr(agent, "_interrupt_message", None) != message:
@@ -201,6 +245,16 @@ class DurableTurnLease:
             agent._interrupt_thread_signal_pending = False
             if agent._execution_thread_id is not None:
                 _set_interrupt(False, agent._execution_thread_id)
+
+    def _refresh_row(self, patience_s: float) -> bool:
+        if self.persistence is not None:
+            return self.persistence.coordination.refresh_turn_lease(
+                session_id=self._current_session_id(), holder=self.holder,
+                ttl_seconds=LEASE_TTL_SECONDS, patience_s=patience_s,
+            )
+        return self.db.refresh_session_turn_lease(
+            self._current_session_id(), self.holder, ttl_seconds=LEASE_TTL_SECONDS, patience_s=patience_s,
+        )
 
     def _backoff_wait(self, seconds: float) -> bool:
         """Sleep between refresh retries; True when the turn ended meanwhile."""
@@ -213,42 +267,68 @@ class DurableTurnLease:
         row is gone), so this turn must stop now rather than write beside a successor. None: the
         read failed too; the caller falls back to the TTL-margin give-up."""
         reader = getattr(type(self.db), "get_session_turn_lease_holder", None)
-        if not callable(reader):
+        if self.persistence is None and not callable(reader):
             return None
         try:
+            if self.persistence is not None:
+                # Holder-qualified and expiry-blind: an expired row still answers until it is reclaimed.
+                return self.persistence.coordination.turn_lease_expires_at(
+                    session_id=self._current_session_id(), holder=self.holder) is not None
             return self.db.get_session_turn_lease_holder(self._current_session_id()) == self.holder
         except Exception:
             logger.debug("Session turn lease owner read failed while state.db was locked", exc_info=True)
             return None
 
+    def _validity_left(self) -> float:
+        """Seconds the row is still certainly ours: the earlier of the committed expiry
+        (``_authority_deadline``, wall clock) and TTL since the last good refresh (monotonic, so a
+        wall-clock step back cannot stretch it)."""
+        return min(
+            self._authority_deadline - time.time(), LEASE_TTL_SECONDS - (_now() - self.last_refresh_ok)
+        )
+
+    def _stop_on_exhausted_authority(self, validity_left: float, exc: Exception) -> bool:
+        """No renewal landed before the row could expire and ownership is not confirmed: stop now."""
+        logger.error(
+            "Failed to refresh session turn lease %s through its lifetime (%.0fs of validity left); "
+            "interrupting the turn", self._current_session_id(), max(0.0, validity_left), exc_info=exc,
+        )
+        self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
+        return False
+
     def refresh_tick(self):
         """One periodic renewal (every ``refresh_interval`` via the shared scheduler). Returning
         False stops the timer.
 
-        A refresh that returns False means the lease is gone: interrupt at once. A refresh that
-        RAISES proves nothing about ownership, so retry on a short backoff. Lock contention (another
-        writer held state.db past the busy timeout) is retried past the TTL only while a WAL read
-        of the row still names this holder: an expired row is reclaimable, not taken. Once the row
-        names a successor the turn stops at once, so two owners never overlap by more than one
-        re-check step (and transcript writes are fenced on the holder meanwhile). If that read
-        fails too, or the error is not lock contention, the turn is interrupted once the lease
-        could lapse (``LEASE_TTL_SECONDS - LEASE_REFRESH_SAFETY_MARGIN_SECONDS`` since the last
-        successful refresh).
+        A refresh that returns False (rowcount 0) means the lease is gone: interrupt at once. A
+        refresh that RAISES proves nothing about ownership, so retry on a short backoff; only a
+        successful renewal moves ``_authority_deadline``. While the row is unexpired each attempt's
+        write patience is capped so it cannot still be waiting when the row becomes reclaimable.
+
+        Acquisition reclaims a row once ``expires_at <= now``, even if the old process is alive, so
+        lock contention (another writer held state.db past the busy timeout) is retried past that
+        point only while a WAL read of the row still names this holder: an expired row is
+        reclaimable, not taken. Once the row names a successor the turn stops at once, so two owners
+        never overlap by more than one re-check step (and transcript writes are fenced on the holder
+        meanwhile). If that read fails too, or the error is not lock contention, the turn is
+        interrupted once ``LEASE_REFRESH_SAFETY_MARGIN_SECONDS`` or less of validity is left.
 
         The holder-qualified UPDATE fences a late refresher from a successor lease. The façade's
         finally sets ``stop`` before releasing, so a holder-fenced miss observed after stop is not
         a loss."""
-        give_up_after = LEASE_TTL_SECONDS - LEASE_REFRESH_SAFETY_MARGIN_SECONDS
         attempt = 0
         while True:
             if self.stop.is_set():
                 return False
-            started = _now()
+            started, started_wall = _now(), time.time()
+            # Before expiry: finish (one BEGIN IMMEDIATE in SQLite's busy handler included) before a
+            # successor could reclaim the row. Past it, ownership was confirmed by the re-check below.
+            patience = self._validity_left() - _REFRESH_EXPIRY_MARGIN_S
+            patience = min(_REFRESH_WRITE_PATIENCE_S, patience) if patience > 0 else _REFRESH_WRITE_PATIENCE_S
             try:
-                if self.db.refresh_session_turn_lease(
-                    self._current_session_id(), self.holder, ttl_seconds=LEASE_TTL_SECONDS
-                ):
+                if self._refresh_row(patience):
                     self.last_refresh_ok = started
+                    self._authority_deadline = started_wall + LEASE_TTL_SECONDS
                     return None
                 if self.stop.is_set():
                     return False
@@ -260,43 +340,29 @@ class DurableTurnLease:
             except Exception as exc:
                 if self.stop.is_set():
                     return False
-                elapsed = _now() - self.last_refresh_ok
-                past_ttl_margin = elapsed >= give_up_after
-                if past_ttl_margin and _is_lock_contention(exc):
-                    owner = self._row_owner_while_locked()
-                    if owner is False:
-                        logger.error(
-                            "Session turn lease %s was reclaimed by another holder while state.db "
-                            "was locked; interrupting the turn", self._current_session_id(),
-                        )
-                        self._interrupt_turn(
-                            "Session turn lease lost; stopping to protect the transcript."
-                        )
-                        return False
-                    if owner is True:
-                        past_ttl_margin = False
-                if past_ttl_margin:
+                validity_left = self._validity_left()
+                exhausted = validity_left <= LEASE_REFRESH_SAFETY_MARGIN_SECONDS
+                owner = self._row_owner_while_locked() if exhausted and _is_lock_contention(exc) else None
+                if owner is False:
                     logger.error(
-                        "Failed to refresh session turn lease %s for %.0fs (%.0fs of validity "
-                        "left); interrupting the turn", self._current_session_id(), elapsed,
-                        max(0.0, LEASE_TTL_SECONDS - elapsed), exc_info=True,
+                        "Session turn lease %s was reclaimed by another holder while state.db "
+                        "was locked; interrupting the turn", self._current_session_id(),
                     )
-                    self._interrupt_turn(
-                        "Session turn lease could not be refreshed; stopping to protect the transcript."
-                    )
+                    self._interrupt_turn("Session turn lease lost; stopping to protect the transcript.")
                     return False
-                if elapsed < give_up_after:
+                if exhausted and owner is None:
+                    return self._stop_on_exhausted_authority(validity_left, exc)
+                if exhausted:
+                    # The row is (or is about to be) reclaimable: re-check ownership at the shortest step.
+                    delay = _REFRESH_RETRY_BACKOFF_SECONDS[0]
+                else:
                     delay = min(
                         _REFRESH_RETRY_BACKOFF_SECONDS[min(attempt, len(_REFRESH_RETRY_BACKOFF_SECONDS) - 1)],
-                        give_up_after - elapsed,
+                        validity_left - LEASE_REFRESH_SAFETY_MARGIN_SECONDS,
                     )
-                else:
-                    # Past the margin the row is reclaimable: re-check ownership at the shortest step.
-                    delay = _REFRESH_RETRY_BACKOFF_SECONDS[0]
                 logger.warning(
                     "Failed to refresh session turn lease %s (%.0fs of validity left); retrying "
-                    "in %.0fs", self._current_session_id(), LEASE_TTL_SECONDS - elapsed, delay,
-                    exc_info=True,
+                    "in %.0fs", self._current_session_id(), validity_left, delay, exc_info=True,
                 )
                 attempt += 1
                 if self._backoff_wait(delay):
@@ -307,18 +373,33 @@ class DurableTurnLease:
 class TurnLeaseAdmission:
     """Outcome of ``admit_durable_turn_lease``: exactly one of ``lease`` / ``early_result`` may be set."""
 
+    input_already_stored: bool = False
     lease: Optional[DurableTurnLease] = None
-    early_result: Optional[Dict[str, Any]] = None
-    conversation_history: Optional[List[Dict[str, Any]]] = None
+    early_result: Optional[dict[str, Any]] = None
+    conversation_history: Optional[list[dict[str, Any]]] = None
 
 
-def _durable_session_exists(db, session_id: str) -> Optional[bool]:
+def _committed_lease_expiry(store, session_id: str, holder: str, floor: float) -> float:
+    """The admitted row's committed ``expires_at``; when unreadable, ``floor + TTL`` (taken before
+    acquisition, so never later than the real expiry). Overstating it lets a successor reclaim the
+    row while this turn still believes it holds the lease."""
+    if store is not None:
+        try:
+            committed = store.coordination.turn_lease_expires_at(session_id=session_id, holder=holder)
+            if isinstance(committed, (int, float)):
+                return float(committed)
+        except Exception:
+            logger.debug("Could not read the admitted turn lease expiry; using the pre-acquire floor", exc_info=True)
+    return floor + LEASE_TTL_SECONDS
+
+
+def _durable_session_exists(db, store, session_id: str) -> Optional[bool]:
     """True / False when the row read answered; None when it failed and the state is unknown."""
     try:
-        return db.get_session(session_id) is not None
+        return (store.sessions.get(session_id) if store is not None else db.get_session(session_id)) is not None
     except Exception:
-        # A locked / non-WAL read proves neither presence nor absence: get_session returns None —
-        # it does not raise — when the row is missing. See #84234.
+        # A locked / non-WAL read proves neither presence nor absence: the read returns None (it
+        # does not raise) when the row is missing. See #84234.
         logger.warning(
             "Could not check durable session after turn lease admission; row state is unknown",
             exc_info=True,
@@ -326,9 +407,88 @@ def _durable_session_exists(db, session_id: str) -> Optional[bool]:
         return None
 
 
+def _find_matching_assistant_index(reloaded: Any, owner: Any) -> int | None:
+    if not (isinstance(owner, dict) and owner.get("role") == "assistant"):
+        return None
+    from session_rules.turns import message_uid_or_none
+    uid = message_uid_or_none(owner)
+    if uid:
+        hits = [i for i, m in enumerate(reloaded)
+                if isinstance(m, dict) and m.get("role") == "assistant" and message_uid_or_none(m) == uid]
+        return hits[0] if len(hits) == 1 else None
+    rid = owner.get("_row_id")
+    if isinstance(rid, int):
+        hits = [i for i, m in enumerate(reloaded)
+                if isinstance(m, dict) and m.get("role") == "assistant" and m.get("_row_id") == rid]
+        return hits[0] if len(hits) == 1 else None
+    # Fail closed when occurrence identity cannot be established uniquely.
+    return None
+
+
+def _trailing_projected_orphan_ids(history: Any) -> set[str]:
+    from session_rules.recovery import is_projected_orphan, trailing_tool_run_start
+    start = trailing_tool_run_start(history)
+    return {
+        msg["tool_call_id"]
+        for msg in (history or ())[start:]
+        if is_projected_orphan(msg) and isinstance(msg.get("tool_call_id"), str)
+    }
+
+
+def _refresh_resolved_tail_orphans(history: Any, reloaded: Any) -> Any:
+    from copy import deepcopy
+    from session_rules.recovery import is_projected_orphan, tool_run_end, trailing_tool_run_start
+    from session_rules.turns import repair_message_sequence
+    h_start = trailing_tool_run_start(history)
+    if h_start == 0:
+        return None
+    owner = history[h_start - 1]
+    # Run canonical store-read repair on the full authoritative reload so the matched
+    # trailing batch carries exact predecessor AND successor retirement coverage (provisional
+    # drafts, leading strays, and subsequently pruned read-only assistants, even when caller
+    # loaded with include_row_ids=False), while splicing only [f_owner, *its tool run] onto
+    # history[:h_start - 1] to preserve gateway observed-chatter isolation.
+    repaired = [deepcopy(m) for m in reloaded]
+    repair_message_sequence(None, repaired, store_read=True)
+    f_owner_idx = _find_matching_assistant_index(repaired, owner)
+    if f_owner_idx is None:
+        return None
+    f_tool_end = tool_run_end(repaired, f_owner_idx + 1)
+    reconciled = repaired[f_owner_idx:f_tool_end]
+    old_real = sum(
+        1 for m in history[h_start:]
+        if isinstance(m, dict) and m.get("role") == "tool" and not is_projected_orphan(m)
+    )
+    new_real = sum(
+        1 for m in reconciled[1:]
+        if isinstance(m, dict) and m.get("role") == "tool" and not is_projected_orphan(m)
+    )
+    if new_real <= old_real:
+        return None
+    return [*history[:h_start - 1], *reconciled]
+
+
+def _apply_reloaded_history(
+    admission: TurnLeaseAdmission, conversation_history: Any, reloaded: Any, *,
+    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str],
+) -> None:
+    if reload_needed:
+        if durable or reloaded or adoption:
+            from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+            reloaded.extend(
+                m for m in (conversation_history or [])
+                if isinstance(m, dict) and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+                and "_row_id" not in m
+            )
+            admission.conversation_history = reloaded
+    elif stale_orphan_ids and reloaded and conversation_history is not None:
+        if refreshed := _refresh_resolved_tail_orphans(conversation_history, reloaded):
+            admission.conversation_history = refreshed
+
+
 def admit_durable_turn_lease(
-    agent, *, session_id: str, relay_turn_id: str, task_context: Dict[str, Any],
-    conversation_history: Optional[List[Dict[str, Any]]],
+    agent, *, session_id: str, relay_turn_id: str, task_context: dict[str, Any],
+    conversation_history: Optional[list[dict[str, Any]]],
 ) -> TurnLeaseAdmission:
     """Acquire the session turn lease (the row need not exist yet); build (not start) its threads.
 
@@ -336,23 +496,35 @@ def admit_durable_turn_lease(
     reload. Returns an ``early_result`` (interrupted / timed out) instead of a lease when admission
     fails; the caller returns it verbatim."""
     db = getattr(agent, "_session_db", None)
+    store = agent_interface(agent)  # None: ``db`` is a client store and takes the legacy calls
     admission = TurnLeaseAdmission(conversation_history=conversation_history)
     if db is None or not session_id:
         return admission
     # Check the concrete type: MagicMock-style shims accept any attribute without the protocol.
     if (
         getattr(agent, "_persist_disabled", False)
-        or not callable(getattr(type(db), "acquire_session_turn_lease", None))
+        or (store is None and not callable(getattr(type(db), "acquire_session_turn_lease", None)))
     ):
         return admission
     # A session id without a row still takes the lease: client-addressed ids (API server
     # X-Hermes-Session-Id, /v1/runs session_id, fingerprint-derived chat ids) are not
     # process-unique, and the first turn creates the row mid-turn, so a second writer would
     # otherwise find the row, take an unheld lease and interleave its turn into this one.
+    # pidns stamp: see process_identity.holder_namespace_token.
     holder = (
-        f"pid={os.getpid()}:turn={relay_turn_id}:platform={task_context['platform'] or 'unknown'}"
+        f"pid={os.getpid()}{holder_namespace_token()}:turn={relay_turn_id}"
+        f":platform={task_context['platform'] or 'unknown'}"
     )
-    reload_needed = announced = False
+    adoption = agent._adopted_turn
+    if adoption is not None:
+        agent._adopted_turn = None
+        if adoption[0] is agent._pending_cli_user_message:
+            agent._pending_cli_user_message = None
+        else:
+            adoption = None
+    reload_needed = adoption is not None
+    stale_orphan_ids = _trailing_projected_orphan_ids(conversation_history)
+    announced = False
 
     def _on_contended() -> None:
         # A busy state.db, not a known holder: say nothing, but still reload after admission,
@@ -371,56 +543,105 @@ def admit_durable_turn_lease(
             f"⏳ Still waiting for the other Hermes process on this session ({int(elapsed)}s)..."
         )
 
-    if not db.acquire_session_turn_lease(
-        session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
+    authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
+    wait = dict(
+        ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
         on_wait=_on_wait, on_contended=_on_contended,
         should_abort=lambda: getattr(agent, "_interrupt_requested", False),
-    ):
-        admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history)
+    )
+    if store is not None:
+        from persistence.authority.coordination import acquire_turn_lease_waiting
+
+        acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
+    else:
+        acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
+    if not acquired:
+        if adoption:
+            conversation_history = [*(conversation_history or []), *adoption]
+            admission.input_already_stored = True
+        admission.early_result = _lease_not_acquired_result(agent, session_id, conversation_history,
+                                                            waited=announced)
+        if adoption and admission.early_result.get("failed"):
+            admission.early_result["failure_retryable"] = False
         return admission
 
     # Assign only after admission so the finally cannot release a holder that never owned the
     # row; persist paths read the agent attr so a late flush is fenced in the same transaction.
-    lease = DurableTurnLease(agent, db, session_id, holder)
+    lease = DurableTurnLease(
+        agent, db, session_id, holder,
+        expires_at=_committed_lease_expiry(store, session_id, holder, authority_floor), persistence=store,
+    )
     agent._active_session_turn_lease_holder = holder
     agent._active_session_turn_lease_ttl_seconds = LEASE_TTL_SECONDS
     try:
         # Read the row only now: the previous holder may have created or deleted it while this
         # turn waited, so an answer from before admission can be stale either way.
-        durable = _durable_session_exists(db, session_id)
-        if durable:
+        durable = _durable_session_exists(db, store, session_id)
+        if durable and getattr(agent, "_session_db_reserved", False) is not True:
             # Row proven to exist — suppress the redundant create attempt. A missing row leaves
             # the flag alone: the flush heals a row deleted under a live agent (#123583). So does
             # an unknown one: the create is an upsert that never overwrites an existing row.
+            # A child reserved only its identity for transcript readers. Its first turn must
+            # still persist constructor config (including lineage) and the completed prompt.
             agent._session_db_created = True
         # Reload only a transcript that may exist: callers may seed a fresh id in memory before its
         # row is written, and reloading an absent row would erase that seed. An unknown row still
         # reads the transcript after a wait and adopts it only if it returns rows; that read
         # raising ends the turn.
-        if reload_needed and durable is not False:
-            if announced:
+        reloaded = []
+        if (reload_needed or stale_orphan_ids) and durable is not False:
+            if reload_needed and announced:
                 agent._emit_status("Session is free; loading the latest transcript...")
             # The holder may have compressed/rotated the session while we waited: reload only
-            # AFTER admission; an immediate acquisition skips this (needless prompt-cache miss).
-            latest_session_id = db.resolve_resume_session_id(session_id)
-            if latest_session_id:
-                agent.session_id = latest_session_id
-                task_context["session_id"] = latest_session_id
-            reloaded = db.get_messages_as_conversation(
-                agent.session_id, repair_alternation=True, include_row_ids=True
-            )
-            # Decide on the stored rows alone: an unknown row that reloads nothing keeps the
-            # caller's history, which already holds any carried input below.
-            if durable or reloaded:
-                # A follow-up that aborted an earlier wait carries that turn's never-persisted
-                # input only in memory (see carry_unadmitted_user_message); the reload drops it.
-                from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
-                reloaded.extend(
-                    m for m in (conversation_history or [])
-                    if isinstance(m, dict) and m.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
-                    and "_row_id" not in m
+            # AFTER admission; only a retry needs to recheck its input even on immediate acquisition.
+            if reload_needed:
+                latest_session_id = (
+                    store.lineage.resolve_resume_target(session_id) if store is not None
+                    else db.resolve_resume_session_id(session_id)
                 )
-                admission.conversation_history = reloaded
+                if latest_session_id:
+                    agent.session_id = latest_session_id
+                    task_context["session_id"] = latest_session_id
+            # Compare the same projection the DM dispatcher adopted. Alternation repair
+            # can reorder parallel results or erase a newly parked call before validation;
+            # uncontended tail-orphan refresh also reads raw so pruned read-only siblings
+            # remain visible for cross-call receipt ambiguity checks.
+            repair = reload_needed and adoption is None
+            target_sid = agent.session_id if reload_needed else session_id
+            if store is not None:
+                from persistence.conversation.messages import ConversationRequest
+
+                reloaded = [m.as_openai_message() for m in store.messages.read_conversation(
+                    target_sid, ConversationRequest(repair_alternation=repair, include_row_ids=True))]
+            else:
+                reloaded = db.get_messages_as_conversation(
+                    target_sid, repair_alternation=repair, include_row_ids=True
+                )
+        if adoption:
+            from agent.session_persistence import adopt_unanswered_turn
+            from agent.turn_context import STAGED_TURN_RAW_KEY
+            from session_rules.turns import message_uid_or_none, repair_message_sequence
+
+            # E11: the staged row holds the relabelled text and carries the raw turn text it stands for.
+            if agent.session_id != session_id or not adopt_unanswered_turn(
+                reloaded, adoption[0].get(STAGED_TURN_RAW_KEY, adoption[0]["content"]), agent,
+                expected_uids=tuple(message_uid_or_none(row) for row in adoption),
+            ):
+                lease.release()
+                admission.early_result = {
+                    "messages": reloaded, "api_calls": 0, "completed": False, "failed": True,
+                    "final_response": "The conversation changed before the retry. No message was sent.",
+                    "error": "stale_turn_retry", "failure_reason": "stale_turn_retry", "failure_retryable": False,
+                }
+                return admission
+            # Raw rows were kept only to validate and pop the adopted trailing user turn; now
+            # run store-read repair on the remaining durable prefix so earlier zero-receipt
+            # side-effecting batches still project UNKNOWN.
+            repair_message_sequence(None, reloaded, store_read=True)
+        _apply_reloaded_history(
+            admission, conversation_history, reloaded,
+            reload_needed=reload_needed, durable=durable, adoption=adoption, stale_orphan_ids=stale_orphan_ids,
+        )
         lease.build_threads()
     except BaseException:
         # The façade never saw this lease; release here so an admitted row is not leaked.
@@ -431,8 +652,8 @@ def admit_durable_turn_lease(
 
 
 def carry_unadmitted_user_message(
-    early_result: Dict[str, Any], user_message: Any, persist_user_message: Any, *,
-    timestamp: Optional[float], display_kind: Optional[str], display_metadata: Optional[Dict[str, Any]],
+    early_result: dict[str, Any], user_message: Any, persist_user_message: Any, *,
+    timestamp: Optional[float], display_kind: Optional[str], display_metadata: Optional[dict[str, Any]],
     platform_id: Optional[str],
 ) -> None:
     """A follow-up that interrupted the lease wait must not consume the accepted input: append it to
@@ -450,7 +671,7 @@ def carry_unadmitted_user_message(
         not isinstance(user_message, list) or isinstance(persist_user_message, list)
     ):
         durable_content = persist_user_message
-    deferred_user: Dict[str, Any] = {
+    deferred_user: dict[str, Any] = {
         "role": "user", "content": durable_content, _PERSIST_AFTER_ADMISSION_INTERRUPT: True,
     }
     if isinstance(user_message, str) and user_message != durable_content:
@@ -464,7 +685,9 @@ def carry_unadmitted_user_message(
     append_message(early_result["messages"], deferred_user, timestamp=timestamp)
 
 
-def _lease_not_acquired_result(agent, session_id: str, conversation_history) -> Dict[str, Any]:
+def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, waited: bool) -> dict[str, Any]:
+    """``waited``: another holder was seen (the user was told so), not merely an interrupt that
+    landed before the first acquisition attempt, which no other process was involved in."""
     base = {"messages": list(conversation_history or []), "api_calls": 0, "completed": False}
     if getattr(agent, "_interrupt_requested", False):
         logger.info("session turn lease wait aborted by interrupt: %s", session_id)
@@ -476,14 +699,14 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history) -> 
             "final_response": (
                 "Stopped waiting for another Hermes process on this session. "
                 "Your message was not processed."
+                if waited else STOPPED_BEFORE_START
             ),
             **base,
             "interrupted": True,
         }
         if hard_interrupted:
             result["_hard_interrupted"] = True
-        if getattr(agent, "_interrupt_message", None):
-            result["interrupt_message"] = agent._interrupt_message
+        result.update(interrupt_result_fields(agent))
         # The finalizer never runs on this early return; clear so a cached agent doesn't
         # fail-close the next turn.
         try:

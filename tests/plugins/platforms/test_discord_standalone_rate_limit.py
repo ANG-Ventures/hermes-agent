@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from plugins.platforms.discord import standalone_rate_limit as rl
+from plugins.platforms.discord import standalone_rest as rl
 from plugins.platforms.discord.adapter import _remember_channel_is_forum, _standalone_send
 
 
@@ -82,9 +82,9 @@ class _ScriptedSession:
 
 @pytest.fixture(autouse=True)
 def _fresh_state(monkeypatch):
-    monkeypatch.setattr(rl, "_CHANNEL_LOCKS", {})
-    monkeypatch.setattr(rl, "_CHANNEL_RESUME_AT", {})
-    monkeypatch.setattr(rl, "_GLOBAL_RESUME_AT", [0.0])
+    monkeypatch.setattr(rl, "_url_locks", {})
+    monkeypatch.setattr(rl, "_bucket_open_at", {})
+    monkeypatch.setattr(rl, "_global_open_at", [0.0])
 
 
 @pytest.fixture

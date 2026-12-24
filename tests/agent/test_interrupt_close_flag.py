@@ -1,3 +1,4 @@
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.message_sanitization import close_interrupted_tool_sequence
 
 
@@ -29,7 +30,7 @@ def test_interrupt_close_tail_is_structurally_flagged():
         "role": "assistant",
         "content": "",
         "display_kind": "hidden",
-        "api_content": "[response interrupted]",
+        "api_content": _INTERRUPTED_PLACEHOLDER,
         "_interrupt_close": True,
         "finish_reason": "interrupt_close",
     }
@@ -94,7 +95,7 @@ def test_dangling_assistant_tool_call_tail_is_removed_and_flagged():
             "role": "assistant",
             "content": "",
             "display_kind": "hidden",
-            "api_content": "[response interrupted]",
+            "api_content": _INTERRUPTED_PLACEHOLDER,
             "_interrupt_close": True,
             "finish_reason": "interrupt_close",
         },

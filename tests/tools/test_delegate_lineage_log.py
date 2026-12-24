@@ -17,15 +17,16 @@ LINEAGE_RE = re.compile(
 
 def _build(monkeypatch, *, parent_session: str, child_session: str, parent_depth: int):
     import run_agent
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     class FakeAgent:
         def __init__(self, **_kwargs):
             self.valid_tool_names = {"terminal"}
             self.session_id = child_session
+            self._session_db = None
 
     monkeypatch.setattr(run_agent, "AIAgent", FakeAgent)
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: {})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {})
 
     class Parent:
         enabled_toolsets = ["terminal"]
@@ -54,13 +55,13 @@ def _lineage(caplog):
     return [
         LINEAGE_RE.search(r.getMessage())
         for r in caplog.records
-        if r.name == "tools.delegate_tool" and LINEAGE_RE.search(r.getMessage())
+        if r.name == "agent.subagents.spawn" and LINEAGE_RE.search(r.getMessage())
     ]
 
 
 @pytest.mark.parametrize("parent_depth", [0, 1])
 def test_child_build_logs_one_lineage_line(monkeypatch, caplog, parent_depth):
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     child = _build(
         monkeypatch,
         parent_session="20260930_parent_abc",
@@ -78,7 +79,7 @@ def test_child_build_logs_one_lineage_line(monkeypatch, caplog, parent_depth):
 
 
 def test_lineage_values_never_contain_spaces(monkeypatch, caplog):
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     _build(monkeypatch, parent_session="", child_session="a b", parent_depth=0)
 
     (m,) = _lineage(caplog)

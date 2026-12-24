@@ -40,8 +40,8 @@ def runner():
     return mod
 
 
-def _selected(matrix) -> dict[str, list[str]]:
-    return {s["name"]: s["files"].split(":") for s in matrix["slice"]}
+def _selected(runner, matrix) -> dict[str, list[str]]:
+    return {s["name"]: runner._split_pathspec(s["files"]) for s in matrix["slice"]}
 
 
 # ── the #905 changed-file shape, on the real tree ───────────────────────────
@@ -53,7 +53,7 @@ def test_905_shape_selects_the_cross_tree_blackbox_consumer(runner):
 
     matrix = runner._scoped_plugin_matrix(scope, _REPO_ROOT)
     assert matrix is not None
-    selected = _selected(matrix)
+    selected = _selected(runner, matrix)
     assert _CONSUMER in selected["plugin blackbox dependents"]
     # The node that went red on main must exist in the file that is selected;
     # a rename would otherwise turn this into a file-name-only check.
@@ -64,7 +64,7 @@ def test_905_shape_selects_the_cross_tree_blackbox_consumer(runner):
 
 def test_dependents_never_duplicate_the_plugins_own_tree(runner):
     matrix = runner._scoped_plugin_matrix("plugin:blackbox", _REPO_ROOT)
-    selected = _selected(matrix)
+    selected = _selected(runner, matrix)
     own = set(selected["plugin blackbox"])
     deps = set(selected["plugin blackbox dependents"])
     assert not own & deps
@@ -79,7 +79,7 @@ def test_unrelated_plugin_stays_scoped_without_blackbox_consumers(runner):
     assert scope == "plugin:web"
     matrix = runner._scoped_plugin_matrix(scope, _REPO_ROOT)
     assert matrix is not None
-    every = {f for files in _selected(matrix).values() for f in files}
+    every = {f for files in _selected(runner, matrix).values() for f in files}
     assert _CONSUMER not in every
     assert not any(f.startswith("tests/plugins/blackbox/") for f in every)
     assert not any(f.startswith("tests/blackbox/") for f in every)
@@ -210,7 +210,7 @@ def test_scoped_matrix_goes_red_on_the_905_migration_ordering(runner, tmp_path):
     assert scope == "plugin:fakeplug"
     matrix = runner._scoped_plugin_matrix(scope, repo)
     assert matrix is not None
-    selected = _selected(matrix)
+    selected = _selected(runner, matrix)
 
     # The two slices the pre-fix runner emitted are GREEN over the defect —
     # this is the #905 merge-group result.
@@ -229,6 +229,6 @@ def test_scoped_matrix_goes_red_on_the_905_migration_ordering(runner, tmp_path):
 def test_dependents_slice_green_once_the_ordering_is_fixed(runner, tmp_path):
     repo = _synthetic_repo(tmp_path, runner, broken=False)
     matrix = runner._scoped_plugin_matrix("plugin:fakeplug", repo)
-    for files in _selected(matrix).values():
+    for files in _selected(runner, matrix).values():
         rc, out = _run_slice(repo, files)
         assert rc == 0, out

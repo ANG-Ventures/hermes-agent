@@ -55,6 +55,7 @@ def _one_ticker_cycle(runner, until):
             time.sleep(0.02)
         return until()
     finally:
+        runner._cron_ticker_stop.set()  # the ticker's own stop (shutdown sets both); ``stop`` ends housekeeping
         stop.set()
         ticker.join(10)
         housekeeping.join(10)

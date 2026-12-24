@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import concurrent.futures
 import json
-import os
 import sqlite3
 import subprocess
 import sys
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_wal
+import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_connect as kbc
@@ -505,7 +505,7 @@ def test_log_tail_redaction_failure_does_not_block_crash_recovery(
     kanban_home, monkeypatch,
 ):
     """Observability failure must not roll back the crash-state transition."""
-    import agent.redact as redact
+    from agent import redact
     import hermes_cli.kanban_db as _kb
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_notify as kbn
@@ -811,11 +811,11 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     ``in_process`` before the systemd probes on any other OS, so the real
     boundary cannot refuse there (the spawn stub's ``unreachable`` would then
     be booked as an ordinary failure)."""
-    import tools.process_registry as process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
     # Fork: ``kanban.rate_limit_cooldown_seconds`` (config, default 300) is authoritative over the
     # HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS env bridge (#655), so drive the cooldown through the resolver seam.
     cooldown = {"seconds": 0}
@@ -2541,6 +2541,7 @@ def test_dispatch_board_cache_eviction_preserves_pr_query_cycle(
 
     monkeypatch.setattr(kb, "_query_github_pr_state", state)
     board = "active-under-cache-pressure"
+    kb.create_board(board)
     with kb.connect(board=board) as conn:
         task_ids = []
         for number in range(1, 7):
@@ -2574,6 +2575,7 @@ def test_remove_board_deletes_spilled_pr_query_state(
 ):
     monkeypatch.setattr(kb, "_query_github_pr_state", lambda repo, number: "OPEN")
     board = "retired-after-cache-spill"
+    kb.create_board(board)
     with kb.connect(board=board) as conn:
         task_id = kb.create_task(conn, title="task", assignee="alice")
         kb.add_comment(
@@ -3017,7 +3019,7 @@ class TestSharedBoardPaths:
 
 
 # ---------------------------------------------------------------------------
-# NFS / network-filesystem fallback (see hermes_state_wal.apply_wal_with_fallback)
+# NFS / network-filesystem fallback (see sqlite_support.apply_wal_with_fallback)
 # ---------------------------------------------------------------------------
 
 def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch, caplog):
@@ -3047,16 +3049,15 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
 
     # These tests exercise the WAL-attempt path; assume a fixed SQLite so the
     # WAL-reset vulnerability gate doesn't short-circuit before the pragma.
-    import hermes_state_wal as _hermes_state_wal
     monkeypatch.setattr(
-        _hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
-    _hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     # Clear module cache so a fresh connect() is attempted
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     real_connect = _sqlite3.connect
 
@@ -3107,10 +3108,10 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
     # Assume a fixed SQLite so the WAL-reset gate doesn't short-circuit.
     monkeypatch.setattr(
-        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
 
@@ -3435,7 +3436,7 @@ def test_resolve_hermes_argv_module_actually_runs(tmp_path):
     import subprocess
     from hermes_cli import kanban_db_dispatch as kbd
     import shutil
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("HERMES_BIN", None)
@@ -3443,11 +3444,11 @@ def test_resolve_hermes_argv_module_actually_runs(tmp_path):
             argv = kbd._resolve_hermes_argv()
     # -P drops cwd from sys.path, so boot it the way the dispatcher does: import
     # root propagated into env, cwd = a task workspace (never the repo).
-    env = dict(os.environ)
+    env = {**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "NO_PROXY": "", "no_proxy": ""}
     kbd._propagate_module_import_root(argv, env)
     r = subprocess.run(
         argv + ["--version"], capture_output=True, text=True, timeout=30,
-        env=env, cwd=tmp_path,
+        env=env, cwd=tmp_path, check=False,
     )
     assert r.returncode == 0, (
         f"`{' '.join(argv)} --version` failed (rc={r.returncode}); "

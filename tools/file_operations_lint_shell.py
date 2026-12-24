@@ -1,4 +1,4 @@
-"""Write-time shell lint for ``tools.file_operations_lint``.
+"""Write-time shell lint for ``tools.builtin.files.lint``.
 
 Agent-authored one-shot scripts run unattended under macOS ``/bin/bash`` 3.2, where
 ``set -u`` + an empty ``"${arr[@]}"`` aborts ("unbound variable") and bash-4 syntax
@@ -16,7 +16,7 @@ import re
 import subprocess
 from typing import List, Optional, Tuple
 
-from tools.file_operations_common import LintResult
+from tools.builtin.files.models import LintResult
 from tools.spawn_nofork import run_nofork
 
 SHELL_EXTS = frozenset({'.sh', '.bash'})

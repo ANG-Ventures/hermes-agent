@@ -927,7 +927,7 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
 # its own under user@<uid>.service/fleetwork.slice. t_af354475: a run has MANY such scopes (a master idle past
 # ControlPersist, or dropped by a stalled host, is replaced), and the one alive at release is often a fresh, empty one:
 # run 123649 peaked at 41.8 GB in a scope that had ended and was recorded as 0.007 GB. So each command registers its
-# scope (tools.environments.ssh._register_scope) and the release reads every registered one: a live scope from its
+# scope (terminal_backends.ssh._register_scope) and the release reads every registered one: a live scope from its
 # cgroup (memory.peak, cpu.stat), an ended one from the resource record systemd journals when the scope stops.
 # A scope that can be read from neither makes the whole run unmeasured: a partial peak is never recorded.
 # t_51264630: those peaks count page and inode cache, which the kernel gives back. The need is what the scope's sampler
@@ -1003,7 +1003,7 @@ def measure_run_footprint(fp: Mapping, *, runner=None) -> Dict[str, Any]:
     sampled non-reclaimable peak, else its memory.peak; ram_peak_gb is ram_gb's sum over memory.peak alone."""
     import shlex
     import subprocess
-    from tools.environments.ssh import run_control_scope
+    from terminal_backends.ssh import run_control_scope
     run = runner or subprocess.run
     kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=FOOTPRINT_TIMEOUT_S,
               stdin=subprocess.DEVNULL)
@@ -1060,7 +1060,7 @@ def _footprint_argv(run, fp: Mapping, scope: str, script: str, kw: Mapping) -> L
     login (a finished worker closes its masters; the scopes are read by name, so any session can read them)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_worker_pool as kwp
-    from tools.environments.ssh import control_socket_path, control_sockets
+    from terminal_backends.ssh import control_socket_path, control_sockets
     user, _, ssh_host = str(fp["target"]).partition("@")
     for sock in control_sockets(control_socket_path(user, ssh_host, int(fp["port"]), scope)):
         base = ["ssh", "-S", str(sock), "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]

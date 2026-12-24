@@ -41,7 +41,7 @@ def test_promotion_notes_name_a_tool_the_model_can_call():
     at turn validation (the legacy alias applies only later, and fuzzy repair does not reach it)."""
     import re
 
-    import tools.process_registry  # noqa: F401  registers process_manage
+    import tools.process_manage_tool  # noqa: F401  registers process_manage
     from tools.registry import registry
 
     for notify in (True, False):
@@ -53,8 +53,8 @@ def test_promotion_notes_name_a_tool_the_model_can_call():
 def test_wait_bound_follows_the_bound_terminal_scope(monkeypatch):
     """Prism 1100dde88cc1: a multiplexed process serving another profile states and uses that profile's
     terminal.timeout, not the launch process's TERMINAL_TIMEOUT."""
-    from tools.process_registry import wait_max_timeout
-    from tools.terminal_scope import TerminalPolicyRefusal, reset_terminal_scope, set_terminal_scope
+    from terminal_backends.process_registry import wait_max_timeout
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal, reset_terminal_scope, set_terminal_scope
 
     monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
     token = set_terminal_scope({"TERMINAL_TIMEOUT": "5"})
@@ -97,7 +97,7 @@ def test_notify_unsupported_text_names_process_manage(monkeypatch):
 def _running(sid, notify):
     import time
 
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
     s = ProcessSession(id=sid, command="sleep 999", task_id="t1", started_at=time.time())
     s.notify_on_complete = notify
@@ -106,7 +106,7 @@ def _running(sid, notify):
 
 def test_wait_timeout_note_names_process_manage(monkeypatch):
     """Prism aee0e16b54cc: a wait that outlasts its window tells the model to call process_manage."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     monkeypatch.setenv("TERMINAL_TIMEOUT", "1")
     reg = ProcessRegistry()
@@ -122,8 +122,8 @@ def test_nonpositive_wait_limit_falls_back_to_default(monkeypatch):
     """Prism 701caa8b6c05: terminal.timeout 0 in the bound scope must not clamp every wait to 0 s."""
     import time
 
-    from tools.process_registry import ProcessRegistry, ProcessSession, wait_max_timeout
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, wait_max_timeout
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
 
     monkeypatch.setenv("TERMINAL_TIMEOUT", "180")
     reg = ProcessRegistry()

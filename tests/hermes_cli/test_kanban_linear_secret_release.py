@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 import agent.redact as redact
-from agent import secret_served as ss
+from agent import redact_vault_values, secret_served as ss
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_intake as kli
@@ -609,7 +609,7 @@ def test_a_known_value_is_refused_by_name(board, monkeypatch, where):
     if where == "vault":
         _vault(OPAQUE)
     elif where == "registered":
-        monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+        monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})
         redact.register_credential_redaction_value("mcp:demo.token", OPAQUE)
     else:
         _serve(value, "s-here" if where == "this_session" else "s-elsewhere")
@@ -776,12 +776,12 @@ def test_the_stores_must_be_readable_to_release(board):
 def test_a_value_only_another_process_knew_is_never_releasable(board, monkeypatch, body):
     """E1's other half: process A registered the value, B did not; B sees a clean text, or only the false match."""
     card = _card(body=body)
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})
     if body.startswith(BODY):                                                # B refused it first: the row predates A
         assert _refused(card) in cli("linear-sync")["stdout"]
     redact.register_credential_redaction_value("mcp:demo.token", OPAQUE)     # A
     assert _refused(card) in cli("linear-sync")["stdout"]
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})          # B
+    monkeypatch.setattr(redact_vault_values, "_CREDENTIAL_REDACTION_VALUES", {})          # B
     step = _release(card)
     assert step["exit"] == 2 and "linear_known_secret" in step["stderr"], step
     assert _refused(card) in cli("linear-sync")["stdout"] and OPAQUE not in board.sent_text()

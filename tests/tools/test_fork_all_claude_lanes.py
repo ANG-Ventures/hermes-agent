@@ -181,7 +181,7 @@ def test_regression_pooled_fork_runtime_url_unchanged():
 
 
 def test_elr_fork_pin_is_armed_and_rides_the_path():
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     parent, child = _agent(*_ELR, seat="credit:sub-vps-6"), _agent(*_ELR)
     dt._arm_first_request_pin(child, parent, "fork")
     assert rh.consume_first_request_headers(child) == {} and child._fork_pin_sent is True

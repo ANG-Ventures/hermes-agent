@@ -319,7 +319,7 @@ CLI_PRELOAD = (
     "hermes_cli.kanban_parser", "hermes_cli.kanban_ops", "hermes_cli.gateway", "hermes_cli.config",
     "hermes_cli.plugins", "hermes_cli.setup", "hermes_cli.auth", "hermes_cli.version_info", "hermes_state",
     "gateway.status", "gateway.session", "gateway.platforms._shared", "tools.registry", "tools.terminal_tool",
-    "tools.kanban_tools", "tools.async_delegation", "agent.auxiliary_client",
+    "tools.kanban_tools", "agent.subagents.background", "agent.auxiliary_client",
     "hermes_cli.observability.relay_shared_metrics", "hermes_cli.kanban_headroom", "hermes_cli.kanban_reclaim",
     "hermes_cli.model_switch", "hermes_cli.kanban_studio_pin",
 )

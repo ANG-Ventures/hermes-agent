@@ -13,7 +13,7 @@ from tests.gateway.test_completion_delivery import (
     _runner,
     isolated_registry,  # noqa: F401 — autouse fixture for real temp storage
 )
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from hermes_constants import (
     get_hermes_home_override,
     reset_hermes_home_override,

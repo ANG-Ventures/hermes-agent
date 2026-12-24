@@ -1,0 +1,205 @@
+"""The ``scheduled`` park and its deadline timer: ``schedule_task`` resolves the
+wake deadline at park time and stores it in ``tasks.next_eligible_at``; the
+dispatcher tick (``wake_due_scheduled``) wakes due parks.
+
+Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
+late-bound via ``_kb`` (import-cycle breaking).
+"""
+
+from __future__ import annotations
+
+import datetime
+import functools
+import re
+import sqlite3
+import time
+from typing import Any, Optional
+
+from hermes_time import get_timezone
+
+# The marker grammar ``kanban_schedule`` documents. Explicit rather than
+# permissive: a near-miss spelling must never turn a timed park into one nobody
+# wakes, and a stated time must never be cut down to its date (that would wake
+# the card hours early).
+_MARKER_TOKEN_RE = re.compile(r"SCHEDULED_UNTIL")
+_MARKER_SEP_RE = re.compile(r"\s*[=:]\s*")
+_MARKER_INSTANT_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}"                                # date
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:[.,]\d{1,6})?"     # optional time
+    r"(?:Z|z|[+-]\d{2}:?\d{2})?)?"                      # optional offset
+)
+# What may follow the instant without changing it (``... - <why>``, quotes).
+_MARKER_UNREAD_RE = re.compile(r"[.,:]?\d|:|[Tt]\d")
+_MARKER_TAIL_PUNCT = ",;)]}>.\"'`"
+_MARKER_LEAD_PUNCT = "`'\"([<{"
+
+
+def parse_until_iso(text: str) -> Optional[int]:
+    """ISO8601 instant -> epoch seconds. A naive stamp is read in the configured
+    Hermes timezone (the zone workers see times in and cron schedules by), or
+    server-local when none is set. ``None`` on any parse failure (callers
+    decide whether that is an error)."""
+    try:
+        stamp = datetime.datetime.fromisoformat(text)
+        if stamp.tzinfo is None and (zone := get_timezone()) is not None:
+            stamp = stamp.replace(tzinfo=zone)
+        return int(stamp.timestamp())
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _marker_token(value: str) -> str:
+    return re.split(r"[\s,;]", value.strip(), maxsplit=1)[0].strip("`'\"()[]<>")
+
+
+def parse_scheduled_marker(text: Optional[str]) -> tuple[Optional[str], Optional[int]]:
+    """``(raw, epoch)`` from a ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``text``.
+
+    ``(None, None)``: no marker. ``(raw, None)``: a marker that cannot be read
+    with confidence (bad separator, unparseable instant, or a time that was
+    stated but not read, e.g. ``2026-10-20 9:20``). Trailing prose is ignored;
+    a date-only value means local midnight.
+    """
+    text = text or ""
+    token = _MARKER_TOKEN_RE.search(text)
+    if token is None:
+        return None, None
+    rest = text[token.end():]
+    sep = _MARKER_SEP_RE.match(rest)
+    if sep is None:
+        return _marker_token(rest), None
+    value = rest[sep.end():].lstrip(_MARKER_LEAD_PUNCT)
+    instant = _MARKER_INSTANT_RE.match(value)
+    if instant is None:
+        return _marker_token(value), None
+    tail = value[instant.end():]
+    if tail and not tail[0].isspace() and tail[0] not in _MARKER_TAIL_PUNCT:
+        return _marker_token(value), None
+    after = tail.lstrip()
+    # More instant after the match (``9:20`` after a date, ``T14:20``, a 7th
+    # fraction digit) means it was not read in full; prose after it is fine.
+    if _MARKER_UNREAD_RE.match(after):
+        return _marker_token(value), None
+    raw = instant.group(0)
+    stamp = raw.replace(",", ".")
+    return raw, parse_until_iso(stamp[:-1] + "+00:00" if stamp[-1] in "Zz" else stamp)
+
+
+def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[int]:
+    """Park deadline: explicit ``until`` beats a ``SCHEDULED_UNTIL=<ISO8601>``
+    marker in ``reason``. A non-blank ``until`` or a marker that does not parse
+    raises ``ValueError`` before any write, so a park the caller meant to be
+    timed never silently becomes one only ``unblock`` can end."""
+    until = (until or "").strip()
+    if until:
+        deadline = parse_until_iso(until)
+        if deadline is None:
+            raise ValueError(
+                f"unparseable until {until!r}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00")
+        return deadline
+    raw, deadline = parse_scheduled_marker(reason)
+    if raw is not None and deadline is None:
+        raise ValueError(
+            f"unreadable SCHEDULED_UNTIL marker {raw!r}: expected "
+            "SCHEDULED_UNTIL=<ISO8601>, e.g. SCHEDULED_UNTIL=2026-10-14T09:30:00+03:00")
+    return deadline
+
+
+def _home_session_guarded(action: str):
+    """``kanban_db._home_session_guarded``, bound at call time: ``kanban_db`` imports
+    this module from its tail, so its decorator does not exist yet up here."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(conn, *args, **kwargs):
+            from hermes_cli import kanban_db as _kb
+
+            return _kb._home_session_guarded(action)(fn)(conn, *args, **kwargs)
+
+        wrapper.__home_session_action__ = action
+        wrapper.__home_session_task_param__ = "task_id"
+        return wrapper
+
+    return deco
+
+
+def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -> list[str]:
+    """Wake every ``scheduled`` card whose timed wake has passed.
+
+    The only waker of a timed park, called once per dispatcher tick
+    (``recompute_ready`` does not wake parks: one card event, one turn). Each card
+    goes through ``unblock_task`` (same parent re-gate, same ``unblocked`` event,
+    same stale-run recovery as the operator verb), then gets a ``schedule_elapsed``
+    event naming the wake time so the audit trail says WHY it moved. Cards with
+    ``next_eligible_at IS NULL`` are never touched: they wait on an event, and
+    ``find_unwoken_scheduled`` reports them instead. Returns the woken ids.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    now = int(time.time()) if now is None else int(now)
+    due = conn.execute(
+        "SELECT id, next_eligible_at FROM tasks "
+        "WHERE status = 'scheduled' AND next_eligible_at IS NOT NULL "
+        "AND next_eligible_at <= ? ORDER BY next_eligible_at, id",
+        (now,),
+    ).fetchall()
+    woken: list[str] = []
+    for row in due:
+        if not _kb.unblock_task(conn, row["id"]):
+            continue
+        with _kb.write_txn(conn):
+            _kb._append_event(
+                conn, row["id"], "schedule_elapsed",
+                {"wake_at": int(row["next_eligible_at"]), "woken_at": now},
+            )
+        woken.append(row["id"])
+    return woken
+
+
+@_home_session_guarded("schedule")
+def schedule_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    wake_at: Optional[int] = None,
+) -> bool:
+    """Park in ``scheduled`` until a validated wake time, atomically with ending the run.
+
+    The wake comes from ``wake_at`` (epoch seconds), else ``until`` (ISO8601), else a
+    ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``; ``wake_due_scheduled`` returns
+    the card to its phase once it passes. A card with none of them is refused unless its
+    body names an event gate (``unblock_when: event:<name>``), because nothing would ever
+    wake it. Raises ``ValueError`` before any write, also for an ``until`` or a marker
+    that does not parse."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_lifecycle_guards import has_event_gate
+
+    if wake_at is None:
+        wake_at = resolve_deadline(reason, until)
+    if wake_at is not None:
+        wake_at = _kb.validate_wake_at(wake_at)
+    with _kb.write_txn(conn):
+        row = conn.execute("SELECT status, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if wake_at is None and not (row and has_event_gate(row["body"])):
+            raise ValueError("scheduled needs a wake time (--at or --now) or unblock_when: event:<name>")
+        parked_from = _kb._resume_phase_for_park(conn, task_id, row["status"]) if row else "ready"
+        params: list[Any] = [wake_at, task_id]
+        sql = """
+            UPDATE tasks
+               SET status       = 'scheduled',
+                   claim_lock   = NULL,
+                   claim_expires= NULL,
+                   worker_pid   = NULL,
+                   next_eligible_at = ?
+             WHERE id = ?
+               AND status IN ('todo', 'ready', 'running', 'blocked', 'review')
+        """
+        if expected_run_id is not None:
+            sql += " AND current_run_id = ?"
+            params.append(int(expected_run_id))
+        if conn.execute(sql, params).rowcount != 1:
+            return False
+        run_id = _kb._end_or_synthesize_run(
+            conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
+        )
+        _kb._append_event(conn, task_id, "scheduled",
+                          {"reason": reason, "source_status": parked_from, "until": wake_at}, run_id=run_id)
+        return True

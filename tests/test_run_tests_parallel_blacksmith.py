@@ -45,6 +45,8 @@ def generate(monkeypatch, capsys, *, slots=2, arm="0", x64_min="2", bs=None,
     if same_repo is not None:
         args.append(f"--same-repo={same_repo}")
     monkeypatch.setattr(sys, "argv", args)
+    # The test environment lease lives in the real home (pm.operations.hold_generation); planning slices needs none.
+    monkeypatch.setattr(mod, "_prepare_process", lambda: None)
     assert mod.main() == 0
     return [s["runs_on"] for s in json.loads(capsys.readouterr().out)["slice"]]
 
@@ -149,10 +151,17 @@ def test_blacksmith_is_reachable_only_through_tests_yml():
     BS_WORKFLOWS) scan only the runs of tests.yml's callers for Blacksmith minutes,
     because tests.yml is the one place a blacksmith label can come from. A new use site
     or caller must be added to BS_WORKFLOWS, or spend goes uncounted. ci-local.yaml is
-    the ci.yaml fallback copy (#1828); deleting it to disarm stays green."""
+    the ci.yaml fallback copy (#1828); deleting it to disarm stays green. Blacksmith's checkout
+    action runs on any runner and buys no minutes (kept by the slice 2 ruling for lane 14), but only
+    pinned to a full commit; comments do not count."""
     wf = ROOT / ".github/workflows"
+
+    def label_source(text):
+        text = re.sub(r"(?m)(^|\s)#.*$", "", text)
+        return re.sub(r"\buseblacksmith/checkout@[0-9a-f]{40}\b", "", text).lower()
+
     users = sorted(p.name for p in wf.glob("*.y*ml")
-                   if "blacksmith" in p.read_text(encoding="utf-8").lower())
+                   if "blacksmith" in label_source(p.read_text(encoding="utf-8")))
     assert users == ["tests.yml"]
     callers = sorted(p.name for p in wf.glob("*.y*ml")
                      if "./.github/workflows/tests.yml" in p.read_text(encoding="utf-8"))

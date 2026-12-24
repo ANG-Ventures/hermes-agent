@@ -64,7 +64,7 @@ def _deliver(job, content, success=True, result=None):
     cfg = MagicMock()
     cfg.platforms = {Platform.DISCORD: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value=result or {"success": True, "message_id": "1579600000000000001"})) as send:
         err = _deliver_result(job, content, success=success)
     return send, err
@@ -170,15 +170,15 @@ def test_standalone_long_text_row_is_the_posted_chunks(fleet):
     assert "(1/" in r["text"] and r["text"] != send.call_args[0][3]
 
 
-def test_live_adapter_posted_text_is_capped_like_discord():
+def test_live_adapter_posted_text_is_split_like_discord():
     from plugins.platforms.discord.adapter import DiscordAdapter
     from cron.fork_ext import channel_sends_record
 
-    adapter = DiscordAdapter.__new__(DiscordAdapter)  # format/split/cap need no connection
+    adapter = DiscordAdapter.__new__(DiscordAdapter)  # format/split need no connection
     from gateway.config import Platform
     adapter.platform = Platform.DISCORD
     text = "x " * 10000
     posted = channel_sends_record.live_posted_text(adapter, text)
-    sent = adapter._cap_split_chunks(adapter.truncate_message(adapter.format_message(text), 2000))
+    sent = adapter.truncate_message(adapter.format_message(text), 2000)
     assert posted == "\n".join(sent)
-    assert "Response truncated" in posted and len(posted) < len(text)
+    assert len(sent) > 1 and "Response truncated" not in posted

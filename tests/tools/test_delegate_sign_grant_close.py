@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_sign_grants as ksg
 from tools import delegate_tool_sign_grant as dsg
@@ -114,7 +114,7 @@ def test_a_child_that_did_not_complete_revokes_its_grant_and_voids_its_stamp(boa
 def test_cancel_revokes_and_voids_a_stamp_made_before_it(board, monkeypatch):
     import threading
 
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     stamped, release = threading.Event(), threading.Event()
 
@@ -137,7 +137,7 @@ def test_cancel_revokes_and_voids_a_stamp_made_before_it(board, monkeypatch):
 
 
 def test_a_mixed_batch_closes_the_completed_childs_grant_and_revokes_the_failed_ones(board, monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     def body(task_index, goal, child=None, parent_agent=None, **kw):
         _stamp(board, _held_gid(child), sid=child.session_id)

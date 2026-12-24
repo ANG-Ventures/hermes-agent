@@ -25,6 +25,7 @@ from agent.replay_cleanup import (
     _EXPIRED_CONFIRMATION_SENTINEL,
 )
 from gateway.run import _build_gateway_agent_history
+import itertools
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
@@ -42,7 +43,7 @@ def _make_history_with_confirmation(
     confirmation_message: str,
     confirmation_at: float,
     assistant_action_at: float,
-) -> List[Dict]:
+) -> list[dict]:
     """Build a synthetic conversation history with a confirmation text.
 
     Uses the real gateway's "timestamp" field (epoch seconds, as set in
@@ -135,7 +136,7 @@ def test_redaction_preserves_role_alternation():
     assert "EXPIRED" in redacted["content"]
     # No two consecutive same-role messages anywhere.
     roles = [m["role"] for m in cleaned]
-    assert all(a != b for a, b in zip(roles, roles[1:])), roles
+    assert all(a != b for a, b in itertools.pairwise(roles)), roles
     # Original history object is not mutated.
     assert history[2]["content"] == "confirm forced restart"
 
@@ -240,9 +241,8 @@ def test_expiry_debug_log_carries_text_preview_not_raw_blocks(caplog):
 def test_split_confirmation_expires_after_session_db_round_trip(tmp_path, age, expired):
     """The flush stores a text-block list joined by newlines; the reloaded row must expire like the live list."""
     from agent.replay_cleanup import _confirmation_text
-    from tests.agent.test_tool_call_incremental_persistence import (
-        SessionDB, _attach_real_session_db, _make_agent,
-    )
+    from hermes_state import SessionDB
+    from tests.agent.test_tool_call_incremental_persistence import _attach_real_session_db, _make_agent
 
     content = [{"type": "text", "text": "confirm "}, {"type": "text", "text": "shutdown"}]
     now = time.time()
@@ -255,7 +255,7 @@ def test_split_confirmation_expires_after_session_db_round_trip(tmp_path, age, e
     db.close()
     reloaded = SessionDB(db_path=tmp_path / "state.db")
     try:
-        rows = reloaded.get_messages_as_conversation("s-split", include_timestamp=True)
+        rows = reloaded.get_messages_as_conversation("s-split")
     finally:
         reloaded.close()
     user = next(r for r in rows if r.get("role") == "user")

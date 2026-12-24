@@ -1,5 +1,6 @@
 """Real inbound boundary with an isolated registry and deterministic I/O barriers."""
 import asyncio
+import json
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
@@ -45,6 +46,11 @@ async def test_registry_write_does_not_block_inbound_heartbeat(tmp_path, monkeyp
         await turn
         await runner._drain_active_session_releases()
     assert not active_sessions._read_entries(tmp_path / "runtime" / "active_sessions.json")
+
+
+def _durable_entries(path):
+    """The registry file itself: ``_read_entries`` hides a lease as soon as its release is queued (upstream v0.23)."""
+    return json.loads(path.read_text(encoding="utf-8"))["entries"]
 
 
 @pytest.fixture
@@ -281,7 +287,7 @@ async def test_release_error_does_not_replace_turn_result(rig, monkeypatch, capl
     await runner._drain_active_session_releases()
     assert "Failed to release active session slot" in caplog.text
     # Failed durable cleanup is observable, not falsely reported as removed.
-    assert len(active_sessions._read_entries(path)) == 1
+    assert len(_durable_entries(path)) == 1
 
 
 @pytest.mark.asyncio
@@ -400,7 +406,7 @@ async def test_completed_reply_handoff_precedes_held_release_and_shutdown(rig, m
         await asyncio.wait_for(delivered.wait(), 2)
         assert replies == ["ok"]
         assert not turn.cancelled()
-        assert len(active_sessions._read_entries(path)) == 1
+        assert len(_durable_entries(path)) == 1
         assert runner._active_session_release_tasks
     finally:
         proceed.set()
@@ -635,3 +641,24 @@ def test_shutdown_watchdog_preserves_resume_and_spool(tmp_path, mode, negative):
     assert held == adapter == (negative != "no-spool")
     print(f"pid={child.pid} mode={mode} negative={negative or 'none'} exit=1 watchdog=2s resume={entry.resume_pending} held={held} adapter={adapter}")
 
+
+
+@pytest.mark.asyncio
+async def test_drain_lets_a_finished_release_leave_the_set():
+    """A release that is done, with its discard callback still queued, must not freeze shutdown:
+    gather() of finished tasks returns without yielding, so the loop would never run the callback."""
+    class Releases(set):
+        reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            assert self.reads < 100, "the drain spins without yielding to the event loop"
+            return super().__iter__()
+
+    runner = _make_runner(1)
+    done = asyncio.create_task(asyncio.sleep(0))
+    await done
+    runner._active_session_release_tasks = tasks = Releases({done})
+    asyncio.get_running_loop().call_soon(tasks.discard, done)
+    await runner._drain_active_session_releases()
+    assert not tasks

@@ -34,11 +34,25 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence.conversation.sessions import NewSession
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
 
-_STT = "tools.transcription_tools.transcribe_audio"
-_LOCAL = "tools.transcription_tools.transcribe_audio_local_fallback"
+_STT = "speech.transcription.transcriber.transcribe_audio"
+_LOCAL = "speech.transcription.transcriber.transcribe_audio_local_fallback"
 _MARKER = "could not be transcribed"
+
+
+class _Started(asyncio.Event):
+    """Set from the STT worker thread: a bare ``Event.set`` there does not wake the loop, which then
+    sleeps until the clip is done."""
+
+    def __init__(self):
+        super().__init__()
+        self._loop_ref = asyncio.get_running_loop()
+
+    def set(self):
+        self._loop_ref.call_soon_threadsafe(super().set)
 
 
 def _source(profile=None):
@@ -56,7 +70,7 @@ def _runner(tmp_path, *, store=None, source=None):
     runner.adapters = {}
     if store is None:
         store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-        store._db = SessionDB(db_path=tmp_path / "state.db")
+        store._db = storage_handle(tmp_path)
     runner.session_store = store
     runner._has_setup_skill = lambda: False
     runner._should_echo_stt_transcripts = lambda: False
@@ -139,7 +153,7 @@ def _pending_adapter(key, event):
 @pytest.mark.asyncio
 async def test_stop_mid_stt_persists_note_and_continue_hears_it(tmp_path, caplog):
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     stt = _slow_stt(started, {"/cache/audio/long.ogg": "my four questions"})
     with caplog.at_level(logging.INFO, logger="gateway.run"), patch(_STT, side_effect=stt):
         task = _start_turn(runner, _voice())
@@ -164,7 +178,7 @@ async def test_stop_mid_stt_persists_note_and_continue_hears_it(tmp_path, caplog
 @pytest.mark.asyncio
 async def test_stop_during_second_clip_persists_both(tmp_path):
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     texts = {"/a.ogg": "first clip", "/b.ogg": "second clip"}
 
     def stt(path, *a, **k):
@@ -186,7 +200,7 @@ async def test_new_mid_stt_lands_in_old_session_only(tmp_path):
     runner = _runner(tmp_path)
     store = runner.session_store
     old_sid = runner.sid
-    started = asyncio.Event()
+    started = _Started()
     adapter = _Adapter()
 
     async def reset_handler(event):
@@ -219,7 +233,7 @@ async def test_new_mid_stt_lands_in_old_session_only(tmp_path):
 @pytest.mark.asyncio
 async def test_stt_failure_after_stop_persists_marker(tmp_path, caplog):
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with caplog.at_level(logging.INFO, logger="gateway.run"), patch(
         _STT, side_effect=_slow_stt(started, {}, fail=True),
     ), patch(_LOCAL, return_value={"success": False, "error": "no local"}):
@@ -234,7 +248,7 @@ async def test_stt_failure_after_stop_persists_marker(tmp_path, caplog):
 async def test_stt_past_the_bound_persists_marker_and_exits(tmp_path, caplog, monkeypatch):
     monkeypatch.setattr(run_inbound, "STT_AFTER_STOP_TIMEOUT_S", 0.2)
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     release = threading.Event()
 
     def hung_stt(path, *a, **k):
@@ -257,7 +271,7 @@ async def test_stt_past_the_bound_persists_marker_and_exits(tmp_path, caplog, mo
 async def test_second_cancel_during_post_stop_wait_still_persists(tmp_path):
     """Prism 071af0f232bd (round 2): /stop twice (or /stop then /reset) must not abandon the note."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "keep me"}, delay=0.5)):
         task = _start_turn(runner, _voice())
         await asyncio.wait_for(started.wait(), 5)
@@ -274,7 +288,7 @@ async def test_second_cancel_during_post_stop_wait_still_persists(tmp_path):
 async def test_next_turn_waits_for_the_transcript_before_loading_history(tmp_path):
     """The marker row is there at once; the next turn's bounded barrier wait lets it read the words."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "first"}, delay=0.5)):
         task = _start_turn(runner, _voice())
         await asyncio.wait_for(started.wait(), 5)
@@ -293,7 +307,7 @@ async def test_cancelled_handler_exits_fast_with_the_note_row_already_written(tm
     """Apollo round 2 (A) + the t_61b3a5a1 invariant: the handler re-raises without waiting for STT,
     and by the time it has returned, the note row (marker + audio path) is already in the store."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "late words"}, delay=1.5)):
         task = _start_turn(runner, _voice())
         await asyncio.wait_for(started.wait(), 5)
@@ -315,7 +329,7 @@ async def test_stop_during_queued_voice_drain_stt_persists_note(tmp_path):
     """Prism 2f704a13d404 (B): a voice note popped off the queue by ``_run_agent_drain_pending`` and
     /stopped during its STT is persisted to the draining turn's session; no follow-up turn runs."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     pending = _pending_adapter(runner.key, _voice())
     runner._overflow_queue = lambda key: []
     runner._draining = False
@@ -335,7 +349,7 @@ async def test_stop_during_queued_voice_drain_stt_holds_nothing(tmp_path):
     the STT hand-off owns the popped note: /stop (generation invalidation, then the cancel, as the
     real /stop orders them) writes the note row once and puts nothing in held."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     pending = _pending_adapter(runner.key, _voice())
     runner._overflow_queue = lambda key: []
     runner._draining = False
@@ -369,7 +383,7 @@ async def test_persisted_note_row_carries_the_post_stop_flag(tmp_path):
     from gateway.auto_resume import POST_STOP_VOICE_NOTE_KEY
 
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "w"})):
         await _cancel_once_started(_start_turn(runner, _voice()), started, runner)
     assert _rows(runner)[0]["display_metadata"] == {POST_STOP_VOICE_NOTE_KEY: True}
@@ -417,7 +431,7 @@ async def test_shutdown_with_stt_pending_leaves_the_marker_row(tmp_path):
     """Prism 2ddd4be1bb1a / 5acffc356efe: shutdown cancels the detached task and closes the DB
     while STT still runs. The note must already be on disk with its audio path."""
     runner = _runner(tmp_path)
-    started, release = asyncio.Event(), threading.Event()
+    started, release = _Started(), threading.Event()
 
     def hung_stt(path, *a, **k):
         started.set()
@@ -434,7 +448,6 @@ async def test_shutdown_with_stt_pending_leaves_the_marker_row(tmp_path):
     finally:
         release.set()
     db_path = tmp_path / "state.db"
-    runner.session_store._db.close()
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             "SELECT content, platform_message_id FROM messages WHERE session_id = ? AND role = 'user'", (runner.sid,),
@@ -450,10 +463,11 @@ async def test_drain_stop_after_compression_lands_where_the_next_turn_reads(tmp_
     runner = _runner(tmp_path)
     db = runner.session_store._db
     parent = runner.sid
-    db.end_session(parent, "compression")
-    db.create_session("child-b", source="discord", parent_session_id=parent)
-    db.replace_messages("child-b", [{"role": "assistant", "content": "summary"}])
-    started = asyncio.Event()
+    db.sessions.end(parent, "compression")
+    db.sessions.create(NewSession(session_id="child-b", source="discord", parent_session_id=parent))
+    db.messages.replace_transcript(
+        "child-b", [NewMessage(role="assistant", content="summary")], ReplaceMode.DESTRUCTIVE)
+    started = _Started()
     runner._overflow_queue = lambda key: []
     runner._draining = False
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "after compression"}, delay=0.5)):
@@ -468,7 +482,8 @@ async def test_drain_stop_after_compression_lands_where_the_next_turn_reads(tmp_
         await runner._await_voice_persist_barrier(next_sid)  # the next turn, before load_transcript
         history = runner.session_store.load_transcript_rows(next_sid)
     assert next_sid == "child-b"
-    assert [m["content"] for m in history][-1].endswith('"after compression"')
+    assert [m["content"] for m in history][-1].endswith(
+        '"after compression"\n[User sent audio: /cache/audio/long.ogg]')
 
 
 @pytest.mark.asyncio
@@ -476,7 +491,7 @@ async def test_retry_rewrite_before_the_upgrade_keeps_the_note_first(tmp_path):
     """Prism 2aaade0fa3b8 (/retry race): /retry snapshots history and rewrites it before STT ends.
     The note must already be in that snapshot, ahead of the retried exchange, not appended after it."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "the note"}, delay=0.5)):
         await _cancel_and_leave_stt_running(runner, _voice(), started)
         snapshot = runner.session_store.load_transcript_rows(runner.sid)
@@ -495,7 +510,7 @@ async def test_upgrade_after_the_barrier_timed_out_keeps_the_note_before_the_new
     """Prism 898e91f5e44e: the next turn gave up waiting and persisted its exchange; STT then ends.
     The older note stays where it was said, before that exchange."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "older note"}, delay=0.5)):
         await _cancel_and_leave_stt_running(runner, _voice(), started)
         for row in ({"role": "user", "content": "newer message"}, {"role": "assistant", "content": "newer answer"}):
@@ -511,7 +526,7 @@ async def test_multi_clip_timeout_keeps_the_finished_clip(tmp_path, monkeypatch)
     and marks only b."""
     monkeypatch.setattr(run_inbound, "STT_AFTER_STOP_TIMEOUT_S", 0.3)
     runner = _runner(tmp_path)
-    started, release = asyncio.Event(), threading.Event()
+    started, release = _Started(), threading.Event()
 
     def stt(path, *a, **k):
         if path == "/b.ogg":
@@ -528,21 +543,18 @@ async def test_multi_clip_timeout_keeps_the_finished_clip(tmp_path, monkeypatch)
         release.set()
     content = _rows(runner)[0]["content"]
     assert '"clip a words"' in content
-    assert content.count(_MARKER) == 1 and "b.ogg" in content and "a.ogg" not in content
+    assert content.count(_MARKER) == 1 and content.count("a.ogg") == 1
+    assert content.index("[User sent audio: /a.ogg]") < content.index(_MARKER) < content.index("/b.ogg")
 
 
 @pytest.fixture
 def multiplex_homes(tmp_path, monkeypatch):
-    """Root home + a ``fitness`` profile home, HERMES_HOME on the root (see
-    test_multiplex_session_db_profile_scope.py for why DEFAULT_DB_PATH is restored)."""
-    import hermes_state
-
+    """Root home + a ``fitness`` profile home, HERMES_HOME on the root."""
     root = tmp_path / "hermes"
     profile = root / "profiles" / "fitness"
     profile.mkdir(parents=True)
     (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     return root, profile
 
 
@@ -562,7 +574,7 @@ async def test_new_mid_stt_on_a_named_profile_lands_in_that_profiles_db(multiple
     finally:
         reset_hermes_home_override(token)
     assert runner.key.startswith("agent:fitness:")
-    started = asyncio.Event()
+    started = _Started()
     event = _voice()
     event.source = _source(profile="fitness")
     with patch(_STT, side_effect=_slow_stt(started, {"/cache/audio/long.ogg": "profile words"})):
@@ -585,7 +597,8 @@ async def test_new_mid_stt_on_a_named_profile_lands_in_that_profiles_db(multiple
             except sqlite3.OperationalError:
                 return []
     store.close_all_db_handles()
-    assert [r[0] for r in _user_rows(profile / "state.db")] == ['"profile words"']
+    assert [r[0] for r in _user_rows(profile / "state.db")] == [
+        '"profile words"\n[User sent audio: /cache/audio/long.ogg]']
     assert _user_rows(root / "state.db") == []
 
 
@@ -595,7 +608,7 @@ async def test_stop_while_voice_b_waits_on_a_barrier_persists_both(tmp_path):
     barrier (run_turn ``_await_voice_persist_barrier_for_turn``) and /stop lands there, before B
     reached STT. Both notes must end up in the session."""
     runner = _runner(tmp_path)
-    started = asyncio.Event()
+    started = _Started()
     texts = {"/a.ogg": "note a", "/b.ogg": "note b"}
 
     def stt(path, *a, **k):

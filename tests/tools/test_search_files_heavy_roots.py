@@ -4,9 +4,9 @@ import os
 
 import pytest
 
-from tools.environments.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
-from tools.file_operations_search import HEAVY_FILENAME_ROOTS_ENV
+from terminal_backends.local import LocalEnvironment
+from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.search import HEAVY_FILENAME_ROOTS_ENV
 
 
 class RecordingEnvironment:

@@ -1,6 +1,6 @@
 """Cross-thread races on the shared writer connection (2026-08-20 incident).
 
-``SessionDB`` shares ONE writer connection (``check_same_thread=False``)
+The store holder shares ONE writer connection (``check_same_thread=False``)
 guarded by ``self._lock``.  A handful of read-only methods executed
 statements on that same connection object WITHOUT taking the lock
 (``get_compression_lock_holder``, ``list_pending_handoffs``,
@@ -23,102 +23,25 @@ Two independent layers are asserted here:
    still propagates untouched.
 """
 
-import sqlite3
-import threading
-import time
-
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite import _holder
+from persistence.sqlite._holder import StoreHolder
 
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(SessionDB, "_WRITE_PATIENCE_S", 2.0)
-    monkeypatch.setattr(SessionDB, "_WRITE_RETRY_MIN_S", 0.001)
-    monkeypatch.setattr(SessionDB, "_WRITE_RETRY_MAX_S", 0.005)
-    d = SessionDB(db_path=tmp_path / "state.db")
+    monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 2.0)
+    monkeypatch.setattr(StoreHolder, "_WRITE_RETRY_MIN_S", 0.001)
+    monkeypatch.setattr(StoreHolder, "_WRITE_RETRY_MAX_S", 0.005)
+    d = StoreHolder(db_path=tmp_path / "state.db")
     yield d
     d.close()
 
 
-class TestConcurrentReadersDoNotRaceTheWriter:
-    """Layer 1: the formerly-unlocked readers, hammered against batch writes.
-
-    Before the fix this reproduced the production ``SystemError`` within a
-    few seconds on every run (each reader independently); after routing the
-    readers through ``_read_ctx()`` the writer and readers touch different
-    connection objects and the race is structurally gone.
-    """
-
-    READER_METHODS = (
-        "get_compression_lock_holder",
-        "list_pending_handoffs",
-        "get_handoff_state",
-        "clear_session_activity_labels",
-    )
-
-    def _run_race(self, db, reader_fn, duration_s=3.0):
-        sid = db.create_session("race-sess", "test")
-        errors = []
-        stop = threading.Event()
-
-        def writer():
-            n = 0
-            while not stop.is_set():
-                try:
-                    db.append_messages_batch(sid, [
-                        {"role": "user", "content": "u%d" % n},
-                        {"role": "assistant", "content": "a%d" % n},
-                        {"role": "tool", "content": "t%d" % n,
-                         "tool_name": "x", "tool_call_id": "c%d" % n},
-                    ])
-                    n += 1
-                except Exception as exc:  # noqa: BLE001 — the assertion IS the catch
-                    errors.append(("writer", type(exc).__name__, str(exc)))
-                    stop.set()
-                    return
-
-        def reader():
-            while not stop.is_set():
-                try:
-                    reader_fn(db, sid)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(("reader", type(exc).__name__, str(exc)))
-                    stop.set()
-                    return
-
-        threads = [threading.Thread(target=writer)] + [
-            threading.Thread(target=reader) for _ in range(3)
-        ]
-        for t in threads:
-            t.start()
-        deadline = time.monotonic() + duration_s
-        while time.monotonic() < deadline and not stop.is_set():
-            time.sleep(0.05)
-        stop.set()
-        for t in threads:
-            t.join(timeout=10)
-        return errors
-
-    def test_compression_lock_holder_reads_race_free(self, db):
-        errors = self._run_race(
-            db, lambda d, sid: d.get_compression_lock_holder(sid)
-        )
-        assert errors == []
-
-    def test_pending_handoff_reads_race_free(self, db):
-        errors = self._run_race(
-            db, lambda d, sid: (d.list_pending_handoffs(),
-                                d.get_handoff_state(sid))
-        )
-        assert errors == []
-
-    def test_activity_label_noop_fast_path_race_free(self, db):
-        errors = self._run_race(
-            db, lambda d, sid: d.clear_session_activity_labels(sid)
-        )
-        assert errors == []
+class TestWriterConnectionIsUsedUnderItsLock:
+    """The hammering half of layer 1 is upstream's
+    ``tests/persistence_sqlite/core/test_writer_conn_thread_safety.py``; this is the sweep."""
 
     def test_unlocked_writer_conn_use_is_enumerated(self):
         """Sibling-sweep tripwire: no method may touch ``self._conn``
@@ -132,9 +55,7 @@ class TestConcurrentReadersDoNotRaceTheWriter:
         import ast
         import inspect
 
-        import hermes_state as hs
-
-        src = inspect.getsource(hs)
+        src = inspect.getsource(_holder)
         tree = ast.parse(src)
 
         ALLOWED_FUNCS = {
@@ -146,6 +67,8 @@ class TestConcurrentReadersDoNotRaceTheWriter:
             # helpers reachable ONLY from __init__ (verified: one call site each).
             "_open_writer", "_open_read_only",
             "_ensure_db_file_generation", "_record_db_file_identity",
+            # upstream's repair open, reachable only from __init__.
+            "_open_fts_repair_writer",
         }
         # Helpers whose lock is held by the CALLER (upstream's ``*_locked`` contract,
         # and the close-time-checkpoint pair reached from locked write/close paths).
@@ -161,11 +84,17 @@ class TestConcurrentReadersDoNotRaceTheWriter:
             if isinstance(node, ast.With):
                 for item in node.items:
                     ctx = item.context_expr
+                    if (isinstance(ctx, ast.Call) and isinstance(ctx.func, ast.Name)
+                            and ctx.func.id == "writer_mutex_until"):
+                        ctx = ctx.args[0]
                     if (isinstance(ctx, ast.Attribute)
                             and ctx.attr == "_lock"
                             and isinstance(ctx.value, ast.Name)
                             and ctx.value.id == "self"):
                         return True
+            # ``acquire(timeout=)`` then ``try: ... finally: self._lock.release()``: the bounded form.
+            if isinstance(node, ast.Try):
+                return any(ast.unparse(stmt) == "self._lock.release()" for stmt in node.finalbody)
             return False
 
         violations = []
@@ -263,7 +192,7 @@ class TestSystemErrorRetryNet:
     def test_exhausted_patience_propagates_the_system_error(
         self, db, monkeypatch
     ):
-        monkeypatch.setattr(SessionDB, "_WRITE_PATIENCE_S", 0.05)
+        monkeypatch.setattr(StoreHolder, "_WRITE_PATIENCE_S", 0.05)
 
         def always(conn):
             raise SystemError(

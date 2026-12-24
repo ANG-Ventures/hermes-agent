@@ -1,0 +1,187 @@
+"""Persisted per-session restart-failure counters (``.restart_failure_counts``, #7536).
+
+Every load/mutate/save of the file runs under one lock: session completions clear their
+counter from worker threads concurrently, and an unserialized pair rewrites a stale snapshot
+that resurrects the other session's counter.
+
+Fork: the file is shared with the replay-loop breaker, whose state (``replay_marks``,
+``replay_request_ids``, ``armed``) sits in the same per-session entry
+(``gateway/fork_ext/restart_codec.py``). Nothing here may drop it, except a suspension or a completed
+turn, which end that session's loop.
+"""
+
+import logging
+import asyncio
+import threading
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager, nullcontext, suppress
+from pathlib import Path
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+# Nothing re-acquires it while held, so a plain Lock suffices.
+_COUNTS_LOCK = threading.Lock()
+# One interrupted turn: (conversation stamp, turn token); token is None when no live marker was captured.
+Strike = tuple[str, Optional[str]]
+
+
+def read_restart_failure_counts(path: Path) -> dict:
+    """``{key: int}`` counters; a missing, unreadable or non-map file reads as empty, so a
+    corrupt file can never raise out of shutdown or crash recovery."""
+    return {key: entry["count"] for key, entry in _load(path).items() if entry["count"] > 0}
+
+
+def _load(path: Path) -> dict[str, dict]:
+    from gateway.fork_ext.restart_codec import decode_restart_failure_entry
+    from utils import read_json_or_empty
+    data = read_json_or_empty(path)
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): decode_restart_failure_entry(v) for k, v in data.items() if not isinstance(v, bool)}
+
+
+def _breaker_state(entry: dict) -> bool:
+    return bool(entry.get("replay_marks") or entry.get("replay_request_ids") or entry.get("armed"))
+
+
+def _write_entries(path: Path, entries: dict[str, dict]) -> None:
+    from gateway.fork_ext.restart_codec import encode_restart_failure_entry
+    from utils import atomic_json_write
+    payload = {key: encode_restart_failure_entry(entry) for key, entry in entries.items()
+               if entry["count"] > 0 or _breaker_state(entry)}
+    try:
+        if payload:
+            atomic_json_write(path, payload, indent=None)
+        else:
+            path.unlink(missing_ok=True)
+    except Exception:
+        logger.debug("Could not write restart-failure counters to %s", path, exc_info=True)
+
+
+@contextmanager
+def _entries_rmw(path: Path):
+    """One serialized load/mutate/save. Also takes the lock the runner's breaker methods hold for this
+    file (``GatewayRunner._restart_failure_counts_rmw``), or the two writers lose each other's update."""
+    from gateway import run
+    runner_lock = getattr(run, "_restart_failure_counts_lock", None)
+    with _COUNTS_LOCK, runner_lock(path) if callable(runner_lock) else nullcontext():
+        entries = _load(path)
+        before = {key: dict(entry) for key, entry in entries.items()}
+        yield entries
+        if entries != before:
+            _write_entries(path, entries)
+
+
+def _reset_count(entries: dict[str, dict], key: str) -> None:
+    """Zero *key*'s counter, keeping the breaker state when there is any."""
+    entry = entries[key]
+    entry["count"] = 0
+    entry.pop("strike", None)
+    if not _breaker_state(entry):
+        del entries[key]
+
+
+def _strike(entries: dict[str, dict], key: str, strike: Optional[Strike]) -> None:
+    """Count one interrupted turn against *key*. A strike binds to the conversation (route entry)
+    it hit: compression keeps counting, a replacement (``/new``, ``/resume``) starts from zero,
+    and the same turn token is counted once whichever process sees it first."""
+    entry = entries.setdefault(key, {"count": 0, "replay_marks": [], "replay_request_ids": [], "armed": False})
+    last = entry.get("strike")
+    if strike and last:
+        if last[0] != strike[0]:
+            entry["count"] = 0
+        elif strike[1] and last[1] == strike[1]:
+            return
+    entry["count"] += 1
+    if strike:
+        entry["strike"] = list(strike)
+    else:
+        entry.pop("strike", None)
+
+
+def _as_strikes(strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> dict:
+    return dict(strikes) if isinstance(strikes, Mapping) else dict.fromkeys(strikes)
+
+
+def increment_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
+    """Graceful stop: count each stuck turn in *strikes* (``{key: (conversation, turn_token)}``, or bare
+    keys) and reset every other counter (their loop is broken)."""
+    struck = _as_strikes(strikes)
+    with _entries_rmw(path) as entries:
+        for key in [k for k in entries if k not in struck]:
+            _reset_count(entries, key)
+        for key, strike in struck.items():
+            _strike(entries, key, strike)
+
+
+def add_restart_failure_counts(path: Path, strikes: "Mapping[str, Optional[Strike]] | Iterable[str]") -> None:
+    """Unclean exit: count each crash-left turn and keep every other counter (nothing ran the
+    graceful rewrite, so no other session is known to have broken its loop)."""
+    with _entries_rmw(path) as entries:
+        for key, strike in _as_strikes(strikes).items():
+            _strike(entries, key, strike)
+
+
+def drop_restart_failure_counts(path: Path, session_keys: Iterable[str]) -> None:
+    """Forget the entries of *session_keys* (just suspended); every other one survives."""
+    with _entries_rmw(path) as entries:
+        for key in session_keys:
+            entries.pop(key, None)
+
+
+def clear_restart_failure_count(path: Path, session_key: str) -> None:
+    """Drop a completed session's entry; removes the file once none is left.
+
+    Blocking (``atomic_json_write`` fsyncs): callers on the event loop run it via ``asyncio.to_thread``.
+    """
+    drop_restart_failure_counts(path, (session_key,))
+
+
+async def count_crash_left_turns(runner: Any, max_age_seconds: int) -> None:
+    """Unclean start: count each turn the dead process left in flight that recovery is about to
+    re-arm (same age bound: a marker recovery discards is not a replay). The dead process never
+    reached shutdown's count, so a resume that hangs until the next SIGKILL was otherwise replayed
+    at every boot (#96181). A turn a timed-out stop already counted keeps its token and is skipped."""
+    struck = await runner.async_session_store.turn_strikes(max_age_seconds)
+    if struck:
+        await asyncio.to_thread(add_restart_failure_counts, runner._stuck_loop_counts_path(), struck)
+
+
+def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:
+    """Suspend sessions active across *threshold* consecutive restarts (startup, after crash-turn
+    recovery). Only their counters are cleared: the rest must survive the boot or no count ever
+    reaches the threshold (#96181)."""
+    counts = read_restart_failure_counts(path)
+    stuck_keys = [k for k, v in counts.items() if v >= threshold]
+    if not stuck_keys:
+        return 0
+    suspended_keys: list[str] = []
+    ok = False
+    if callable(getattr(store, "suspend_sessions", None)) and not hasattr(store, "_mock_name"):
+        with suppress(Exception):
+            suspended_keys = store.suspend_sessions(stuck_keys)
+            ok = True
+    else:
+        store_lock = getattr(store, "_lock", None)
+        with store_lock if store_lock is not None else nullcontext():
+            for session_key in stuck_keys:
+                with suppress(Exception):
+                    entry = store._entries.get(session_key)
+                    if entry and not entry.suspended:
+                        entry.suspended = True
+                        suspended_keys.append(session_key)
+            if suspended_keys:
+                with suppress(Exception):
+                    store._save()
+                    ok = True
+            else:
+                ok = True
+    for session_key in suspended_keys:
+        logger.warning(
+            "Auto-suspended stuck session %s (active across %d consecutive restarts — likely a stuck loop)",
+            session_key, counts[session_key],
+        )
+    if ok:
+        drop_restart_failure_counts(path, stuck_keys)
+    return len(suspended_keys)

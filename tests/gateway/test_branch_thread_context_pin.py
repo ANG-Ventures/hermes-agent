@@ -22,7 +22,7 @@ from gateway.session import (
     build_session_context_prompt,
 )
 from tests.gateway.test_internal_event_pin_wiring import KEY, _human_source, _make_runner
-from hermes_state import AsyncSessionDB
+from tests.fixtures.storage_seed import seed_messages
 
 THREAD_ID = "1552000000000000777"
 
@@ -231,14 +231,13 @@ async def test_real_branch_command_seeds_child_pin_with_parent_bytes(tmp_path, m
     runner._pending_approvals, runner._update_prompt_pending = {}, {}
     runner._agent_cache_lock = None
     runner.session_store = store
-    runner._session_db = AsyncSessionDB(store._db)
     runner._pending_skills_reload_notes = {}
 
     source = SessionSource(platform=Platform.DISCORD, chat_id="123", chat_type="group", user_id="u1",
                            user_name="ann", scope_id="g9")
     parent = store.get_or_create_session(source)
-    store._db.append_message(parent.session_id, role="user", content="hello")
-    store._db.append_message(parent.session_id, role="assistant", content="world")
+    seed_messages(store.persistence, parent.session_id, {"role": "user", "content": "hello"})
+    seed_messages(store.persistence, parent.session_id, {"role": "assistant", "content": "world"})
     parent_key = runner._session_key_for_source(source)
     parent_bytes = runner._pinned_session_context_prompt(
         SessionContext(source=source, connected_platforms=[], home_channels={}), False, parent_key)

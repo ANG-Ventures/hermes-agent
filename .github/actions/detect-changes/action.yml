@@ -39,6 +39,15 @@ outputs:
   e2e_desktop_core:
     description: Run the Desktop core Electron suite (apps/desktop/e2e/core).
     value: ${{ steps.classify.outputs.e2e_desktop_core }}
+  desktop_core_deflake:
+    description: Run the PR --repeat-each=5 deflake gate on touched Desktop core E2E specs.
+    value: ${{ steps.classify.outputs.desktop_core_deflake }}
+  desktop_core_deflake_specs:
+    description: JSON array of touched existing apps/desktop/e2e/core/*.spec.ts files for PR deflake.
+    value: ${{ steps.classify.outputs.desktop_core_deflake_specs }}
+  pr_files_unavailable:
+    description: Both the pinned comparison and the PR files fallback failed.
+    value: ${{ steps.classify.outputs.pr_files_unavailable }}
   e2e_desktop_update:
     description: Run the Desktop install/update Electron suite (apps/desktop/e2e/update).
     value: ${{ steps.classify.outputs.e2e_desktop_update }}
@@ -48,7 +57,7 @@ outputs:
       (default off) for every Electron-app job.
     value: ${{ steps.classify.outputs.desktop }}
   site:
-    description: Build the Docusaurus docs site.
+    description: Build and validate the docs site (apps/docs).
     value: ${{ steps.classify.outputs.site }}
   scan:
     description: Run the supply-chain critical-pattern scanner.
@@ -60,7 +69,7 @@ outputs:
     description: Run the PM project-lock check (pyproject.toml / uv.lock changes only).
     value: ${{ steps.classify.outputs.uv_lock }}
   npm_lock:
-    description: Post/update the semantic package-lock.json diff PR comment.
+    description: Post/update the semantic JS lockfile (pnpm-lock.yaml / package-lock.json) diff PR comment.
     value: ${{ steps.classify.outputs.npm_lock }}
   bootstrap:
     description: Run the bootstrap installer lane (install.sh sandbox + stamp verification).
@@ -71,6 +80,9 @@ outputs:
   os_tests:
     description: Run the macOS + Windows unit lanes (tests-os.yml os-tests) on a pull request.
     value: ${{ steps.classify.outputs.os_tests }}
+  windows_arm64:
+    description: Run Windows ARM64 OS-specific tests (pm, platform, lockfiles, Windows installers and build deps).
+    value: ${{ steps.classify.outputs.windows_arm64 }}
   rust:
     description: Run `cargo test` for the Tauri bootstrap installer.
     value: ${{ steps.classify.outputs.rust }}
@@ -91,6 +103,12 @@ outputs:
   ci_review_files:
     description: JSON list of CI-sensitive files changed by the pull request.
     value: ${{ steps.classify.outputs.ci_review_files }}
+  remote_backends:
+    description: Run the SSH and Docker terminal backends against a real sshd and Docker daemon.
+    value: ${{ steps.classify.outputs.remote_backends }}
+  catalog:
+    description: Run the plugin-catalog tests (catalog-only diffs run these instead of the Python suite).
+    value: ${{ steps.classify.outputs.catalog }}
 
 runs:
   using: composite
@@ -227,18 +245,19 @@ runs:
           # and forces the fail-open path (seen on stacked PRs). The full
           # file list (up to the API's 300-file cap) is on page one.
           #
-          # `.previous_filename` (fork): also surface a renamed file's OLD path
-          # so a rename touches the lanes that owned either path.
+          # One TSV row per file: current path, previous path (if renamed), and
+          # status. A rename touches the lanes that owned either path.
           CHANGED=""
           for i in 1 2 3; do
             if CHANGED="$(gh api \
               --paginate \
               "repos/${REPO}/compare/${BASE_REV}...${HEAD_SHA}" \
-              --jq '.files[]? | .filename, (.previous_filename // empty)')"; then
+              --jq '.files[]? | [.filename, (.previous_filename // ""), (.status // "")] | @tsv')"; then
               break
             fi
             if [ "$i" = 3 ]; then
-              echo "::warning::compare API failed after 3 attempts — failing open (all lanes run)"
+              echo "::warning::compare API failed after 3 attempts — trying the PR files endpoint"
+              export COMPARE_FAILED=true
               CHANGED=""
               break
             fi
@@ -251,11 +270,15 @@ runs:
         printf '%s\n' "${CHANGED:-(none)}"
         printf '%s\n' "${CHANGED:-}" | python3 scripts/ci/classify_changes.py
 
+        # Fork: the two consumers below take plain paths, not the classifier's TSV
+        # rows. A renamed file counts under both names there too.
+        CHANGED_PATHS="$(printf '%s\n' "$CHANGED" | awk -F '\t' '{ print $1; if ($2 != "") print $2 }')"
+
         TEST_SCOPE=full
         if [ -n "$CHANGED" ]; then
           # Same gate as the lane classifier: CHANGED is only non-empty when a
           # real base...head diff was resolved (pull_request or merge_group).
-          TEST_SCOPE="$(printf '%s\n' "$CHANGED" | \
+          TEST_SCOPE="$(printf '%s\n' "$CHANGED_PATHS" | \
             python3 scripts/run_tests_parallel.py --changed-files-scope || true)"
         fi
         case "$TEST_SCOPE" in
@@ -269,6 +292,6 @@ runs:
         # so the gate always runs the full matrix.
         CHANGED_JSON='[]'
         if [ "$EVENT_NAME" = pull_request ] && [ -n "$CHANGED" ]; then
-          CHANGED_JSON="$(printf '%s\n' "$CHANGED" | python3 -c 'import json, sys; print(json.dumps([p for p in sys.stdin.read().splitlines() if p.strip()]))')"
+          CHANGED_JSON="$(printf '%s\n' "$CHANGED_PATHS" | python3 -c 'import json, sys; print(json.dumps([p for p in sys.stdin.read().splitlines() if p.strip()]))')"
         fi
         echo "changed_files=$CHANGED_JSON" >> "$GITHUB_OUTPUT"

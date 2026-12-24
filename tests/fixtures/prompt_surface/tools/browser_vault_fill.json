@@ -1,0 +1,16 @@
+{
+  "description": "Fill the CURRENT browser page from a vault handle (see browser_vault_list). A login item fills the identifier and the password, and the result says whether the identifier landed (identifier_filled); a payment item fills card number/name/expiry/CVC after the user approves that one fill for the exact page shown to them; an address item fills the address fields. `reference` items are refused (not_fillable). Values are resolved server-side and never appear in the conversation. Refused unless the page origin exactly matches the item's bound origin; a card with no saved website is bound to the https page the user approved (re-checked atomically at fill time). Card fields inside a cross-origin payment iframe are not reached. If a password manager is locked the user is prompted to unlock first. Never retry a payment_declined result.",
+  "name": "browser_vault_fill",
+  "parameters": {
+    "properties": {
+      "handle": {
+        "description": "Handle from browser_vault_list (vault_… local, op:… 1Password, bw:… Bitwarden)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "handle"
+    ],
+    "type": "object"
+  }
+}

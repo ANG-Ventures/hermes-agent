@@ -137,7 +137,7 @@ def test_cleanup_removes_child_snapshots():
     _spawn_child("child-a")
     _run("child-a", "export X=1")
     (env,) = tt._active_environments.values()
-    child_snap = env._scoped_snapshot_path("child-a")
+    child_snap = env._task_snapshot_path("child-a")
     assert child_snap != env._snapshot_path and os.path.exists(child_snap)
     env.cleanup()
     assert not os.path.exists(child_snap) and not os.path.exists(env._snapshot_path)
@@ -150,32 +150,31 @@ def test_ended_children_are_pruned_so_the_cleanup_list_stays_bounded():
         _spawn_child(child)
         _run(child, f"export N={i}")
         (env,) = tt._active_environments.values()
-        snap = env._scoped_snapshot_path(child)
+        snap = env._task_snapshot_path(child)
         assert os.path.exists(snap)
         tt.release_delegate_shell_scope(child)  # what _release_child_handles does when the child's run ends
         assert not os.path.exists(snap)
-        assert len(env.__dict__.get("_scoped_snapshot_paths", ())) == 0
     assert os.path.exists(env._snapshot_path)  # the parent's own shell is untouched
     _spawn_child("live")
     _run("live", "true")
     tt.release_delegate_shell_scope("child-0")  # an already-released or unknown key is a no-op
     tt.release_delegate_shell_scope(PARENT)  # the parent has no scope of its own
-    assert env._scoped_snapshot_paths == {env._scoped_snapshot_path("live")}
+    assert os.path.exists(env._task_snapshot_path("live")) and os.path.exists(env._snapshot_path)
 
 
 def test_release_child_handles_releases_the_childs_shell_scope():
     """The delegate teardown hook every path (normal end and late completion) goes through."""
     from types import SimpleNamespace
 
-    from tools.delegate_tool import _release_child_handles
+    from agent.subagents.spawn import _release_child_handles
 
     _spawn_child("child-a")
     _run("child-a", "export X=1")
     (env,) = tt._active_environments.values()
-    snap = env._scoped_snapshot_path("child-a")
+    snap = env._task_snapshot_path("child-a")
     child = SimpleNamespace(_delegate_shell_key="child-a", _pool_lease=None)
     _release_child_handles(child, SimpleNamespace(), None, None, None)
-    assert not os.path.exists(snap) and not env._scoped_snapshot_paths
+    assert not os.path.exists(snap)
 
 
 # --- Readers that model the shell a call runs in (send-back on #640 @ 556843d33b) -----------------------
@@ -189,7 +188,7 @@ def fake_home(tmp_path, monkeypatch):
     root = tmp_path / "work" / ".hermes"
     (root / "runtime").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: False)
     return root
 
 
@@ -223,7 +222,7 @@ def test_childs_cd_does_not_move_the_parents_guard(_isolated_terminal, fake_home
 
 def test_hook_payload_cwd_is_the_childs_own(_isolated_terminal, tmp_path):
     """Prism a59939c1e616: the pre-tool hook payload names the directory the child's call starts in."""
-    from agent.shell_hooks import _terminal_session_cwd
+    from agent.shell_hooks.wire import _terminal_session_cwd
 
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
@@ -237,7 +236,7 @@ def test_hook_payload_cwd_is_the_childs_own(_isolated_terminal, tmp_path):
 def test_git_record_is_per_shell_and_seeded():
     """Prism 6a977fed1229: a sibling's later commands must not replace another shell's GIT_* record, and a
     child that has not run yet reports the record of the shell it will be seeded from."""
-    from agent.shell_hooks import _terminal_session_git_env
+    from agent.shell_hooks.wire import _terminal_session_git_env
 
     _spawn_child("child-a")
     _spawn_child("child-b")
@@ -255,7 +254,7 @@ def test_git_record_is_per_shell_and_seeded():
 def test_remote_background_launch_gets_the_resolved_cwd():
     """Prism c37820bbeb8c: ``spawn_via_env`` (docker/ssh/modal background) hands the resolved cwd to
     ``env.execute``; without it the backend falls back to its shared ``env.cwd``. Unit level: no docker in CI."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = []
 
@@ -269,7 +268,8 @@ def test_remote_background_launch_gets_the_resolved_cwd():
             calls.append(kwargs)
             return {"output": "", "returncode": 1}
 
-    ProcessRegistry().spawn_via_env(_Env(), "pwd", cwd="/child-own", task_id="child-a")
+    with pytest.raises(RuntimeError, match="without a PID"):  # the fake launch fails; only its cwd matters here
+        ProcessRegistry().spawn_via_env(_Env(), "pwd", cwd="/child-own", task_id="child-a")
     assert calls and calls[0].get("cwd") == "/child-own"
 
 
@@ -278,72 +278,17 @@ def test_pool_placed_child_keeps_its_own_environment_shell():
     from tools import delegate_pool_placement as dpp
 
     _spawn_child("child-a")
-    assert tt._delegate_shell_scope("child-a") is not None
+    assert tt._shell_state_chain("child-a")
     token = dpp._env_key_var.set("pool:lease-1")
     try:
-        assert tt._delegate_shell_scope("child-a") is None
+        assert not tt._shell_state_chain("child-a")
     finally:
         dpp._env_key_var.reset(token)
 
 
-# --- Send-back 2 on #640 @ e01db644e1: publish the child's first snapshot atomically (Prism a3db9fccdf14) ----
+# The two tests of the copied seed went with it: upstream sources the parent's snapshot read-only, see
+# tests/tools/test_delegate_child_shell_state.py.
 
-
-def _seed_step(env) -> str:
-    """The seeding line ``_wrap_command`` puts ahead of a child's command (everything before the wrapper)."""
-    from tools.environments.base import shell_scope
-
-    with shell_scope("child-a", None):
-        wrapped = env._wrap_command("true", "/")
-    assert wrapped.endswith(env._wrap_command("true", "/").replace(env._snapshot_path, env._scoped_snapshot_path("child-a")))
-    return wrapped.split("\n", 1)[0]
-
-
-def test_child_seed_never_writes_the_snapshot_path_directly():
-    """A child's first commands can run at once: the seed is copied to a temporary and published with a
-    no-replace link, so a racer never sources a half-written snapshot."""
-    import shlex
-
-    _run(PARENT, "true")
-    (env,) = tt._active_environments.values()
-    snap = shlex.quote(env._scoped_snapshot_path("child-a"))
-    line = _seed_step(env)
-    assert "mktemp" in line and ".tmp.XXXXXXXXXX" in line
-    assert f'cp -p -- {shlex.quote(env._snapshot_path)} "$__hermes_seed_tmp"' in line
-    publish = f'{{ ln -- "$__hermes_seed_tmp" {snap} || mv -n -- "$__hermes_seed_tmp" {snap}; }}'
-    assert publish in line
-    assert f"{shlex.quote(env._snapshot_path)} {snap}" not in line  # the seed is never copied onto it directly
-
-
-def test_existing_child_snapshot_is_not_replaced_by_the_seed(tmp_path):
-    """The loser of a first-command race (or any later command) keeps the file already published."""
-    import subprocess
-
-    _run(PARENT, "export SEEDED=parent")
-    (env,) = tt._active_environments.values()
-    child_snap = env._scoped_snapshot_path("child-a")
-    with open(child_snap, "w") as f:
-        f.write("export SEEDED=winner\n")
-    subprocess.run(["bash", "-c", _seed_step(env)], check=True)
-    with open(child_snap) as f:
-        assert f.read() == "export SEEDED=winner\n"
-    os.unlink(child_snap)
-    subprocess.run(["bash", "-c", _seed_step(env)], check=True)
-    with open(child_snap) as f:
-        assert 'SEEDED="parent"' in f.read()
-    import glob
-    assert not glob.glob(child_snap + ".tmp.*")
-    # Where hard links fail, the seed is still published (no-replace move), never skipped quietly.
-    os.unlink(child_snap)
-    fakebin = tmp_path / "fakebin"
-    fakebin.mkdir()
-    (fakebin / "ln").write_text("#!/bin/sh\nexit 1\n")
-    (fakebin / "ln").chmod(0o755)
-    subprocess.run(["bash", "-c", _seed_step(env)], check=True,
-                   env={**os.environ, "PATH": f"{fakebin}:{os.environ['PATH']}"})
-    with open(child_snap) as f:
-        assert 'SEEDED="parent"' in f.read()
-    assert not glob.glob(child_snap + ".tmp.*")
 
 
 # --- Send-back 2 on #640 @ e01db644e1, item 2: a call's cwd is resolved ONCE to an absolute path ----------
@@ -357,7 +302,7 @@ def sub_home(_isolated_terminal, tmp_path, monkeypatch):
     root = _isolated_terminal / "sub" / ".hermes"
     (root / "runtime").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: False)
     away = tmp_path / "process-cwd"
     away.mkdir()
     monkeypatch.chdir(away)
@@ -432,7 +377,7 @@ def home_h(_isolated_terminal, tmp_path, monkeypatch):
     (root / "runtime").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: False)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: False)
     away = tmp_path / "process-cwd"
     away.mkdir()
     monkeypatch.chdir(away)
