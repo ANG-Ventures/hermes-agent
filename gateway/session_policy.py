@@ -147,7 +147,7 @@ def client_label(source):
 
 def declared_cache_scope(policy):
     """Fork: the prompt-cache scope *policy*'s creation request declared (``declared:<value>``), or None."""
-    from tui_gateway.server import _declared_cache_scope_param
+    from tui_gateway.client_params import _declared_cache_scope_param
     return _declared_cache_scope_param(json.loads(policy.request_json).get('cache_scope'))
 
 

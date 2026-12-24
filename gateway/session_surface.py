@@ -61,7 +61,7 @@ def admit_surface(params):
     if aside_mode:
         # Words said aloud to a voice chat that become this turn (agent/voice_turn_route.py).
         committed['voice_aside'] = {'spoken': True, 'mode': aside_mode}
-    from tui_gateway.server import _turn_system_context
+    from tui_gateway.client_params import _turn_system_context
     if system_context := _turn_system_context(system_context).strip():
         committed['system_context'] = system_context
     if client is not None:
@@ -157,7 +157,7 @@ def _arm_fork_turn(agent):
     """Fork: this turn's ``system_context`` after the agent's own ephemeral prompt (a reused agent drops the
     previous turn's), and the session's declared prompt-cache scope."""
     from gateway.session_policy import active_policy, declared_cache_scope
-    from tui_gateway.server import _with_turn_system_context
+    from tui_gateway.client_params import _with_turn_system_context
     context = (_surface_turn.get() or {}).get('system_context') or ''
     if context or hasattr(agent, '_ephemeral_before_context'):
         if not hasattr(agent, '_ephemeral_before_context'):

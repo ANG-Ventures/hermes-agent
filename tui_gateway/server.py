@@ -50,6 +50,8 @@ from tui_gateway import git_probe, stream_segments, user_device_sidecar  # user_
 from tui_gateway.checkpoints import (_load_checkpoints_enabled, _resolve_checkpoint_hash,
                                      resolve_checkpoints_enabled as _resolve_checkpoints_enabled)
 from tui_gateway._env import env_float, env_int
+from tui_gateway.client_params import (  # the method modules resolve these on this namespace
+    TURN_SYSTEM_CONTEXT_MAX_CHARS, _declared_cache_scope_param, _turn_system_context, _with_turn_system_context)
 from tui_gateway.turn_marker import clear_turn_marker, marker_writer_state, read_turn_marker, record_turn_start
 from tui_gateway.contracts import registry as _contracts
 # User-facing copy shared with the split method modules (they close over this namespace).
@@ -2542,18 +2544,6 @@ def _turn_runtime_footer(agent, session: dict | None, turn_seconds: float | None
         return ""
 
 
-def _declared_cache_scope_param(raw) -> str | None:
-    """session.create ``cache_scope`` -> ``declared:<value>`` (<=96 printable chars) or None.
-
-    Lives here, not in methods_session.py: registered handlers are rebound onto
-    this module's globals (method_ctx.HandlerRegistry.install).
-    """
-    if not isinstance(raw, str):
-        return None
-    value = "".join(ch for ch in raw.strip() if ch.isprintable() and not ch.isspace())[:96]
-    return f"declared:{value}" if value else None
-
-
 def _stamp_declared_cache_scope(session: dict, agent) -> None:
     """Carry session.create ``cache_scope`` onto a (re)built agent (prompt_cache_scope)."""
     scope = session.get("cache_scope")
@@ -2804,42 +2794,6 @@ def _restore_kanban_batch(session: dict, batch: list) -> None:
         session["_kanban_pending"] = list(batch) + list(
             session.get("_kanban_pending") or []
         )
-
-
-TURN_SYSTEM_CONTEXT_MAX_CHARS = 2000
-
-
-def _turn_system_context(raw: Any) -> str:
-    """Normalize prompt.submit ``system_context``: a bounded string, else "".
-
-    Non-strings are ignored rather than stringified so a stray object can
-    never land in the system prompt.
-    """
-    if not isinstance(raw, str):
-        return ""
-    from hermes_cli.input_sanitize import sanitize_user_prompt_text
-
-    return sanitize_user_prompt_text(raw).strip()[:TURN_SYSTEM_CONTEXT_MAX_CHARS]
-
-
-def _with_turn_system_context(base: str | None, context: str) -> str | None:
-    """The ephemeral system prompt for one turn carrying caller metadata.
-
-    prompt.submit ``system_context`` is metadata the MODEL needs (which room
-    a voice turn came from) but the user did not say. Putting it in the user
-    text makes models mirror it back; the system prompt does not. It is
-    appended after the profile's own ephemeral prompt (never replacing it)
-    and only for the duration of the turn, so the cached base system prompt
-    and the persisted transcript are untouched.
-
-    Prompt caching: the context lands in the system message, so a client must
-    keep it byte-stable for the life of a session (the clanker voice client
-    binds each warm session to one room, so its value never changes within a
-    session). Varying it turn to turn would re-bill the prefix every turn.
-    """
-    if not context:
-        return base
-    return f"{base}\n\n{context}" if base else context
 
 
 # ── Split @method handler modules (see method_ctx.py): imported last so every global the handlers close

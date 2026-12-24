@@ -6,11 +6,14 @@ The voice hub (pipecat-house-voice ``server/tier3_warm_client.py``) speaks the w
 under a client's own label; every other session keeps the canonical contract.
 """
 import json
+import logging
 import uuid
 from dataclasses import asdict
 from functools import partial
 
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 
 class _UnknownMethod(AuthorityRefusal):
@@ -24,7 +27,16 @@ class _UnknownMethod(AuthorityRefusal):
 
 
 def client_session(authority, session_id):
-    """Whether *session_id* was created under a client's own label."""
+    """Whether *session_id* was created under a client's own label. Never raises: every turn's ``tool.complete``
+    is published through here, and an authority it cannot read has no such session."""
+    try:
+        return _client_session(authority, session_id)
+    except Exception:
+        logger.debug('client label lookup failed for %s', session_id, exc_info=True)
+        return False
+
+
+def _client_session(authority, session_id):
     from gateway.config import Platform
     from gateway.session_local_recovery import local_adapter_map
     from gateway.session_policy import client_label
