@@ -108,14 +108,22 @@ def test_killed_runner_frees_its_slot(tmp_path):
         # The signal goes out only once every job is queued, so it lands in the slot wait,
         # not inside executor startup (Thread.start), and the check reads whole output lines
         # because a traceback through threading.py names `self._started`.
+        # Each line is one write: unbuffered (as the runner starts us), print() writes text and newline
+        # apart and two threads' lines run together. The handler is set because a run started in a shell's
+        # background inherits SIGINT ignored.
         queued = _runner(pool, 1, """
+            import signal
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            def say(line):
+                sys.stdout.write(line + "\\n")
+                sys.stdout.flush()
             def work(_):
-                print("waiting", flush=True)
+                say("waiting")
                 with slots.worker_slot("queued"):
-                    print("SLOT-TAKEN", flush=True)
+                    say("SLOT-TAKEN")
             with slots.executor(2) as ex:
                 futures = [ex.submit(work, i) for i in range(4)]
-                print("submitted", flush=True)
+                say("submitted")
                 for future in futures:
                     future.result()
         """)
