@@ -127,10 +127,13 @@ def _denial_breaker_addendum(session_key: str) -> str:
         "Smart-approval circuit breaker tripped for session %s: %d consecutive denials (threshold %d)",
         session_key, count, threshold,
     )
+    # An unattended platform has no /approve surface to send anyone to.
+    ask = ("ask them to run it manually" if _is_unattended_platform_approval_context()
+           else "either ask them to run it manually or use /approve")
     return (
         f" CIRCUIT BREAKER: {count} consecutive commands were blocked by "
         "the security reviewer. STOP attempting variations of this "
-        "operation. Report the blocked operation to the user and either ask them to run it manually or use /approve."
+        f"operation. Report the blocked operation to the user and {ask}."
     )
 
 # --- Gateway approval queue (the blocking wait loop lives in approval_gateway_wait) ---------------------------------

@@ -31,6 +31,21 @@ SEND_ACK_WINDOW = 15
 # (cancelled, answered elsewhere, session reset) while it waited for its explanation.
 WITHDRAWN = "clarify_withdrawn"
 
+NOBODY_TO_ASK = (
+    "nobody can be asked on this platform: the question was not sent. Pick the best choice using your own "
+    "judgment, or make the most reasonable assumption you can, and continue.")
+
+
+def nobody_can_answer(runner) -> bool:
+    """True when this turn's platform has no way to answer a question: every webhook / msgraph_webhook
+    turn (a send there goes to the route's delivery target, which nobody replies from), and an
+    api_server turn with no client attached that could answer it."""
+    from approval.context import _NOTIFIER_BLIND_APPROVAL_PLATFORMS, is_api_turn_without_approver
+    platform = getattr(getattr(runner._ctx, "source", None), "platform", None)
+    name = getattr(platform, "value", platform)
+    return name in _NOTIFIER_BLIND_APPROVAL_PLATFORMS or (
+        name == "api_server" and is_api_turn_without_approver("session:respond"))
+
 
 def text_fallback_coro(adapter, **send_kwargs):
     """The base numbered-text ``send_clarify`` as a fresh coroutine, or ``None`` when the adapter has
