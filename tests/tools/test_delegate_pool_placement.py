@@ -299,6 +299,40 @@ def test_placed_child_runs_inside_a_bound_profile_scope(fleet_home, pool, tmp_pa
     assert pool["release"] == ["rid-sa-0-pool"]
 
 
+@pytest.mark.parametrize("mode", [dpp.MODE_OPT_IN, dpp.MODE_DEFAULT])
+def test_a_managed_backend_pin_refuses_the_placement(fleet_home, pool, tmp_path, monkeypatch, mode):  # health: allow F811 -- pytest injects the imported fleet_home fixture by parameter name
+    """Prism 48b8246210a7: the lease's ssh overlay replaced the administrator's terminal.backend."""
+    import agent.subagents.spawn as dt
+    from agent.runtime_scope import bind_profile_scope
+    from terminal_backends.terminal_scope import terminal_env
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text("terminal:\n  backend: docker\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setattr(dpp, "mode", lambda: mode)
+    monkeypatch.setattr(dpp, "_pager", lambda *_a: None)
+    monkeypatch.setattr(dpp.time, "sleep", lambda _s: pytest.fail("waited for a host"))
+    seen = []
+
+    def _behavior(self):
+        seen.append((terminal_env("TERMINAL_ENV"), dpp.bound_env_key(), self.calls[-1]))
+        return {"final_response": "done", "completed": True, "api_calls": 1}
+
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-pin", parent=parent, behavior=_behavior)
+    dt._attach_placement(child, {"goal": "g", "placement": "pool"})
+    with bind_profile_scope(fleet_home, hydrate_secrets=False):
+        entry = dt._run_single_child(0, "pool goal", child, parent)
+    said = "placement refused, the managed config pins terminal.backend to docker"
+    assert pool["admit"] == [] and "managed_backend" in child._placement_label
+    if mode == dpp.MODE_DEFAULT:  # this mode never runs a pool child here
+        assert seen == [] and entry["status"] == "error" and entry["error"].startswith(f"Not started: {said}.")
+    else:
+        (env, key, goal), = seen
+        assert entry["status"] == "completed" and (env, key) == ("docker", None) and said in goal
+
+
 def test_run_single_child_releases_when_the_child_raises(fleet_home, pool):
     import agent.subagents.spawn as dt
 
