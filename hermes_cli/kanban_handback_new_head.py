@@ -26,7 +26,9 @@ t_c9887522 fold-2): a merge commit can carry a hand conflict resolution, so comm
 today). None is also the answer for every case it cannot prove: no seen head, a ``n/a`` head, an unreadable PR, a
 file list at the REST cap, a file with no blob sha, an unreadable mode or main compare, and a seen head that is an
 abbreviation the reader could not resolve to a full sha (Prism c804beeb6820: a new commit sharing the reviewed
-commit's 7-char prefix is not the reviewed commit). Inside pytest there is no default reader; tests pass a stub.
+commit's 7-char prefix is not the reviewed commit). A ``merge_only`` head also routes when the pending send-back
+asked for that merge (``request-changes --merge-main``, t_ad65d464); an unchanged head still bounces. Inside
+pytest there is no default reader; tests pass a stub.
 """
 from __future__ import annotations
 
@@ -263,6 +265,14 @@ def _pending_send_back(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row[0]) if row is not None and row[1] == "changes_requested" else None
 
 
+def merge_main_asked(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the newest send-back asked for a merge of main (``merge_main`` on its event)."""
+    from hermes_cli import kanban_db as kb
+
+    event = kb._latest_event(conn, task_id, "changes_requested")
+    return event is not None and kb._json_dict(event["payload"]).get("merge_main") is True
+
+
 def bounces_since(conn: sqlite3.Connection, task_id: str, event_id: int) -> int:
     return int(conn.execute(
         "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = ? AND id > ?",
@@ -308,6 +318,8 @@ def verdict(conn: sqlite3.Connection, task_id: str, refs: Iterable, *,
         reasons[f"{ref.repo}#{ref.number}"] = reason
         heads[f"{ref.repo}#{ref.number}"] = str(view["head"]).lower()
     overall = "unchanged" if all(r == "unchanged" for r in reasons.values()) else "merge_only"
+    if overall == "merge_only" and merge_main_asked(conn, task_id):
+        return None
     return {"seen": seen, "reason": overall, "prs": reasons, "heads": heads}
 
 
