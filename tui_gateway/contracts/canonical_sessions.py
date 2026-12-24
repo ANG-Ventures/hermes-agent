@@ -4,7 +4,7 @@ Reuse upstream authority-only value shapes; these overrides do not widen METHODS
 """
 from typing import Literal
 
-from pydantic import Field, RootModel
+from pydantic import Field, RootModel, field_validator
 
 from .base import JsonValue, Params, Result
 from .common import ApprovalBoundary, CanonicalClientIdentity, ProfileParams, TranscriptMessage, VoiceAside
@@ -21,7 +21,9 @@ class CanonicalSessionParams(ProfileParams):
 
 class CanonicalCreateParams(ProfileParams):
     request_id: str | None = None
-    source: Literal['cli', 'tui', 'gui', 'acp', 'tool', 'oneshot'] = 'cli'
+    # A surface (cli, tui, gui, acp, tool, oneshot) or, on this fork, a client's own label (the voice hub's
+    # ``clanker-warm-client``): ``gateway.session_policy.client_label``. Any other name is refused.
+    source: str = 'cli'
     cwd: str | None = None
     # The sessions-row ``cwd`` when it differs from the execution ``cwd`` (the classic CLI records
     # main's stamp: the launch dir, ``""`` = none); ``cwd`` stays where the tools run.
@@ -60,6 +62,17 @@ class CanonicalCreateParams(ProfileParams):
     client: CanonicalClientIdentity | None = None
     # The client's terminal width, as session.resume takes it: the Hermes-Relay app sends it on every create.
     cols: int | None = None
+    # fork: one prompt-cache scope shared by every session a pooled client opens (the voice warm pool), echoed
+    # as ``info.declared_cache_scope``. Refusing it fails every tier-2 voice turn (t_f146c725, t_435f47e2).
+    cache_scope: str | None = None
+
+    @field_validator('source')
+    @classmethod
+    def _known_source(cls, value: str) -> str:
+        from gateway.session_policy import SURFACES, client_label
+        if value not in SURFACES and not client_label(value):
+            raise ValueError('not a surface or a client label')
+        return value
 
 
 class CanonicalResumeParams(ProfileParams):
@@ -188,6 +201,9 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     credential_hint: str | None = None
     # ``session.info``'s session-start notice: ``session.create`` returns the same projection.
     config_warning: str | None = None
+    # fork: ``prompt.submit`` takes ``system_context``; the create's ``cache_scope`` was applied.
+    turn_system_context: bool | None = None
+    declared_cache_scope: bool | None = None
 
 
 class CanonicalSnapshot(Result):
@@ -327,6 +343,11 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     clarify_batch: bool = False
     # Interactive CLI with explicitly selected computer_use only; never a grant of input permission.
     observe_computer: bool = False
+    # fork: trusted metadata for THIS turn's system prompt, never in the user text.
+    system_context: str | None = None
+    # fork: the voice client's origin room, sent on every turn. Accepted and not read: the room reaches the
+    # model through ``system_context`` or the text.
+    room: str | None = None
 
 
 class CanonicalVoiceStopped(Result):
@@ -364,7 +385,10 @@ class CanonicalControlParams(CanonicalSessionParams):
     execution_generation: int
 
 
-class CanonicalInterruptParams(CanonicalControlParams):
+class CanonicalInterruptParams(CanonicalSessionParams):
+    # Omitted only by a client-label session's client (fork: the voice hub), which never sees a generation:
+    # the owner stops whatever the session runs or has queued. Any other omission is ``stale_generation``.
+    execution_generation: int | None = None
     # A person's Stop pauses the running goal. True also parks queued input until ``prompt.resume_queue``
     # or their next ``prompt.submit``; false leaves it flowing. Non-Stop interrupts (send-now) omit it.
     hold_queue: bool | None = None
