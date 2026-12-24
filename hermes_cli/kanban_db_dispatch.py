@@ -9516,8 +9516,8 @@ def _dispatch_once_locked(
             _sap.is_wait(spawn_paused) and _pr.take_refusal_code(why) == _pr.LOCAL_FULL)], key=str(board or "default"))
         if result.placement_waits:
             try:
-                from hermes_cli.kanban_studio_allowlist import notify_holds
-                notify_holds(conn, result.placement_waits)
+                from hermes_cli.kanban_studio_load_wake import notify_waits
+                notify_waits(conn, result.placement_waits, kcfg=_root_kanban_cfg(), board=board)
             except Exception as exc:  # never break a dispatcher tick
                 _kb._log.warning("kanban studio default-deny notify failed: %s", exc)
         if result.respawn_guard_details:
