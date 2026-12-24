@@ -212,6 +212,19 @@ jobs:
             echo "base=" >> "$GITHUB_OUTPUT"
           fi
 
+      # Fork: a parity sync brings upstream's own lint warnings in as added lines. The ratchet skips a
+      # warning that the merged upstream commit already has; each sync updates the pin file. If the
+      # fetch fails the step says so and the ratchet stays strict.
+      - name: Fetch the merged upstream commit for diff-scoped lint checks
+        id: lint-upstream
+        run: |
+          sha=$(tr -d '[:space:]' < .github/ci/oxlint-upstream-commit.txt)
+          if git cat-file -e "${sha}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$sha"; then
+            echo "commit=${sha}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not fetch upstream commit ${sha}; its warnings count as new"
+          fi
+
       # Typechecks are incremental (scripts/build/run-tsrs.mjs `withIncremental`): the checker's
       # build info for each project lives under node_modules/.cache/hermes-tsbuildinfo (web's
       # `-b` build under web/node_modules/.tmp). Restoring the newest one main saved lets a run
@@ -250,6 +263,7 @@ jobs:
       - name: Run all workspace checks
         env:
           OXLINT_WARN_BASE: ${{ steps.lint-base.outputs.base }}
+          OXLINT_WARN_UPSTREAM: ${{ steps.lint-upstream.outputs.commit }}
           DESKTOP: ${{ inputs.desktop }}
         run: |
           skips=()

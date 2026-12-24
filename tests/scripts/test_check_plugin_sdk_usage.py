@@ -56,6 +56,7 @@ def test_sdk_contract_and_new_packages_are_checked_against_git(tmp_path, monkeyp
         )
 
     git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "before the SDK")
     api = tmp_path / "hermes_cli/data/plugin_api.json"
     api.parent.mkdir(parents=True)
     api.write_text(json.dumps({"groups": [{"entries": ["hermes_sdk"]}]}))
@@ -76,6 +77,8 @@ def test_sdk_contract_and_new_packages_are_checked_against_git(tmp_path, monkeyp
     git("add", ".")
     git("commit", "-qm", "base")
     assert not guard.check("HEAD")
+    # The sync that brings the SDK in has a base without it: "old" predates the SDK, not the rule.
+    assert not guard.check("HEAD^")
     (sdk / "__init__.py").write_text("__all__ = ['Plugin']")
     (sdk / "plugin.py").write_text("class Plugin: pass")
     (migrated / "jobs.py").write_text("from agent.secret_scope import get_secret\n")
@@ -97,6 +100,8 @@ def test_sdk_contract_and_new_packages_are_checked_against_git(tmp_path, monkeyp
         for message in failures
     )
     assert all("plugins/old" not in message for message in failures)
+    failures = guard.check("HEAD^")
+    assert failures and all("plugins/migrated: " in message for message in failures)
 
 
 def test_external_plugin_inspection_needs_neither_git_nor_an_import(tmp_path):

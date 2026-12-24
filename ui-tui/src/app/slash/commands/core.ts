@@ -801,7 +801,7 @@ export const coreCommands: SlashCommand[] = [
         return void canonicalRedo(arg, ctx)
       }
 
-      ctx.gateway
+      void ctx.gateway
         .rpc<SessionRedoResponse>('session.redo', { n: Number(arg.trim() || 1), session_id: ctx.sid })
         .then(
           ctx.guarded<SessionRedoResponse>(r =>

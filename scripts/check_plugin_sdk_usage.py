@@ -57,7 +57,12 @@ def _packages(names: str) -> set[Path]:
 
 def check(base: str) -> list[str]:
     errors = []
-    prior, current = _modules(base), _modules(None)
+    current = _modules(None)
+    # A base from before the SDK (the fork's main until the sync that brings the SDK in) published
+    # nothing to remove, and a package it lacks may be older than the SDK: only packages that
+    # declare the SDK are held to it.
+    sdk_in_base = gitio.read_file(ROOT, base, _PUBLIC) is not None
+    prior = _modules(base) if sdk_in_base else set()
     for module in sorted(prior - current):
         errors.append(f"Removed public SDK module: {module}")
     for module in sorted(current):
@@ -81,7 +86,7 @@ def check(base: str) -> list[str]:
     )
     packages = _packages(gitio.git(ROOT, "ls-files", "-z", "--", "plugins"))
     for package in sorted(packages):
-        if package in previous and not declares_sdk(ROOT / package):
+        if (package in previous or not sdk_in_base) and not declares_sdk(ROOT / package):
             continue
         errors.extend(
             f"{package.as_posix()}: {issue}" for issue in sdk_issues(ROOT / package)
