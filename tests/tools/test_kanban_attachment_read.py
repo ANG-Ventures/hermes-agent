@@ -130,7 +130,7 @@ def test_escape_heavy_text_at_the_cap_fits_the_result_budget(pool_worker, unit):
     """Valid UTF-8 that JSON must escape grows up to 6x; the reply falls back to base64
     instead of overflowing the tool-result budget (Prism c-9baa2b4733c00414)."""
     from tools import kanban_tools as kt
-    from tools.budget_config import DEFAULT_RESULT_SIZE_CHARS
+    from tools.results import DEFAULT_RESULT_SIZE_CHARS
     payload = unit * (kt.KANBAN_ATTACHMENT_READ_MAX_BYTES // len(unit))
     assert len(json.dumps(payload.decode("utf-8"))) > DEFAULT_RESULT_SIZE_CHARS
     att = _store(pool_worker["tid"], "escapes.txt", payload)

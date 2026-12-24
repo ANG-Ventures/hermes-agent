@@ -13,7 +13,7 @@ import sys
 
 import pytest
 
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG, extract_persisted_path, maybe_persist_tool_result
+from tools.results import PERSISTED_OUTPUT_TAG, extract_persisted_path, maybe_persist_tool_result
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="bash-backed fake remote")
 
@@ -46,7 +46,7 @@ def writer_home(tmp_path, monkeypatch):
     home = tmp_path / "writer" / ".hermes"
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("TERMINAL_ENV", "ssh")
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
     return home
 
@@ -85,7 +85,7 @@ def test_local_backend_without_env_keeps_host_spill(tmp_path, monkeypatch):
     """No regression for the plain local case: the host path is the reader's path."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     monkeypatch.setenv("TERMINAL_ENV", "local")
-    import tools.tool_result_storage as trs
+    import tools.results as trs
     monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
     result = maybe_persist_tool_result(content=_content(), tool_name="kanban_show",
                                        tool_use_id="toolu_local", env=None, threshold=30_000)
@@ -101,7 +101,7 @@ def _terminal_spill(writer_home, env):
     from tools.terminal_tool_result import finalize_foreground_result
     spill = writer_home / "cache" / "terminal-output" / "out-1-2-ab.log"
     spill.parent.mkdir(parents=True)
-    spill.write_text(_content())
+    spill.write_text(_content(), encoding="utf-8")
     result = json.loads(finalize_foreground_result(
         command="make", env=env, env_type=os.environ["TERMINAL_ENV"], effective_task_id="t", task_id="t",
         session_id=None, session_key="", workdir=None, command_cwd=None, approval_note=None,
@@ -126,7 +126,7 @@ def _browser_spill(writer_home, env):
 
 
 def _delegate_spill(writer_home, env):
-    from tools.delegate_tool_results import _trim_summary_with_footer
+    from agent.subagents.results import _trim_summary_with_footer
     return _trim_summary_with_footer(_content(), 5_000, 0)[0].partition("[SUMMARY TRUNCATED]")[2]
 
 
@@ -141,7 +141,7 @@ def _named_paths(note):
 @pytest.fixture
 def pool_worker(tmp_path, writer_home, monkeypatch):
     """The placement's env: ssh backend, no file sync, one active remote env."""
-    import tools.terminal_tool_lifecycle as lifecycle
+    import terminal_backends.lifecycle as lifecycle
     monkeypatch.setenv("TERMINAL_SSH_SYNC_FILES", "false")
     env = _FakeRemoteEnv(tmp_path / "reader")
     monkeypatch.setattr(lifecycle, "ensure_task_env", lambda task_id=None: env)
@@ -172,7 +172,7 @@ def test_no_path_is_named_when_the_copy_fails(spill, writer_home, pool_worker, m
 
 @pytest.mark.parametrize("spill", _SPILLERS)
 def test_local_backend_keeps_the_host_path_and_copies_nothing(spill, writer_home, monkeypatch):
-    import tools.terminal_tool_lifecycle as lifecycle
+    import terminal_backends.lifecycle as lifecycle
     monkeypatch.setenv("TERMINAL_ENV", "local")
     monkeypatch.setattr(lifecycle, "ensure_task_env", lambda task_id=None: pytest.fail("no env needed"))
     note = spill(writer_home, None)
@@ -181,7 +181,7 @@ def test_local_backend_keeps_the_host_path_and_copies_nothing(spill, writer_home
 
 
 def test_synced_ssh_backend_keeps_the_synced_path(writer_home, monkeypatch):
-    import tools.terminal_tool_lifecycle as lifecycle
+    import terminal_backends.lifecycle as lifecycle
     monkeypatch.delenv("TERMINAL_SSH_SYNC_FILES", raising=False)
     monkeypatch.setattr(lifecycle, "ensure_task_env", lambda task_id=None: pytest.fail("no copy needed"))
     assert "~/.hermes/cache/web/" in _web_spill(writer_home, None)
@@ -192,7 +192,7 @@ def test_prune_removes_old_copies_and_spares_older_archives(writer_home, pool_wo
     stale = archive.parent / "cut" / "out-old.txt"
     stale.parent.mkdir(parents=True)
     for old in (archive, stale):
-        old.write_text("old")
+        old.write_text("old", encoding="utf-8")
         os.utime(old, (1, 1))
     _terminal_spill(writer_home, pool_worker)
     assert archive.exists() and not stale.exists()
@@ -200,11 +200,11 @@ def test_prune_removes_old_copies_and_spares_older_archives(writer_home, pool_wo
 
 def test_docker_mount_at_the_same_path_is_shared(writer_home, monkeypatch):
     """Hermes run as root: the host cache path and its container path are the same string."""
-    import tools.credential_files as cf
-    from tools.tool_result_storage import agent_readable_spill_path
+    import terminal_backends.credential_files as cf
+    from tools.results import agent_readable_spill_path
     monkeypatch.setenv("TERMINAL_ENV", "docker")
     page = writer_home / "cache" / "web" / "page.md"
     page.parent.mkdir(parents=True)
-    page.write_text("x")
+    page.write_text("x", encoding="utf-8")
     monkeypatch.setattr(cf, "map_cache_path_to_container", lambda host_path, **_kw: host_path)
     assert agent_readable_spill_path(str(page)) == str(page)

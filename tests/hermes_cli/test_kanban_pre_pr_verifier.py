@@ -283,7 +283,7 @@ def test_launch_profile_assignee_keeps_the_process_injected_token(kanban_home, m
     monkeypatch.setenv("GH_TOKEN", "injected-token")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     home = pa._assignee_profile_home("default") or str(kanban_home)
-    monkeypatch.setattr("tools.environments.local._is_routed_home", lambda h: False)
+    monkeypatch.setattr("terminal_backends.local._is_routed_home", lambda h: False)
     env = pa._gh_env(home)
     assert env is not None and env.get("GH_TOKEN") == "injected-token"
 

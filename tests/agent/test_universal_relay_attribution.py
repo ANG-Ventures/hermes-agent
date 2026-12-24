@@ -304,6 +304,84 @@ def test_claude_lanes_unchanged():
     assert rh.receipt_relay_class("cpa") == ""   # no endpoint known: not a receipt
 
 
+# ---- claude-duet: the Duet shim (claude-pool duet_provider.py, loopback :18824) -----------------------
+# t_71ff9a79: since claude-pool #938 the shim answers with the relay wire contract (seat in
+# x-pool-served-by, a 32-hex attempt id in x-pool-route-id). It is a seat receipt by the same rule that
+# already scopes its session headers (relay_headers.duet_shim_dial): the name AND a loopback dial.
+
+DUET_URL = "http://127.0.0.1:18824/v1"
+DUET_DOLLARS = {"x-duet-spent-usd": "0.0812", "x-duet-seat": "sub-vps-4",
+                "x-duet-channel": "ch1", "x-duet-message": "m1"}
+
+
+def test_duet_nonstream_receipt_is_seat_and_route_id(recorded):
+    """Both receipt headers land as sub_key + route_id, and the dollar receipt is still stamped."""
+    client, sent = _wire_client(DUET_URL, {"x-pool-served-by": "sub-vps-4", "x-pool-route-id": RID_A,
+                                           **DUET_DOLLARS})
+    resp = _nonstream(_agent("claude-duet", DUET_URL), client, harness_rid=HARNESS_RID)
+    assert _row(recorded[0]) == ("claude-duet", "sub-vps-4", "wire", RID_A, None)
+    assert resp.duet_headers == DUET_DOLLARS            # t_2fd76742's receipt survives the seat path
+    assert resp.choices[0].message.content == "ok"
+    assert len(sent) == 1
+
+
+def test_duet_streaming_receipt_is_seat_and_route_id(recorded, monkeypatch):
+    monkeypatch.setattr(cch, "claim_stream_writer", lambda _agent: None)
+    agent = _agent("claude-duet", DUET_URL)
+    for name in ("_capture_rate_limits", "_capture_credits", "_capture_nous_model_switch",
+                 "_stream_diag_capture_response", "_check_openrouter_cache_status"):
+        setattr(agent, name, lambda *a, **k: None)
+    client = _sdk_client([(200, {"x-pool-served-by": "sub-vps-4", "x-pool-route-id": RID_B}, _sse_body())],
+                         base_url=DUET_URL)
+    stream = client.chat.completions.create(stream=True, **_kwargs())
+    call = cch._StreamingCall.__new__(cch._StreamingCall)
+    call.agent, call.clients, call._attempt_pool_headers = agent, SimpleNamespace(diag=None), {}
+    call._reabort_if_cancelled = lambda _r: None
+    call._chat_stream_created(stream)
+    usage = None
+    for chunk in stream:
+        usage = chunk.usage or usage
+    cch._record_successful_api_call(
+        agent, cch._stamp_pool_headers(SimpleNamespace(usage=usage), call._attempt_pool_headers))
+    assert _row(recorded[0]) == ("claude-duet", "sub-vps-4", "wire", RID_B, None)
+
+
+@pytest.mark.parametrize("provider,base_url", [
+    ("claude-duet", "https://duet.example/v1"),          # the duet NAME dialing off-host
+    ("claude-duet", "http://192.168.1.20:18824/v1"),     # the duet port on a LAN host is not the shim
+    ("claude-duet", None),                               # no dial known: not a receipt
+    ("claude-duetx", DUET_URL),                          # an unknown name on the shim's own port
+    ("openrouter", DUET_URL),
+])
+def test_duet_receipt_refused_off_loopback_or_by_another_name(recorded, provider, base_url):
+    assert rh.receipt_relay_class(provider, base_url) == ""
+    hdrs = {"x-pool-served-by": "sub-vps-4", "x-pool-route-id": RID_A}
+    assert cch._route_identity(provider, hdrs, base_url=base_url)[0] in (None, "openrouter")
+    assert cch._receipt_route_id(hdrs, rh.receipt_relay_class(provider, base_url)) is None
+
+
+def test_duet_trust_and_session_headers_share_one_rule():
+    """One predicate decides both: a dial that gets the duet session headers is the one whose receipt counts."""
+    for url in (DUET_URL, "http://localhost:18824/v1", "http://[::1]:18824/v1",
+                "https://duet.example/v1", "http://10.0.0.2:18824/v1", None):
+        agent = SimpleNamespace(provider="claude-duet", base_url=url, api_mode="chat_completions")
+        assert rh._on_duet_shim(agent) == (rh.receipt_relay_class("claude-duet", url) == rh.RECEIPT_SEAT)
+    assert rh.DUET_PROVIDER == __import__("agent.duet_receipt", fromlist=["PROVIDER"]).PROVIDER
+
+
+@pytest.mark.parametrize("provider,base_url,expected", [
+    ("claude-apr", APR_URL, "seat"), ("claude-alr", APR_URL, "seat"),
+    ("claude-bpr", "http://127.0.0.1:18811/v1", "seat"),
+    ("claude-apx-0", "http://10.0.0.5:8080", "seat"), ("claude-bpx-3", "http://10.0.0.6:8080/v1", "seat"),
+    ("claude-elr", None, "credit"),
+    ("openai-codex", "https://chatgpt.com/backend-api/codex", ""),   # identity from the OAuth token
+    ("xai-oauth", "https://api.x.ai/v1", ""),                          # identity from the OAuth token
+    ("claude-duet", DUET_URL, "seat"),
+])
+def test_sibling_lane_receipt_classes(provider, base_url, expected):
+    assert rh.receipt_relay_class(provider, base_url) == expected
+
+
 def test_store_persists_served_by_receipt_column(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from agent.usage_pricing import CanonicalUsage

@@ -1202,7 +1202,7 @@ def _is_json_data(value: Any) -> bool:
 def _sensitive_query_key(key: str) -> bool:
     """True when a field or query-parameter NAME is credential-shaped.
 
-    One vocabulary, the house persistence one (``tools.url_safety.SENSITIVE_PERSIST_PARAM_NAMES``, the
+    One vocabulary, the house persistence one (``utils.url_safety.SENSITIVE_PERSIST_PARAM_NAMES``, the
     browsing set plus signing names such as SAS ``sig``, Prism 6690b5ad7061): a name trips when a
     vocabulary name occurs in it as a whole run of ``_``/``-``/``.``-separated words (``auth_token``,
     ``x-api-key``, ``options.passwd``, ``credentials``, ``client_secret_value``), so nobody lists one more
@@ -1210,7 +1210,7 @@ def _sensitive_query_key(key: str) -> bool:
     stays clean. The store's own identifier fields are the only exemption: they are references, not secrets."""
     from urllib.parse import unquote
 
-    from tools.url_safety import SENSITIVE_PERSIST_PARAM_NAMES
+    from utils.url_safety import SENSITIVE_PERSIST_PARAM_NAMES
 
     normalized = unquote(key).lower().replace("-", "_").replace(".", "_")
     if normalized in _NONSECRET_IDENTIFIER_FIELDS:
@@ -1228,7 +1228,7 @@ def url_has_credentials(url: Any) -> bool:
         return False
     from urllib.parse import parse_qsl, urlsplit
 
-    from tools.url_safety import sensitive_query_param_name
+    from utils.url_safety import sensitive_query_param_name
 
     try:
         parsed = urlsplit(text)
@@ -1542,6 +1542,12 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
             value = _safe_get(result, key, _MISSING)
             if value is not _MISSING:
                 payload[key] = _envelope_safe(value)
+    # Forced secret projection of the child's output, only now that every value is plain JSON: the
+    # redactor walks and converts what it is given, which runner objects can turn into an exception.
+    from agent.subagents.redaction import redact_child_result
+
+    payload.update(redact_child_result(
+        {key: payload[key] for key in ("summary", "error", "results", *SCHEMA_KEYS) if key in payload}))
     return payload
 
 
@@ -1576,6 +1582,9 @@ def append_terminal(
     ``queued_boot_id=None`` (a kanban unit's runner, another process than any gateway) leaves
     the event unqueued, so the owning profile's gateway queues it (boot replay or the card-end
     drain); the default stamps the attempt's owner boot."""
+    from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
+
+    result = unwrap_parent_copies(result)
     with locked_registry(profile_home) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
@@ -1626,7 +1635,7 @@ def append_terminal(
         # JSON-native non-dict (["ok"], "done", 3) makes it reject the record
         # on restart and the already-queued completion never replays.
         if type(archived_result) is dict:
-            record["terminal"]["result"] = archived_result
+            record["terminal"]["result"] = redact_child_result(archived_result)
         elif archived_result is not None:
             logger.warning(
                 "Async delegation %s: non-mapping result archive omitted",

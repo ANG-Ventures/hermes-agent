@@ -105,7 +105,7 @@ def test_delegate_task_grant_is_live_through_the_parent_turn_and_revoked_at_its_
     import json
     from unittest.mock import patch
 
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     from tests.tools.test_delegate import _make_mock_parent
 
     parent = _make_mock_parent()
@@ -123,8 +123,8 @@ def test_delegate_task_grant_is_live_through_the_parent_turn_and_revoked_at_its_
     def _child(**kw):
         return SimpleNamespace(model=MODEL, session_id="child-sid", _subagent_id="sa-0-x", _context_inherited="summary")
 
-    with patch("tools.delegate_tool._run_single_child", side_effect=_run), \
-            patch("tools.delegate_tool._build_child_preserving_parent_tools", side_effect=_child):
+    with patch("agent.subagents.spawn._run_single_child", side_effect=_run), \
+            patch("agent.subagents.spawn._build_child_preserving_parent_tools", side_effect=_child):
         out = json.loads(delegate_task(
             tasks=[{"goal": "review it", "inherit_context": True,
                     "sign_grant": {"cards": [board], "verbs": ["approve"]}}],
@@ -147,7 +147,7 @@ def _facade_agent():
 
     from run_agent import AIAgent
 
-    with patch("model_tools.get_tool_definitions", return_value=[]), \
+    with patch("tools.schemas.get_tool_definitions", return_value=[]), \
             patch("run_agent.check_toolset_requirements", return_value={}), patch("run_agent.OpenAI"):
         agent = AIAgent(api_key="test-key", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
                         skip_context_files=True, skip_memory=True)
@@ -338,7 +338,7 @@ def _dispatched_background(board, calls, depth=0):
 
     agent = SimpleNamespace(_delegate_depth=depth)
     seen = []
-    with patch("tools.delegate_tool.delegate_task", side_effect=lambda **kw: seen.append(kw) or "{}"):
+    with patch("agent.subagents.spawn.delegate_task", side_effect=lambda **kw: seen.append(kw) or "{}"):
         for call in calls:
             AIAgent._dispatch_delegate_task(agent, call)
     return seen
@@ -390,7 +390,7 @@ def test_granted_call_from_a_session_with_no_later_result_consumer_stays_synchro
 
 
 def test_registry_handler_resolves_background_like_the_live_path(board, _session_ctx):
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     _session_ctx.set_session_vars(platform="discord", chat_id="c1", session_key="k", session_id="s",
                                   async_delivery=True)
@@ -402,7 +402,7 @@ def test_registry_handler_resolves_background_like_the_live_path(board, _session
 
 
 def test_background_is_listed_in_the_model_facing_schema():
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 
     desc = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["background"]["description"]
     assert "sign_grant" in desc and "holds your turn, and the chat, until every child ends" in desc
@@ -509,7 +509,7 @@ def test_a_child_built_without_the_transcript_gets_no_grant(board, extra, minted
     import json
     from unittest.mock import MagicMock, patch
 
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     from tests.tools.test_delegate import _make_mock_parent
 
     parent = _make_mock_parent()
@@ -530,7 +530,7 @@ def test_a_child_built_without_the_transcript_gets_no_grant(board, extra, minted
 
     cfg = {}
     with patch("run_agent.AIAgent", side_effect=_fake_aiagent), \
-            patch("tools.delegate_tool._load_config", return_value=cfg):
+            patch("agent.subagents.config._load_config", return_value=cfg):
         out = json.loads(delegate_task(
             tasks=[{"goal": "review it", "inherit_context": True,
                     "sign_grant": {"cards": [board], "verbs": ["approve"]}, **extra}],

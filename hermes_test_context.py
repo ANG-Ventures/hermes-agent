@@ -49,6 +49,11 @@ def _running_under_pytest() -> bool:
 _PYTEST_LAUNCHER_NAMES = frozenset(
     {"pytest", "py.test", "pytest.exe", "py.test.exe"}
 )
+#: The repo's test runner: under its fork server (HERMES_TEST_FORKSERVER) a test
+#: process has no ``python -m pytest`` ancestor, only ``python .../run_tests_parallel.py``.
+#: It counts only as the script a Python interpreter runs: a prompt or an editor
+#: naming the file (``hermes chat -q "fix scripts/run_tests_parallel.py"``) is no test.
+_TEST_RUNNER_SCRIPT = "run_tests_parallel.py"
 
 #: Memoised ancestry answer.  The process tree above us does not change in a
 #: way that matters here, and the walk must not cost anything on the hot path.
@@ -60,25 +65,30 @@ _PYTEST_ANCESTOR: Optional[bool] = None
 _PYTEST_SELF: Optional[bool] = None
 
 
-def _basename_is_pytest(token: Any) -> bool:
-    """True when *token*'s basename names a pytest launcher.
+def _basename(token: Any) -> str:
+    """*token*'s lower-case basename, "" when it cannot be read.
 
     Splits on both separators on every host: ``os.path.basename`` is POSIX-only
     under Linux and would leave a Windows-style path intact, making the answer
     depend on the platform.
     """
     try:
-        name = str(token).strip('"').strip("'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+        return str(token).strip('"').strip("'").replace("\\", "/").rsplit("/", 1)[-1].lower()
     except Exception:
-        return False
-    return name in _PYTEST_LAUNCHER_NAMES
+        return ""
+
+
+def _basename_is_pytest(token: Any) -> bool:
+    """True when *token*'s basename names a pytest launcher."""
+    return _basename(token) in _PYTEST_LAUNCHER_NAMES
 
 
 def _process_looks_like_pytest(proc: Any) -> bool:
     """True when *proc*'s command line is a pytest invocation.
 
-    Covers both ``pytest ...`` (launcher on argv[0]) and ``python -m pytest``
-    (launcher as a bare ``pytest`` token).  A process whose command line we
+    Covers ``pytest ...`` (launcher on argv[0]), ``python -m pytest``
+    (launcher as a bare ``pytest`` token) and ``python .../run_tests_parallel.py``
+    (the repo's runner, as the interpreter's script).  A process whose command line we
     cannot read is treated as "not pytest": guessing the other way would
     refuse production opens for unrelated reasons.
     """
@@ -86,7 +96,12 @@ def _process_looks_like_pytest(proc: Any) -> bool:
         cmdline = proc.cmdline() or []
     except Exception:
         return False
-    return any(_basename_is_pytest(arg) for arg in cmdline)
+    names = [_basename(arg) for arg in cmdline]
+    if any(name in _PYTEST_LAUNCHER_NAMES for name in names):
+        return True
+    if not names or not names[0].startswith("python"):
+        return False
+    return next((name for name in names[1:] if not name.startswith("-")), "") == _TEST_RUNNER_SCRIPT
 
 
 def _has_pytest_ancestor() -> bool:
@@ -140,7 +155,7 @@ def _is_pytest_self() -> bool:
     found = False
     try:
         argv = list(sys.argv or [])
-        if argv and _basename_is_pytest(argv[0]):
+        if argv and _basename(argv[0]) in _PYTEST_LAUNCHER_NAMES:
             found = True
         else:
             cmdline: list = []

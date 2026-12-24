@@ -221,7 +221,7 @@ PRELOAD = (
     "gateway.platforms._shared",
     "tools.registry",
     "tools.terminal_tool",
-    "tools.async_delegation",
+    "agent.subagents.background",
     "hermes_cli.observability.relay_shared_metrics",
     "hermes_cli.kanban_headroom",
     "hermes_cli.kanban_reclaim",

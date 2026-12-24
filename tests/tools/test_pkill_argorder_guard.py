@@ -14,7 +14,7 @@ import pytest
 
 from tools.pkill_argorder_guard import find_misordered_pkill
 from tools.terminal_tool_guards import pkill_argorder_block
-from tools.file_tools_write_guards import _check_pkill_argorder_script
+from tools.builtin.files.guards import _check_pkill_argorder_script
 
 # Verbatim from the exec flight recorder, 2026-11-17 11:06:16 (zsh pid 61140).
 EVENT_1106 = (

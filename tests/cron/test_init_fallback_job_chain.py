@@ -9,7 +9,12 @@ chain was only consulted mid-run, never at init.
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from cron.scheduler import run_job
+
+# Agent jobs run inside the gateway owner since parity slice 2; the fixture replaces only the client transport.
+pytestmark = pytest.mark.usefixtures("cron_owner")
 
 _RUNTIME = {
     "api_key": "test-key",
@@ -31,13 +36,13 @@ _CONFIG = (
 def _run(tmp_path, job, resolve_runtime):
     (tmp_path / "config.yaml").write_text(_CONFIG, encoding="utf-8")
     with patch("cron.scheduler._hermes_home", tmp_path), \
+         patch("cron.scheduler._get_hermes_home", return_value=tmp_path), \
          patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("hermes_state.SessionDB", return_value=MagicMock()), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                side_effect=resolve_runtime), \
-         patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+         patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
          patch("run_agent.AIAgent") as mock_agent_cls:
         mock_agent = MagicMock()
         mock_agent.run_conversation.return_value = {"final_response": "ok"}

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, delegated_child_context
-from tools.environments import delegated_child_qos as qos
+from terminal_backends import delegated_child_qos as qos
 
 
 @pytest.fixture
@@ -59,7 +59,7 @@ def test_default_off_switch_lives_under_the_root_spawn_guard_dir():
 
 
 def test_run_bash_argv_starts_with_taskpolicy(darwin, monkeypatch, tmp_path):
-    from tools.environments import local
+    from terminal_backends import local
 
     seen = {}
 
@@ -85,8 +85,8 @@ def test_run_bash_argv_starts_with_taskpolicy(darwin, monkeypatch, tmp_path):
 
 
 def test_background_process_argv_starts_with_taskpolicy(darwin, monkeypatch):
-    from tools import process_registry
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends import process_registry
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     monkeypatch.setattr(process_registry, "_find_shell", lambda: "/bin/bash")
 

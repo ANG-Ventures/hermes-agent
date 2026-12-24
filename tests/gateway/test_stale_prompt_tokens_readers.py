@@ -161,8 +161,9 @@ def test_turn_result_carries_footer_display_figure():  # noqa: source-proxy stru
     import gateway.run as gw_run
 
     # Parity 2026-10-01: upstream's run_sync builds ONE ``usage`` dict both result paths share
-    # through ``common`` (same shape as test_footer_provider_in_turn_result).
-    src = inspect.getsource(gw_run.TurnRunner.run_sync)
+    # through ``common`` (same shape as test_footer_provider_in_turn_result). v0.23.0 moved the
+    # body into ``_run_sync_scoped``.
+    src = inspect.getsource(gw_run.TurnRunner._run_sync_scoped)
     assert '"context_tokens_display": ctx_display_toks' in src
     assert '"context_tokens_estimated": ctx_display_estimated' in src
     assert "**common" in src, "both result paths must share the usage dict"

@@ -1,0 +1,31 @@
+{
+ "lane": "09",
+ "card": "t_aafa1787",
+ "resolved": [
+  "gateway/session_lifecycle.py",
+  "gateway/session_recovery.py",
+  "gateway/session_state.py",
+  "gateway/session_transcript.py",
+  "gateway/shutdown_flush.py",
+  "hermes_cli/mem_trim.py",
+  "tests/gateway/conftest.py",
+  "gateway/shutdown_forensics.py",
+  "gateway/run_adapters.py",
+  "gateway/shutdown_watchdog.py",
+  "gateway/run_startup.py",
+  "gateway/run_shutdown.py",
+  "gateway/session.py",
+  "gateway/run.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "gateway/run_adapters_recovery.py",
+  "gateway/run_bootstrap.py",
+  "gateway/run_runtime_init.py"
+ ],
+ "followups": [
+  "`gateway/stuck_loop_counts.py` (no lane) has no caller after this merge. Delete it, or leave it for upstream's sake.",
+  "`hermes_cli/process_bootstrap.py` (no lane) needs `config_exists(config_path)` in place of `config_path.exists()` in `load_and_bridge_config`. Upstream config can now live outside a file, and then this bridge would silently skip it.",
+  "`tests/gateway/test_stderr_log_handler_off_loop.py` (no lane) needs `RUN_PY` pointed at `gateway/run_bootstrap.py`. It reads the source for the queued stderr handler, which moved there (`run_bootstrap.py:192`)."
+ ]
+}

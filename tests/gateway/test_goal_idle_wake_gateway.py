@@ -9,7 +9,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 class _Adapter(BasePlatformAdapter):
@@ -275,6 +275,7 @@ async def test_retry_wake_tracks_execution_not_adapter_acceptance(rig, monkeypat
     # Settlement may launch the persisted compare-and-refund as a tracked adapter task.
     while adapter._background_tasks:
         await asyncio.gather(*list(adapter._background_tasks), return_exceptions=True)
+        await asyncio.sleep(0)  # gather() of finished tasks does not yield: let their discard callbacks run
     assert received[0]._gateway_accepted is True
     restored = await asyncio.to_thread(goals.GoalManager, "goal-sess")
     judge.assert_not_called()
@@ -661,7 +662,7 @@ async def test_reload_refreshes_the_stored_row_with_the_state(rig):
         mgr._save()
         assert mgr.idle_wake_prompt(checkin_minutes=30, max_checkins=1)   # the wake saves meanwhile
         stale.reload()
-        row = goals._get_session_db().get_meta_committed(goals._meta_key("goal-sess"))
+        row = goals._get_session_db().state_meta.get_committed(goals._meta_key("goal-sess"))
         return stale, row
 
     stale, row = await asyncio.to_thread(_scenario)
@@ -686,7 +687,8 @@ async def test_idle_wake_undo_holds_the_write_lock_across_read_compare_write(rig
         before = mgr.idle_wake_snapshot()
         assert mgr.idle_wake_prompt(checkin_minutes=30, max_checkins=1)
         after = mgr.idle_wake_snapshot()
-        db_path = str(goals._get_session_db().db_path)
+        from persistence_assembly import profile_scope, store_location
+        db_path = str(store_location(profile_scope()))
         probes = []
         real_from_json = goals.GoalState.from_json
         orig_attr = goals.GoalState.__dict__["from_json"]

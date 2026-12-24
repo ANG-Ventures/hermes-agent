@@ -428,7 +428,7 @@ def heartbeat_progress_fn(job_dir_ref: Callable[[], Optional[Path]]) -> Callable
 
 def _children_token() -> tuple:
     """Activity of every live subagent in THIS process (only this unit's tree lives here)."""
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
 
     with _active_subagents_lock:
         agents = [(sid, rec.get("agent")) for sid, rec in _active_subagents.items()]
@@ -489,7 +489,7 @@ def build_parent_and_runner(
     The one reconstruction used by gateway restart recovery and by the detached child process.
     Credentials are re-resolved from the profile's own config/secrets, never read from the record."""
     from run_agent import AIAgent
-    from tools.delegate_tool import _resolve_delegation_credentials, build_recovered_delegation_runner
+    from agent.subagents.spawn import _resolve_delegation_credentials, build_recovered_delegation_runner
 
     execution = record.get("execution") or {}
     route = record.get("route") or {}
@@ -569,16 +569,16 @@ def build_parent_and_runner(
     recovered = build_recovered_delegation_runner(record, continuation, parent, source=source)
 
     def runner() -> Dict[str, Any]:
-        # The owning profile's SessionDB for the run only: children open their dedicated handle on the
-        # parent's db file (delegate_tool._open_child_session_db); a parent without one runs every child
+        # The owning profile's store for the run only: children open their dedicated handle on the
+        # parent's store (spawn._open_child_session_db); a parent without one runs every child
         # unpersisted. Acquired here, not at build time, so a runner that never starts holds nothing.
         session_db = _acquire_session_db()
-        setattr(parent, "_session_db", session_db)
+        bind_parent_store(parent, session_db)
         setattr(parent, "_end_session_on_close", False)  # the parent never runs a turn; its row is the gateway's
         try:
             return recovered()
         finally:
-            setattr(parent, "_session_db", None)
+            bind_parent_store(parent, None)
             _release_session_db(session_db)
 
     def _interrupt_parent() -> None:
@@ -587,13 +587,20 @@ def build_parent_and_runner(
     return runner, _interrupt_parent, parent
 
 
+def bind_parent_store(parent: Any, store: Any) -> None:
+    """Give the reconstructed parent the store its children read their profile from (None unbinds it): the storage
+    handle under both names an agent carries it by."""
+    setattr(parent, "_session_db", store)
+    setattr(parent, "persistence", store)
+
+
 def _acquire_session_db():
     try:
-        from hermes_state_registry import acquire
+        from persistence_assembly import open_persistence, profile_scope
 
-        return acquire()
+        return open_persistence(profile_scope(), eager=True)
     except Exception:
-        logger.warning("detached delegation: SessionDB unavailable; child transcripts will not persist",
+        logger.warning("detached delegation: session store unavailable; child transcripts will not persist",
                        exc_info=True)
         return None
 
@@ -602,18 +609,17 @@ def _release_session_db(session_db) -> None:
     if session_db is None:
         return
     try:
-        from hermes_state_registry import release_or_close
-
-        release_or_close(session_db)
+        session_db.close()
     except Exception:
-        logger.debug("detached delegation: SessionDB release failed", exc_info=True)
+        logger.debug("detached delegation: session store release failed", exc_info=True)
 
 
 # ── gateway side: spawn + supervise ─────────────────────────────────────────
 def spawn_mode() -> str:
     """``in_process`` / ``scoped`` (restart-safe) or ``degraded`` (stay a thread): systemd without a user
     bus, or native Windows, where the child cannot be cancelled as a process group (no ``killpg``)."""
-    from tools.process_registry import _IS_WINDOWS, restart_safe_gateway_child_argv
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
+    from terminal_backends.process_registry import _IS_WINDOWS
 
     if _IS_WINDOWS:
         return "degraded"
@@ -641,8 +647,9 @@ class DetachedSpawn:
 def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
                 continuation: Optional[str], live_delegation_id: Optional[str]) -> Optional[DetachedSpawn]:
     """Spawn the detached child for one attempt; None when the host cannot make it restart-safe."""
-    from tools.environments.local import served_profile_child_env
-    from tools.process_registry import _IS_WINDOWS, restart_safe_gateway_child_argv
+    from terminal_backends.local import served_profile_child_env
+    from gateway.systemd_scope import restart_safe_gateway_child_argv
+    from terminal_backends.process_registry import _IS_WINDOWS
 
     if _IS_WINDOWS:
         return None  # no process-group cancel (spawn_mode); the unit runs in-process
@@ -693,6 +700,7 @@ def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
             popen = subprocess.Popen(  # noqa: S603 -- fixed argv
                 dispatch.argv, cwd=cwd,
                 stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, env=env,
+                # detached-spawn: ok — detached delegation child, must survive a gateway restart
                 start_new_session=True,
             )
     finally:
@@ -766,9 +774,9 @@ def wait_for_result(job_dir: Path, pid: int, create_time: Optional[float],
 def _isolate_process_checkpoint(job_dir: Path) -> None:
     """This process has its own ProcessRegistry; its checkpoint must not replace the gateway's
     ``<home>/processes.json`` (``_write_checkpoint`` writes only the caller's own entries)."""
-    import tools.process_registry as process_registry_module
+    import terminal_backends.process_registry as process_registry_module
 
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     # This entry runs in the unit's own process, regardless of the owning profile's runtime knobs
     # or the runtime it fell back from. It must coordinate even when the gateway has restarted.

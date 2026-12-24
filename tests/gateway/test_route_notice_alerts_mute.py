@@ -93,8 +93,8 @@ def _runner(adapter, loop, chat_id):
         user_config={},
         _run_still_current=lambda: True,
         _loop_for_step=loop,
-        _status_adapter=adapter,
-        _current_status_adapter=lambda: adapter,
+        _status_adapter_pinned=adapter,
+        _status_adapter_resolver=lambda: adapter,
         _status_chat_id=chat_id,
         _status_thread_metadata=None,
     )

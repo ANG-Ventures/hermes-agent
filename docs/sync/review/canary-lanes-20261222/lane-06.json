@@ -15,10 +15,6 @@
    "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed",
    "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove",
    {
-    "id": "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
-    "existing": true
-   },
-   {
     "id": "tests/plugins/test_kanban_comment_provenance_api.py::test_dashboard_post_comment_stamps_its_own_session",
     "existing": true
    }
@@ -46,14 +42,6 @@
     "by": "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove[apollo-unverified:apollo]"
    },
    {
-    "consumer": "hermes_cli/oneshot.py::_run_agent",
-    "removed": "resolve_kanban_worker_chat_identity (None, None)",
-    "red": true,
-    "failure": "AssertionError: assert None == 't_3e694374'",
-    "by": "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
-    "existing": true
-   },
-   {
     "consumer": "plugins/kanban/dashboard/plugin_api.py::add_comment",
     "removed": "safe_comment_provenance (None, None)",
     "red": true,
@@ -62,7 +50,9 @@
     "existing": true
    }
   ],
-  "not_covered": []
+  "not_covered": [
+   "the in-process `-z` runner: slice 3 lane 10 removed it with its tests; kanban workers run -q"
+  ]
  },
  {
   "id": "K10",

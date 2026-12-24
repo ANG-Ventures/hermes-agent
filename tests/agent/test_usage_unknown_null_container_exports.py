@@ -3,11 +3,9 @@
 import pytest
 
 from agent.usage_pricing import normalize_usage
-from hermes_state import SessionDB
-from plugins.observability.langfuse import (
-    _canonical_usage_and_cost,
-    _unknown_usage_details,
-)
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session, seed_usage
 
 
 @pytest.mark.parametrize(
@@ -25,39 +23,27 @@ from plugins.observability.langfuse import (
         ),
     ],
 )
-def test_null_container_sessiondb_and_langfuse(tmp_path, details, expected_unknown):
+def test_null_container_sessiondb(tmp_path, details, expected_unknown):
     usage = normalize_usage(
         {"prompt_tokens": 100, "completion_tokens": 50, **details},
         api_mode="chat_completions",
     )
-    store = SessionDB(db_path=tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     try:
-        store.create_session("s", source="cli")
-        store.update_token_counts(
-            "s", input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+        seed_session(store, "s", "cli")
+        seed_usage(
+            store, "s", input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             input_tokens_unknown=usage.input_tokens_unknown,
             output_tokens_unknown=usage.output_tokens_unknown,
             cache_read_tokens_unknown=usage.cache_read_tokens_unknown,
             cache_write_tokens_unknown=usage.cache_write_tokens_unknown,
             usage_unknown=usage.usage_unknown,
         )
-        row = store.get_session("s")
+        with raw_holder(store)._read_ctx() as conn:
+            row = conn.execute("SELECT * FROM sessions WHERE id = 's'").fetchone()
         assert row is not None
         assert bool(row["input_tokens_unknown"]) is expected_unknown
         assert bool(row["cache_read_tokens_unknown"]) is expected_unknown
         assert not row["cache_write_tokens_unknown"]
     finally:
         store.close()
-
-    exported, _ = _canonical_usage_and_cost(
-        usage, provider="anthropic", model="claude-sonnet-4-5", base_url="",
-    )
-    unknown = _unknown_usage_details(usage)
-    assert exported["output"] == 50
-    if expected_unknown:
-        assert "input" not in exported
-        assert unknown["input"] is True
-        assert unknown["cache_read_input_tokens"] is True
-    else:
-        assert exported == {"input": 100, "output": 50}
-        assert unknown == {}

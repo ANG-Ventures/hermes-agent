@@ -210,6 +210,7 @@ def _spawn_network(argv, *, cwd, **kwargs):
     can escape `_kill_group`. `cwd` is required: the survivor path never runs
     a subprocess in the caller's cwd."""
     if _POSIX_GROUPS:
+        # detached-spawn: ok — awaited git transport; timeout or cancel kills the group (_kill_group)
         return subprocess.Popen(argv, start_new_session=True, cwd=cwd, **kwargs)
     from hermes_cli._subprocess_compat import windows_hide_flags
     from hermes_cli.local_runtime.processes import spawn_server

@@ -15,17 +15,19 @@ from typing import Any, Dict, Optional
 logger = logging.getLogger("tools.skill_manager_tool")
 
 
-def _refusal(message: str, **extra: Any) -> Dict[str, Any]:
+def _refusal(message: str, **extra: Any) -> dict[str, Any]:
     return {"success": False, "error": message, **extra}
 
 
 def _is_background_review() -> bool:
-    """True inside the autonomous curator review fork; False on any lookup failure."""
+    """True inside the autonomous curator review fork, and on any lookup failure: every guard keyed
+    on this is stricter for the fork, so an unknown origin gets the fork's guards."""
     try:
         from tools.skill_provenance import is_background_review
         return bool(is_background_review())
     except Exception:
-        return False
+        logger.warning("write-origin lookup failed; applying background-review guards", exc_info=True)
+        return True
 
 
 def _resolved_str(path: Path) -> str:
@@ -50,7 +52,7 @@ class _BackgroundReviewReadMarks:
             return path in self._paths
 
 
-_background_review_read_paths: "_ctxvars.ContextVar[Optional[_BackgroundReviewReadMarks]]" = (
+_background_review_read_paths: _ctxvars.ContextVar[Optional[_BackgroundReviewReadMarks]] = (
     _ctxvars.ContextVar("background_review_read_paths", default=None))
 
 
@@ -181,12 +183,42 @@ def _harness_manifest_block(name: str) -> Optional[str]:
 
 
 def _background_review_write_guard(
-    name: str, skill_dir: Path, action: str) -> Optional[Dict[str, Any]]:
-    """Refuse autonomous curator writes to anything but curator-owned sediment. The review fork
-    has no user in the loop, so it is also blocked on pinned/manifest-listed/external/bundled/hub skills."""
+    name: str, skill_dir: Path, action: str) -> Optional[dict[str, Any]]:
+    """Fork: the two limits on autonomous CONTENT writes that upstream's ownership rule (#134289, delete only)
+    does not cover. A manifest-listed skill is pinned against every review write, and an external skill is
+    writable only inside the curator's shared scope (``is_shared_curatable_path``). Pinned, bundled, hub and
+    user-owned skills in the profile's own tree stay writable by the review, as upstream has it."""
     if not _is_background_review():
         return None
     refuse = f"Refusing background curator {action} for"
+    if (why := _harness_manifest_block(name)) is not None:
+        return _refusal(
+            f"{refuse} skill '{name}': {why}. Manifest-listed skills are pinned and off-limits to "
+            f"autonomous maintenance.", _fail_closed=True)
+    return _external_scope_block(name, skill_dir, refuse)
+
+
+def _external_scope_block(name: str, skill_dir: Path, refuse: str) -> Optional[dict[str, Any]]:
+    """Refusal for a skill under skills.external_dirs, unless the operator opted its shared tree INTO
+    curation (``curator.include_shared_dirs`` / ``shared_dirs``)."""
+    try:
+        from agent.skill_utils import is_external_skill_path, is_shared_curatable_path
+        if is_external_skill_path(skill_dir) and not is_shared_curatable_path(skill_dir):
+            return _refusal(
+                f"{refuse} skill '{name}': the skill lives in skills.external_dirs, which are "
+                f"externally owned and read-only to autonomous curation.")
+    except Exception:
+        logger.debug("external skill guard lookup failed for %s", name, exc_info=True)
+    return None
+
+
+def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict[str, Any]]:
+    """Refuse autonomous deletes of anything but curator-owned sediment. Content writes are not
+    gated by ownership: the review fork exists to improve every skill it learns from, and every
+    write is ledgered and reversible, while an archive removes a skill the user relies on."""
+    if not _is_background_review():
+        return None
+    refuse = "Refusing background curator delete for"
     if _is_pinned(name, "pinned skill guard"):
         return _refusal(
             f"{refuse} pinned skill '{name}': pinned skills "
@@ -196,16 +228,10 @@ def _background_review_write_guard(
         return _refusal(
             f"{refuse} skill '{name}': {why}. Manifest-listed skills are pinned and off-limits to "
             f"autonomous maintenance.", _fail_closed=True)
-    try:
-        from agent.skill_utils import is_external_skill_path, is_shared_curatable_path
-        # Fork: a shared skills tree the operator opted INTO curation (skills.shared scope) is
-        # curator-owned sediment even though it is listed under external_dirs.
-        if is_external_skill_path(skill_dir) and not is_shared_curatable_path(skill_dir):
-            return _refusal(
-                f"{refuse} skill '{name}': the skill lives in skills.external_dirs, which are "
-                f"externally owned and read-only to autonomous curation.")
-    except Exception:
-        logger.debug("external skill guard lookup failed for %s", name, exc_info=True)
+    # Fork: a shared skills tree the operator opted INTO curation (skills.shared scope) is
+    # curator-owned sediment even though it is listed under external_dirs.
+    if (external := _external_scope_block(name, skill_dir, refuse)) is not None:
+        return external
     try:
         from tools import skill_usage
         for predicate, label in (
@@ -222,26 +248,17 @@ def _background_review_write_guard(
                 return None
         except Exception:
             logger.debug("shared-curatable check failed for %s", name, exc_info=True)
-        # Not curator-managed (no `created_by: "agent"`) => user-owned. A MISSING
-        # record and an explicit `created_by: null` must resolve IDENTICALLY (keying
-        # on presence made the policy depend on the guard's own side effect: the
-        # first write created a null record, the next identical write was refused).
+        # Not curator-managed (no `created_by: "agent"`) => user-owned, never archived
+        # autonomously. A MISSING record and `created_by: null` must resolve identically:
+        # keying on presence let the guard's own bookkeeping flip the verdict (#67140).
         usage_rec = skill_usage.load_usage().get(name)
-        # Skills that are not curator-managed are off-limits to autonomous curation. This prevents the LLM
-        # consolidation pass from mutating skills the user owns (manually authored, URL-installed, or
-        # created by a foreground `skill_manage(create)` at the user's request), which lack the `created_by:
-        # "agent"` marker. Keying on `isinstance(usage_rec, dict)` made the policy depend on the guard's own
-        # side effect: a local skill with no telemetry record passed, the successful write called
-        # bump_patch() which created a `created_by: null` record, and the very same write was refused from
-        # then on. "Allowed exactly once" is not a policy — it is a race with our own bookkeeping. Fail
-        # closed for both shapes; `hermes curator adopt <name>` is the supported way in. See #67140.
         if not skill_usage._is_curator_managed_record(usage_rec):
             _detail = (f"created_by={usage_rec.get('created_by')!r}" if isinstance(usage_rec, dict)
                        else "no usage record")
             return _refusal(
                 f"{refuse} skill '{name}': the skill is not "
-                f"curator-managed ({_detail}). User-owned skills are off-limits to autonomous "
-                f"curation. Run `hermes curator adopt {name}` to opt it in.")
+                f"curator-managed ({_detail}). Only curator-managed skills may be archived "
+                f"autonomously. Run `hermes curator adopt {name}` to opt it in.")
     except Exception:
         logger.warning("owned skill guard lookup failed for %s", name, exc_info=True)
         return _refusal(
@@ -251,7 +268,7 @@ def _background_review_write_guard(
 
 
 def _background_review_read_before_write_guard(
-    name: str, target: Path, action: str, file_label: str) -> Optional[Dict[str, Any]]:
+    name: str, target: Path, action: str, file_label: str) -> Optional[dict[str, Any]]:
     """Require review forks to load the exact target before mutating it."""
     if not _is_background_review() or _background_review_has_read(target):
         return None
@@ -329,7 +346,7 @@ def _uncarried_lines(target: Path) -> list:
     return sorted(missing)
 
 
-def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[Dict[str, Any]]:
+def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[dict[str, Any]]:
     """Background review never removes a skill entry point (its SKILL.md, or a nested ``<child>/SKILL.md``): that
     unlinks a skill with nothing in .archive to restore (Prism b938dfb108b3, 0725849822bc; no skill is ever
     deleted). A supporting file named SKILL.md (references/SKILL.md) stays under the carry check."""
@@ -344,7 +361,7 @@ def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optio
 
 
 def _curator_remove_file_carry_guard(
-    name: str, skill_dir: Path, target: Path, file_path: str) -> Optional[Dict[str, Any]]:
+    name: str, skill_dir: Path, target: Path, file_path: str) -> Optional[dict[str, Any]]:
     """Background curator remove_file only after the file's content is carried elsewhere.
 
     A fold that condenses a reference and then removes the original deletes every line the
@@ -376,16 +393,56 @@ def _curator_remove_file_carry_guard(
         _content_not_carried=True, uncarried_line_count=len(missing))
 
 
-def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, Any]]:
+def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
+    """Refuse every mutating ``skill_manage`` action on a skill the user locked (``hermes curator
+    lock`` / the Desktop lock switch), whoever asks: foreground turns, the background review and the
+    curator pass alike. ``create`` is exempt (the collision check already refuses a name that resolves
+    anywhere). An unreadable sidecar fails CLOSED for the autonomous passes (silently relaxing a
+    lock is the failure this exists to prevent) and open for normal turns, so one corrupt file does
+    not freeze every skill edit. Keyed by directory name, so the bare, ``cat/name`` and
+    frontmatter-name forms all resolve to the same record."""
+    if action == "create" or not name:
+        return None
+    try:
+        from tools import skill_manager_tool as _smt
+        from tools import skill_usage
+        candidates = {name, Path(name).name}
+        if existing := _smt._find_skill(name):
+            candidates.add(existing["path"].name)
+        locked = next((c for c in candidates if skill_usage.is_locked(c)), None)
+    except Exception:
+        logger.warning("locked skill guard lookup failed for %s", name, exc_info=True)
+        if not _is_background_review():
+            return None  # a corrupt sidecar must not freeze every skill edit in normal turns
+        return _refusal(
+            f"Refusing {action} for skill '{name}': its lock state could not be verified because the "
+            f"skills/.usage.json sidecar is unreadable. Leave the skill alone and tell the user; they "
+            f"can repair the sidecar or move it aside.", _locked=True)
+    if locked:
+        from tools.skill_lock import skill_refusal
+        return _refusal(f"Refusing {action}: {skill_refusal(locked)}", _locked=True)
+    return None
+
+
+def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
+    """Guards that run on the bare action/name before any handler, for the single-op AND the
+    batch path: the content lock (every mutating action), then the
+    ownership delete guard or the fork's manifest / shared-scope write guard."""
+    if (locked := _locked_guard(name, action)) is not None:
+        return locked
     if action not in {"edit", "patch", "delete", "write_file", "remove_file"}:
         return None
     from tools import skill_manager_tool as _smt
     existing = _smt._find_skill(name)
-    return _background_review_write_guard(name, existing["path"], action) if existing else None
+    if not existing:
+        return None
+    if action == "delete":
+        return _background_review_delete_guard(name, existing["path"])
+    return _background_review_write_guard(name, existing["path"], action)
 
 
 def _curator_consolidation_delete_guard(
-    name: str, absorbed_into: Optional[str]) -> Optional[Dict[str, Any]]:
+    name: str, absorbed_into: Optional[str]) -> Optional[dict[str, Any]]:
     """Fail closed on unverified deletes during the curator consolidation pass. The fork's only
     legitimate delete is a consolidation declared via ``absorbed_into=<umbrella>`` (existence
     validated in ``_delete_skill``); the deterministic inactivity prune never calls skill_manage,
@@ -411,54 +468,3 @@ def _curator_consolidation_delete_guard(
         f"forwarding target is not permitted here — the deterministic inactivity prune handles "
         f"staleness archival separately. Keeping '{name}' active.",
         _fail_closed=True)
-
-
-def _is_org_mirror(skill_path: Path) -> bool:
-    from agent.skill_utils import is_org_mirror_path
-    from tools import skill_manager_tool as _smt
-    return is_org_mirror_path(skill_path, _smt._skills_dir())
-
-
-def _maybe_auto_propose_org_edit(name: str, skill_path: Path) -> Optional[str]:
-    """Submit an org-skill edit upstream when `sync.org_auto_propose` is on. Returns a note for
-    the tool result or None; never raises (the edit is saved locally and can be proposed later)."""
-    try:
-        from tools import skills_sync_client as ssc
-        if not _is_org_mirror(skill_path):
-            return None
-        if not ssc.sync_org_auto_propose():
-            return (
-                f"This skill is shared by your organisation. Your edit is "
-                f"saved locally and will not be overwritten by org updates. "
-                f"Run `hermes sync propose {name}` to share it back.")
-        from tools.skills_sync_client_org import propose_skill
-        result = propose_skill(name)
-        if result.get("proposal_pending"):
-            return (
-                f"Auto-proposed to your organisation as proposal "
-                f"#{result.get('proposal_id')} (pending admin review).")
-        return "Auto-proposed to your organisation (merged into the shared set)."
-    except Exception as e:
-        logger.debug("auto-propose skipped for %s: %s", name, e)
-        return (
-            f"Edit saved locally. Could not submit it to your organisation "
-            f"right now — run `hermes sync propose {name}` to retry.")
-
-
-def _org_mirror_write_guard(name: str, skill_path: Path, action: str) -> Optional[Dict[str, Any]]:
-    """Org-shared skills are EDITABLE IN PLACE — this only blocks deletion. Edits land in the
-    mirror, survive the next org pull (baseline sidecar in skills_sync_client) and reach the org
-    via `hermes sync propose`. Deletion stays refused: the mirror is a view of org HEAD, so a
-    local delete just comes back, and removing for everyone is an admin action."""
-    if action not in {"delete", "remove_file"}:
-        return None
-    try:
-        if _is_org_mirror(skill_path):
-            return _refusal(
-                f"Cannot {action} '{name}' locally: it is shared by your organisation, so a local "
-                f"delete would just come back on the next sync. Ask an org admin to remove it for "
-                f"everyone. (Editing it IS allowed — your changes are kept and can be proposed "
-                f"back with `hermes sync propose {name}`.)")
-    except Exception:
-        logger.debug("org mirror guard lookup failed for %s", name, exc_info=True)
-    return None

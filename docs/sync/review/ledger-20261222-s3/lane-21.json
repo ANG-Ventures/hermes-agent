@@ -1,0 +1,40 @@
+{
+ "lane": "21",
+ "card": "t_702c8a4b",
+ "resolved": [
+  "hermes_cli/kanban_db.py",
+  "plugins/kanban/dashboard/plugin_api.py",
+  "tests/hermes_cli/test_kanban_db.py",
+  "hermes_cli/kanban_db_connect.py",
+  "hermes_cli/kanban.py",
+  "hermes_cli/kanban_transfer.py",
+  "tests/e2e/core/kanban/_helpers.py",
+  "tests/hermes_cli/test_kanban_blocked_sticky.py",
+  "tests/hermes_cli/test_kanban_boards.py",
+  "tests/plugins/test_kanban_model_override.py",
+  "hermes_cli/kanban_db_boards.py",
+  "tests/hermes_cli/test_kanban_board_path_priority.py",
+  "tests/hermes_cli/test_kanban_core_functionality.py",
+  "tests/hermes_cli/test_kanban_transfer.py",
+  "tests/plugins/test_chronos_cron.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "hermes_cli/kanban_constants.py",
+  "hermes_cli/kanban_db_schedule.py",
+  "tests/hermes_cli/test_kanban_db_schedule.py"
+ ],
+ "followups": [
+  "hermes_cli/kanban_db_dispatch.py (lane 26, dispatch tick) must keep `result.woken_scheduled = _kb.wake_due_scheduled(conn)`: it is the only waker of a timed park (R3-6), and `recompute_ready` does not wake. Pass `expect_assignee=` to `claim_task` and `claim_review_task`; define `resolve_dispatch_caps(max_spawn=None)`, which plugins/kanban/dashboard/plugin_api.py `dispatch` calls. Read on parity/s3/lane-26-wip a6677a77ec2b: all three are there; check the final branch.",
+  "tools/kanban_tools.py (lane 26) calls `schedule_task(..., wake_at=<epoch>)` or `until=<ISO8601>`; there is no `tasks.scheduled_until` column, `Task.scheduled_until` is a read-only property. On lane-26-wip a6677a77ec2b it passes `wake_at`: fits.",
+  "hermes_cli/kanban_parser.py (lane 26): `schedule` needs `--until` beside `--at` and `--now`. lane-26-wip makes `--until` an alias with dest=at: fits, `_cmd_schedule` reads `at` first and `until` only when the parser defines it.",
+  "hermes_cli/kanban_db_workspace.py (lane 26) must keep `_retention_defers`, `_workspace_reader_of`, `canon`, `refuse_runtime_tree_workspace`, `resolve_bind` (all five are on lane-26-wip); hermes_cli/kanban_db_notify.py (lane 26) must keep the names kanban_db.py imports (NOTIFY_WAKE_MODES, ONE_WAKER_INDEX, card_waker, card_home_chat, dedupe_notify_subs, notify_chat_is_live, _drop_notify_subs, _ensure_single_waker_index, _log_sub_kept, _notify_sub_admission, NOTIFY_SUB_OWNER_LIVE_SECONDS).",
+  "hermes_state.py (lane 08) must keep `_production_state_roots` and `SessionDB`; persistence/sqlite/_state/guard.py (lane 08) must keep `_real_platform_state_root`. kanban_db.py imports them for the live-board write guard. Read on parity/s3/lane-08 e57a94851e09: the two underscore names are there.",
+  "persistence/sqlite/_state/dbfile.py (lane 07) must define `register_live_writer` and `unregister_live_writer`, and hermes_cli/sqlite_safe_read.py (lane 07) `process_holds_open_fd` and `database_offline`. Read on parity/s3/lane-07 545adfece47d: present.",
+  "hermes_cli/model_switch.py (lane 36) `resolve_model_pair_for_storage`, gateway/session_context.py (lane 34) `resolve_current_session_id`, tests/conftest.py (lane 02) fixture `kanban_pins`: used by this lane's files, must survive. Present on the three lanes' wip branches.",
+  "agent/redact.py (lane 13) must keep the fork's `redact_sensitive_json`; kanban_db.py imports it. Not checked on lane 13's branch.",
+  "tests/gateway/test_kanban_auto_decompose_secret_scope.py line 64 (upstream's numbering): delete `kb.set_current_board(\"work\")`. Upstream added the call after the base; the fork has no active board (S7 D5), so it raises AttributeError. The test passes its board through `_board_slugs`.",
+  "hermes_cli/kanban_boards.py, tests/hermes_cli/test_kanban_watch_banner.py, tests/plugins/test_kanban_board_lifecycle_api.py: upstream still names `set_current_board`, the fork removed it. Keep the fork's removal wherever the merge kept or restored a use.",
+  "apps/docs/content/en/user-guide/features/kanban.md (lane 25), near line 1075: say that `schedule` needs a wake time or an event gate, and that the dispatcher tick wakes the park. `scheduled_until` in `show --json` stays true."
+ ]
+}

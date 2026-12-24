@@ -42,7 +42,7 @@ def _cfg(**wc):
 
 
 def _capture_delegate(monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     calls = []
 
@@ -211,7 +211,7 @@ def test_override_runs_fresh_pinned(monkeypatch):
 
 
 def test_failed_override_reruns_on_the_parent_route(monkeypatch, caplog):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     calls = []
 
@@ -251,7 +251,7 @@ _RAISE = object()
 ])
 def test_any_non_success_override_reruns_on_the_parent(monkeypatch, override_result, why):
     """Ace msg 1573514581643370666: whatever goes wrong on the override, the wake runs on the parent."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     calls = []
 
@@ -277,7 +277,7 @@ def test_any_non_success_override_reruns_on_the_parent(monkeypatch, override_res
 
 def test_a_stop_on_an_overridden_child_is_not_rerun(monkeypatch):
     from gateway.run import _INTERRUPT_REASON_STOP
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     calls = []
 
@@ -388,7 +388,7 @@ def test_unusable_override_is_surfaced_on_the_wake_line(env, body, why):
         calls.append(kw)
         return json.dumps({"results": [{"status": "completed", "summary": "no verdict"}]})
 
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     mp = env["monkeypatch"]
     env["runner"]._provider_routing = {}
@@ -418,7 +418,7 @@ def test_failed_override_surfaces_the_fallback_line_through_run_entry(env):
             return json.dumps({"error": "lane down"})
         return json.dumps({"results": [{"status": "completed", "summary": "no verdict"}]})
 
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     mp = env["monkeypatch"]
     env["runner"]._provider_routing = {}
@@ -543,7 +543,7 @@ def test_card_effort_equal_to_the_parent_keeps_the_fork(env):
 
 @pytest.mark.parametrize("mode", ["fork", None])
 def test_reasoning_override_replaces_the_child_effort_on_every_path(monkeypatch, mode):
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     from tools import delegate_tool_fork as fork
 
     seen = {}
@@ -574,7 +574,7 @@ def test_changed_effort_fork_is_refused_by_the_fingerprint_check(monkeypatch):
     fingerprint differs on reasoning_config only, and the fork is refused as an effort override
     (t_cbd87e59 r3: never a fold, never a fresh rebuild; the wake itself runs a changed effort fresh
     before it asks, test_card_effort_through_dispatch_names_the_effort)."""
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     from tools import delegate_tool_fork as fork
 
     parent = SimpleNamespace(provider="claude-elr", model="claude-fable-5-2", base_url="http://x", api_key="k",
@@ -610,7 +610,7 @@ def test_changed_effort_fork_is_refused_by_the_fingerprint_check(monkeypatch):
 
 
 def test_delegate_task_refuses_an_unknown_effort():
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     out = json.loads(dt.delegate_task(goal="g", reasoning_effort="hgih", parent_agent=_parent()))
     assert "not a known effort" in out["error"]
@@ -621,7 +621,7 @@ def test_delegate_task_refuses_an_unknown_effort():
 
 def _run_entry_with(env, body, fake, *, parent=None, routing=None, draining=False):
     """A real _run_entry_scoped with ``fake`` as delegate_task; returns (entry, home turns)."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tid = _card(env, body=body)
     _worker_close(tid)
@@ -753,7 +753,7 @@ def test_restart_interrupt_of_an_override_is_not_rerun(env):
 
 def test_restart_message_alone_is_not_rerun(monkeypatch):
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     calls = []
 
@@ -925,7 +925,7 @@ def test_exception_text_on_the_wake_line_is_cut(monkeypatch):
 def _run_with_verdict(env, body, action, *, fail_override=False):
     """A real _run_entry_scoped whose parent child returns a ``action`` verdict; returns (tid, turns)."""
     from tests.gateway.test_kanban_boomerang_wake_dispatch import _verdict
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tid = _card(env, body=body)
     _worker_close(tid)
@@ -970,7 +970,7 @@ def test_applied_effort_key_is_the_header_source():
 
 
 def test_failed_override_line_wraps_the_label(monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     def fake(**kw):
         if kw.get("provider"):

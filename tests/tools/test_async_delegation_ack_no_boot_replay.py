@@ -35,7 +35,7 @@ DURABLE_SPEC = {
 
 PRODUCER = r'''
 import inspect, json, sys, time
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 extra = {}
 if "durable_spec" in inspect.signature(ad.dispatch_async_delegation).parameters:
     extra = {"durable_spec": json.loads(sys.argv[1]), "current_boot_id": "boot-producer"}
@@ -56,8 +56,8 @@ print(r["delegation_id"])
 # replays per boot (GatewayRunner async-delegation recovery -> enqueue_pending_outbox).
 BOOT = r'''
 import json, sys
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 if hasattr(ad, "enqueue_pending_outbox"):
     ad.enqueue_pending_outbox(current_boot_id=sys.argv[1])
 events = []
@@ -85,8 +85,8 @@ print(json.dumps([[e.get("type"), e.get("event_id")] for e in events]))
 # copy is injected again: the user-visible duplicate the incident reported.
 PRUNE_DELIVERED_ROW = r'''
 import sqlite3, sys
-from tools import async_delegation as ad
-with ad._transaction() as conn:
+from tests._delegation_ledger import ledger_transaction
+with ledger_transaction() as conn:
     n = conn.execute("DELETE FROM async_delegations WHERE delegation_id=? AND delivery_state='delivered'",
                      (sys.argv[1],)).rowcount
 print(n)

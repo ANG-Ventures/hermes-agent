@@ -154,13 +154,11 @@ def forbidden(*args, **kwargs):
     raise AssertionError("provider discovery probed git/version")
 version.get_version_info = forbidden
 subprocess.Popen = forbidden
-from tools.environments.local_env_policy import _PROVIDER_ENV_BLOCKLIST
-from hermes_cli import auth_codex, auth_constants
+from terminal_backends.local_env_policy import _PROVIDER_ENV_BLOCKLIST
 assert _PROVIDER_ENV_BLOCKLIST
 version_info = type('Version', (), {'base_version': 'request-sentinel'})()
-auth_constants.get_version_info = lambda: version_info
-assert auth_codex.codex_oauth_user_agent() == 'hermes-cli/request-sentinel'
-assert auth_constants.CODEX_OAUTH_USER_AGENT == 'hermes-cli/request-sentinel'
+version.get_version_info = lambda: version_info
+assert version.hermes_user_agent() == 'hermes-cli/request-sentinel'
 '''
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True,

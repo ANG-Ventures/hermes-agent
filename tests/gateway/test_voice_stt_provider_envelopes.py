@@ -1,7 +1,7 @@
 """Inbound voice STT retry, proven through the REAL provider SDK envelopes (no network).
 
 Case: the configured STT provider is Mistral. Its failure envelope is redacted to the exception
-type ("Mistral transcription failed: ConnectError" / "...: SDKError"), so the gateway's wording
+type ("Mistral Voxtral transcription failed: ConnectError" / "...: SDKError"), so the gateway's wording
 matcher could not see a refused connection or an HTTP 503 and gave up after one attempt.
 
 Contract:
@@ -35,7 +35,7 @@ _CONNECT = "connect"
 
 @pytest.fixture(autouse=True)
 def _no_backoff(monkeypatch):
-    monkeypatch.setattr(run_inbound, "_STT_RETRY_DELAYS_S", (0.0, 0.0), raising=False)
+    monkeypatch.setattr("gateway.run_inbound_transcription._STT_RETRY_DELAYS_S", (0.0, 0.0))
 
 
 @pytest.fixture
@@ -49,8 +49,8 @@ def clip(tmp_path):
 def mistral(monkeypatch):
     """Configure STT provider=mistral and route the real SDK through a scripted MockTransport.
     ``script`` items: ``_CONNECT`` (raise httpx.ConnectError), an int status, or a transcript str."""
-    import tools.transcription_cloud as cloud
-    import tools.transcription_tools as tt
+    import speech.transcription.cloud as cloud
+    import speech.transcription.transcriber as tt
 
     state = {"script": [], "requests": 0}
 
@@ -91,7 +91,7 @@ async def _enrich(clip):
     clips = []
     token = run_inbound._STT_CLIPS.set(clips)
     try:
-        with patch("tools.transcription_tools.transcribe_audio_local_fallback", return_value=_NO_LOCAL):
+        with patch("speech.transcription.transcriber.transcribe_audio_local_fallback", return_value=_NO_LOCAL):
             text, transcripts = await _runner()._enrich_message_with_transcription(_PLACEHOLDER, [clip])
     finally:
         run_inbound._STT_CLIPS.reset(token)
@@ -101,14 +101,14 @@ async def _enrich(clip):
 # ---- provider envelope ------------------------------------------------------------------------
 
 @pytest.mark.parametrize("item, transient, error", [
-    (_CONNECT, True, "Mistral transcription failed: ConnectError"),
-    (503, True, "Mistral transcription failed: SDKError (HTTP 503)"),
-    (429, True, "Mistral transcription failed: SDKError (HTTP 429)"),
-    (401, False, "Mistral transcription failed: SDKError (HTTP 401)"),
-    (400, False, "Mistral transcription failed: SDKError (HTTP 400)"),
+    (_CONNECT, True, "Mistral Voxtral transcription failed: ConnectError"),
+    (503, True, "Mistral Voxtral transcription failed: SDKError (HTTP 503)"),
+    (429, True, "Mistral Voxtral transcription failed: SDKError (HTTP 429)"),
+    (401, False, "Mistral Voxtral transcription failed: SDKError (HTTP 401)"),
+    (400, False, "Mistral Voxtral transcription failed: SDKError (HTTP 400)"),
 ])
 def test_mistral_envelope_carries_safe_retry_class_and_stays_redacted(mistral, clip, item, transient, error, caplog):
-    from tools.transcription_tools import transcribe_audio
+    from speech.transcription.transcriber import transcribe_audio
     mistral["script"] = [item]
     result = transcribe_audio(clip, None, "gateway")
     assert mistral["requests"] == 1
@@ -120,7 +120,7 @@ def test_mistral_envelope_carries_safe_retry_class_and_stays_redacted(mistral, c
 
 
 def test_mistral_success_envelope_has_no_retry_class(mistral, clip):
-    from tools.transcription_tools import transcribe_audio
+    from speech.transcription.transcriber import transcribe_audio
     mistral["script"] = ["open the garage"]
     result = transcribe_audio(clip, None, "gateway")
     assert result == {"success": True, "transcript": "open the garage", "provider": "mistral"}
@@ -135,7 +135,7 @@ async def test_gateway_retries_real_connect_error_and_503_then_delivers_one_tran
     text, transcripts, clips = await _enrich(clip)
     assert mistral["requests"] == 3
     assert transcripts == ["turn on the porch light"]
-    assert text == '"turn on the porch light"'
+    assert text == f'"turn on the porch light"\n[User sent audio: {clip}]'
     assert [(c["retry_class"], c["attempts"]) for c in clips] == [("transient_recovered", 3)]
     gateway_log = "\n".join(r.getMessage() for r in caplog.records if r.name.startswith("gateway"))
     assert _BODY_SECRET not in gateway_log and clip not in gateway_log
@@ -171,7 +171,7 @@ async def test_explicit_non_transient_flag_wins_over_transient_wording(clip):
         calls.append(path)
         return err
 
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=stt):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=stt):
         text, transcripts, clips = await _enrich(clip)
     assert len(calls) == 1
     assert [(c["retry_class"], c["attempts"]) for c in clips] == [("invalid", 1)]

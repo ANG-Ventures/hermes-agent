@@ -54,9 +54,10 @@ def test_silent_run_is_cut_while_the_scheduler_thread_is_blocked(fast_polls, tmp
     over_limit_seen = threading.Event()  # the daemon read the idle clock while the scheduler was blocked
     unblocked = threading.Event()
     interrupted = threading.Event()
-    scheduler_thread = threading.get_ident()
+    poll_threads = set()  # where the scheduler polls: the owner bridge runs the job on a worker thread
 
     def heartbeat(*_a, **_kw):  # the jobs-store lock is contended: blocks the poll loop once
+        poll_threads.add(threading.get_ident())
         if not unblocked.is_set():
             blocked.set()
             over_limit_seen.wait(2.0)
@@ -64,7 +65,7 @@ def test_silent_run_is_cut_while_the_scheduler_thread_is_blocked(fast_polls, tmp
 
     def activity():
         silent = blocked.is_set() and not unblocked.is_set()
-        if silent and threading.get_ident() != scheduler_thread:
+        if silent and threading.get_ident() not in poll_threads:
             over_limit_seen.set()
         return {"seconds_since_activity": LIMIT_S + 1.0 if silent else 0.0, "last_activity_desc": "api_call"}
 
@@ -76,12 +77,12 @@ def test_silent_run_is_cut_while_the_scheduler_thread_is_blocked(fast_polls, tmp
     monkeypatch.setattr(scheduler, "heartbeat_run_claim", heartbeat)
     job = {"id": "silent-job", "name": "Silent", "prompt": "hello", "model": "test-model",
            "schedule": {"kind": "once"}, "run_claim": {"by": "canary"}}
-    with _cron_tests.TestRunJobSessionPersistence()._run_job_patches(tmp_path) as (_db, agent_cls):
+    with _cron_tests.TestRunJobSessionPersistence()._run_job_patches(tmp_path) as (db, agent_cls):
         agent = agent_cls.return_value
         agent.get_activity_summary.side_effect = activity
         agent.run_conversation.side_effect = conversation
         agent.interrupt.side_effect = lambda *a, **k: interrupted.set()
-        success, _output, _final, error = scheduler.run_job(job)
+        success, _output, _final, error = _cron_tests._run_owned_job(job, tmp_path, db)
 
     assert blocked.is_set(), "the scheduler was never blocked; the canary proves nothing"
     assert success is False, "a run that was silent past the limit was reported as a success"

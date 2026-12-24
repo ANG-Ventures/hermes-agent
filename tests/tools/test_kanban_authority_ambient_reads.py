@@ -192,7 +192,7 @@ def test_send_message_is_not_force_enabled_for_a_non_owner(
     messaging tool regardless of profile/gateway state. The worker keeps it;
     an inheriting process falls back to the ordinary platform/gateway rules.
     """
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     monkeypatch.setattr(
         smt, "_is_dispatcher_owned_worker_process", lambda: False
@@ -204,7 +204,7 @@ def test_send_message_is_not_force_enabled_for_a_non_owner(
 
 def test_send_message_still_force_enabled_for_the_real_worker(as_owner):
     """Positive control: workers must keep their notify channel."""
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     assert smt._check_send_message() is True
 
@@ -219,11 +219,11 @@ def test_child_env_carrying_the_task_id_is_never_left_unowned(as_owner):
     ``owns_kanban_worker_authority`` returns True on an absent marker by design
     (hand-driven workers, pre-stamp dispatchers). So an env that readmits
     ``HERMES_KANBAN_TASK`` while dropping the marker hands the child full
-    authority. Every builder in ``tools.environments.local`` funnels through
+    authority. Every builder in ``terminal_backends.local`` funnels through
     ``_scrub_delegated_child_kanban_env``, which must seal the gap.
     """
     from agent.delegation_context import KANBAN_OWNER_PID_ENV
-    from tools.environments.local import _scrub_delegated_child_kanban_env
+    from terminal_backends.local import _scrub_delegated_child_kanban_env
 
     sealed = _scrub_delegated_child_kanban_env(
         {"HERMES_KANBAN_TASK": "t_victim", "HERMES_KANBAN_RUN_ID": "4242"}
@@ -240,7 +240,7 @@ def test_child_env_carrying_the_task_id_is_never_left_unowned(as_owner):
 def test_seal_does_not_manufacture_a_grant_without_a_task(as_owner):
     """No task id in the child env ⇒ nothing to seal; do not invent a marker."""
     from agent.delegation_context import KANBAN_OWNER_PID_ENV
-    from tools.environments.local import _scrub_delegated_child_kanban_env
+    from terminal_backends.local import _scrub_delegated_child_kanban_env
 
     out = _scrub_delegated_child_kanban_env({"PATH": "/usr/bin"})
     assert KANBAN_OWNER_PID_ENV not in out
@@ -249,7 +249,7 @@ def test_seal_does_not_manufacture_a_grant_without_a_task(as_owner):
 def test_seal_preserves_an_existing_owner_marker(as_owner):
     """An env that already names an owner is left alone (idempotent)."""
     from agent.delegation_context import KANBAN_OWNER_PID_ENV
-    from tools.environments.local import _scrub_delegated_child_kanban_env
+    from terminal_backends.local import _scrub_delegated_child_kanban_env
 
     out = _scrub_delegated_child_kanban_env(
         {"HERMES_KANBAN_TASK": "t_victim", KANBAN_OWNER_PID_ENV: "999999"}

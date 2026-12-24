@@ -23,11 +23,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import gateway.run as gateway_run
-import hermes_state
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore, build_session_key
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.sessions import create_session
+from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
@@ -38,17 +39,15 @@ def _source() -> SessionSource:
 def _runner(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
     runner, _adapter = make_restart_runner()
     runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")})
     runner.session_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    db = runner.session_store._db
-    assert isinstance(db, SessionDB)
-    runner._session_db = AsyncSessionDB(db)
+    db = raw_holder(runner.session_store.persistence)
+    runner._session_db = runner.session_store.persistence
     return runner, db
 
 
-def _hold_write_lock(db: SessionDB, release: threading.Event) -> threading.Thread:
+def _hold_write_lock(db: StoreHolder, release: threading.Event) -> threading.Thread:
     """Hold until the measured marker operation releases us, with a teardown backstop."""
     started = threading.Event()
 
@@ -84,7 +83,7 @@ async def _wait_for_log(caplog, needle: str, timeout: float = 10.0) -> str:
 async def test_slow_marker_write_is_attributed_and_still_durable_before_return(tmp_path, monkeypatch, caplog):
     runner, db = _runner(tmp_path, monkeypatch)
     entry = runner.session_store.get_or_create_session(_source())
-    db.create_session(entry.session_id, "gateway", session_key=entry.session_key)
+    create_session(db, entry.session_id, "gateway", session_key=entry.session_key)
     # Isolate the marker write: transcript reads on DELETE fallback also take
     # the shared connection lock before reaching the marker under test.
     runner._session_db = None
@@ -139,13 +138,14 @@ async def test_idle_holder_never_stalls_the_marker_inside_its_transaction(tmp_pa
     ledger restarting its watchdog thread: Thread.start() waits for the new thread to be scheduled, a
     GIL handoff measured at p90 0.66 s / max 1.04 s per start with 8 busy threads (t6e1_spawn_cost.py).
     The slow start is simulated here; the marker must not wait for it."""
-    import hermes_state_lockowners as lockowners
+    from persistence.sqlite._state import lockowners
 
     runner, db = _runner(tmp_path, monkeypatch)
     entry = runner.session_store.get_or_create_session(_source())
-    db.create_session(entry.session_id, "gateway", session_key=entry.session_key)
+    create_session(db, entry.session_id, "gateway", session_key=entry.session_key)
     lease_holder = f"gw:pid={os.getpid()}:test"
-    assert db.try_acquire_session_turn_lease(entry.session_id, lease_holder)
+    coordination = runner.session_store.persistence.coordination
+    assert coordination.try_acquire_turn_lease(session_id=entry.session_id, holder=lease_holder)
     runner._session_db = None  # isolate the marker write (see the test above)
 
     stall_s = 2.5
@@ -162,7 +162,8 @@ async def test_idle_holder_never_stalls_the_marker_inside_its_transaction(tmp_pa
     monkeypatch.setattr(lockowners, "_watchdog_running", False)  # gone between holds
 
     holder = threading.Thread(
-        target=db.refresh_session_turn_lease, args=(entry.session_id, lease_holder), daemon=True)
+        target=coordination.refresh_turn_lease,
+        kwargs={"session_id": entry.session_id, "holder": lease_holder}, daemon=True)
     holder.start()
     assert starting.wait(5.0)
     with caplog.at_level(logging.INFO, logger="gateway.run"):
@@ -182,7 +183,7 @@ async def test_idle_holder_never_stalls_the_marker_inside_its_transaction(tmp_pa
 async def test_fast_marker_write_names_no_holder(tmp_path, monkeypatch, caplog):
     runner, db = _runner(tmp_path, monkeypatch)
     entry = runner.session_store.get_or_create_session(_source())
-    db.create_session(entry.session_id, "gateway", session_key=entry.session_key)
+    create_session(db, entry.session_id, "gateway", session_key=entry.session_key)
 
     with caplog.at_level(logging.INFO, logger="gateway.run"):
         assert await runner._mark_user_stopped(entry.session_key) is True
@@ -217,9 +218,9 @@ async def test_idle_stop_does_not_mark_replacement_after_transcript_read(tmp_pat
     async def read(*args, **kwargs):
         entered.set()
         await release.wait()
-        return [{"id": 42}]
+        return []
 
-    monkeypatch.setattr(runner._session_db, "get_messages", read)
+    runner._session_db = SimpleNamespace(aio=SimpleNamespace(messages=SimpleNamespace(read_transcript=read)))
     task = asyncio.create_task(runner._mark_user_stopped(entry.session_key))
     await entered.wait()
     entry.session_id = "replacement-session"
@@ -280,7 +281,8 @@ async def test_stop_stages_carry_store_substages_and_invoke_lag(caplog):
         return True
 
     runner.session_store = SimpleNamespace(
-        _entries={key: SimpleNamespace(session_id="sess-a")}, mark_user_stopped=_mark)
+        _entries={key: SimpleNamespace(session_id="sess-a")}, mark_user_stopped=_mark,
+        snapshot_stop_targets=lambda *_a, **_k: [])
     runner.hooks = MagicMock()
     runner.hooks.emit = AsyncMock()
     agent = MagicMock()

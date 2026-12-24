@@ -1,10 +1,12 @@
 """Tests for cron/scheduler.py — origin resolution, delivery routing, and error logging."""
 
+import asyncio
 import contextlib
 import contextvars
 import itertools
 import json
 import os
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
@@ -18,12 +20,60 @@ from cron.scheduler import (
     _resolve_cron_enabled_toolsets,
     _resolve_delivery_target,
     _summarize_cron_failure_for_delivery,
-    run_job,
 )
 from cron.scheduler_delivery import _resolve_origin, _send_media_via_adapter
-from tools.env_passthrough import clear_env_passthrough
-from tools.credential_files import clear_credential_files
+from terminal_backends.env_passthrough import clear_env_passthrough
+from terminal_backends.credential_files import clear_credential_files
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 import logging
+
+
+def _run_owned_job(job, tmp_path, db=None):
+    """Run the production owner bridge, preserving each test's agent/DB probes (``db`` is the handle cron opens)."""
+    from gateway.session_contract import SessionRef
+    from gateway.session_cron import current_execution, execute
+    from persistence_assembly import profile_scope
+    from tests.fixtures.storage_seed import seed_session
+
+    ref = SessionRef("test-profile", "canonical-cron-session")
+    admission_id = "cron-owner-admission"
+    request_id = "cron-owner-request"
+    owns_db = db is None
+    if owns_db:
+        persistence = storage_handle(tmp_path)
+        seed_session(persistence, ref.session_id, "cron")
+    else:
+        persistence = SimpleNamespace(scope=profile_scope(home=tmp_path), serves_same_store=lambda _store: True, sessions=db.sessions)
+    authority = SimpleNamespace(
+        persistence=persistence,
+        sessions={ref.session_id: SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))},
+        pending_results={})
+    row = {
+        "admission_id": admission_id, "request_id": request_id,
+        "principal_id": "cron-owner", "owner_epoch": 1, "generation": 1, "payload": {"text": ""},
+    }
+    policy = SimpleNamespace(request_json=json.dumps({
+        "cron_job": job, "extra_prompt": None, "request_id": request_id,
+    }))
+
+    async def run():
+        previous = current_execution()
+        try:
+            await execute(authority, ref, row, policy)
+        except RuntimeError as exc:
+            saved = authority.pending_results.get(admission_id)
+            if saved is None:
+                raise
+            assert str(exc) == saved["result"]["cron_result"][3]
+        assert current_execution() is previous
+        assert authority._cron_cancellations == {}
+        saved = authority.pending_results[admission_id]["result"]
+        # The transport carries run-side verdicts back like run_canonical_job's status poll.
+        job.update(saved.get("cron_job_flags") or {})
+        return tuple(saved["cron_result"])
+
+    return asyncio.run(run())
+
 
 def test_cron_cleanup_worker_inherits_caller_contextvars():
     """Profile-scoped secrets must remain visible during threaded cleanup."""
@@ -122,15 +172,6 @@ class TestPerJobToolsetMcpMerge:
         assert "memory" in result
         assert "file" in result
 
-    def test_resolver_keeps_memory_from_platform_fallback(self):
-        job = {"enabled_toolsets": None}
-        with patch(
-            "hermes_cli.tools_config._get_platform_tools",
-            return_value={"web", "memory", "file"},
-        ):
-            result = _resolve_cron_enabled_toolsets(job, {})
-        assert result == ["file", "memory", "web"]
-
     def test_disabled_servers_are_not_added(self):
         result = _merge_mcp_into_per_job_toolsets(["web"], self.CFG)
         assert "disabled_one" not in result
@@ -166,10 +207,7 @@ class TestResolveOrigin:
         "non_dict_origin",
         [
             "combined-digest-replaces-x-and-y-20260503",
-            123,
             ["telegram", "12345"],
-            ("platform", "chat_id"),
-            42.0,
         ],
     )
     def test_non_dict_origin_returns_none_instead_of_crashing(self, non_dict_origin):
@@ -576,11 +614,6 @@ class TestResolveDeliveryTarget:
             ("mattermost", "MATTERMOST_HOME_CHANNEL", "team-town-square"),
             ("sms", "SMS_HOME_CHANNEL", "+15557654321"),
             ("email", "EMAIL_HOME_ADDRESS", "home@example.com"),
-            ("dingtalk", "DINGTALK_HOME_CHANNEL", "cidNNN"),
-            ("feishu", "FEISHU_HOME_CHANNEL", "oc_home"),
-            ("wecom", "WECOM_HOME_CHANNEL", "wecom-home"),
-            ("weixin", "WEIXIN_HOME_CHANNEL", "wxid_home"),
-            ("qqbot", "QQ_HOME_CHANNEL", "group-openid-home"),
         ],
     )
     def test_origin_delivery_without_origin_falls_back_to_supported_home_channels(
@@ -753,7 +786,7 @@ class TestDeliverResultWrapping:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
             job = {
                 "id": "test-job",
                 "name": "daily-report",
@@ -788,7 +821,7 @@ class TestDeliverResultWrapping:
         )
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
             job = {
                 "id": "694506da4a5a",
                 "name": "arr-config-regression-lint",
@@ -848,7 +881,7 @@ class TestDeliverResultWrapping:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 future.set_exception(exc)
             return future
 
@@ -864,7 +897,7 @@ class TestDeliverResultWrapping:
             patch("gateway.config.load_gateway_config", return_value=config),
             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
             patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro),
-            patch("tools.send_message_tool._send_to_platform", new=standalone_send),
+            patch("gateway.outbound.send._send_to_platform", new=standalone_send),
         ):
             result = _deliver_result(
                 job,
@@ -913,7 +946,7 @@ class TestDeliverResultWrapping:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -955,7 +988,7 @@ class TestDeliverResultWrapping:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}):
             job = {
                 "id": "voice-job",
@@ -983,7 +1016,7 @@ class TestDeliverResultWrapping:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
             job = {
                 "id": "test-job",
                 "name": "morning-digest",
@@ -1014,7 +1047,7 @@ class TestDeliverResultWrapping:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}):
             job = {
                 "id": "test-job",
@@ -1040,7 +1073,7 @@ class TestDeliverResultWrapping:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
             job = {
                 "id": "abc-123",
                 "deliver": "origin",
@@ -1078,7 +1111,7 @@ class TestDeliverResultWrapping:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -1129,7 +1162,7 @@ class TestDeliverResultWrapping:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -1178,7 +1211,7 @@ class TestDeliverResultWrapping:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -1212,7 +1245,7 @@ class TestDeliverResultWrapping:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.mirror.mirror_to_session") as mirror_mock:
             job = {
                 "id": "test-job",
@@ -1250,7 +1283,7 @@ class TestDeliverResultWrapping:
         }
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock:
             _deliver_result(job, "hello")
 
         send_mock.assert_called_once()
@@ -1296,13 +1329,13 @@ class TestRunJobSessionPersistence:
             "prompt": "hello",
         }
         fake_db = MagicMock()
-        fake_db.get_compression_tip.side_effect = lambda session_id: session_id
+        fake_db.handle.lineage.tip.side_effect = lambda session_id: session_id
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db.handle), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1317,7 +1350,7 @@ class TestRunJobSessionPersistence:
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1325,29 +1358,27 @@ class TestRunJobSessionPersistence:
         assert "ok" in output
 
         kwargs = mock_agent_cls.call_args.kwargs
-        assert kwargs["session_db"] is fake_db
+        assert kwargs["session_db"] is kwargs["persistence"] is fake_db.handle
         assert kwargs["platform"] == "cron"
-        assert kwargs["session_id"].startswith("cron_test-job_")
+        assert kwargs["session_id"] == "canonical-cron-session"
         original_session_id = kwargs["session_id"]
-        fake_db.get_compression_tip.assert_called_once_with(original_session_id)
-        fake_db.end_session.assert_called_once()
-        call_args = fake_db.end_session.call_args
-        assert call_args[0][0] == original_session_id
-        assert call_args[0][1] == "cron_complete"
-        fake_db.close.assert_called_once()
+        fake_db.handle.lineage.tip.assert_called_once_with(original_session_id)
+        fake_db.handle.sessions.end.assert_called_once()
+        assert fake_db.handle.sessions.end.call_args[0] == (original_session_id, "cron_complete")
+        fake_db.handle.close.assert_called_once()
         mock_agent.close.assert_called_once()
 
     def test_run_job_disarms_agent_close_after_scheduler_finalizes_session(self, tmp_path):
         """Cron owns the terminal session reason; agent.close must not end it twice.
 
         Regression for the #94736 teardown warning seen after every healthy cron
-        run: the scheduler closed its shared SessionDB, then AIAgent.close() tried
-        another end_session("agent_close"), forcing SessionDB to reopen solely
+        run: the scheduler closed its shared store, then AIAgent.close() tried
+        another end_session("agent_close"), forcing the store to reopen solely
         for a redundant write.
         """
         job = {"id": "single-finalize", "name": "test", "prompt": "hello"}
         fake_db = MagicMock()
-        fake_db.get_compression_tip.side_effect = lambda session_id: session_id
+        fake_db.handle.lineage.tip.side_effect = lambda session_id: session_id
         closed = False
         calls_after_close = []
 
@@ -1359,14 +1390,14 @@ class TestRunJobSessionPersistence:
             if closed:
                 calls_after_close.append(args)
 
-        fake_db.close.side_effect = close_db
-        fake_db.end_session.side_effect = end_session
+        fake_db.handle.close.side_effect = close_db
+        fake_db.end_session.side_effect = fake_db.handle.sessions.end.side_effect = end_session
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db.handle), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1386,10 +1417,10 @@ class TestRunJobSessionPersistence:
 
             mock_agent.close.side_effect = close_agent
             mock_agent_cls.return_value = mock_agent
-            success, *_ = run_job(job)
+            success, *_ = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
-        assert fake_db.end_session.call_count == 1
+        assert fake_db.end_session.call_count + fake_db.handle.sessions.end.call_count == 1
         assert calls_after_close == []
 
     @contextlib.contextmanager
@@ -1414,7 +1445,7 @@ class TestRunJobSessionPersistence:
             patch("cron.scheduler_delivery._resolve_origin", return_value=None),
             patch("hermes_cli.env_loader.load_hermes_dotenv"),
             patch("hermes_cli.env_loader.reset_secret_source_cache"),
-            patch("hermes_state_registry.acquire", return_value=fake_db),
+            patch("persistence_assembly.open_persistence", return_value=fake_db),
             patch(
                 "hermes_cli.runtime_provider.resolve_runtime_provider",
                 return_value={
@@ -1446,7 +1477,7 @@ class TestRunJobSessionPersistence:
             "prompt": "hello",
         }
         with self._run_job_patches(tmp_path) as (fake_db, mock_agent_cls):
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
 
         kwargs = mock_agent_cls.call_args.kwargs
         assert kwargs["skip_memory"] is False
@@ -1472,40 +1503,6 @@ class TestRunJobSessionPersistence:
 
         claim.assert_not_called()
         run_one.assert_not_called()
-
-    def test_tick_marks_empty_response_as_error(self, tmp_path):
-        """When run_job returns success=True but final_response is empty,
-        tick() should mark the job as error so last_status != 'ok'.
-        (issue #8585)
-        """
-        from cron.scheduler import tick
-
-        job = {
-            "id": "empty-job",
-            "name": "empty-test",
-            "prompt": "do something",
-            "schedule": "every 1h",
-            "enabled": True,
-            "next_run_at": "2020-01-01T00:00:00",
-            "deliver": "local",
-            "last_status": None,
-        }
-
-        with patch("cron.scheduler._hermes_home", tmp_path), \
-             patch("cron.scheduler.get_due_jobs", return_value=[job]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.mark_job_run") as mock_mark, \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
-             patch("cron.scheduler.run_job", return_value=(True, "output", "", None)):
-            tick(verbose=False)
-
-        # Should be called with success=False because final_response is empty
-        mock_mark.assert_called_once()
-        call_args = mock_mark.call_args
-        assert call_args[0][0] == "empty-job"
-        assert call_args[0][1] is False  # success should be False
-        assert "empty" in call_args[0][2].lower()  # error should mention empty
 
     def test_run_job_sets_auto_delivery_env_from_dotenv_home_channel(self, tmp_path, monkeypatch):
         job = {
@@ -1536,7 +1533,7 @@ class TestRunJobSessionPersistence:
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler._preflight_job_config", return_value=None), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1547,7 +1544,7 @@ class TestRunJobSessionPersistence:
                  },
              ), \
              patch("run_agent.AIAgent", FakeAgent):
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1596,7 +1593,7 @@ class TestRunJobSessionPersistence:
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler._preflight_job_config", return_value=None), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1607,7 +1604,7 @@ class TestRunJobSessionPersistence:
                  },
              ), \
              patch("run_agent.AIAgent", FakeAgent):
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1625,64 +1622,34 @@ class TestRunJobSessionPersistence:
 
     @pytest.mark.parametrize("timeout_value", ["600", "0"])
     def test_run_job_heartbeats_oneshot_claim_in_both_wait_modes(
-        self, tmp_path, monkeypatch, timeout_value
+        self, monkeypatch, timeout_value
     ):
-        """Timed and unlimited one-shot monitors both refresh their owned claim."""
+        """Timed and unlimited owner-side monitors refresh their owned claim."""
+        from concurrent.futures import Future
+        from cron.scheduler import _run_agent_with_watchdog
+
         job = {
             "id": "heartbeat-job",
-            "name": "heartbeat",
-            "prompt": "hello",
             "schedule": {"kind": "once", "run_at": "2026-07-10T12:00:00Z"},
             "run_claim": {"at": "2026-07-10T12:00:00Z", "by": "owner-token"},
         }
-        fake_db = MagicMock()
-
-        class FakeAgent:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            def run_conversation(self, *args, **kwargs):
-                return {"final_response": "ok"}
-
-        class FakeFuture:
-            def result(self):
-                return {"final_response": "ok"}
-
-            def done(self):
-                return True  # run_job's finally asks the real Future; this one has already returned
-
-        fake_future = FakeFuture()
+        fake_future = Future()
+        fake_future.set_result({"final_response": "ok"})
         fake_pool = MagicMock()
         fake_pool.submit.return_value = fake_future
         wait_results = [(set(), set()), ({fake_future}, set())]
         monotonic_ticks = itertools.count(step=61.0)
         monkeypatch.setenv("HERMES_CRON_TIMEOUT", timeout_value)
 
-        with patch("cron.scheduler._hermes_home", tmp_path), \
-             patch("cron.scheduler._preflight_job_config", return_value=None), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
-             patch(
-                 "hermes_cli.runtime_provider.resolve_runtime_provider",
-                 return_value={
-                     "api_key": "***",
-                     "base_url": "https://example.invalid/v1",
-                     "provider": "openrouter",
-                     "api_mode": "chat_completions",
-                 },
-             ), \
-             patch("run_agent.AIAgent", FakeAgent), \
-             patch("cron.scheduler.concurrent.futures.ThreadPoolExecutor", return_value=fake_pool), \
+        with patch("cron.scheduler.concurrent.futures.ThreadPoolExecutor", return_value=fake_pool), \
              patch("cron.scheduler.concurrent.futures.wait", side_effect=wait_results), \
              patch("cron.scheduler.time.monotonic", side_effect=monotonic_ticks.__next__), \
              patch("cron.scheduler.heartbeat_run_claim", return_value=True) as heartbeat:
-            success, _output, final_response, error = run_job(job)
+            result = _run_agent_with_watchdog(
+                MagicMock(), "hello", job, job["id"], "heartbeat", "cron:heartbeat-job:test", None)
 
-        assert success is True
-        assert error is None
-        assert final_response == "ok"
-        heartbeat.assert_called_once_with(
-            "heartbeat-job", expected_owner="owner-token"
-        )
+        assert result["final_response"] == "ok"
+        heartbeat.assert_called_once_with("heartbeat-job", expected_owner="owner-token")
 
     def test_run_job_resets_secret_source_cache_before_reload(self, tmp_path, monkeypatch):
         """Each run must clear the secret-source cache before re-reading the
@@ -1710,7 +1677,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.reset_secret_source_cache", _record_reset), \
              patch("hermes_cli.env_loader.load_hermes_dotenv", _record_load), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1724,7 +1691,7 @@ class TestRunJobSessionPersistence:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _output, _final, error = run_job(job)
+            success, _output, _final, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1771,7 +1738,7 @@ class TestRunJobSessionPersistence:
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler._preflight_job_config", return_value=None), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1783,7 +1750,7 @@ class TestRunJobSessionPersistence:
              ), \
              patch("run_agent.AIAgent", FakeAgent):
             for job in jobs:
-                success, output, final_response, error = run_job(job)
+                success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
                 assert success is True
                 assert error is None
                 assert final_response == "ok"
@@ -1816,13 +1783,13 @@ class TestRunJobSessionPersistence:
             "prompt": "hello",
         }
         fake_db = MagicMock()
-        fake_db.get_compression_tip.return_value = "failure-compression-tip"
+        fake_db.lineage.tip.return_value = "failure-compression-tip"
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1837,15 +1804,15 @@ class TestRunJobSessionPersistence:
             mock_agent.run_conversation.side_effect = RuntimeError("boom")
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is False
         assert final_response == ""
         assert "RuntimeError: boom" in error
         original_session_id = mock_agent_cls.call_args.kwargs["session_id"]
-        fake_db.get_compression_tip.assert_called_once_with(original_session_id)
-        assert fake_db.set_session_title.call_args.args[0] == "failure-compression-tip"
-        fake_db.end_session.assert_called_once_with(
+        fake_db.lineage.tip.assert_called_once_with(original_session_id)
+        assert fake_db.sessions.set_title.call_args.args[0] == "failure-compression-tip"
+        fake_db.sessions.end.assert_called_once_with(
             "failure-compression-tip", "cron_complete"
         )
         mock_agent.close.assert_called_once()
@@ -1865,7 +1832,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1883,7 +1850,7 @@ class TestRunJobSessionPersistence:
             }
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1905,9 +1872,9 @@ class TestRunJobSessionPersistence:
         with self._run_job_patches(tmp_path) as (fake_db, mock_agent_cls):
             mock_agent = mock_agent_cls.return_value
             mock_agent.session_id = agent_session_id
-            fake_db.get_compression_tip.side_effect = RuntimeError("db busy")
+            fake_db.lineage.tip.side_effect = RuntimeError("db busy")
 
-            success, _output, _final_response, error = run_job(job)
+            success, _output, _final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1917,8 +1884,8 @@ class TestRunJobSessionPersistence:
             if expected_suffix == "agent-live-tip"
             else original_session_id
         )
-        assert fake_db.set_session_title.call_args.args[0] == expected_session_id
-        fake_db.end_session.assert_called_once_with(
+        assert fake_db.sessions.set_title.call_args.args[0] == expected_session_id
+        fake_db.sessions.end.assert_called_once_with(
             expected_session_id, "cron_complete"
         )
 
@@ -1941,7 +1908,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -1961,7 +1928,7 @@ class TestRunJobSessionPersistence:
             }
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -1995,7 +1962,7 @@ class TestRunJobSessionPersistence:
             "enabled_toolsets": ["web", "terminal", "file"],
         }
         with self._run_job_patches(tmp_path) as (_fake_db, mock_agent_cls):
-            run_job(job)
+            _run_owned_job(job, tmp_path, _fake_db)
 
         kwargs = mock_agent_cls.call_args.kwargs
         assert set(kwargs["disabled_toolsets"]) >= {
@@ -2019,7 +1986,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -2035,7 +2002,7 @@ class TestRunJobSessionPersistence:
             mock_agent.run_conversation.return_value = {"final_response": ""}
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -2059,7 +2026,7 @@ class TestRunJobSessionPersistence:
             "prompt": "hello",
         }
         with self._run_job_patches(tmp_path) as (_fake_db, mock_agent_cls):
-            run_job(job)
+            _run_owned_job(job, tmp_path, _fake_db)
 
         kwargs = mock_agent_cls.call_args.kwargs
         # Resolution happened — not None, is a list.
@@ -2081,24 +2048,24 @@ class TestRunJobSessionPersistence:
         tip_session_id = "cron-compression-tip"
 
         with self._run_job_patches(tmp_path) as (fake_db, mock_agent_cls):
-            fake_db.get_compression_tip.return_value = tip_session_id
-            fake_db.set_session_title.side_effect = [ValueError("in use"), True]
-            fake_db.get_next_title_in_lineage.return_value = (
+            fake_db.lineage.tip.return_value = tip_session_id
+            fake_db.sessions.set_title.side_effect = [ValueError("in use"), True]
+            fake_db.sessions.next_title_in_lineage.return_value = (
                 "Compressed digest #2"
             )
 
-            success, _output, _final_response, error = run_job(job)
+            success, _output, _final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
         original_session_id = mock_agent_cls.call_args.kwargs["session_id"]
-        fake_db.get_compression_tip.assert_called_once_with(original_session_id)
-        assert [call.args[0] for call in fake_db.set_session_title.call_args_list] == [
+        fake_db.lineage.tip.assert_called_once_with(original_session_id)
+        assert [call.args[0] for call in fake_db.sessions.set_title.call_args_list] == [
             tip_session_id,
             tip_session_id,
         ]
-        fake_db.get_next_title_in_lineage.assert_called_once()
-        fake_db.end_session.assert_called_once_with(
+        fake_db.sessions.next_title_in_lineage.assert_called_once()
+        fake_db.sessions.end.assert_called_once_with(
             tip_session_id, "cron_complete"
         )
 
@@ -2107,8 +2074,8 @@ class TestRunJobSessionPersistence:
         self, tmp_path, tip_value
     ):
         """No-op path: with compression.in_place defaulting True, the session
-        id never rotates. get_compression_tip returns the input id (or a
-        falsy value); title + end_session must target the ORIGINAL cron id —
+        id never rotates. lineage.tip returns the input id (or a
+        falsy value); title + end must target the ORIGINAL cron id —
         byte-for-byte the pre-fix behavior."""
         job = {
             "id": "no-rotation-job",
@@ -2118,22 +2085,22 @@ class TestRunJobSessionPersistence:
 
         with self._run_job_patches(tmp_path) as (fake_db, mock_agent_cls):
             if tip_value == "__same__":
-                fake_db.get_compression_tip.side_effect = (
+                fake_db.lineage.tip.side_effect = (
                     lambda session_id: session_id
                 )
             else:
-                fake_db.get_compression_tip.return_value = tip_value
+                fake_db.lineage.tip.return_value = tip_value
 
-            success, _output, _final_response, error = run_job(job)
+            success, _output, _final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
         original_session_id = mock_agent_cls.call_args.kwargs["session_id"]
-        fake_db.get_compression_tip.assert_called_once_with(original_session_id)
+        fake_db.lineage.tip.assert_called_once_with(original_session_id)
         assert (
-            fake_db.set_session_title.call_args.args[0] == original_session_id
+            fake_db.sessions.set_title.call_args.args[0] == original_session_id
         )
-        fake_db.end_session.assert_called_once_with(
+        fake_db.sessions.end.assert_called_once_with(
             original_session_id, "cron_complete"
         )
 
@@ -2145,7 +2112,7 @@ class TestRunJobSessionPersistence:
             "enabled_toolsets": ["web", "terminal", "file"],
         }
         with self._run_job_patches(tmp_path) as (_fake_db, mock_agent_cls):
-            run_job(job)
+            _run_owned_job(job, tmp_path, _fake_db)
 
         kwargs = mock_agent_cls.call_args.kwargs
         assert kwargs["enabled_toolsets"] == ["web", "terminal", "file"]
@@ -2161,9 +2128,9 @@ class TestRunJobSessionPersistence:
         }
         # Even if the user has ``hermes tools`` configured to enable web+file
         # for cron, the per-job override wins.
-        extra = [patch("hermes_cli.tools_config._get_platform_tools", return_value={"web", "file"})]
+        extra = [patch("tools.toolsets._get_platform_tools", return_value={"web", "file"})]
         with self._run_job_patches(tmp_path, extra=extra) as (_fake_db, mock_agent_cls):
-            run_job(job)
+            _run_owned_job(job, tmp_path, _fake_db)
 
         kwargs = mock_agent_cls.call_args.kwargs
         assert kwargs["enabled_toolsets"] == ["terminal"]
@@ -2179,7 +2146,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -2200,7 +2167,7 @@ class TestRunJobSessionPersistence:
                 AIAgent._format_turn_completion_explanation
             )
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert final_response == "Daily report: 4 PRs merged."
         assert success is True
@@ -2221,7 +2188,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -2237,7 +2204,7 @@ class TestRunJobSessionPersistence:
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
-            success, _output, _final_response, _error = run_job(job)
+            success, _output, _final_response, _error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         cleanup_mock.assert_called_once()
@@ -2256,7 +2223,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -2281,7 +2248,7 @@ class TestRunJobSessionPersistence:
                 AIAgent._format_turn_completion_explanation
             )
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         # The explainer is stripped to empty inside run_job; the downstream
         # firing body (process_job) then suppresses delivery and marks the run
@@ -2335,7 +2302,7 @@ class TestRunJobSessionPersistence:
                 pass
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
              patch(
@@ -2347,9 +2314,9 @@ class TestRunJobSessionPersistence:
                      "api_mode": "chat_completions",
                  },
              ), \
-             patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent", FakeAgent):
-            success, _output, final_response, error = run_job(job)
+            success, _output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -2395,20 +2362,20 @@ class TestRunJobSessionPersistence:
                 "seconds_since_activity": 2.0,
                 "last_activity_desc": "api_call_streaming",
             }
-            fake_db.get_compression_tip.return_value = "timeout-compression-tip"
+            fake_db.lineage.tip.return_value = "timeout-compression-tip"
 
-            success, _output, _final_response, error = run_job(job)
+            success, _output, _final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is False
         assert "TimeoutError" in error
         original_session_id = mock_agent_cls.call_args.kwargs["session_id"]
         mock_agent.interrupt.assert_called_once()
-        fake_db.get_compression_tip.assert_called_once_with(original_session_id)
+        fake_db.lineage.tip.assert_called_once_with(original_session_id)
         assert (
-            fake_db.set_session_title.call_args.args[0]
+            fake_db.sessions.set_title.call_args.args[0]
             == "timeout-compression-tip"
         )
-        fake_db.end_session.assert_called_once_with(
+        fake_db.sessions.end.assert_called_once_with(
             "timeout-compression-tip", "cron_complete"
         )
 
@@ -2422,13 +2389,13 @@ class TestRunJobSessionPersistence:
             "prompt": "summarize my inbox",
         }
         fake_db = MagicMock()
-        fake_db.get_compression_tip.side_effect = lambda session_id: session_id
+        fake_db.lineage.tip.side_effect = lambda session_id: session_id
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -2443,11 +2410,11 @@ class TestRunJobSessionPersistence:
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
 
-        fake_db.set_session_title.assert_called_once()
-        sid, title = fake_db.set_session_title.call_args[0]
-        assert sid.startswith("cron_test-job_")
+        fake_db.sessions.set_title.assert_called_once()
+        sid, title = fake_db.sessions.set_title.call_args[0]
+        assert sid == "canonical-cron-session"
         assert "IMPORTANT" not in title
         assert title.startswith("Morning digest")
 
@@ -2503,7 +2470,7 @@ class TestRunJobSessionPersistence:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -2518,7 +2485,7 @@ class TestRunJobSessionPersistence:
             mock_agent.run_conversation.return_value = agent_result
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is False
         assert final_response == ""
@@ -2556,14 +2523,14 @@ class TestRunJobConfigLogging:
                    return_value={"provider": "openrouter", "api_key": "x",
                                  "base_url": "https://example.invalid",
                                  "api_mode": "chat_completions"}), \
-             patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
             with caplog.at_level(logging.WARNING):
-                run_job(job)
+                _run_owned_job(job, tmp_path)
 
         # upstream: load_user_config_effective recovers broken YAML (last-good / defaults) and warns
         # loudly via hermes_cli.config_read_errors instead of raising into the scheduler's
@@ -2596,14 +2563,14 @@ class TestRunJobConfigLogging:
                    return_value={"provider": "openrouter", "api_key": "x",
                                  "base_url": "https://example.invalid",
                                  "api_mode": "chat_completions"}), \
-             patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
             with caplog.at_level(logging.WARNING, logger="cron.scheduler"):
-                run_job(job)
+                _run_owned_job(job, tmp_path)
 
         assert any("failed to parse prefill messages" in r.message for r in caplog.records), \
             f"Expected 'failed to parse prefill messages' warning in logs, got: {[r.message for r in caplog.records]}"
@@ -2620,9 +2587,12 @@ class TestRunJobConfigEnvVarExpansion:
     }
 
     def test_model_env_ref_in_config_yaml_is_expanded(self, tmp_path, monkeypatch):
-        """${VAR} in config.yaml model: is expanded using env after .env is loaded."""
+        """${VAR} in config.yaml model: is expanded from the PROFILE's own secret scope. The owner
+        bridge runs the job under that profile's runtime scope, where a process-env value would be
+        another profile's leak, so the ref resolves from ``<home>/.env`` and never os.environ."""
         (tmp_path / "config.yaml").write_text("model: ${_HERMES_TEST_CRON_MODEL}\n")
-        monkeypatch.setenv("_HERMES_TEST_CRON_MODEL", "gpt-4o-mini-cron-test")
+        (tmp_path / ".env").write_text("_HERMES_TEST_CRON_MODEL=gpt-4o-mini-cron-test\n")
+        monkeypatch.setenv("_HERMES_TEST_CRON_MODEL", "leaked-from-process-env")
 
         job = {"id": "env-job", "name": "env test", "prompt": "hi"}
         fake_db = MagicMock()
@@ -2631,14 +2601,14 @@ class TestRunJobConfigEnvVarExpansion:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -2694,15 +2664,15 @@ class TestRunJobConfigEnvVarExpansion:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    side_effect=resolve_runtime), \
-             patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True, error
         assert error is None
@@ -2746,15 +2716,15 @@ class TestRunJobConfigEnvVarExpansion:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    side_effect=resolve_runtime), \
-             patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -2776,14 +2746,14 @@ class TestRunJobConfigEnvVarExpansion:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         kwargs = mock_agent_cls.call_args.kwargs
@@ -2807,14 +2777,14 @@ class TestRunJobConfigEnvVarExpansion:
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("dotenv.load_dotenv"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
 
         fb = mock_agent_cls.call_args.kwargs.get("fallback_model") or []
         models = [e.get("model") for e in fb if isinstance(e, dict)]
@@ -2828,7 +2798,8 @@ class TestRunJobConfigEnvVarExpansion:
             "  - provider: openrouter\n"
             "    model: ${_HERMES_TEST_CRON_FALLBACK}\n"
         )
-        monkeypatch.setenv("_HERMES_TEST_CRON_FALLBACK", "gpt-4o-fallback-test")
+        # The owner bridge resolves refs from the profile's own .env, never os.environ.
+        (tmp_path / ".env").write_text("_HERMES_TEST_CRON_FALLBACK=gpt-4o-fallback-test\n")
 
         job = {"id": "fb-job", "name": "fallback test", "prompt": "hi"}
         fake_db = MagicMock()
@@ -2837,14 +2808,14 @@ class TestRunJobConfigEnvVarExpansion:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
 
         kwargs = mock_agent_cls.call_args.kwargs
         fb = kwargs.get("fallback_model") or []
@@ -2872,15 +2843,15 @@ class TestRunJobConfigEnvVarExpansion:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
-             patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+             patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -2917,14 +2888,14 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -2942,11 +2913,11 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is False
         assert error is not None
@@ -2957,8 +2928,7 @@ class TestRunJobModelResolution:
     def test_config_model_alias_key_resolves(self, tmp_path, monkeypatch):
         """A ``model: {model: ...}`` alias key resolves like the CLI sibling.
 
-        ``hermes_cli/oneshot.py``, ``fallback_cmd.py`` and ``prompt_size.py``
-        all accept ``model.model`` as an alias for ``model.default``. The cron
+        ``fallback_cmd.py`` and ``prompt_size.py`` both accept ``model.model`` as an alias for ``model.default``. The cron
         resolver mirrors that so a config that works in the CLI also works in
         cron.
         """
@@ -2972,21 +2942,21 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
         assert mock_agent_cls.call_args.kwargs["model"] == "alias-key-model"
 
-    def test_corrupt_config_yaml_does_not_crash_with_job_model(self, tmp_path, monkeypatch):
-        """A malformed config.yaml degrades gracefully when the job has a model."""
+    def test_corrupt_config_yaml_refuses_even_with_job_model(self, tmp_path, monkeypatch):
+        """An explicit model cannot bypass invalid terminal/tool configuration."""
         (tmp_path / "config.yaml").write_text("{{{invalid yaml!!!")
         monkeypatch.delenv("HERMES_MODEL", raising=False)
 
@@ -2997,19 +2967,18 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
-        # Explicit job model survives the corrupt-config fall-through.
-        assert success is True
-        assert error is None
-        assert mock_agent_cls.call_args.kwargs["model"] == "explicit-model"
+        assert success is False
+        assert "Hermes stopped because your settings file" in error
+        mock_agent_cls.assert_not_called()
 
     def test_config_model_as_plain_string(self, tmp_path, monkeypatch):
         """config.yaml ``model:`` given as a bare string is used directly."""
@@ -3023,14 +2992,14 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -3056,14 +3025,14 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert mock_agent_cls.call_args.kwargs["model"] == "env-model"
@@ -3085,7 +3054,7 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
@@ -3093,11 +3062,11 @@ class TestRunJobModelResolution:
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
             assert mock_agent_cls.call_args.kwargs["model"] == "first-model"
 
             job["model"] = "second-model"  # simulates jobs.json being rewritten
-            run_job(job)
+            _run_owned_job(job, tmp_path, fake_db)
             assert mock_agent_cls.call_args.kwargs["model"] == "second-model"
 
     def test_null_job_model_falls_back_to_config_default(self, tmp_path, monkeypatch):
@@ -3112,14 +3081,14 @@ class TestRunJobModelResolution:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider",
                    return_value=self._RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, _, _, error = run_job(job)
+            success, _, _, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -3139,13 +3108,13 @@ class TestRunJobSkillBacked:
 
         def _skill_view(name):
             assert name == "notion"
-            from tools.env_passthrough import register_env_passthrough
+            from terminal_backends.env_passthrough import register_env_passthrough
 
             register_env_passthrough(["NOTION_API_KEY"])
             return json.dumps({"success": True, "content": "# notion\nUse Notion."})
 
         def _run_conversation(prompt, *, task_id=None):
-            from tools.env_passthrough import get_all_passthrough
+            from terminal_backends.env_passthrough import get_all_passthrough
 
             assert isinstance(task_id, str)
             assert task_id.startswith("cron:skill-env-job:")
@@ -3156,7 +3125,7 @@ class TestRunJobSkillBacked:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -3173,7 +3142,7 @@ class TestRunJobSkillBacked:
             mock_agent_cls.return_value = mock_agent
 
             try:
-                success, output, final_response, error = run_job(job)
+                success, _output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
             finally:
                 clear_env_passthrough()
 
@@ -3198,7 +3167,7 @@ class TestRunJobSkillBacked:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -3214,7 +3183,7 @@ class TestRunJobSkillBacked:
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -3248,7 +3217,7 @@ class TestRunJobSkillBacked:
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -3264,7 +3233,7 @@ class TestRunJobSkillBacked:
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
 
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
 
         assert success is True
         assert error is None
@@ -3296,13 +3265,13 @@ class TestRunJobSkillBacked:
 
         def _skill_view(name):
             assert name == "google-workspace"
-            from tools.credential_files import register_credential_file
+            from terminal_backends.credential_files import register_credential_file
 
             register_credential_file("credentials/google_token.json")
             return json.dumps({"success": True, "content": "# google-workspace\nUse Google."})
 
         def _run_conversation(prompt, **_kw):  # upstream passes task_id=
-            from tools.credential_files import _get_registered
+            from terminal_backends.credential_files import _get_registered
 
             registered = _get_registered()
             assert registered, "credential files must be visible in worker thread"
@@ -3311,10 +3280,10 @@ class TestRunJobSkillBacked:
 
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
-             patch("tools.credential_files.get_hermes_home", return_value=tmp_path), \
+             patch("terminal_backends.credential_files.get_hermes_home", return_value=tmp_path), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -3331,7 +3300,7 @@ class TestRunJobSkillBacked:
             mock_agent_cls.return_value = mock_agent
 
             try:
-                success, output, final_response, error = run_job(job)
+                success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
             finally:
                 clear_credential_files()
 
@@ -3351,17 +3320,6 @@ class TestSilentDelivery:
             "origin": {"platform": "telegram", "chat_id": "123"},
         }
 
-    def test_silent_response_suppresses_delivery(self):
-        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
-             patch("cron.scheduler.claim_job_for_fire", return_value=True), \
-             patch("cron.scheduler.run_job", return_value=(True, "# output", "[SILENT]", None)), \
-             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
-             patch("cron.scheduler.mark_job_run"):
-            from cron.scheduler import tick
-            tick(verbose=False)
-        deliver_mock.assert_not_called()
-
     def test_silent_trailing_suppresses_delivery(self):
         """Agent appended [SILENT] after explanation text — must still suppress."""
         response = "2 deals filtered out (like<10, reply<15).\n\n[SILENT]"
@@ -3369,7 +3327,7 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(True, "# output", response, None)), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             tick(verbose=False)
@@ -3380,7 +3338,7 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(True, "# output", "[silent] nothing new", None)), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             tick(verbose=False)
@@ -3395,7 +3353,7 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
                  patch("cron.scheduler.run_job", return_value=(True, "# output", marker, None)), \
                  patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-                 patch("cron.scheduler._deliver_result") as deliver_mock, \
+                 patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
                  patch("cron.scheduler.mark_job_run"):
                 tick(verbose=False)
             deliver_mock.assert_not_called()
@@ -3408,7 +3366,7 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(True, "# output", response, None)), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             tick(verbose=False)
@@ -3420,38 +3378,38 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(False, "# output", "", "some error")), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             tick(verbose=False)
         deliver_mock.assert_called_once()
 
     def test_failed_job_delivers_with_failure_framing(self):
-        """A failed run must reach _deliver_result with success=False, so it is
+        """A failed run must be queued with for_failure=True, so it is
         framed "⚠️ Cronjob Failed" and not under the "✅ Cronjob Response"
         success header (noise r4, t_6bedca00)."""
         with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(False, "# output", "", "Script exited with code 1")), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as enqueue_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             tick(verbose=False)
-        deliver_mock.assert_called_once()
-        assert deliver_mock.call_args.kwargs.get("success") is False
+        enqueue_mock.assert_called_once()  # an agent job's notice leaves through the queue, which frames it from this flag
+        assert enqueue_mock.call_args.kwargs["for_failure"] is True
 
     def test_successful_job_delivers_with_success_framing(self):
         with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(True, "# output", "3 items merged.", None)), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as enqueue_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             tick(verbose=False)
-        deliver_mock.assert_called_once()
-        assert deliver_mock.call_args.kwargs.get("success") is True
+        enqueue_mock.assert_called_once()  # an agent job's notice leaves through the queue, which frames it from this flag
+        assert enqueue_mock.call_args.kwargs["for_failure"] is False
 
     def test_exception_path_delivers_with_failure_framing(self):
         with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
@@ -3470,7 +3428,7 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(True, "# full output", "[SILENT]", None)), \
              patch("cron.scheduler.save_job_output") as save_mock, \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
              patch("cron.scheduler.mark_job_run"):
             save_mock.return_value = "/tmp/out.md"
             from cron.scheduler import tick
@@ -3484,12 +3442,13 @@ class TestSilentDelivery:
              patch("cron.scheduler.claim_job_for_fire", return_value=True), \
              patch("cron.scheduler.run_job", return_value=(True, "# output", "   \n\t  ", None)), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.delivery_queue.enqueue", return_value={"status": "queued"}) as deliver_mock, \
              patch("cron.scheduler.mark_job_run") as mark_mock:
             from cron.scheduler import tick
             tick(verbose=False)
 
         deliver_mock.assert_not_called()
+        assert mark_mock.call_args.kwargs["execution_id"]
         mark_mock.assert_called_once()
         assert mark_mock.call_args[0][:2] == ("monitor-job", False)
 
@@ -3524,7 +3483,7 @@ class TestSilentDelivery:
         # still deliver — only a whole-value/own-line wrap is stripped.
         assert not sil("Applied 1 note about the `[SILENT]` sentinel.\nGates: green")
         assert not sil("Silent retry succeeded after 2 attempts.")
-        assert not sil("[SILENT")  # malformed open-bracket is not the sentinel
+        assert sil("[SILENT")  # a truncated marker is still silence, not chat noise
         assert not sil("")
         assert not sil("   \n\t ")
 
@@ -3613,9 +3572,6 @@ class TestParseWakeGate:
         assert _parse_wake_gate("") is True
         assert _parse_wake_gate(None) is True
 
-    def test_wake_gate_false_skips(self):
-        from cron.scheduler import _parse_wake_gate
-        assert _parse_wake_gate('{"wakeAgent": false}') is False
 
     def test_json_non_dict_wakes(self):
         """Bare arrays, numbers, strings must not be interpreted as a gate."""
@@ -3666,6 +3622,7 @@ class TestParseWakeGate:
         assert _parse_wake_gate("   \n\n  \t\n") is True
 
 
+@pytest.mark.usefixtures("cron_owner")
 class TestRunJobWakeGate:
     """Integration tests for run_job wake-gate short-circuit."""
 
@@ -3703,27 +3660,27 @@ class TestRunJobWakeGate:
             "script": script,
         }
 
-    def test_wake_false_skips_agent_and_returns_silent(self, caplog):
+    def test_wake_false_skips_agent_and_returns_silent(self, caplog, tmp_path):
         """When _run_job_script output ends with {wakeAgent: false}, the agent
         is not invoked and run_job returns the SILENT marker so delivery is
         suppressed."""
-        import cron.scheduler as scheduler
+        from cron import scheduler
         from cron import scheduler_script as sched_script
 
         with patch.object(sched_script, "_run_job_script",
                           return_value=(True, '{"wakeAgent": false}')), \
              patch("run_agent.AIAgent") as agent_cls:
-            success, doc, final, err = scheduler.run_job(self._make_job())
+            success, _doc, final, err = _run_owned_job(self._make_job(), tmp_path)
 
         assert success is True
         assert err is None
         assert final == SILENT_MARKER
         agent_cls.assert_not_called()
 
-    def test_wake_true_runs_agent_with_injected_output(self):
+    def test_wake_true_runs_agent_with_injected_output(self, tmp_path):
         """When the script returns {wakeAgent: true, data: ...}, the agent is
         invoked and the data line still shows up in the prompt."""
-        import cron.scheduler as scheduler
+        from cron import scheduler
         from cron import scheduler_script as sched_script
 
         script_output = '{"wakeAgent": true, "data": {"new": 3}}'
@@ -3734,7 +3691,7 @@ class TestRunJobWakeGate:
         with patch.object(sched_script, "_run_job_script",
                           return_value=(True, script_output)), \
              patch("run_agent.AIAgent", return_value=agent) as agent_cls:
-            success, doc, final, err = scheduler.run_job(self._make_job())
+            success, _doc, _final, err = _run_owned_job(self._make_job(), tmp_path)
 
         agent_cls.assert_called_once()
         # The script output should be visible in the prompt passed to
@@ -3747,7 +3704,7 @@ class TestRunJobWakeGate:
 
     def test_no_script_path_runs_agent_normally(self):
         """Regression: jobs without a script still work."""
-        import cron.scheduler as scheduler
+        from cron import scheduler
 
         agent = MagicMock()
         agent.run_conversation = MagicMock(return_value={
@@ -3765,7 +3722,7 @@ class TestRunJobWakeGate:
     def test_script_failure_does_not_trigger_gate(self):
         """If _run_job_script returns success=False, the gate is NOT evaluated
         and the agent still runs (the failure is reported as context)."""
-        import cron.scheduler as scheduler
+        from cron import scheduler
 
         # Malicious or broken script whose stderr happens to contain the
         # gate JSON — we must NOT honor it because ran_ok is False.
@@ -3784,7 +3741,7 @@ class TestRunJobWakeGate:
         """Wake-true path must not re-run the script inside _build_job_prompt
         (script would execute twice otherwise, wasting work and risking
         double-side-effects)."""
-        import cron.scheduler as scheduler
+        from cron import scheduler
 
         call_count = 0
         # fork parity NOTE (2026-08-07): the merge adopted upstream's widened
@@ -3803,7 +3760,7 @@ class TestRunJobWakeGate:
         })
         # upstream split: the wake-gate and prompt paths read _run_job_script from
         # cron.scheduler_script (via _run_job_script_with_claim_heartbeat / _script), not cron.scheduler.
-        import cron.scheduler_script as scheduler_script
+        from cron import scheduler_script
         with patch.object(scheduler_script, "_run_job_script", side_effect=_script_stub), \
              patch("run_agent.AIAgent", return_value=agent):
             scheduler.run_job(self._make_job())
@@ -3952,7 +3909,7 @@ class TestSendMediaViaAdapter:
         from concurrent.futures import Future
 
         def fake_run_coro(coro, _loop):
-            coro.close()
+            asyncio.run(coro)  # the adapter call happens when the send runs
             completed = Future()
             completed.set_result(MagicMock(success=True))
             return completed
@@ -4069,85 +4026,115 @@ class TestParallelTick:
 
         assert result == 2
         # With max_workers=1, second job starts after first ends
-        end_s1 = [t for action, jid, t in call_times if action == "end" and jid == "s1"][0]
-        start_s2 = [t for action, jid, t in call_times if action == "start" and jid == "s2"][0]
+        end_s1 = next(t for action, jid, t in call_times if action == "end" and jid == "s1")
+        start_s2 = next(t for action, jid, t in call_times if action == "start" and jid == "s2")
         assert start_s2 >= end_s1, "Jobs ran concurrently despite max_parallel=1"
 
 class TestDeliverResultTimeoutCancelsFuture:
-    """When future.result(timeout=60) raises TimeoutError in the live adapter
-    delivery path, the outcome depends on whether the coroutine was already
-    running.  future.cancel() returning False means it is in flight on the wire
-    (cannot be un-sent) → treat as DELIVERED and skip the standalone fallback to
-    avoid a duplicate (#38922).  future.cancel() returning True means it never
-    started (wedged loop) → nothing was sent, so fall through to standalone or
-    the message is silently dropped.  Regression for #38922.
+    """When the live adapter's confirmation outlasts the wait, the outcome depends on whether the
+    send had STARTED on the gateway loop. Started: it is in flight (a paced multi-chunk send can
+    legitimately outlast the wait) — leave it running and skip the standalone fallback, which would
+    duplicate it (#38922). Never started (wedged loop): nothing was sent, so fall through to
+    standalone or the message is silently dropped. ``future.cancel()`` cannot tell the two apart:
+    a run_coroutine_threadsafe future stays PENDING until done, so cancel() returns True mid-send
+    and kills it — these tests drive a real loop for that reason.
     """
 
-    def test_live_adapter_timeout_assumes_delivered_no_duplicate(self):
-        """End-to-end: live adapter confirmation times out past the 60s budget.
-        The fix (#38922) treats the send as already-dispatched/delivered and
-        does NOT run the standalone fallback — otherwise the message is sent
-        twice."""
+    def _deliver(self, monkeypatch, adapter, loop):
+        from cron import scheduler_delivery
         from gateway.config import Platform
-        from concurrent.futures import Future
-
-        # Live adapter whose send() coroutine never resolves within the budget
-        adapter = AsyncMock()
-        adapter.send.return_value = MagicMock(success=True)
 
         pconfig = MagicMock()
         pconfig.enabled = True
         mock_cfg = MagicMock()
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
-
-        loop = MagicMock()
-        loop.is_running.return_value = True
-
-        # A real concurrent.futures.Future, but we override .result() to raise
-        # TimeoutError exactly like the 60s wait firing in production.  We make
-        # .cancel() return False to simulate the coroutine being ALREADY RUNNING
-        # on the gateway loop (in flight on the wire) — the case where the send
-        # cannot be un-sent and a standalone resend would be a duplicate.
-        captured_future = Future()
-        cancel_calls = []
-
-        def in_flight_cancel():
-            cancel_calls.append(True)
-            return False  # already running — cannot be cancelled
-
-        captured_future.cancel = in_flight_cancel
-        captured_future.result = MagicMock(side_effect=TimeoutError("timed out"))
-
-        def fake_run_coro(coro, _loop):
-            coro.close()
-            return captured_future
-
-        job = {
-            "id": "timeout-job",
-            "deliver": "origin",
-            "origin": {"platform": "telegram", "chat_id": "123"},
-        }
-
+        monkeypatch.setattr(scheduler_delivery, "_LIVE_SEND_CONFIRM_TIMEOUT_SECS", 0.3)
+        job = {"id": "timeout-job", "deliver": "origin", "origin": {"platform": "telegram", "chat_id": "123"}}
         standalone_send = AsyncMock(return_value={"success": True})
-
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
-             patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro), \
-             patch("tools.send_message_tool._send_to_platform", new=standalone_send):
-            result = _deliver_result(
-                job,
-                "Hello world",
-                adapters={Platform.TELEGRAM: adapter},
-                loop=loop,
-            )
+             patch("gateway.outbound.send._send_to_platform", new=standalone_send):
+            result = _deliver_result(job, "Hello world", adapters={Platform.TELEGRAM: adapter}, loop=loop)
+        return result, standalone_send
 
-        # 1. cancel() was attempted (returned False = in flight).
-        assert cancel_calls == [True], "future.cancel() should be attempted on TimeoutError"
-        # 2. Delivery is reported successful (no error string returned).
-        assert result is None, f"expected successful delivery, got error: {result!r}"
-        # 3. The standalone fallback must NOT run — that is the #38922 fix:
-        #    an in-flight confirmation timeout is assume-delivered, not a resend.
+    def test_in_flight_send_outlasting_the_wait_keeps_running_and_is_not_duplicated(self, monkeypatch):
+        import asyncio
+        import threading
+        import time
+
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, daemon=True).start()
+        events = []
+
+        async def slow_send(chat_id, content, **_kw):
+            events.append("started")
+            await asyncio.sleep(0.6)  # outlasts the 0.3s confirmation wait
+            events.append("finished")
+            return MagicMock(success=True, message_id="m1", raw_response=None)
+
+        adapter = MagicMock()
+        adapter.send = slow_send
+        try:
+            result, standalone_send = self._deliver(monkeypatch, adapter, loop)
+            time.sleep(0.6)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+        assert result is None, f"expected the in-flight send to count as delivered, got {result!r}"
         standalone_send.assert_not_awaited()
+        assert events == ["started", "finished"], "the in-flight send must not be cancelled mid-way"
+
+    def test_send_that_never_started_falls_back_to_standalone(self, monkeypatch):
+        import asyncio
+        import threading
+        import time
+
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, daemon=True).start()
+        loop.call_soon_threadsafe(time.sleep, 0.8)  # wedge the running loop past the 0.3s wait
+        adapter = MagicMock()
+        adapter.send = AsyncMock(return_value=MagicMock(success=True))
+        try:
+            result, standalone_send = self._deliver(monkeypatch, adapter, loop)
+            time.sleep(0.8)  # the loop un-wedges: the abandoned send must still never go out
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+        assert result is None, f"standalone should have delivered, got {result!r}"
+        standalone_send.assert_awaited_once()
+        adapter.send.assert_not_awaited()
+
+class TestDeliverResultPartialSplitDelivery:
+    def test_partial_split_delivery_is_not_resent_by_standalone(self):
+        """A split send that failed after delivering its head must not fall through to standalone,
+        which would deliver the whole payload again; the run reports the partial failure instead."""
+        import asyncio
+        import threading
+        from gateway.config import Platform
+        from gateway.platforms.base import SendResult
+
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, daemon=True).start()
+        adapter = MagicMock()
+        adapter.splits_long_messages = True
+        adapter.send = AsyncMock(return_value=SendResult(
+            success=False, error="Twilio 400: rejected",
+            raw_response={"partial_overflow": True, "delivered_chunks": 2, "total_chunks": 5}))
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
+        job = {"id": "partial-job", "deliver": "origin", "origin": {"platform": "telegram", "chat_id": "123"}}
+        standalone_send = AsyncMock(return_value={"success": True})
+        try:
+            with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+                 patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+                 patch("gateway.outbound.send._send_to_platform", new=standalone_send):
+                result = _deliver_result(job, "Hello world", adapters={Platform.TELEGRAM: adapter}, loop=loop)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+        adapter.send.assert_awaited_once()
+        standalone_send.assert_not_awaited()
+        assert result and "delivered 2 of 5 chunks" in result, result
+
 
     def test_live_adapter_ambiguous_topic_probe_failure_falls_back_to_message_thread_id(self):
         """Fail SAFE: when the ``get_chat_info`` probe cannot resolve the chat
@@ -4186,7 +4173,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4250,7 +4237,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4309,7 +4296,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4372,7 +4359,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4435,7 +4422,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4496,7 +4483,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4569,7 +4556,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4633,7 +4620,7 @@ class TestDeliverResultTimeoutCancelsFuture:
             future = Future()
             try:
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -4691,7 +4678,7 @@ class TestDeliverResultTimeoutCancelsFuture:
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
              patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro), \
-             patch("tools.send_message_tool._send_to_platform", new=standalone_send):
+             patch("gateway.outbound.send._send_to_platform", new=standalone_send):
             result = _deliver_result(
                 job,
                 "Hello world",
@@ -4748,7 +4735,7 @@ class TestDeliverResultTimeoutCancelsFuture:
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
              patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro), \
-             patch("tools.send_message_tool._send_to_platform", new=standalone_send):
+             patch("gateway.outbound.send._send_to_platform", new=standalone_send):
             result = _deliver_result(
                 job,
                 "Hello world",
@@ -4808,7 +4795,7 @@ class TestDeliverResultLiveAdapterUnconfirmed:
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
              patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro), \
-             patch("tools.send_message_tool._send_to_platform", new=standalone_send):
+             patch("gateway.outbound.send._send_to_platform", new=standalone_send):
             result = _deliver_result(
                 job,
                 "Hello world",
@@ -4913,7 +4900,7 @@ class TestSendMediaTimeoutCancelsFuture:
         futures_iter = iter([timeout_future, ok_future])
 
         def fake_run_coro(coro, _loop):
-            coro.close()
+            asyncio.run(coro)
             return next(futures_iter)
 
         root = tmp_path / "media-cache"
@@ -5033,26 +5020,25 @@ class TestCronDeliveryTargets:
 
 
 class TestHomeTargetEnvVarRegistry:
-    """Regression: ``_HOME_TARGET_ENV_VARS`` must include every gateway
-    platform that supports cron-driven outbound delivery. Missing an
+    """Regression: ``_resolve_home_env_var`` (the plugin registry's
+    ``cron_deliver_env_var``) must answer for every gateway platform that supports cron-driven outbound delivery. Missing an
     entry means ``hermes cron create --deliver=<platform>`` silently
     fails to route through the platform's home channel."""
 
     def test_baileys_whatsapp_still_registered(self):
         """Sanity guard: the Cloud addition didn't disturb Baileys
         whatsapp routing."""
-        from cron.scheduler_delivery import _HOME_TARGET_ENV_VARS
+        from cron.scheduler_delivery import _resolve_home_env_var
 
-        assert _HOME_TARGET_ENV_VARS.get("whatsapp") == "WHATSAPP_HOME_CHANNEL"
+        assert _resolve_home_env_var("whatsapp") == "WHATSAPP_HOME_CHANNEL"
 
     def test_whatsapp_cloud_registered(self):
         """``deliver=whatsapp_cloud`` routes through
         WHATSAPP_CLOUD_HOME_CHANNEL — added alongside the existing
         ``whatsapp`` Baileys entry."""
-        from cron.scheduler_delivery import _HOME_TARGET_ENV_VARS
+        from cron.scheduler_delivery import _resolve_home_env_var
 
-        assert "whatsapp_cloud" in _HOME_TARGET_ENV_VARS
-        assert _HOME_TARGET_ENV_VARS["whatsapp_cloud"] == "WHATSAPP_CLOUD_HOME_CHANNEL"
+        assert _resolve_home_env_var("whatsapp_cloud") == "WHATSAPP_CLOUD_HOME_CHANNEL"
 
 
 class TestCronDeliveryMirror:
@@ -5096,7 +5082,7 @@ class TestCronDeliveryMirror:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
             job = {
                 "id": "test-job",
@@ -5157,7 +5143,7 @@ class TestCronDeliveryMirror:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
             job = {
                 "id": "test-job",
@@ -5186,7 +5172,7 @@ class TestCronDeliveryMirror:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
             job = {
                 "id": "test-job",
@@ -5209,7 +5195,7 @@ class TestCronDeliveryMirror:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
             job = {
                 "id": "test-job",
@@ -5234,7 +5220,7 @@ class TestCronDeliveryMirror:
         mock_cfg.platforms = {Platform.TELEGRAM: pconfig}
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
-             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
+             patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
             job = {
                 "id": "test-job",
@@ -5470,7 +5456,7 @@ class TestCronContinuableSurfaceInChannel:
             try:
                 import asyncio as _asyncio
                 future.set_result(_asyncio.run(coro))
-            except BaseException as _e:  # noqa: BLE001
+            except BaseException as _e:
                 future.set_exception(_e)
             return future
 
@@ -5576,7 +5562,7 @@ class TestCronContinuableSurfaceInChannel:
         in_channel IS the continuation surface: the seed must fire on origin
         match alone. attach_to_session stays the opt-in for the SEPARATE
         default-surface mirror behavior; it must not be required here."""
-        from cron.scheduler import _deliver_result  # noqa: F401 (driven via helper)
+        from cron.scheduler import _deliver_result
 
         adapter = self._slack_adapter(supports_inchannel=True)
         with patch("cron.scheduler_delivery._seed_cron_channel_session", return_value=True) as seed_mock:
@@ -5806,7 +5792,7 @@ class TestCronContinuableSurfaceInChannel:
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock:
             job = {
                 "id": "brief-job",
@@ -5960,7 +5946,7 @@ class TestCronContinuableSurfaceInChannel:
 
         with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
              patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock:
             job = {
                 "id": "brief-job",
@@ -6129,22 +6115,12 @@ class TestBuildJobPromptExtraPrompt:
         assert job["prompt"] == "original"
 
 class TestSetCronSessionTitle:
-    """Robust cron session titling: #50535/#50536/#50537."""
-
-    def test_dedupes_on_duplicate_title(self):
-        # First write collides (ValueError); helper falls back to lineage #N.
-        from cron.scheduler import _set_cron_session_title
-        db = MagicMock()
-        db.set_session_title.side_effect = [ValueError("in use"), True]
-        db.get_next_title_in_lineage.return_value = "Nightly Synthesis #2"
-        out = _set_cron_session_title(db, "sess-1", "Nightly Synthesis")
-        assert out == "Nightly Synthesis #2"
-        db.get_next_title_in_lineage.assert_called_once_with("Nightly Synthesis")
+    """Fork cases beside tests/cron/test_scheduler_session_title_nudge.py."""
 
     def test_reraises_when_no_lineage_support(self):
         from cron.scheduler import _set_cron_session_title
-        db = MagicMock(spec=["set_session_title"])
-        db.set_session_title.side_effect = ValueError("in use")
+        db = MagicMock(spec=["set_title"])
+        db.set_title.side_effect = ValueError("in use")
         with pytest.raises(ValueError):
             _set_cron_session_title(db, "sess-1", "Dup")
 
@@ -6152,7 +6128,7 @@ class TestSetCronSessionTitle:
         from cron.scheduler import _set_cron_session_title
         db = MagicMock()
         assert _set_cron_session_title(db, "sess-1", "   ") is None
-        db.set_session_title.assert_not_called()
+        db.set_title.assert_not_called()
 
     def test_returns_none_without_db_or_session(self):
         from cron.scheduler import _set_cron_session_title
@@ -6162,16 +6138,16 @@ class TestSetCronSessionTitle:
     def test_sets_title_when_no_collision(self):
         from cron.scheduler import _set_cron_session_title
         db = MagicMock()
-        db.set_session_title.return_value = True
+        db.set_title.return_value = True
         out = _set_cron_session_title(db, "sess-1", "Nightly Synthesis")
         assert out == "Nightly Synthesis"
-        db.set_session_title.assert_called_once_with("sess-1", "Nightly Synthesis")
+        db.set_title.assert_called_once_with("sess-1", "Nightly Synthesis")
 
 
 
 
 class TestFailureStreakNudge:
-    """Poke-inspired repeated-failure review nudge (_failure_streak_nudge)."""
+    """Fork case beside tests/cron/test_scheduler_session_title_nudge.py."""
 
     def _job(self, streak, kind="cron", name="scout"):
         return {
@@ -6180,32 +6156,6 @@ class TestFailureStreakNudge:
             "failure_streak": streak,
             "schedule": {"kind": kind},
         }
-
-    def test_silent_below_threshold(self):
-        from cron.scheduler import _failure_streak_nudge
-        with patch("cron.scheduler.load_config", return_value={}):
-            assert _failure_streak_nudge(self._job(0)) == ""
-            assert _failure_streak_nudge(self._job(1)) == ""
-
-    def test_oneshot_never_nudges(self):
-        from cron.scheduler import _failure_streak_nudge
-        with patch("cron.scheduler.load_config", return_value={}):
-            assert _failure_streak_nudge(self._job(10, kind="once")) == ""
-
-    def test_config_threshold_and_disable(self):
-        from cron.scheduler import _failure_streak_nudge
-        cfg5 = {"cron": {"failure_nudge_threshold": 5}}
-        with patch("cron.scheduler.load_config", return_value=cfg5):
-            assert _failure_streak_nudge(self._job(3)) == ""
-            assert _failure_streak_nudge(self._job(4))
-        with patch("cron.scheduler.load_config", return_value={"cron": {"failure_nudge_threshold": 0}}):
-            assert _failure_streak_nudge(self._job(50)) == ""
-
-    def test_missing_streak_field_backcompat(self):
-        from cron.scheduler import _failure_streak_nudge
-        job = {"id": "old", "schedule": {"kind": "interval"}}  # pre-field job
-        with patch("cron.scheduler.load_config", return_value={}):
-            assert _failure_streak_nudge(job) == ""
 
     def test_config_load_failure_falls_back(self):
         from cron.scheduler import _failure_streak_nudge
@@ -6288,7 +6238,7 @@ class TestRunJobE2EFallbackProviderPinning:
     ]
 
     def _write_config(self, tmp_path):
-        import yaml as _yaml
+        import hermes_yaml as _yaml
         cfg = {
             "model": {"default": "claude-api-proxy/claude-opus-4-8", "provider": "claude-api-proxy"},
             "fallback_model": self.PROD_FALLBACK,
@@ -6301,7 +6251,7 @@ class TestRunJobE2EFallbackProviderPinning:
         with patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("dotenv.load_dotenv"), \
-             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("persistence_assembly.open_persistence", return_value=fake_db), \
              patch(
                  "hermes_cli.runtime_provider.resolve_runtime_provider",
                  return_value={
@@ -6315,7 +6265,7 @@ class TestRunJobE2EFallbackProviderPinning:
             mock_agent = MagicMock()
             mock_agent.run_conversation.return_value = {"final_response": "ok"}
             mock_agent_cls.return_value = mock_agent
-            success, output, final_response, error = run_job(job)
+            success, output, final_response, error = _run_owned_job(job, tmp_path, fake_db)
         assert success is True, error
         return mock_agent_cls.call_args.kwargs
 

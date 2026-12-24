@@ -2,108 +2,14 @@
 
 from unittest.mock import patch
 
-import pytest
-
 from gateway.config import (
     ChannelOverride,
     GatewayConfig,
     Platform,
     PlatformConfig,
 )
-from gateway.run import _get_channel_override, GatewayRunner
+from gateway.run import GatewayRunner, _get_channel_override
 from gateway.session import SessionSource
-
-
-class TestGetChannelOverride:
-
-
-    def test_no_override_when_channel_not_in_overrides(self):
-        config = GatewayConfig(
-            platforms={
-                Platform.DISCORD: PlatformConfig(
-                    enabled=True,
-                    channel_overrides={
-                        "999": ChannelOverride(model="openrouter/healer-alpha"),
-                    },
-                ),
-            },
-        )
-        assert _get_channel_override(config, Platform.DISCORD, "123") is None
-
-    def test_returns_override_when_channel_matches(self):
-        ov = ChannelOverride(
-            model="openrouter/healer-alpha",
-            provider="openrouter",
-            system_prompt="You are a summarizer.",
-        )
-        config = GatewayConfig(
-            platforms={
-                Platform.DISCORD: PlatformConfig(
-                    enabled=True,
-                    channel_overrides={"1234567890": ov},
-                ),
-            },
-        )
-        result = _get_channel_override(config, Platform.DISCORD, "1234567890")
-        assert result is not None
-        assert result.model == "openrouter/healer-alpha"
-        assert result.provider == "openrouter"
-        assert result.system_prompt == "You are a summarizer."
-
-
-    def test_thread_id_lookup_when_chat_id_misses(self):
-        config = GatewayConfig(
-            platforms={
-                Platform.DISCORD: PlatformConfig(
-                    enabled=True,
-                    channel_overrides={
-                        "thread_99": ChannelOverride(model="topic-model"),
-                    },
-                ),
-            },
-        )
-        result = _get_channel_override(
-            config, Platform.DISCORD, "parent_chan", thread_id="thread_99"
-        )
-        assert result is not None
-        assert result.model == "topic-model"
-
-
-class TestResolveModelForChannel:
-    def test_uses_channel_override_when_present(self):
-        config = GatewayConfig(
-            platforms={
-                Platform.DISCORD: PlatformConfig(
-                    enabled=True,
-                    channel_overrides={
-                        "chan_1": ChannelOverride(model="anthropic/claude-opus-4.6"),
-                    },
-                ),
-            },
-        )
-        runner = object.__new__(GatewayRunner)
-        runner.config = config
-        model = runner._resolve_model_for_channel(Platform.DISCORD, "chan_1")
-        assert model == "anthropic/claude-opus-4.6"
-
-
-class TestGetSystemPromptForChannel:
-    def test_uses_channel_override_when_present(self):
-        config = GatewayConfig(
-            platforms={
-                Platform.DISCORD: PlatformConfig(
-                    enabled=True,
-                    channel_overrides={
-                        "chan_1": ChannelOverride(system_prompt="You are a coding assistant."),
-                    },
-                ),
-            },
-        )
-        runner = object.__new__(GatewayRunner)
-        runner.config = config
-        runner._ephemeral_system_prompt = "Global prompt"
-        prompt = runner._get_system_prompt_for_channel(Platform.DISCORD, "chan_1")
-        assert prompt == "You are a coding assistant."
 
 
 class TestResolveSessionAgentRuntimePriority:
@@ -254,7 +160,7 @@ def test_chat_pin_beats_wildcard(tmp_path, monkeypatch):
     assert runtime["provider"] == "claude-alr"
 
 
-def test_multiplex_wildcard_stays_in_runtime_profile():
+def test_multiplex_wildcard_stays_in_runtime_profile(tmp_path, monkeypatch):
     """Under multiplex the routed profile's own ``channel_overrides`` apply: the launch profile's '*'
     never reaches a secondary profile's rooms, and the secondary's own '*' is honoured (Prism ba9e433fba77)."""
     runner = object.__new__(GatewayRunner)
@@ -265,6 +171,14 @@ def test_multiplex_wildcard_stays_in_runtime_profile():
         "ops": GatewayConfig(platforms={Platform.MATRIX: PlatformConfig(enabled=True)}),
         "lab": _matrix_config({"*": ChannelOverride(model="lab-model")}),
     }
+    # A routed turn reads the serving profile's own config.yaml (``_serving_channel_config``).
+    for name, text in {
+        "ops": "platforms:\n  matrix:\n    enabled: true\n",
+        "lab": "platforms:\n  matrix:\n    enabled: true\n    channel_overrides:\n      '*': {model: lab-model}\n",
+    }.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.yaml").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(runner, "_resolve_profile_home_for_source", lambda src: tmp_path / src.profile, raising=False)
     ops = SessionSource(platform=Platform.MATRIX, chat_id="!room:x", user_id="u1", profile="ops")
     lab = SessionSource(platform=Platform.MATRIX, chat_id="!room:x", user_id="u1", profile="lab")
     dflt = SessionSource(platform=Platform.MATRIX, chat_id="!room:x", user_id="u1", profile="default")

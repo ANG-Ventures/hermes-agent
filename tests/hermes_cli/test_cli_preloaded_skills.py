@@ -91,3 +91,42 @@ def test_main_raises_for_unknown_preloaded_skill(monkeypatch):
     # finalized (agent init), preserving the fail-loud contract.
     with pytest.raises(ValueError, match=r"Unknown skill\(s\): missing-skill"):
         _real_finalize(created["cli"])
+
+
+@pytest.mark.parametrize("task", ["t_00000000", None])
+def test_kanban_worker_builds_the_in_process_agent(monkeypatch, task):
+    """Operator ruling 2026-12-22: a dispatcher-spawned worker keeps its own process, store and agent;
+    every other classic CLI is a viewer of the shared gateway."""
+    import cli as cli_mod
+    import run_agent
+    from hermes_cli import worker_session_store
+    from hermes_cli import gateway_agent, gateway_session_store, gateway_tools, mcp_startup
+
+    built = []
+
+    def fake(kind):
+        def build(**kwargs):
+            built.append((kind, kwargs))
+            raise RuntimeError("stop after construction")
+        return build
+
+    local_store = object()
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    if task:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", task)
+    monkeypatch.setattr(run_agent, "AIAgent", fake("in_process"))
+    monkeypatch.setattr(gateway_agent, "GatewayAgent", fake("gateway"))
+    monkeypatch.setattr(gateway_tools, "bind", lambda _agent: None)
+    monkeypatch.setattr(worker_session_store, "WorkerSessionStore", lambda *_a, **_k: local_store)
+    monkeypatch.setattr(mcp_startup, "ensure_mcp_discovery_before_agent_build", lambda **_k: None)
+    monkeypatch.setattr(cli_mod.HermesCLI, "_ensure_runtime_credentials", lambda self: True)
+    monkeypatch.setattr(cli_mod.HermesCLI, "_ensure_gateway_session", lambda self: None)
+
+    cli_obj = cli_mod.HermesCLI(model="m", toolsets=["terminal"])
+    assert (cli_obj._session_db is local_store) is bool(task)
+    assert isinstance(cli_obj._session_db, gateway_session_store.GatewaySessionStore) is not bool(task)
+    assert cli_obj._init_agent() is False  # the fake constructor stops here
+
+    [(kind, kwargs)] = built
+    assert kind == ("in_process" if task else "gateway")
+    assert ("model_confirm_callback" in kwargs) is not bool(task)  # AIAgent has no such parameter

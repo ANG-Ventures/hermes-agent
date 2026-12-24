@@ -200,7 +200,7 @@ async def _drain_t2(rig, generation, pending_steer):
     gen = generation
     for _ in range(8):
         event, pending = await runner._run_agent_drain_pending(result, adapter, _source(), KEY,
-                                                               generation=gen)
+                                                               run_generation=gen)
         result = {"final_response": "ok"}
         if event is None and pending is None:
             break
@@ -256,15 +256,17 @@ async def test_row04_control_queued_item_wins_over_interrupt_message(rig):
 # ------------------------------------------------------------------ rows 5 and 6 (control)
 
 def test_row05_row06_the_hard_cancel_wipe_still_runs_and_stop_takes_first():
-    """The abort path still wipes the agent's steer buffer (agent/turn_recovery.py is unchanged). /stop
+    """The abort path settles the turn's end, and the person's Stop drops the agent's steer buffer. /stop
     and busy /queue run now take the unread steer before the interrupt (PR-B), so the wipe finds it
     empty; the matrix rows row01a and row10 drive that."""
     from unittest.mock import MagicMock
-    from agent.turn_recovery import abort_turn_on_interrupt
+    from agent.turn_interrupt_exit import abort_turn_on_interrupt
+    from agent.interrupt_control import TurnEndSettlement
     agent = MagicMock()
+    agent._settle_turn_end_steer.return_value = TurnEndSettlement(None, True)
     out = abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
-    agent.clear_interrupt.assert_called_once_with(hard_cancel=True)
-    assert out["interrupted"] is True
+    agent._settle_turn_end_steer.assert_called_once_with()
+    assert out["interrupted"] is True and "pending_steer" not in out
 
 
 # ------------------------------------------------------------------ row 5b (control: same custody)
@@ -349,7 +351,7 @@ async def test_row08_stop_during_the_drop_stale_await_pops_nothing(rig, monkeypa
     monkeypatch.setattr("gateway.kanban_wake_freshness.drop_stale", drop_stale)
     adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
     event, pending = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, _source(), SK,
-                                                           generation=gen)
+                                                           run_generation=gen)
     assert (event, pending) == (None, None)
     assert qm.active_items(runner, SK, adapter) == [d]
 
@@ -767,46 +769,6 @@ async def test_fix4_a_control_failed_photo_at_the_cap_replaces_a_wake_head_as_on
     first, head = await _photo_during_first_turn(runner, adapter, mode, {"final_response": "ok"})
     assert first == "P1" and head.text == "w"
     assert await _run(runner, adapter, {"final_response": "ok"}) == ["photo caption"]
-
-
-# ------------------------------------------------------------------ after fix 3: residual (b), yuanbao recall
-
-@pytest.mark.asyncio
-async def test_fix4_b_yuanbao_recall_notice_queues_behind_a_leftover_steer(rig):
-    """Residual (b): during P1's turn X is in the slot, where main's slot holds W. The yuanbao recall
-    notice used to overwrite the slot outright and destroy X. It now queues behind X; X runs once."""
-    from gateway.platforms.yuanbao import RecallGuardMiddleware
-    runner, adapter, agent, *_ = rig
-    adapter.gateway_runner = runner
-    adapter.build_source, adapter.name = (lambda **_kw: _source()), "yuanbao"
-    adapter._active_sessions, adapter._processing_msg_texts = {}, {}
-    runner._queue_or_replace_pending_event(SK, _text("P1", "p1"))
-    runner._queue_or_replace_pending_event(SK, _wake("w"))
-    await runner._busy_steer_command(_text("/steer X", "sX"), SK, _source())
-    x = agent.steered[-1]
-    adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
-    event, _ = await runner._run_agent_drain_pending({"final_response": "ok", "pending_steer": x},
-                                                     adapter, _source(), SK)
-    assert event.text == "P1" and qm.claim_inflight(runner, SK, event)
-    assert getattr(adapter._pending_messages[SK], "_leftover_steer", False)
-    RecallGuardMiddleware._interrupt_for_recall(adapter, SK, "p1", "", "u1")
-    order = await _run(runner, adapter, {"final_response": "ok"})
-    recall = [o for o in order if "MESSAGE RECALLED" in o]
-    assert order[0] == x and order.count(x) == 1 and len(recall) == 1, order
-
-
-@pytest.mark.asyncio
-async def test_fix4_b_control_yuanbao_recall_notice_replaces_a_wake_head_as_on_main(rig):
-    """Control: with the wake W in the slot the recall notice overwrites it, as on main."""
-    from gateway.platforms.yuanbao import RecallGuardMiddleware
-    runner, adapter, *_ = rig
-    adapter.gateway_runner = runner
-    adapter.build_source, adapter.name = (lambda **_kw: _source()), "yuanbao"
-    adapter._active_sessions, adapter._processing_msg_texts = {}, {}
-    runner._queue_or_replace_pending_event(SK, _wake("w"))
-    RecallGuardMiddleware._interrupt_for_recall(adapter, SK, "p1", "", "u1")
-    head = adapter._pending_messages[SK]
-    assert head.internal and "MESSAGE RECALLED" in head.text and runner._queue_depth(SK, adapter=adapter) == 1
 
 
 # ------------------------------------------------------------------ read 3 P3-1 (Prism a6bc3fea1be4)

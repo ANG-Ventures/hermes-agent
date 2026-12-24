@@ -1,0 +1,150 @@
+{
+ "lane": "24",
+ "card": "t_93cc5f44",
+ "resolved": [
+  "tests/ci/test_classify_changes.py",
+  "scripts/run_tests_parallel.py",
+  "scripts/ci/classify_changes.py",
+  ".github/actions/setup-pm/action.yml",
+  ".github/actions/detect-changes/action.yml",
+  ".github/scripts/run-workspace-checks.mjs",
+  "scripts/ci/required_results.py",
+  "scripts/release.py",
+  "tests/scripts/test_run_tests_shell.py",
+  ".github/actions/setup-pm/README.md",
+  "scripts/check-windows-footguns.py",
+  "scripts/check_bash_shebangs.py",
+  "scripts/check_no_tmp_literals.py",
+  "scripts/run_tests.sh",
+  "tests-js/setup-pm-cache.test.mjs",
+  "tests/ci/test_required_results.py",
+  "tests/ci/workflow_steps.py",
+  "tests/scripts/install/test_install_ps1_native_calls.py",
+  "tests/scripts/test_footgun_subprocess_encoding.py",
+  "tests/scripts/test_fresh_source_install.py"
+ ],
+ "deleted": [],
+ "extra_edits": [],
+ "followups": [
+  {
+   "file": ".github/workflows/tests.yml",
+   "where": "step 'Upload local matrix for placement', path list",
+   "change": "lane 47: add scripts/run_tests/slots.py, scripts/run_tests/split.py and scripts/worker_slots.py (run_tests_parallel.py imports them now). On lane 47's wip (31049f2ad5b) only scripts/worker_slots.py is still missing. Test: tests/test_ci_overflow_workflow_contract.py::test_placement_runs_no_checkout_and_its_artifact_carries_everything_it_runs. Applied in the test tree: green."
+  },
+  {
+   "file": ".github/workflows/windows-venv-e2e.yml",
+   "where": "the run_tests.sh line naming tests/tools/test_process_registry_windows_live.py",
+   "change": "change the path to tests/terminal_backends/test_process_registry_windows_live.py (moved by ea4f6723681). Test: tests/ci/test_classify_changes.py::test_windows_venv_e2e_runs_only_test_files_that_exist; it is the only red left in that file with lane 46 and 47 wip workflows. Not applied."
+  },
+  {
+   "file": "tests/ci/test_update_ci_routing.py",
+   "where": "test_pr_deflake_requires_a_known_file_list",
+   "change": "lane 46: the fork's detect step calls the compare API only for a full base/head SHA pair, so the test must supply one. Replace the ctx line with: pr = {\"base\": {\"sha\": \"a\" * 40}, \"head\": {\"sha\": \"b\" * 40}}; ctx = {\"github\": {\"event_name\": \"pull_request\", \"repository\": \"owner/repo\", \"event\": {\"pull_request\": pr}}}. Applied on lane 46's wip file: the [1-error] case goes green, the other three stay green."
+  },
+  {
+   "file": ".github/workflows/ci.yaml",
+   "where": "job e2e-desktop-core",
+   "change": "lane 47: gate it on desktop_core_deflake too, as upstream does, and hand it deflake_specs. Tests: tests/ci/test_classify_changes.py (green with lane 47's wip) and tests/ci/test_update_ci_routing.py::test_pr_desktop_core_deflake_runs_only_for_pr_touched_core_specs_and_never_on_push_or_release (still red with it). Not applied."
+  },
+  {
+   "file": "tests/ci/test_trusted_gate_ref.py",
+   "where": "_world, the seed copies",
+   "change": "after the existing copies add: for dep in (\"scripts/ci/desktop_core_deflake.py\", \"hermes_agent/__init__.py\", \"hermes_agent/compat\"): (seed / dep).parent.mkdir(parents=True, exist_ok=True); then shutil.copytree(ROOT / dep, seed / dep, ignore=shutil.ignore_patterns(\"__pycache__\")) if it is a directory, else shutil.copy(ROOT / dep, seed / dep). classify_changes.py imports these now. Applied: 10 passed."
+  },
+  {
+   "file": "tests/scripts/test_release_canary_git.py",
+   "where": "test_oversized_canary_changelog_publishes_the_frame_instead_of_failing and test_canary_changelog_within_budget_is_published_whole",
+   "change": "delete both fork tests: their subject, CANARY_BODY_BUDGET (f4c7309a8ad), is replaced by upstream's _canary_notes (#154321), which upstream's own tests in this file cover. They are the 2 reds in 19."
+  },
+  {
+   "file": "bots/desktop/sandbox_host.py",
+   "where": "capture_output=True, text=True, timeout=15, check=False, stdin=subprocess.DEVNULL)",
+   "change": "lane 17: after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "agent/command_token_source.py",
+   "where": "command, stdin=subprocess.DEVNULL, shell=True, capture_output=True, text=True, errors=\"replace\", timeout=_MINT_TIMEOUT_SECONDS,",
+   "change": "lane 13: after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "agent/verify/runner.py",
+   "where": "cwd=root, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,",
+   "change": "lane 16: after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "plugins/platforms/photon/adapter.py",
+   "where": "[binary, \"--version\"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors=\"replace\",",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "plugins/platforms/discord/adapter.py",
+   "where": "text=True,",
+   "change": "lane 40: after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/pre_push.py",
+   "where": "git_args, cwd=repo, env=snap_env, capture_output=True, text=True,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/check_packaged_imports.py",
+   "where": "cwd=root, capture_output=True, text=True, check=True, timeout=60,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/check_tool_discovery.py",
+   "where": "cwd=tools_dir, capture_output=True, text=True, check=True, timeout=60,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/gen_serve_handler_ledger.py",
+   "where": "env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/check_detached_spawns.py",
+   "where": "capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, timeout=60).stdout",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/run_tests_launch.py",
+   "where": "cwd=repo_root, capture_output=True, text=True, check=True, timeout=60,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/bundles/hpkg_packages.py",
+   "where": "capture_output=True, text=True, check=False, timeout=180,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/ci/setup_toolchain.py",
+   "where": "text=True, check=True, timeout=30).stdout.rstrip(\"\\n\")",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/ci/skills_index_watchdog_issue.py",
+   "where": "check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=GH_TIMEOUT_SECONDS,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/ci/pr_diff_report.py",
+   "where": "stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/ci/lint_baseline.py",
+   "where": "text=True,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/move/generate_shims.py",
+   "where": "capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, timeout=120).stdout ; cwd=ROOT, capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL,",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in both calls. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  },
+  {
+   "file": "scripts/move/renames.py",
+   "where": "text=True, timeout=120).stdout",
+   "change": "after text=True insert encoding=\"utf-8\" (and errors=\"replace\" where the call has none) in this call. The fork's multi-line footgun rule reports it. Applied in the test tree: the lint is clean and tests/scripts/test_code_health_cli.py passes 51."
+  }
+ ]
+}

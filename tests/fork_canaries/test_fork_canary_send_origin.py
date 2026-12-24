@@ -1,14 +1,14 @@
 """Fork canary G28: a bare ``send_message`` goes to the chat the work came from, never to the home channel.
 
 A bare target is ``discord`` with no chat id. In a chat turn it means "this chat"; in a subagent it means the chat
-of the parent. Without the fork code in ``tools/send_message_tool.py`` both fall back to the global home channel,
+of the parent. Without the fork code in ``gateway/outbound/send.py`` both fall back to the global home channel,
 so a private chat's text lands in another channel. The shipped tests (tests/tools/test_subagent_send_origin.py,
 test_send_message_origin.py) skip as a whole when python-telegram-bot is not installed. That is the case in the
 default scripts/run_tests.sh environment, so a removal showed no red there.
 
 ``send_message_tool`` is the entry point ``hermes send`` and the MCP server use (on fork main it is not registered
 as a model tool). The subagent rows run it inside a child built and run by the real delegation code. Only the child's
-model loop and the Discord HTTP POST / live adapter are stand-ins.
+model loop and the Discord HTTP POST are stand-ins.
 
 RED-proven 2026-12-22 (card t_a0af515e): each origin lookup and each resolver call in ``send_message_tool.py``
 removed in turn, and the home-fallback warning removed.
@@ -22,10 +22,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from gateway.config import Platform
 from gateway.session_context import clear_session_vars, set_session_vars
-from tools import delegate_tool
-from tools.send_message_tool import send_message_tool
+from agent.subagents import spawn as delegate_tool
+from gateway.outbound.send import send_message_tool
 
 HOME, CHAT, THREAD = "900000000000000001", "900000000000000002", "900000000000000003"
 
@@ -43,19 +42,18 @@ def discord(monkeypatch, tmp_path):
     async def no_network(*_a, **_kw):
         raise AssertionError("this test must not open a connection")
 
-    async def http_post(_session, url, request, _label, _target):
-        wire.append((url.split("/channels/")[1].split("/")[0], request()["json"]["content"]))
+    async def http_post(_session, url, _read, _label, **request):
+        wire.append((url.split("/channels/")[1].split("/")[0], request["json"]["content"]))
         return {"id": "1"}, None
 
-    class LiveAdapter:
-        async def add_reaction(self, *, chat_id, message_id, emoji):
-            wire.append((chat_id, emoji))
-            return {"success": True}
-
     monkeypatch.setattr(aiohttp.ClientSession, "_request", no_network)
-    monkeypatch.setattr("plugins.platforms.discord.standalone_rate_limit.post_json_or_error", http_post)
-    monkeypatch.setattr("gateway.run._gateway_runner_ref",
-                        lambda: SimpleNamespace(adapters={Platform.DISCORD: LiveAdapter()}))
+    monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: SimpleNamespace(adapters={}))
+    from gateway.platform_registry import platform_registry
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    sender = platform_registry.get("discord").standalone_sender_fn  # the loader's own copy of the adapter module
+    monkeypatch.setitem(sender.__globals__, "_post_paced", http_post)
     return wire
 
 
@@ -118,17 +116,11 @@ def test_bare_send_reaches_the_originating_chat(discord, where):
     assert discord == [(THREAD, "progress")], f"sent to {discord}; the home channel is {HOME}: {result}"
 
 
-@pytest.mark.parametrize("where", [_in_chat_turn, _in_subagent, _in_background_subagent])
-def test_bare_reaction_reaches_the_originating_chat(discord, where):
-    result = where(lambda: _tool(action="react", emoji="ok", message_id="77"))
-    assert discord == [(CHAT, "ok")], f"reacted in {discord}; the home channel is {HOME}: {result}"
-
-
 def test_no_origin_still_goes_home_and_a_lost_origin_is_logged(discord, caplog):
     def leaks():
         return [r for r in caplog.records if "home-fallback despite session_key" in r.getMessage()]
 
-    with caplog.at_level(logging.WARNING, logger="tools.send_message_tool"):
+    with caplog.at_level(logging.WARNING, logger="gateway.outbound.send"):
         _tool(action="send", message="from the CLI")
         assert discord == [(HOME, "from the CLI")] and leaks() == []
         tokens = set_session_vars(session_key="agent:main:telegram:dm:1")

@@ -64,8 +64,7 @@ def run(arm, home):
         for target, value in [("SKILLS_DIR", root), ("HERMES_HOME", home)]:
             stack.enter_context(patch.object(smt, target, value))
         stack.enter_context(patch("agent.skill_utils.get_all_skills_dirs", return_value=[root]))
-        for symbol, rv in [("_apply_skill_write_gate", None), ("_find_skill_in_other_profiles", []),
-                           ("_maybe_debounced_sync_push", None)]:
+        for symbol, rv in [("_apply_skill_write_gate", None), ("_find_skill_in_other_profiles", [])]:
             stack.enter_context(patch.object(smt, symbol, return_value=rv))
         if arm == "main":
             spy = stack.enter_context(patch.object(smt, "_find_skill", side_effect=types.FunctionType(

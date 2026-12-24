@@ -432,6 +432,7 @@ def test_runtime_ratchet_scope_matrix(tmp_path, case, change, reason):
         assert reason in out, out
 
 
+@pytest.mark.slow_test(150, reason="parses the whole tree; ran past 60 s with 12 workers on ci-box")
 def test_real_tree_within_committed_exceptions():
     """The shipped runtime has no raw board access beyond the reviewed exceptions."""
     rc, out = _run(lint.ROOT)

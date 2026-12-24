@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-import tools.environments.local as local_env
+import terminal_backends.local as local_env
 import tools.terminal_tool as tt
 
 

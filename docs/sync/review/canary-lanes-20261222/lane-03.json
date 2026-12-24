@@ -305,18 +305,6 @@
         "existing": false
       },
       {
-        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
-        "existing": false
-      },
-      {
-        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
-        "existing": false
-      },
-      {
-        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]",
-        "existing": false
-      },
-      {
         "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged",
         "existing": false
       },
@@ -331,8 +319,7 @@
         "removed": "the send-origin lookup",
         "red": true,
         "red_by": [
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]"
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]"
         ],
         "failure": "AssertionError: sent to []; the home channel is 900000000000000001: {'error': \"No target chat specified and the current channel could not be resolved for discord. To reply to the channel you're in, just return your message as the reply (don"
       },
@@ -341,8 +328,7 @@
         "removed": "the send-origin lookup",
         "red": true,
         "red_by": [
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]"
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]"
         ],
         "failure": "AssertionError: sent to [('900000000000000001', 'progress')]; the home channel is 900000000000000001: {'success': True, 'platform': 'discord', 'chat_id': '900000000000000001', 'message_id': '1', 'note': 'Sent to discord home channel (chat_i"
       },
@@ -357,17 +343,6 @@
           "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged"
         ],
         "failure": "AssertionError: sent to [('900000000000000001', 'progress')]; the home channel is 900000000000000001: {'success': True, 'platform': 'discord', 'chat_id': '900000000000000001', 'message_id': '1', 'note': 'Sent to discord home channel (chat_i"
-      },
-      {
-        "consumer": "tools/send_message_tool.py::_handle_react",
-        "removed": "the _resolve_send_target call",
-        "red": true,
-        "red_by": [
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
-          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]"
-        ],
-        "failure": "AssertionError: reacted in [('900000000000000001', 'ok')]; the home channel is 900000000000000001: {'success': True}"
       },
       {
         "consumer": "tools/send_message_tool.py::_resolve_send_target",
@@ -388,7 +363,9 @@
         "failure": "AssertionError: assert '' == 'discord'"
       }
     ],
-    "not_covered": [],
+    "not_covered": [
+      "a bare reaction: upstream c4635985a0e removed the send_message react action, which no caller reached"
+    ],
     "note": "tests/tools/test_subagent_send_origin.py and test_send_message_origin.py cover the first consumers but skip as whole files without python-telegram-bot (default scripts/run_tests.sh environment)."
   },
   {

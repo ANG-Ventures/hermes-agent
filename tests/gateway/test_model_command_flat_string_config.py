@@ -1,15 +1,5 @@
-"""Regression tests for gateway /model --global persistence when config.yaml
-has a flat-string ``model:`` value instead of a nested dict.
-
-Before fix: ``cfg.setdefault("model", {})`` returned the existing string and
-the next assignment raised ``TypeError: 'str' object does not support item
-assignment``, so every ``/model X --global`` from Telegram/Discord crashed
-silently and the user-visible result was "switch failed" with no persist.
-
-After fix: the persist block coerces a scalar ``model:`` into a nested dict
-before mutation, so ``--global`` succeeds and the config is rewritten in
-the proper ``model: {default: ..., provider: ...}`` form.
-"""
+"""Gateway ``/model X --global`` persistence when config.yaml has no ``model:`` key (the flat-string
+shape is covered by test_model_picker_persist.py)."""
 
 import hermes_yaml as yaml
 import pytest
@@ -70,7 +60,7 @@ def _setup_isolated_home(tmp_path, monkeypatch, model_yaml_value):
     )
 
     monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
-    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
     monkeypatch.setattr(
         "hermes_cli.model_switch.switch_model",
         lambda **kw: _fake_switch_result(),
@@ -82,38 +72,7 @@ def _setup_isolated_home(tmp_path, monkeypatch, model_yaml_value):
 
 
 @pytest.mark.asyncio
-async def test_model_global_persists_when_config_has_flat_string_model(tmp_path, monkeypatch):
-    """Regression: ``model: deepseek-v4-flash`` (flat string) used to crash
-    the gateway ``/model X --global`` persist branch with TypeError. After
-    the fix, the flat string is coerced to ``{"default": ...}`` and the new
-    model+provider are persisted on top.
-    """
-    cfg_path = _setup_isolated_home(tmp_path, monkeypatch, "deepseek-v4-flash")
-
-    result = await _make_runner()._handle_model_command(
-        _make_event("/model gpt-5.5 --global")
-    )
-
-    # Sanity: the handler returned a success-looking message (not a crash log).
-    assert result is not None
-    assert "gpt-5.5" in result
-
-    # The persist block must have rewritten config.yaml as a nested dict.
-    written = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    assert isinstance(written["model"], dict), (
-        "model: should be coerced to a dict, got %r" % (written["model"],)
-    )
-    assert written["model"]["default"] == "gpt-5.5"
-    assert written["model"]["provider"] == "openrouter"
-    # The resolved aggregator endpoint is persisted (same shape as CLI/TUI --global, #25106).
-    assert written["model"]["base_url"] == "https://openrouter.ai/api/v1"
-
-
-@pytest.mark.asyncio
 async def test_model_global_persists_when_config_has_missing_model(tmp_path, monkeypatch):
-    """Companion case: ``model:`` key absent entirely. setdefault would have
-    worked here, but the coercion branch also has to handle this cleanly.
-    """
     import gateway.run as gateway_run
 
     hermes_home = tmp_path / ".hermes"
@@ -122,7 +81,7 @@ async def test_model_global_persists_when_config_has_missing_model(tmp_path, mon
     cfg_path.write_text(yaml.safe_dump({"providers": {}}), encoding="utf-8")
 
     monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
-    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", dict)
     monkeypatch.setattr(
         "hermes_cli.model_switch.switch_model",
         lambda **kw: _fake_switch_result(),
@@ -271,18 +230,17 @@ async def test_model_reset_persistence_failure_never_claims_success(
 async def test_model_reset_db_commit_survives_json_mirror_failure(
     tmp_path, monkeypatch, caplog
 ):
-    from hermes_state import SessionDB
+    from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
     _setup_isolated_home(
         tmp_path,
         monkeypatch,
         {"default": "global-model", "provider": "openai-api"},
     )
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
     store = SessionStore(sessions_dir, GatewayConfig())
-    # Fork store wiring (#98573): the handle is acquired per scope through the process registry;
-    # ``store._db = x`` is the documented pin that makes this store use the test's SessionDB.
+    # ``store._db = x`` pins this store to one storage handle.
     store._db = db
     runner = _make_runner()
     event = _make_event("/model reset")
@@ -292,10 +250,9 @@ async def test_model_reset_db_commit_survives_json_mirror_failure(
         "provider": "openai-codex",
         "api_mode": "codex_responses",
     }
-    with store._lock:
-        entry.model_override_identity = dict(identity)
-        entry.model_override = dict(identity)
-        store._save()
+    entry.model_override_identity = dict(identity)
+    entry.model_override = dict(identity)
+    store.persist()
     # On a running loop the mirror write is queued to the writer thread; settle it so its
     # ``.sessions.lock`` cannot collide with the command's own inline mirror write.
     assert store.drain_sessions_json_writes(timeout=10.0)
@@ -326,25 +283,24 @@ async def test_model_reset_db_commit_survives_json_mirror_failure(
     durable = restarted.entry_for(entry.session_key)
     assert durable.model_override_identity is None
     assert durable.model_override is None
-    db.close()
+    close_stores_under(tmp_path)
 
 
 @pytest.mark.asyncio
 async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
     tmp_path, monkeypatch
 ):
-    from hermes_state import SessionDB
+    from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
     _setup_isolated_home(
         tmp_path,
         monkeypatch,
         {"default": "global-model", "provider": "openai-api"},
     )
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
     store = SessionStore(sessions_dir, GatewayConfig())
-    # Fork store wiring (#98573): the handle is acquired per scope through the process registry;
-    # ``store._db = x`` is the documented pin that makes this store use the test's SessionDB.
+    # ``store._db = x`` pins this store to one storage handle.
     store._db = db
     runner = _make_runner()
     event = _make_event("/model reset")
@@ -354,10 +310,9 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
         "provider": "openai-codex",
         "api_mode": "codex_responses",
     }
-    with store._lock:
-        entry.model_override_identity = dict(identity)
-        entry.model_override = dict(identity)
-        store._save()
+    entry.model_override_identity = dict(identity)
+    entry.model_override = dict(identity)
+    store.persist()
     # On a running loop the mirror write is queued to the writer thread; settle it so its
     # ``.sessions.lock`` cannot collide with the command's own inline mirror write.
     assert store.drain_sessions_json_writes(timeout=10.0)
@@ -365,8 +320,8 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
     runner.session_store = store
     runner._session_model_overrides[entry.session_key] = dict(runtime)
     monkeypatch.setattr(
-        store._db,
-        "replace_gateway_routing_entries",
+        type(db.routing),
+        "replace_routing_entries",
         MagicMock(side_effect=OSError("primary commit failed")),
     )
 
@@ -389,7 +344,7 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
         "model": identity["model"],
         "provider": identity["provider"],
     }
-    db.close()
+    close_stores_under(tmp_path)
 
 
 @pytest.mark.asyncio

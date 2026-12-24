@@ -19,7 +19,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -417,11 +417,13 @@ def test_prism_9a6becca10bc_repro_mixed_head_watch_survives_the_cap(monkeypatch,
 # ------------------------------------------------------------------ pins and invariants
 
 def test_the_hard_cancel_wipe_still_runs_and_stop_takes_first():
-    """The abort path's buffer wipe is unchanged (agent/turn_recovery.py); /stop now takes the unread
+    """The abort path's buffer wipe is unchanged (agent/turn_interrupt_exit.py); /stop now takes the unread
     steer before it requests the interrupt (PR-B), so the wipe finds the buffer empty."""
-    from agent.turn_recovery import abort_turn_on_interrupt
-    agent = MagicMock()
-    out = abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
+    from agent.turn_interrupt_exit import abort_turn_on_interrupt
+    agent = MagicMock(_tool_interrupt_reason="explicit stop requested")
+    del agent._settle_turn_end_steer
+    with patch("agent.provider_outage_budget.close_on_user_stop"):
+        out = abort_turn_on_interrupt(agent, [], None, 1, abort_message="stopped", interrupt_text="stopped")
     agent.clear_interrupt.assert_called_once_with(hard_cancel=True)
     assert out["interrupted"] is True
 

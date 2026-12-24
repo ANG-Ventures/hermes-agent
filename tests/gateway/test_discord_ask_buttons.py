@@ -168,7 +168,7 @@ async def test_role_only_member_is_admitted_by_the_role_held_now(roles, delivere
 async def test_tap_does_not_answer_a_newer_prompt_the_session_waits_on(monkeypatch):
     adapter = _adapter()
     buttons = await _ask(adapter, _question())
-    monkeypatch.setattr("tools.clarify_gateway.get_pending_for_session", lambda *_a, **_k: object())
+    monkeypatch.setattr("approval.clarify_gateway.get_pending_for_session", lambda *_a, **_k: object())
     adapter._dispatch_inline_reply = AsyncMock()  # hands the text to the waiting prompt
     adapter._busy_session_handler = AsyncMock(return_value=True)
     adapter.handle_message = lambda event: adapter._handle_message_while_active(event, "busy")

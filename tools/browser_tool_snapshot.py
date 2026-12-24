@@ -7,6 +7,7 @@ Facade-owned state is read through ``_bt`` (``tools.browser_tool``, resolved per
 import re
 from typing import Any, Optional
 from tools.browser_tool_origin import origin as _bt
+from tools.results import agent_readable_spill_path
 
 
 _SCREENSHOT_PATH_PATTERNS = (
@@ -50,7 +51,7 @@ def _store_full_snapshot(snapshot_text: str) -> Optional[str]:
                 + f"\n\n[... stored copy truncated at {_bt.MAX_STORED_SNAPSHOT_CHARS:,} chars "
                 f"of {len(content):,} ...]"
             )
-        from tools.spill_safety import ensure_spill_dir, write_text_exclusive
+        from utils.spill_safety import ensure_spill_dir, write_text_exclusive
 
         cache_dir = get_hermes_dir("cache/web", "web_cache")
         ensure_spill_dir(cache_dir, private=False)
@@ -81,7 +82,6 @@ def _truncate_snapshot(snapshot_text: str, max_chars: Optional[int] = None) -> s
     stored_path = _store_full_snapshot(snapshot_text)
     if stored_path:
         # Agent-visible path: read_file runs inside the active backend (#72389).
-        from tools.tool_result_storage import agent_readable_spill_path
         stored_path = agent_readable_spill_path(stored_path)
 
     lines = snapshot_text.split('\n')

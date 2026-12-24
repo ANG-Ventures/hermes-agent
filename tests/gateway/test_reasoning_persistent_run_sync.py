@@ -21,6 +21,7 @@ import pytest
 import yaml
 
 from agent import persistent_reasoning as pr
+from agent.primary_auth_fallback import take_pending_fallback
 from tests.agent.transports.test_codex_app_server_persistent import _wire, fake_codex  # noqa: F401 - fixture
 
 CODEX_URL = "https://chatgpt.com/backend-api/codex"
@@ -37,12 +38,12 @@ def _owner_for(runner):
     owner._session_db = owner._prefill_messages = None
     owner._pending_model_notes = owner._pending_skills_reload_notes = {}
     owner.session_store._entries = {}
-    owner._pre_agent_fallback_notice = None
     owner._get_system_prompt_for_channel.return_value = None
     owner._resolve_session_service_tier.return_value = None
     owner._agent_config_signature.return_value = ("sig",)
     owner._extract_cache_busting_config.return_value = {}
     owner._refresh_fallback_model.return_value = None
+    owner._idle_compact_after_for_source.return_value = 0
     owner._consume_pending_native_image_paths.return_value = []
     owner._consume_pending_turn_sidecar_notes.return_value = []
     for lane in ("_is_telegram_topic_lane", "_is_discord_auto_thread_lane", "_is_relay_discord_channel_lane"):
@@ -63,7 +64,7 @@ def _ctx(runner, src, key, message, loop, user_config):
     return TurnContext(
         source=src, message=message, history=[], session_id=f"sid-{key[-6:]}", session_key=key, user_config=user_config,
         AIAgent=run_agent.AIAgent, resolve_display_setting=lambda *_a: False, _run_still_current=lambda: True,
-        _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter=adapter, _status_chat_id=src.chat_id,
+        _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter_pinned=adapter, _status_chat_id=src.chat_id,
         _loop_for_step=loop,
     )
 
@@ -82,7 +83,7 @@ async def test_run_sync_drives_persistent_approval_stop_preflight_stop_and_back_
     import gateway.run as gateway_run
     from gateway.run_turn_runner import TurnRunner
     from tests.gateway.test_slash_access_dispatch import _make_event, _make_runner, _make_source
-    from tools import approval
+    from approval import gate as approval
 
     home = tmp_path / "hermes"
     home.mkdir()
@@ -276,7 +277,7 @@ async def test_run_sync_refuses_a_persistent_turn_whose_primary_falls_back(fake_
     assert built == []  # no AIAgent: nothing was submitted on any route
     assert not fake_codex.log.exists() or not _wire(fake_codex.log)  # no app-server was started
     assert titles == []
-    assert runner._pre_agent_fallback_notice is None and owner._pre_agent_fallback_notice is None
+    assert take_pending_fallback() == (None, None)
     assert runner._session_reasoning_overrides[key_a] == pr.persistent_config()  # opt-in kept, not degraded
     assert key_a not in runner._session_model_overrides
     state_a = runner._peek_session_state(key_a)

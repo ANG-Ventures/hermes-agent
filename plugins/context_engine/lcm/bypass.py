@@ -12,7 +12,7 @@ import importlib
 import logging
 from typing import Any, Dict, List, Optional
 
-from tools.tool_result_storage import persisted_path_line
+from tools.results import persisted_path_line
 
 from .message_analysis import _assistant_tool_call_ids
 from .message_content import normalize_content_value

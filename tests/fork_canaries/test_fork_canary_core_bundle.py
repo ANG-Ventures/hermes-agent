@@ -12,7 +12,7 @@ tool's own gate opened through config, env or the gateway runner reference, neve
 
 import pytest
 
-from toolsets import TOOLSETS, resolve_toolset
+from tools.toolsets import TOOLSETS, resolve_toolset
 
 FORK_CORE_TOOLS = ("skill_search", "kanban_attachment_read", "mem0_remember", "session_model",
                    "browser_lease_release")

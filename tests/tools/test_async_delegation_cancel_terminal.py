@@ -14,9 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_store as store
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
+from tests._delegation_ledger import ledger_transaction
 
 _WARNING = "lacks execution evidence"
 
@@ -52,7 +53,7 @@ def _record(delegation_id):
 
 
 def _mirror(delegation_id):
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.row_factory = sqlite3.Row
         return dict(conn.execute("SELECT * FROM async_delegations WHERE delegation_id=?",
                                  (delegation_id,)).fetchone())
