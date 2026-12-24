@@ -249,6 +249,18 @@ def test_only_refused_texts_excuse_what_is_not_sent(fake):
     _sync(clean=False)
 
 
+def test_a_size_refusal_is_not_certified_while_the_secret_stores_cannot_be_read(fake):
+    card = _card("good", "plain")
+    assert _sync()["exit"] == 0
+    classes = kb.kanban_home() / "config" / "secret-classes.json"
+    classes.rename(classes.with_suffix(".off"))
+    _comment(card, BIG_COMMENT)   # refused for its size before any store is asked
+    assert lt.sr.UNREADABLE in _sync(clean=False)["stdout"]
+    classes.with_suffix(".off").rename(classes)
+    _sync()
+    assert [t[2] for t in _witness()["withheld_texts"]["texts"]] == [SIZE]
+
+
 def test_a_sent_card_whose_new_text_is_refused_is_a_stub_and_keeps_its_comments(fake, tmp_path, monkeypatch):
     card, other = _card("first title", "first body"), _card("other", "plain")
     sent = _comment(card, "sent before")

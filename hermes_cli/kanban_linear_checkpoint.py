@@ -719,6 +719,8 @@ def _refused_texts(conn, tr):
         texts.update((card, *text) for text in mine)
     if not texts:
         return {}
+    # A size refusal never asks the secret stores, and stores that cannot be read say nothing about any text.
+    _require(lo.sr.verdict("") != lo.sr.UNREADABLE, lo.sr.UNREADABLE)
     return {"codes": dict(Counter(t[2] for t in texts)), "texts": [list(t) for t in sorted(texts)],
             "waiting": {card: {k: sorted(v) for k, v in w.items()} for card, w in waiting.items()},
             "issues": {t[0]: issues[t[0]] for t in texts if t[1] in ("title", "body") and t[0] in issues}}
