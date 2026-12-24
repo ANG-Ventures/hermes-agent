@@ -6517,7 +6517,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         elif msg.document and await self._cache_inbound_document(msg, event):
             return
         if msg.voice or msg.audio:   # session_model consent: his caption and this clip, unless he forwarded them
-            event.record_said(typed_text(msg), event.media_urls, forwarded=event.metadata[inbound_record.KEY]["forwarded"])
+            event.record_said(lambda: typed_text(msg), event.media_urls, forwarded=event.metadata[inbound_record.KEY]["forwarded"])
         absorb_claimed_text(self, msg, event)  # the comment sent just before this attachment joins its turn
         media_group_id = getattr(msg, "media_group_id", None)
         if media_group_id:
@@ -6742,7 +6742,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         from plugins.platforms.telegram.telegram_context import group_identity_prompt, group_reply_expected
         _chat_id_str = str(chat.id)
         channel_prompt = resolve_channel_prompt(self.config.extra, thread_id_str or _chat_id_str, _chat_id_str if thread_id_str else None)
-        return MessageEvent(
+        event = MessageEvent(
             text=expand_link_entities(message), message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.message_id), platform_update_id=update_id,
             user_id=source.user_id, user_name=source.user_name,
@@ -6754,7 +6754,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             edit_revision=self._edit_revision(message, update_id),
             # t_118d31b1: who sent THIS message, from the update itself (persisted on the user row)
             metadata={inbound_record.KEY: (record := inbound_record.telegram_record(message))},
-            timestamp=message.date, _said=inbound_record.said(typed_text(message), forwarded=record["forwarded"]))
+            timestamp=message.date)
+        event.record_said(lambda: typed_text(message), forwarded=record["forwarded"])
+        return event
 
     @staticmethod
     def _edit_revision(message, update_id: Optional[int]) -> Optional[str]:

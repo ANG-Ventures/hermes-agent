@@ -76,7 +76,7 @@ except ImportError:
 from gateway import inbound_record
 from gateway.approval_actor import approval_is_list_only, approval_refusal, picker_refusal, refusal_text
 from gateway.config import Platform, PlatformConfig
-from plugins.platforms.matrix.evidence import is_forwarded, matrix_record, media_caption
+from plugins.platforms.matrix.evidence import is_forwarded, matrix_record, media_caption, typed_text
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt, transcode_to_ogg_opus,
     SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, safe_proxy_url_for_log, ssrf_redirect_guard, describe_proxy_error,
@@ -2399,7 +2399,8 @@ class MatrixAdapter(BasePlatformAdapter):
         sealed = inbound_record.seal_normalized(record, msg_event.text)
         if record:  # mention stripping can expose a card the raw-body mask missed: drop the words (f22e8d7647df)
             msg_event.metadata[inbound_record.KEY] = sealed
-        msg_event.record_said(msg_event.text if sealed is record else "", forwarded=record["forwarded"] if record else is_forwarded(source_content))
+        msg_event.record_said(lambda: typed_text(source_content, msg_event.text) if sealed is record else "",
+                              forwarded=record["forwarded"] if record else is_forwarded(source_content))
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
         else:
@@ -2470,7 +2471,7 @@ class MatrixAdapter(BasePlatformAdapter):
             media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
         if msg_event is not None:
             # The record's raw body still holds the reply quote. A claimed parked voice has no record: read its content.
-            msg_event.record_said(media_caption(source_content, msg_event.text), media_urls,
+            msg_event.record_said(lambda: media_caption(source_content, msg_event.text), media_urls,
                                   forwarded=record["forwarded"] if record else is_forwarded(source_content))
             await self.handle_message(msg_event)
 

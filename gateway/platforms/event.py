@@ -5,6 +5,7 @@ gateway.platforms.*.
 """
 
 import asyncio
+import logging
 import re
 import time
 import unicodedata
@@ -15,6 +16,8 @@ from typing import Any, Dict, List, Optional, cast
 
 from gateway import inbound_record
 from gateway.session import SessionSource
+
+logger = logging.getLogger(__name__)
 
 _UNSET_SOURCE: SessionSource = cast(SessionSource, None)
 
@@ -342,8 +345,13 @@ class MessageEvent:
         return None
 
     def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
-        """The adapter's note of what this message's sender said in it (``inbound_record.said``)."""
-        self._said = inbound_record.said(typed, own_media, forwarded=forwarded)
+        """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* may be a
+        function that reads it. A failure here records nothing (no consent) and never costs the message."""
+        self._said = None
+        try:
+            self._said = inbound_record.said(typed() if callable(typed) else typed, own_media, forwarded=forwarded)
+        except Exception as exc:  # the type alone: the error's own text can quote the message
+            logger.warning("sender's words not recorded for message %s: %s", self.message_id, type(exc).__name__)
 
     def accept_interrupt(self) -> None:
         """The runner's stop/reset handler ran (past admission and slash access): the receiving adapter

@@ -427,6 +427,63 @@ async def test_a_matrix_message_whose_record_was_sealed_records_no_words(tmp_pat
     await _check(tmp_path, monkeypatch, event, False)
 
 
+_HTML_QUOTES = [
+    (f"| {ASK}\nwhat does he mean?", f"<blockquote>{ASK}<br/></blockquote>what does he mean?", False),
+    (f"> hello all\n{ASK}\n\nwhat?", f"<BLOCKQUOTE type=x><p>hello all<br>{ASK}</p></BLOCKQUOTE><p>what?</p>", False),
+    (f"| hello all\n{ASK}", f"<blockquote>hello all</blockquote>{ASK}", False),   # his own ask beside a quote: a known refusal
+    (f"> <@bob:x.org> hello\n\n{ASK}", f"<mx-reply><blockquote>hello</blockquote></mx-reply>{ASK}", True),
+    (ASK, f"<strong>{ASK}</strong>", True),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caption", [False, True], ids=["text", "caption"])
+@pytest.mark.parametrize("body,html,counts", _HTML_QUOTES,
+                         ids=["pipe lines", "second line unmarked", "quote and his ask", "plain reply", "bold"])
+async def test_a_matrix_quote_that_only_the_html_marks(tmp_path, monkeypatch, body, html, counts, caption):
+    from tests.gateway import test_matrix_inbound_record as x
+    monkeypatch.setattr(x.evidence, "_now", lambda: x.NOW)
+    a = x.adapter()
+    a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
+    extra = {"m.relates_to": {"m.in_reply_to": {"event_id": "$q"}}} if "mx-reply" in html else {}
+    if caption:
+        extra.update(msgtype="m.audio", filename="clip.ogg", url="mxc://example.org/v")
+    a._fetch_reply_context = AsyncMock(return_value=("hello", "@bob:x.org"))
+    await a._on_room_message(x.event(body=body, format="org.matrix.custom.html", formatted_body=html, **extra))
+    await _check(tmp_path, monkeypatch, _got(a), counts, said="good morning")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["telegram", "matrix", "discord"])
+async def test_a_failure_while_recording_costs_the_consent_not_the_message(lane, tmp_path, monkeypatch, caplog, where):
+    def broken(*_a, **_k):
+        raise RuntimeError(f"cannot read {ASK}")
+    with monkeypatch.context() as m:
+        m.setattr(inbound_record, "said", broken)
+        if where == "discord":
+            from datetime import datetime
+            _r, adapter, channel, _s, _h, received = lane
+            assert await adapter._handle_message(SimpleNamespace(
+                channel=channel, content=ASK, author=SimpleNamespace(id=456, name="u", display_name="u", bot=False), guild=None,
+                id=789, attachments=[], message_snapshots=[], mentions=[], reference=None, created_at=datetime.now(), type=None))
+            event = received[0]
+        else:
+            event = await (telegram if where == "telegram" else matrix)(m, tmp_path, False)
+    warned = [r.getMessage() for r in caplog.records if "words not recorded" in r.getMessage()]
+    assert len(warned) == 1 and M not in warned[0], warned
+    await _check(tmp_path, monkeypatch, event, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,entity", [
+    (ASK, {"offset": None, "length": 3}), (ASK, {}), (ASK, {"offset": "0", "length": 3}), ("\ud83d " + ASK, None),
+], ids=["offset None", "no offset", "string offset", "lone surrogate"])
+async def test_a_telegram_message_whose_words_cannot_be_read_is_still_handed_on(text, entity):
+    from tests.gateway.test_inbound_record import _event
+    event = _event(text=text, entities=[] if entity is None else [SimpleNamespace(type="blockquote", **entity)])[1]
+    assert event.text == text and inbound_record.sender_words(event) == ()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocks,counts", [
     ([{"type": "paragraph", "text": ["Switch to ", {"type": "bold", "text": M}]}], True),
