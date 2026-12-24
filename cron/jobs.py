@@ -1883,6 +1883,14 @@ def load_jobs() -> list[dict[str, Any]]:
             rows = _adopt_file_runtime(adopt, rows)
         # else (Prism 3aeaad041925, R4): a contended section reads; the file's runtime for these
         # jobs is returned unchanged (no row to overlay) and a later locked load adopts it.
+        unmigrated = [j for j in jobs if str(j.get("id")) in rows
+                      and _rs.file_only_completions(j, rows[str(j.get("id"))])]
+        if unmigrated and _runtime_write_allowed():
+            if not locked:
+                with _jobs_lock():
+                    return load_jobs()
+            if not _write_refused_by_r4():
+                rows = _backfill_completions(unmigrated)
         # Overlay rows BEFORE any repair save below: that save must see the stored runtime, or it
         # would read every row's absence as "cleared" and overwrite the rows with {}.
         jobs = [_rs.overlay_row(job, rows[str(job.get("id"))])
@@ -2305,6 +2313,25 @@ def _adopt_file_runtime(adopt: list[dict[str, Any]],
         logger.warning("cron runtime-state: adopted runtime fields of %d job(s) from jobs.json "
                        "into %s", len(new_rows), _rs.DB_NAME)
     return out
+
+
+def _backfill_completions(unmigrated: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Copy completion ids that only jobs.json holds into the jobs' existing rows (caller holds
+    ``_jobs_lock``); returns all rows. Must land before any save strips the ids from the file, or
+    recovery counts a journaled run twice (t_58184a24). Marks the mirror dirty: the next flush
+    rewrites the file from the rows."""
+    with _runtime_txn() as conn:
+        rows = _rs._rows_of(conn)
+        changed = {}
+        for job in unmigrated:
+            row = rows.get(str(job["id"]))
+            if row is not None and _rs.file_only_completions(job, row):
+                row[_rs.COMPLETIONS] = copy.deepcopy(job[_rs.COMPLETIONS])
+                changed[str(job["id"])] = row
+        _rs.upsert_rows(conn, changed)
+    with _defs_cache_lock:
+        _defs_cache.clear()  # a parse taken before this is marked unusable
+    return rows
 
 
 def _file_runtime_gen() -> Optional[str]:
@@ -2828,6 +2855,12 @@ def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], boo
                     # whether the file carried runtime (a job with no row must then be adopted
                     # by load_jobs first).
                     by_id[str(job["id"])] = (_rs.strip_runtime(job), _rs.has_runtime(job))
+                carriers = [j for j in jobs if _rs.COMPLETIONS in j] if usable else []
+                if carriers:  # ids not in the row yet: load_jobs must migrate them first
+                    with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+                        rows = _rs._rows_of(conn) if conn is not None else {}
+                    usable = not any(_rs.file_only_completions(j, rows[str(j["id"])])
+                                     for j in carriers if str(j["id"]) in rows)
                 cached = (stamp, by_id, usable)
                 with _defs_cache_lock:
                     _defs_cache[key] = cached

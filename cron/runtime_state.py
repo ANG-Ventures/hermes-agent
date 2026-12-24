@@ -108,6 +108,7 @@ RUNTIME_FIELDS = frozenset({
     "canonical_completions",
 })
 REPEAT_COMPLETED = "repeat.completed"
+COMPLETIONS = "canonical_completions"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_runtime (
@@ -812,11 +813,21 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
             if isinstance(job, dict) and str(job.get("id")) in rows else job for job in jobs]
 
 
+def file_only_completions(job: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """True when only the file holds the job's completion ids: they were a definition key before
+    t_58184a24, so an older build left them in jobs.json and not in the row. No writer removes the
+    key from a row, so its absence there means "not migrated", never "cleared"."""
+    return COMPLETIONS in job and COMPLETIONS not in row
+
+
 def overlay_row(job: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     """The authoritative merged record for a job that HAS a row: the file's runtime keys are
     dropped first (a key absent from the row was cleared; keeping the file's copy would resurrect
-    it), then the row is applied. An empty row still strips."""
+    it), then the row is applied. An empty row still strips. Exception: completion ids the row
+    never held (``file_only_completions``) are kept."""
     merged = strip_runtime(job)
+    if file_only_completions(job, row):
+        merged[COMPLETIONS] = job[COMPLETIONS]
     apply_runtime(merged, row)
     return merged
 
