@@ -15,7 +15,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.delegation_context import is_dispatcher_owned_worker_context
-from agent.interrupt_control import interrupted_during_api_call_reason
+from agent.interrupt_control import interrupt_result_fields, interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from session_rules.recovery import trailing_tool_run_has_receipt
@@ -1068,8 +1068,8 @@ def finalize_turn(
         result["cleanup_errors"] = _cleanup_errors
     agent._response_was_previewed = False
     agent._reused_response_text = None
-    if interrupted and agent._interrupt_message:
-        result["interrupt_message"] = agent._interrupt_message
+    if interrupted:
+        result.update(interrupt_result_fields(agent))
     stopped = _settle_leftover_steer(agent, result)
     agent._stream_callback = None  # don't leak into future calls
 

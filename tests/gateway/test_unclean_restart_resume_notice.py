@@ -674,3 +674,84 @@ def test_reason_on_the_intent_row_reaches_the_kickstart_banner(tmp_path, monkeyp
     assert row["event"] == "kickstart"
     msg = format_restart_notice(classify_prior_life(_SIGKILLED_AT_EXIT_TIMEOUT, planned=row))
     assert "by aegis (full-reload: ProcessType=Interactive plist fix)" in msg, msg
+
+
+# --------------------------------------------------------------------------
+# Safe-reboot: a planned MACHINE reboot is not UNPLANNED (2026-12-23 13:58)
+# --------------------------------------------------------------------------
+# Reboot token d3d0b793e1be issued shutdown at 13:57:16 PT; the gateway (pid
+# 38177) drained and exited 1/graceful_shutdown at 13:58:01. The reboot path
+# wrote no ledger row, so four sessions were told "UNPLANNED (exit 1:
+# graceful_shutdown)" for a reboot the owner had approved.
+
+_REBOOT_EPOCH = datetime.fromisoformat("2026-12-23T21:57:16+00:00").timestamp()
+_REBOOTED_SENTINEL = {
+    "phase": "running",
+    "pid": 2288,
+    "started_at": "2026-12-23T22:00:57.160282+00:00",
+    "prior_phase": "exited",
+    "prior_pid": 38177,
+    "prior_exit_code": 1,
+    "prior_exit_reason": "graceful_shutdown",
+    "prior_exited_at": "2026-12-23T21:58:01.616995+00:00",
+}
+
+
+def _reboot_row(**over):
+    return dict({"event": "reboot", "target_profile": "default", "initiator_profile": "aegis",
+                 "token": "d3d0b793e1be", "epoch": _REBOOT_EPOCH, "pid_before": 38177,
+                 "reason": "kernel update"}, **over)
+
+
+def _reboot_notice(tmp_path, rows):
+    _ledger(tmp_path, rows)
+    row = read_planned_restart_for_sentinel(_REBOOTED_SENTINEL, tmp_path)
+    return format_restart_notice(classify_prior_life(_REBOOTED_SENTINEL, planned=row))
+
+
+@pytest.mark.asyncio
+async def test_runner_announces_a_safe_reboot_as_planned(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    _ledger(tmp_path, [_reboot_row()])
+    runner, base_adapter = _resume_runner(tmp_path, _REBOOTED_SENTINEL)
+    adapter = _OrderRecordingAdapter(base_adapter)
+    await runner._run_startup_resume_event(
+        adapter, _resume_event(), _KEY, resume_reason="restart_interrupted"
+    )
+    hhmm = datetime.fromisoformat(_REBOOTED_SENTINEL["prior_exited_at"]).astimezone().strftime("%H:%M")
+    assert adapter.sent == [
+        f"\U0001f504 Restarted at {hhmm} \u2014 planned machine reboot "
+        "(by aegis: kernel update); resuming where I left off."
+    ]
+
+
+def test_reboot_row_outranks_an_earlier_kickstart_of_the_same_pid(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    msg = _reboot_notice(tmp_path, [
+        _reboot_row(event="kickstart", token="old", epoch=_REBOOT_EPOCH - 600, detail="kickstart -k"),
+        _reboot_row(),
+    ])
+    assert "planned machine reboot (by aegis: kernel update)" in msg, msg
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([], id="crash-without-a-row"),
+    pytest.param([_reboot_row(target_profile="aegis")], id="another-profile"),
+    pytest.param([_reboot_row(pid_before=111)], id="older-pid"),
+    pytest.param([_reboot_row(), _reboot_row(event="reboot_cancelled", epoch=_REBOOT_EPOCH + 1)],
+                 id="shutdown-refused"),
+])
+def test_unrelated_reboot_rows_leave_the_notice_unplanned(tmp_path, monkeypatch, rows):
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    msg = _reboot_notice(tmp_path, rows)
+    assert "UNPLANNED (exit 1: graceful_shutdown)" in msg, msg
+
+
+def test_a_cancelled_reboot_does_not_hide_a_later_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_PROFILE", "default")
+    msg = _reboot_notice(tmp_path, [
+        _reboot_row(token="t1", epoch=_REBOOT_EPOCH - 900),
+        _reboot_row(token="t1", epoch=_REBOOT_EPOCH - 899, event="reboot_cancelled"),
+        _reboot_row(),
+    ])
+    assert "planned machine reboot" in msg, msg

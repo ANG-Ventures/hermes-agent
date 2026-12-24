@@ -7981,5 +7981,62 @@
       "gateway",
       "cron"
     ]
+  },
+  {
+    "feature": "Text a stop, watchdog or lease loss writes is never the person's next message; the turn it cut resumes after the restart",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_stop_text_not_a_message.py"
+    ],
+    "paths": [
+      "agent/interrupt_control.py",
+      "agent/turn_finalizer.py",
+      "agent/turn_facade_lease.py",
+      "agent/codex_runtime_*.py",
+      "agent/codex_runtime.py",
+      "gateway/run_*.py",
+      "gateway/run.py",
+      "gateway/run_turn_*.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_turn_runner_*.py",
+      "gateway/run_runtime_*.py",
+      "gateway/run_runtime.py",
+      "gateway/run_shutdown_*.py",
+      "gateway/run_shutdown.py",
+      "gateway/session_runtime_workers.py"
+    ],
+    "why": "Parity 2026-12-22 rehearsal: upstream's session runtime repeats its own stop sentence into a turn still running at the drain limit. The gateway knew control text by a list of sentences, so it stored \"Profile runtime is stopping\" as a user message, answered it after the restart and dropped the interrupted turn's resume. The interrupt's category now travels on the result as interrupt_reason. On a merge keep it on every result that carries interrupt_message, and keep a repeated shutdown stop from relabelling the first. Card t_fcf117f4.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "names and log lines the fleet's own scripts depend on",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_fleet_script_contract.py"
+    ],
+    "paths": [
+      "hermes_state.py",
+      "hermes_state_*.py",
+      "hermes_cli/auth.py",
+      "hermes_cli/auth_*.py",
+      "hermes_cli/debug.py",
+      "hermes_cli/debug_*.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
+      "gateway/restart_when_idle.py"
+    ],
+    "why": "hermes-home and hermes-skills scripts import these names and parse these log lines, and no test here runs those scripts. On the 2026-12-23 parity tree (05acd4a9e1c9) the weekly state.db prune, the no-reply watch, Spotify casting and the redaction of a model prompt were broken with 180,000 tests green. Upstream hashes the sender and chat in the inbound line; the fork keeps them, by operator ruling. Card t_37b02caa.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ]
   }
 ]
