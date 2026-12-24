@@ -3,7 +3,6 @@
 from contextlib import asynccontextmanager
 import asyncio
 import logging
-import os
 import threading
 
 from fastapi import FastAPI
@@ -112,20 +111,8 @@ async def standalone_lifespan(app: "FastAPI"):
     cron_thread: threading.Thread | None = None
     desktop_owned = is_desktop_owned_backend()
     if desktop_owned:
-        # Reap an orphaned gateway from an abnormal previous exit (reparented to
-        # launchd, still holding the platform WebSocket) before forking a fresh
-        # one that would race the same credential (#77276). Runs
-        # unconditionally; protection of a healthy standalone gateway lives
-        # INSIDE the reaper (registration probed with cleanup_stale=False).
-        # Startup grace: spare a gateway still claiming gateway.pid/lock (#122533).
-        try:
-            from hermes_cli.dashboard_procs import _REAP_MIN_AGE_SECONDS
-            from hermes_cli.gateway import _reap_unsupervised_gateway_orphans
-
-            _reap_unsupervised_gateway_orphans(min_age_s=_REAP_MIN_AGE_SECONDS)
-        except Exception:
-            logger.exception("Desktop startup: orphan gateway reap failed")
-
+        # Fork (t_2f060952): upstream reaps unrecorded gateways here (#77276). Starting a backend never stops
+        # a gateway; ``hermes gateway stop|restart`` reaps orphans.
         cron_stop = threading.Event()
         cron_thread = threading.Thread(
             target=_start_desktop_cron_ticker,

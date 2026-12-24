@@ -129,3 +129,36 @@ def test_queued_other_admission_observer_does_not_hold_running_unattended_turn(a
 def test_api_server_session_turn_with_an_answering_client_keeps_the_card(api_session_turn, answerer):
     api_session_turn(**answerer)
     assert approval_mod._presence()[3] is True
+
+
+def _protected_write():
+    from tools.builtin.files.guards import _request_protected_instruction_approval
+    return _request_protected_instruction_approval(["AGENTS.md"])
+
+
+@pytest.mark.parametrize("unattended_mode", ["deny", "approve"])
+def test_api_server_protected_write_nobody_answers_is_refused_unasked(api_session_turn, monkeypatch, unattended_mode):
+    monkeypatch.setattr(approval_context, "_get_unattended_approval_mode", lambda: unattended_mode)
+    api_session_turn()
+    approval_mod.register_gateway_notify(SESSION, lambda data: pytest.fail("card sent to a turn nobody answers"))
+    assert "no interactive user or gateway is present" in _protected_write()
+
+
+@pytest.mark.parametrize("answer", ["once", "deny"])
+def test_api_server_protected_write_asks_an_answering_client(api_session_turn, answer):
+    api_session_turn(durable_approvals=True)
+    approval_mod.register_gateway_notify(
+        SESSION, lambda data: approval_mod.resolve_gateway_approval(SESSION, answer))
+    assert (_protected_write() is None) is (answer == "once")
+
+
+@pytest.mark.parametrize("unattended_mode", ["deny", "approve"])
+@pytest.mark.parametrize("platform", ["webhook", "msgraph_webhook", "api_server"])
+def test_action_gate_resolves_from_unattended_mode(unattended_session, monkeypatch, platform, unattended_mode):
+    # _run_approval_gate: plugin rules, SSH config and shell startup file writes.
+    unattended_session(platform)
+    monkeypatch.setattr(approval_context, "_get_unattended_approval_mode", lambda: unattended_mode)
+    if platform != "api_server":
+        approval_mod.register_gateway_notify(SESSION, lambda data: pytest.fail("card sent to a platform nobody answers"))
+    result = approval_mod.request_tool_approval("send_mail", "sends mail")
+    assert result["approved"] is (unattended_mode == "approve")

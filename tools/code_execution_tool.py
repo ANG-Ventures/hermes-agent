@@ -25,7 +25,6 @@ import uuid
 from collections.abc import Set as AbstractSet
 from typing import Any, Dict, List, Optional, Tuple
 
-from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
@@ -37,7 +36,7 @@ from tools.code_execution_env import (
 from tools.code_execution_rpc import (
     RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
 )
-from tools.results import head_tail_split, truncation_notice
+from tools.results import agent_readable_spill_path, head_tail_split, truncation_notice
 
 logger = logging.getLogger(__name__)
 
@@ -133,7 +132,7 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
         cache_dir = ensure_spill_dir(get_hermes_dir("cache/exec", "exec_spill"), keep_group=True)
         path = cache_dir / f"stdout-{digest}.txt"
         write_text_exclusive(path, stdout_text, overwrite=True, errors="replace", newline="")
-        return to_agent_visible_cache_path(str(path), host_spill=True)
+        return agent_readable_spill_path(str(path), env, host_spill=True)
     except Exception as exc:
         logger.debug("Failed to spill execute_code stdout: %s", exc)
         return None

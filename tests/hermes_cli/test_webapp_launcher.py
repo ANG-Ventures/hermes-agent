@@ -57,10 +57,6 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "_ensure", lambda home: calls["ensure"].append(Path(home)))
     monkeypatch.setattr(launcher, "_control", control)
     monkeypatch.setattr(launcher, "_open", lambda url: calls["opened"].append(url) or True)
-    # Never a real gateway restart: record it and answer what the test set (None: it worked).
-    restarts = [None]
-    monkeypatch.setattr(launcher, "_restart_gateway",
-                        lambda home: calls.setdefault("restarted", []).append(Path(home)) or restarts[0])
     states = ["absent"]  # what the gateway's lock and control socket say when it does not answer
     monkeypatch.setattr(launcher, "_gateway_state", lambda home: states.pop(0) if len(states) > 1 else states[0],
                         raising=False)
@@ -68,7 +64,7 @@ def world(monkeypatch, tmp_path):
     root = _home(tmp_path / "root", "webapp:\n  enabled: true\n")
     monkeypatch.setenv("HERMES_HOME", str(root))
     return {"calls": calls, "answers": answers, "root": root, "tmp": tmp_path, "monkeypatch": monkeypatch,
-            "states": states, "restarts": restarts}
+            "states": states}
 
 
 def _use_home(world, home):

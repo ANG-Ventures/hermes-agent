@@ -11928,6 +11928,10 @@ _UNRESOLVED = object()
 _PRE_PR_BUDGET_S = 180.0
 
 
+class _NotChecked(str):
+    """Refusal text for a PR whose check did not finish: nothing in the PR to fix (t_911c959a)."""
+
+
 def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> list:
     """Forge L0 section 2.3 (a), card PRE t_7ff229a7: run hermes-home ``scripts/lib/landable.py check`` on each
     of the card's OWN open fleet PRs before the open-PR route, so the worker hears what the landing checks would
@@ -11935,8 +11939,9 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
 
     The policy lives in hermes-home (one copy, the lander's own predicates); this only calls it. Kill switch:
     ``<hermes root>/config/landing-policy.json`` ``"pre_pr": "on"|"off"`` (missing = off): off = no subprocess,
-    the handoff proceeds as today. A PR whose check did not finish (it could not start, the shared limit ran out before
-    or during it, or it was killed) is refused as "not checked", so the worker retries. Fail-open on the rest (script
+    the handoff proceeds as today. A PR whose check did not finish (it could not start or be read, the shared limit
+    ran out before or during it, or it was killed) is refused as "not checked" (:class:`_NotChecked`), so the worker
+    retries. Fail-open on the rest (script
     absent, a crash, rc 3 unreadable): the land-time copy of every gate stays as the backstop.
     ``KANBAN_PRE_PR_SCRIPT`` overrides the path (tests); inside pytest with no override nothing runs.
     ``--draft-ok`` is always passed: drafts stay with the freshness gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
@@ -11960,8 +11965,24 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         if not isinstance(cfg, dict) or cfg.get("pre_pr") != "on":
             return []
         script = str(root / "scripts" / "lib" / "landable.py")
-    if not os.path.isfile(script) or not refs:
+    if not refs:
         return []
+    out = []
+
+    def not_checked(ref, why):
+        _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
+        out.append((f"{ref.repo}#{ref.number}",
+                    _NotChecked(f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}")))
+
+    try:
+        with open(script, "rb") as fh:
+            fh.read(1)
+    except (FileNotFoundError, NotADirectoryError):  # truly absent: this host has no check to run
+        return []
+    except OSError as exc:  # cannot tell; launched anyway, Python would exit 2, which reads as a pass below
+        for ref in refs:
+            not_checked(ref, f"the check script cannot be read ({exc})")
+        return out
     # The verifier reads GitHub as the card's profile, never as whichever process runs complete_task (a
     # multiplexed gateway's launch env carries ANOTHER profile's HERMES_HOME and gh login; Prism 3728a4da34a1).
     # Same seam as the acceptance gate: the assignee's home, its own credentials overlaid. Unresolvable = did
@@ -11973,18 +11994,12 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
                      task_id, worker, env)
         return []
     from agent import shell_hook_spawner
-    out = []
-
-    def not_checked(ref, why):
-        _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
-        out.append((f"{ref.repo}#{ref.number}", f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}. "
-                                                "Nothing to fix in this PR: hand back again to retry."))
-
     out_of_time = f"time limit ({_PRE_PR_BUDGET_S:.0f} s for all PRs of a handoff)"
     deadline = time.monotonic() + _PRE_PR_BUDGET_S
     for ref in refs:
         left = deadline - time.monotonic()
-        if left <= 0:
+        # With less than the spawner's reply timeout left, a launch would give up on a healthy spawner and drop it.
+        if left < shell_hook_spawner._REPLY_TIMEOUT_S:
             not_checked(ref, out_of_time)
             continue
         argv = [sys.executable, script, "check", "--repo", ref.repo, "--pr", str(ref.number),
@@ -12021,16 +12036,51 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
 
 class NotLandableError(ValueError):
     """Raised by ``complete_task`` when the pre-PR verifier refuses one of the card's own open PRs
-    (Forge L0 section 2.3, card PRE). Nothing is mutated beyond the ``completion_blocked_pre_pr`` event."""
+    (Forge L0 section 2.3, card PRE). Nothing is mutated beyond the ``completion_blocked_pre_pr`` event.
+    ``repeated``: the card's previous handoff was refused with a PR not checked too, so retrying is no way out."""
 
-    def __init__(self, task_id: str, refusals: list):
+    def __init__(self, task_id: str, refusals: list, *, repeated: bool = False):
         self.task_id = task_id
         self.prs = [pr for pr, _ in refusals]
-        super().__init__(
-            "handoff refused by the pre-PR verifier (scripts/lib/landable.py check; fix the PR, then hand back):\n"
-            + "\n".join(text for _, text in refusals)
-            + f"\n{task_id} is still in-flight (no state change)."
-        )
+        faults = [text for _, text in refusals if not isinstance(text, _NotChecked)]
+        unchecked = [text for _, text in refusals if isinstance(text, _NotChecked)]
+        lines = []
+        if faults:
+            lines += ["handoff refused by the pre-PR verifier (scripts/lib/landable.py check; fix the PR, then hand "
+                      "back):", *faults]
+            if unchecked:
+                lines.append("Also not checked, with nothing to fix in these PRs:")
+        elif repeated:
+            # The whole call, so it is accepted as written: kanban_block refuses needs_input without Need/Why/How to
+            # reply and an unblock_when line, and a goal_mode card may use no other kind for this.
+            cause = " ".join("; ".join(unchecked).split())
+            reason = (f"{cause}\n"
+                      "Need: make the pre-PR check finish for this card, or land its PR without it.\n"
+                      "Why: the check did not finish on two handoffs in a row, so the card cannot hand back.\n"
+                      "How to reply: comment what you did on the card, then unblock it.\n"
+                      f"unblock_when: ruling:{task_id}-pre-pr-check")
+            lines.append("handoff refused: the pre-PR verifier (scripts/lib/landable.py check) did not finish, and did "
+                         "not on this card's previous handoff either. This is not a PR fault. Do not hand back again. "
+                         "Make this call, for the operator:\n"
+                         f"kanban_block(kind=\"needs_input\", reason={json.dumps(reason, ensure_ascii=False)})")
+            unchecked = []  # the call carries the causes
+        else:
+            lines.append("handoff refused: the pre-PR verifier (scripts/lib/landable.py check) did not finish. This "
+                         "is not a PR fault. Hand back again to retry.")
+        super().__init__("\n".join([*lines, *unchecked, f"{task_id} is still in-flight (no state change)."]))
+
+
+def _last_handoff_not_checked(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The card's previous handoff was refused with a PR not checked. A handoff that got past the verifier, or a
+    block the operator has since lifted, starts the count again."""
+    row = conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('completion_blocked_pre_pr', "
+        "'completion_blocked_draft_pr', 'review_requested', 'completed', 'blocked', "
+        "'block_loop_detected') ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return bool(row and row["kind"] == "completion_blocked_pre_pr"
+                and json.loads(row["payload"] or "{}").get("not_checked"))
 
 
 class EmptyDraftOverrideError(ValueError):
@@ -12614,10 +12664,13 @@ def complete_task(
                 task_id=task_id, worker=candidate.assignee or "", ident=_card_ident(),
             )
             if refusals:
+                repeated = _last_handoff_not_checked(conn, task_id)
+                unchecked = [pr for pr, text in refusals if isinstance(text, _NotChecked)]
                 with write_txn(conn):
                     _append_event(conn, task_id, "completion_blocked_pre_pr",
-                                  {"prs": [pr for pr, _ in refusals]})
-                raise NotLandableError(task_id, refusals)
+                                  {"prs": [pr for pr, _ in refusals],
+                                   **({"not_checked": unchecked} if unchecked else {})})
+                raise NotLandableError(task_id, refusals, repeated=repeated)
         # No-op handback (t_f716021d), decided BEFORE the freshness gate so a completion
         # that will bounce never arms the head the reviewer sent back
         # (Prism 6dc02dcaa12e, r2).

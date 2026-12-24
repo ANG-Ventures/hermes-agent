@@ -1,5 +1,6 @@
 """Real SSE execution and authenticated authority observers in a disposable process."""
 import asyncio
+import collections
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import shlex
 import queue
 import socket
+import sys
 import threading
 import traceback
 from tests.waiting import async_wait_until
@@ -65,6 +67,7 @@ class Observer:
         self.healthy = False
         self.events, self.waiters = [], {}
         self.complete = asyncio.Event()
+        self.chunk_times = []
         self.task = asyncio.create_task(self.read())
         self.rid = 0
 
@@ -79,6 +82,7 @@ class Observer:
                 # The first chunk after a tool call arrives behind a paragraph break; unacked, it stalls the model 15 s.
                 chunk = text.lstrip()
                 if self.healthy and frame['params']['type'] == 'message.delta' and chunk.startswith('CHUNK_'):
+                    self.chunk_times.append(time.monotonic())
                     self.peer.acks.put(chunk[:11])
                 if frame['params']['type'] == 'message.complete':
                     self.complete.set()
@@ -100,6 +104,36 @@ class Observer:
         import websockets.exceptions
         with contextlib.suppress(websockets.exceptions.ConnectionClosed):
             await self.task
+
+
+def sample_loop(loop_ident, loop_frames, stop):
+    """Count what the event loop thread runs, so a stall names the code that held it."""
+    while not stop.wait(.05):
+        stack = traceback.extract_stack(sys._current_frames()[loop_ident])
+        loop_frames[' < '.join(f'{Path(f.filename).name}:{f.lineno} {f.name}' for f in reversed(stack[-4:]))] += 1
+
+
+def report_stall(authority, ref, healthy, slow_transport, loop_gaps, loop_frames):
+    """Where the turn was when the healthy observer timed out: a turn held by the slow peer shows no chunk
+    progress and a full slow mailbox; a starved event loop shows slow progress, long gaps and one busy stack."""
+    times = healthy.chunk_times
+    rate = f', last 10 in {times[-1] - times[-10]:.2f} s, last {time.monotonic() - times[-1]:.2f} s ago' if len(times) > 9 else ''
+    print(f'STALL healthy observer: {len(times)} of 330 chunks{rate}; last event '
+          f'{healthy.events[-1]["type"] if healthy.events else None}', file=sys.stderr)
+    for start in range(0, len(times) - 1, 50):
+        window = times[start:start + 51]
+        print(f'STALL chunks {start}-{start + len(window) - 1}: {window[-1] - window[0]:.2f} s', file=sys.stderr)
+    print(f'STALL event loop: longest gaps {[round(gap, 2) for gap in sorted(loop_gaps)[-5:]]} s, '
+          f'{sum(loop_gaps):.1f} s in gaps over 0.1 s', file=sys.stderr)
+    fanout = authority.sessions[ref.session_id].event_stream.fanout
+    with fanout._lock:
+        for member in fanout._peers:
+            print(f'STALL fanout peer slow={member.transport is slow_transport} attached={member.attached} '
+                  f'writing={member.writing} pending={len(member.pending)} bytes={member.pending_bytes}', file=sys.stderr)
+    for task in asyncio.all_tasks():
+        task.print_stack(limit=4, file=sys.stderr)
+    for stack, count in loop_frames.most_common(8):
+        print(f'STALL event loop in {count} of {loop_frames.total()} samples: {stack}', file=sys.stderr)
 
 
 async def probe(peer, target):
@@ -160,6 +194,7 @@ async def probe(peer, target):
         b.healthy = True
         blocked_bytes = 0
         kernel_queued = 0
+        slow_transport, loop_gaps, loop_frames, sampler_stop = None, [], collections.Counter(), threading.Event()
         if peer.blocked:
             import fcntl
             import struct
@@ -175,7 +210,12 @@ async def probe(peer, target):
             async def witness_blockage():
                 nonlocal blocked_bytes, kernel_queued
                 deadline = time.monotonic() + 60  # b.complete ends the sampling; this bounds a hang
+                last = time.monotonic()
                 while not b.complete.is_set() and time.monotonic() < deadline:
+                    now = time.monotonic()
+                    if now - last > .1:
+                        loop_gaps.append(now - last)
+                    last = now
                     buffered = server_transport.get_write_buffer_size()
                     if buffered > server_transport.get_write_buffer_limits()[1]:
                         blocked_bytes = max(blocked_bytes, buffered)
@@ -183,8 +223,15 @@ async def probe(peer, target):
                         kernel_queued = max(kernel_queued, queued)
                     await asyncio.sleep(.005)
             witness = asyncio.create_task(witness_blockage())
+            threading.Thread(target=sample_loop, args=(threading.get_ident(), loop_frames, sampler_stop), daemon=True).start()
         receipt = await b.rpc('prompt.submit', input_id='stream-first', text='Write the owned fixture')
-        await asyncio.wait_for(b.complete.wait(), 45)
+        try:
+            await asyncio.wait_for(b.complete.wait(), 45)
+        except TimeoutError:
+            report_stall(authority, ref, b, slow_transport, loop_gaps, loop_frames)
+            raise
+        finally:
+            sampler_stop.set()
         if not peer.blocked:
             await asyncio.wait_for(a.complete.wait(), 10)
         await asyncio.wait_for(authority.sessions[ref.session_id].task, 10)

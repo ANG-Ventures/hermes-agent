@@ -10,18 +10,21 @@ overrides; a bound routed-profile scope's ``OP_CACHE_DIR`` is tried first). A ro
 reads that list, loads the named values and masks them exactly.
 
 * One ``stat`` per served-list candidate per call; the list is re-read only when its mtime/size moves.
-* Each value registers itself, each of its lines and each whitespace-separated token, all >= 6 chars,
-  so a block of backup codes is masked code by code. Shorter fragments are never registered. A
+* Each value registers itself, each of its lines and each whitespace-separated token, so a block of backup
+  codes is masked code by code. The shape floor (``_ordinary_shape``, t_93a33a06) comes first, for every class
+  and for the whole-vault mask: a plain word, a short number, a price, a date, a phone number, an email, a
+  plain link or anything under ``MIN_LEN`` chars is never a mask form (owner's ruling: a miss beats masking
+  ordinary text). A form under ``_BOUNDED_UNDER`` chars masks only as a token of its own (``_mask``). A
   ``notes`` value registers only its code-shaped tokens (backup codes, PINs): its other tokens are
   words, model numbers, dates, and as tokens they masked them in tool results and sent replies
   (t_0c30bfb4). Every other free-text class is treated the same (``_prose_class``, t_c1db3ed9): ``unknown``
   (a field nobody classed), ``card`` and any class this build does not know. A one-token value of any
-  class is still masked whole.
+  class that passes the floor is masked whole.
 * Memory only, per (profile home, list file), bounded at ``_MAX_VALUES_PER_SESSION``. Grow-only: a
   refresh adds what the records hold now and never drops a form already loaded, so a value served
   earlier stays masked after its cache record is refreshed or removed. Fail-keep: an error reading the
   list keeps every loaded form and retries; a bad row or record is skipped, the other rows still load.
-* Logs counts only: never a value, a length or a prefix.
+* Logs counts only, plus class and shape name of what the floor skipped (debug): never a value or a prefix.
 * ``<fleet root>/state/secret-guard-off`` turns it off.
 
 Stored assistant replies and gateway log lines (t_6561e4ed,
@@ -44,19 +47,23 @@ import stat
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 MASK = "«redacted-served-secret»"
-MIN_LEN = 6
+MIN_LEN = 8
+_BOUNDED_UNDER = 16  # a shorter form never masks the middle of a longer word, path or id
 _PRINTABLE_CLASS = "printable"
 _NOTES_CLASS = "notes"  # free text: only its code-shaped tokens are registered (module docstring)
 _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
 _DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
 # bcdef-83925, 4f2a-9c1e-77b0: equal-width hex groups of 4+ chars, a recovery code (needs a digit and a letter)
 _HEX_GROUPS = re.compile(r"[0-9A-Fa-f]{4,}(?:-[0-9A-Fa-f]{4,})+")
-_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt].*)?|(\d{1,2})-(\d{1,2})-(\d{4})")  # 2026-12-10[T22:41:00Z]
+# 2026-12-10[T22:41:00[.123]Z], nothing after it
+_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt]\d\d:?\d\d(?::?\d\d(?:\.\d{1,9})?)?(?:[Zz]|[+-]\d\d:?\d\d)?)?"
+                   r"|(\d{1,2})-(\d{1,2})-(\d{4})")
 
 
 def _is_date(t: str) -> bool:
@@ -72,6 +79,61 @@ def _is_date(t: str) -> bool:
         a, b, y = int(m.group(4)), int(m.group(5)), int(m.group(6))
         ok = (1 <= a <= 12 and 1 <= b <= 31) or (1 <= a <= 31 and 1 <= b <= 12)
     return ok and 1900 <= y <= 2199
+
+
+# The shape floor (t_93a33a06): what ordinary text is made of. The first match names the shape in the debug line.
+_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d{1,12})"
+_CURRENCY = r"(?:USD|EUR|GBP|CAD|AUD|JPY)"
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
+          r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?")
+_ORDINARY = tuple((name, re.compile(rx, re.I)) for name, rx in (
+    ("word", r"[^\W\d_]{1,15}"),
+    ("number", r"\d{1,8}"),
+    ("percent", rf"[-+]?{_AMOUNT}(?:\.\d+)?\s?%"),
+    ("money", rf"[-+]?(?:(?:US)?[$€£¥]|{_CURRENCY}\s)\s?{_AMOUNT}(?:\.\d\d?)?(?:\s?{_CURRENCY})?"
+              rf"|[-+]?{_AMOUNT}(?:\.\d\d?)?\s?{_CURRENCY}"
+              rf"|[-+]?{_AMOUNT}\.\d\d|[-+]?\d{{1,3}}(?:,\d{{3}})+"),
+    ("date", r"(?:0?[1-9]|1[0-2])\s?[/-]\s?(?:\d\d|(?:19|20|21)\d\d)"  # month/year: a card expiry
+             r"|(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/\d\d"
+             rf"|(?:\d{{1,2}}\s)?{_MONTH}\s(?:\d{{1,2}},?\s)?(?:19|20|21)\d\d"),
+    # Bare digits need a possible US area code and exchange: another 10-11 digit string (an account number)
+    # stays masked. 555-0142 and (805)555 are what is left of a phone number once it is split into tokens.
+    ("phone", r"(?:\+?1[\s.-]*)?(?:\(\d{3}\)[\s.-]*|\d{3}[\s.-]+)\d{3}[\s.-]*\d{4}"
+              r"|(?:\+?1)?[2-9]\d\d[2-9]\d{6}|\d{3}[-.]\d{4}"
+              r"|(?:\+?1[.-]?)?(?:\(\d{3}\)[.-]?|\d{3}[.-])\d{3}"
+              r"|\+(?:[\s.()-]*\d){8,15}"),  # any country, only with its +
+    ("email", r"[\w.%+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,24}"),
+))
+_URL = re.compile(r"https?://[^/\s?#@]+((?:[/#][^\s?]*)?)", re.I)  # no login: the host ends at / or #
+
+
+def _token_part(seg: str) -> bool:
+    """A link's path segment that can be a token: 16+ chars of at least two of lower, upper, digit."""
+    return len(seg) >= 16 and sum(any(f(c) for c in seg) for f in (str.islower, str.isupper, str.isdigit)) > 1
+
+
+def _ordinary_shape(cand: str) -> str:
+    """The name of the ordinary-text shape ``cand`` has; "" when it has none and may be a mask form. A link
+    with a query, a login or a token-like segment has none: it stays masked, whole."""
+    text = cand.strip()
+    for t in dict.fromkeys((text, text.strip(".,;:()[]{}<>\"'`"))):
+        for name, rx in _ORDINARY:
+            if rx.fullmatch(t):
+                return name
+        if _is_date(re.sub(r"[/.]", "-", t[:10]) + t[10:]):  # the date's separators, not its time's
+            return "date"
+        m = _URL.fullmatch(t)
+        if m and not any(map(_token_part, re.split(r"[/#]", m.group(1)))):
+            return "url"
+    return "short" if len(text) < MIN_LEN else ""
+
+
+def _log_floor(skipped) -> None:
+    """Count what the floor left out; ``skipped``: {(class, shape): n}. Class and shape only, never the value."""
+    if skipped:
+        _count("shape_floor", sum(skipped.values()))
+        logger.debug("secret-served: shape_floor skipped %s",
+                     ", ".join(f"{cls or '-'}/{shape}={n}" for (cls, shape), n in sorted(skipped.items())))
 
 
 def _code_token(tok: str) -> bool:
@@ -146,7 +208,7 @@ def _count(kind: str, n: int = 1) -> None:
     _LOCAL.busy = True
     try:
         # Kind and count only: never a value, a length or a prefix (D4).
-        (logger.debug if kind == "list_missing" else logger.warning)(
+        (logger.debug if kind in ("list_missing", "shape_floor") else logger.warning)(
             "secret-served: %s (count %d, further ones counted silently)", kind, WARNINGS[kind])
     finally:
         _LOCAL.busy = prev
@@ -204,18 +266,26 @@ def log_session_ids() -> tuple:
     return tuple(v for v in _raw_session_ids() if v)
 
 
-def _forms(value: str, tokens: bool = True, notes: bool = False):
-    """The whole value, each line, each whitespace token (``tokens``); only those of MIN_LEN or more chars.
+def _forms(value: str, tokens: bool = True, notes: bool = False, skipped=None):
+    """The whole value, each line, each whitespace token (``tokens``), minus those the shape floor drops
+    (``_ordinary_shape``); ``skipped`` collects these as {candidate: shape}.
     Callers pass tokens only for digit-bearing values: prose (a name, a price, button text) never explodes
     into per-word masks for the rest of the session (Ace 2026-12-11 false-positive class).
     ``notes``: only code-shaped tokens (``_code_token``). Each also as it reads inside JSON text when
     that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
-    toks = value.split() if tokens else ()
+    # A block of ordinary lines is ordinary too. "short" is no ordinary text: a block of short codes stays a form.
+    lines = [_ordinary_shape(ln) for ln in value.splitlines() if ln.strip()]
+    block = "block" if all(s and s != "short" for s in lines) else ""
+    # An ordinary line is not split: "12.34567 %" would leave "12.34567", which has no shape of its own.
+    toks = [t for ln in value.splitlines() if not _ordinary_shape(ln) for t in ln.split()] if tokens else ()
     if notes:
         toks = [t for t in toks if _code_token(t)]
     for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *toks):
-        if len(cand) < MIN_LEN:
+        shape = _ordinary_shape(cand) or (block if cand.strip() == value.strip() else "")
+        if shape:
+            if skipped is not None and cand.strip():
+                skipped[cand.strip()] = shape
             continue
         for form in _written(cand):
             if form not in seen:
@@ -310,6 +380,7 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
     values: dict = dict.fromkeys(known)
     reply: dict = dict.fromkeys(known_reply)
     records: dict = {}
+    floor: Counter = Counter()
     for line in raw[:_MAX_LIST_BYTES].decode("utf-8", "replace").splitlines():
         if not line.strip():
             continue
@@ -346,14 +417,18 @@ def _load(list_path: Path, cache_dirs: tuple, known: tuple = (), known_reply: tu
         # The same holds for every free-text class (_prose_class, t_c1db3ed9).
         toks = cls != 'page-secret' or any(ch.isdigit() for ch in value)
         prose = _prose_class(cls)
-        for form in _forms(value, tokens=toks, notes=prose):
+        skipped: dict = {}
+        forms = tuple(_forms(value, tokens=toks, notes=prose, skipped=skipped))
+        floor.update((cls, shape) for shape in skipped.values())
+        for form in forms:
             if len(values) >= _MAX_VALUES_PER_SESSION:
                 _count("cap_reached")
                 break
             values[form] = None
-        for form in _forms(value, tokens=toks, notes=prose):
+        for form in forms:
             if form in values:
                 reply[form] = None
+    _log_floor(floor)
     return (tuple(sorted(values, key=len, reverse=True)), tuple(sorted(reply, key=len, reverse=True)))
 
 
@@ -451,7 +526,7 @@ def served_max_len() -> int:
 
 
 def redact_served_values(text: str) -> str:
-    """Exact-substring mask of every served value form; returns ``text`` unchanged when none occur."""
+    """Exact mask of every served value form (``_mask``); returns ``text`` unchanged when none occur."""
     if not isinstance(text, str) or len(text) < MIN_LEN:
         return text
     try:
@@ -459,10 +534,7 @@ def redact_served_values(text: str) -> str:
     except Exception:
         _count("load_failed")
         return text
-    for value in values:
-        if value in text:
-            text = text.replace(value, MASK)
-    return text
+    return _mask(text, values)
 
 
 _SWITCH_TTL_S = 5.0
@@ -502,10 +574,23 @@ def _switch_on(home: str = "") -> bool:
     return on
 
 
+# Not next to a word character, nor joined to one by - or /. The end of a JSON ``\\n`` or ``\\u00ab`` is not one.
+_BEFORE = r"(?:(?<![A-Za-z0-9_])(?<![A-Za-z0-9_][/-])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4}))"
+_AFTER = r"(?![A-Za-z0-9_]|[/-][A-Za-z0-9_])"
+
+
 def _mask(text: str, values) -> str:
+    """Exact mask of ``values``: a form of ``_BOUNDED_UNDER``+ chars anywhere, a shorter one only on token
+    boundaries, so it never blanks the middle of a longer word, path or id."""
     for value in values:
-        if value in text:
+        if value not in text:
+            continue
+        if len(value) >= _BOUNDED_UNDER:
             text = text.replace(value, MASK)
+            continue
+        out, n = re.subn(_BEFORE + re.escape(value) + _AFTER, MASK, text)
+        if n:
+            text = out
     return text
 
 
@@ -538,7 +623,7 @@ def stored_reply_values(session_id, home) -> tuple:
     the ids loaded with it, i.e. its gateway session key, come along) under the store's profile ``home``;
     () when none or the switch is off. Unlike the log path, a session not in memory (never loaded in this
     process, or evicted) is loaded from its ledger first: one stat when it has none (Apollo c764b04c635a).
-    Values under MIN_LEN chars are never registered, so a short PIN never blanks ordinary numbers."""
+    Ordinary-shaped values are never registered (``_ordinary_shape``)."""
     sids = _sanitise((session_id,))
     if not sids:
         return ()
@@ -713,6 +798,16 @@ def _trie_regex(forms):
     return re.compile(emit(trie)) if trie else None
 
 
+def _vault_regex(forms):
+    """The whole-vault matcher, with the boundary rule of ``_mask`` for its short forms."""
+    long = _trie_regex(f for f in forms if len(f) >= _BOUNDED_UNDER)
+    short = _trie_regex(f for f in forms if len(f) < _BOUNDED_UNDER)
+    alts = [long.pattern] if long else []
+    if short:
+        alts.append(f"{_BEFORE}(?:{short.pattern}){_AFTER}")
+    return re.compile("|".join(alts)) if alts else None
+
+
 def _vault_reload(key, root: Path) -> None:
     """Load the needles from the cache dirs ``key`` names (grow-only) and mark it ready. Never raises.
     While it runs, a log line it emits (formatted through the redactor) uses what is loaded."""
@@ -720,7 +815,8 @@ def _vault_reload(key, root: Path) -> None:
     _LOCAL.vault_busy = True
     try:
         # A form inside a mask's own text would re-mask that mask on every later pass (F3): never a needle.
-        scanned = {d: {f for tok in toks for f in _forms(tok, tokens=False)
+        skipped: dict = {}
+        scanned = {d: {f for tok in toks for f in _forms(tok, tokens=False, skipped=skipped)
                        if len(f) >= _VAULT_MIN_LEN and not any(f in m for m in (VAULT_MASK, MASK))}
                    for d, toks in _vault_needles(root, key).items()}
         with _LOCK:
@@ -733,11 +829,12 @@ def _vault_reload(key, root: Path) -> None:
         if len(merged) > _VAULT_MAX_FORMS:
             _count("vault_cap_reached")
             merged = set(old) | set(list(forms)[:max(0, _VAULT_MAX_FORMS - len(old))])
-        rx = entry.get("rx") if merged == set(old) else _trie_regex(merged)
+        rx = entry.get("rx") if merged == set(old) else _vault_regex(merged)
         with _LOCK:
             cur = _VAULT.setdefault(key, {"ready": threading.Event()})
             cur.update(forms=frozenset(merged), rx=rx, max_len=max(map(len, merged), default=0))
         if merged != set(old):
+            _log_floor(Counter(("vault", shape) for shape in skipped.values()))
             logger.debug("secret-served: whole-vault mask holds %d value form(s)", len(merged))
     except Exception:
         _count("vault_load_failed")
@@ -795,7 +892,7 @@ def start_vault_refresh() -> None:
 
 
 def redact_vault_values(text: str) -> str:
-    """Exact-substring mask of every whole-vault form; ``text`` itself (same object) when none occurs."""
+    """Exact mask of every whole-vault form (``_vault_regex``); ``text`` itself (same object) when none occurs."""
     if not isinstance(text, str) or len(text) < _VAULT_MIN_LEN:
         return text
     entry = _vault_entry()

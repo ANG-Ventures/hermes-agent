@@ -192,7 +192,7 @@ def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Opti
     return None
 
 
-def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
+def _redact_spill_file(path, total_chars, command, env=None) -> list[tuple[str, Any]]:
     """Spill handle so the model can read the omitted middle instead of
     re-running. The collector wrote it raw; redact it with the same pass so no
     secret persists unmasked on disk. On failure drop the handle (and file)."""
@@ -217,6 +217,13 @@ def _redact_spill_file(path, total_chars, command) -> list[tuple[str, Any]]:
     if not to_agent_visible_cache_path(path, host_spill=True):
         return [("output_total_chars", total_chars), ("truncation_note",
                 "Output exceeded the capture window (head+tail shown). Full output unavailable in this sandbox.")]
+    from tools.results import agent_readable_spill_path  # health: allow PLC0415 -- tools.results loads the model metadata stack
+    path = agent_readable_spill_path(str(path), env, host_spill=True)
+    if path is None:
+        note = (f"Output exceeded the capture window (head+tail shown of {total_chars:,} chars). The full output is "
+                "not readable from this host. To page it, re-run as `f=$(mktemp); (<command>) > \"$f\" 2>&1; echo \"$f\"` "
+                "and use read_file on the path it prints.")
+        return [("output_total_chars", total_chars), ("truncation_note", note)]
     note = ("Output exceeded the capture window (head+tail shown). "
             f"Full output ({total_chars:,} chars) saved to {path} — search it with "
             "search_files or page it with read_file instead of re-running the command.")
@@ -305,7 +312,7 @@ def finalize_foreground_result(
         ("cwd", changed_cwd),
         ("environment_recreated", _ENV_RECREATED_NOTE if result.get("environment_recreated") else None),
         ("cwd_fallback", _cwd_fallback_note(result.get("cwd_fallback"))),
-        *_redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), command),
+        *_redact_spill_file(result.get("full_output_path"), result.get("output_total_chars"), command, env),
         ("verification_evidence", _verification_evidence(
             command, command_cwd, session_id or task_id or effective_task_id or "default",
             returncode, output, result.get("pipeline_status"))),

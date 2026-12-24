@@ -255,7 +255,8 @@ def _warn_missing_home_channels() -> None:
 
 def _restart_running_gateway(any_messaging: bool, supports_systemd: bool) -> None:
     """Already running: offer a restart only when this pass may have changed platform config —
-    a restart interrupts any active session, so it stays behind a prompt."""
+    a restart interrupts any active session, so it stays behind a prompt whose default, also taken when
+    nobody can answer, is no."""
     from hermes_cli.setup import print_error, prompt_yes_no
     from hermes_cli.gateway import (
         systemd_restart, launchd_restart, UserSystemdUnavailableError, SystemScopeRequiresRootError,
@@ -265,7 +266,7 @@ def _restart_running_gateway(any_messaging: bool, supports_systemd: bool) -> Non
     if supports_systemd and _system_scope_wizard_would_need_root():
         _print_system_scope_remediation("restart")
         return
-    if not (any_messaging and prompt_yes_no("  Restart the gateway to pick up changes?", True)):
+    if not (any_messaging and prompt_yes_no("  Restart the gateway to pick up changes?", False)):
         return
     try:
         if supports_systemd:

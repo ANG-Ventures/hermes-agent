@@ -9,7 +9,7 @@ origin (tools.web_tools) logger.
 import logging
 import re
 from typing import Any, List, Optional
-from tools.results import spill_session_text
+from tools.results import agent_readable_spill_path, spill_session_text
 
 logger = logging.getLogger("tools.web_tools")
 
@@ -100,12 +100,11 @@ def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str,
     if 0 <= (nl := tail.find("\n")) < tail_budget * 0.5:
         tail = tail[nl + 1:]
 
-    stored_path = _store_full_text(url, content)
+    stored = stored_path = _store_full_text(url, content)
     if stored_path:
         # The footer is read by the AGENT, whose read_file runs inside the active backend: render the
         # path where docker/modal/ssh/... see the mounted cache, not the host path (#72389, #81984).
-        from terminal_backends.credential_files import to_agent_visible_cache_path
-        stored_path = to_agent_visible_cache_path(stored_path)
+        stored_path = agent_readable_spill_path(stored_path)
     footer_lines = [
         "", "─" * 8 + " [TRUNCATED] " + "─" * 8,
         f"Showing {len(head):,} chars (head) + {len(tail):,} chars (tail) "
@@ -120,6 +119,10 @@ def _truncate_with_footer(content: str, url: str, char_limit: int) -> tuple[str,
             f"offset={middle_start_line} limit=200  (the file is the complete page; "
             f"raise/lower offset to page through it).",
         ]
+    elif stored:
+        footer_lines.append(
+            "Full text is not readable from this host; re-run web_extract with a larger char_limit "
+            f"(up to {_CHAR_LIMIT_CEILING:,}) to see the omitted middle.")
     else:
         footer_lines.append(
             "Full text could not be stored; re-run web_extract on a more "

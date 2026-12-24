@@ -1,10 +1,10 @@
 """Replace a gateway left running by an older Hermes on this install's own home.
 
 After an upgrade the old daemon keeps answering the home's control socket, but its ``identify`` has
-no ``runtime_protocol`` (it predates the session-authority runtime). Every client of this version
-ensures through :func:`hermes_cli.gateway_runtime.ensure_gateway_runtime` (the TUI bootstrap,
-Desktop's ``hermes gateway ensure``, ``hermes chat``), so ensure replaces that owner once, exactly as
-``hermes gateway stop`` would stop it (a planned-stop marker in the owner's home, then SIGTERM; a
+no ``runtime_protocol`` (it predates the session-authority runtime). In the fork no client stops it:
+:func:`hermes_cli.gateway_runtime.ensure_gateway_runtime` calls this only with ``replace_existing=True``,
+which nothing but a ``hermes gateway`` lifecycle command may pass (t_2f060952). The stop is exactly what
+``hermes gateway stop`` does (a planned-stop marker in the owner's home, then SIGTERM; a
 bounded wait; a start-time-guarded force kill), and then starts the current one the normal way.
 
 Refused, never stopped:
@@ -85,6 +85,17 @@ def _verified_owner(control: Path, payload: dict) -> tuple[int, Any] | str:
     except (TypeError, ValueError):
         return "owner_unverified"
     return pid, current
+
+
+def ownership_refusal(home: Path, *, timeout: float) -> str | None:
+    """Whose gateway answers for *home*, read-only: the :data:`REFUSAL_DETAIL` of one that is another
+    install's, a newer Hermes's or unverified; None when it is this install's own older gateway."""
+    try:
+        found = _identify(home, timeout=min(2.0, max(timeout, 0.1)))
+    except (OSError, ValueError, TypeError):
+        return None
+    verdict = _verified_owner(*found) if found is not None else None
+    return REFUSAL_DETAIL[verdict] if isinstance(verdict, str) else None
 
 
 def _write_planned_stop(control: Path, pid: int, start_time: Any) -> None:
