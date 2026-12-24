@@ -187,10 +187,24 @@ def test_synced_ssh_backend_keeps_the_synced_path(writer_home, monkeypatch):
     assert "~/.hermes/cache/web/" in _web_spill(writer_home, None)
 
 
-def test_old_copies_on_the_remote_are_pruned(writer_home, pool_worker):
-    stale = pool_worker.tmp / "hermes-results" / "out-old.txt"
-    stale.parent.mkdir()
-    stale.write_text("old")
-    os.utime(stale, (1, 1))
+def test_prune_removes_old_copies_and_spares_older_archives(writer_home, pool_worker):
+    archive = pool_worker.tmp / "hermes-results" / "toolu_old.txt"  # maybe_persist_tool_result's, maybe the last copy
+    stale = archive.parent / "cut" / "out-old.txt"
+    stale.parent.mkdir(parents=True)
+    for old in (archive, stale):
+        old.write_text("old")
+        os.utime(old, (1, 1))
     _terminal_spill(writer_home, pool_worker)
-    assert not stale.exists()
+    assert archive.exists() and not stale.exists()
+
+
+def test_docker_mount_at_the_same_path_is_shared(writer_home, monkeypatch):
+    """Hermes run as root: the host cache path and its container path are the same string."""
+    import tools.credential_files as cf
+    from tools.tool_result_storage import agent_readable_spill_path
+    monkeypatch.setenv("TERMINAL_ENV", "docker")
+    page = writer_home / "cache" / "web" / "page.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("x")
+    monkeypatch.setattr(cf, "map_cache_path_to_container", lambda host_path, **_kw: host_path)
+    assert agent_readable_spill_path(str(page)) == str(page)

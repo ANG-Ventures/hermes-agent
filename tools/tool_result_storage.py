@@ -306,11 +306,12 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
 
 def _backend_shares(host_path: str, visible: str) -> bool:
     """Whether the terminal backend can open *visible*, its name for *host_path*, with no copy."""
-    from tools.credential_files import _HOME_RELATIVE_BACKENDS, _terminal_backend
+    from tools.credential_files import _HOME_RELATIVE_BACKENDS, _terminal_backend, map_cache_path_to_container
     from tools.terminal_scope import terminal_env
     backend = _terminal_backend()
-    if visible == host_path:  # untranslated: right for backends that read the host filesystem only
-        return backend not in {"docker", "modal", *_HOME_RELATIVE_BACKENDS}
+    if visible == host_path:  # host filesystem backends, or a mount at the same path (root's own ~/.hermes)
+        return (backend not in {"docker", "modal", *_HOME_RELATIVE_BACKENDS}
+                or map_cache_path_to_container(host_path) is not None)
     # Mounted or synced, unless this ssh backend syncs nothing (every kanban pool worker).
     return backend != "ssh" or terminal_env("TERMINAL_SSH_SYNC_FILES", "true").strip().lower() in ("true", "1", "yes")
 
@@ -333,9 +334,10 @@ def agent_readable_spill_path(host_path: str, env=None) -> str | None:
             env = ensure_task_env("default")
         if env is None:
             return None
-        with open(host_path, encoding="utf-8", errors="replace", newline="") as fh:
-            content = fh.read()
-        storage_dir = _resolve_storage_dir(env)
+        with open(host_path, "rb") as fh:
+            content = fh.read().decode("utf-8", errors="replace")
+        # Own subdirectory: the prune below must not reach maybe_persist_tool_result's archives.
+        storage_dir = f"{_resolve_storage_dir(env)}/cut"
         remote_path = f"{storage_dir}/{_safe_result_filename(os.path.basename(host_path), content)}"
         if not _write_to_sandbox(content, remote_path, env):
             return None
