@@ -74,8 +74,8 @@ _HERMES_CORE_TOOLS = [
 # loaded registry after an update and imports this file against it.
 tool_registry.core_tool_names = frozenset(_HERMES_CORE_TOOLS)
 
-# Webhook payloads are untrusted third-party content: no file/system execution.
-_HERMES_WEBHOOK_SAFE_TOOLS = ["web_search", "web_extract", "vision_analyze", "clarify"]
+# Webhook payloads are untrusted third-party content: no file/system execution. No ``clarify``: nobody can answer.
+_HERMES_WEBHOOK_SAFE_TOOLS = ["web_search", "web_extract", "vision_analyze"]
 
 
 def _ts(description, tools=(), includes=(), **extra):
