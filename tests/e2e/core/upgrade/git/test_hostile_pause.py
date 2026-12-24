@@ -60,7 +60,9 @@ from tests.e2e.core.upgrade.git import _git_world as G
 from tests.e2e.core.upgrade import _install_helpers as I
 from tests.e2e.core.upgrade.handoff._nshost import NamespaceHost
 
-pytestmark = G.PYTESTMARK
+pytestmark = [*G.PYTESTMARK, pytest.mark.slow_test(
+    900, reason="real `hermes update` runs with gateways in the call: up to 389 s on a loaded 32-thread pool host; "
+                "three cells stopped at the 60 s wall on ubuntu-latest (t_d337d4bc)")]
 
 PAUSED = "⏸ Paused for the update"
 RESTARTED = "▶ Restarted paused gateway(s)"

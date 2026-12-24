@@ -31,6 +31,8 @@ pytestmark = [
     pytest.mark.platforms("linux"),
     pytest.mark.live_system_guard_bypass,
     pytest.mark.skipif(H.sandbox_required_reason() is not None, reason=str(H.sandbox_required_reason())),
+    pytest.mark.slow_test(450, reason="the first update of a fresh home provisions its tools and venv before it fetches: 141 s alone, 205 s loaded "
+                                      "on a 32-thread pool host; stopped at the 60 s wall on ubuntu-latest (t_d337d4bc)"),
 ]
 
 REFUSAL = "Another Hermes update is already running"

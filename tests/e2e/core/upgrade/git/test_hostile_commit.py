@@ -56,6 +56,8 @@ pytestmark = [
     pytest.mark.skipif(H.sandbox_required_reason() is not None, reason=str(H.sandbox_required_reason())),
     pytest.mark.skipif(shutil.which("git") is None, reason="git required"),
     pytest.mark.skipif(I.real_uv() is None, reason="uv required"),
+    pytest.mark.slow_test(900, reason="a killed or failed `hermes update` plus the launch that heals it in the call; "
+                                      "9 of 11 cells stopped at the 60 s wall on ubuntu-latest (t_d337d4bc)"),
 ]
 
 REAL_GIT = shutil.which("git") or "git"
