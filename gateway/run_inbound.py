@@ -2029,6 +2029,7 @@ class GatewayInboundMixin:
         event._voice_diag = _voice_diag_summary(_clips, _n, getattr(self.config, "stt_enabled", True))
         _voice_diag("transcribed", event, **event._voice_diag)
         inbound_record.attach_transcript(event, audio_paths, _clips)
+        inbound_record.attach_own_transcripts(event, _clips)
         # Echo each successful transcript back immediately when configured so users can verify STT
         # quality in real time. On transcription failure do NOT send a hardcoded notice: that
         # bypassed the LLM and produced two replies; enrichment leaves one neutral marker instead.
@@ -3007,6 +3008,7 @@ class GatewayInboundMixin:
         event._voice_diag = _voice_diag_summary(_clips, _n, getattr(self.config, "stt_enabled", True))
         _voice_diag("transcribed", event, **event._voice_diag)
         inbound_record.attach_transcript(event, audio_paths, _clips)
+        inbound_record.attach_own_transcripts(event, _clips)
         event._gateway_pending_stt_text = enriched_text
         event._gateway_pending_stt_transcripts = list(successful_transcripts)
         return enriched_text, successful_transcripts

@@ -124,6 +124,15 @@ class MessageEvent:
     # An internal item that absorbed a person's message (platforms.base._note_absorbed_person_input):
     # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
     _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
+    # Whose attachments these are (t_73b5f25b): the first N of ``media_urls`` came with the sender's own message,
+    # the rest from the message replied to or forwarded. None = the adapter does not say. Set by Discord; the
+    # platforms with an ``inbound_record`` say it there.
+    _sender_media_count: Optional[int] = field(default=None, init=False, repr=False, compare=False)
+    # The message is a forward: neither its text nor its clips are the sender's words.
+    _forwarded: bool = field(default=False, init=False, repr=False, compare=False)
+    # The gateway's STT of the sender's OWN clips (inbound_record.attach_own_transcripts); None = no clip went
+    # through STT, or whose clip it is is unknown.
+    _own_transcripts: Optional[tuple] = field(default=None, init=False, repr=False, compare=False)
     # Run-owned final presentation snapshot; never deserialized from ingress metadata.
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
 

@@ -2795,6 +2795,7 @@ class GatewayTurnMixin:
                 channel_prompt=_turn_channel_prompt, moa_config=getattr(event, "_moa_config", None),
                 title_user_message=prepared.title_user_message,
                 persist_user_message=prepared.persist_user_message,
+                sender_words=inbound_record.sender_words(event),
                 persist_user_timestamp=prepared.persist_user_timestamp,
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 reply_expected=event.reply_expected,
@@ -4918,6 +4919,7 @@ class GatewayTurnMixin:
                 event_message_id=next_message_id, inbound_message_id=next_inbound_id,
                 channel_prompt=next_channel_prompt, message_type=next_message_type,
                 persist_user_message=next_persist_message,
+                sender_words=inbound_record.sender_words(pending_event),
                 persist_user_timestamp=next_persist_timestamp,
                 persist_user_display_kind=next_display_kind,
                 reply_expected=next_reply_expected,
@@ -5283,6 +5285,7 @@ class GatewayTurnMixin:
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        sender_words: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -5333,7 +5336,7 @@ class GatewayTurnMixin:
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
             channel_prompt=channel_prompt, moa_config=moa_config,
             title_user_message=title_user_message,
-            persist_user_message=persist_user_message,
+            persist_user_message=persist_user_message, sender_words=sender_words,
             persist_user_timestamp=persist_user_timestamp,
             persist_user_display_kind=persist_user_display_kind,
             reply_expected=reply_expected,

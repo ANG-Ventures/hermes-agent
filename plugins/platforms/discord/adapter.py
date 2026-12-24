@@ -8153,7 +8153,14 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             ) if auto_threaded_channel is not None else None,
         )
         media_urls, media_types, media_text_inlined, pending_text_injection = await self._collect_attachment_media(
-            all_attachments)
+            list(message.attachments))
+        sender_media_count = len(media_urls)
+        if snapshot_attachments or referenced_attachments:   # forwarded or replied to: not the sender's own
+            _urls, _types, _inlined, _injection = await self._collect_attachment_media(
+                snapshot_attachments + referenced_attachments)
+            media_urls, media_types = media_urls + _urls, media_types + _types
+            media_text_inlined = media_text_inlined + _inlined
+            pending_text_injection = "\n\n".join(filter(None, (pending_text_injection, _injection))) or None
         event_text = normalized_content
         if pending_text_injection:
             event_text = f"{pending_text_injection}\n\n{event_text}" if event_text else pending_text_injection
@@ -8218,6 +8225,8 @@ class DiscordAdapter(DiscordMediaMixin, BasePlatformAdapter):
             timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
             channel_context=_channel_context,
         )
+        event._sender_media_count = sender_media_count
+        event._forwarded = bool(getattr(message, "message_snapshots", None))
         if (
             getattr(getattr(message, "author", None), "bot", False)
             and self._is_bot_tag_debounce_continuation(message)

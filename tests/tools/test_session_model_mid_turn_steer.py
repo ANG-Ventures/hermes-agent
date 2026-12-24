@@ -6,10 +6,16 @@ as the pre-API inject does; the tool is then dispatched from a worker thread as 
 """
 
 import asyncio
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from gateway.config import GatewayConfig
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.session import SessionEntry
+from gateway.turn_context import TurnContext
 from agent.interrupt_control import InterruptControlMixin
 from tests.tools.test_session_model_speed import _Rig, _source, _not_a_kanban_worker  # noqa: F401
 
@@ -387,3 +393,226 @@ async def test_a_disable_steer_still_allows_the_off_value(tmp_path, monkeypatch,
     _steer(rig, agent, decline)
     out = await rig.call(action="set", **args)
     assert not _refused(out), out
+
+
+# ------------------------------------------------------------ spoken words (t_73b5f25b)
+# The STT provider is the only stub on the transcript's way: the clip goes through the gateway's real inbound
+# preparation (opener) or busy steer (mid-turn) into the tool's consent.
+
+_CLIP = "/tmp/own.ogg"
+_OTHER_CLIP = "/tmp/other.ogg"
+_PLACEHOLDER = "(The user sent a message with no text content)"
+_MODEL = "gpt-6-astra"
+_ASK = f"Okay, I obviously said {_MODEL} in my audio message. Switch to {_MODEL} at medium effort."
+
+
+def _voice(text=_PLACEHOLDER, *, user="ace", own=1, clips=(_CLIP,), forwarded=False, **kw):
+    """A Discord voice message as the adapter builds it (tests/gateway/test_discord_producer_matrix.py)."""
+    event = MessageEvent(text=text, message_type=MessageType.VOICE, source=_source("901", user_id=user),
+                         message_id="m9", media_urls=list(clips), media_types=["audio/ogg"] * len(clips), **kw)
+    event._sender_media_count = own
+    event._forwarded = forwarded
+    return event
+
+
+def _stt(monkeypatch, said):
+    """``said``: one transcript, or ``{path: transcript}``; a None transcript is a failed clip."""
+    def _transcribe(path, *_a, **_k):
+        text = said.get(path) if isinstance(said, dict) else said
+        return {"success": text is not None, "transcript": text or "", "provider": "stub", "error": "bad audio"}
+    monkeypatch.setattr("tools.transcription_tools.transcribe_audio", _transcribe)
+    monkeypatch.setattr("tools.transcription_tools.transcribe_audio_local_fallback", _transcribe)
+
+
+def _voice_rig(tmp_path, monkeypatch, said):
+    from hermes_cli.model_switch import ModelSwitchResult
+    _stt(monkeypatch, said)
+    rig = _Rig(tmp_path, monkeypatch)
+    r = rig.runner
+    r.config = GatewayConfig(stt_enabled=True, stt_echo_transcripts=False)
+    r._preview_agent_model_switch = lambda key, model: (
+        ModelSwitchResult(success=True, new_model=model, target_provider="openai-codex"), None)
+    return rig
+
+
+async def _open(rig, event, *, agent=None, followup=False, **args):
+    """Run ``event`` as a turn's opener through the real turn preparation and TurnRunner; the "model" makes one
+    ``session_model set`` call. Returns the tool's answer. ``followup``: ``event`` was queued behind a turn."""
+    r = rig.runner
+    entry = SessionEntry(session_id="s1", session_key=rig.ka, created_at=datetime(2026, 1, 1),
+                         updated_at=datetime(2026, 1, 1))
+    r._get_proxy_url = lambda: None
+    r.hooks = SimpleNamespace(emit=AsyncMock())
+    r._hmwa_resolve_session = AsyncMock(return_value=(event.source, entry, rig.ka))
+    r._hmwa_open_session = AsyncMock(return_value=(False, False))
+    r._set_session_env = lambda context: {}
+    r._clear_session_env = lambda tokens: None
+    r._pinned_session_context_prompt = lambda *a, **k: ""
+    for name in ("_hmwa_acquire_turn_lease", "_mark_durable_active_turn", "_hmwa_first_contact_notes",
+                 "_persist_prompt_pins", "_refresh_agent_cache_message_count", "_run_agent_deliver_first_response"):
+        setattr(r, name, AsyncMock())
+    r._async_session_store = SimpleNamespace(_store=r.session_store, load_transcript=AsyncMock(return_value=[]))
+    r._hmwa_run_session_hygiene = AsyncMock(return_value=[])
+    r._voice_channel_sidecar_note = lambda *a: None
+    r._bind_adapter_run_generation = lambda *a: None
+    r._session_run_generation[rig.ka] = 1
+    display = SimpleNamespace(**{n: getattr(TurnContext(), n) for n in r._DISPLAY_TO_TURN_CTX})
+    display.platform_key, display.resolve_display_setting = "discord", lambda *a: False
+    r._run_agent_display_settings = lambda source: display
+    agent = agent or _Agent("")
+    rig.start_turn("")
+    out = {}
+
+    def _model_turn(api_message, **kw):
+        agent._persist_user_message_override = kw.get("persist_user_message")
+        agent._turn_user_row = {"role": "user", "content": api_message}
+        rig.runner._running_agents[rig.ka] = agent
+        out["seen"] = api_message
+        out["tool"] = asyncio.run_coroutine_threadsafe(rig.call(action="set", **args), loop).result(20)
+        return {"final_response": "ok", "messages": []}
+
+    agent.run_conversation = _model_turn
+    loop = asyncio.get_running_loop()
+
+    class _Ran(BaseException):
+        pass
+
+    def _wiring(ctx, worker, *_a):
+        worker._native_image_run_message = lambda: ctx.message
+        out["turn"] = asyncio.ensure_future(asyncio.to_thread(
+            worker._run_conversation_with_approval, agent, [], None, ctx.persist_user_message, None))
+        raise _Ran
+
+    r._run_agent_bind_turn_wiring = _wiring
+    r._run_agent = r._run_agent_inner
+    with pytest.raises(_Ran):
+        if followup:
+            from gateway import queue_mgmt
+            ctx = TurnContext(source=rig.a, session_id="s1", session_key=rig.ka, run_generation=1, history=[])
+            queue_mgmt.mark_inflight(r, rig.ka, event, generation=1)
+            await r._run_agent_queued_followup(ctx, rig.adapter, event.text, event, {}, {"messages": []}, None)
+        else:
+            await r._handle_message_with_agent(event, event.source, rig.ka, 1)
+    await out["turn"]
+    return out["tool"], out["seen"]
+
+
+def _model_refused(out):
+    return "is not named in the user's message" in out.get("error", "")
+
+
+# The 20:55 message: a voice reply to a bot message, with Discord channel backfill.
+_REPLY = {"reply_to_message_id": "m1", "reply_to_text": "Still on the old model.", "reply_to_is_own_message": True,
+          "channel_context": "[Context around the replied-to message]\n[bot] Still on the old model."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup", [False, True])
+@pytest.mark.parametrize("said,event,args", [
+    (_ASK, {}, {"effort": "medium"}),
+    (_ASK, _REPLY, {"effort": "medium"}),
+    ("switch over please", {"text": f"to {_MODEL}", **_REPLY}, {}),              # typed names it, voice does not
+    (_ASK, {"text": "see my note", **_REPLY}, {}),                              # voice names it, typed does not
+    ({_CLIP: _ASK, _OTHER_CLIP: "good morning"}, {"clips": (_CLIP, _OTHER_CLIP), **_REPLY}, {}),
+], ids=["plain", "reply with context", "typed names it", "voice beside typed", "reply to a clip"])
+async def test_voice_opener_counts(tmp_path, monkeypatch, said, event, args, followup):
+    rig = _voice_rig(tmp_path, monkeypatch, said)
+    out, seen = await _open(rig, _voice(**event), followup=followup, model=_MODEL, **args)
+    assert out.get("status") == "queued", (out, seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("followup", [False, True])
+@pytest.mark.parametrize("said,event", [
+    ("what do you think", {"reply_to_message_id": "m1", "reply_to_text": f"Switch to {_MODEL}?"}),
+    ("what do you think", {"channel_context": f"[bot] switch to {_MODEL}"}),
+    (f"don't switch to {_MODEL}", _REPLY),
+    (_ASK, {"own": 0, "forwarded": True}),
+    (_ASK, {"own": 0, "text": "what does he say here?"}),                       # typed reply to another's clip
+    ({_CLIP: "what does he say", _OTHER_CLIP: _ASK}, {"clips": (_CLIP, _OTHER_CLIP)}),
+    (None, _REPLY),
+], ids=["quoted", "backfill", "negated", "forwarded", "reply to another's clip", "voice reply to another's clip",
+        "stt failed"])
+async def test_voice_opener_others_words_do_not_count(tmp_path, monkeypatch, said, event, followup):
+    rig = _voice_rig(tmp_path, monkeypatch, said)
+    out, seen = await _open(rig, _voice(**event), followup=followup, model=_MODEL)
+    assert _model_refused(out) and rig.nothing_queued(), (out, seen)
+
+
+@pytest.mark.asyncio
+async def test_spoken_words_do_not_count_in_the_next_turn(tmp_path, monkeypatch):
+    """A cached agent's next opener has no clip: an operator wake quoting nothing the owner said."""
+    rig = _voice_rig(tmp_path, monkeypatch, _ASK)
+    agent = _Agent("")
+    assert (await _open(rig, _voice(), agent=agent, effort="medium"))[0].get("status") == "queued"
+    wake = MessageEvent(text="[kanban] card t_1 moved", source=rig.a, internal=True)
+    out, _seen = await _open(rig, wake, agent=agent, model=_MODEL)
+    assert _model_refused(out), out
+
+
+async def _voice_steer(rig, agent, event):
+    """The gateway's busy path for a voice follow-up: transcribe, steer, then the pre-API inject."""
+    rig.runner._session_state(rig.ka).turn.agent = agent
+    assert await rig.runner._steer_busy_followup(event, rig.ka, agent) == "steered"
+    assert agent._drain_pending_steer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [{}, _REPLY, {"text": "see my note"}], ids=["plain", "reply", "typed too"])
+async def test_voice_steer_counts(tmp_path, monkeypatch, event):
+    rig = _voice_rig(tmp_path, monkeypatch, _ASK)
+    _r, agent = _turn(rig, "check the tablets")
+    await _voice_steer(rig, agent, _voice(**event))
+    out = await rig.call(action="set", model=_MODEL, effort="medium")
+    assert out.get("status") == "queued", out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said,event", [
+    (_ASK, {"user": "someone-else"}),
+    (_ASK, {"own": 0, "forwarded": True}),
+    (_ASK, {"own": 0}),
+    (_ASK, {"own": None}),
+    (f"don't switch to {_MODEL}", {}),
+    ("what do you think", {"reply_to_message_id": "m1", "reply_to_text": f"Switch to {_MODEL}?"}),
+], ids=["another sender", "forwarded", "another's clip", "unknown owner", "negated", "quoted"])
+async def test_voice_steer_others_words_do_not_count(tmp_path, monkeypatch, said, event):
+    rig = _voice_rig(tmp_path, monkeypatch, said)
+    _r, agent = _turn(rig, "check the tablets")
+    await _voice_steer(rig, agent, _voice(**event))
+    out = await rig.call(action="set", model=_MODEL)
+    assert _model_refused(out) and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+async def test_merged_voice_steer_does_not_count(tmp_path, monkeypatch):
+    from gateway import inbound_record
+    rig = _voice_rig(tmp_path, monkeypatch, _ASK)
+    _r, agent = _turn(rig, "check the tablets")
+    event = _voice()
+    inbound_record.mark_merged(event)
+    await _voice_steer(rig, agent, event)
+    assert _model_refused(await rig.call(action="set", model=_MODEL))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record,counts", [({}, True), ({"forwarded": True}, False), ({"kind": "text"}, False)])
+async def test_telegram_voice_steer_reads_its_record(tmp_path, monkeypatch, record, counts):
+    rig = _voice_rig(tmp_path, monkeypatch, _ASK)
+    _r, agent = _turn(rig, "check the tablets")
+    await _voice_steer(rig, agent, _voice("", own=None, metadata=_tg(None, message_id="m9", **{"kind": "voice", **record})))
+    out = await rig.call(action="set", model=_MODEL)
+    assert (out.get("status") == "queued") if counts else _model_refused(out), out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said,args,ok", [
+    ("priority speed please", {"speed": "fast"}, True),
+    ("priority speed or normal speed", {"speed": "fast"}, False),
+    ("think harder", {"effort": "xhigh"}, False),
+    ("use extra high effort", {"effort": "xhigh"}, True),
+])
+async def test_spoken_effort_and_speed_follow_the_typed_rules(tmp_path, monkeypatch, said, args, ok):
+    rig = _voice_rig(tmp_path, monkeypatch, said)
+    out, _seen = await _open(rig, _voice(**_REPLY), **args)
+    assert (out.get("status") == "queued") is ok, out

@@ -102,9 +102,14 @@ def _refusal() -> str | None:
 def _current_user_text(runner, session_key: str) -> str:
     """Text the sender wrote in the message that opened the running turn ('' when unknown).
 
-    The persisted override is the sender's own text whenever the gateway wrapped the API copy
+    A message with a transcribed voice clip: the gateway's own account of what its sender said in it
+    (gateway.inbound_record.sender_words), never the assembled turn text. Otherwise
+    the persisted override is the sender's own text whenever the gateway wrapped the API copy
     (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    words = getattr(agent, "_turn_sender_words", None)
+    if isinstance(words, str):
+        return words
     content = getattr(agent, "_persist_user_message_override", None)
     if content is None:
         row = getattr(agent, "_turn_user_row", None) or {}
@@ -122,7 +127,7 @@ def _current_user_text(runner, session_key: str) -> str:
 
 
 def _turn_texts(runner, session_key: str) -> list:
-    """The opener's text, then the raw typed text of each mid-turn steer from the SAME sender
+    """The opener's text, then the typed or spoken words of each mid-turn steer from the SAME sender
     delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone."""
     opener = _current_user_text(runner, session_key)
     try:

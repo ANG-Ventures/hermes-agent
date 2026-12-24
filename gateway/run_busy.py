@@ -261,7 +261,7 @@ _STEER_ENTRIES_ATTR = "_gateway_steer_entries"
 _STEER_DRAINED_ATTR = "_gateway_steer_drained"
 _STEER_LOCK_ATTR = "_gateway_steer_lock"
 _STEER_ENTRIES_MAX = 64
-# ``(turn row, sender id, raw typed text)`` of each person's plain-text steer drained into the turn whose
+# ``(turn row, sender id, typed or spoken words)`` of each person's text or voice steer drained into the turn whose
 # user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
 _TURN_STEERS_ATTR = "_gateway_turn_steers"
 # The longest a mid-turn image's vision description may hold the session's steer order (t_086da8be).
@@ -392,12 +392,17 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
 
 
 def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
-    """``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment,
-    voice, image or inlined file text counts as the sender's words for session_model. A batch that merged
+    """``(sender id, raw typed text)`` of a person's plain text message, or ``(sender id, his words)`` of one
+    whose own voice clip the gateway transcribed (``inbound_record.sender_words``), else None: no other
+    attachment, image or inlined file text counts as the sender's words for session_model. A batch that merged
     several messages is refused: its text need not all be the sender's (the batch keeps the first source).
     Where the adapter kept an inbound record (Telegram), a forwarded message is refused and the text is the
     record's raw message text, not the event text the adapter expanded (hidden link targets)."""
     try:
+        if not internal and getattr(event, "_own_transcripts", None):
+            from gateway import inbound_record
+            sender, words = getattr(event.source, "user_id", None), inbound_record.sender_words(event)
+            return (str(sender), words) if sender and words else None
         if (internal or event is None or getattr(event, "internal", False)
                 or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
                 or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
@@ -413,7 +418,7 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> List[str]:
-    """Raw typed text of each plain-text steer from *sender_id* recorded in and drained into *agent*'s
+    """The sender's words (``_steer_consent``) in each steer from *sender_id* recorded in and drained into *agent*'s
     running turn, oldest first. Raises on anything unexpected (no lock, a malformed entry, a turn over
     the cap): the caller then reads the opener alone."""
     if not sender_id:

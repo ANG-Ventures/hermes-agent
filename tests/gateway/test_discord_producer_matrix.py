@@ -140,3 +140,39 @@ def test_cron_seed_converges_to_inbound(lane, monkeypatch):
     assert mirror.called, "Cron seed was refused before it reached the chat's session"
     assert mirror.call_args.kwargs["session_id"] == human.session_id
     assert {entry.session_key for entry in runner.session_store.snapshot_entries()} == {human.session_key}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own,quoted,forwarded,count,clips", [
+    (["own"], [], [], 1, ["own"]),
+    (["own"], ["bot"], [], 1, ["own"]),      # a voice reply to a message that has its own clip
+    ([], ["bot"], [], 0, []),                # a typed reply to someone's clip
+    ([], [], ["fwd"], 0, []),
+])
+async def test_event_says_which_clips_are_the_senders(lane, own, quoted, forwarded, count, clips):
+    """t_73b5f25b: session_model consent counts the sender's own clip, never one he replied to or forwarded."""
+    from gateway import inbound_record
+    runner, adapter, channel, source, human, received = lane
+
+    def att(name):
+        return SimpleNamespace(content_type="audio/ogg", filename=f"{name}.ogg", url=f"/tmp/{name}.ogg", size=1,
+                               is_voice_message=lambda: True)
+
+    async def cache(attachment, ext):
+        return attachment.url
+    adapter._cache_discord_audio = cache
+    author = SimpleNamespace(id=456, name="user", display_name="user", bot=False)
+    reference = None
+    if quoted:
+        replied = SimpleNamespace(id=5, content="hi", author=author, attachments=[att(n) for n in quoted])
+        reference = SimpleNamespace(message_id=5, resolved=replied)
+    message = SimpleNamespace(
+        channel=channel, content="", author=author, guild=None, id=789, attachments=[att(n) for n in own],
+        message_snapshots=[SimpleNamespace(content="", attachments=[att(n) for n in forwarded])] if forwarded else [],
+        mentions=[], reference=reference, created_at=datetime.now(), type=None)
+    assert await adapter._handle_message(message)
+    event = received[0]
+    assert event.media_urls == [f"/tmp/{n}.ogg" for n in own + forwarded + quoted]
+    assert event._sender_media_count == count and event._forwarded is bool(forwarded)
+    inbound_record.attach_own_transcripts(event, [{"path": u, "transcript": u[5:-4]} for u in event.media_urls])
+    assert list(event._own_transcripts) == clips

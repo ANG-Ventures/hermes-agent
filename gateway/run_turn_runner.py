@@ -2335,9 +2335,11 @@ class TurnRunner:
                     _close_steer()
                 return {"final_response": "", "messages": [], "api_calls": 0, "interrupted": True,
                         "completed": False, "stale_run_generation": True}
+            agent._turn_sender_words = ctx.sender_words   # read by the session_model tool's consent
             with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                 return agent.run_conversation(api_message, **kwargs)
         finally:
+            agent._turn_sender_words = None   # the cached agent's next turn may have no clip
             unregister_gateway_notify(session_key)
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
             # run (interrupt, completion, gateway shutdown). Idempotent.

@@ -122,6 +122,41 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
     event.metadata = {**meta, KEY: rec}
 
 
+def attach_own_transcripts(event: Any, clips: Any) -> None:
+    """Note which of the STT results (``clips``, as in ``attach_transcript``, which runs first) are the SENDER'S own
+    speech, for the session_model tool's consent (t_73b5f25b). A platform with a record says it there; Discord by
+    ``_sender_media_count``. Neither: None (unknown). In memory only: never persisted, never logged."""
+    rec = display_metadata(event).get(KEY)
+    count = getattr(event, "_sender_media_count", None)
+    if isinstance(rec, dict):
+        own = [rec.get("transcript")]
+    elif isinstance(count, int):
+        media = list(getattr(event, "media_urls", None) or [])
+        paths = set(media[:count]) - set(media[count:])
+        own = [c.get("transcript") for c in clips or [] if c.get("path") in paths]
+    else:
+        event._own_transcripts = None
+        return
+    event._own_transcripts = tuple(tx for tx in own if isinstance(tx, str) and tx.strip())
+
+
+def sender_words(event: Any) -> Any:
+    """What the sender of a message with transcribed clips said in it: his own clips' transcripts, then his typed
+    text. Never a reply quote, channel backfill, inlined file text, or a clip he forwarded or replied to. None
+    when there is nothing to say it from (no clip, unknown clip owner, merged or internal event): the reader then
+    keeps its own rule for the turn text (t_73b5f25b)."""
+    own = getattr(event, "_own_transcripts", None)
+    if own is None or getattr(event, "internal", False) or getattr(event, "inbound_merged", False):
+        return None
+    rec = display_metadata(event).get(KEY) or {}
+    if rec.get("merged"):
+        return None
+    if rec.get("forwarded") or getattr(event, "_forwarded", False):
+        return ""
+    typed = rec.get("text") if rec else None if any(event.media_text_inlined or ()) else event.text
+    return "\n".join([*own, typed or ""]).strip()
+
+
 def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only

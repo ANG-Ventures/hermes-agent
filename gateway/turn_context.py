@@ -67,6 +67,8 @@ class TurnContext:
     moa_config: Optional[dict] = None
     title_user_message: Optional[str] = None
     persist_user_message: Optional[Any] = None
+    # inbound_record.sender_words of the message that opened the turn; None when it had no transcribed clip.
+    sender_words: Optional[str] = None
     persist_user_timestamp: Optional[float] = None
     # display_kind of the persisted user row for a self-injected turn; DB-only, never sent.
     # "internal_notification" for async-delegation/background notifications (#82888).
