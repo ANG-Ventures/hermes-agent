@@ -633,9 +633,11 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
 
 
 # Kept out of every hint probe: a probe keeps a bounded number of files, and files the read rules refuse
-# would push allowed ones out of it. ``_read_refused`` is the rule; these names are its bulk.
-_HINT_REFUSED_GLOBS = " ".join(
-    f"--iglob '!{name}'" for name in (*sorted(_BLOCKED_PROJECT_ENV_BASENAMES), "browser-profile", "mcp-tokens", ".hub"))
+# would push allowed ones out of it. ``_read_refused`` is the rule; these are the names it refuses anywhere.
+# A file type, not a glob: a glob would also skip a readable folder of that name (a ``.env`` virtualenv).
+_HINT_REFUSED_TYPE = " ".join(
+    f"--type-add 'refusedenv:{re.sub('[a-z]', lambda c: f'[{c[0]}{c[0].upper()}]', name)}'"
+    for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES)) + " --type-not refusedenv"
 _HIDDEN_MATCH_BOUND = 1000  # files; a list this long proves nothing about the rest
 
 
@@ -1125,7 +1127,7 @@ class Searcher:
             else:
                 glob_expr_probe = glob_expr
             # --with-filename: for a single file rg prints a bare count, with no path to check.
-            probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe, _HINT_REFUSED_GLOBS,
+            probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe, _HINT_REFUSED_TYPE,
                            "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
             counts, _code = self._rg_hint_counts(probe_words, 50, timeout=30)
             allowed = sorted(p for p in counts if not self._read_refused(p))
@@ -1141,8 +1143,9 @@ class Searcher:
     def _read_refused(self, path: str) -> bool:
         """Whether the read rules refuse ``path`` (as the search backend names it). A hint must
         not name or count such a file: that would confirm guesses about its content. ``path`` is
-        not normalised first: ``link/../auth.json`` sits beside the link's target, not the link."""
-        return bool(get_read_block_error(self.shell.native_path(path)))
+        not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
+        A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
+        return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path)))
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal
@@ -1172,7 +1175,7 @@ class Searcher:
 
         def matching(flags: str) -> Optional[dict[str, int]]:
             words = [self._quote_executable(rg_executable), flags, "--count --with-filename",
-                     f"{glob_expr} {self._search_prune_glob_args()}", _HINT_REFUSED_GLOBS,
+                     f"{glob_expr} {self._search_prune_glob_args()}", _HINT_REFUSED_TYPE,
                      "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
             counts, code = self._rg_hint_counts(words, _HIDDEN_MATCH_BOUND, timeout)
             return counts if code in (0, 1) and len(counts) < _HIDDEN_MATCH_BOUND else None

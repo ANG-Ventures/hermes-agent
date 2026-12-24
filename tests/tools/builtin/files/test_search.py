@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -690,6 +691,43 @@ def test_a_refused_file_with_a_line_break_in_its_name_is_not_named(
         pattern, f"t-ig-sep-{transport}-{ord(sep)}-{home}-{roots}-{limit}-{pattern}",
         ",".join(str(catch_all / root) for root in roots.split(",")), limit=limit)
     assert hit == miss and "report." not in hit and "tail." not in hit
+
+
+_FOUR_ANSWERS = pytest.mark.parametrize("roots, limit, pattern", [
+    ("seen", 50, "NOTE_TOKEN"), ("seen", 1, "NOTE_TOKEN"), ("dark", 50, "NOTE_TOKEN"), ("seen,dark", 50, "NOTE_TOKEN"),
+], ids=["partial", "cut", "zero-match", "merged"])
+
+
+@_FOUR_ANSWERS
+@pytest.mark.parametrize("folder", ["browser-profile", "mcp-tokens", "skills/.hub", ".env"])
+def test_a_folder_named_like_a_refused_one_is_refused_only_in_a_hermes_home(
+        catch_all, monkeypatch, transport, folder, roots, limit, pattern):
+    """The probes skipped these names everywhere, so ``none match`` was said of a readable project file."""
+    (catch_all / "seen" / "z.py").write_text("NOTE_TOKEN = 1\n")
+    inside = catch_all / roots.split(",")[-1] / folder / "example.txt"
+    path = ",".join(str(catch_all / root) for root in roots.split(","))
+    task = f"t-ig-folder-{transport}-{folder}-{roots}-{limit}"
+    hit, miss = _said_on_hit_and_miss([inside], "NOTE_TOKEN = 1\n", pattern, task, path, limit=limit)
+    assert str(inside) in hit and str(inside) not in miss
+    if folder != ".env":  # the rules refuse a file of that name, not a folder
+        monkeypatch.setenv("HERMES_HOME", str(inside.parents[len(Path(folder).parts)]))
+        hit, miss = _said_on_hit_and_miss([inside], "NOTE_TOKEN = 1\n", pattern, f"{task}-home", path, limit=limit)
+        assert hit == miss and "example.txt" not in hit
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs a filesystem that keeps names that are not UTF-8")
+@_FOUR_ANSWERS
+def test_a_refused_file_below_a_name_that_is_not_utf8_is_not_named(
+        catch_all, monkeypatch, transport, roots, limit, pattern):
+    """The name was decoded with U+FFFD in it, and that other path passed the read check."""
+    (catch_all / "seen" / "z.py").write_text("NOTE_TOKEN = 1\n")
+    home = catch_all / roots.split(",")[-1] / os.fsdecode(b"h\xff") / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    hit, miss = _said_on_hit_and_miss(
+        [home / "vault" / "report.txt"], "NOTE_TOKEN = 1\n", pattern, f"t-ig-utf8-{transport}-{roots}-{limit}",
+        ",".join(str(catch_all / root) for root in roots.split(",")), limit=limit)
+    assert hit == miss and "report." not in hit
+    assert ("not valid UTF-8" in hit) is ("Complete:" in hit)
 
 
 @pytest.mark.parametrize("option", ["--color=always", "--pretty", "--path-separator=|"])
