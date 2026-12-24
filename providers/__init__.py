@@ -1150,6 +1150,7 @@ def bundled_profiles() -> list[ProviderProfile]:
             sys.modules[name] = module  # relative imports inside the plugin
             try:
                 spec.loader.exec_module(module)
+                publish_profiles(module, collected.append)  # an SDK package only declares its profiles
             except Exception as exc:  # health: allow BLE001 -- one broken plugin never breaks the catalog
                 logger.debug("provider catalog skipped %s: %s", child.name, exc)
     finally:

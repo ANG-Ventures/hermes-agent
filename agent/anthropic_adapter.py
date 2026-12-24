@@ -921,6 +921,8 @@ def build_anthropic_client(
     ``provider`` is the route's provider id, so the wire auth style agrees with
     :func:`anthropic_route_is_oauth` for the same route; with ``requested_provider`` it names the
     custom entry whose ``extra_headers`` the client sends."""
+    from agent.fork_ext.relay_headers import require_loopback_lane
+    require_loopback_lane(base_url, provider, requested_provider)
     sdk = _require_sdk("the Anthropic provider")
     # A kimi-oauth access token is a 15-minute JWT. Every rebuild site (agent init, /model
     # switch, fallback activation, credential rotation, auxiliary clients) funnels through

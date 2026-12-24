@@ -2,15 +2,18 @@
 
 The lane is claude-pool ``gemini_credit_relay.py`` behind the loopback door on :18834: chat completions
 only, one prepay key, caller token in ``GEMINI_ELR_KEY``. Same lane shape as the fleet's ``openai-elr``
-user plugin. That one writes the auth, picker and overlay tables itself; a bundled profile must not (it is
-also executed by ``providers.bundled_profiles()``, which may not touch a registry) and need not: core
-mirrors every registered profile into those tables.
+user plugin, but declared through the SDK: core mirrors the profile into the auth, picker and overlay tables.
+
+Loopback only: ``agent.fork_ext.relay_headers.require_loopback_lane`` refuses a ``GEMINI_ELR_BASE_URL`` on
+another host before a client is built, so the caller key and the prompt never leave this machine.
 """
 
 import os
 
-from providers import register_provider
-from providers.base import ProviderProfile
+from hermes_sdk import Plugin
+from hermes_sdk.providers import ProviderProfile
+
+plugin = Plugin()
 
 NAME = "gemini-elr"
 # Must match claude-pool gemini_credit_lane.py models() with premium off: the relay refuses anything else.
@@ -30,7 +33,7 @@ class GeminiElrProfile(ProviderProfile):
         return bare if bare != model else None
 
 
-register_provider(GeminiElrProfile(
+plugin.provider(GeminiElrProfile(
     name=NAME, display_name="Google Gemini API credits",
     description="Explicit Gemini API-credit lane, one prepay key", api_mode="chat_completions", auth_type="api_key",
     env_vars=("GEMINI_ELR_KEY", "GEMINI_ELR_BASE_URL"),
@@ -38,6 +41,7 @@ register_provider(GeminiElrProfile(
     # Metered credits: having the key set must not auto-select the lane or put it in the auxiliary fallback chain.
     ambient_credentials=True,
     # The list is the relay's fixed allowlist, as on openai-elr: no /models request.
-    supports_model_listing=False,
+    # Nor a doctor /models probe, which would carry the caller key to whatever GEMINI_ELR_BASE_URL names.
+    supports_model_listing=False, supports_health_check=False,
     default_aux_model="gemini-3.1-flash-lite", fallback_models=MODELS,
 ))

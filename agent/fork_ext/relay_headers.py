@@ -680,6 +680,27 @@ ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _LOOPBACK_ONLY_ELR = frozenset({"gemini-elr"})
 
 
+def require_loopback_lane(base_url, *names) -> None:
+    """Raise when one of ``names`` is a loopback-only credit lane and ``base_url`` is not on this machine.
+
+    Called before a client is built, so the caller key and the prompt never leave the host. ``ValueError``, not
+    ``AuthError``: a misconfigured endpoint, which no resolution fallback should paper over."""
+    lane = next((n for n in (str(name or "").strip().lower() for name in names) if n in _LOOPBACK_ONLY_ELR), "")
+    if not lane:
+        return
+    try:
+        parts = urlsplit(str(base_url or "").strip())
+        host = parts.hostname or ""
+    except ValueError:
+        parts, host = None, ""
+    if parts is not None and parts.scheme in ("http", "https") and host in _LOOPBACK_HOSTS:
+        return
+    env_var = lane.upper().replace("-", "_") + "_BASE_URL"
+    raise ValueError(f"{lane} serves only a relay on this machine, but its base URL points at "
+                     f"{host or 'no readable host'!r}. Nothing was sent. Unset {env_var} (or the base_url "
+                     "configured for this provider), or set it to a loopback address.")
+
+
 def _registered_origin(name) -> str:
     """The origin the registry names for ``name``: its provider profile, else its auth registry entry."""
     origin = _profile_origin(name)
