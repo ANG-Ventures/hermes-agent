@@ -87,6 +87,7 @@ def _launchd(monkeypatch, state: str):
     fake = SimpleNamespace(get_launchd_plist_path=lambda: "/Users/u/Library/LaunchAgents/ai.hermes.gateway.plist",
                            get_launchd_label=lambda: "ai.hermes.gateway", _CAPTURE_TEXT={},
                            _parse_launchd_pid_from_list_output=lambda text: 4321 if '"PID"' in text else None,
+                           _service_definition_is_protected=lambda path, kind: False,  # fork: not a fleet-managed plist
                            _launchd_unsupported_marker_exists=lambda: False, launchd_plist_is_current=lambda: True)
     monkeypatch.setattr(ld, "_gw", lambda: fake)
     monkeypatch.setattr(ld.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=code, stdout=out, stderr=""))
