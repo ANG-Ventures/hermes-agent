@@ -5,8 +5,8 @@ queue, and the board only records ``allocation_wait`` rows. ``priority_starved``
 line after 2 h, only for a card that lower-priority work overtook, and the owner-wake does not read that event. On
 2026-12-24 t_12d5e882 waited 02:21 to 05:15 and its home session got no turn.
 
-Rule: a READY card held by the start line without a break for the configured minutes gets one ``mechanical_wake``
-event (source :data:`WAKE_SOURCE`), and another at most every :data:`REPEAT_S` while it is still held. The gateway
+Rule: a READY, assigned card held by the start line without a break for the configured minutes gets one
+``mechanical_wake`` event (source :data:`WAKE_SOURCE`), and another at most every :data:`REPEAT_S` while it is still held. The gateway
 owner-wake makes that a turn in the home session (all cards due for one session in a tick share a turn), never a
 boomerang child per card: a child is one more agent on the host that is refusing starts.
 
@@ -14,7 +14,6 @@ Config: ``kanban.studio_load_wake_minutes`` in the ROOT config.yaml, read every 
 """
 from __future__ import annotations
 
-import json
 import math
 import time
 from typing import Mapping, Optional
@@ -40,48 +39,39 @@ def after_seconds(kcfg: Optional[Mapping]) -> Optional[float]:
     return minutes * 60 if minutes > 0 else None
 
 
-def _payload(raw) -> dict:
-    try:
-        p = json.loads(raw or "{}")
-    except (TypeError, ValueError):
-        p = {}
-    return p if isinstance(p, dict) else {}
-
-
-def _held_since(conn, task_id: str) -> tuple[Optional[int], Optional[str]]:
+def _held_since(events) -> tuple[Optional[int], Optional[str]]:
     """``(start, host)`` of the unbroken run of start-line waits that is the card's newest wait, else ``(None, None)``.
-    A lifecycle event, a cleared wait or a wait for another reason ends the run."""
+    A lifecycle event, a cleared wait or a wait for another reason ends the run. A ``flapping`` row that names the
+    start line belongs to it: the recorder writes that one row for A, B, A and no plain row until its window passes."""
     from hermes_cli import kanban_placement_reasons as _pr
     from hermes_cli.fleet_placement.admission import START_CODE
     waits = _pr.kind_names(_pr.PLACEMENT_WAIT_EVENT)
-    kinds = (*waits, *sorted(_pr.PLACEMENT_WAIT_EPISODE_END_KINDS))
     since = host = None
-    for kind, created, raw in conn.execute(
-            f"SELECT kind, created_at, payload FROM task_events WHERE task_id = ? "
-            f"AND kind IN ({','.join('?' * len(kinds))}) ORDER BY id DESC", (task_id, *kinds)):
-        p = _payload(raw) if kind in waits else {}
-        if (p.get("code") or _pr.split_reason(p.get("reason"))[0]) != START_CODE:
+    for e in reversed(events):
+        if e.kind in _pr.PLACEMENT_WAIT_EPISODE_END_KINDS:
             break
-        if since is None:
-            host = p.get("host")
-        since = int(created)
+        if e.kind not in waits:
+            continue
+        p = e.payload or {}
+        code, detail = _pr.split_reason(p.get("reason"))
+        if START_CODE not in (detail.split("|") if code == _pr.FLAPPING and detail else (code,)):
+            break
+        host = host or p.get("host")
+        since = e.created_at
     return since, host
 
 
-def _last_wake(conn, task_id: str) -> int:
-    for created, raw in conn.execute("SELECT created_at, payload FROM task_events WHERE task_id = ? AND kind = ? "
-                                     "ORDER BY id DESC", (task_id, WAKE_EVENT)):
-        if _payload(raw).get("source") == WAKE_SOURCE:
-            return int(created)
-    return 0
+def _last_wake(events) -> int:
+    return max((e.created_at for e in events
+                if e.kind == WAKE_EVENT and (e.payload or {}).get("source") == WAKE_SOURCE), default=0)
 
 
 def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], board: Optional[str]) -> str:
     from hermes_cli import kanban_db as _kb
     admit = _kb.render_operator_command(board or _kb.get_current_board(), "admit", task_id,
                                         "--host", host or "<host>", "--reason", "<why>")
-    return (f"{task_id} is ready and has waited {minutes} min; only the Studio start line holds it: {reason}. It starts "
-            f"by itself when the line releases. If it cannot wait, start it now: `{admit}`.")
+    return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. "
+            f"If it cannot wait, start it now: `{admit}`.")
 
 
 def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, board: Optional[str] = None,
@@ -98,11 +88,15 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
         if not is_load_wait(reason):
             continue
         try:
-            row = conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()
-            if row is None or row[0] != "ready":
+            task = _kb.get_task(conn, tid)
+            if task is None or task.status != "ready" or not task.assignee:
                 continue
-            since, host = _held_since(conn, tid)
-            if since is None or now - since < after or now - _last_wake(conn, tid) < REPEAT_S:
+            events = _kb.list_events(conn, tid)
+            since, host = _held_since(events)
+            if since is None or now - since < after:
+                continue
+            last = _last_wake(events)
+            if last >= since and now - last < REPEAT_S:     # an earlier hold's wake does not count
                 continue
             with _kb.write_txn(conn):
                 _kb._append_event(conn, tid, WAKE_EVENT, {

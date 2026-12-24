@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,6 +97,63 @@ def test_only_a_ready_card_held_by_the_start_line_wakes():
             _row(conn, t, 90)
         _set(conn, review, status="review")
         assert slw.notify(conn, {other: "local_full", review: WHY}) == []
+
+
+@pytest.mark.usefixtures("home")
+def test_a_new_hold_owes_its_first_wake_whatever_an_earlier_hold_sent():
+    """Prism 9557313ceef2: the 2 h repeat counts wakes of the current hold only."""
+    with kb.connect_closing() as conn:
+        tid, = _cards(conn, 1)
+        _row(conn, tid, 80)
+        _row(conn, tid, 50, kind="mechanical_wake", source=slw.WAKE_SOURCE)
+        _row(conn, tid, 40, kind="requeued", x=1)
+        _row(conn, tid, 29)
+        assert slw.notify(conn, {tid: WHY}) == []
+        _age(conn, tid, 1)
+        assert slw.notify(conn, {tid: WHY}) == [tid]
+        assert slw.notify(conn, {tid: WHY}) == []
+
+
+@pytest.mark.usefixtures("home")
+def test_a_flapping_row_that_names_the_start_line_is_part_of_the_hold(monkeypatch):
+    """Prism 8bb063e52814: A, B, A is recorded as one ``flapping`` row, then nothing until the window passes."""
+    start, clock = int(time.time()), [0]
+    with kb.connect_closing() as conn:
+        tid, = _cards(conn, 1)
+        monkeypatch.setattr(time, "time", lambda: start + clock[0] * MIN)
+        woke = []
+        for clock[0] in range(38):
+            waits = {tid: "local_full" if clock[0] == 1 else WHY}
+            kbd._record_placement_waits(conn, SimpleNamespace(placement_waits=waits, placement_affinity={}, spawned=[]),
+                                        {}, False)
+            woke += [clock[0] for _t in slw.notify(conn, waits)]
+        codes = [e.payload["code"] for e in kb.list_events(conn, tid) if e.kind == "allocation_wait"]
+        assert codes[:4] == ["studio_load", "local_full", "flapping", "studio_load"]
+        assert woke == [33]                                     # 30 min after the flapping row of minute 3
+
+
+@pytest.mark.usefixtures("home")
+def test_a_flapping_row_between_other_reasons_ends_the_hold():
+    with kb.connect_closing() as conn:
+        tid, = _cards(conn, 1)
+        _row(conn, tid, 90)
+        _row(conn, tid, 40, code="flapping", detail="local_full|pool_full", reason="flapping (local_full|pool_full)")
+        _row(conn, tid, 10)
+        assert slw.notify(conn, {tid: WHY}) == []
+
+
+@pytest.mark.usefixtures("home")
+def test_an_unassigned_card_is_skipped_and_the_text_promises_no_start():
+    """Prism 1defcde46693: the start line is checked before the other gates, so it may not be the only one."""
+    with kb.connect_closing() as conn:
+        loose, tid = _cards(conn, 2)
+        _set(conn, loose, assignee=None)
+        for t in (loose, tid):
+            _row(conn, t, 31)
+        assert slw.notify(conn, {loose: WHY, tid: WHY}) == [tid]
+        text = _wakes(conn, tid)[0]["text"]
+        assert "start line has refused it for 31 min" in text and WHY in text and f"admit {tid} --host" in text
+        assert "only" not in text and "by itself" not in text
 
 
 @pytest.mark.usefixtures("home")
