@@ -16,7 +16,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.webhook import WebhookAdapter
 from gateway.run_turn_runner import TurnRunner
-from gateway.run_turn_runner_clarify_delivery import clarify_context_sink
+from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, deliver_clarify
 from gateway.session_api_turn import admit_api_turn, api_execution
 from gateway.session_contract import SessionActor
 from gateway.session_ingress import execute_admission
@@ -168,13 +168,14 @@ async def test_who_can_answer_is_read_at_the_call_not_at_turn_start(run_clarify,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change_at", ["before_prose", "before_clarify"])
 @pytest.mark.parametrize("answerable", [True, False])
-async def test_explanation_goes_out_only_with_its_question(run_clarify, monkeypatch, answerable):
-    """An API viewer attaches or detaches after turn start, before the prose and its clarify call."""
+async def test_explanation_goes_out_only_with_its_question(run_clarify, monkeypatch, answerable, change_at):
+    """An API viewer attaches or detaches after turn start, before the prose or between it and the call."""
     turn = _api_turn(capabilities=[] if answerable else ["session:respond"])
     capabilities = turn["live"].subscribers["viewer"].capabilities
     change = capabilities.add if answerable else capabilities.discard
-    monkeypatch.setattr(_ClarifyAgent, "before_prose", staticmethod(lambda: change("session:respond")))
+    monkeypatch.setattr(_ClarifyAgent, change_at, staticmethod(lambda: change("session:respond")))
     published = []
     monkeypatch.setattr(TurnRunner, "_publish_execution", lambda _self, *frame: published.append(frame))
     token = api_execution.set(turn)
@@ -185,6 +186,25 @@ async def test_explanation_goes_out_only_with_its_question(run_clarify, monkeypa
     explanation = ("message.interim", {"text": "Here is why I ask.", "already_streamed": False})
     assert (published.count(explanation), len(waits)) == ((1, 1) if answerable else (0, 0))
     assert not any(sent["content"] == "Here is why I ask." for sent in adapter.sent)  # the real API send() is a no-op
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("wait", "question"), [
+    pytest.param(False, QUESTION, id="no-chat-to-post-to"),
+    pytest.param(False, {"question": "Merge it?", "choices": ["Yes", "No"]}, id="malformed"),
+    pytest.param(True, {"question": " "}, id="malformed-waiting"),
+])
+async def test_a_question_that_never_posts_publishes_no_explanation(run_clarify, monkeypatch, wait, question):
+    monkeypatch.setitem(globals(), "QUESTION", question)
+    published = []
+    monkeypatch.setattr(TurnRunner, "_publish_execution", lambda _self, *frame: published.append(frame))
+    token = api_execution.set(_api_turn(capabilities=["session:respond"]))
+    try:
+        _, result, waits = await run_clarify(Platform.API_SERVER, wait=wait)
+    finally:
+        api_execution.reset(token)
+    assert result["error"] and waits == []
+    assert not any(kind == "message.interim" for kind, _payload in published)
 
 
 @pytest.mark.asyncio
@@ -215,7 +235,8 @@ async def test_late_api_viewer_reads_the_explanation_before_the_question(api, ow
             "uid", "default", frozenset({"session:read", "session:respond"}), "t")
         sink("Here is why I ask.")
         entry = clarify_gateway.register("clarify-late", "api", "Merge it?", ["Yes", "No"])
-        owner.register_clarify(ref.session_id, turn._approval_owner[2], entry)
+        await deliver_clarify(turn, entry, api.send_clarify(
+            ref.session_id, "Merge it?", ["Yes", "No"], "clarify-late", "api"))
         entry.event.set()
         del live.subscribers["viewer"]
         execution_result.get()["result"] = {"final_response": "ok"}
