@@ -1490,15 +1490,18 @@ def list_authenticated_providers(
         except Exception:
             pass  # best-effort; serial path still works
 
-    _lap_lmstudio_row(b, user_providers if isinstance(user_providers, dict) else {})
-    _lap_builtin_rows(b, data, user_providers)
-    _lap_overlay_rows(b, data, user_providers)
-    _lap_canonical_rows(b)
-    if user_providers and isinstance(user_providers, dict):
-        _lap_user_provider_rows(b, user_providers)
-    _lap_bare_custom_row(b, custom_providers)
-    if custom_providers and isinstance(custom_providers, list):
-        _lap_custom_provider_rows(b, custom_providers)
+    # Entered after the prefetch, so the one read of the cache file sees what it stored.
+    from hermes_cli.models_cache_lock import provider_models_listing
+    with provider_models_listing():
+        _lap_lmstudio_row(b, user_providers if isinstance(user_providers, dict) else {})
+        _lap_builtin_rows(b, data, user_providers)
+        _lap_overlay_rows(b, data, user_providers)
+        _lap_canonical_rows(b)
+        if user_providers and isinstance(user_providers, dict):
+            _lap_user_provider_rows(b, user_providers)
+        _lap_bare_custom_row(b, custom_providers)
+        if custom_providers and isinstance(custom_providers, list):
+            _lap_custom_provider_rows(b, custom_providers)
 
     # Final ``model_catalog.excluded_providers`` post-filter (fork #712). The per-section gates
     # above cover the built-in rows (lmstudio, built-in, overlay, canonical); sections 3
