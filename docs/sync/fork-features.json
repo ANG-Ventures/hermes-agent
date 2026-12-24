@@ -8080,10 +8080,11 @@
       "approval/write_approval.py",
       "acp_adapter/edit_approval.py",
       "gateway/session_ingress.py",
+      "gateway/session_ingress_*.py",
       "gateway/session_local_editor.py",
       "tools/builtin/files/guards.py",
       "tools/connectors/mcp.py",
-      "tools/connectors/mcp_ops.py",
+      "tools/connectors/mcp_*.py",
       "tools/connectors/run.py",
       "tools/mcp/elicitation.py"
     ],
