@@ -14,6 +14,7 @@ import asyncio
 import importlib
 import sys
 import threading
+import time
 import types
 from types import SimpleNamespace
 
@@ -62,6 +63,7 @@ def _source():
 
 
 KEY = build_session_key(_source())
+_WAIT_S = 45  # a deadline, not a delay: only a lost turn waits this long; a loaded host needs more than 5 s
 
 
 def _msg(text):
@@ -101,7 +103,7 @@ class _Rig:
                 try:
                     if message in rig.gates:
                         rig.first_started.set()
-                        rig.gates[message].wait(10)
+                        rig.gates[message].wait(_WAIT_S)
                         if message in rig.gate_completes:
                             return {"final_response": f"answer {message}", "messages": [], "api_calls": 1,
                                     "completed": True}
@@ -189,14 +191,15 @@ class _Rig:
 
     async def start_first_turn(self):
         self.adapter._start_session_processing(_msg("first"), KEY)
-        for _ in range(200):
+        deadline = time.monotonic() + _WAIT_S
+        while time.monotonic() < deadline:
             if self.first_started.is_set():
                 return
             await asyncio.sleep(0.01)
         raise AssertionError("first turn never started")
 
     async def settle(self, expect):
-        deadline = time.monotonic() + 45  # only a lost item waits this long; a loaded host needs more than 5 s
+        deadline = time.monotonic() + _WAIT_S
         while time.monotonic() < deadline:
             if len(self.calls) >= expect and not any(
                     not t.done() for t in list(self.adapter._session_tasks.values())):
@@ -297,7 +300,8 @@ async def test_stopped_second_turn_releases_nothing_and_the_next_one_does(monkey
     rig.gates["ping"] = threading.Event()
     rig.first_started.clear()
     await rig.adapter.handle_message(_msg("ping"))
-    for _ in range(200):
+    deadline = time.monotonic() + _WAIT_S
+    while time.monotonic() < deadline:
         if rig.first_started.is_set():
             break
         await asyncio.sleep(0.01)
@@ -355,7 +359,8 @@ async def test_busy_queue_run_dispatches_when_interrupted_turn_exits_mid_interru
         runner._invalidate_session_run_generation(key, reason=invalidation_reason)
         qm.hold_user_items(runner, key, adapter)
         rig.block_first.set()
-        for _ in range(500):                         # suspended in e.g. Signal's sendTyping RPC
+        deadline = time.monotonic() + _WAIT_S
+        while time.monotonic() < deadline:                         # suspended in e.g. Signal's sendTyping RPC
             if KEY not in adapter._active_sessions:
                 return
             await asyncio.sleep(0.01)
@@ -467,7 +472,8 @@ async def test_stop_during_reply_send_puts_ordinary_queued_prompt_into_held(monk
 
 
 async def _wait(flag):
-    for _ in range(500):
+    deadline = time.monotonic() + _WAIT_S
+    while time.monotonic() < deadline:
         if flag.is_set():
             return
         await asyncio.sleep(0.01)
