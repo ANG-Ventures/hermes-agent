@@ -341,6 +341,8 @@ class TestWatcherRespawnLive:
 class TestResumeVerificationLive:
     """The user-visible lie: '✓ Restarting' printed for a dead gateway."""
 
+    @pytest.mark.slow_test(180, reason="a relaunch that never comes up is refused only after the 30 s verify "
+                                       "budget plus the 30 s respawn window")
     def test_dead_relaunch_is_not_reported_as_success(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
         (tmp_path / "home").mkdir(parents=True, exist_ok=True)

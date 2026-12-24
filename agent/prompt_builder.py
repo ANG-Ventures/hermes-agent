@@ -1346,7 +1346,7 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
 # every render input (tools, toolsets, platform, compact/promoted sets), so each new key (a delegate_task child's
 # brief, a session with a different tool set) used to re-read and YAML-parse every SKILL.md in the external dirs:
 # ~1,200 files, 0.6-2.5 s of CPU per miss (t_67b52d2f). A file's frontmatter depends only on its bytes, so a stat
-# signature is the whole cache key; host gates (platform/environment/apps) are still evaluated on every call.
+# signature (plus a content digest on Windows, see _CTIME_IS_CHANGE_TIME) is the whole cache key; host gates (platform/environment/apps) are still evaluated on every call.
 _SKILL_PARSE_CACHE_MAX = 8192
 _SKILL_PARSE_CACHE: OrderedDict[str, tuple[tuple, dict, str]] = OrderedDict()
 _SKILL_PARSE_CACHE_LOCK = threading.Lock()
@@ -1474,7 +1474,9 @@ def _parse_skill_frontmatter_cached(
         key = os.path.join(os.getcwd(), key)
     skill_file = Path(key)
     try:
-        sig = file_signature(os.stat(key))
+        st = os.stat(key)
+        # Without a change time (Windows) an in-place rewrite can keep the whole stat signature: key on content.
+        sig = file_signature(st) if _CTIME_IS_CHANGE_TIME else file_cache_version(key, st, always_digest=True)
         with _SKILL_PARSE_CACHE_LOCK:
             hit = _SKILL_PARSE_CACHE.get(key)
             if hit is not None and hit[0] == sig:

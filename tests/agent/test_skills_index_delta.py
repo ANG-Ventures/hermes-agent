@@ -137,6 +137,19 @@ def test_timestamp_preserving_rewrite_is_seen_on_windows(tmp_path, monkeypatch):
     _assert_timestamp_preserving_rewrite_is_seen(skills)
 
 
+def test_timestamp_preserving_rewrite_is_seen_where_ctime_is_not_a_change_time(tmp_path, monkeypatch):
+    """The Windows rule on any host: with a signature that cannot show the rewrite, no per-file cache
+    (digest memo, parsed frontmatter in memory or on disk) may answer from it."""
+    import utils.files as uf
+    skills = _home(tmp_path, monkeypatch)
+    real_signature = uf.file_signature
+    for module in (uf, pb):
+        monkeypatch.setattr(module, "file_signature", lambda st: (*real_signature(st)[:3], 0))
+    monkeypatch.setattr(pb, "_CTIME_IS_CHANGE_TIME", False)
+    monkeypatch.setattr(uf, "RACY_MTIME_WINDOW_NS", 0)
+    _assert_timestamp_preserving_rewrite_is_seen(skills)
+
+
 def test_a_failed_skill_file_read_is_retried_on_the_next_scan(tmp_path, monkeypatch):
     """A read that fails (EMFILE, a sharing violation) gives a placeholder digest for that scan only:
     the next scan reads the settled file again and gets its real digest."""

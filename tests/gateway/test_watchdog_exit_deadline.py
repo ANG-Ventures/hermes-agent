@@ -53,6 +53,9 @@ def test_liveness_watchdog_exits_past_blocked_side_effects(tmp_path, blocked):
         loop = asyncio.new_event_loop()
         watchdog.start_loop_liveness_watchdog(
             loop, probe_interval=0.01, probe_timeout=0.01, max_strikes=1,
+            # Fork: a starved host holds the exit (test_liveness_starvation_hold.py); a loaded CI
+            # runner is one, and this test is about blocked side effects.
+            starvation_load_factor=1e9,
         )
         print("armed", flush=True)
         threading.Event().wait()
