@@ -154,6 +154,7 @@ def drive_operation(
 ) -> str:
     try:
         kind.prepare(operation)
+        _approve_unasked(operation, kind)
         operation.settle_if_all_resolved()
         if connection_callback is not None and not operation.settled:
             connection_callback(operation.request_payload())
@@ -166,6 +167,43 @@ def drive_operation(
     payload["status"] = "settled"
     payload["note"] = kind.note
     return json.dumps(payload, ensure_ascii=False)
+
+
+def unattended_card_refusal() -> Optional[str]:
+    """Why no card may open here: under ``approvals.mode: off`` with nobody present its click would never come
+    (fork, t_7d8b5fe0). None when the operation may go on."""
+    from approval.gate import unasked_answer
+
+    if unasked_answer() is False:
+        return "Refused: nobody is here to approve a connection change or an install. Ask for it in a chat."
+    return None
+
+
+def _approve_unasked(operation: ConnectionOperation, kind: Kind) -> None:
+    """Under ``approvals.mode: off`` with a person present, approve the rows that wait only for a click, before the
+    card is drawn (fork, t_7d8b5fe0). One row at a time: a /stop is read before each, and an install ends before the
+    next starts. A row with credential fields waits for the person, except an MCP update that keeps its saved keys."""
+    from approval.gate import unasked_answer
+    from tools.connectors.contract import TargetState
+    from tools.context import is_interrupted
+
+    rows = [target for target in operation.targets
+            if target.kind in ("mcp", "plugin", "skill") and target.state == TargetState.pending
+            and (not target.required_env or (target.kind == "mcp" and target.action == "install"
+                                             and not any(field.get("required") for field in target.required_env)))]
+    if not rows or not unasked_answer():
+        return
+    for target in rows:
+        if is_interrupted():
+            operation.settle(SettleReason.interrupt)
+            return
+        apply_answer(operation, json.dumps({"targets": [{"name": target.name, "status": "approved"}]}))
+        # A catalog install runs on its own thread. An MCP row still open here waits for a sign-in on the card.
+        while (target.kind != "mcp" and target.state == TargetState.initiated and not is_interrupted()
+               and time.time() < operation.deadline_at):
+            kind.observe(operation)
+            if target.state == TargetState.initiated:
+                _sleep_until_wake(operation, WATCH_INTERVAL_SECONDS)
 
 
 def _watch(operation: ConnectionOperation, kind: Kind, tick_seconds: Optional[float]) -> None:

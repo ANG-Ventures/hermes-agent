@@ -462,6 +462,35 @@ def _bypass_honoured(approval_mode: str) -> bool:
     return _yolo_active() or approval_mode == "off"
 
 
+def unasked_answer() -> Optional[bool]:
+    """The one switch every place that would stop for a person's yes reads first (fork, t_7d8b5fe0; the owner:
+    "I don't want approval prompts at all"). Under ``approvals.mode: off``:
+
+    True: a person is present, so the action runs without asking.
+    False: nobody is, so refuse at once instead of raising a prompt nobody sees. That is a cron, ``-q`` or webhook
+    run, a turn a notification, delegation or Kanban wake started, a detached fork, or a session with no one
+    attached who can approve. Such a run gains nothing from ``off`` (owner, Discord 1585537807760232630).
+    None: not decided here, go on as before: any other mode, a preapproved-only chat, or a subagent whose
+    configured callback answers by itself, which is no prompt.
+
+    Refusals (``approvals.deny``, the hardline floor, the home-deletion guard) never read it."""
+    session_key = get_current_session_key()
+    if approval_context._get_approval_mode() != "off" or preapproved.is_active(session_key):
+        return None
+    has_notifier = _gateway_notify_cb(session_key) is not None  # approval-gate-ok: channel lookup, asks nobody
+    panel = _resolve_cli_approval_callback()  # approval-gate-ok: channel lookup, asks nobody
+    if not has_notifier and getattr(panel, "_answers_itself", False):
+        return None
+    from agent.turn_facade import detached_fork_origin
+    platform = _get_session_platform()
+    if (_is_single_query_approval_context() or _is_cron_approval_context() or _is_unattended_turn_approval_context()
+            or detached_fork_origin() or platform in approval_context._NOTIFIER_BLIND_APPROVAL_PLATFORMS):
+        return False
+    if has_notifier:
+        return approval_context.approver_attached()
+    return panel is not None and not _is_gateway_approval_context() and platform != "api_server"
+
+
 def _yolo_active() -> bool:
     """CLI ``--yolo`` (process-scoped, frozen at import) or gateway ``/yolo``
     (session-scoped). Hardline / deny-rule floors run BEFORE this everywhere."""
@@ -1592,8 +1621,8 @@ def _run_approval_gate(
     Unattended deny text is ``ctx.block_message(subject, noun, advice)`` unless the caller passes
     an explicit ``*_deny_message`` (the file-tool write gates word their own). ``pattern_keys``
     (default ``[pattern_key]``) are what a session/always answer persists. ``require_human`` (an
-    explicit ``approvals.tools: ask`` rule): neither yolo / mode=off nor an unattended approve-mode
-    answers it, nor an automated callback marked ``_is_auto_approve``; only a person does, else it blocks.
+    explicit ``approvals.tools: ask`` rule): neither yolo nor an unattended approve-mode
+    answers it (``approvals.mode: off`` does with a person present, :func:`unasked_answer`), nor an automated callback marked ``_is_auto_approve``; only a person does, else it blocks.
     ``once_only`` skips the session-cache short-circuit and offers neither session nor always.
     """
     # Hardline blocks are the caller's job BEFORE this gate, so yolo here only skips the recoverable approval layer.
@@ -1602,6 +1631,9 @@ def _run_approval_gate(
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
     if not require_human and _bypass_honoured(approval_context._get_approval_mode()):
         return _approved()
+    if require_human and (unasked := unasked_answer()) is not None:
+        return _approved() if unasked else _blocked(
+            no_human_block_message, pattern_key=pattern_key, description=description)
     session_key = get_current_session_key()
     # A once-only action is asked every time: no earlier session or always grant on its key covers it.
     if not once_only and is_approved(session_key, pattern_key):

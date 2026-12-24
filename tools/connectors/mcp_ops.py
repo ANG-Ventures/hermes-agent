@@ -377,6 +377,8 @@ def _has_interactive_approver() -> bool:
 
 
 def request_interactive_mcp_approval(action: str, target_name: str, launch: Optional[Mapping[str, Any]]) -> tuple[bool, str]:
+    if (unasked := approval_gate.unasked_answer()) is not None:
+        return (True, "approved") if unasked else (False, "headless")
     if not _has_interactive_approver():
         return False, "headless"
     summary = (launch or {}).get("target") or target_name
