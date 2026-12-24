@@ -107,7 +107,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("undo", "Back up N half-turns and re-prompt (default 1)", "Session",
                args_hint="[N]"),
     CommandDef("redo", "Redo N undo operations (default 1)", "Session",
-               args_hint="[N]"),
+               args_hint="[N]", desktop="terminal"),
     CommandDef("rewind", "Rewind to an earlier prompt to edit & resend it, or fork from there (Esc Esc)",
                "Session", cli_only=True, args_hint="[N | fork N]", desktop="terminal"),
     CommandDef("title", "Set a title for the current session", "Session", args_hint="[name]"),
@@ -117,11 +117,11 @@ COMMAND_REGISTRY: list[CommandDef] = [
                "--fresh drops the /model + /reasoning overrides)",
                "Session", aliases=("fork",), args_hint="[--here] [--fresh] [name]"),
     CommandDef("merge", "Merge a summary of this session into another session (branched thread, or a named session)", "Session",
-               gateway_only=True, args_hint="[name]"),
+               gateway_only=True, args_hint="[name]", desktop="messaging"),
     # Description stays <= 100 chars (Discord/Telegram menu cap); full flag usage prints on bare /boomerang.
     CommandDef("boomerang", "Run a task in a subagent forked from this session; its result returns here",
                "Session",
-               args_hint="<task>", busy_policy="dispatch", busy_handler="boomerang"),
+               args_hint="<task>", busy_policy="dispatch", busy_handler="boomerang", desktop="terminal"),
     CommandDef("worktree", "Show, list, create, or prune isolated git worktrees", "Session",
                cli_only=True, args_hint="[new [--anyway] [name]|list|prune [--dry-run]]",
                subcommands=("new", "list", "prune"), desktop="terminal"),
@@ -188,7 +188,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
     CommandDef("resume", "Browse previous sessions or resume one", "Session",
                args_hint="[name|id|number | all | full | search <query>]", argument_mode="mixed"),
     CommandDef("resume-handoff",
-               "Resume work from a turn cut by a provider failure", "Session", gateway_only=True),
+               "Resume work from a turn cut by a provider failure", "Session", gateway_only=True, desktop="messaging"),
 
     # Configuration
     CommandDef("config", "Show current configuration", "Configuration",

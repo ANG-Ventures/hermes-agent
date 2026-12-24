@@ -7,11 +7,14 @@ from pathlib import Path
 import sqlite3
 import threading
 
+import pytest
+
 from tests.gateway.fixtures.local_recovery_probe import Model, daemon, rpc, websocket
 from tests.waiting import async_wait_until
 from tests.fixtures.child_env import hermes_child_env
 
 
+@pytest.mark.slow_test(200, reason="boots real gateways, each with the fork's boot preload (7.5 s); 70 s alone, 102 s for its twin under load on ci-box")
 def test_restore_refuses_live_authority_without_changing_data(tmp_path):
     from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
 

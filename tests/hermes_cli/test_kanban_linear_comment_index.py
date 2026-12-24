@@ -158,7 +158,7 @@ def _stored_meta(fake):
     return record["metadata"]
 
 
-_SLOW = pytest.mark.slow_test(240, reason="busiest-card enrollment of 1,795-2,154 comments through the real CLI and "
+_SLOW = pytest.mark.slow_test(480, reason="busiest-card enrollment of 1,795-2,154 comments through the real CLI and "
                                "fake provider, two syncs; the 2,154 case ran past the 60 s default on msa2-2 (t_eb9d3edf)")
 
 
@@ -195,6 +195,7 @@ def test_busiest_card_enrolls_and_retry_is_read_only(tmp_path, monkeypatch, all_
     assert json.dumps(fake.issues, sort_keys=True, default=str) == stored_before and fake.comments == issues_before
 
 
+@pytest.mark.slow_test(180, reason="seeds and enrolls a large card; 52 s alone, past 60 s under load on ci-box")
 def test_default_large_unchanged_attributed_refusal(tmp_path, monkeypatch, all_assignees_spawnable):
     """Without the compact index the large profile behaves as before: plain dict on the wire, 1,537 of 1,795."""
     monkeypatch.setattr(lo, "LARGE_MAX_CARDS", 647)

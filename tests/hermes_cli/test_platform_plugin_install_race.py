@@ -98,6 +98,7 @@ def _plugin_repo(root: Path) -> Path:
     return repo
 
 
+@pytest.mark.slow_test(140, reason="boots real gateways, each with the fork's boot preload (7.5 s); 66 s measured on ci-box")
 def test_a_gateway_start_beside_the_default_pass_installs_once_and_reports_no_failure(tmp_path):
     """The detached default-plugin child and a gateway start's left-core migration both owed the same platform
     plugin. The start used to install while the child's tree landed and recorded the child's success as its

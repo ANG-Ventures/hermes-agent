@@ -92,6 +92,7 @@ def _drive_turns(rig) -> None:
         assert proc.returncode == 0 and f"TURN-{n}-DONE" in proc.stdout, (n, proc.stderr[-2000:])
 
 
+@pytest.mark.slow_test(120, reason="seven CLI turns; 47 s alone, past 60 s with 5 workers on ci-box")
 def test_compaction_keeps_pairing_and_signatures(rig) -> None:
     """Six resumed turns of [thinking, tool_use] -> [thinking, text] with ~9K-token tool results
     against a 20K trigger: history is summarised repeatedly. No request may carry an orphan

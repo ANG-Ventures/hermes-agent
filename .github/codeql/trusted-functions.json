@@ -41,7 +41,7 @@
       "file": "hermes_cli/kanban_db.py",
       "name": "_normalize_board_slug",
       "trusted_for": "Returns None or a value matching _BOARD_SLUG_RE; raises otherwise. hermes/py/path-injection treats its result as a safe path component.",
-      "sha256": "b040a29f5858353fb7ff33a094015714c7f01d30e25b1e4db73fa3f8482a1228"
+      "sha256": "439c098725f73315a2d90092039a627a2d7f152896123ec3a3929cef63fc2df5"
     },
     {
       "file": "hermes_cli/kanban_db.py",

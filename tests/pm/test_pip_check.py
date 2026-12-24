@@ -165,6 +165,7 @@ def _overridden_project(tmp_path, overridden, extra_wheels=(), extra_dependencie
 
 @pytest.mark.allow_network  # a real build provisions the locked Python toolchain
 @pytest.mark.parametrize("color", [{}, {"FORCE_COLOR": "1", "CLICOLOR_FORCE": "1"}], ids=["plain", "forced-color"])
+@pytest.mark.slow_test(140, reason="a real build provisions the locked toolchain; ran past 60 s with 12 workers on ci-box")
 def test_build_accepts_the_override_and_check_still_rejects_what_it_does_not_cover(overridden_project, tmp_path, color):
     from pm import build_environment
     from pm.environment import managed_environment

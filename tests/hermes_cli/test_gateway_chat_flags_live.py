@@ -18,6 +18,7 @@ from tests.fixtures.child_env import hermes_child_env
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(170, reason="boots real gateways, each with the fork's boot preload (7.5 s); 81 s measured on ci-box")
 def test_continue_latest_footer_and_tool_listing(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / "state", tmp_path / "user"
