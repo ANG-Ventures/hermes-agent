@@ -363,7 +363,7 @@ def test_a_grandchild_started_late_stays_ours_after_its_parent_is_killed(tmp_pat
     from tests.waiting import wait_until
 
     pid_file = tmp_path / "pid"
-    time.sleep(1.5)  # process start times are cut to whole seconds of boot time
+    time.sleep(1.5)  # health: allow HX013 -- the child must be over a second younger than the test: start times are cut to seconds
     parent = subprocess.Popen([sys.executable, "-c", (
         "import subprocess, sys, time, os\n"
         "child = subprocess.Popen(['sleep', '60'], start_new_session=True)\n"

@@ -68,8 +68,7 @@ from hermes_cli.auth_nous import (
     _login_nous, _merge_shared_nous_oauth_state, _migrate_stale_nous_portal_url,
     _nous_device_code_login, _nous_inference_env_override, _nous_invoke_jwt_is_usable,
     _nous_http_client, _nous_invoke_jwt_status, _nous_portal_base_url, _nous_portal_env_override,
-    _nous_shared_store_lock,
-    _nous_shared_store_path, _pool_first_oauth_status, _quarantine_nous_oauth_state,
+    _nous_shared_store_lock, _nous_shared_store_path, _pool_first_oauth_status, _quarantine_nous_oauth_state,
     _quarantine_nous_pool_entries, _read_shared_nous_state, _refresh_access_token,
     _refresh_nous_or_quarantine, _select_nous_invoke_jwt, _sync_nous_pool_from_auth_store,
     _token_fingerprint, _try_import_shared_nous_state, _validate_nous_inference_url_from_network,
@@ -96,7 +95,7 @@ from hermes_cli.auth_codex import (
     _probe_codex_quota_restored, _read_codex_tokens, _refresh_codex_auth_tokens,
     _refresh_expired_codex_probe_token, _save_codex_tokens, clear_codex_pool_quota_cooldowns,
     refresh_codex_oauth_pure, resolve_codex_catalog_credentials, resolve_codex_runtime_credentials)
-from hermes_cli.auth_spotify import resolve_spotify_runtime_credentials  # noqa: F401 -- fork: the fleet's casting scripts
+from hermes_cli.auth_spotify import resolve_spotify_runtime_credentials
 from hermes_cli.auth_openrouter import _openrouter_pkce_login, get_openrouter_auth_status
 from hermes_cli.guest_handoff import note_store_write
 from hermes_cli.auth_qwen import (

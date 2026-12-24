@@ -285,14 +285,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return None
         _msg_start_time = time.time()
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
-        # Fork: name, chat id and preview stay readable; the fleet's no-reply watch and latency tools parse this line.
-        logger.info(  # health: allow HX017 -- private fork log, parsed by the fleet (t_37b02caa)
+        logger.info(  # health: allow HX017 -- fork: the fleet's no-reply watch and latency tools parse this line (t_37b02caa)
             "inbound message: platform=%s user=%s chat=%s msg=%r reply_to_id=%s reply_to_text=%r",
-            _platform_name, source.user_name or source.user_id or "unknown",
-            source.chat_id or "unknown", (event.text or "")[:80].replace("\n", " "),
-            getattr(event, "reply_to_message_id", None),
-            (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " "),
-        )
+            _platform_name, source.user_name or source.user_id or "unknown", source.chat_id or "unknown",
+            (event.text or "")[:80].replace("\n", " "), getattr(event, "reply_to_message_id", None),
+            (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " "))
 
         from gateway.run_turn_setup_guard import run_preagent_setup
         setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
