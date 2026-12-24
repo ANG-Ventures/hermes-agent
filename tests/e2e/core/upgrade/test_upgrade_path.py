@@ -354,8 +354,11 @@ def _write_wrappers(leg_root: Path, install: Path, hermes_home: Path) -> Path:
 
 
 def _sockets(directory: str, names: list[str]) -> list[str]:
-    """Unix sockets a release's CLI leaves in the home (``gateway.sock``): copytree cannot copy them."""
-    return [n for n in names if stat.S_ISSOCK(os.lstat(os.path.join(directory, n)).st_mode)]
+    """Unix sockets a release's CLI leaves in the home (``gateway.sock``): copytree cannot copy them.
+    A home too long for a socket path has ``gateway.sock.path`` instead, naming that home's socket: in
+    a copy it is another home's, and every client refuses it (``invalid_control_pointer``)."""
+    return [n for n in names if n == "gateway.sock.path"
+            or stat.S_ISSOCK(os.lstat(os.path.join(directory, n)).st_mode)]
 
 
 def make_leg(root: Path, template_home: Path | None, base: str | None = None) -> Leg:

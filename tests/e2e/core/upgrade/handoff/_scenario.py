@@ -488,6 +488,14 @@ class HandoffProperties:
         o = fleet
         if not X.restarts_when_idle(o.column):
             pytest.skip(f"the {o.column} gateway predates restart-when-idle (#155532): its own cap stops the wait")
+        if o.column == "head":
+            # Fork launch (parity ruling R3-6): the dispatcher runs each worker as its own process, never
+            # as a managed session of the gateway. The update has nothing to wait on, so the gateway may
+            # relaunch at once, and the worker outlives it and finishes in the run it started.
+            self._relaunched(o)
+            assert [r["outcome"] for r in o.runs[o.card1]] == ["completed"], (
+                f"the held worker did not survive the gateway's relaunch: runs {o.runs[o.card1]}\n{o.diag}")
+            return
         assert o.held_session, f"premise: no owner_admitted session for the held card {o.card1}\n{o.diag}"
         assert o.old_alive_after_update, (f"the update stopped gateway PID {o.old_pid} while its kanban worker was "
                                           f"still mid-turn\n{o.diag}")
@@ -607,8 +615,12 @@ def worker_handoff_verdict(o) -> str:
     first = o.runs[o.card1][0] if o.runs[o.card1] else {}
     first_log = o.held_worker_first_log or ""
     if first.get("outcome") == "crashed":
-        m = _CANNOT_IMPORT.search(first_log)
         sid = re.search(r"(?m)^Session:\s*(\S+)", first_log)
+        # The failed import can reach the model as a tool error it answers over, so the worker's own log
+        # ends in its reply; the traceback is then only in errors.log.
+        m = _CANNOT_IMPORT.search(first_log) or (sid and next(filter(None, (
+            _CANNOT_IMPORT.search(r) for r in re.split(r"(?m)^(?=\d{4}-\d{2}-\d{2} )", o.errors_log or "")
+            if f"[{sid.group(1)}]" in r)), None))
         if m:
             name, module = m.group(1), m.group(2)
             inline = "agent/tool_executor.py" in first_log and f"ImportError: {m.group(0)}" in first_log
