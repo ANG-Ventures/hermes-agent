@@ -294,7 +294,8 @@ def _read_board_metadata(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[str, int], list[str]]:
+def _relocate_imported_rows(conn: sqlite3.Connection, slug: str,
+                            source_board_id: Optional[str]) -> tuple[dict[str, int], list[str]]:
     """Re-anchor an imported board's rows to this machine; returns ``(stats, warnings)``.
 
     * Attachment rows are repointed at this board's tree; rows whose blob
@@ -312,7 +313,7 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
 
     with kb.write_txn(conn):
         _scrub_local_state(conn)
-        krs.mark_imported(conn, slug)
+        krs.mark_imported(conn, slug, source_board_id)
 
         dropped = rehomed = 0
         for row in conn.execute("SELECT id, task_id, stored_path FROM task_attachments").fetchall():
@@ -379,6 +380,7 @@ def import_board(
             raise ValueError("archive is missing kanban.db")
         # Before the database is published under any slug (Prism 5287aa206aa9).
         kb.scrub_archive_cron_receipts(staged_db)
+        source_board_id = krs.archived_board_id(staged_db)
 
         requested = kb._normalize_board_slug(slug or manifest.get("board") or archive_root)
         if not requested:
@@ -422,7 +424,7 @@ def import_board(
     kb.init_db(board=target)
 
     with kbc.connect_closing(board=target) as conn:
-        stats, warnings = _relocate_imported_rows(conn, target)
+        stats, warnings = _relocate_imported_rows(conn, target, source_board_id)
         counts = _count_rows(conn)
 
     return {

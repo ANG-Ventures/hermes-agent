@@ -14,15 +14,18 @@ nullable, and two tables that older code reads or writes by position are NOT wid
 
 One vocabulary for the three designs (the design notes differ; this is what is built):
 
-* switch: ``records.<name>`` = ``off | shadow | on`` (:mod:`hermes_cli.record_switch`)
+* switch: ``records.<name>`` = ``off | shadow | on``. None exists yet: the slice that writes a record adds and reads
+  its own
 * a card's own PR: ``card_prs.role = 'implements'``; merged is ``end_reason = 'merged'`` at ``ended_at``
 * ``tasks.card_kind`` (``card | delegation_unit``) is D3's; ``work_kind`` is D2's attribute (``code``, ...)
 """
 from __future__ import annotations
 
+import contextlib
 import secrets
 import sqlite3
 import time
+from pathlib import Path
 from typing import Optional
 
 
@@ -371,15 +374,26 @@ def scrub_local(conn: sqlite3.Connection) -> None:
                      "creator_session_id = NULL")
 
 
-def mark_imported(conn: sqlite3.Connection, slug: str) -> None:
-    """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board."""
+def archived_board_id(db_path: Path) -> Optional[str]:
+    """The id an archive's database carries; None when it predates the records. Read it before ``init_db``, which
+    gives a database without an id a new one."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with contextlib.closing(connect_tracked(db_path)) as conn:
+        if not _columns(conn, "board_identity"):
+            return None
+        row = conn.execute("SELECT board_id FROM board_identity").fetchone()
+    return row[0] if row else None
+
+
+def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional[str]) -> None:
+    """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board. The tables
+    exist: ``import_board`` runs ``init_db`` on the copy first."""
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
     conn.execute("UPDATE pr_holds SET set_proof = 'imported'")
     conn.execute("UPDATE card_prs SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
-    source = conn.execute("SELECT board_id FROM board_identity").fetchone()
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
-    if source is not None:
-        conn.execute("UPDATE board_identity SET source_board_id = ?", (source[0],))
+    conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))

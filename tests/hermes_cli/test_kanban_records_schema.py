@@ -1,11 +1,13 @@
-"""D1 records (slice A0): pinned tables, the switch and what follows a card or a board copy."""
+"""D1 records (slice A0): pinned tables and what follows a card or a board copy."""
 from __future__ import annotations
+
+import sqlite3
+import tarfile
 
 import pytest
 
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb
-from hermes_cli import record_switch
 
 
 @pytest.fixture
@@ -43,30 +45,6 @@ def test_new_and_upgraded_board_have_the_pinned_tables(home):
         assert kb.get_task(conn, tid).title == "older than the records"
 
 
-# --- switch -------------------------------------------------------------------------------------
-
-def test_every_switch_ships_off_and_only_the_three_words_are_modes(home):
-    from hermes_cli.config_defaults import DEFAULT_CONFIG
-
-    assert "records" not in DEFAULT_CONFIG   # a default row comes with the record's writer
-    assert set(record_switch.modes().values()) == {"off"}
-    for written, mode in (("'on'", "on"), ('"shadow"', "shadow"), ("shadow", "shadow"), ("off", "off"), ("yes", "off"),
-                          ("true", "off"), ("on", "off"), ("read", "off"), ("1", "off"), ("[on]", "off")):
-        (home / "config.yaml").write_text(f"# {written}\nrecords: {{waits: {written}}}\n", encoding="utf-8")
-        assert record_switch.mode("waits") == mode, written
-    (home / "config.yaml").write_text("records: [", encoding="utf-8")
-    assert record_switch.mode("waits") == "off"
-
-
-def test_a_switch_follows_the_board_owner_not_the_active_profile(home, monkeypatch):
-    profile = home / "profiles" / "worker"
-    profile.mkdir(parents=True)
-    rec.switch(home, prs="shadow")
-    rec.switch(profile, prs="on")
-    monkeypatch.setenv("HERMES_HOME", str(profile))
-    assert kb.kanban_home() == home and record_switch.mode("prs") == "shadow"
-
-
 # --- what goes with a card, and with a copy of a board --------------------------------------------
 
 def test_deleting_a_card_deletes_its_records_and_leaves_the_pr_s(home):
@@ -99,3 +77,28 @@ def test_an_imported_board_is_a_new_board_that_keeps_its_cards_holds_and_claims_
         assert [tuple(r) for r in conn.execute("SELECT task_id, set_proof FROM pr_holds")] == [(tid, "imported")]
         new = conn.execute("SELECT board_id, slug, source_board_id FROM board_identity").fetchone()
         assert new[0] != source and tuple(new)[1:] == (got["board"], source)
+
+
+def test_an_archive_from_before_the_records_imports(home, tmp_path):
+    """``import_board`` runs ``init_db`` on the copy before ``mark_imported`` updates the record tables; the id that
+    ``init_db`` gives the copy is not a source board."""
+    from hermes_cli.kanban_transfer import export_board, import_board
+
+    kb.create_board("src")
+    with kb.connect_closing(board="src") as conn:
+        tid = kb.create_task(conn, title="older than the records", board="src")
+    rec.make_legacy(kb.kanban_db_path(board="src"))
+    archive = export_board("src", str(tmp_path / "x.tar.gz"))["archive"]
+    with tarfile.open(archive) as tar:
+        (tmp_path / "old.db").write_bytes(tar.extractfile("src/kanban.db").read())
+    old = sqlite3.connect(tmp_path / "old.db")
+    assert not [t for t in (*rec.D1_TABLES, *rec.D2_TABLES, *rec.D3_TABLES) if rec.columns(old, t)]
+    assert "actor_proof" not in rec.columns(old, "task_comments")
+    old.close()
+
+    got = import_board(archive)
+    with kb.connect_closing(board=got["board"]) as conn:
+        for tables, added in ((rec.D1_TABLES, {}), (rec.D2_TABLES, rec.D2_COLUMNS), (rec.D3_TABLES, rec.D3_COLUMNS)):
+            assert rec.missing(conn, tables, added) == {}
+        assert kb.get_task(conn, tid).title == "older than the records"
+        assert [tuple(r) for r in conn.execute("SELECT slug, source_board_id FROM board_identity")] == [(got["board"], None)]

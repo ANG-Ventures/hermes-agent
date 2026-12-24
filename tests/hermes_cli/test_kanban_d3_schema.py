@@ -49,7 +49,7 @@ def test_a_file_no_board_owns_gets_no_id(home, tmp_path):
 
 
 def test_a_file_named_by_a_path_pin_gets_no_id(home, monkeypatch):
-    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — the sandbox ignores the pin under test; home and pin are in tmp_path
     monkeypatch.setenv("HERMES_KANBAN_DB", str(home / "pinned.db"))
     with kb.connect_closing() as conn:
         assert [tuple(r) for r in conn.execute("SELECT * FROM board_identity")] == []

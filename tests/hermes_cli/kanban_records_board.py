@@ -1,4 +1,4 @@
-"""Boards for the typed-record tests: an isolated home, a switch file, and a board as it was before the records.
+"""Boards for the typed-record tests: an isolated home, and a board as it was before the records.
 
 The pinned names are written out here, not read from the code under test: a rename must turn these tests red.
 """
@@ -48,11 +48,6 @@ def isolate(tmp_path: Path, monkeypatch) -> Path:
     for var in ("HERMES_KANBAN_DB", "HERMES_KANBAN_HOME", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT"):
         monkeypatch.delenv(var, raising=False)
     return home
-
-
-def switch(home: Path, **modes: str) -> None:
-    lines = "".join(f"  {name}: '{mode}'\n" for name, mode in modes.items())
-    (home / "config.yaml").write_text(f"records:\n{lines}", encoding="utf-8")
 
 
 def columns(conn: sqlite3.Connection, table: str) -> list:
