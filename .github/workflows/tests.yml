@@ -178,7 +178,7 @@ jobs:
             --same-repo="$SAME_REPO" \
             --ref="$GH_REF")
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          # A full matrix (~350 KB) exceeds Linux's 128 KB per-env-string limit
+          # A full matrix (~180 KB packed) exceeds Linux's 128 KB per-env-string limit
           # (E2BIG), so overflow tooling reads it from a file, never env/argv.
           mkdir -p ci-overflow
           printf '%s' "$MATRIX" > ci-overflow/matrix.json
@@ -386,7 +386,8 @@ jobs:
         # slice (main 7c9e86caee, run 49600773714). Only the slice that runs that file fetches the
         # five slice commits and their parents: trees only, blobs on demand (~1 MB, ~1 s; a full
         # --depth=2 fetch re-sends ~94 MB). Then the test must run: a missing commit fails it.
-        if: contains(matrix.slice.files, 'tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py')
+        # The generator sets kanban_history on that slice; matrix.slice.files is packed, so contains() can't look.
+        if: matrix.slice.kanban_history
         run: |
           echo "KANBAN_FROZEN_DIFFERENTIAL_REQUIRED=1" >> "$GITHUB_ENV"
           # The test file's SLICE_COMMITS (it is the one list), read without importing it.

@@ -57,6 +57,7 @@ Exit code: 0 if every file's pytest exited 0; 1 otherwise.
 from __future__ import annotations
 
 import argparse
+import base64
 import codecs
 import io
 import fnmatch
@@ -71,6 +72,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor, Future
 from pathlib import Path, PurePath
 from typing import Callable, Dict, List, Optional, Tuple
@@ -451,6 +453,32 @@ def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> list[Path]:
     return out
 
 
+# Marks a packed list. No real path list starts with it: test paths are relative ``tests/...``.
+_PACKED_PATHSPEC = "zlib+b64,"
+
+# Test files whose slice needs the kanban slice-1 commits fetched first (tests.yml reads the row's
+# ``kanban_history`` key: an ``if:`` expression cannot look inside a packed list).
+_KANBAN_HISTORY_TEST = "tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py"
+
+
+def _pack_pathspec(files: list[str]) -> str:
+    """The colon-joined list, deflated: what a CI matrix row carries and ``_split_pathspec`` reads back.
+
+    GitHub caps one job's outputs at 1 MiB counted as UTF-16. The plain full-suite matrix is ~560 KB of
+    text, 1.07 MiB so counted, and the generate job then fails after every step passed, with no test
+    slice started (run 51468268982, t_d337d4bc). Packed, it is about a third of that.
+    """
+    return _PACKED_PATHSPEC + base64.b64encode(zlib.compress(":".join(files).encode("utf-8"), 9)).decode("ascii")
+
+
+def _slice_row(index: int, name: str, files: list[str], runs_on: str) -> dict[str, object]:
+    """One CI matrix row."""
+    row: dict[str, object] = {"index": index, "name": name, "files": _pack_pathspec(files), "runs_on": runs_on}
+    if _KANBAN_HISTORY_TEST in files:
+        row["kanban_history"] = True
+    return row
+
+
 def _split_pathspec(value: str) -> list[str]:
     """Split a separator-joined path list (``--paths``/``--files``/
     ``HERMES_TEST_PATHS``) into individual paths.
@@ -464,7 +492,11 @@ def _split_pathspec(value: str) -> list[str]:
     ``C`` becomes a phantom discovery root and the rooted remainder only
     resolves by accident of ``Path.__truediv__`` re-anchoring it onto
     ``repo_root``'s drive.
+
+    A packed list (``_pack_pathspec``) is unpacked first.
     """
+    if value.startswith(_PACKED_PATHSPEC):
+        value = zlib.decompress(base64.b64decode(value.removeprefix(_PACKED_PATHSPEC))).decode("utf-8")
     if sys.platform != "win32":
         return [p for p in value.split(":") if p.strip()]
     parts: list[str] = []
@@ -1059,33 +1091,31 @@ def _scoped_plugin_matrix(
 
     matrix: dict[str, list[dict[str, object]]] = {
         "slice": [
-            {
-                "index": 1,
-                "name": f"plugin {plugin_name}",
-                "files": ":".join(_format_file(path, repo_root) for path in plugin_files),
-                "runs_on": _runs_on_for(1, self_hosted_slots, self_hosted_labels),
-            },
-            {
-                "index": 2,
-                "name": "core smoke",
-                "files": ":".join(_format_file(path, repo_root) for path in smoke_files),
-                # The pinned smoke slice never spills: it is the one slice that
-                # gates every plugin-scoped run, so it keeps the fastest
-                # runner class unconditionally.
-                "runs_on": self_hosted_labels,
-            },
+            _slice_row(
+                1,
+                f"plugin {plugin_name}",
+                [_format_file(path, repo_root) for path in plugin_files],
+                _runs_on_for(1, self_hosted_slots, self_hosted_labels),
+            ),
+            # The pinned smoke slice never spills: it is the one slice that
+            # gates every plugin-scoped run, so it keeps the fastest
+            # runner class unconditionally.
+            _slice_row(
+                2,
+                "core smoke",
+                [_format_file(path, repo_root) for path in smoke_files],
+                self_hosted_labels,
+            ),
         ]
     }
     if dependent_files:
         matrix["slice"].append(
-            {
-                "index": 3,
-                "name": f"plugin {plugin_name} dependents",
-                "files": ":".join(
-                    _format_file(path, repo_root) for path in dependent_files
-                ),
-                "runs_on": _runs_on_for(3, self_hosted_slots, self_hosted_labels),
-            }
+            _slice_row(
+                3,
+                f"plugin {plugin_name} dependents",
+                [_format_file(path, repo_root) for path in dependent_files],
+                _runs_on_for(3, self_hosted_slots, self_hosted_labels),
+            )
         )
     return matrix
 
@@ -2189,17 +2219,17 @@ def _print_slice_matrix(
     slices = _compute_lpt_slices(files, slice_count, _load_durations(repo_root), repo_root)
     matrix = {
         "slice": [
-            {
-                "index": i + 1,
-                "name": f"slice {i + 1}/{slice_count}",
-                "files": ":".join(_format_file(f, repo_root) for f in bucket),
-                # Head of the matrix stays on the self-hosted pool, the
-                # tail spills to GitHub-hosted. LPT seeds buckets with the
-                # longest files first, so the low indices carry the
-                # heaviest individual files — the ones that benefit most
-                # from the faster pool and from LAN git-mirror alternates.
-                "runs_on": _runs_on_for(i + 1, self_hosted_slots, self_hosted_labels),
-            }
+            # Head of the matrix stays on the self-hosted pool, the
+            # tail spills to GitHub-hosted. LPT seeds buckets with the
+            # longest files first, so the low indices carry the
+            # heaviest individual files — the ones that benefit most
+            # from the faster pool and from LAN git-mirror alternates.
+            _slice_row(
+                i + 1,
+                f"slice {i + 1}/{slice_count}",
+                [_format_file(f, repo_root) for f in bucket],
+                _runs_on_for(i + 1, self_hosted_slots, self_hosted_labels),
+            )
             for i, bucket in enumerate(slices)
         ]
     }

@@ -5,12 +5,15 @@ whole ``tests/`` tree (about 34k tests), while a named path still runs.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from scripts import run_tests_parallel as rtp
 
 RUNNER = Path(__file__).resolve().parents[2] / "scripts" / "run_tests_parallel.py"
 
@@ -36,4 +39,5 @@ def test_a_lone_pytest_flag_selects_nothing_and_fails():
 def test_a_named_path_still_selects_its_files(named):
     result = _run(*named, "--generate-slices", "1")
     assert result.returncode == 0, result.stderr
-    assert "tests/scripts/test_ruff_runner_cli.py" in result.stdout
+    (row,) = json.loads(result.stdout)["slice"]
+    assert rtp._split_pathspec(row["files"]) == ["tests/scripts/test_ruff_runner_cli.py"]
