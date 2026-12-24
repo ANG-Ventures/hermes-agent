@@ -78,7 +78,7 @@ class ChildStarter:
             for i, task, child in self.children:
                 if i not in self.started:
                     self._start(i, task, child)
-        except Exception:
+        except BaseException:
             self.discard()
             raise
 
@@ -106,10 +106,6 @@ class ChildStarter:
         finally:
             if token is not None:
                 notify_lease._current.reset(token)
-
-    def stays_here(self) -> Optional[str]:
-        """Why the unit may not move to another process: it would run the started children a second time."""
-        return "children_started" if self.started else None
 
     def release_lease(self) -> None:
         lease, self._lease = self._lease, None

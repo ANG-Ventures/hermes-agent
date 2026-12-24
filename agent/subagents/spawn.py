@@ -5031,7 +5031,7 @@ def _delegate_task_impl(
     # synchronous join (no async delivery) keeps the foreground, turn-bound lifetime.
     _batch_owned = bool(background) and _async_ok
     starter = ChildStarter(
-        children, task_list, parent_agent, run=lambda **kw: _run_single_child(**kw), reap=_reap_subtree,
+        children, task_list, parent_agent, run=_run_single_child, reap=_reap_subtree,
         discard=_discard_built_children, max_workers=max_children, live_deleg_id=live_deleg_id,
         owner=(_origin_ui_session_id, _origin_owner_transport, _origin_owner_session_record),
         admission=_admission, batch_owned=_batch_owned, detached=_get_detached_background,
@@ -5111,8 +5111,8 @@ def _delegate_task_impl(
             # Explicit-pin preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn
             # loudly (#80450). The siblings built so far may hold owner reservations, and may be running.
             return tool_error(str(exc), **starter.discard())
-        except Exception:
-            # Any other mid-batch failure (a full disk reserving a transcript, a failed child build)
+        except BaseException:
+            # Any other mid-batch failure (a full disk reserving a transcript, a failed child build, an interrupt)
             # leaves the same reservations behind: stop and release every sibling first.
             starter.discard()
             raise
@@ -5127,7 +5127,7 @@ def _delegate_task_impl(
                 child._delegate_route = route.report()
         except ValueError as exc:
             return tool_error(str(exc), **starter.discard())
-        except Exception:
+        except BaseException:
             starter.discard()
             raise
         # What action='continue' re-routes the child with. A recovered or detached unit is rebuilt from its record.
@@ -5706,7 +5706,7 @@ def _delegate_task_impl(
             if _why_not is None and sign_grants:
                 # A grant is bound to the session of a child built HERE; a kanban unit rebuilds its children.
                 _why_not = "sign_grant"
-            _why_not = _why_not or starter.stays_here()
+            _why_not = _why_not or ("children_started" if starter.started else None)  # elsewhere they would run twice
             if _why_not is None:
                 _durable_spec["execution"]["runtime"] = "kanban"
                 _durable_spec["execution"]["route"] = _akb.parent_route(parent_agent, cfg)

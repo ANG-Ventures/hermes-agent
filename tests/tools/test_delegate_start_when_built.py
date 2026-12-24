@@ -57,9 +57,9 @@ class _Rig:
         monkeypatch.setattr(self.dt, "_build_child_agent", build)
         monkeypatch.setattr(self.dt, "_run_single_child", run)
 
-    def call(self, **kw):
+    def call(self, parent=None, **kw):
         return json.loads(self.dt.delegate_task(
-            tasks=[{"goal": g} for g in GOALS], parent_agent=_fake_parent(), **kw))
+            tasks=[{"goal": g} for g in GOALS], parent_agent=parent or _fake_parent(), **kw))
 
 
 @pytest.fixture
@@ -142,3 +142,27 @@ def test_a_refused_dispatch_stops_the_started_children_and_says_so(rig, monkeypa
     assert (out["status"], out["reason"], out["started"]) == ("rejected", "pool_capacity", True)
     assert "had started" in out["note"]
     assert set(r.stopped) == {0, 1, 2}
+
+
+def test_a_resend_after_a_refused_dispatch_does_not_run_the_started_children_again(rig, monkeypatch):
+    r = rig("fork")
+    monkeypatch.setattr(ad, "dispatch_async_delegation_batch", lambda **kw: {
+        "status": "rejected", "reason": "admission_failed", "error": "ledger unavailable"})
+    parent = _fake_parent()
+    parent.persistence = parent._session_db = None  # no lineage store: the session id is the receipt's owner
+    first = r.call(parent, background=True, request_id="retry-1")
+    assert (first["status"], first["reason"], first["started"]) == ("rejected", "admission_failed", True)
+    assert r.running[0].is_set()
+    built, ran = len(r.children), len(r.runs)
+    again = r.call(parent, background=True, request_id="retry-1")
+    assert again.get("replayed") is True, again
+    assert (len(r.children), len(r.runs)) == (built, ran)
+
+
+def test_an_interrupt_during_a_later_build_stops_the_started_children(rig):
+    r = rig()
+    r.fail_last = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        r.call()
+    assert r.early
+    assert set(r.stopped) == {0, 1}
