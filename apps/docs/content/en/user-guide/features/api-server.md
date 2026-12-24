@@ -718,6 +718,12 @@ Canonical controls do not accept identityless or bulk responses. Stale generatio
 foreign prompt IDs, and settled runs return HTTP 409. Existing run authentication
 and hosted-room approval restrictions still apply.
 
+A text turn sent to the profile's canonical Bot Chat, through `/v1/runs` or
+`/api/sessions/{id}/chat[/stream]`, is handed to that chat: under the canonical
+gateway owner it always runs in the chat's own local session, and without one it
+runs in the Desktop app that holds the chat live, if any. Prompts of a handed-over
+turn belong to that chat, not to the run's `/approval` or `/clarify` endpoint.
+
 ### POST /v1/runs/\{run_id\}/clarify
 
 Answer a canonical clarification with `request_id`, `execution_generation`, and

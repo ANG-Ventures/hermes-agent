@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.redact import redact_for_egress
+from gateway import stream_consumer
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from gateway.stream_consumer_redact import redact_settled
@@ -115,6 +116,28 @@ async def test_long_session_token_is_never_shown_raw_by_the_consumer():
     await task
     assert frames
     assert not _raw_runs(frames, value)
+
+
+@pytest.mark.asyncio
+async def test_a_growing_held_value_is_not_card_masked_whole_on_every_tick(monkeypatch):
+    """Nothing of an unbroken token settles, so the buffer only grows. Masking all of it on each tick held the
+    event loop for most of a 45 s turn, and every other viewer of the session with it (t_f966c218)."""
+    value = random.Random(3).randbytes(12000).hex()
+    assert redact_settled(value, "", done=False)[1] == 0  # held whole
+    scanned = []
+    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text: (scanned.append(len(text)), text)[1])
+    frames = []
+    consumer = GatewayStreamConsumer(_adapter(frames), "chat", StreamConsumerConfig(
+        edit_interval=0.001, buffer_threshold=1, cursor=""))
+    task = asyncio.create_task(consumer.run())
+    for start in range(0, len(value), 600):
+        consumer.on_delta(value[start:start + 600])
+        await async_wait_until(lambda: len(consumer._accumulated) >= start + 600, timeout=5, what="delta drained")
+    streaming = sum(scanned)
+    consumer.finish()
+    await task
+    assert "".join(frames).count(value[-200:]) == 1  # the reply still arrives
+    assert streaming == 0
 
 
 def test_long_double_quoted_value_holding_an_apostrophe_never_settles_raw():

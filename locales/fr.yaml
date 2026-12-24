@@ -1424,6 +1424,7 @@ platform:
       negate: "Non"
       other: "✏️ Autre (saisir une réponse)"
       clarify_already_answered: "Cette demande a déjà reçu une réponse~"
+      clarify_not_delivered: "Votre réponse n'a pas été transmise. Appuyez à nouveau dans un instant."
       answered_by: "Réponse de {user} : {choice}"
       awaiting_typed: "En attente de la réponse saisie par {user}…"
     picker:

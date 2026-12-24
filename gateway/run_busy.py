@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbox_log
+from gateway import inbound_record, inbox_log
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
@@ -253,7 +253,7 @@ _STEER_ENTRIES_ATTR = "_gateway_steer_entries"
 _STEER_DRAINED_ATTR = "_gateway_steer_drained"
 _STEER_LOCK_ATTR = "_gateway_steer_lock"
 _STEER_ENTRIES_MAX = 64
-# ``(turn row, sender id, raw typed text)`` of each person's plain-text steer drained into the turn whose
+# ``(turn row, sender id, typed or spoken words)`` of each person's text or voice steer drained into the turn whose
 # user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
 _TURN_STEERS_ATTR = "_gateway_turn_steers"
 # The longest a mid-turn image's vision description may hold the session's steer order (t_086da8be).
@@ -365,7 +365,6 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
 def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, event: Any) -> bool:
     """``verb(text)`` (the agent's ``steer``/``redirect``) and, when accepted, record the entry with *event*'s
     inbound record (``None`` for a steer with no platform message), which the steer row then carries."""
-    from gateway import inbound_record
     record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
     with lock if lock is not None else contextlib.nullcontext():
@@ -379,17 +378,19 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent and row is not None else None)
+                                consent=(row, *consent) if consent else None)   # no row: for the leftover alone
     return accepted
 
 
 def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
-    """``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment,
-    voice, image or inlined file text counts as the sender's words for session_model. A batch that merged
-    several messages is refused: its text need not all be the sender's (the batch keeps the first source).
-    Where the adapter kept an inbound record (Telegram), a forwarded message is refused and the text is the
-    record's raw message text, not the event text the adapter expanded (hidden link targets)."""
+    """``(sender id, inbound_record.sender_words)`` of a message whose adapter recorded them ('' when none are his),
+    else ``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment or inlined file
+    text counts for session_model. A merged batch is refused: its text need not all be the sender's. With an
+    inbound record (Telegram) a forward is refused and the text is the raw one, not the expanded (hidden links)."""
     try:
+        if not internal and (said := inbound_record.sender_words(event)) is not None:   # '' when none are his
+            words = "" if getattr(event, "inbound_merged", False) else "\n".join(said)
+            return (str(event.source.user_id), words) if event.source.user_id else None
         if (internal or event is None or getattr(event, "internal", False)
                 or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
                 or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
@@ -405,9 +406,8 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
-    """Raw typed text of each plain-text steer from *sender_id* recorded in and drained into *agent*'s
-    running turn, oldest first. Raises on anything unexpected (no lock, a malformed entry, a turn over
-    the cap): the caller then reads the opener alone."""
+    """The sender's words (``_steer_consent``) in each steer from *sender_id* drained into *agent*'s running turn, oldest
+    first. Raises on anything unexpected (no lock, malformed entry, over the cap): the caller reads the opener alone."""
     if not sender_id:
         return []
     with agent.__dict__[_STEER_LOCK_ATTR]:
@@ -429,12 +429,11 @@ def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
-    from gateway import inbound_record
     with lock:
         for drained_text, entries in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
                 return inbound_record.steer_display_metadata(drained_text, entries)
-    return {}
+    return inbound_record.steer_display_metadata(text, ())
 
 
 def leftover_steer_display_metadata(agent: Any, leftover: Optional[str]) -> dict:
@@ -1074,8 +1073,8 @@ class GatewayBusySessionMixin:
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
         if getattr(event_or_text, "_goal_round", None):
             return True
-        from hermes_cli.goals import is_goal_synthetic_text
-        return is_goal_synthetic_text(getattr(event_or_text, "text", event_or_text))
+        from hermes_cli.goals import is_goal_synthetic_event
+        return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session; real /queue items are kept."""
@@ -2638,6 +2637,8 @@ class GatewayBusySessionMixin:
             self._queue_or_replace_pending_event(session_key, event)
             if _steer_later:
                 await self._ref_followup_behind_refs(session_key, running_agent, event.source)
+        else:
+            event._gateway_accepted = True  # the running turn has the text
         # Store the message so it's processed as the next turn after the current run finishes (or is
         # interrupted). Skip this for a successful steer — the text already landed inside the run and must
         # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event
@@ -2660,6 +2661,7 @@ class GatewayBusySessionMixin:
         is_redirect_mode = effective_mode == "interrupt" and redirected
         if (
             effective_mode == "interrupt" and not redirected
+            and event._gateway_accepted  # refused by a full queue: nothing to interrupt the turn for
             and running_agent and running_agent is not _AGENT_PENDING_SENTINEL
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)
@@ -2997,7 +2999,7 @@ class GatewayBusySessionMixin:
             internal=event.internal, timestamp=event.timestamp,
             edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=inbound_record.retyped(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):

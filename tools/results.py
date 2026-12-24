@@ -28,6 +28,7 @@ else a copy in the sandbox temp dir; (3) ``enforce_turn_budget``.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -1064,6 +1065,55 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     except Exception:
         pass
     return False
+
+
+def _backend_shares(host_path: str, visible: str) -> bool:
+    """Whether the terminal backend can open *visible*, its name for *host_path*, with no copy."""
+    from terminal_backends.credential_files import _HOME_RELATIVE_BACKENDS, _terminal_backend, map_cache_path_to_container  # health: allow PLC0415 -- terminal backends import tools.results
+    from terminal_backends.terminal_scope import terminal_env  # health: allow PLC0415 -- terminal backends import tools.results
+    backend = _terminal_backend()
+    if visible == host_path:  # host filesystem backends, or a mount at the same path (root's own ~/.hermes)
+        return (backend not in {"docker", "modal", *_HOME_RELATIVE_BACKENDS}
+                or map_cache_path_to_container(host_path) is not None)
+    # Mounted or synced, unless this ssh backend syncs nothing (every kanban pool worker).
+    return backend != "ssh" or terminal_env("TERMINAL_SSH_SYNC_FILES", "true").strip().lower() in ("true", "1", "yes")
+
+
+def agent_readable_spill_path(host_path: str, env=None, *, host_spill: bool = False) -> str | None:
+    """The path under which this agent's own tools can read the spill file *host_path*, else None.
+
+    The writer runs on the Hermes host; read_file runs in the terminal backend. Where that backend
+    neither mounts nor syncs the file, copy it there (t_a4726ebe: a pool worker was given 1,400
+    paths in 14 days that existed only on the Studio). None means: do not name a path at all.
+    *host_spill* marks a file always written on this host, which an isolated Docker session cannot open."""
+    from terminal_backends.credential_files import _terminal_backend, to_agent_visible_cache_path  # health: allow PLC0415 -- terminal backends import tools.results
+    from tools.terminal_tool import _docker_session_isolation_enabled  # health: allow PLC0415 -- terminal backends import tools.results
+    if env is not None and _is_host_side_env(env):
+        return host_path
+    visible = to_agent_visible_cache_path(host_path, host_spill=host_spill)
+    # An isolated session's web/browser/summary spill was already written inside its own container.
+    if visible is None or _docker_session_isolation_enabled() or _backend_shares(host_path, visible):
+        return visible
+    try:
+        if env is None and _terminal_backend() == "ssh":  # elsewhere "default" may be another session's container
+            from terminal_backends.lifecycle import ensure_task_env  # health: allow PLC0415 -- terminal backends import tools.results
+            env = ensure_task_env("default")
+        if env is None:
+            return None
+        with open(host_path, "rb") as fh:
+            content = fh.read().decode("utf-8", errors="replace")
+        # Own subdirectory: the prune below must not reach maybe_persist_tool_result's archives.
+        storage_dir = f"{_resolve_storage_dir(env)}/cut"
+        remote_path = f"{storage_dir}/{_safe_result_filename(os.path.basename(host_path), content=content)}"
+        if not _write_to_sandbox(content, remote_path, env):
+            return None
+        # The host copies are pruned after 7 days; nothing else prunes these.
+        with contextlib.suppress(Exception):
+            env.execute(f"find {shlex.quote(storage_dir)} -maxdepth 1 -type f -mtime +6 -delete 2>/dev/null", timeout=15)
+        return remote_path
+    except Exception:
+        logger.warning("Could not copy spill %s to the terminal backend", host_path, exc_info=True)
+        return None
 
 
 def _build_persisted_message(preview: str, has_more: bool, original_size: int,

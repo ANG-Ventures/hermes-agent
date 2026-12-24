@@ -628,3 +628,15 @@ def test_bare_human_owner_worker_comment_still_does_not_cancel(board, monkeypatc
     runner._kanban_wake_gate._dispatcher_state = FakeDispatcher("admitting")
     _set_load(runner, 10.0)
     assert asyncio.run(defer.tick(runner)) == 1
+
+
+def test_two_topics_of_one_telegram_chat_hold_separate_pending_wakes(tmp_path):
+    """The topic is the sub's ``thread_id``; one topic's wake must not replace the other's (t_cb7634d6)."""
+    pending = defer.PendingWakes(tmp_path / "pending.json")
+    subs = [{"task_id": "t_1", "platform": "telegram", "chat_id": "-100500", "thread_id": t}
+            for t in ("11", "22")]
+    assert defer.row_key(None, subs[0]) != defer.row_key(None, subs[1])
+    for sub in subs:
+        pending.add(board=None, sub=sub, sub_profile=None, cursor=1, kinds=["blocked"], text="x",
+                    reason="load", owner="human:apollo", home_sid=None, session_key="", event_ts=0)
+    assert sorted(r["thread_id"] for r in pending.rows.values()) == ["11", "22"]

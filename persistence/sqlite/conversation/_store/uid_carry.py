@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from session_rules.turns import message_uid_or_none
@@ -27,7 +28,7 @@ def _carry_uid_timestamps(holder: StoreHolder, conn, parent_session_id: str, mes
     for chunk in _id_chunks(sorted(wanted)):
         for row in conn.execute(
                 f"SELECT id, message_uid, timestamp FROM messages WHERE session_id = ? AND active = 1 "
-                f"AND message_uid IN ({_placeholders(chunk)}) ORDER BY id", (parent_session_id, *chunk)):
+                f"AND message_uid IN ({_placeholders(chunk)}) ORDER BY +id", (parent_session_id, *chunk)):  # +id: seek the uids
             if row["id"] not in excluded:
                 donors.setdefault(row["message_uid"], {})[row["id"]] = row["timestamp"]
     # Reserve named occurrences first, even if the caller supplied their timestamps.
@@ -67,14 +68,14 @@ def recover_legacy_carry_uids(holder, conn, session_id: str, messages: list[dict
                 seen.add(uid)
 
 
-def legacy_display_copies(holder, conn, sid, messages, watermark, covered):
+def legacy_display_copies(holder, conn, sid, messages, watermark, covered, linked=None):
     """Pre-UID clients can replay a verbatim display copy, including an old user
     handoff wrapped around an identical prompt. Preserve the display cursor only:
     never give the new row the old UID, clock, or authority to claim a raced row.
     """
     from persistence.sqlite.conversation._store.messages import _serialized_message_row
 
-    targets = snapshot_display_links(conn, sid)
+    targets = snapshot_display_links(conn, sid, linked)
     links = []
     claimed = set()
     for msg in messages:
@@ -117,16 +118,21 @@ def legacy_display_copies(holder, conn, sid, messages, watermark, covered):
     return targets, links
 
 
-def snapshot_display_links(conn, sid):
+def snapshot_display_links(conn, sid, linked=None):
     """Remember proven forward links before SQLite's visibility/delete triggers
     reset shared slots. The target's UID survives a rewind of its physical row;
     the source may still lack a UID or have received a different one at backfill.
+    *linked*: the ids of every row that can hold such a link, when the caller knows them; else the session is scanned.
     """
     targets = {}
+    if linked is not None and not linked:
+        return targets
+    only = "" if linked is None else " AND a.id IN (SELECT value FROM json_each(?))"
     for origin, target, uid in conn.execute(
             "SELECT a.id, t.id, t.message_uid FROM messages a JOIN messages t ON t.id = a.display_order "
             "AND t.session_id = a.session_id WHERE a.session_id = ? AND a.active = 0 AND a.compacted = 1 "
-            "AND a.display_order > a.id AND (t.active = 1 OR t.compacted = 1)", (sid,)):
+            f"AND a.display_order > a.id AND (t.active = 1 OR t.compacted = 1){only}",
+            (sid,) if linked is None else (sid, json.dumps(linked))):
         targets.setdefault(target, (uid, []))[1].append(origin)
     return targets
 
@@ -181,7 +187,6 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
     the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
     """
     from persistence.sqlite.conversation._store.messages import _encode_content, _parse_tool_calls, _scrub_surrogates
-    import json
 
     # Rotation is a separate lineage contract (#59661). Keep its pre-uid handoff compatibility
     # for callers supplying no identifiers. Never use it for an in-place carry or an identified row.

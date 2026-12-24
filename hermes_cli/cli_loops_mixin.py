@@ -1035,7 +1035,8 @@ class CLILoopsMixin:
             last_response, user_initiated=bool(user_message), user_message=user_message, verify_at=verify_at,
             active_delegations=count_active_delegations(getattr(getattr(self, "agent", None), "session_id", None)),
             count_reply_misses=False,
-            real_event=turn_was_real_event(getattr(self, "conversation_history", None)))
+            real_event=turn_was_real_event(getattr(self, "conversation_history", None)),
+            turn_started_at=getattr(getattr(self, "agent", None), "_current_turn_timestamp", None) or 0.0)
         _print_decision_message(decision)
         if decision.get("should_continue"):
             prompt = decision.get("continuation_prompt")

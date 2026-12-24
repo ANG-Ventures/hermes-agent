@@ -266,8 +266,8 @@ def test_a_text_held_for_a_harmless_shape_leaves_at_the_next_sync_and_a_known_va
 
 # --- ruling R1: a known secret is what the vault calls one, in every process ----------------------------------------
 
-@pytest.mark.parametrize("value,cls", [(LABEL, "unknown"), (LABEL, ""), (LABEL, "unclassified"), ("Kd7Qx2m", "password"),
-                                       ("Kestrelville", "card")])
+@pytest.mark.parametrize("value,cls", [(LABEL, "unknown"), (LABEL, ""), (LABEL, "unclassified"),
+                                       ("https://wall.example.com/?view=Kd7Qx2m", "password"), ("Kestrel-ville", "card")])
 def test_a_value_merely_served_to_the_asking_session_does_not_refuse_a_text(board, monkeypatch, value, cls):
     body = f"the wall screen is {value}"
     card = _card(body=body)

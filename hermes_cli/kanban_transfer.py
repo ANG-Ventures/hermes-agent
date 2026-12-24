@@ -34,6 +34,7 @@ from typing import Any, Optional
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_event_status
+from hermes_cli import kanban_records_schema as krs
 from hermes_cli.archive_safe import (
     archive_root_dirs,
     copy_regular_files,
@@ -76,6 +77,7 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
     conn.execute("DELETE FROM kanban_notify_subs")
+    krs.scrub_local(conn)
     # A receipt proves a write on the exporting board's database, not on a copy (Prism 2692773617a8).
     kb.drop_cron_receipts(conn)
     conn.execute(
@@ -325,7 +327,8 @@ def _copy_archive_rows(conn: sqlite3.Connection) -> None:
     kb._install_status_audit_marker(conn)
 
 
-def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[str, int], list[str]]:
+def _relocate_imported_rows(conn: sqlite3.Connection, slug: str,
+                            source_board_id: Optional[str]) -> tuple[dict[str, int], list[str]]:
     """Fill an imported board from the attached ``archive`` DB and re-anchor
     its rows to this machine, in one transaction; returns ``(stats, warnings)``.
 
@@ -345,6 +348,7 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
     with kb.write_txn(conn):
         _copy_archive_rows(conn)
         _scrub_local_state(conn)
+        krs.mark_imported(conn, slug, source_board_id)
 
         dropped = rehomed = 0
         for row in conn.execute("SELECT id, task_id, stored_path FROM task_attachments").fetchall():
@@ -411,6 +415,7 @@ def import_board(
             raise ValueError("archive is missing kanban.db")
         # Before the database is published under any slug (Prism 5287aa206aa9).
         kb.scrub_archive_cron_receipts(staged_db)
+        source_board_id = krs.archived_board_id(staged_db)
 
         requested = kb._normalize_board_slug(slug or manifest.get("board") or archive_root)
         if not requested:
@@ -460,7 +465,7 @@ def import_board(
         with kbc.connect_closing(board=target) as conn:
             conn.execute("ATTACH DATABASE ? AS archive", (str(staged_db),))
             try:
-                stats, warnings = _relocate_imported_rows(conn, target)
+                stats, warnings = _relocate_imported_rows(conn, target, source_board_id)
             finally:
                 conn.execute("DETACH DATABASE archive")
             counts = _count_rows(conn)

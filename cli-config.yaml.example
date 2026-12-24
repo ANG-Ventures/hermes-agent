@@ -732,6 +732,13 @@ browser:
   # the terminal reaches); set false to refuse private URLs instead.
   # auto_local_for_private_urls: true
 
+  # browser_navigate refuses a site that scripts/browsers/browser_route.py under the
+  # Hermes root (if installed) marks refuse-builtin (shopping), and prints the identity
+  # browser's lease command. A failed lookup opens the page; set false to never refuse.
+  # Only the URL given to browser_navigate is checked: redirects, clicks and
+  # browser_console navigation are not.
+  # refuse_identity_sites: true
+
 # =============================================================================
 # Tool Loop Guardrails
 # =============================================================================

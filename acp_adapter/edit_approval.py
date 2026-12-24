@@ -237,6 +237,9 @@ def maybe_require_edit_approval(tool_name: str, arguments: dict[str, Any], task_
         return _denied(f"Edit approval denied: could not prepare diff ({exc})")
     if proposal is None:
         return None
+    from approval.gate import unasked_answer
+    if unasked_answer():  # approvals.mode: off with an editor attached; otherwise the requester decides as before
+        return None
     try:
         approved = bool(requester(proposal))
     except Exception as exc:

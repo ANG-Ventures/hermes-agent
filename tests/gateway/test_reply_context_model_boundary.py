@@ -19,7 +19,7 @@ def _ctx(*, message: str, reply_to=None):
         source=SimpleNamespace(chat_id="c", user_id="u", user_name="U", is_bot=False),
         _loop_for_step=None, _status_chat_id=None, _status_thread_metadata={},
         _status_adapter_pinned=None, _status_adapter_resolver=None,
-        title_user_message=None, persist_user_display_kind=None,
+        title_user_message=None, sender_words=None, persist_user_display_kind=None,
         persist_user_display_metadata={"reply_to": reply_to} if reply_to else None,
         moa_config=None, inbound_message_id=None, mute_notification_reply=False,
         reply_expected=None, message=message, _run_still_current=lambda: True,

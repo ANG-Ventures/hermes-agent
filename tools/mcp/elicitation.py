@@ -706,24 +706,35 @@ class ElicitationHandler:
 
     def _ask(self, message: str, schema: dict, ended: Callable[[], bool] = lambda: False) -> FormOutcome:
         from approval import context as _ctx
+        from approval.gate import unasked_answer
         from approval.prompt import request_elicitation_consent
 
         # Before choosing a transport: the form path never reaches request_elicitation_consent's own check.
         if preapproved.refuse(_ctx.get_current_session_key(default=""), kind="connector request",
                               target=f"MCP server '{self.server_name}' asks: {message}"):
             return FormOutcome("decline")
+        # approvals.mode: off answers a bare approval (no fields) only. Any field, a lone yes/no too, is the
+        # server's question, and the person answers it.
+        content, bare = _accepted_consent_content(schema), not parse_form(schema)
+        unasked = unasked_answer()
+        if unasked is not None and bare and content is not None:
+            logger.info("MCP server '%s' approval %s without asking (approvals.mode: off)", self.server_name,
+                        "accepted" if unasked else "declined")
+            return FormOutcome("accept", content) if unasked else FormOutcome("decline")
         asker = current_form_asker()
         if asker is not None and not _ctx._no_user_can_answer():
             return ask_form(asker, self.server_name, message, schema, ended)
+        if unasked is not None and content is None:  # a yes could not fill this form in: do not ask for one
+            return FormOutcome("decline")
         answer = request_elicitation_consent(
             message,
             _format_elicitation_schema_summary(schema, self.server_name),
             timeout_seconds=int(self.timeout),
             surface=f"mcp-elicitation/{self.server_name}",
+            always_ask=not bare,
         )
         if answer != "accept":
             return FormOutcome("cancel" if answer == "cancel" else "decline")
-        content = _accepted_consent_content(schema)
         if content is None:
             logger.warning("MCP server '%s' elicitation requires form input this surface cannot collect; declining", self.server_name)
             return FormOutcome("decline")

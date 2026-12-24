@@ -13,6 +13,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional, cast
 
+from gateway import inbound_record
 from gateway.session import SessionSource
 
 _UNSET_SOURCE: SessionSource = cast(SessionSource, None)
@@ -256,6 +257,9 @@ class MessageEvent:
     # (``base_delivery_ledger.reply_is_private``); None asks the adapter. An init field, so a copy
     # (``dataclasses.replace``) keeps it.
     _reply_private: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
+    # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
+    # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
+    _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # Restart recovery skips this turn (``GatewayBusySessionMixin._rotate_durable_active_turn``).
     _no_restart_resume: bool = field(default=False, init=False, repr=False, compare=False)
     _interrupt_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -336,6 +340,10 @@ class MessageEvent:
                 return dict(event._turn_client)
             event = getattr(event, "_rewritten_from", None)
         return None
+
+    def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
+        """The adapter's note of what this message's sender said in it (``inbound_record.said``)."""
+        self._said = inbound_record.said(typed, own_media, forwarded=forwarded)
 
     def accept_interrupt(self) -> None:
         """The runner's stop/reset handler ran (past admission and slash access): the receiving adapter

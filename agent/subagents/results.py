@@ -7,7 +7,8 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
-from tools.results import spill_session_text
+from weakref import WeakKeyDictionary
+from tools.results import agent_readable_spill_path, spill_session_text
 from agent.subagents import config as delegate_tool_config
 from agent.subagents.receipts import mark_shared_workspace
 from agent.subagents.redaction import (
@@ -208,8 +209,7 @@ def _trim_summary_with_footer(summary: str, cap: int, task_index: int) -> tuple[
     spill_path = _spill_summary_to_file(task_index, forced)
     if spill_path:
         # Agent-visible path: the parent's read_file runs inside the active backend (#81984, #77015).
-        from terminal_backends.credential_files import to_agent_visible_cache_path
-        spill_path = to_agent_visible_cache_path(spill_path)
+        spill_path = agent_readable_spill_path(spill_path)
     model_text = _head_tail_with_footer(str(summary), cap, spill_path)
     return parent_copy(model_text, _head_tail_with_footer(forced, cap, spill_path)), spill_path
 
@@ -333,17 +333,28 @@ def _apply_summary_budget(results: list[dict[str, Any]], parent_agent) -> None:
 _PARENT_FINALIZATION_LOCK_GUARD = threading.Lock()
 _PARENT_FINALIZATION_FALLBACK_LOCK = threading.RLock()
 _CHILD_CONSTRUCTION_LOCK = threading.RLock()
+# Kept off the agent object: a lock attribute there breaks copying anything that refers back to it.
+_CHILD_CONSTRUCTION_LOCKS: WeakKeyDictionary[Any, threading.RLock] = WeakKeyDictionary()
+
+def _child_construction_lock(parent_agent) -> threading.RLock:
+    """One parent's children build one at a time; different parents' builds overlap (t_3f1eef66)."""
+    try:
+        with _PARENT_FINALIZATION_LOCK_GUARD:
+            return _CHILD_CONSTRUCTION_LOCKS.setdefault(parent_agent, threading.RLock())
+    except TypeError:  # no parent, or one that cannot be a weak key
+        return _CHILD_CONSTRUCTION_LOCK
 
 def _build_child_preserving_parent_tools(**kwargs):
     """Build a child without leaking its resolved toolset into the parent."""
     from agent.subagents.spawn import _build_child_agent
     from tools import schemas as tool_schemas
-    with _CHILD_CONSTRUCTION_LOCK:
+    with _child_construction_lock(kwargs.get("parent_agent")):
         parent_tool_names = list(tool_schemas._last_resolved_tool_names)
+        token = tool_schemas._building_child.set(True)
         try:
             child = _build_child_agent(**kwargs)
         finally:
-            tool_schemas._last_resolved_tool_names = parent_tool_names
+            tool_schemas._building_child.reset(token)
     child._delegate_saved_tool_names = parent_tool_names
     return child
 

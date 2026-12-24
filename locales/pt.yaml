@@ -1235,6 +1235,7 @@ platform:
       negate: "Não"
       other: "✏️ Outro (digitar resposta)"
       clarify_already_answered: "Este prompt já foi respondido~"
+      clarify_not_delivered: "A sua resposta não foi entregue. Toque novamente daqui a pouco."
       answered_by: "Respondido por {user}: {choice}"
       awaiting_typed: "Aguardando resposta digitada de {user}…"
     picker:

@@ -1235,6 +1235,7 @@ platform:
       negate: "Nee"
       other: "✏️ Ander (tik antwoord)"
       clarify_already_answered: "Hierdie prompt is reeds beantwoord~"
+      clarify_not_delivered: "Jou antwoord is nie afgelewer nie. Tik oor 'n oomblik weer."
       answered_by: "Beantwoord deur {user}: {choice}"
       awaiting_typed: "Wag vir getikte antwoord van {user}…"
     picker:
