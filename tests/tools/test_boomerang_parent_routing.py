@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 import run_agent
 
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 
 
 @pytest.mark.parametrize("mode", ["fork", "branch", None])
@@ -41,7 +41,7 @@ def test_context_mode_does_not_select_route(monkeypatch, mode, explicit, disable
         return child
 
     monkeypatch.setattr("run_agent.AIAgent", construct)
-    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "worker-model", "fallback_providers": "auto" if disabled == "auto" else []})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"model": "worker-model", "fallback_providers": "auto" if disabled == "auto" else []})
     result = json.loads(dt.delegate_task(
         goal="read parent context", parent_agent=parent, inherit_mode=mode,
         model="explicit-child-model" if explicit else None,
@@ -180,7 +180,7 @@ def test_recovery_replays_each_selected_task_route(monkeypatch, sources):
         child.get_activity_summary.return_value = {"api_call_count": 1}
         return child
     monkeypatch.setattr("run_agent.AIAgent", construct)
-    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "changed-default", "fallback_providers": "auto"})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"model": "changed-default", "fallback_providers": "auto"})
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **kw: {
         "provider": provider, "api_key": "fresh-key", "base_url": "http://" + provider, "api_mode": "chat_completions"})
     tasks = []
@@ -232,7 +232,7 @@ def test_direct_recovery_uses_endpoint_bound_delegation_key(monkeypatch, source,
         "request_overrides": {"extra_body": {"nonce": "selected"}},
         "routing_filters": {"providers_allowed": ["selected-lane"]}}
     config = {"model": "changed-default", "base_url": route["base_url"], "api_key": "delegation-key"}
-    monkeypatch.setattr(dt, "_load_config", lambda: config)
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: config)
     captured = []
     def construct(**kw):
         captured.append(kw)
@@ -281,9 +281,11 @@ def test_direct_recovery_uses_endpoint_bound_delegation_key(monkeypatch, source,
     assert captured == [] and not network and "WRONG-provider-key" not in json.dumps(refused)
     config["base_url"] = route["base_url"]
     config["api_key"] = ""
-    refused = json.loads(dt.delegate_task(tasks=[task], parent_agent=parent, _recovery_spec=record))
-    assert "credentials could not be resolved" in refused["error"]
-    assert captured == [] and not network and "parent-key" not in json.dumps(refused)
+    # A removed key on the same endpoint: the child gets the keyless placeholder (upstream's rule for a direct
+    # endpoint, ledger lane 49), never the parent's key or another provider's.
+    result = json.loads(dt.delegate_task(tasks=[task], parent_agent=parent, _recovery_spec=record))
+    assert not result.get("error"), result
+    assert [kw["api_key"] for kw in captured] == ["no-key-required"] and not network
 
 
 def test_persist_route_uses_constructed_fallback_chain():

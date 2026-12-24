@@ -69,6 +69,11 @@ def _world(tmp: Path, rel: str, pr_bytes: str) -> tuple[Path, dict]:
     seed = tmp / "seed"
     (seed / rel).parent.mkdir(parents=True)
     shutil.copy(ROOT / rel, seed / rel)
+    if rel == "scripts/ci/classify_changes.py":  # the classifier imports this sibling
+        shutil.copy(ROOT / "scripts/ci/desktop_core_deflake.py", seed / "scripts/ci")
+        (seed / "hermes_agent").mkdir()  # and the forwarding table for moved paths
+        shutil.copy(ROOT / "hermes_agent/__init__.py", seed / "hermes_agent")
+        shutil.copytree(ROOT / "hermes_agent/compat", seed / "hermes_agent/compat", ignore=shutil.ignore_patterns("__pycache__"))
     _git(seed, "init", "-q", "-b", "main")
     _git(seed, "add", "-A")
     _git(seed, "commit", "-q", "-m", "base")

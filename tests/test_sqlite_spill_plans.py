@@ -11,9 +11,12 @@ from pathlib import Path
 
 import pytest
 
+from persistence.sqlite.conversation._store.gateway import list_gateway_sessions
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence_assembly import open_persistence, profile_scope
 from tests._fixtures import sqlite_plan_guard as guard
+from tests.fixtures.storage_holder import raw_holder
 from hermes_cli import kanban_db as kb
-from hermes_state import SessionDB
 
 
 @pytest.fixture
@@ -77,31 +80,29 @@ def test_list_tasks_title_limit_reads_only_selected_rows(kanban_home):
         assert guard.spills(conn, rec.statements) == []
 
 
-def test_list_gateway_sessions_sorts_keys_not_rows(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
-    try:
+def test_list_gateway_sessions_sorts_keys_not_rows(tmp_path, monkeypatch):
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
+        holder = raw_holder(store)
         for sid, src in (("gw-a", "discord"), ("gw-b", "discord"), ("gw-c", "telegram")):
-            db.create_session(sid, src, session_key=f"agent:main:{src}:dm:{sid}", chat_id=sid, chat_type="dm",
-                              system_prompt="p" * 20000)
-        db._conn.execute("UPDATE sessions SET last_activity_at = 100 WHERE id = 'gw-a'")
-        db._conn.execute("UPDATE sessions SET last_activity_at = 300 WHERE id = 'gw-b'")
-        db._conn.execute("UPDATE sessions SET last_activity_at = 200 WHERE id = 'gw-c'")
-        db._conn.commit()
+            create_session(holder, sid, src, session_key=f"agent:main:{src}:dm:{sid}", chat_id=sid, chat_type="dm",
+                           system_prompt="p" * 20000)
+        stamps = [(100, "gw-a"), (300, "gw-b"), (200, "gw-c")]
+        holder._execute_write(lambda conn: conn.executemany(
+            "UPDATE sessions SET last_activity_at = ? WHERE id = ?", stamps))
         recorded = []
-        real_read_all = db._read_all
+        real_read_all = holder._read_all
 
         def _recording_read_all(sql, params=()):
             recorded.append((sql, tuple(params)))
             return real_read_all(sql, params)
 
-        db._read_all = _recording_read_all
-        rows = db.list_gateway_sessions(active_only=False)
+        monkeypatch.setattr(holder, "_read_all", _recording_read_all)
+        rows = list_gateway_sessions(holder, active_only=False)
         assert [r["id"] for r in rows] == ["gw-b", "gw-c", "gw-a"]
         assert rows[0]["system_prompt"] == "p" * 20000
         assert "_gateway_list_rn" not in rows[0]
-        assert [r["id"] for r in db.list_gateway_sessions(platform="discord", active_only=False)] == ["gw-b", "gw-a"]
+        assert [r["id"] for r in list_gateway_sessions(holder, platform="discord", active_only=False)] == ["gw-b", "gw-a"]
         listing = [s for s in recorded if "system_prompts" in s[0]]
         assert len(listing) == 2
-        assert guard.spills(db._conn, listing, outer_only=True) == []
-    finally:
-        db.close()
+        with holder._read_ctx() as conn:
+            assert guard.spills(conn, listing, outer_only=True) == []

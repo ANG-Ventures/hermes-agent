@@ -12,7 +12,8 @@ import pytest
 
 import run_agent
 from cron.jobs import create_job, get_job, update_job
-from tools.delegate_tool import DELEGATE_TASK_SCHEMA, delegate_task
+from agent.subagents.spawn import delegate_task
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 from tools.cronjob_tools import cronjob
 
 
@@ -43,11 +44,11 @@ def test_delegate_justified_route_is_audited_and_credential_isolation():
         captured.update(cfg)
         return {"model": cfg.get("model"), "provider": cfg.get("provider"), "base_url": cfg.get("base_url"), "api_key": cfg.get("api_key"), "api_mode": cfg.get("api_mode"), "command": None, "args": None}
 
-    with (patch("tools.delegate_tool._load_config", return_value={"model": "claude-opus-5", "provider": "claude-apr", "base_url": "old-endpoint", "api_key": "old-key", "api_mode": "anthropic"}),
-          patch("tools.delegate_tool._resolve_delegation_credentials", side_effect=resolve),
-          patch("tools.delegate_tool._build_child_preserving_parent_tools", return_value=SimpleNamespace()),
-          patch("tools.delegate_tool._run_single_child", return_value={"task_index": 0, "status": "completed", "summary": "done", "api_calls": 1, "duration_seconds": 0}),
-          patch("tools.delegate_tool.logger.info") as audit):
+    with (patch("agent.subagents.config._load_config", return_value={"model": "claude-opus-5", "provider": "claude-apr", "base_url": "old-endpoint", "api_key": "old-key", "api_mode": "anthropic"}),
+          patch("agent.subagents.spawn._resolve_delegation_credentials", side_effect=resolve),
+          patch("agent.subagents.spawn._build_child_preserving_parent_tools", return_value=SimpleNamespace()),
+          patch("agent.subagents.spawn._run_single_child", return_value={"task_index": 0, "status": "completed", "summary": "done", "api_calls": 1, "duration_seconds": 0}),
+          patch("agent.subagents.spawn.logger.info") as audit):
         result = delegate_task(goal="Diagnose concurrency failure", model="gpt-6-astra-900k", provider="openai-codex", allow_flagship_reason="hard concurrency diagnosis", parent_agent=_parent())
     assert "done" in result
     assert captured["model"] == "gpt-6-astra-900k"
@@ -58,8 +59,8 @@ def test_delegate_justified_route_is_audited_and_credential_isolation():
 
 
 def test_delegate_invalid_request_has_no_success_override_audit():
-    with (patch("tools.delegate_tool._resolve_delegation_credentials", return_value={"model": "gpt-6-astra-900k", "provider": "openai-codex"}),
-          patch("tools.delegate_tool.logger.info") as audit):
+    with (patch("agent.subagents.spawn._resolve_delegation_credentials", return_value={"model": "gpt-6-astra-900k", "provider": "openai-codex"}),
+          patch("agent.subagents.spawn.logger.info") as audit):
         result = delegate_task(model="gpt-6-astra-900k", provider="openai-codex", allow_flagship_reason="incident", parent_agent=_parent())
     assert "No tasks provided" in result
     assert not any("flagship override:" in str(call) for call in audit.call_args_list)
@@ -68,7 +69,14 @@ def test_delegate_invalid_request_has_no_success_override_audit():
 def test_delegate_dispatch_and_registry_forward_route():
     from tools.registry import registry
     captured = []
-    with patch("tools.delegate_tool.delegate_task", side_effect=lambda **kw: captured.append(kw) or "{}"):
+
+    def capture(**kw):
+        captured.append(kw)
+        return "{}"
+
+    # The registry handler holds its own import of delegate_task.
+    with patch("agent.subagents.spawn.delegate_task", side_effect=capture), \
+            patch("tools.delegate_task_tool.delegate_task", side_effect=capture):
         args = {"goal": "Diagnose concurrency failure", "model": "claude-fable-5", "provider": "claude-apr", "allow_flagship_reason": "incident"}
         run_agent.AIAgent._dispatch_delegate_task(_parent(), args)
         registry.get_entry("delegate_task").handler(args, parent_agent=_parent())
@@ -170,7 +178,7 @@ def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkey
     """Tool-executor admission must bind the creator, not the last published turn."""
     from agent import tool_executor as te
     from tools import cronjob_tools as ct
-    from tools.thread_context import propagate_context_to_thread
+    from tools.context import propagate_context_to_thread
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"cron": {"default_model": "auto"}})
@@ -184,7 +192,7 @@ def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkey
         model=creator_model, provider="claude-apr", session_id="creator-A",
         _current_turn_id="turn-A", _current_api_request_id="",
         _tool_guardrails=SimpleNamespace(before_call=lambda *a: SimpleNamespace(allows_execution=True)),
-        _touch_activity=lambda *a: None,
+        _touch_activity=lambda *a: None, tool_progress_callback=None,
     )
     try:
         ct.set_current_agent_model(agent.provider, agent.model)  # turn A publishes

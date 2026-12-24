@@ -42,9 +42,9 @@ def satellite(tmp_path, monkeypatch):
     calls = {"n": 0}
     real = config_loader.read_yaml_layers
 
-    def counting(home):
+    def counting(home, **kwargs):
         calls["n"] += 1
-        return real(home)
+        return real(home, **kwargs)
 
     monkeypatch.setattr(config_loader, "read_yaml_layers", counting)
     token = set_hermes_home_override(str(sat_home))

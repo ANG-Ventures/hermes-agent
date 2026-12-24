@@ -5,22 +5,26 @@ import importlib
 import json
 import math
 import re
+import sqlite3
 import sys
-from datetime import timezone
+from datetime import timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
-sys.path.insert(0, str(PROJECT_ROOT))
+from hermes_cli._startup_fast import project_root_str
+
+PROJECT_ROOT = Path(project_root_str())
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from hermes_cli.colors import Colors, color
 
 
-def _normalize_skills(single_skill=None, skills: Optional[Iterable[str]] = None) -> Optional[List[str]]:
+def _normalize_skills(single_skill=None, skills: Optional[Iterable[str]] = None) -> Optional[list[str]]:
     """Deduped, stripped skill names; None when neither argument was given."""
     if skills is None and single_skill is None:
         return None
-    normalized: List[str] = []
+    normalized: list[str] = []
     for item in list(skills) if skills is not None else [single_skill]:
         text = str(item or "").strip()
         if text and text not in normalized:
@@ -34,10 +38,10 @@ def _cron_api(**kwargs):
 
 
 def _active_cron_provider_name() -> str:
-    """Resolved cron scheduler provider name ('builtin', 'chronos', …); 'builtin' on failure."""
+    """Name of the scheduler this host runs ('builtin', 'chronos', …); 'builtin' on failure."""
     try:
-        from cron.scheduler_provider import resolve_cron_scheduler
-        return resolve_cron_scheduler().name or "builtin"
+        from cron.scheduler_provider import effective_cron_scheduler
+        return effective_cron_scheduler().name or "builtin"
     except Exception:
         return "builtin"
 
@@ -56,13 +60,20 @@ def _builtin_gateway_liveness() -> Optional[bool]:
         # The runtime lock is held for exactly the gateway's lifetime — more reliable than PID
         # scanning (find_gateway_pids transiently misses the gateway right after a restart, and
         # inside the gateway it must never say "not running"). A crashing probe is "unknown".
-        with contextlib.suppress(Exception):
-            from gateway.status import is_gateway_runtime_lock_active
-            if is_gateway_runtime_lock_active():
-                return True
+        from gateway.run_sessions_only import owner_is_sessions_only, sessions_only_active
         from hermes_cli.gateway import find_gateway_pids, named_profile_served_by_running_multiplexer
-        if find_gateway_pids():
-            return True
+        from hermes_constants import get_hermes_home
+        # The dashboard relay's ``gateway run --sessions-only`` holds the lock but runs no ticker: only
+        # a fresh heartbeat from a live writer (Desktop's in-process ticker) proves a scheduler beside it.
+        # In that gateway's own process (the cronjob tool's turn) the process flag answers for every profile.
+        sessions_only = sessions_only_active() or owner_is_sessions_only(get_hermes_home())
+        if not sessions_only:
+            with contextlib.suppress(Exception):
+                from gateway.status import is_gateway_runtime_lock_active
+                if is_gateway_runtime_lock_active():
+                    return True
+            if find_gateway_pids():
+                return True
         from cron.jobs import get_ticker_heartbeat_age, ticker_heartbeat_writer_alive
         if not _ticker_age_is_fresh(get_ticker_heartbeat_age()):
             return False
@@ -70,12 +81,12 @@ def _builtin_gateway_liveness() -> Optional[bool]:
         # record already proves. Any other writer (the in-process ticker, a shared gateway whose
         # record omits this profile) must itself still be running: a killed ticker's last stamp
         # reads fresh for ~3 minutes and would queue manual runs nobody picks up.
-        return named_profile_served_by_running_multiplexer() or ticker_heartbeat_writer_alive()
+        return (not sessions_only and named_profile_served_by_running_multiplexer()) or ticker_heartbeat_writer_alive()
     except Exception:
         return None
 
 
-def _warn_if_gateway_not_running(result: Optional[Dict[str, Any]] = None) -> None:
+def _warn_if_gateway_not_running(result: Optional[dict[str, Any]] = None) -> None:
     """Warn at create/list time when the scheduler is not ready; stay silent on an unknown probe result.
 
     ``result`` is the cronjob tool's payload: when it already carries ``gateway_running`` (the tool
@@ -129,17 +140,28 @@ def _next_run_overdue_seconds(next_run_at: Any) -> Optional[float]:
     if dt is None:
         return None
     # Same-tzinfo subtraction is wall-clock arithmetic in Python; compare instants.
-    return (now().astimezone(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+    return (now().astimezone(UTC) - dt.astimezone(UTC)).total_seconds()
 
 
-def _next_run_row(job: Dict[str, Any]) -> tuple[str, str]:
+def _effective_overdue_seconds(job: Optional[dict[str, Any]], next_run_at: Any) -> Optional[float]:
+    """Seconds past the job's effective due instant (nominal ``next_run_at`` plus any deterministic
+    spread offset), so a job intentionally held inside its jitter window is not flagged overdue."""
+    overdue_s = _next_run_overdue_seconds(next_run_at)
+    if overdue_s is None or job is None:
+        return overdue_s
+    from cron.occurrences import spread_offset_seconds
+
+    return overdue_s - spread_offset_seconds(job, next_run_at)
+
+
+def _next_run_row(job: dict[str, Any]) -> tuple[str, str]:
     """``("Next run" | "Overdue", value)`` for one job.
 
     A stamp parked past `cron doctor`'s grace on a job that is supposed to fire is the only
     user-visible trace of a dead scheduler; never present it as an upcoming run (#114309).
     """
     stamp = job.get("next_run_at", "?")
-    overdue_s = _next_run_overdue_seconds(stamp)
+    overdue_s = _effective_overdue_seconds(job, stamp)
     if (overdue_s is None or overdue_s <= _OVERDUE_GRACE_SECONDS
             or not job.get("enabled", True) or job.get("state") in {"paused", "completed"}):
         return ("Next run", stamp)
@@ -193,17 +215,17 @@ def cron_list(show_all: bool = False, as_json: bool = False):
     to the on-disk layout) because the CLI exposed table output only.
     """
     from cron.jobs import effective_job_state, list_jobs
+    from hermes_cli.profiles import get_active_profile_name
+
     # Fork contract (tests/hermes_cli/test_cron_list_json.py): the default listing asks the store
     # for enabled jobs only (``include_disabled=show_all``) and ``--json`` is exactly that set.
-    jobs = list_jobs(include_disabled=show_all)
-
-    from hermes_cli.profiles import get_active_profile_name
-    if as_json:
-        import json as _json
-
-        print(_json.dumps(jobs, indent=2, ensure_ascii=False, default=str))
+    if as_json:  # stdout is the JSON array and nothing else: no unwritable-store warning line
+        print(json.dumps(list_jobs(include_disabled=show_all), indent=2, ensure_ascii=False, default=str))
         return
 
+    _store_report, jobs = _probe_then_list_jobs(include_disabled=show_all, brief=True)
+    if jobs is None:
+        return
     if not show_all:
         # Upstream (3f399c0bd4): a paused job stays visible in the human table so the operator
         # sees what is parked instead of "No scheduled jobs"; other disabled jobs need --all.
@@ -234,7 +256,7 @@ def cron_list(show_all: bool = False, as_json: bool = False):
     _warn_if_gateway_not_running()
 
 
-def _last_run_display(job: Dict[str, Any]) -> str:
+def _last_run_display(job: dict[str, Any]) -> str:
     last_status = job["last_status"]
     if last_status == "ok":
         return color("ok", Colors.GREEN)
@@ -255,7 +277,7 @@ def _last_run_display(job: Dict[str, Any]) -> str:
     return display
 
 
-def _job_rows(job: Dict[str, Any]) -> List[tuple[str, str]]:
+def _job_rows(job: dict[str, Any]) -> list[tuple[str, str]]:
     """``(label, value)`` detail rows for one job in ``cron list``."""
     # `repeat` / `deliver` may be present-but-null (dict-default only covers a missing key).
     repeat_info = job.get("repeat") or {}
@@ -276,6 +298,9 @@ def _job_rows(job: Dict[str, Any]) -> List[tuple[str, str]]:
         ("Changed", mon_state.get("last_changed_at") if monitor_source else ""),
         ("Mode", color("no-agent", Colors.DIM) + " (script stdout delivered directly)"
          if job.get("no_agent") else ""),
+        ("Timezone", job.get("timezone")),
+        ("Grace", f"{job['grace_minutes']} min" if job.get("grace_minutes") is not None else ""),
+        ("Jitter", f"up to {job['jitter_seconds']}s" if job.get("jitter_seconds") else ""),
         ("Workdir", job.get("workdir")),
         ("Python", job.get("interpreter")),
         ("Last run", f"{job.get('last_run_at', '?')}  {_last_run_display(job)}"
@@ -299,18 +324,18 @@ def _short_reason(text: Any, limit: int = 120) -> str:
     return (reason[: limit - 1] + "…") if len(reason) > limit else (reason or "no details")
 
 
-def _delivery_fix_hint(job: Dict[str, Any]) -> str:
+def _delivery_fix_hint(job: dict[str, Any]) -> str:
     return (f"Check the target with `hermes cron status` or change it with "
             f"`hermes cron edit {job.get('id', '<id>')} --deliver <target>`.")
 
 
-def _missed_fire_issue(job: Dict[str, Any], fire_err: Dict[str, Any]) -> str:
+def _missed_fire_issue(job: dict[str, Any], fire_err: dict[str, Any]) -> str:
     return (f"missed scheduled fire at {fire_err.get('at', '?')}: {_short_reason(fire_err['detail'])}. "
             "The messaging gateway was unreachable. Run `hermes gateway restart`, then "
             f"`hermes cron run {job.get('id', '<id>')}` to run it now.")
 
 
-def _job_warnings(job: Dict[str, Any]) -> List[str]:
+def _job_warnings(job: dict[str, Any]) -> list[str]:
     """Delivery / fire warning lines for one job in ``cron list``."""
     lines = []
     if queued := job.get("last_delivery_queued"):
@@ -326,17 +351,32 @@ def _job_warnings(job: Dict[str, Any]) -> List[str]:
     fire_err = job.get("last_fire_error")
     if isinstance(fire_err, dict) and fire_err.get("detail"):
         lines.append(color(f"⚠ {_missed_fire_issue(job, fire_err)}", Colors.RED))
+    # Sticky last-failure stamp (#118354): survives a later success, so a job that
+    # self-healed still shows that a run failed recently. While last_status itself
+    # reports the failure this is redundant-but-consistent; after recovery it is the
+    # only job-level trace left.
+    last_failure = job.get("last_failure")
+    if isinstance(last_failure, dict) and last_failure.get("detail"):
+        recovered = str(job.get("last_status") or "") in {"ok", "delivery_queued"}
+        lines.append(color(
+            f"⚠ Last failure at {last_failure.get('at', '?')}: "
+            f"{_short_reason(last_failure['detail'])}" + (" — recovered since" if recovered else ""),
+            Colors.YELLOW if recovered else Colors.RED))
     return lines
 
 
 def cron_tick(lane="all"):
-    """Run due jobs once and exit. ``lane``: see ``cron.scheduler_tick.tick``."""
+    """Run due jobs once and exit (external-scheduler mode: a system crontab calls this).
+
+    No gateway runs here by definition, and none is started: agent jobs are skipped with a logged
+    reason until the gateway is up (headless surfaces refuse rather than spawn). ``lane``: see
+    ``cron.scheduler_tick.tick``."""
     from cron.scheduler import CronTickYielded, tick
     from hermes_cli.observability.shared_metrics_process import begin_process
 
     begin_process("cron")
     try:
-        tick(verbose=True, lane=lane)
+        tick(verbose=True, lane=lane, headless=True)
     except CronTickYielded as exc:
         # Inert for a one-shot CLI (no boot fingerprint); report cleanly rather than traceback.
         print(color(f"✗ {exc}", Colors.YELLOW))
@@ -400,7 +440,7 @@ def _abandon_record_wait_secs() -> float:
     return budget + _ABANDON_RECORD_MARGIN_SECS
 
 
-def _install_abandon_on_signal() -> Dict[int, Any]:
+def _install_abandon_on_signal() -> dict[int, Any]:
     """SIGTERM/SIGHUP: record in-flight cron turns, then exit 128+signum.
 
     Only from the main thread (``signal.signal`` raises elsewhere); returns the
@@ -410,7 +450,7 @@ def _install_abandon_on_signal() -> Dict[int, Any]:
     import signal
     import threading
 
-    previous: Dict[int, Any] = {}
+    previous: dict[int, Any] = {}
     if threading.current_thread() is not threading.main_thread():
         return previous
     fired = threading.Event()
@@ -452,7 +492,7 @@ def _install_abandon_on_signal() -> Dict[int, Any]:
     return previous
 
 
-def _restore_signal_handlers(previous: Dict[int, Any]) -> None:
+def _restore_signal_handlers(previous: dict[int, Any]) -> None:
     import signal
 
     for signum, handler in previous.items():
@@ -497,15 +537,38 @@ def cron_run_now(job_id: str) -> int:
     return 1
 
 
+# What happened to the run's message, as `cron runs` prints it.
+_DELIVERY_OUTCOME_LABELS = {
+    "delivered": ("delivered", Colors.GREEN),
+    "failed": ("NOT delivered", Colors.RED),
+    "unknown": ("unknown (may have arrived)", Colors.YELLOW),
+    "unverified": ("failed or cut off (queue unreadable)", Colors.YELLOW),
+    "queued": ("delivery pending", Colors.YELLOW),
+    "not_configured": ("not delivered: no target", Colors.YELLOW),
+    "suppressed": ("nothing sent", Colors.DIM),
+    "suppressed_acked": ("notice withheld", Colors.DIM),
+}
+
+
+def _delivery_outcome_label(outcome: Optional[str]) -> str:
+    if not outcome:
+        return "-"
+    label, label_color = _DELIVERY_OUTCOME_LABELS.get(outcome, (outcome, Colors.DIM))
+    return color(label, label_color)
+
+
 def cron_runs(job_id: Optional[str] = None, limit: int = 20):
-    """Show indexed durable cron execution history."""
+    """Show indexed durable cron execution history, with what became of each run's message."""
+    from cron.delivery_outcome import reported_outcomes
     from cron.executions import list_executions
     records = list_executions(job_id=job_id, limit=limit)
     if not records:
         print("No cron execution attempts recorded.")
         return
+    outcomes = reported_outcomes(records)
     for record in records:
         print(f"{record.get('id', '?')}  {record.get('status', '?'):<9}  "
+              f"delivery={_delivery_outcome_label(outcomes[record['id']])}  "
               f"job={record.get('job_id', '?')}  source={record.get('source', '?')}  "
               f"{record.get('claimed_at', '?')}")
         if record.get("error"):
@@ -581,6 +644,40 @@ def _estop_engaged() -> bool:
         return is_engaged()
     except Exception:
         return False
+
+
+def _store_unwritable_report() -> Optional[dict]:
+    """Probe the active cron store (never a marker inside it): ``None`` when it accepts writes.
+    Runs before any job read: loading jobs re-secures the dir, which can mask a mode problem."""
+    from cron.jobs import _current_cron_store
+    from cron.store_health import probe_report
+    return probe_report(_current_cron_store().cron_dir)
+
+
+def _probe_then_list_jobs(*, include_disabled: bool, brief: bool = False):
+    """``(store report or None, jobs or None)``. Probes and prints the unwritable-store warning
+    BEFORE reading jobs: loading re-secures the dir mode (masking a mode problem), and on an
+    unwritable store the read itself can fail (it creates cron/output). Jobs is ``None`` only
+    when that read failed on a store already reported unwritable."""
+    from cron.jobs import list_jobs
+    if (report := _store_unwritable_report()) is not None:
+        _print_store_unwritable(report, brief=brief)
+    try:
+        return report, list_jobs(include_disabled=include_disabled)
+    except (OSError, sqlite3.Error):  # the runtime rows live in SQLite (cron/runtime_state.py)
+        if report is None:
+            raise
+        return report, None
+
+
+def _print_store_unwritable(report: dict, *, brief: bool = False) -> None:
+    if brief:  # `cron list`: one line
+        print(color(f"⚠ Cron store {report['store']} is NOT writable ({report['error']}) — scheduled jobs "
+                    f"are being skipped; {report['fix']}. See `hermes cron status`.", Colors.RED))
+        return
+    print(color("⚠ Cron store is NOT writable — scheduled jobs are being skipped", Colors.RED))
+    print(color(f"  {report['store']}: {report['error']} (last successful write {report['since']})", Colors.RED))
+    print(color(f"  Fix: {report['fix']}. Each due job then fires once on the next tick.", Colors.YELLOW))
 
 
 def _print_ticker_health(pids: list, restart_command: str = "hermes gateway restart") -> None:
@@ -669,7 +766,7 @@ def _record_label_outcome(record, label: str):
 def _serving_gateway_delegation(records) -> Optional[bool]:
     """``cron_script_lane_delegation == 1`` of the first record whose pid is alive; a live record
     without the field (pre-S3 code) reads False. None when no record names a live pid."""
-    import gateway.status as status
+    from gateway import status
 
     for rec in records:
         if not isinstance(rec, dict):
@@ -758,11 +855,18 @@ def script_lane_owner_line(home=None, *, now=None) -> str:
 
 def cron_status():
     """Show cron execution status."""
-    from cron.jobs import list_jobs
     from hermes_cli.gateway import find_gateway_pids, named_profile_served_by_running_multiplexer
     from hermes_cli.profiles import get_active_profile_name
     print()
 
+    store_report, active_jobs = _probe_then_list_jobs(include_disabled=False)
+    if active_jobs is None:
+        print(color("  Jobs could not be read from the unwritable store.", Colors.RED))
+    elif store_report is not None:
+        overdue = sum(1 for j in active_jobs if (_next_run_overdue_seconds(j.get("next_run_at")) or 0) > 0)
+        print(color(f"  {overdue} due run(s) not fired", Colors.RED))
+    if store_report is not None:
+        print()
     provider = _active_cron_provider_name()
     if provider != "builtin":
         # External providers fire via webhook: no ticker thread / heartbeat file by design, so
@@ -852,7 +956,7 @@ def cron_status():
             print(f"  {script_lane_owner_line()}")
 
     print()
-    _print_active_jobs_summary(list_jobs(include_disabled=False))
+    _print_active_jobs_summary(active_jobs)
     print()
 
 
@@ -868,12 +972,19 @@ def _print_active_jobs_summary(jobs) -> None:
     # job its configured zone), so order by instant, never by ISO text; display the stored stamp.
     # `_parse_aware` hands back one shared ZoneInfo, and Python compares same-tzinfo datetimes
     # by wall clock (wrong across a DST fold) — normalise to UTC before ordering.
-    next_runs = [(parsed.astimezone(timezone.utc), j["next_run_at"]) for j in jobs
-                 if (parsed := _parse_aware(j.get("next_run_at"))) is not None]
+    from datetime import timedelta
+    from cron.occurrences import spread_offset_seconds
+
+    next_runs = [
+        (parsed.astimezone(UTC) + timedelta(seconds=spread_offset_seconds(j, j["next_run_at"])),
+         j["next_run_at"], j)
+        for j in jobs
+        if (parsed := _parse_aware(j.get("next_run_at"))) is not None
+    ]
     print(f"  {len(jobs)} active job(s)")
     if next_runs:
-        earliest = min(next_runs, key=lambda run: run[0])[1]
-        overdue_by = _next_run_overdue_seconds(earliest)
+        _, earliest, earliest_job = min(next_runs, key=lambda run: run[0])
+        overdue_by = _effective_overdue_seconds(earliest_job, earliest)
         if overdue_by is not None and overdue_by > _OVERDUE_GRACE_SECONDS:
             # #114309: a dead scheduler leaves next_run_at stranded in the past; presenting it
             # as an upcoming "Next run" hides the outage. Same 15m grace as `cron doctor`
@@ -929,9 +1040,9 @@ def _script_health_issue(script: str) -> Optional[str]:
 _OVERDUE_GRACE_SECONDS = 15 * 60
 
 
-def _next_run_overdue_issue(next_run: str) -> Optional[str]:
+def _next_run_overdue_issue(next_run: str, job: Optional[dict[str, Any]] = None) -> Optional[str]:
     """Issue string when ``next_run_at`` is parked in the past."""
-    overdue_s = _next_run_overdue_seconds(next_run)
+    overdue_s = _effective_overdue_seconds(job, next_run)
     if overdue_s is None:
         return f"next_run_at is not a valid timestamp: {next_run!r}"
     if overdue_s <= _OVERDUE_GRACE_SECONDS:
@@ -940,8 +1051,8 @@ def _next_run_overdue_issue(next_run: str) -> Optional[str]:
     return f"next_run_at is {amount} overdue — job is not firing (is the scheduler running?)"
 
 
-def _cron_doctor_issues_for_job(job: Dict[str, Any]) -> List[str]:
-    issues: List[str] = []
+def _cron_doctor_issues_for_job(job: dict[str, Any]) -> list[str]:
+    issues: list[str] = []
     last_status = str(job.get("last_status") or "").strip().lower()
     # "delivery_failed" = the agent run succeeded; the delivery issue below reports it.
     if last_status and last_status not in {"ok", "delivery_failed", "delivery_queued"}:
@@ -963,7 +1074,7 @@ def _cron_doctor_issues_for_job(job: Dict[str, Any]) -> List[str]:
         issues.append(_missed_fire_issue(job, fire_err))
     if job.get("enabled", True) and job.get("state") not in {"paused", "completed"}:
         next_run = str(job.get("next_run_at") or "").strip()
-        issue = _next_run_overdue_issue(next_run) if next_run else "active job has no next_run_at"
+        issue = _next_run_overdue_issue(next_run, job=job) if next_run else "active job has no next_run_at"
         if issue:
             issues.append(issue)
     script = str(job.get("script") or "").strip()
@@ -974,6 +1085,20 @@ def _cron_doctor_issues_for_job(job: Dict[str, Any]) -> List[str]:
     workdir = str(job.get("workdir") or "").strip()
     if workdir and not Path(workdir).expanduser().exists():
         issues.append(f"workdir not found: {workdir}")
+    if job.get("timezone"):
+        from cron.jobs_time import zone_for_job
+        if zone_for_job(job) is None:
+            issues.append(f"timezone {job['timezone']!r} is not a valid IANA zone; "
+                          "the job falls back to the profile timezone")
+    if job.get("grace_minutes") is not None:
+        from cron.jobs_time import normalize_grace_minutes
+        try:
+            normalize_grace_minutes(job.get("grace_minutes"))
+        except ValueError as exc:
+            issues.append(f"grace_minutes is unusable ({exc})")
+        else:
+            if (job.get("schedule") or {}).get("kind") != "cron":
+                issues.append("grace_minutes has no effect on a non-cron schedule")
     return issues
 
 
@@ -1004,10 +1129,13 @@ _JOB_ARG_FIELDS = (("name", "name"), ("deliver", "deliver"), ("failure_deliver",
                    ("model", "model"), ("provider", "model_provider"), ("pinned", "pinned"),
                    ("monitor_script", "monitor_script"), ("monitor_url", "monitor_url"),
                    ("continuity", "continuity"), ("reasoning_effort", "reasoning_effort"),
-                   ("interpreter", "interpreter"), ("force_model", "force_model"))
+                   ("interpreter", "interpreter"), ("force_model", "force_model"),
+                   ("timezone", "timezone"), ("grace_minutes", "grace_minutes"),
+                   ("jitter_seconds", "jitter_seconds"), ("catch_up", "catch_up"),
+                   ("wrap_response", "wrap_response"))
 
 
-def _job_api_kwargs(args) -> Dict[str, Any]:
+def _job_api_kwargs(args) -> dict[str, Any]:
     """Collect the create/update kwargs shared by ``cron create`` and ``cron edit``."""
     return {api_key: getattr(args, attr, None) for api_key, attr in _JOB_ARG_FIELDS}
 
@@ -1018,11 +1146,12 @@ _JOB_DETAIL_LINES = (
     ("monitor_url", "  Monitor: {} (agent runs only on output change)"),
     ("no_agent", "  Mode: no-agent (script stdout delivered directly)"),
     ("continuity", "  Continuity: on (each run sees the previous run's output)"),
+    ("timezone", "  Timezone: {} (schedule runs on this zone's wall clock)"),
     ("workdir", "  Workdir: {}"),
     ("interpreter", "  Python: {}"))
 
 
-def _print_job_details(job_data: Dict[str, Any]) -> None:
+def _print_job_details(job_data: dict[str, Any]) -> None:
     """Print the optional Script/Monitor/Mode/Continuity/Workdir lines of a job record."""
     for key, template in _JOB_DETAIL_LINES:
         if job_data.get(key):
@@ -1194,10 +1323,14 @@ def _job_action(action: str, job_id: str, success_verb: str, **extra) -> int:
         print(f"  Next run: {result['job']['next_run_at']}")
     if action == "run":
         print(f"  {_run_outcome(result.get('job', {}))}")
+        if (job.get('executed') and job.get('execution_success') is False
+                and job.get('last_status') != 'cancelled'
+                and not job.get('delegation_id') and job.get('execution_mode') != 'background'):
+            return 1
     return 0
 
 
-def _run_outcome(job: Dict[str, Any]) -> str:
+def _run_outcome(job: dict[str, Any]) -> str:
     """One-line verdict for a manual run.
 
     A background-dispatched run (execution_mode="background" / delegation_id) keeps running
@@ -1208,6 +1341,8 @@ def _run_outcome(job: Dict[str, Any]) -> str:
     if job.get("execution_mode") == "background":
         return "Running in background."
     if job.get("executed"):
+        if not job.get("execution_success") and job.get("last_status") == "cancelled":
+            return "Ran now: cancelled."
         return f"Ran now: {'succeeded' if job.get('execution_success') else 'failed'}."
     return job.get("execution_skipped") or "It will run on the next scheduler tick."
 
@@ -1330,6 +1465,24 @@ def cron_runner(args) -> int:
     return script_runner.main([])
 
 
+def cron_cancel(args) -> int:
+    """Stop a job's live run. The schedule is untouched — the next fire still happens."""
+    result = _cron_api(action="cancel", job_id=args.job_id,
+                       reason=getattr(args, "reason", None))
+    if not result.get("success"):
+        print(color(f"Failed to cancel run: {result.get('error', 'unknown error')}", Colors.RED))
+        return 1
+    job = result.get("job") or {}
+    label = f"{job.get('name', args.job_id)} ({args.job_id})"
+    if not result.get("cancelled"):
+        print(color(f"Nothing to cancel for {label}", Colors.YELLOW))
+        return 0
+    print(color(f"Cancel requested for {label}", Colors.GREEN))
+    print(f"  Execution: {result['execution_id']} (pid {result.get('pid')})")
+    print(f"  {result.get('detail', '')}")
+    return 0
+
+
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
 _CRON_SUBCOMMANDS = {
     "list": lambda a: cron_list(getattr(a, "all", False), as_json=getattr(a, "json", False)) or 0,
@@ -1348,6 +1501,7 @@ _CRON_SUBCOMMANDS = {
     # `run --wait` runs synchronously now (fork); otherwise mark due for the next tick.
     "run": lambda a: (cron_run_now(a.job_id) if getattr(a, "wait", False)
                       else _job_action("run", a.job_id, "Triggered")),
+    "cancel": lambda a: cron_cancel(a),
     "remove": lambda a: _job_action("remove", a.job_id, "Removed"),
 }
 _CRON_SUBCOMMANDS["history"] = _CRON_SUBCOMMANDS["runs"]
@@ -1362,5 +1516,5 @@ def cron_command(args):
     if handler is not None:
         return handler(args)
     print(f"Unknown cron command: {subcmd}\n"
-          "Usage: hermes cron [list|create|edit|pause|resume|run|remove|status|runs|doctor|tick]")
+          "Usage: hermes cron [list|create|edit|pause|resume|run|cancel|remove|status|runs|doctor|tick]")
     sys.exit(1)

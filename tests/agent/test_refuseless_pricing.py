@@ -79,7 +79,7 @@ def test_reprice_leaves_urlless_custom_rows_unknown(monkeypatch, tmp_path):
     from agent.usage_pricing import CanonicalUsage
     from plugins.blackbox.cost import compute_turn_cost
     from plugins.blackbox.record import TurnRecord
-    from hermes_state_schema import _SESSION_MODEL_USAGE_HEAL_DDL
+    from persistence.sqlite._schema import _SESSION_MODEL_USAGE_HEAL_DDL
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     import plugins.blackbox.store as store

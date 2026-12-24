@@ -82,9 +82,9 @@ def test_firecrawl_search_caps_limit_at_ten(monkeypatch):
     from plugins.web.firecrawl import provider as fcp
     client = MagicMock()
     client.search.return_value = {"data": {"web": [{"url": "https://a", "title": "A", "description": "d"}]}}
-    monkeypatch.setattr(fcp, "_get_firecrawl_client", lambda: client)
-    monkeypatch.setattr(fcp, "_use_keyless_ring", lambda: False)
-    monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
+    monkeypatch.setattr(fcp, "_get_firecrawl_client", lambda *_a: client)
+    monkeypatch.setattr(fcp, "_use_keyless_ring", lambda *_a: False)
+    monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
     fcp.FirecrawlWebSearchProvider().search("q", limit=50)
     kwargs = client.search.call_args.kwargs
     assert kwargs["limit"] == fcp.FIRECRAWL_SEARCH_MAX_LIMIT == 10

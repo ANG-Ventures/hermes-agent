@@ -22,7 +22,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     goals._DB_CACHE.clear()
     yield home
@@ -34,7 +34,7 @@ def _wait(seconds: int, reason: str):
 
 
 def _judge_park(mgr, seconds: int, reason: str, text: str = "dispatched the readers"):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     with patch.object(goals, "judge_goal", return_value=_wait(seconds, reason)):
         return mgr.evaluate_after_turn(text)
@@ -42,7 +42,7 @@ def _judge_park(mgr, seconds: int, reason: str, text: str = "dispatched the read
 
 def _parked_turn(mgr, text: str = "a worker handback arrived"):
     """A turn that ends while the park still holds: the judge must not run."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     judge = MagicMock()
     with patch.object(goals, "judge_goal", judge):
@@ -120,7 +120,7 @@ def test_no_second_line_after_restart(hermes_home):
 
 def test_park_after_the_goal_continued_is_a_new_park(hermes_home):
     """Once the goal moved on ("↻ Continuing"), a later park is a new park and posts once."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     mgr = _new_goal("park-after-continue")
     assert _judge_park(mgr, 900, "readers deleg_x")["message"]
@@ -155,7 +155,7 @@ def test_manual_goal_wait_reply_is_the_one_line(hermes_home, live_pids):
 def test_manual_goal_wait_keeps_a_concurrent_edit(hermes_home, live_pids):
     """The `/goal wait` announcement is saved in the barrier's own write: a `/subgoal add` from another
     manager that lands after the barrier is saved is not erased by a second save of a stale snapshot."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from hermes_cli.goal_command import _wait as goal_wait_command
 
     mgr = _new_goal("park-manual-wait-edit")
@@ -173,16 +173,15 @@ def test_manual_goal_wait_keeps_a_concurrent_edit(hermes_home, live_pids):
 
 
 def test_new_pid_same_reason_is_a_new_park(hermes_home, live_pids):
-    """A judge park on a different process is a new park even when the reason folds the same."""
-    from hermes_cli import goals
-
+    """A park on a different process is a new park even when the reason folds the same. (The judge no longer
+    parks on a process: upstream d9fbbf9fcc6; the park here is the explicit one.)"""
     mgr = _new_goal("park-new-pid")
     a, b = live_pids
-    with patch.object(goals, "judge_goal", return_value=("wait", f"CI watcher pid {a}", False, {"pid": a}, False)):
-        assert mgr.evaluate_after_turn("started CI")["message"].startswith("⏳ Goal parked")
+    mgr.wait_on(a, "CI watcher")
+    assert _parked_turn(mgr)["message"].startswith("⏳ Goal parked")
     mgr.stop_waiting()
-    with patch.object(goals, "judge_goal", return_value=("wait", f"CI watcher pid {b}", False, {"pid": b}, False)):
-        assert mgr.evaluate_after_turn("restarted CI")["message"].startswith("⏳ Goal parked")
+    mgr.wait_on(b, "CI watcher")
+    assert _parked_turn(mgr)["message"].startswith("⏳ Goal parked")
     assert _parked_turn(mgr)["message"] == ""
 
 

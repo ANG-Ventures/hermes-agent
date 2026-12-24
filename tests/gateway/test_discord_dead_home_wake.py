@@ -22,7 +22,7 @@ from gateway.session import SessionSource
 
 from tests.gateway.test_discord_dead_channel_cache import _ensure_discord_mock
 from tests.gateway.test_goal_idle_wake_gateway import _Adapter, _drain, rig  # noqa: F401  (fixture)
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 _ensure_discord_mock()
 
@@ -273,6 +273,7 @@ async def test_diverted_loop_tick_is_released(rig):
     runner._build_process_event_source = lambda evt: runner.session_store.list_sessions()[0].origin
     runner._session_key_for_source = lambda source: key
     runner._stop_latched = lambda k: False
+    runner._is_user_authorized_for_source = lambda source: True  # the loop's sender is still allowed
 
     def _arm():
         mgr = loops.LoopManager(session_id=sid)

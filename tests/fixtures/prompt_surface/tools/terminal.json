@@ -1,0 +1,59 @@
+{
+  "description": "Execute shell commands. The host OS, shell, and terminal backend are stated in your environment section — write commands for THAT platform. Filesystem, working directory, and exported environment variables persist between calls: activate a virtualenv or export once per session.\n\nReserve terminal for builds, installs, git, processes, scripts, network, package managers. Output is auto-truncated with the full text saved to a file — never pipe through tail/head to shorten it.\n\nForeground (default): returns as soon as the command finishes; set timeout to the longest it may take.\nBackground: background=true returns a session_id, for servers and for jobs longer than the foreground max. Never use &, nohup, setsid or disown. Collect a bounded job with process_manage(action=\"wait\", timeout=...) or process_manage(action=\"log\"); check a server's readiness in a separate call.\nWaiting: a single foreground sleep of up to 240 s is fine if you set a timeout longer than the sleep and within the foreground max. Never start a sleep with background=true, nor a sleep or polling loop, foreground or background: for a longer wait, check between single sleeps, or collect a bounded job with process_manage(action=\"wait\").\nUse 'workdir' for a per-command cwd, and trust the result's \"cwd\" field instead of prefixing every command with 'cd'. Do not use it to read, search or edit text files (cat, head, tail, sed -n, grep, find, sed -i, echo >, heredocs): read_file, search_files, patch and write_file do that and are tracked; for several files or counts, call them in parallel or loop in execute_code.",
+  "name": "terminal",
+  "parameters": {
+    "properties": {
+      "background": {
+        "default": false,
+        "description": "Run in the background, returning a session_id. Collect a bounded job (tests, builds, deploys) with process_manage(action=wait, timeout=...) or process_manage(action=log).",
+        "type": "boolean"
+      },
+      "command": {
+        "type": "string"
+      },
+      "heartbeat": {
+        "default": 0,
+        "description": "With background=true: notify every N seconds (min 60) with the new output; 0 disables. Only for a bounded job you must react to mid-run (merge trains, deploys); implies notify=true.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "notify": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ],
+        "description": "With background=true: notify=['pattern', ...] notifies when a line matches, for a readiness line on a process that never exits (e.g. ['Application startup complete']); rate-limited. Do NOT use notify=true for bounded jobs (builds, tests, deploys): use process_manage(action=wait, timeout=...); an exit notification comes back as a turn that invites a duplicate reply."
+      },
+      "persist_on_release": {
+        "default": false,
+        "description": "With background=true: keep the process alive after this session ends (/new, compression, error recovery, max iterations). ONLY for long jobs the user explicitly wants to outlive the conversation.",
+        "type": "boolean"
+      },
+      "pty": {
+        "default": false,
+        "description": "With background=true: run in a pseudo-terminal for interactive CLIs (agent CLIs, REPLs), driven with process_manage(action=write/submit). Local backend only.",
+        "type": "boolean"
+      },
+      "timeout": {
+        "description": "Max seconds to wait (default: 180, foreground max: 415). Returns INSTANTLY when the command finishes. A foreground timeout above 415s is refused in messaging-gateway sessions (Discord, Telegram, ...) and becomes a tracked background process elsewhere: use background=true for anything that may take longer.",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "workdir": {
+        "description": "Absolute working directory for this command only.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "command"
+    ],
+    "type": "object"
+  }
+}

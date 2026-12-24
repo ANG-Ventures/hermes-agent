@@ -207,8 +207,8 @@ def test_the_whole_blocking_body_runs_on_one_worker_thread(ledger_home, monkeypa
 
     monkeypatch.setattr(
         lifecycle_ledger,
-        "detect_unclean_exit",
-        _spy("detect", lifecycle_ledger.detect_unclean_exit),
+        "_unclean_exit_evidence",
+        _spy("detect", lifecycle_ledger._unclean_exit_evidence),
     )
     monkeypatch.setattr(
         lifecycle_ledger,

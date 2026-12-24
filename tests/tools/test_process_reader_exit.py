@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell redirection")

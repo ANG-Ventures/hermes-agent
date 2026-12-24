@@ -37,7 +37,7 @@ def _enabled_from_saved_list(home, name):
 @pytest.mark.parametrize("name", sorted(FORK_TOOLSETS))
 def test_a_saved_fork_toolset_offers_the_model_its_tools(name, open_gates, monkeypatch):  # noqa: F811
     from tools.registry import invalidate_check_fn_cache
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-1234567890")  # moa's own gate
     invalidate_check_fn_cache()
@@ -51,7 +51,7 @@ def test_a_saved_fork_toolset_offers_the_model_its_tools(name, open_gates, monke
 
 
 def test_messaging_toolset_still_names_send_message(open_gates):  # noqa: F811
-    from toolsets import resolve_toolset, validate_toolset
+    from tools.toolsets import resolve_toolset, validate_toolset
 
     assert validate_toolset("messaging"), "toolset messaging is gone"
     assert resolve_toolset("messaging") == ["send_message"]

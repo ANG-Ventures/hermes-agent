@@ -502,7 +502,7 @@ class TestHandleMaxIterations:
 
         try:
             with (
-                patch("model_tools.handle_function_call", return_value="ok"),
+                patch("tools.calls.handle_function_call", return_value="ok"),
                 patch.object(agent, "_persist_session"),
                 patch.object(agent, "_save_trajectory"),
                 patch.object(agent, "_cleanup_task_resources"),
@@ -694,7 +694,7 @@ class TestRunConversation:
         resp2 = _mock_response(content="Done searching", finish_reason="stop")
         agent.client.chat.completions.create.side_effect = [resp1, resp2]
         with (
-            patch("model_tools.handle_function_call", return_value="search result") as mock_handle_function_call,
+            patch("tools.calls.handle_function_call", return_value="search result") as mock_handle_function_call,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -719,7 +719,7 @@ class TestRunConversation:
             return []
 
         with (
-            patch("model_tools.handle_function_call", return_value="search result"),
+            patch("tools.calls.handle_function_call", return_value="search result"),
             patch(
                 "hermes_cli.plugins.has_hook",
                 side_effect=lambda name: name in {"pre_api_request", "post_api_request"},
@@ -832,7 +832,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.side_effect = [resp1, resp2]
 
         with (
-            patch("model_tools.handle_function_call", return_value="search result"),
+            patch("tools.calls.handle_function_call", return_value="search result"),
             patch.object(agent, "_safe_print") as mock_print,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
@@ -921,10 +921,9 @@ class TestRunConversation:
         # surfaces the reasoning text, clearly labelled. This test drives the
         # reasoning-only path, so assert the #34452 contract (not silent, not
         # "(empty)") against the message that path actually produces.
-        # Merged copy (agent/turn_failure_copy "reasoning_only"): the model's own last thoughts
-        # are surfaced, clearly labelled, instead of the fork's generic "No reply:" prefix.
-        assert "never wrote an answer" in result["final_response"]
-        assert "reasoning answer" in result["final_response"] or "reasoning only" in result["final_response"]
+        # v0.21.6 dropped that terminal: the model's raw thoughts are no longer shown as a reply.
+        assert "No reply:" in result["final_response"]
+        assert "reasoning" not in result["final_response"]
         assert result["turn_exit_reason"] == "empty_response_exhausted"
         assert result["api_calls"] == 6  # 1 original + 2 prefill + 3 retries
 
@@ -952,10 +951,9 @@ class TestRunConversation:
         # Parity note (2026-08-08): reasoning-only terminal — see the sibling
         # test above. Upstream surfaces the model's own reasoning here
         # instead of the fork's generic "No reply:" prefix.
-        # Merged copy (agent/turn_failure_copy "reasoning_only"): the model's own last thoughts
-        # are surfaced, clearly labelled, instead of the fork's generic "No reply:" prefix.
-        assert "never wrote an answer" in result["final_response"]
-        assert "reasoning answer" in result["final_response"] or "reasoning only" in result["final_response"]
+        # v0.21.6 dropped that terminal: the model's raw thoughts are no longer shown as a reply.
+        assert "No reply:" in result["final_response"]
+        assert "reasoning" not in result["final_response"]
         assert result["api_calls"] == 6  # 1 original + 2 prefill + 3 retries
 
     def test_reasoning_only_prefill_succeeds_on_continuation(self, agent):
@@ -1285,7 +1283,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.side_effect = [resp1, resp2]
 
         with (
-            patch("model_tools.handle_function_call", return_value="result"),
+            patch("tools.calls.handle_function_call", return_value="result"),
             patch.object(
                 agent.context_compressor, "should_compress", return_value=True
             ),
@@ -1321,7 +1319,6 @@ class TestRunConversation:
 
         with (
             patch.object(agent, "_compress_context") as mock_compress,
-            patch("agent.turn_overflow.time.sleep"),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1506,7 +1503,7 @@ class TestRunConversation:
         ]
 
         with (
-            patch("model_tools.handle_function_call", return_value="search result"),
+            patch("tools.calls.handle_function_call", return_value="search result"),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1542,7 +1539,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.side_effect = [tool_turn, complete_stop]
 
         with (
-            patch("model_tools.handle_function_call", return_value="search result"),
+            patch("tools.calls.handle_function_call", return_value="search result"),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1575,7 +1572,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.side_effect = [tool_turn, normal_stop]
 
         with (
-            patch("model_tools.handle_function_call", return_value="search result"),
+            patch("tools.calls.handle_function_call", return_value="search result"),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1641,7 +1638,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.return_value = resp
 
         with (
-            patch("model_tools.handle_function_call") as mock_handle_function_call,
+            patch("tools.calls.handle_function_call") as mock_handle_function_call,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1676,7 +1673,7 @@ class TestRunConversation:
             content="", finish_reason="stop", tool_calls=[good_tc],
         )
         with (
-            patch("model_tools.handle_function_call", return_value='{"success":true}') as mock_hfc,
+            patch("tools.calls.handle_function_call", return_value='{"success":true}') as mock_hfc,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1721,7 +1718,7 @@ class TestRunConversation:
         final_resp = _mock_response(content="Done!", finish_reason="stop")
 
         with (
-            patch("model_tools.handle_function_call", return_value='{"success":true}') as mock_hfc,
+            patch("tools.calls.handle_function_call", return_value='{"success":true}') as mock_hfc,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1752,7 +1749,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.return_value = resp
 
         with (
-            patch("model_tools.handle_function_call") as mock_handle_function_call,
+            patch("tools.calls.handle_function_call") as mock_handle_function_call,
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1794,7 +1791,7 @@ class TestRunConversation:
         agent.client.chat.completions.create.side_effect = [good_resp, bad_resp]
 
         with (
-            patch("model_tools.handle_function_call", return_value='{"success":true}'),
+            patch("tools.calls.handle_function_call", return_value='{"success":true}'),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1838,7 +1835,7 @@ class TestRunConversation:
         ]
 
         with (
-            patch("model_tools.handle_function_call", return_value='{"success":true}'),
+            patch("tools.calls.handle_function_call", return_value='{"success":true}'),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -1887,7 +1884,7 @@ class TestRunConversation:
         mock_connect = MagicMock(return_value=MagicMock())
 
         with (
-            patch("model_tools.handle_function_call", return_value="ok"),
+            patch("tools.calls.handle_function_call", return_value="ok"),
             patch("hermes_cli.kanban_db_dispatch._record_task_failure",
                   mock_record_failure),
             patch("hermes_cli.kanban_db_connect.connect", mock_connect),
@@ -1936,7 +1933,7 @@ class TestRunConversation:
         mock_record_failure = MagicMock(return_value=False)
 
         with (
-            patch("model_tools.handle_function_call", return_value="ok"),
+            patch("tools.calls.handle_function_call", return_value="ok"),
             patch("hermes_cli.kanban_db_dispatch._record_task_failure",
                   mock_record_failure),
             patch.object(agent, "_persist_session"),
@@ -1973,7 +1970,7 @@ class TestRunConversation:
         agent._print_fn = lambda *a, **k: printed.append(" ".join(str(x) for x in a))
 
         with (
-            patch("model_tools.handle_function_call"),
+            patch("tools.calls.handle_function_call"),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
@@ -2046,6 +2043,7 @@ class TestRunConversation:
         """A clean-stop reasoning answer returns without compression or recovery."""
         self._setup_agent(agent)
         agent.base_url = "http://127.0.0.1:1234/v1"
+        agent._custom_providers = [{"base_url": agent.base_url, "capabilities": {"answer_in_reasoning": True}}]
         agent.compression_enabled = True
         empty_resp = _mock_response(
             content=None,
@@ -2093,7 +2091,7 @@ class TestRunConversation:
         agent._print_fn = lambda *a, **k: printed.append(" ".join(str(x) for x in a))
 
         with (
-            patch("model_tools.handle_function_call"),
+            patch("tools.calls.handle_function_call"),
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),

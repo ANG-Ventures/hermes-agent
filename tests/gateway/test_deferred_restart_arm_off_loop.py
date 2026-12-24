@@ -407,14 +407,12 @@ async def test_cancelled_commit_publish_cannot_resurrect_the_leader_latch(tmp_pa
     )
 
 
-def test_replay_mark_autosuspend_persists_under_the_store_lock(tmp_path, monkeypatch):
-    """The auto-suspend RMW must be one critical section under ``_lock``.
+def test_replay_mark_autosuspend_never_persists_a_torn_snapshot(tmp_path, monkeypatch):
+    """The auto-suspend changes the entry and takes its snapshot in one critical section under ``_lock``.
 
-    This PR hands ``_record_restart_replay_mark`` to ``asyncio.to_thread`` via
-    the deferred SELF ``record_replay`` callback, so it now runs concurrently
-    with loop-side store mutations.  ``SessionStore._save`` is documented
-    "while the caller holds ``_lock``"; reading the entry, mutating it and
-    persisting without that lock can publish a torn snapshot.
+    ``_record_restart_replay_mark`` runs on a worker thread (the deferred SELF ``record_replay`` callback), so
+    it races loop-side store mutations. The write itself must come after the lock: storage I/O under it raises
+    (persistence/core/io_guard.py), and the swallowed error once left the looping session unsuspended on disk.
     """
     import gateway.run as run
     from gateway.config import GatewayConfig, Platform
@@ -434,27 +432,31 @@ def test_replay_mark_autosuspend_persists_under_the_store_lock(tmp_path, monkeyp
     monkeypatch.setattr(run, "_restart_loop_threshold", lambda: 1)
     monkeypatch.setattr(run, "_restart_loop_window_secs", lambda: 3600.0)
 
-    lock_held_at_save: list[bool] = []
-    real_save = store._save
+    steps: list[tuple[str, bool]] = []
 
-    def _spy_save(*args, **kwargs):
-        # ``threading.Lock`` exposes no owner; a non-blocking acquire from this
-        # same thread fails iff the lock is currently held by anyone.
-        acquired = store._lock.acquire(blocking=False)
-        if acquired:
-            store._lock.release()
-        lock_held_at_save.append(not acquired)
-        return real_save(*args, **kwargs)
+    def _spy(name):
+        real = getattr(store, name)
 
-    monkeypatch.setattr(store, "_save", _spy_save)
+        def spy(*args, **kwargs):
+            # ``threading.Lock`` exposes no owner; a non-blocking acquire from this
+            # same thread fails iff the lock is currently held by anyone.
+            acquired = store._lock.acquire(blocking=False)
+            if acquired:
+                store._lock.release()
+            steps.append((name, not acquired))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, spy)
+
+    _spy("_routing_save_locked")
+    _spy("_persist_routing_data")
 
     runner._record_restart_replay_mark(entry.session_key)
 
     assert store._entries[entry.session_key].suspended, (
         "the auto-suspend branch did not run, so this test proved nothing"
     )
-    assert lock_held_at_save and all(lock_held_at_save), (
-        "_record_restart_replay_mark persisted the session store without "
-        "holding SessionStore._lock; on a worker thread that can interleave "
-        "with a loop-side write and persist a torn snapshot"
-    )
+    assert steps == [("_routing_save_locked", True), ("_persist_routing_data", False)], steps
+    reopened = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
+    reopened._ensure_loaded()
+    assert reopened._entries[entry.session_key].suspended, "the suspension never reached the disk"

@@ -58,6 +58,19 @@ export const $subagentsBySession = atom<Record<string, SubagentProgress[]>>({})
 // Clearing the session (or resetting the store) releases this history too.
 const retiredSubagents = new WeakMap<SubagentProgress[], Set<string>>()
 
+const listHeardAt = new WeakMap<SubagentProgress[], number>()
+
+/** Newest event time a session's subagent list speaks for, including children pruned from it. */
+export function subagentListHeardAt(items: SubagentProgress[]): number {
+  let at = listHeardAt.get(items) ?? 0
+
+  for (const item of items) {
+    at = Math.max(at, item.updatedAt || 0)
+  }
+
+  return at
+}
+
 function setSessionSubagents(sid: string, previous: SubagentProgress[], next: SubagentProgress[]) {
   const retired = retiredSubagents.get(previous) ?? new Set<string>()
 
@@ -69,6 +82,14 @@ function setSessionSubagents(sid: string, previous: SubagentProgress[], next: Su
 
   if (retired.size) {
     retiredSubagents.set(next, retired)
+  }
+
+  // Pruning finished children must not erase when we last heard from them, or an
+  // older roster read listing them would read as newer and resurrect their count.
+  const heardAt = subagentListHeardAt(previous)
+
+  if (heardAt > 0) {
+    listHeardAt.set(next, heardAt)
   }
 
   $subagentsBySession.set({ ...$subagentsBySession.get(), [sid]: next })
@@ -336,8 +357,8 @@ export function clearSessionSubagents(sid: string) {
  * from the display while background subagents that outlived the spawning turn
  * remain visible (and still accept late progress/complete events).
  *
- * Distinct from `clearSessionSubagents` (used by the Stop action, which
- * genuinely cancels running subagents and so should drop them all) and from
+ * Also what the Stop action uses: Stop ends the turn, not the background
+ * subagents it spawned. Distinct from `clearSessionSubagents` (drops every row) and from
  * `pruneDelegateFallbackSubagents` (which filters by id prefix to remove
  * placeholder rows once the real native event arrives).
  */
@@ -399,7 +420,15 @@ export function upsertSubagent(sid: string, payload: SubagentPayload, createIfMi
 
 // Statuses that end a subagent run. The store's asStatus normalizes the last
 // three to failed/interrupted, so the event path treats them as terminal too.
-const SUBAGENT_TERMINAL_STATUSES = new Set(['completed', 'failed', 'interrupted', 'timeout', 'error', 'cancelled', 'canceled'])
+const SUBAGENT_TERMINAL_STATUSES = new Set([
+  'completed',
+  'failed',
+  'interrupted',
+  'timeout',
+  'error',
+  'cancelled',
+  'canceled'
+])
 
 /** True only for a `subagent.complete` carrying a status that ends the run —
  *  the one event the interrupted-session guard in the message-stream must let

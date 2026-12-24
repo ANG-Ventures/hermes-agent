@@ -602,7 +602,8 @@ def test_tracked_symlink_named_like_the_meta_tmp_is_not_followed(env, tmp_path):
 def test_cli_parser_builds_without_fcntl():
     """Native Windows has no fcntl: building the CLI parser must not import it
     (Prism f4a156e1a646 / 63f40a41d7d6)."""
-    code = ("import sys; sys.modules['fcntl'] = None\n"
+    # utils imports it behind ``os.name != "nt"``, so load that first; an unguarded import still dies.
+    code = ("import sys, utils; sys.modules['fcntl'] = None\n"
             "from hermes_cli.main import _build_cli_parser\n"
             "p, _ = _build_cli_parser()\n"
             "p.parse_args(['worktree-cache', 'status'])\n"

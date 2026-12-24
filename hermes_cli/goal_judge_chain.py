@@ -126,7 +126,7 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
     pending reap for the home does. ``budget_deadline`` bounds the reap grace."""
     from agent.auxiliary_client import raise_if_aux_cancel_requested
     from hermes_constants import get_hermes_home
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
 
     home = str(get_hermes_home())
     raise_if_aux_cancel_requested()
@@ -298,15 +298,17 @@ def _worker_result(payload):
     except AuxiliaryClientUnavailable:
         return dict(category='unavailable')
     except Exception as exc:
-        from agent.auxiliary_client import (
-            _is_transient_transport_error, _is_rate_limit_error, _is_auth_error,
-            _is_invalid_aux_response_error,
-        )
+        from agent.auxiliary_error_policy import classify_attempt
+        from agent.error_classifier import TRANSIENT_REASONS, FailoverReason as R
+        from agent.errors import InvalidProviderResponseError
+        reason = classify_attempt(exc, route.get('provider'), model=route.get('model'),
+                                  base_url=route.get('base_url')).reason
         if isinstance(exc, TimeoutError):
             category = 'timeout'
-        elif _is_invalid_aux_response_error(exc):
+        elif isinstance(exc, InvalidProviderResponseError):
             category = 'invalid_output'
-        elif _is_transient_transport_error(exc) or _is_rate_limit_error(exc) or _is_auth_error(exc):
+        elif reason in TRANSIENT_REASONS | {R.rate_limit, R.upstream_rate_limit, R.auth, R.auth_permanent,
+                                            R.pool_exhausted, R.pool_stalled, R.relay_draining, R.relay_door_down}:
             category = 'unavailable'
         elif isinstance(exc, (ValueError, KeyError)) or getattr(exc, 'status_code', None) == 404:
             category = 'configuration'

@@ -13,9 +13,11 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from hermes_cli._startup_fast import project_root_str
+
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_PROJECT_ROOT = Path(project_root_str())
 _boot_fingerprint: str | None = None
 # Modules imported by gateway.boot_preload (None = preload never ran).
 _preloaded_modules: int | None = None

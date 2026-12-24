@@ -375,7 +375,7 @@ KNOWN = "TestOnlyOpaqueValue"   # made up: a credential only process A registere
 def _process(monkeypatch, *, knows):
     import agent.redact as redact
     monkeypatch.setattr(lt, "_MEMO", {})
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    monkeypatch.setattr("agent.redact_vault_values._CREDENTIAL_REDACTION_VALUES", {})
     if knows:
         redact.register_credential_redaction_value("mcp:demo.token", KNOWN)
     assert (redact.redact_for_egress(KNOWN) != KNOWN) is knows

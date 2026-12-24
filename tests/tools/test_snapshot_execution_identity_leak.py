@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.environments.base import (
+from terminal_backends.environment_session_env import (
     _SNAPSHOT_EXCLUDED_ENV_REGEX,
     _export_dump_excluding_session_vars,
 )

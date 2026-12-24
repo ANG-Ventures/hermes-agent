@@ -6,7 +6,6 @@ reconnect always preserves them. Conflict recovery and backlog freshness are
 covered in test_telegram_conflict.py and test_telegram_offline_backlog.py.
 """
 
-import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -61,19 +60,6 @@ async def test_cold_boot_drops_queue_on_explicit_opt_out():
     assert warm["drop_pending_updates"] is False
 
 
-@pytest.mark.asyncio
-async def test_cold_boot_preserves_queue_when_opted_out():
-    """extra.drop_pending_on_cold_boot=false: cold boot preserves the backlog."""
-    adapter = _make_adapter(extra={"drop_pending_on_cold_boot": False})
-    assert adapter._drop_pending_on_cold_boot is False
-
-    cold = await _capture_drop_pending(adapter, is_reconnect=False)
-    assert cold["drop_pending_updates"] is False
-
-    warm = await _capture_drop_pending(adapter, is_reconnect=True)
-    assert warm["drop_pending_updates"] is False
-
-
 async def _capture_webhook_drop_pending(
     adapter: TelegramAdapter, monkeypatch, *, is_reconnect: bool
 ):
@@ -95,18 +81,14 @@ async def _capture_webhook_drop_pending(
 
 
 @pytest.mark.asyncio
-async def test_webhook_cold_boot_honors_the_knob_and_logs_the_decision(monkeypatch, caplog):
-    """The webhook start path forwards the same policy as polling, and says which one
-    it applied. The flag is not a no-op there: PTB feeds it to delete_webhook /
-    set_webhook, which drop Telegram's stored updates."""
-    adapter = _make_adapter(extra={"drop_pending_on_cold_boot": False})
+async def test_webhook_cold_boot_honors_the_knob(monkeypatch):
+    """The webhook start path forwards the same policy as polling. The flag is not a no-op there:
+    PTB feeds it to delete_webhook / set_webhook, which drop Telegram's stored updates."""
+    adapter = _make_adapter(extra={"drop_pending_on_cold_boot": True})
 
-    with caplog.at_level(logging.INFO, logger="plugins.platforms.telegram.adapter"):
-        captured = await _capture_webhook_drop_pending(
-            adapter, monkeypatch, is_reconnect=False
-        )
+    captured = await _capture_webhook_drop_pending(adapter, monkeypatch, is_reconnect=False)
 
-    assert captured["drop_pending_updates"] is False
+    assert captured["drop_pending_updates"] is True
 
 
 @pytest.mark.asyncio

@@ -22,8 +22,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _build_child_agent
-from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
+from agent.subagents.spawn import _build_child_agent
+from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS
 from tests.tools.test_delegate_tool_fork_mode import _build, _patches, _warm_parent, _wire_agent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
@@ -131,7 +131,7 @@ def _run_fork_turn(child, *responses):
         stack.enter_context(patch.object(child, "_persist_session"))
         stack.enter_context(patch.object(child, "_save_trajectory"))
         stack.enter_context(patch.object(child, "_cleanup_task_resources"))
-        stack.enter_context(patch("model_tools.handle_function_call", dispatched))
+        stack.enter_context(patch("tools.calls.handle_function_call", dispatched))
         result = child.run_conversation(user_message, conversation_history=history)
     names_run = [c.args[0] for c in dispatched.call_args_list if c.args]
     rows = {m.get("tool_call_id"): str(m.get("content")) for m in result["messages"] if m.get("role") == "tool"}
@@ -160,7 +160,7 @@ def test_delegate_task_fork_cannot_delegate():
     parent = _parent_with_denied_tools()
     child = _build(parent)
     try:
-        with patch("tools.delegate_tool.delegate_task") as nested:
+        with patch("agent.subagents.spawn.delegate_task") as nested:
             names_run, rows = _run_fork_turn(child, _tool_use("delegate_task"))
         nested.assert_not_called()
         assert names_run == []
@@ -203,7 +203,7 @@ def test_denied_name_refused_even_when_a_pin_restore_widens_valid_tool_names(den
     """r2 invariant: ``_fork_denied_tool_names`` wins over ``valid_tool_names``. The real pin
     restore (tools/mcp_tool_agent.py restore_agent_tool_prefix) rewrites valid_tool_names from the
     merged schemas, which on a fork are the parent's; the denied name must still never run."""
-    from tools.mcp_tool_agent import restore_agent_tool_prefix, tool_pin_version
+    from agent.tool_snapshot import restore_agent_tool_prefix, tool_pin_version
     parent = _parent_with_denied_tools()
     child = _build(parent)
     try:
@@ -230,11 +230,13 @@ def test_repair_never_lands_a_denied_name_on_an_allowed_neighbour():
 
 
 def test_repair_outside_a_fork_is_unchanged():
-    """No denied set (a plain agent): case/fuzzy repair still lands on the valid tool."""
+    """No denied set (a plain agent): another spelling of the same name still lands on the valid tool. A merely
+    similar name is not repaired any more (upstream: it can be a different tool); the model gets a hint instead."""
     agent = SimpleNamespace(valid_tool_names={"read_file", "terminal"})
     from agent.agent_runtime_helpers import repair_tool_call
     assert repair_tool_call(agent, "Read_File") == "read_file"
-    assert repair_tool_call(agent, "termnal") == "terminal"
+    assert repair_tool_call(agent, "terminal_tool") == "terminal"
+    assert repair_tool_call(agent, "termnal") is None
 
 
 # ── source contract: the executable set comes from the child's policy, not copied schemas ──
@@ -317,8 +319,8 @@ def _code_parent():
 def _code_child(parent, mode, toolsets):
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("model_tools.get_tool_definitions", side_effect=_defs_by_toolset))
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("tools.schemas.get_tool_definitions", side_effect=_defs_by_toolset))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         child = _build_child_agent(task_index=0, goal="verify the canary", context=None, toolsets=toolsets,
                                    model=None, max_iterations=5, task_count=1, parent_agent=parent,
                                    inherit_mode=mode)
@@ -341,7 +343,7 @@ def _execute_code_grant(child):
         stack.enter_context(patch.object(child, "_persist_session"))
         stack.enter_context(patch.object(child, "_save_trajectory"))
         stack.enter_context(patch.object(child, "_cleanup_task_resources"))
-        stack.enter_context(patch("model_tools.handle_function_call", dispatched))
+        stack.enter_context(patch("tools.calls.handle_function_call", dispatched))
         child.run_conversation(user_message, conversation_history=history)
     calls = [c for c in dispatched.call_args_list if c.args and c.args[0] == "execute_code"]
     assert len(calls) == 1
@@ -390,7 +392,7 @@ def test_concurrent_path_carries_the_fork_marker_too():
     parent = _code_parent()
     child = _code_child(parent, "fork", ["code_execution"])
     try:
-        with patch("model_tools.handle_function_call", return_value="{}") as dispatched:
+        with patch("tools.calls.handle_function_call", return_value="{}") as dispatched:
             invoke_tool(child, "execute_code", {"code": "print(1)"}, "task-x", tool_call_id="toolu_00",
                         skip_tool_request_middleware=True, skip_tool_execution_middleware=True)
         assert _sandbox_tools_for(dispatched.call_args.kwargs["enabled_tools"]) == frozenset()

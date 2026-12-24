@@ -1,0 +1,56 @@
+{
+ "lane": "42",
+ "card": "t_63dc61fa",
+ "branch": "parity/s3/lane-42",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+ "resolved": [
+  "gateway/outbound/send.py",
+  "gateway/platforms/api_server.py",
+  "gateway/platforms/api_server_openai_routes.py",
+  "gateway/platforms/api_server_runs.py",
+  "gateway/platforms/api_server_turn_boundary.py",
+  "gateway/platforms/base.py",
+  "gateway/platforms/event.py",
+  "gateway/platforms/helpers.py",
+  "gateway/platforms/webhook.py",
+  "plugins/platforms/line/adapter.py",
+  "plugins/platforms/matrix/adapter.py",
+  "plugins/platforms/ntfy/adapter.py",
+  "plugins/platforms/slack/adapter.py",
+  "plugins/platforms/whatsapp/adapter.py"
+ ],
+ "deleted": [
+  "hermes_cli/dingtalk_auth.py",
+  "plugins/platforms/qqbot/adapter.py",
+  "plugins/platforms/wecom/adapter.py",
+  "plugins/platforms/wecom/streaming.py",
+  "plugins/platforms/weixin/adapter.py",
+  "plugins/platforms/yuanbao/adapter.py",
+  "tests/gateway/test_weixin_plugin.py",
+  "tests/gateway/test_weixin_state_write_off_loop.py",
+  "tests/gateway/test_yuanbao_cron_wrapper_strip.py"
+ ],
+ "extra_edits": [
+  "gateway/fork_ext/restart_followups.py",
+  "gateway/platforms/base_delivery_ledger.py",
+  "tests/gateway/test_adapter_split_tail_siblings.py",
+  "tests/gateway/test_cron_session_contextvar.py",
+  "tests/gateway/test_matrix_restart_continuity.py",
+  "tests/gateway/test_person_first_pick_paths.py",
+  "tests/gateway/test_shutdown_pending_flush_off_loop.py",
+  "tests/gateway/test_slack.py",
+  "tests/gateway/test_slack_slash_private_reply.py",
+  "tests/gateway/test_stream_drain_interrupt_publishes_nothing.py",
+  "tests/gateway/test_webhook_deliver_only.py",
+  "tests/tools/test_kanban_authority_ambient_reads.py",
+  "tests/tools/test_send_message_origin.py"
+ ],
+ "followups": [
+  "tests/gateway/test_no_sync_syscalls_on_event_loop.py: shrink `PER_MESSAGE_BASELINE` on the assembled tree. No new offender in my mixed tree. These entries are gone there and the test fails until they are deleted: `api_server.py _handle_cron_fire`, `api_server_bot_chat.py admit_peer_turn`, `run_inbound.py _hm_cmd_moa`, `run_profile_reconcile.py _multiplex_for_added_profile`, `session_bot.py recover_bot_deliveries`, `slash_commands.py _handle_update_command`, `feishu_comment.py _handle_drive_comment_event`, `qqbot/adapter.py _upload_local_file`, `qqbot/send.py _qqbot_upload_local_file`, `wecom/media.py _load_outbound_media`.",
+  "docs/sync/fork-features.json: row 61 names `plugins/platforms/yuanbao/`, which is gone; row 7 names `toolsets.py` and `tools/send_message_tool.py`, now `tools/toolsets.py` and `gateway/outbound/send.py`; row 68 should also name `gateway/platforms/base_delivery_ledger.py`.",
+  "hermes_cli/kanban_home_move.py line 45 and plugins/memory/mem0/rerank_guard.py line 57 (lane 50) need `from gateway.outbound.send import send_message_tool`. The old path has no file; it resolves only after `hermes_agent.compat.install()` has run.",
+  "tui_gateway/session_workdir.py line 828, `_write_submit_user_row` (lane 43): `_persistence_for` is not defined there (NameError). Still so on wip 34e4099fc9f.",
+  "agent/turn_context.py, `build_api_messages` (lane 28, ab47f98b932): 8 tests in tests/agent/test_route_note_ingest.py still pass `moa_config`, which it no longer takes. Decide whether the argument is gone on purpose, then update the test."
+ ]
+}

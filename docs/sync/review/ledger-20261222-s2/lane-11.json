@@ -1,0 +1,37 @@
+{
+ "lane": "11",
+ "card": "t_204848b9",
+ "resolved": [
+  "tests/gateway/test_restart_resume_pending.py",
+  "gateway/run_goals.py",
+  "gateway/run_busy.py",
+  "gateway/run_inbound.py",
+  "gateway/run_notifications.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "gateway/run_inbound_hooks.py",
+  "gateway/run_inbound_transcription.py",
+  "gateway/run_notifications_ownership.py",
+  "gateway/run_notifications_update.py"
+ ],
+ "followups": [
+  "gateway/platforms/base.py (lane 13) needs `_shared_runtime_owns_input` to return False when `gateway.run_busy.chat_queue_in_process(runner, event.source)`.",
+  "gateway/run_runtime_init.py (lane 09) needs `_init_runtime_settings` to set `self.chat_queue_in_process` (a bool) per OPERATOR-DECISION 1.",
+  "gateway/wake.py (lane 03) needs `deliver_wake` to skip `admit_route_wake` when `chat_queue_in_process(runner, source)`; the fork's `wake_kind` and card metadata are lost on that path otherwise.",
+  "gateway/run_plugin_injection.py (no lane) needs `_admit_plugin_injection` to return None when `chat_queue_in_process(self, source)`.",
+  "gateway/run_turn.py (lane 04) should keep the fork side of its two conflict hunks around `_merge_leftover_steer` (staged line 4709) and `_requeue_at_depth_cap` (4907). A union of both sides would queue a leftover steer or a capped follow-up twice. Upstream's two helpers stay in run_busy.py unused in that case.",
+  "gateway/run_turn.py (lane 04) `_resolve_async_delegation_session` callers must pass the proven session id and completion ids, as run_turn_prepare.py line 368 does.",
+  "gateway/slash_commands.py (lane 03) `_hm_cmd_initiate_setup` has no caller now.",
+  "tests/gateway/test_voice_stt_transient_retry.py (lines 45, 231), tests/gateway/test_voice_stt_provider_envelopes.py (38) and tests/discord/test_restart_voice_backfill_stt_e2e.py (356) must patch `_STT_RETRY_DELAYS_S` on `gateway.run_inbound_transcription`. They use `raising=False`, so the old patch does nothing and the tests really sleep.",
+  "tests/tools/test_session_model_mid_turn_steer.py line 220 must await `_busy_enqueue_prompt`, which is a coroutine now.",
+  "tests/gateway/test_unviewed_completion_notes.py lines 186 and 228 patch `_settle_durable_claim` with a plain function; it is a coroutine on the fork, and accepted completions are acknowledged through `complete_event_delivery_with_retry`.",
+  "tests/gateway/test_async_delegation_session_binding.py (lane 15): `test_process_child_pin_cannot_take_over_human_route`, `test_kanban_wake_dropped_by_child_refusal_pages` and the live case of `test_delegated_origin_watcher_stops_once` pin the old hold-then-drop rule. Update them to delivery to the human owner (first two) and an immediate terminal verdict (third).",
+  "tests/gateway/test_no_sync_fs_walk_on_loop.py lines 79 to 81 name `gateway/run_notifications.py` for `_watch_update_progress` and `_send_update_notification`; both now live in `gateway/run_notifications_update.py`."
+ ],
+ "operator_decisions": [
+  "who owns chat input. Upstream v0.23 always starts a session authority that writes every chat message, wake, heartbeat and `/loop` tick to a durable queue in state.db. The fork's queue verbs, `/stop` hold, steer placement, wake digest, flush window and restart spool work on the in-process queue, and the authority bypasses them with no conflict and no error. This lane adds the switch `chat_queue_in_process`. Unset means upstream's queue. Proposed under R6: **on** for this campaign, so chats keep today's behaviour and local and API sessions use the authority. It has no effect on ordinary chat messages until the base.py and run_runtime_init.py follow-ups are applied.",
+  "accept the delegate-child delivery change under \"Dropped names\" (proposed), or restore the drop.",
+  "an undeliverable async completion now backs off up to 60 s between tries. The fork's cap of 900 tries therefore parks it after about 15 hours, not about 30 minutes. Proposed: keep."
+ ]
+}

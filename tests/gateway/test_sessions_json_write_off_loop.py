@@ -31,8 +31,8 @@ rename itself, i.e. exactly the kind of tail no amount of making the write
 *faster* can bound.  The only sound fix is to stop doing it on the loop thread.
 
 The acceptance gate below therefore does NOT measure how long the write takes.
-It monkeypatches the REAL ``utils.atomic_replace`` to sleep, drives the REAL
-per-turn seam (``clear_resume_pending`` -> ``_save`` -> ... -> atomic_replace)
+It monkeypatches the REAL ``utils.files.atomic_replace`` to sleep, drives the REAL
+per-turn seam (``_save_index`` -> ... -> atomic_replace)
 on a live event loop, and measures the loop's longest blocking interval with
 the house lag monitor.  Pre-fix the loop stalls for the injected delay; post-fix
 it does not stall at all.
@@ -106,39 +106,20 @@ class LoopLagMonitor:
 def _make_store(tmp_path: Path, monkeypatch, *, with_db: bool = True):
     """Build a REAL SessionStore over a temp sessions dir.
 
-    ``with_db=True`` pins a minimal in-memory stand-in for SessionDB that
-    accepts the routing UPSERT.  That matters: the mirror is only deferred
-    when state.db has ALREADY committed (see ``_dispatch_sessions_json_save``)
-    -- with no DB the mirror is the primary copy and must stay synchronous.
+    ``with_db=True`` keeps the store's own state.db, so the mirror is only a copy: it is deferred
+    when state.db has ALREADY committed (see ``_dispatch_sessions_json_save``) -- with no DB the
+    mirror is the primary copy and must stay synchronous.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
+    from gateway.config import GatewayConfig
     from gateway.session import SessionStore
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
-
-    class _Cfg:
-        write_sessions_json = True
-
-    class _FakeDB:
-        """Accepts the routing replace so ``db_saved`` is True."""
-
-        def __init__(self) -> None:
-            self.rows: dict = {}
-
-        def replace_gateway_routing_entries(self, entries, *, scope=None, **kw):
-            self.rows = dict(entries)
-
-        def save_gateway_routing_entry(self, key, entry_json, *, scope=None, **kw):
-            self.rows[key] = entry_json
-
-        def close(self) -> None:
-            pass
-
-    store = object.__new__(SessionStore)
-    SessionStore.__init__(store, sessions_dir, _Cfg())
-    store._db = _FakeDB() if with_db else None
+    store = SessionStore(sessions_dir, GatewayConfig(write_sessions_json=True))
+    if not with_db:
+        store._db = None
     return store
 
 
@@ -169,8 +150,8 @@ def _seed_entries(store, keys: int = 40) -> str:
 
 
 def _slow_atomic_replace(delay: float):
-    """A stand-in for ``utils.atomic_replace`` that blocks the calling thread."""
-    import utils as utils_mod
+    """A stand-in for ``utils.files.atomic_replace`` that blocks the calling thread."""
+    import utils.files as utils_mod
 
     real = utils_mod.atomic_replace
     calls: list[str] = []
@@ -205,9 +186,9 @@ def _drain(store, timeout: float = 20.0) -> None:
 def test_loop_lag_stays_bounded_across_per_turn_session_saves(tmp_path, monkeypatch):
     """The regression this change exists to prevent.
 
-    Drives the REAL per-turn seam -- ``clear_resume_pending`` -> ``_save`` ->
+    Drives the REAL per-turn seam -- ``_save_index`` ->
     ``_persist_routing_data`` -> ``_save_sessions_json`` ->
-    ``_write_sessions_json_unlocked`` -> ``utils.atomic_replace`` -- from a
+    ``utils.files.atomic_replace`` -- from a
     coroutine on a live loop, with ``atomic_replace`` monkeypatched to block
     for 500ms per call.
 
@@ -215,7 +196,7 @@ def test_loop_lag_stays_bounded_across_per_turn_session_saves(tmp_path, monkeypa
     measured incident was 30s from real filesystem contention).  With the fix
     the write is handed to the mirror writer thread, so the loop never blocks.
     """
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_store(tmp_path, monkeypatch)
     key = _seed_entries(store)
@@ -233,10 +214,10 @@ def test_loop_lag_stays_bounded_across_per_turn_session_saves(tmp_path, monkeypa
         await asyncio.sleep(0.05)  # let the monitor establish a baseline
         try:
             # 5 synthetic turn boundaries.  Each is the real call the gateway
-            # makes from _apply_post_turn_resume_gate.
+            # makes for a whole-index save.
             for _ in range(5):
                 store._entries[key].resume_pending = True
-                store.clear_resume_pending(key)
+                store._save_index()
                 await asyncio.sleep(0.01)
             # Let any deferred write settle without asserting on wall clock.
             for _ in range(200):
@@ -296,7 +277,7 @@ def test_loop_lag_monitor_actually_detects_a_blocked_loop():
 def test_mirror_write_runs_off_the_loop_thread(tmp_path, monkeypatch):
     """The decisive assertion: the rename does not happen on the loop thread."""
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_store(tmp_path, monkeypatch)
     key = _seed_entries(store, keys=5)
@@ -315,7 +296,7 @@ def test_mirror_write_runs_off_the_loop_thread(tmp_path, monkeypatch):
 
     async def main():
         seen["loop_thread"] = threading.current_thread()
-        store.clear_resume_pending(key)
+        store._save_index()
         for _ in range(200):
             if done.is_set():
                 break
@@ -339,7 +320,7 @@ def test_mirror_write_is_inline_with_no_running_loop(tmp_path, monkeypatch):
     write must happen inline on the calling thread, not be deferred or dropped.
     """
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_store(tmp_path, monkeypatch)
     key = _seed_entries(store, keys=5)
@@ -359,7 +340,7 @@ def test_mirror_write_is_inline_with_no_running_loop(tmp_path, monkeypatch):
     monkeypatch.setattr(utils_mod, "atomic_replace", probe)
     monkeypatch.setattr(sessmod, "atomic_replace", probe, raising=False)
 
-    store.clear_resume_pending(key)
+    store._save_index()
 
     assert seen.get("thread") is threading.current_thread(), (
         "with no running loop the mirror write must happen inline on the "
@@ -382,7 +363,7 @@ def test_back_to_back_saves_coalesce_into_fewer_renames(tmp_path, monkeypatch):
     cheap in aggregate rather than merely invisible.
     """
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_store(tmp_path, monkeypatch)
     key = _seed_entries(store, keys=10)
@@ -403,7 +384,7 @@ def test_back_to_back_saves_coalesce_into_fewer_renames(tmp_path, monkeypatch):
     async def main():
         for _ in range(20):
             store._entries[key].resume_pending = True
-            store.clear_resume_pending(key)
+            store._save_index()
         # Everything is queued; release the writer.
         gate.set()
         await asyncio.sleep(0.05)
@@ -430,14 +411,14 @@ def test_deferred_write_produces_the_same_on_disk_bytes_as_the_inline_write(
     """The off-loop path must not change the file format by one byte."""
     store_sync = _make_store(tmp_path / "a", monkeypatch)
     key_sync = _seed_entries(store_sync, keys=7)
-    store_sync.clear_resume_pending(key_sync)
+    store_sync._save_index()
     inline_bytes = (store_sync.sessions_dir / "sessions.json").read_bytes()
 
     store_async = _make_store(tmp_path / "b", monkeypatch)
     key_async = _seed_entries(store_async, keys=7)
 
     async def main():
-        store_async.clear_resume_pending(key_async)
+        store_async._save_index()
         await asyncio.sleep(0)
 
     asyncio.run(main())
@@ -458,7 +439,7 @@ def test_deferred_write_produces_the_same_on_disk_bytes_as_the_inline_write(
 def test_flush_waits_for_the_deferred_write(tmp_path, monkeypatch):
     """``flush()`` promises durability; it must not return before the rename."""
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_store(tmp_path, monkeypatch)
     _seed_entries(store, keys=5)
@@ -492,7 +473,7 @@ def test_mirror_stays_inline_when_state_db_did_not_commit(tmp_path, monkeypatch)
     write stays synchronous even on a loop thread and raises.
     """
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_store(tmp_path, monkeypatch, with_db=False)
     key = _seed_entries(store, keys=3)
@@ -505,7 +486,7 @@ def test_mirror_stays_inline_when_state_db_did_not_commit(tmp_path, monkeypatch)
 
     async def main():
         with pytest.raises(OSError):
-            store.clear_resume_pending(key)
+            store._save_index()
 
     asyncio.run(main())
 
@@ -517,7 +498,7 @@ def test_writer_thread_retires_on_shutdown(tmp_path, monkeypatch):
     key = _seed_entries(store, keys=5)
 
     async def main():
-        store.clear_resume_pending(key)
+        store._save_index()
         await asyncio.sleep(0)
 
     asyncio.run(main())
@@ -532,7 +513,7 @@ def test_writer_thread_retires_on_shutdown(tmp_path, monkeypatch):
 # Two call sites still reached ``_save_sessions_json`` DIRECTLY, bypassing
 # ``_dispatch_sessions_json_save``:
 #
-#   gateway/session.py::_redirect_legacy_alias_routes_locked   (startup)
+#   gateway/session.py::_redirect_legacy_alias_routes   (startup)
 #   gateway/session.py::migrate_discord_session_keys           (adapter-driven)
 #
 # Both fire only when ongoing mirroring is DISABLED
@@ -546,7 +527,7 @@ def test_writer_thread_retires_on_shutdown(tmp_path, monkeypatch):
 # ``_persist_routing_data`` reached the same sink first; closing that chain
 # exposed them (the ratchet named ``_interrupt_and_clear_session`` and
 # ``_run_startup_resume_event``, whose route runs
-# ``_ensure_loaded_locked -> _redirect_legacy_alias_routes_locked``).
+# ``_ensure_loaded_locked -> _redirect_legacy_alias_routes``).
 # ---------------------------------------------------------------------------
 
 
@@ -601,7 +582,7 @@ def test_loop_lag_stays_bounded_across_discord_alias_migration(tmp_path, monkeyp
     ``_dispatch_sessions_json_save`` like every other whole-index write.
     """
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_mirror_disabled_store(tmp_path, monkeypatch)
     chat_types = _seed_discord_aliases(store)
@@ -650,7 +631,7 @@ def test_loop_lag_stays_bounded_across_discord_alias_migration(tmp_path, monkeyp
 def test_discord_alias_migration_write_runs_off_the_loop_thread(tmp_path, monkeypatch):
     """Mechanism arm: WHICH THREAD renames the file during alias migration."""
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     store = _make_mirror_disabled_store(tmp_path, monkeypatch)
     chat_types = _seed_discord_aliases(store, pairs=5)
@@ -687,7 +668,7 @@ def test_discord_alias_migration_write_runs_off_the_loop_thread(tmp_path, monkey
 
 @pytest.mark.timeout(60)
 def test_startup_alias_redirect_write_runs_off_the_loop_thread(tmp_path, monkeypatch):
-    """The startup route (``_redirect_legacy_alias_routes_locked``) too.
+    """The startup route (``_redirect_legacy_alias_routes``) too.
 
     This is the chain the #782 ratchet actually named: a coroutine reaching
     ``_ensure_loaded_locked`` runs the one-time legacy alias redirect, which
@@ -696,26 +677,20 @@ def test_startup_alias_redirect_write_runs_off_the_loop_thread(tmp_path, monkeyp
     from datetime import datetime
 
     import gateway.session as sessmod
-    import utils as utils_mod
+    import utils.files as utils_mod
 
     from gateway.session import SessionEntry
 
     store = _make_mirror_disabled_store(tmp_path, monkeypatch)
-
-    # ``channel`` is a shape-only alias of ``group`` for discord, so the
-    # redirect rewrites it without needing the channel object.
-    now = datetime(2026, 9, 20, 12, 26, 25)
+    # ``channel`` is a shape-only alias of ``group`` for discord, so the load
+    # folds it without needing the channel object.
+    now = datetime.now()
+    rows = {}
     for i in range(5):
         key = f"agent:main:discord:channel:chan{i}"
-        store._entries[key] = SessionEntry(
-            session_key=key,
-            session_id=f"2026_{i:08d}_startupal",
-            created_at=now,
-            updated_at=now,
-        )
-    store._loaded = True
-    store._routing_db_loaded = True
-
+        rows[key] = SessionEntry(
+            session_key=key, session_id=f"2026_{i:08d}_startupal", created_at=now, updated_at=now).to_dict()
+    (store.sessions_dir / "sessions.json").write_text(json.dumps(rows), encoding="utf-8")
     seen: dict = {}
     done = threading.Event()
     real = utils_mod.atomic_replace
@@ -730,9 +705,8 @@ def test_startup_alias_redirect_write_runs_off_the_loop_thread(tmp_path, monkeyp
 
     async def main():
         seen["loop_thread"] = threading.current_thread()
-        with store._lock:
-            merged = store._redirect_legacy_alias_routes_locked()
-        assert merged, "the redirect merged nothing -- the arm is vacuous"
+        store._ensure_loaded()
+        assert set(store._entries) == {f"agent:main:discord:group:chan{i}" for i in range(5)}
         for _ in range(200):
             if done.is_set():
                 break
@@ -746,3 +720,5 @@ def test_startup_alias_redirect_write_runs_off_the_loop_thread(tmp_path, monkeyp
         "sessions.json was renamed ON the event loop thread during the "
         "startup legacy-alias redirect; it must be handed to the writer thread."
     )
+    kept = json.loads((store.sessions_dir / "sessions.json").read_text())
+    assert not [key for key in kept if ":channel:" in key], "a retired alias stayed in the legacy mirror"

@@ -1,0 +1,31 @@
+{
+ "lane": "09",
+ "card": "t_136c6b1c",
+ "resolved": [
+  "gateway/run_turn_runner.py",
+  "gateway/run_turn_progress.py",
+  "gateway/stream_consumer.py",
+  "gateway/rich_sent_store.py",
+  "gateway/runtime_footer.py",
+  "tests/gateway/test_runtime_footer.py",
+  "tests/gateway/test_stream_consumer_wecom_native.py",
+  "gateway/stream_consumer_transport.py",
+  "tests/gateway/test_streaming_tts_gateway_regression.py",
+  "tests/gateway/test_unviewed_completion_notes.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "gateway/stream_consumer_ceiling.py",
+  "tests/gateway/test_telegram_sent_text_index_finals.py"
+ ],
+ "followups": [
+  "agent/agent_init.py (lane 33): keep the module constant _SERVICE_TIER_OVERRIDE_KEYS = (\"service_tier\", \"speed\") (fork line 263). gateway/run_turn_runner.py::_merge_turn_request_overrides imports it on every turn; upstream does not have it, so losing it fails every turn with ImportError.",
+  "gateway/run_turn_prepare.py (lane 41): _resolve_session_agent_runtime must store the notice with set_pending_fallback, not runner._pre_agent_fallback_notice, and accept with_origin=True (returns model, runtime, origin) and refuse_fallback; _resolve_turn_agent_config must accept service_tier, origin and reasoning_config. The names are in parity/s3/lane-41-wip e613b8b8; keep them in the final branch.",
+  "gateway/turn_context.py and gateway/run_turn.py (lane 41): take upstream's bind_status_adapter with _status_adapter_pinned and _status_adapter_resolver; keep the fork's mute_interim_messages and leftover_claimed. In lane 41's wip; keep.",
+  "gateway/response_filters.py (lane 41): keep is_internal_silence_response, strip_internal_silence_marker_lines, is_machinery_display_kind, internal_short_note_words, route_notice_muted, lifecycle_notice_muted. In lane 41's wip; keep.",
+  "agent/subagents/progress.py (lane 49): keep renders_failure_notice; gateway/run_turn_progress.py imports it from there. In parity/s3/lane-49-wip2; keep.",
+  "gateway/kanban_watchers.py (lane 12): keep _needs_input_channels; gateway/run_turn_runner.py::_bg_review_chat_muted imports it. In lane 12's wip; keep.",
+  "gateway/platforms/base.py (lane 42): keep mark_commentary_send; the interim callback in gateway/run_turn_runner.py imports it. In lane 42's wip; keep.",
+  "hermes_constants.py (no lane owns it): the staged merge must still define the fork's reasoning_label; gateway/runtime_footer.py::_reasoning_from_config swallows the ImportError, so a loss only shows as a missing r:<level> in the footer."
+ ]
+}

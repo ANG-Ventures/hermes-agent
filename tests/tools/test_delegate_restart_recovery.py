@@ -10,8 +10,8 @@ import pytest
 from gateway.session_context import get_session_env, restore_session_vars, set_session_vars
 from agent.runtime_cwd import resolve_agent_cwd
 from run_agent import AIAgent
-from tools import delegate_tool as dt
-from tools.delegate_tool_config import _resolve_child_fallback_chain
+from agent.subagents import spawn as dt
+from agent.subagents.config import _resolve_child_fallback_chain
 
 
 def _parent():
@@ -422,7 +422,7 @@ _SURFACE = [
     ("nested_dict", [{"provider": "custom", "model": "m", "options": {"base_url": _CRED_URL}}], []),
     ("nested_list", [{"provider": "custom", "model": "m", "urls": ["https://ok.invalid", _CRED_URL]}], []),
     ("non_scalar_lock", [{"provider": "openrouter", "model": "x/y", "lock": _LOCK}], [_CLEAN]),
-    # Prism c01c5615ab04: credential NAMES come from the house vocabulary (tools.url_safety), not a local list.
+    # Prism c01c5615ab04: credential NAMES come from the house vocabulary (utils.url_safety), not a local list.
     ("auth_token_nested", [{"source": "dynamic", "provider": "custom", "model": "m", "options": {"auth_token": "p4ss"}}], []),
     ("passwd_key", [{"provider": "custom", "model": "m", "passwd": "p4ss"}], []),
     ("credentials_key", [{"provider": "custom", "model": "m", "credentials": "p4ss"}], []),
@@ -513,7 +513,7 @@ def _recovered_routing_cfg(parent, *, creds, routing_cfg):
     finally:
         restore_session_vars(tokens)
     record = json.loads(json.dumps(spec))  # the durable round-trip
-    with patch.object(dt, "_load_config", return_value=dict(_GLOBAL_AUTO)):
+    with patch("agent.subagents.config._load_config", return_value=dict(_GLOBAL_AUTO)):
         got = _resolved_recovery_creds(record, _BPR_RUNTIME)
     return got["cfg"], _real_parent(record["execution"]["fallback_chain"])
 
@@ -565,7 +565,7 @@ def test_recovered_model_only_pin_keeps_no_parent_chain():
     finally:
         restore_session_vars(tokens)
     record = json.loads(json.dumps(spec))
-    with patch.object(dt, "_load_config", return_value=dict(global_null)):
+    with patch("agent.subagents.config._load_config", return_value=dict(global_null)):
         got = _recovered_child_build(record)
     assert got["model"] == "child-model" and not got["override_provider"]
     rebuilt = _real_parent(record["execution"]["fallback_chain"])
@@ -613,7 +613,7 @@ def test_recovered_model_only_pin_is_not_alias_resolved_twice():
         finally:
             restore_session_vars(tokens)
         record = json.loads(json.dumps(spec))
-        with patch.object(dt, "_load_config", return_value=dict(global_null)):
+        with patch("agent.subagents.config._load_config", return_value=dict(global_null)):
             got = _recovered_child_build(record)
     assert got["model"] == "gpt-5.5"
     assert not got["override_provider"] and not got["override_base_url"]

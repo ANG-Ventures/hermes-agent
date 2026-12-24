@@ -60,6 +60,7 @@ paths = [
   # --- Docs: placeholder config examples & curl snippets (incl. zh-Hans i18n) ---
   '''website/docs/user-guide/.*\.md''',
   '''website/i18n/.*/user-guide/.*\.md''',
+  '''apps/docs/content/(en|zh-Hans)/user-guide/.*\.md''',  # the same pages after upstream moved website/ to apps/docs/
   # --- optional-skills shop refs: public OAuth client_id in doc examples ---
   '''optional-skills/productivity/shop/references/.*\.md''',
   # --- optional-skills Unsloth training docs: code-example API-key placeholders in llms.txt refs ---
@@ -127,6 +128,57 @@ paths = [
   '''tests/tui_gateway/test_cross_process_orphan_ownership\.py''',  # upstream test fixture (fake credential literal)
   '''tests/tui_gateway/test_multi_profile_hosting_fail_closed\.py''',  # upstream test fixture (fake credential literal)
   '''ui-tui/src/__tests__/useSessionLifecycleStoredSid\.test\.ts''',  # upstream test fixture (fake credential literal)             # Algolia DocSearch SEARCH-ONLY apiKey — public by design in every Docusaurus site
+  # Mapped 2026-12-23 parity sync (t_01f4b9e4): every hit read under gitleaks 8.18.4 (CI pin). Fake credential
+  # literals in tests and recorded fixtures; private-key hits hold no real key body.
+  '''apps/desktop/e2e/core/webapp-browser-client-logs\.spec\.ts''',  # fake credential literal in a test
+  '''apps/desktop/electron/linux-appimage-guard\.test\.ts''',  # version strings
+  '''apps/desktop/scripts/notarize-dmg\.test\.mjs''',  # fake credential literal in a test
+  '''apps/desktop/src/lib/browser-client-logs\.test\.ts''',  # fake credential literal in a test
+  '''apps/desktop/src/lib/browser-desktop-bridge\.test\.ts''',  # fake credential literal in a test
+  '''tests/agent/redaction/test_cdp_path\.py''',  # fake credential literal in a test
+  '''tests/agent/test_bedrock_anthropic_foreign_reasoning\.py''',  # fake credential literal in a test
+  '''tests/agent/test_fallback_restore_codex_early_reopen\.py''',  # fake credential literal in a test
+  '''tests/agent/test_file_safety_outbound\.py''',  # fake credential literal in a test
+  '''tests/agent/test_memory_sync_redaction\.py''',  # fake credential literal in a test
+  '''tests/agent/test_plugin_live_notes_delivery\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_credential_stores\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_discord\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_leak_shapes\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_secret_sources\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_sendgrid\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_spaced_cfg\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_structured\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_tavily_keys\.py''',  # fake credential literal in a test
+  '''tests/agent/test_redact_webhooks\.py''',  # fake credential literal in a test
+  '''tests/agent/test_secret_scope_tokenizer\.py''',  # fake credential literal in a test
+  '''tests/agent/test_trajectory_persistence_redaction\.py''',  # fake credential literal in a test
+  '''tests/agent/transports/test_provider_wire_snapshot\.py''',  # model id `qwen3.5-plus`
+  '''tests/ci/test_macos_notary_auth_preflight\.py''',  # fake credential literal in a test
+  '''tests/contracts/workers/test_worker_executions_contract\.py''',  # fake credential literal in a test
+  '''tests/fixtures/provider_wire_snapshot\.json''',  # `pck_` + sha256 prompt cache keys (agent/transports/codex.py), not credentials
+  '''tests/fixtures/provider_wire_snapshot_variants\.json''',  # same `pck_` prompt cache keys
+  '''tests/gateway/relay/test_relay_transient_recovery\.py''',  # fake credential literal in a test
+  '''tests/gateway/test_chat_egress_phone_opt_in\.py''',  # fake credential literal in a test
+  '''tests/gateway/test_kanban_result_exit\.py''',  # fake credential literal in a test
+  '''tests/gateway/test_local_create_alias_retry\.py''',  # fake credential literal in a test
+  '''tests/gateway/test_session_results\.py''',  # fake credential literal in a test
+  '''tests/gateway/test_stream_consumer_secret_holdback\.py''',  # fake credential literal in a test
+  '''tests/hermes_cli/test_auth_oauth_pkce_plugin\.py''',  # fake credential literal in a test
+  '''tests/hermes_cli/test_custom_entry_shadow_key_env\.py''',  # fake credential literal in a test
+  '''tests/hermes_cli/test_mcp_cli_journeys\.py''',  # fake credential literal in a test
+  '''tests/hermes_cli/test_model_options_stale_usage\.py''',  # fake credential literal in a test
+  '''tests/hermes_cli/test_plugins_install_scan\.py''',  # fake credential literal in a test
+  '''tests/hermes_cli/test_update_channel_packaged_hints\.py''',  # fake credential literal in a test
+  '''tests/plugins/model_providers/test_solstice_profile\.py''',  # fake credential literal in a test
+  '''tests/scripts/test_release_r2_downloads\.py''',  # fake credential literal in a test
+  '''tests/terminal_backends/test_profile_key_env_scrub\.py''',  # fake credential literal in a test
+  '''tests/tools/test_browser_use_cli\.py''',  # fake credential literal in a test
+  '''tests/tools/test_delegated_output_redaction\.py''',  # fake credential literal in a test
+  '''tests/tools/test_hosted_host_disclosure\.py''',  # fake credential literal in a test
+  '''tests/tui_gateway/test_diagnostics_share_nous\.py''',  # fake credential literal in a test
+  '''tests/tui_gateway/test_vault_preview_fill\.py''',  # fake credential literal in a test
+  '''web/src/components/BackendMigrationCard\.engine\.fixture\.ts''',  # one-use token of a recorded migration run
+  '''skills/index-cache/lobehub_index\.json''',  # public LobeHub catalog: author names next to the word `key`
 ]
 # Regex allowlist — SOURCE files keep full scanning EXCEPT public OAuth *client
 # IDs* (client IDs are sent in browser auth flows — public by design, not
@@ -144,4 +196,7 @@ regexes = [
   #   (gitleaks 8.18.4) has no path-AND-regex allowlist, so the regex is the narrow part: it allows
   #   ONLY a line whose entire content is one such index, so nothing else can ride on that line.
   '''^\s*'auth_index': '[0-9a-f]{16}',$''',
+  # t_01f4b9e4: two source constants whose NAME holds `API` / `KEY`; only these exact lines pass.
+  '''^\s*API_REJECTED_401 = "api_rejected_401"$''',
+  '''^\s*const HANDOFF_KEY_INFO = 'shortcake-passkey-handoff-v1';$''',
 ]

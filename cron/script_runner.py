@@ -686,6 +686,7 @@ class ScriptRunner:
                     self._land_hold = subprocess.Popen(
                         [sys.executable, str(helper), "default", "--owner", str(os.getpid())],
                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        # detached-spawn: ok — awaited land-hold helper; past its deadline the group is killed below
                         stderr=subprocess.STDOUT, start_new_session=True)
                 except Exception as exc:  # noqa: BLE001 - the hold must never block the drain
                     logger.warning("script runner code-skew drain: land hold skipped: helper "

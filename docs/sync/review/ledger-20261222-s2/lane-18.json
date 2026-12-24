@@ -1,0 +1,40 @@
+{
+ "lane": "18",
+ "card": "t_240ca1d1",
+ "resolved": [
+  ".github/CODEOWNERS",
+  ".github/actions/detect-changes/action.yml",
+  ".github/workflows/contributor-check.yml",
+  ".github/workflows/label-rerun.yml",
+  "scripts/ci/required_results.py",
+  "tests-js/setup-pm-cache.test.mjs",
+  "tests/ci/test_required_results.py",
+  "tests/ci/test_stable_release_graph.py",
+  "tests/ci/test_termux_input_archive.py",
+  "tests/ci/test_update_ci_routing.py",
+  ".github/workflows/supply-chain-audit.yml",
+  ".github/workflows/js-tests.yml",
+  ".github/workflows/tests-os.yml",
+  "scripts/ci/classify_changes.py",
+  "tests/ci/test_classify_changes.py",
+  ".github/actions/setup-pm/action.yml",
+  ".github/workflows/tests.yml",
+  ".github/workflows/lint.yml",
+  ".github/workflows/ci.yaml"
+ ],
+ "deleted": [
+  ".github/workflows/ci-review-comment.yml"
+ ],
+ "extra_edits": [],
+ "followups": [
+  "every workflow `ci.yaml` calls must keep upstream's `commit` input when lane 14 resolves it: rust-tests, bootstrap-installer, e2e-desktop, e2e-desktop-core, e2e-desktop-update, docs-site-checks, history-check, uv-lockfile-check, infographic-check, profile-artifact-check, icons-freshness-check, case-collision-check, lazy-deps-guard, lockfile-diff, docker-lint; also windows-install-update-e2e, called by tests-os.yml. A missing one stops the whole CI run at startup. `tests/ci/test_update_ci_routing.py` catches it.",
+  ".github/workflows/{blob-size-check,catalog-tests,prompt-surface-diff,remote-backends}.yml need `workflow_dispatch` added and the fork runner variable. docs-search-monitor.yml and windows-desktop-attach-e2e.yml need `workflow_dispatch` as their only trigger. Until then test_public_workflow_allowlist_lint, test_workflow_trigger_storm_lint and test_ci_overflow_workflow_contract are red.",
+  "Blacksmith labels and `useblacksmith/checkout` arrived with no conflict in skills-index-freshness, install-e2e-red, install-e2e-macos-run, windows-bundle-sdk, stable-release, archive-inputs, bootstrap-installer-build, canary-release, the workflows in line 2, evals/desktop_gateway_ticket_native/workflow.yml and the setup-pm README example. test_runner_label_lint is red until they go.",
+  ".github/workflows/warm-selfhosted-cache.yml needs `\"keychain\"` added to its `extras`. It must equal the `test` job's list (test_warm_job_writes_the_keys_the_slices_restore).",
+  "tests/ci/test_stable_release_commit_threading.py needs a fork adaptation. The fork-only callees vault-page-target.yml, router-core-lints.yml and review-labels.yml take no `commit`: add the input, the checkout ref and the pass-through in ci.yaml, or exempt them. `CONTROLLER_REFERENCES` needs rows for the fork lines in tests.yml (ci-executed-sha, GH_REF, CI_HEAD_SHA, BASE_SHA, the save-durations `if`) and for `cancel-in-progress` lines that test main. I left BASE_SHA and ci-executed-sha as they were because test_flake_quarantine_workflow.py pins them.",
+  "14 detached spawns and 15 direct config reads in fork code break upstream's two new lints, and tests/scripts/test_check_detached_spawns.py fails on the first group. Counted with stand-ins for files other lanes hold, so count again at assembly. Files, spawns: agent/shell_hook_dispatcher.py, agent/shell_hooks_batch.py, cron/script_runner.py, cron/script_runner_rearm.py, hermes_cli/{goal_judge_chain,kanban_overlap,kanban_pr_freshness,kanban_resources,kanban_survivor,kanban_work_obligations,kanban_worktree_add}.py, plugins/context_engine/lcm/escalation.py, tools/delegate_detached.py, tools/spawn_nofork.py. Files, config reads: cron/lanes.py, cron/scheduler_preflight.py, hermes_cli/{kanban_board_select,kanban_native_worker,kanban_skill_resolve,kanban_worker_pool,kanban_worker_route,process_bootstrap}.py, plugins/context_engine/lcm/config.py, plugins/memory/mem0/live_e2e_capture.py.",
+  ".gitignore needs `/ci-junit/`, `/ci-overflow/` and `/test_durations.base.json`. The new clean-checkout step warns about them on every slice. It only warns; it cannot fail a job in its current mode.",
+  ".github/workflows/README.md is new from upstream and describes upstream's CI: E2E off on pull requests, the four extra jobs, Blacksmith. It needs a fork note at the top.",
+  "tests/ci/test_prompt_surface.py compares a committed snapshot of the system prompt and tools with the code. The snapshot in tests/fixtures/prompt_surface/ is upstream's, so regenerate it at assembly. Not run here."
+ ]
+}

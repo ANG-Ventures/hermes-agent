@@ -1,0 +1,164 @@
+{
+  "description": "Spawn isolated subagents. Each gets its own conversation, terminal session, and toolset, and only its final summary returns to you.\n\nSessions without a later-result consumer (including one-shot CLI and cron) join parallel children and return results in this tool call. Otherwise runs in the background: dispatch returns live transcript paths and results re-enter as a new message when subagents finish (one message per call). Background results are delivered only BETWEEN your turns: finish whatever does not depend on them, then give a one-line status and END YOUR TURN. Never wait or poll on transcripts, artifact files, or CI for a child. A result with status 'timed_out_running' means timed out ≠ dead: that child is still working and delivers later; never re-delegate its task, use `action` on the listed ids.\n\nUSE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\nDO NOT USE FOR (use these instead):\n- Mechanical multi-step work with no reasoning needed -> execute_code\n- A single tool call -> call the tool directly\n- Tasks needing user interaction -> subagents cannot ask questions\n- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True, persist_on_release=True); /new or process exit halts running subagents (whole tree), /stop halts only this turn's synchronous ones; each returns an 'interrupted' completion with partial output.\n\nRULES:\n- Children know nothing of this conversation: pass everything needed via 'context', including any required output language, tone, or style (e.g. \"respond in Chinese\").\n- Trust a child's finished work: never redo or re-test it. Results list the checks it ran, recorded by Hermes; run only what is missing, failed or stale. Exception: external side effects (uploads, remote writes, publishing) need a verifiable handle (URL, ID, absolute path) that you confirm before reporting success.\n- Children cannot close tracked work: a child asked to close it returns findings instead; the parent applies the transition.\n- Children cannot call delegate_task, clarify, memory, or cronjob.\n- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml.",
+  "name": "delegate_task",
+  "parameters": {
+    "properties": {
+      "action": {
+        "default": "spawn",
+        "description": "Live control of running children: 'list' = ids/goals/status/transcripts; 'steer' = queue course-correction text into one child without stopping it; 'stop' = end one child early (partial result still returns); 'continue' = give a FINISHED child a follow-up: it resumes its own conversation and returns like a spawn. Control actions return immediately; tasks are ignored unless spawning.",
+        "enum": [
+          "spawn",
+          "list",
+          "steer",
+          "stop",
+          "continue"
+        ],
+        "type": "string"
+      },
+      "allow_flagship_reason": {
+        "description": "Nonblank audited justification for an explicit flagship model override.",
+        "type": "string"
+      },
+      "background": {
+        "description": "Only read on a call carrying a sign_grant (any other call already runs in the background). Omitted: background when this session can receive a later result, else this turn. false = foreground: the batch holds your turn, and the chat, until every child ends.",
+        "type": "boolean"
+      },
+      "force_model": {
+        "description": "Reason to use a model id the provider's live model list does not know (otherwise refused with the valid list).",
+        "type": "string"
+      },
+      "inherit_context": {
+        "description": "Boomerang: when true, the subagent is a fork of THIS conversation (same as inherit_mode='fork'). Default false (the subagent starts blank + your goal/context).",
+        "type": "boolean"
+      },
+      "inherit_mode": {
+        "description": "Boomerang inheritance mode (implies inheritance). 'fork' (alias 'branch'): the subagent continues THIS conversation with its exact context and prompt cache. When a cache-identical fork is not possible no subagent runs and you get one line saying why; then call again without inheritance and write the whole brief in goal/context.",
+        "enum": [
+          "fork",
+          "branch"
+        ],
+        "type": "string"
+      },
+      "message": {
+        "description": "Required for action='steer': the course correction, delivered to the child as a user message after its current tool calls. Be directive and specific. For 'continue': the child's next instruction.",
+        "type": "string"
+      },
+      "model": {
+        "description": "Optional per-call model override. Flagship models require allow_flagship_reason.",
+        "type": "string"
+      },
+      "provider": {
+        "description": "Provider for per-call model override; requires model.",
+        "type": "string"
+      },
+      "role": {
+        "description": "leaf (default): does the work itself, cannot delegate. orchestrator: may fan out; use only for a lead that must decompose. Gathering/research/coding workers are leaves.",
+        "enum": [
+          "leaf",
+          "orchestrator"
+        ],
+        "type": "string"
+      },
+      "sign_grant": {
+        "description": "Scoped board-signing grant for every task without its own; see tasks[].sign_grant.",
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "skills": {
+        "description": "Skill names to promote in the subagent's skill index. Subagents get a compact names-only index by default; skills named here keep their full descriptions so the child loads them reliably. Pass the skills the task's domain needs (e.g. ['systematic-debugging']). The child can still browse/load ANY skill via skills_list/skill_view.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "subagent_id": {
+        "description": "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list').",
+        "type": "string"
+      },
+      "tasks": {
+        "description": "One entry per subagent; several run in parallel. The user sets the entry limit with delegation.max_concurrent_children. Required when spawning.",
+        "items": {
+          "properties": {
+            "context": {
+              "description": "Background THIS child needs: file paths, error messages, constraints. Each child sees only its own context — repeat shared background in every task that needs it.",
+              "type": "string"
+            },
+            "goal": {
+              "description": "What this subagent should accomplish. Be specific and self-contained.",
+              "type": "string"
+            },
+            "images": {
+              "description": "Images this child must SEE: local file paths or http(s) URLs — e.g. a screenshot the user sent, a design mock, a chart. Vision-capable children receive the pixels on their first turn; non-vision children get path hints for vision_analyze. Text files do NOT belong here — put paths in 'context' instead.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": "array"
+            },
+            "inherit_context": {
+              "description": "Per-task boomerang inheritance override. See top-level 'inherit_context'. Defaults to the top-level value.",
+              "type": "boolean"
+            },
+            "inherit_mode": {
+              "description": "Per-task inheritance mode override. See top-level 'inherit_mode'.",
+              "enum": [
+                "fork",
+                "branch"
+              ],
+              "type": "string"
+            },
+            "output_schema": {
+              "description": "JSON Schema this child's final answer must validate against (told to the child up front; parent validates with one bounded correction retry; result gains schema_valid, plus schema_errors on failure — the child's raw text is still returned as summary, never discarded). Keep it forgiving — require only fields you will read.",
+              "properties": {},
+              "required": [],
+              "type": "object"
+            },
+            "placement": {
+              "description": "Optional. 'pool' = run this child's terminal, file and execute_code commands on a fleet pool host (ci-box, ace-ai, ...) leased from the allocator, as the pool worker account with that host's own credentials; its model loop and the web/browser/kanban/memory tools stay here. Use it only for a child that needs nothing but a repo at a ref it can fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, macOS tools) and must not edit your checkout (its edits stay on that host unless it pushes). Honoured only when delegation.pool_placement is on; otherwise, or when no host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. 'studio' = this child needs this host (the live state above) and must never go to the pool. While the operator has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. The dispatch result's `placement` list says where each task runs.",
+              "enum": [
+                "pool",
+                "studio"
+              ],
+              "type": "string"
+            },
+            "role": {
+              "description": "Per-task role; overrides the top-level 'role'.",
+              "enum": [
+                "leaf",
+                "orchestrator"
+              ],
+              "type": "string"
+            },
+            "sign_grant": {
+              "description": "Optional scoped board-signing grant (needs kanban.sign_grants: on, inherit_context, and an operator session): {cards: [t_...], verbs: [verdict, approve, request_changes, release], expires_in_min: <=120 (default 45), by: 'reviewer'}. The child may sign comments as `by` on those cards only. In the background (the default where a later result can reach you) it ends with the batch: a completed child's stamps stay valid until expiry, any other outcome voids them. With background=false it ends with your turn.",
+              "properties": {},
+              "required": [],
+              "type": "object"
+            },
+            "skills": {
+              "description": "Per-task skill promotion override. See top-level 'skills'.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "studio_reason": {
+              "description": "Only with placement='studio': what this child needs that exists only on this host. Required (non-blank) when delegation.pool_placement is default; shown in the dispatch reply and the child's goal.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
+        "maxItems": 10,
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [],
+    "type": "object"
+  }
+}

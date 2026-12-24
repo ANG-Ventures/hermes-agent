@@ -1,0 +1,97 @@
+diff --git a/hermes_cli/cli_tui_runtime_mixin.py b/hermes_cli/cli_tui_runtime_mixin.py
+index 9cf39d7..16e4e8c 100644
+--- a/hermes_cli/cli_tui_runtime_mixin.py
++++ b/hermes_cli/cli_tui_runtime_mixin.py
+@@ -293,6 +293,7 @@ class CLITuiRuntimeMixin:
+             raise SystemExit(2) from None
+         self.show_banner()
+         self._show_security_advisories()
++        self._show_browser_backend_notice()
+ 
+         # First-run: an unconfigured install routes into provider onboarding instead of
+         # a chat that spins ~30s and fails with a provider-specific error. TTY only. A
+diff --git a/hermes_cli/config_migrations_browser.py b/hermes_cli/config_migrations_browser.py
+index 25a00de..846a276 100644
+--- a/hermes_cli/config_migrations_browser.py
++++ b/hermes_cli/config_migrations_browser.py
+@@ -9,6 +9,11 @@ import re
+ from typing import Any
+ 
+ 
++# Fork (parity 2026-12-22, ruling R1): the built-in browser_* tools stay, so browser.backend,
++# browser.extension_control and the AGENT_BROWSER_* settings are still read and must not move.
++# False restores upstream's step.
++FORK_KEEPS_BROWSER_TOOLS = True
++
+ # AGENT_BROWSER_* (read by agent-browser, which left Hermes) -> the browser.* key Hermes reads now.
+ _AGENT_BROWSER_ENV_KEYS = (
+     ("AGENT_BROWSER_EXECUTABLE_PATH", "executable_path"),
+@@ -103,6 +108,8 @@ def move_agent_browser_env(home, browser: dict) -> tuple[list[str], list[str]]:
+     value that already won over them (:func:`_config_decided`). Returns the ``NAME → browser.key`` moves and
+     the notes for a relative profile pinned to an absolute directory, which the user must read."""
+     moved, pinned = [], []
++    if FORK_KEEPS_BROWSER_TOOLS:
++        return moved, pinned
+     for name, value in _agent_browser_env(home).items():
+         key = dict(_AGENT_BROWSER_ENV_KEYS)[name]
+         if _config_decided(key, browser.get(key)):
+@@ -155,6 +162,8 @@ def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
+     # running it is recorded now, from its pre-v52 files, so its left-core row converts it later
+     # while a newer home that installs the camofox plugin itself keeps browser_exec. The
+     # browser-extension control lane dispatched to the removed tools, so its key goes too.
++    if FORK_KEEPS_BROWSER_TOOLS:
++        return
+     from pathlib import Path
+ 
+     from hermes_cli.config_migrations import _persist_migration, read_raw_config
+diff --git a/tests/hermes_cli/test_config_migration_52_browser.py b/tests/hermes_cli/test_config_migration_52_browser.py
+index 8641f0c..14fd8df 100644
+--- a/tests/hermes_cli/test_config_migration_52_browser.py
++++ b/tests/hermes_cli/test_config_migration_52_browser.py
+@@ -265,3 +265,25 @@ def test_extension_control_block_is_dropped(tmp_path, monkeypatch, stamp):
+     results = _migrate(home, quiet=True)
+     assert _raw(home)["browser"] == {"headed": True}
+     assert "removed browser.extension_control" in results["config_added"]
++
++
++@pytest.fixture(autouse=True)
++def _upstream_step(request, monkeypatch):
++    """The tests above pin upstream's step, which the fork has switched off (ruling R1)."""
++    if "fork" not in request.node.name:
++        monkeypatch.setattr("hermes_cli.config_migrations_browser.FORK_KEEPS_BROWSER_TOOLS", False)
++
++
++def test_fork_keeps_the_browser_keys_and_env_settings(tmp_path, monkeypatch):
++    from hermes_cli.config_migrations import run_migrations
++
++    config = tmp_path / "config.yaml"
++    before = ("_config_version: 51\nbrowser:\n  backend: \"off\"\n"
++              "  extension_control:\n    enabled: true\n")
++    config.write_text(before, encoding="utf-8")
++    (tmp_path / ".env").write_text("AGENT_BROWSER_ENGINE=lightpanda\n", encoding="utf-8")
++    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
++    results = {"env_added": [], "config_added": [], "warnings": []}
++    run_migrations(51, results, quiet=True)
++    assert config.read_text(encoding="utf-8") == before
++    assert results["config_added"] == []
+diff --git a/tools/process_registry_wait_policy.py b/tools/process_registry_wait_policy.py
+index ed5bd28..1762ed8 100644
+--- a/tools/process_registry_wait_policy.py
++++ b/tools/process_registry_wait_policy.py
+@@ -44,13 +44,13 @@ def _effective_config() -> dict:
+ 
+ 
+ def _enabled() -> bool:
+-    """``terminal.process_wait_auto_notify`` (default true); true when config is unreadable."""
++    """``terminal.process_wait_auto_notify`` (fork R6: default false, upstream true); false when config is unreadable."""
+     from hermes_cli.config import cfg_get
+     try:
+-        return cfg_get(_effective_config(), "terminal", "process_wait_auto_notify", default=True) is not False
++        return cfg_get(_effective_config(), "terminal", "process_wait_auto_notify", default=False) is True
+     except Exception:  # a broken config.yaml must not break process_manage
+         logger.debug("process_wait_auto_notify unreadable; using default", exc_info=True)
+-        return True
++        return False
+ 
+ 
+ def _forget(session_id: str) -> None:

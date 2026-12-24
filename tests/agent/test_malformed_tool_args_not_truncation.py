@@ -26,8 +26,8 @@ _BAD_ESCAPE_ARGS = r'{"command": "grep -E \"a\|b\" log.txt"}'
 @pytest.fixture()
 def agent():
     with (
-        patch("model_tools.get_tool_definitions", return_value=_make_tool_defs("terminal")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=_make_tool_defs("terminal")),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         a = AIAgent(
@@ -72,7 +72,7 @@ def _run(agent, streams):
     with (
         patch("run_agent.AIAgent._create_request_openai_client", return_value=mock_client),
         patch("run_agent.AIAgent._close_request_openai_client"),
-        patch("model_tools.handle_function_call", return_value='{"output": "ok"}') as hfc,
+        patch("tools.calls.handle_function_call", return_value='{"output": "ok"}') as hfc,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),

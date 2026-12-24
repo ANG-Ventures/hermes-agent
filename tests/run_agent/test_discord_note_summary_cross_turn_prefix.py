@@ -31,8 +31,9 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner, _build_gateway_agent_history
 from gateway.session import SessionSource
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
+from tests.fixtures.storage_seed import seed_messages
+from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
-    SessionDB,
     _attach_real_session_db,
     _make_agent,
     _mock_response,
@@ -80,7 +81,7 @@ async def _discord_turn(text: str, message_id: str):
 def _reload_replay(db_path, session_id):
     db = SessionDB(db_path=db_path)
     try:
-        rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+        rows = db.get_messages_as_conversation(session_id, repair_alternation=True)
     finally:
         db.close()
     history, _observed = _build_gateway_agent_history(rows, inject_timestamps=True)
@@ -138,8 +139,7 @@ def test_compaction_summary_row_replays_unstamped(tmp_path):
         {"role": "user", "content": LCM_SUMMARY, "timestamp": stamp},
         {"role": "assistant", "content": "ack", "timestamp": stamp + 1},
     ]
-    for row in compacted:
-        db.append_message(session_id, row["role"], row["content"], timestamp=row["timestamp"])
+    seed_messages(db, session_id, *compacted)
     agent._last_flushed_db_idx = len(compacted)
     api_text, persist_text, persist_ts = gateway_run._compose_inbound_user_turn("after compaction")
     sent_n = _run_turn(

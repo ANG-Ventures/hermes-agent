@@ -16,19 +16,18 @@ ROOT = Path(__file__).resolve().parents[2]
 # Every ``chat_type="channel"`` literal a platform adapter is allowed to carry,
 # keyed ``(path, qualified function)``. Each entry is a platform whose OWN
 # canonical type for the chat is ``channel`` (Teams ``conversation_type``,
-# Telegram ``ChatType.CHANNEL``, the HA event bus), produced by exactly ONE
+# Telegram ``ChatType.CHANNEL``), produced by exactly ONE
 # inbound producer — so no second spelling of the same chat can exist. The
 # per-platform tests below pin that. A new literal anywhere else (a slash,
 # wake, kanban, cron or restart producer re-labelling a chat) is the #659
 # Discord bug class and must route through the adapter resolver contract
 # (``canonicalize_session_source``) instead of being added here.
-ALLOWED_CHANNEL_LITERALS = {
+ALLOWED_CHANNEL_LITERALS: set[tuple[str, str]] = set(
     # parity 2026-10-01: upstream rewrote TeamsAdapter._on_message (``_CHAT_TYPES`` table) and
     # TelegramAdapter._build_message_event (conditional expression) — still single producers,
     # no bare ``chat_type="channel"`` literal left for the lint to allowlist.
-    ("plugins/platforms/telegram/adapter.py", "TelegramAdapter.get_chat_info"),
-    ("plugins/platforms/homeassistant/adapter.py", "HomeAssistantAdapter._handle_ha_event"),
-}
+    # parity 2026-12-22: upstream dropped the literal in TelegramAdapter.get_chat_info too.
+)
 
 
 def _channel_literal_sites(path: Path):
@@ -130,7 +129,6 @@ def test_platform_adapters_channel_literals_are_allowlisted():
 @pytest.mark.parametrize("platform, chat_id, user_id", [
     ("teams", "19:abc@thread.tacv2", "aad-1"),
     ("telegram", "-1003950368353", "-1003950368353"),
-    ("homeassistant", "ha_events", "homeassistant"),
 ])
 def test_second_spelling_for_same_chat_is_refused(tmp_path, platform, chat_id, user_id):
     """The #659 store guard is the runtime backstop for these platforms: a
@@ -145,23 +143,6 @@ def test_second_spelling_for_same_chat_is_refused(tmp_path, platform, chat_id, u
     with pytest.raises(SessionKeyConflict):
         store.get_or_create_session(replace(source, chat_type="group"))
     assert {e.session_key for e in store.snapshot_entries()} == {entry.session_key}
-
-
-@pytest.mark.asyncio
-async def test_homeassistant_single_producer_matches_chat_info():
-    from plugins.platforms.homeassistant.adapter import HomeAssistantAdapter
-
-    adapter = HomeAssistantAdapter(PlatformConfig(enabled=True, token="tok", extra={"watch_all": True, "cooldown_seconds": 0}))
-    adapter.handle_message = AsyncMock()
-    await adapter._handle_ha_event({"data": {
-        "entity_id": "light.kitchen",
-        "old_state": {"state": "off", "attributes": {}},
-        "new_state": {"state": "on", "attributes": {"friendly_name": "Kitchen"}},
-    }})
-    source = adapter.handle_message.call_args[0][0].source
-    info = await adapter.get_chat_info(source.chat_id)
-    assert (source.chat_id, source.chat_type) == ("ha_events", "channel")
-    assert info["type"] == source.chat_type
 
 
 @pytest.mark.asyncio

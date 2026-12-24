@@ -20,7 +20,7 @@ import pytest
 import run_agent  # noqa: F401  Bootstrap recovery before the per-test home-I/O guard.
 
 from gateway.session_context import set_session_vars
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_sign_grants as ksg
 from tools import delegate_tool_sign_grant as dsg
@@ -67,7 +67,7 @@ def _parent():
 
 
 def _patch(monkeypatch, body, *, detached=False):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     child = MagicMock()
     child.model = MODEL
@@ -100,7 +100,7 @@ def _patch(monkeypatch, body, *, detached=False):
              "command": None, "args": None}
     monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", lambda **kw: child)
     monkeypatch.setattr(dt, "_run_single_child", body)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     monkeypatch.setattr(dt, "_get_detached_background", lambda: detached)
     set_session_vars(platform="tui", chat_id="chat-1", session_key="parent-sess", session_id="parent-sess",
                      async_delivery=True)
@@ -188,7 +188,7 @@ def test_a_batch_that_raises_still_revokes_its_grant(board, monkeypatch):
 
 
 def test_cancelling_the_batch_revokes_its_grant_before_the_child_returns(board, monkeypatch):
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     started, release = threading.Event(), threading.Event()
 
@@ -209,7 +209,7 @@ def test_cancelling_the_batch_revokes_its_grant_before_the_child_returns(board, 
 
 
 def test_a_refused_admission_revokes_the_grant(board, monkeypatch):
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
 
     dt, _child = _patch(monkeypatch, _ok)
     monkeypatch.setattr(ad, "dispatch_async_delegation_batch",
@@ -281,7 +281,7 @@ def test_a_background_call_that_runs_synchronously_keeps_the_turn_bound_grant(bo
 
 def test_a_relaunched_generation_mints_no_grant(board, monkeypatch):
     """Recovery re-enters delegate_task with the persisted tasks; even a task that still names a grant mints none."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     child = SimpleNamespace(model=MODEL, session_id="child-sid-2", _subagent_id="sa-1", _context_inherited="summary")
     seen = {}
@@ -392,7 +392,7 @@ def _bind_acp(session_id="acp-sess"):
 def test_a_granted_call_with_background_omitted_in_an_acp_session_stays_in_the_foreground(board, monkeypatch):
     """t_34bddd1c round 1 (Prism 124a24ecf8c2): nothing in the ACP adapter drains completions, so a granted call with
     no `background` must run in this turn and return its results inline, with a turn-bound grant."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     dt, _child = _patch(monkeypatch, _ok)
     _bind_acp()
@@ -411,7 +411,7 @@ def test_a_granted_call_with_background_omitted_in_an_acp_session_stays_in_the_f
 @pytest.mark.parametrize("surface", ["gateway_chat", "tui", "cli"])
 def test_a_granted_call_with_background_omitted_on_a_draining_surface_goes_to_the_background(board, surface):
     """The surfaces that drain completions into a later turn keep the t_34bddd1c default: background."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     parent = _parent()
     parent.platform = {"gateway_chat": "discord", "tui": "tui", "cli": "cli"}[surface]
@@ -427,7 +427,7 @@ def test_a_granted_call_with_background_omitted_in_a_side_agent_stays_in_the_for
     """t_34bddd1c round 2 (Prism 8f6b9f4f6790): a CLI/TUI /bg side agent is one turn; a later completion is keyed to
     its bg_* session (CLI) or becomes a main-chat turn (TUI), never this agent's reply. Omitted `background` keeps the
     foreground there; an explicit value still wins."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     parent = _parent()
     parent.platform = surface
@@ -442,7 +442,7 @@ def test_a_gateway_background_task_agent_keeps_a_defaulted_granted_call_in_the_f
     """t_cf8d3646 S4: a gateway /background task agent has the chat's platform bound but is one turn replied to as its
     own message; a later completion would land as a new main-chat turn. Omitted `background` keeps the foreground; an
     explicit value still wins."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     parent = _parent()
     parent.platform = "discord"
@@ -475,7 +475,7 @@ def test_m3_a_granted_call_with_background_omitted_in_a_single_query_chat_runs_i
     """M3: a -Q/--oneshot chat (HERMES_SINGLE_QUERY_SESSION=1) on an agent whose platform is cli owns no later turn.
     Omitted `background` resolves to False, the batch runs inline with no forced-sync note, and the grant is the
     TURN's (live after the batch until the turn revokes it)."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     seen = {}
 
@@ -523,7 +523,7 @@ def test_m10_a_granted_foreground_batch_below_the_top_level_carries_no_turn_held
 def test_m11_a_read_error_keeps_a_defaulted_granted_call_in_the_foreground(board, monkeypatch):
     """M11: `_parent_receives_later_result` fails closed: a session-context read error answers False."""
     import gateway.session_context as sc
-    from tools.delegate_tool import _model_background_value, _parent_receives_later_result
+    from tools.delegate_task_tool import _model_background_value, _parent_receives_later_result
 
     parent = _parent()
     parent.platform = "discord"
@@ -542,7 +542,7 @@ def test_m11_a_read_error_keeps_a_defaulted_granted_call_in_the_foreground(board
                                            (False, False)])
 def test_m14_a_string_background_value_on_a_granted_call_is_honoured(board, raw, expected):
     """M14: a model may send background as a string; "true" is background even where the default is foreground."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
 
     _bind_acp()
     parent = _parent()
@@ -621,7 +621,7 @@ def test_a_background_task_agent_unpublished_late_result_points_at_the_transcrip
 def test_a_json_string_tasks_array_with_a_per_task_grant_is_a_granted_call(board):
     """Prism 4dc51902e3e1 / d1393867b2c9: the model dispatcher reads the grant before delegate_task decodes a JSON-string
     `tasks`. background=false on such a call must run it in the foreground (and the refusal note must offer it)."""
-    from tools.delegate_tool import _model_background_value
+    from tools.delegate_task_tool import _model_background_value
     from tools.delegate_tool_sign_grant import carries_sign_grant
 
     parent = _parent()
@@ -641,7 +641,7 @@ def test_a_granted_call_with_background_omitted_in_a_surface_stateless_for_deleg
     """t_02b39be4 item 3: one later-result predicate. A gateway-style binding (platform set) that also declares itself
     stateless for delegation has no consumer for a detached result, so an omitted `background` keeps the foreground."""
     import gateway.session_context as sc
-    from tools.delegate_tool import _model_background_value, _parent_receives_later_result
+    from tools.delegate_task_tool import _model_background_value, _parent_receives_later_result
 
     parent = _parent()
     parent.platform = "discord"

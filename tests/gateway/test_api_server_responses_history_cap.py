@@ -79,7 +79,7 @@ def test_cap_keeps_the_path_of_a_spilled_output():
     """A spilled result's row holds the full output; only its sidecar names the file (t_f8274214)."""
     from agent.turn_context import substitute_api_content
     from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
-    from tools.tool_result_storage import _build_persisted_message, extract_persisted_path
+    from tools.results import _build_persisted_message, extract_persisted_path
 
     for preview in ("p" * 100, "p" * 5_000):  # the reference fits the cap / is itself over it
         sent = _build_persisted_message(preview, True, len(BIG), "/cache/spillover/c.txt")
@@ -94,7 +94,7 @@ def test_no_cap_leaves_a_wrong_spill_path():
     """The cut must not fall inside the path line, which a wrapped external result has further in (t_f8274214)."""
     from agent.tool_dispatch_helpers import make_tool_result_message
     from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
-    from tools.tool_result_storage import _build_persisted_message
+    from tools.results import _build_persisted_message
 
     line = "Full output saved to: /home/u/.hermes/cache/spillover/call_abc_0123456789ab.txt"
     block = _build_persisted_message("p" * 5_000, True, len(BIG), line.split(": ")[1])

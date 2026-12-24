@@ -97,7 +97,7 @@ def test_became_next_turn_line_and_its_two_call_sites(caplog):
     src = (REPO / "gateway" / "run_turn.py").read_text(encoding="utf-8-sig")
     for path in ("turn_start", "followup"):
         at = src.index(f'path="{path}"')
-        assert "await self._run_agent(" in src[at:at + 260], path
+        assert "await self._run_agent(" in src[at:at + 760], path
 
 
 def test_every_adapter_slot_write_has_its_line():

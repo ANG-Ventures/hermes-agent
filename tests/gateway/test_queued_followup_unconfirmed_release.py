@@ -48,7 +48,9 @@ def _setup(*, deliver, consumer):
                              thread_id="1564352776253997189", chat_type="thread", parent_chat_id=None)
     from gateway.turn_context import TurnContext
     turn_ctx = TurnContext(
-        source=source, session_id="sid", session_key=SK, run_generation=1, _interrupt_depth=0,
+        source=source, session_id="sid", session_key=SK,
+        run_generation=runner._begin_turn_run_generation(SK),  # this turn still owns the queue
+        _interrupt_depth=0,
         history=[], _status_thread_metadata=None, context_prompt=None, result_holder=[None],
         mute_notification_reply=False, stream_consumer_holder=[consumer],
         persist_user_display_kind=None, reply_expected=None, event_message_id="1",

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import hermes_logging
 
-RUN_PY = Path(__file__).resolve().parents[2] / "gateway" / "run.py"
+RUN_PY = Path(__file__).resolve().parents[2] / "gateway" / "run_bootstrap.py"
 
 
 def test_source_contract_stderr_handler_is_queued():

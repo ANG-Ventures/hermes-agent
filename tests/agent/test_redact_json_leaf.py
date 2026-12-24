@@ -202,6 +202,12 @@ def test_guard_does_not_taint_names_across_scopes():
     assert _violations(ast.parse(nested)) == [5]
 
 
+# Upstream sites read one by one: how many each file may hold. Trajectory retries a ONE-field document so the
+# header rules see the key ("x-api-key"), which the per-leaf helper misses; the JSON guard keeps it parseable.
+# The MCP trust gate's text is shown to a human and never parsed.
+_REVIEWED_SITES = {"agent/trajectory.py": 1, "tools/mcp/policy.py": 1}
+
+
 def test_no_serialize_then_redact_text_call_sites():
     # os.walk, not Path.rglob: parallel tests create and delete scratch dirs in the repo root
     # (e.g. hermes_agent-*), and rglob raises FileNotFoundError when one vanishes mid-walk
@@ -221,7 +227,8 @@ def test_no_serialize_then_redact_text_call_sites():
                 lines = _source_violations(path.read_text(encoding="utf-8"))
             except (SyntaxError, UnicodeDecodeError, OSError):
                 continue
-            offenders += [f"{path.relative_to(REPO)}:{ln}" for ln in lines]
+            rel = path.relative_to(REPO).as_posix()
+            offenders += [f"{rel}:{ln}" for ln in lines[_REVIEWED_SITES.get(rel, 0):]]
     assert not offenders, (
         "redact serialized JSON per leaf with agent.redact.redact_sensitive_json, "
         f"not redact_sensitive_text(json.dumps(...)): {offenders}"

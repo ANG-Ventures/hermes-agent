@@ -7,6 +7,10 @@ SIGTERM handler slept a 1.5 s interrupt grace before anything wrote the turn, so
 first and turn ``20261211_023007_1ae447:...:080446ec`` kept two ``turn_api_calls`` with no
 ``turns`` row (blackbox-orphan-guard 12-10/12-11, t_6d360c1b).
 
+Since the v0.23.0 merge the turn runs on the shared gateway, which outlives the kill and writes the
+row itself, after the caller is gone. It is not told which signal ended its client, so the row has no
+``signal_15`` marker; a kanban worker's in-process turn keeps it (tests/cli/test_kanban_signal_blackbox_turn.py).
+
 A real ``hermes chat --oneshot -Q`` child talks to a loopback provider that answers 502 twice and
 then holds the retry open; the parent stops it with the terminal tool's own kill function.
 """
@@ -59,7 +63,7 @@ class _Provider(BaseHTTPRequestHandler):
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGHUP"), reason="POSIX signals")
 def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path):
     from plugins.blackbox import orphans
-    from tools.environments.local import _kill_process_group_posix
+    from terminal_backends.local import _kill_process_group_posix
 
     handler = type("_P", (_Provider,), {"hits": [], "release": threading.Event()})
     srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -94,9 +98,14 @@ def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path
             proc.wait()
         srv.shutdown()
     db = home / "blackbox" / "turns.db"
-    with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
-        calls = conn.execute("SELECT turn_id, http_status FROM turn_api_calls ORDER BY seq").fetchall()
-        turns = conn.execute("SELECT turn_id, interrupted, terminal_error FROM turns").fetchall()
+    deadline = time.monotonic() + 30
+    while True:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+            calls = conn.execute("SELECT turn_id, http_status FROM turn_api_calls ORDER BY seq").fetchall()
+            turns = conn.execute("SELECT turn_id, interrupted FROM turns").fetchall()
+        if turns or time.monotonic() > deadline:
+            break
+        time.sleep(0.1)
     assert [status for _tid, status in calls] == [502, 502], calls
-    assert turns == [(calls[0][0], 1, "signal_15")], (turns, proc.stderr.read()[-2000:])
+    assert turns == [(calls[0][0], 1)], (turns, proc.stderr.read()[-2000:])
     assert orphans.scan([str(db)], since=0, settle_before=1e12) == {str(db): []}

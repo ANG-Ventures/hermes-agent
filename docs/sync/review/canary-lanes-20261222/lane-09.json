@@ -64,7 +64,7 @@
     "feature": "Unpublished work is pushed to kanban-survivor/<card> before its workspace is deleted",
     "nodeids": [
       {
-        "id": "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_before_deleting_it",
+        "id": "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_and_keeps_the_tree",
         "existing": false
       },
       {
@@ -90,11 +90,11 @@
     ],
     "consumers": [
       {
-        "consumer": "hermes_cli/kanban_survivor.py::remove_checked",
+        "consumer": "hermes_cli/kanban_survivor.py::remove_workspace_dir",
         "removed": "push_unpushed_survivor(conn, task_id, workspace)",
         "red": true,
         "red_by": [
-          "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_before_deleting_it",
+          "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_and_keeps_the_tree",
           "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_pushes_not_pushed_survivor_and_comments_ref",
           "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_failure_is_commented_and_never_blocks",
           "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_push_keeps_remote_url_out_of_argv",

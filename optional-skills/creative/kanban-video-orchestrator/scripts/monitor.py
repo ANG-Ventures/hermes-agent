@@ -37,7 +37,7 @@ class KanbanError(RuntimeError):
 def _kanban(*argv: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["hermes", "kanban", *argv],
-        capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False,
     )
 
 

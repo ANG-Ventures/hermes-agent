@@ -1,0 +1,46 @@
+{
+ "lane": "21",
+ "card": "t_a4ac2ba2",
+ "resolved": [
+  "agent/trace_upload.py",
+  "hermes_cli/config_backups.py",
+  "hermes_cli/session_schema_history.py",
+  "hermes_state_common.py",
+  "hermes_state_coverage.py",
+  "hermes_state_guard.py",
+  "hermes_state_portability.py",
+  "tests/agent/test_api_content_sidecar.py",
+  "tests/agent/test_message_sequence_repair.py",
+  "tests/hermes_cli/test_backup.py",
+  "tools/session_search_tool.py",
+  "hermes_cli/backup_sqlite.py",
+  "hermes_state.py",
+  "hermes_state_repair.py",
+  "tests/agent/test_session_activity_persist.py",
+  "tests/hermes_cli/test_config_backups.py",
+  "hermes_state_compression.py",
+  "hermes_state_gateway.py",
+  "hermes_state_usage.py",
+  "hermes_cli/backup.py",
+  "gateway/session_persistence.py",
+  "hermes_state_sessions.py",
+  "agent/session_persistence.py",
+  "hermes_state_messages.py"
+ ],
+ "deleted": [
+  "tests/hermes_state/test_hermes_state.py"
+ ],
+ "extra_edits": [
+  "hermes_cli/backup_cron_prompts.py",
+  "hermes_state_api_content.py",
+  "hermes_state_detached_results.py"
+ ],
+ "followups": [
+  "agent/runtime_session_store.py and agent/runtime_session_compression.py (no lane, new upstream modules) need the fork's keyword arguments on the worker store facade: `append_messages_batch(..., row_ids_out=None, recompute_last_active=False)`, `update_system_prompt(..., static_prefix_len=None)`, `publish_compression_child(..., static_prefix_len=None)`. The agent flush passes the first two on every write, so a worker process that uses this facade raises TypeError on its first flush. `row_ids_out` can be filled from the annotations the append already returns.",
+  "agent/runtime_session_lifecycle.py (no lane) needs `display_metadata_patch=None` on `set_message_api_content` and `set_user_message_content`, `clear_api_content=False` on the latter, plus the fork methods the flush calls and the facade does not define: `update_message_finish_reason`, `resolve_active_row_id`, `active_user_row_by_message_uid`. The worker-side handlers for `session.message_api_content` and `session.user_content` need the same fields.",
+  "hermes_state_mutation_transcript.py (no lane) `rewind_in_transaction` needs a `require_user_role=True` keyword that skips the 'must be a user message' check when False. `rewind_to_message(require_user_role=False)` (half-turn undo) passes it and raises TypeError until then. The default path does not pass it and works now. The orphaned-tool-row guard runs in `rewind_to_message` only; callers that use `rewind_in_transaction` directly do not get it.",
+  "tests/cron/test_store_pair.py (no lane) lines 989-1001 patch and call `backup._load_cron_jobs_doc` and `backup.restore_cron_prompt_fields_if_degraded`. Both moved: use `hermes_cli.backup_cron_prompts` (same names).",
+  "tests/test_hermes_state_core.py (no lane) `TestListCronJobRuns._seed_run` (line 2754) needs upstream's id shape `cron_{job_id}_20261011_{idx:06d}`, and the two asserts on `cron_alpha_00000000` need `cron_alpha_20261011_000000`. The run lookup now matches only the scheduler's date_time shape; the probe confirmed the old id is not listed.",
+  "tests/test_hermes_state_search.py (no lane) line 1788 `test_optimize_settle_refuses_pending_backfill` should be deleted. Upstream moved it to tests/hermes_state/test_fts_layout_drift.py and changed it, because a fresh store is now stamped at creation."
+ ]
+}

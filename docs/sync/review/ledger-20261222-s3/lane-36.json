@@ -1,0 +1,44 @@
+{
+  "lane": "36",
+  "card": "t_facccf29",
+  "resolved": [
+    "agent/model_metadata.py",
+    "agent/anthropic_adapter.py",
+    "agent/usage_pricing.py",
+    "agent/reasoning_effort.py",
+    "hermes_cli/model_switch_providers.py",
+    "hermes_cli/model_switch.py",
+    "tests/agent/test_model_metadata_local_ctx.py",
+    "tests/agent/test_usage_pricing.py",
+    "agent/models_dev.py",
+    "agent/reasoning_timeouts.py",
+    "tests/agent/test_invalid_context_length_warning.py",
+    "tests/agent/test_model_metadata.py",
+    "tests/agent/test_models_dev.py",
+    "tests/agent/test_openai_ultrafast.py",
+    "tests/agent/test_reasoning_disable_recovery.py",
+    "tests/hermes_cli/test_model_alias_credentials.py",
+    "tests/hermes_cli/test_model_validation.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "tests/agent/test_parity_s3_model_meta_seams.py",
+    "tests/agent/test_codex_context_policy.py",
+    "tests/agent/test_gpt61_sol_900k.py",
+    "tests/agent/test_gpt62_support.py",
+    "tests/agent/test_token_memo_exact_key.py",
+    "tests/agent/test_codex_catalog_extended_context.py",
+    "tests/agent/test_model_identity_installed.py",
+    "tests/agent/test_model_registry_codex_lane_window.py",
+    "tests/agent/test_model_registry_meta_view.py"
+  ],
+  "followups": [
+    "hermes_cli/codex_models.py (lane 29), `_add_context_variants(model_ids, windows=None)`: as its first statement, `if codex_context_policy() == CODEX_CONTEXT_POLICY_LARGE: return list(model_ids)`, both names imported from agent.model_metadata in the function's own import; the rest stays upstream's. Tests: test_codex_context_policy::test_large_policy_picker_hides_legacy_900k_entries.",
+    "agent/auxiliary_client.py (lane 18), `_is_codex_gpt54_or_gpt55`: replace upstream's `bare.endswith(CODEX_CONTEXT_VARIANT_SUFFIX)` test with the fork's `from agent.model_metadata import codex_uses_large_window` / `if codex_uses_large_window(bare): return False`, and keep `gpt-6.2-sol` in the family tuple. Test: test_codex_context_policy::test_large_policy_no_272k_autoraise_or_banner_for_bare_eligible.",
+    "agent/chat_completion_helpers.py (lane 14): in `_image_part_chars` return `int(image_cost * COMPOSITION_CHARS_PER_TOKEN) + ...` (import from agent.model_metadata) instead of `image_cost * 4`; in `estimate_request_context_tokens` replace `// 4` by `_ceil_chars_to_tokens(...)` in the list, non-dict, `messages` and `input` returns (the last `values()` return stays `// 4` as in the fork). Test: tests/agent/test_context_estimator_multimodal.py.",
+    "tests/hermes_cli/test_gpt6_tiers_registration.py (lane 20), test_gpt6_tiers_share_the_codex_900k_contract_with_56: the fork's gpt-6 tiers are exact ids (no dated snapshot) with an 872,000 cap; take the fork's side of those two assertions.",
+    "hermes_cli/cli_init_mixin.py (lane 10), `_init_model_and_provider`: keep the fork's `resolve_startup_model_arg(...)` call (3307790714c3 lines 246-247). Test: test_startup_model_arg_alias::test_cli_init_wires_resolver_into_requested_provider.",
+    "cron/jobs.py (lane 19, 3307790714c3 line 3982) and hermes_cli/kanban_db.py (lane 21, line 3716): keep the fork's `resolve_model_pair_for_storage(model, provider)` call at write time. Test: tests/hermes_cli/test_model_alias_entry_points.py.",
+    "agent/subagents/config.py, `_resolve_delegation_credentials` (moved from tools/delegate_tool_config.py lines 550-552): keep the fork's `resolve_model_pair_for_storage` call at the new home; then in tests/hermes_cli/test_model_alias_entry_points.py lines 293, 320, 328 (no lane owns it) import that module instead of `tools.delegate_tool`."
+  ]
+}

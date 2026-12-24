@@ -153,7 +153,9 @@ def sender_words(event: Any) -> Any:
         return None
     if rec.get("forwarded") or getattr(event, "_forwarded", False):
         return ""
-    typed = rec.get("text") if rec else None if any(event.media_text_inlined or ()) else event.text
+    typed = event._sender_caption
+    if typed is None:
+        typed = rec.get("text") if rec else None if any(event.media_text_inlined or ()) else event.text
     return "\n".join([*own, typed or ""]).strip()
 
 

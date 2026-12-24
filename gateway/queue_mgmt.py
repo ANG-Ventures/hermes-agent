@@ -505,6 +505,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
             ev.text = op.text  # D19: text only; attachments stay
+            ev._sender_caption = op.text   # session_model consent reads the edit, not the record's sent text
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):
@@ -727,7 +728,8 @@ def stop_reply_suffix(runner: Any, key: str, adapter: Any) -> str:
 
 
 # Session boundaries (spec D21): automatic resets carry held items; user resets drop and report them.
-AUTO_RESET_REASONS = frozenset({"auto_reset", "compression_exhausted_reset"})
+# ``handoff_moved``: the session left this topic for another one; what waits here is kept, not dropped.
+AUTO_RESET_REASONS = frozenset({"auto_reset", "compression_exhausted_reset", "handoff_moved"})
 USER_RESET_REASONS = frozenset({"session_reset", "resume"})
 
 

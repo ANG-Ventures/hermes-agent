@@ -3,7 +3,7 @@ before the Codex lane serves it.
 
 Behaviour contracts, not snapshots:
 - context resolves to the documented 1.05M window on the direct API and to
-  the advertised 272K on the Codex OAuth offline fallback;
+  the measured 500K on the Codex OAuth offline fallback (upstream #155735, slice 3 lane 36);
 - the ``-900k`` opt-in is granted since 2026-09-30 (measured 922,000 ceiling);
 - pricing resolves to 6.1's own rates (cache read $0.10) while gpt-6-sol keeps
   its own ($0.20), on both the ``openai`` and ``openai-codex`` routes;
@@ -29,7 +29,7 @@ def test_gpt61_sol_context_resolves_to_1m_class_window():
     assert ctx >= 1_000_000
 
 
-def test_gpt61_sol_codex_offline_fallback_is_advertised_272k():
+def test_gpt61_sol_codex_offline_fallback_is_500k():
     fake_response = MagicMock()
     fake_response.status_code = 401
     fake_response.json.return_value = {}
@@ -44,7 +44,7 @@ def test_gpt61_sol_codex_offline_fallback_is_advertised_272k():
             api_key="expired-token",
             provider="openai-codex",
         )
-    assert ctx == 272_000
+    assert ctx == 500_000
 
 
 def test_gpt61_sol_900k_eligible_once_measured():

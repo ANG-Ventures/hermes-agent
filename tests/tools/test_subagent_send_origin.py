@@ -1,7 +1,7 @@
 """Regression tests for the subagent send_message origin leak (PRD v2).
 
 A delegate_task child runs in a bare ThreadPoolExecutor worker with empty
-contextvars, so a subagent calling send_message/react with a BARE target had no
+contextvars, so a subagent calling send_message with a BARE target had no
 session origin and silently fell back to the global home channel (the v2 leak,
 recurring after PR #71 fixed the main-turn case).
 
@@ -29,7 +29,7 @@ from gateway.session_context import (  # noqa: E402
     set_session_vars,
     clear_session_vars,
 )
-from tools.send_message_tool import (  # noqa: E402
+from gateway.outbound.send import (  # noqa: E402
     _resolve_send_target,
     _has_messaging_origin,
     _interactive_origin,
@@ -79,9 +79,9 @@ def test_bare_subagent_send_routes_to_parent_origin(_clean_env):
     try:
         cfg = _config_with_home()
         with patch("gateway.config.load_gateway_config", return_value=cfg), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
-             patch("tools.send_message_tool._send_to_platform",
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("tools.context.run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = json.loads(send_message_tool(
@@ -107,35 +107,6 @@ def test_resolver_returns_origin_for_send_origin(_clean_env):
 
 
 # --------------------------------------------------------------------------- #
-# AC1b — react path
-# --------------------------------------------------------------------------- #
-def test_bare_subagent_react_routes_to_parent_origin(_clean_env):
-    captured = {}
-
-    class _Adapter:
-        async def add_reaction(self, chat_id=None, emoji=None, message_id=None):
-            captured["chat_id"] = chat_id
-            return {"success": True}
-
-    runner = SimpleNamespace(adapters=None)
-    from gateway.config import Platform
-    runner.adapters = {Platform.DISCORD: _Adapter()}
-    tokens = set_send_origin("discord", PARENT_CHAN)
-    try:
-        cfg = _config_with_home()
-        with patch("gateway.config.load_gateway_config", return_value=cfg), \
-             patch("gateway.run._gateway_runner_ref", return_value=runner), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately):
-            result = json.loads(send_message_tool(
-                {"action": "react", "target": "discord", "emoji": "✅"}))
-    finally:
-        clear_send_origin(tokens)
-    assert result["success"] is True
-    assert captured["chat_id"] == PARENT_CHAN
-    assert captured["chat_id"] != HOME
-
-
-# --------------------------------------------------------------------------- #
 # AC1c — a live gateway main turn wins over a (stale) send-origin
 # --------------------------------------------------------------------------- #
 def test_session_platform_wins_over_send_origin(_clean_env):
@@ -157,9 +128,9 @@ def test_session_platform_wins_over_send_origin(_clean_env):
 def test_no_send_origin_falls_to_home(_clean_env):
     cfg = _config_with_home()
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.interrupt.is_interrupted", return_value=False), \
-         patch("model_tools._run_async", side_effect=_run_async_immediately), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("tools.context.is_interrupted", return_value=False), \
+         patch("tools.context.run_async", side_effect=_run_async_immediately), \
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send_mock, \
          patch("gateway.mirror.mirror_to_session", return_value=True):
         result = _ = json.loads(send_message_tool(
@@ -228,7 +199,7 @@ def test_resolver_warns_on_unexpected_home_fallback(_clean_env, caplog):
     # but clear platform so _has_messaging_origin is False
     try:
         # session_key set via set_session_vars also set platform=""; ensure no platform
-        with caplog.at_level(logging.WARNING, logger="tools.send_message_tool"):
+        with caplog.at_level(logging.WARNING, logger="gateway.outbound.send"):
             state, _c, _t = _resolve_send_target("discord")
         assert state == _SEND_TARGET_NOT_IN_TURN
         assert any("home-fallback despite session_key" in r.message for r in caplog.records)
@@ -241,7 +212,7 @@ def test_no_warning_on_cron(_clean_env, caplog):
     os.environ["HERMES_CRON_SESSION"] = "1"
     st = set_session_vars(session_key="agent:main:cron:job")
     try:
-        with caplog.at_level(logging.WARNING, logger="tools.send_message_tool"):
+        with caplog.at_level(logging.WARNING, logger="gateway.outbound.send"):
             state, _c, _t = _resolve_send_target("discord")
         assert state == _SEND_TARGET_NOT_IN_TURN
         assert not any("home-fallback despite session_key" in r.message for r in caplog.records)
@@ -253,7 +224,7 @@ def test_no_warning_on_cron(_clean_env, caplog):
 def test_warning_never_alters_state(_clean_env):
     st = set_session_vars(session_key="agent:main:discord:group:CHAN:user")
     try:
-        with patch("tools.send_message_tool.logger") as mock_logger:
+        with patch("gateway.outbound.send.logger") as mock_logger:
             mock_logger.warning.side_effect = RuntimeError("boom")
             # Must not raise despite the logger blowing up.
             state, _c, _t = _resolve_send_target("discord")
@@ -266,7 +237,7 @@ def test_warning_never_alters_state(_clean_env):
 # AC5b (security) — the send-origin vars are NOT read by approval gating.
 # --------------------------------------------------------------------------- #
 def test_send_origin_does_not_flip_approval_context(_clean_env):
-    from tools.approval import _is_gateway_approval_context, _get_session_platform
+    from approval.gate import _is_gateway_approval_context, _get_session_platform
     tokens = set_send_origin("discord", PARENT_CHAN)
     try:
         # A bound send-origin must NOT make the child look like a gateway turn.
@@ -284,7 +255,7 @@ def test_send_origin_does_not_flip_approval_context(_clean_env):
 # `finally` clears it afterward. Also covers the grandchild-chaining capture.
 # --------------------------------------------------------------------------- #
 def test_bind_helper_routes_then_clears(_clean_env):
-    from tools.delegate_tool import _bind_child_send_origin, _clear_child_send_origin
+    from agent.subagents.spawn import _bind_child_send_origin, _clear_child_send_origin
 
     child = SimpleNamespace(
         _blackbox_parent_platform="discord",
@@ -315,7 +286,7 @@ def test_bind_helper_skips_subagent_pseudo_platform(_clean_env):
     """A child whose captured parent platform is the literal 'subagent'
     pseudo-identity (un-chained grandchild) must NOT bind — its bare send
     falls to home, never to a bogus 'subagent' origin."""
-    from tools.delegate_tool import _bind_child_send_origin
+    from agent.subagents.spawn import _bind_child_send_origin
     child = SimpleNamespace(
         _blackbox_parent_platform="subagent",
         _blackbox_parent_chat_id="",
@@ -327,7 +298,7 @@ def test_bind_helper_skips_subagent_pseudo_platform(_clean_env):
 
 
 def test_bind_helper_none_when_no_parent_origin(_clean_env):
-    from tools.delegate_tool import _bind_child_send_origin
+    from agent.subagents.spawn import _bind_child_send_origin
     child = SimpleNamespace(_blackbox_parent_platform="", _blackbox_parent_chat_id="")
     assert _bind_child_send_origin(child) is None
 
@@ -337,7 +308,7 @@ def test_platform_only_send_origin_falls_to_home_not_error(_clean_env):
     closed to home (NOT_IN_TURN), not surface a hard IN_TURN_UNRESOLVABLE error.
     _has_messaging_origin must require BOTH platform and chat to match
     _interactive_origin's contract."""
-    from tools.send_message_tool import _SEND_TARGET_NOT_IN_TURN
+    from gateway.outbound.send import _SEND_TARGET_NOT_IN_TURN
     tokens = set_send_origin("discord", "")  # platform set, chat empty
     try:
         assert _has_messaging_origin() is False, \

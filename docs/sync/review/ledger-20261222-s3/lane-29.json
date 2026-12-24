@@ -1,0 +1,120 @@
+{
+ "lane": "29",
+ "card": "t_46662315",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "hermes_cli/auth.py",
+  "hermes_cli/auth_oauth_grants.py",
+  "hermes_cli/codex_models.py",
+  "hermes_cli/auth_codex.py",
+  "hermes_cli/auth_xai.py",
+  "tests/hermes_cli/test_auth_codex_provider.py",
+  "agent/credential_auth_recovery.py",
+  "agent/credential_pool_plugin.py",
+  "tests/agent/test_credential_pool_interrupt.py",
+  "tests/agent/test_credential_pool_oauth_writethrough.py",
+  "tests/hermes_cli/test_external_process_auth_status.py"
+ ],
+ "deleted": [
+  "agent/credential_pool.py"
+ ],
+ "extra_edits": [
+  "agent/credential_pool_selection.py",
+  "agent/credential_pool/__init__.py",
+  "agent/credential_pool/entries.py",
+  "agent/credential_pool/pool.py",
+  "agent/credential_pool/seeding.py",
+  "tests/_fixtures/pooled_state_reset.py",
+  "tests/agent/test_relay_lane_quota_state.py",
+  "tests/agent/test_credential_pool_adopt_rotated_entry.py",
+  "tests/agent/test_credential_pool_codex_manual_refresh_race.py",
+  "tests/agent/test_credential_pool_codex_rotation_targets.py",
+  "tests/agent/test_credential_pool_disk_order.py",
+  "tests/agent/test_credential_pool_logins.py",
+  "tests/agent/test_credential_pool_nous_transient_401.py",
+  "tests/agent/test_credential_pool_oauth_401_recovery.py",
+  "tests/agent/test_credential_pool_singleton_freshness.py",
+  "tests/agent/test_credential_pool_terminal_refresh_visibility.py",
+  "tests/hermes_cli/test_auth_codex_quota_probe.py",
+  "tests/hermes_cli/test_auth_codex_self_heal.py",
+  "tests/hermes_cli/test_auth_oauth_pkce_plugin.py",
+  "tests/hermes_cli/test_codex_leftover_vendor_base_url.py"
+ ],
+ "followups": [
+  {
+   "file": "agent/agent_runtime_helpers.py",
+   "lane": "33",
+   "change": "keep the fork's _swap_installed(agent, entry). agent/credential_auth_recovery.py imports it; without it every 401/403 recovery raises ImportError."
+  },
+  {
+   "file": "agent/agent_runtime_helpers.py",
+   "lane": "33",
+   "change": "in _recover_rate_limit keep the fork's relay rule (t_d780729d): when relay_lane_quota_is_relays(pool.provider, current_entry.last_error_code, current_entry.failure_reason) is true, set current_last_status to None before the pre-exhausted branch. Import it from agent.credential_pool. Red until then: tests/agent/test_relay_lane_quota_state.py::test_pre_exhausted_relay_row_does_not_skip_same_route_retry."
+  },
+  {
+   "file": "run_agent.py",
+   "lane": "33",
+   "change": "keep class SwapOutcome; _swap_installed and tests/agent/test_credential_pool_interrupt.py use it."
+  },
+  {
+   "file": "agent/model_metadata.py",
+   "lane": "36",
+   "change": "keep codex_uses_large_window, codex_context_policy, _codex_context_policy_from_config and the CODEX_CONTEXT_POLICY_* names. hermes_cli/codex_models.py and agent/codex_tier_notice.py use them, and hermes_cli.runtime_provider and gateway.run do not import without them. Also keep _extract_chatgpt_account_id and the kimi membership context lengths."
+  },
+  {
+   "file": "agent/anthropic_adapter.py",
+   "lane": "36",
+   "change": "keep _kimi_oauth_token_provider_for and the swap of a stored kimi-oauth JWT for the bearer hook; tests/hermes_cli/test_auth_kimi_oauth_provider.py is red until then."
+  },
+  {
+   "file": "agent/usage_pricing.py",
+   "lane": "36",
+   "change": "keep _infer_vendor_from_model and the kimi membership prices (same test file)."
+  },
+  {
+   "file": "agent/auxiliary_client.py",
+   "lane": "18",
+   "change": "keep the kimi-oauth branch of the auxiliary resolver (same test file)."
+  },
+  {
+   "file": "agent/codex_headers.py",
+   "lane": "18",
+   "change": "read the account id through hermes_cli.auth.get_codex_account_id; tests/hermes_cli/test_codex_account_id.py::test_codex_account_id_parser_is_single_sourced allows one parser."
+  },
+  {
+   "file": "agent/codex_owner.py",
+   "lane": "50",
+   "change": "apply docs/sync/review/ledger-20261222-s3/lane-29-codex_owner.patch: when the quota probe does not restore a cooling row, resolve_runtime reports the probe's verdict (sign in again after a 401) or the quota wall with retry_after, instead of a bare 'in cooldown'. With the patch test_auth_codex_quota_probe.py, test_auth_codex_self_heal.py and four test_codex_owner_*.py files passed (127). Without it ten cases of test_auth_codex_quota_probe.py are red."
+  },
+  {
+   "file": "hermes_cli/config.py",
+   "lane": "03",
+   "change": "get_env_value_prefer_dotenv must keep the fork's revoked-dotenv rule (t_8dccb8ef, C3 #1217): a value whose .env line was removed is not served from the scope. The pool now reads every env credential through this function; it no longer has its own copy of the rule. Lane 03's wip branch already has it. Guard: tests/hermes_cli/test_dotenv_key_revocation.py."
+  },
+  {
+   "file": "tests/conftest.py",
+   "lane": "02",
+   "change": "keep the fork's autouse fixture _pin_codex_context_policy_advertised and its marker real_codex_context_policy. Without it four cases of tests/hermes_cli/test_codex_models.py are red, because the default policy hides the -900k rows."
+  },
+  {
+   "file": "gateway/run_config_loaders.py",
+   "lane": "32",
+   "change": "keep provider_routing_agent_kwargs; without it gateway.run does not import."
+  },
+  {
+   "file": "agent/message_sanitization.py",
+   "lane": "31",
+   "change": "keep _splice_surrogates, _SurrogateSplicer and their helpers; agent/relay_llm.py imports _splice_surrogates."
+  },
+  {
+   "file": "hermes_cli/models_catalog_static.py",
+   "lane": "20",
+   "change": "CANONICAL_PROVIDERS must be a provider_seam container again: provider_catalog() raises AttributeError in the staged tree. Two or three cases of tests/hermes_cli/test_auth_oauth_pkce_plugin.py need it."
+  },
+  {
+   "file": "test files that pop, clear or setitem a provider registry",
+   "lane": "assembler",
+   "change": "registry row 30 makes the registries additive, so .pop/.clear and monkeypatch.setitem fail at teardown with 'additive container'. Use tests/provider_generation.keep_generation(monkeypatch), or provider_seam.snapshot() and _restore(). These files match a search; I did not run or edit them: tests/agent/subagents/test_delegation_provider_selection.py, tests/agent/test_gpt62_astra_call_sites.py, tests/agent/test_init_fallback_on_client_error.py, tests/gateway/test_session_oauth_override.py, tests/hermes_cli/test_external_process_override_fallback.py, tests/hermes_cli/test_external_process_picker_auth.py, tests/hermes_cli/test_inventory.py, tests/hermes_cli/test_models_relay_base_url.py, tests/hermes_cli/test_model_switch_overlay_provider_id.py, tests/hermes_cli/test_model_validation.py, tests/hermes_cli/test_oauth_core_seams.py, tests/hermes_cli/test_plugin_host_mixed_profiles.py, tests/hermes_cli/test_sdk_lifecycle.py, tests/hermes_cli/test_web_oauth_cli_login.py, tests/hermes_cli/test_web_oauth_pkce_router.py, tests/providers/test_missing_credentials_hints.py, tests/providers/test_provider_plugin_concurrent_scan.py, tests/providers/test_provider_plugin_update.py, tests/providers/test_registry_home_scope.py, tests/providers/test_runtime_base_url_hook.py."
+  }
+ ]
+}

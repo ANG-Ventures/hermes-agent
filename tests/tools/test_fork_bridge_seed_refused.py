@@ -19,7 +19,7 @@ from unittest.mock import patch
 import pytest
 
 import agent.fork_ext.relay_headers as rh
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 from tools import delegate_tool_fork as fork
 
 _BRIDGE_REASON = "parent_only_reply_no_thinking"
@@ -93,11 +93,11 @@ def _run(script, *, stream=False, chain=True, as_fork=True):
     try:
         with ExitStack() as st:
             st.enter_context(patch.object(rh, "_provider_base_url", lambda n: bridge if n == "claude-btpr" else None))
-            st.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-            st.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
-            st.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+            st.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+            st.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
+            st.enter_context(patch("agent.subagents.config._load_config", return_value={}))
             st.enter_context(patch("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **k: None))
-            st.enter_context(patch("agent.turn_recovery.interruptible_backoff_sleep", lambda *a, **k: None))
+            st.enter_context(patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: None))
             from run_agent import AIAgent
             parent = AIAgent(api_key="test-key", base_url=bridge, provider="claude-btpr", model="claude-fable-5-2",
                              api_mode="chat_completions", quiet_mode=True, skip_context_files=True, skip_memory=True,
@@ -157,7 +157,7 @@ def test_seed_refusal_is_decided_before_text_recovery_can_resend(caplog, stream)
 
 def test_an_alias_code_is_not_a_seed_refusal(caplog):
     """Prism f790549b7d5c: ``error_code`` (no ``error.code``) is a plain 409, handled as on main."""
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         log, result, child = _run(_bridge_refuses(None, {"error": {"error_code": "fork_seed_refused",
                                                                    "message": "session conflict"}}))
     assert result["error"].startswith("fork refused: the fork's first call failed on the parent's lane")
@@ -166,7 +166,7 @@ def test_an_alias_code_is_not_a_seed_refusal(caplog):
 
 
 def test_another_409_code_on_the_first_call_is_handled_as_before(caplog):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         log, result, _ = _run(_bridge_refuses("some_other_conflict"))
     # As on main (t_855481e7): the unserved first call is refused at the fallback step, never sent elsewhere.
     assert result["error"].startswith("fork refused: the fork's first call failed on the parent's lane")

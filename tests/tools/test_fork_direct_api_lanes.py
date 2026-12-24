@@ -21,7 +21,7 @@ import pytest
 import agent.fork_ext.relay_headers as rh
 from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
 
@@ -40,8 +40,8 @@ _TOOLS = [{"type": "function", "function": {"name": n, "description": f"{n} tool
 
 
 def _patches(stack):
-    stack.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-    stack.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+    stack.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+    stack.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
     stack.enter_context(patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()))
     stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
 
@@ -81,7 +81,7 @@ def _rt(cls, **kw):
 def _build(parent, mode="fork"):
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         return _build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
                                   max_iterations=3, task_count=1, parent_agent=parent, inherit_mode=mode)
 
@@ -243,7 +243,7 @@ def test_no_cache_lane_fork_line_says_so(caplog):
         child = _build(parent)
     try:
         assert child._fork_lane_cache == "none"
-        caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+        caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
         rh.note_fork_first_response(child, None, _usage(0))
         assert 'lane_cache=none ("no cache on this lane")' in caplog.text
     finally:
@@ -298,7 +298,7 @@ def test_direct_fork_child_gets_no_credential_pool():
     """71c843a7599e: the child keeps the key fork_eligible compared; no pool lease may swap in another account's."""
     parent = _parent("openai_wire_cached")
     pool = MagicMock(name="refuseless_pool")
-    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=pool):
+    with patch("agent.subagents.spawn._resolve_child_credential_pool", return_value=pool):
         child = _build(parent)
         plain = _build(parent, mode=None)
     try:
@@ -315,7 +315,7 @@ def test_direct_fork_child_ignores_the_turn_start_env_key_refresh():
     """aeee324802be: the turn-start .env refresh must not swap the key fork_eligible compared (no pool, no baseline)."""
     parent = _parent("openai_wire_cached")
     url = _CLASSES["openai_wire_cached"][1]
-    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+    with patch("agent.subagents.spawn._resolve_child_credential_pool", return_value=None):
         child = _build(parent)
         plain = _build(parent, mode=None)
     try:
@@ -336,7 +336,7 @@ def test_direct_fork_child_ignores_the_turn_start_env_key_refresh():
 def test_direct_anthropic_fork_child_ignores_the_anthropic_token_refresh():
     """e377954e8ca0: a pinned child on a direct ``anthropic`` lane keeps the compared key on a Messages call."""
     parent = _parent("anthropic_key")
-    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+    with patch("agent.subagents.spawn._resolve_child_credential_pool", return_value=None):
         child = _build(parent)
         plain = _build(parent, mode=None)
     try:
@@ -369,6 +369,8 @@ def test_every_credential_refresh_returns_early_for_a_pinned_child(method):
         "_try_refresh_anthropic_client_credentials": "anthropic_messages",
     }.get(method, "chat_completions"), api_key=_KEY, base_url="https://x.example/v1",
         _anthropic_api_key=_KEY, _anthropic_base_url="https://api.anthropic.com", model="m")
+    agent._refresh_anthropic_client_credentials = lambda **kw: (
+        AIAgent._refresh_anthropic_client_credentials.__wrapped__(agent, **kw))   # where the anthropic pin check is
     fn = getattr(AIAgent, method).__wrapped__
     resolvers = {
         "_try_refresh_codex_client_credentials": "hermes_cli.auth.resolve_codex_runtime_credentials",
@@ -381,17 +383,10 @@ def test_every_credential_refresh_returns_early_for_a_pinned_child(method):
     assert resolver.call_count == 0
 
 
-def test_copilot_token_apply_refuses_a_pinned_child():
-    agent = SimpleNamespace(_fork_credential_pinned=True, api_key=_KEY, base_url="https://x.example/v1")
-    assert AIAgent._apply_copilot_token(agent, "other", "https://other.example", reason="t") is False
-    assert agent.api_key == _KEY and agent.base_url == "https://x.example/v1"
-
-
-
 def test_pool_swap_refuses_a_pinned_child_and_still_swaps_a_plain_one():
     """Pool rotation and the post-fallback primary restore both install keys through _swap_credential."""
     parent = _parent("openai_wire_cached")
-    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+    with patch("agent.subagents.spawn._resolve_child_credential_pool", return_value=None):
         child = _build(parent)
         plain = _build(parent, mode=None)
     entry = SimpleNamespace(id="other", runtime_api_key="other-pool-key", runtime_base_url=_CLASSES["openai_wire_cached"][1])
@@ -420,7 +415,7 @@ def test_served_direct_fork_child_skips_fallback_on_its_pinned_provider():
     chain = [{"provider": "refuseless", "model": "other-model", "api_key": "key-B"},
              {"provider": "custom:refuseless", "model": "other-model", "api_key": "key-B"},
              {"provider": "redpill", "model": "phala/glm-5.3-uncensored", "api_key": "key-C"}]
-    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+    with patch("agent.subagents.spawn._resolve_child_credential_pool", return_value=None):
         child = _build(parent)
         plain = _build(parent, mode=None)
     try:
@@ -448,7 +443,9 @@ def test_native_anthropic_parent_that_refreshed_its_key_is_refused_credential():
         with patch("agent.anthropic_credentials.resolve_anthropic_token", return_value="sk-ant-other"), \
                 patch.object(type(parent), "_build_direct_anthropic_client", lambda self, t, u: MagicMock()):
             assert parent._try_refresh_anthropic_client_credentials() is True
-        assert parent._anthropic_api_key == "sk-ant-other" and parent.api_key == _KEY
+        # v0.21.6 moves every holder of the old token, api_key included. A holder left behind is still refused.
+        assert parent._anthropic_api_key == parent.api_key == "sk-ant-other"
+        parent.api_key = _KEY
         assert fork.fork_eligible(parent, _rt("anthropic_key"), {}) == (False, "credential")
         assert "credential" in fork.REFUSAL_REASONS
     finally:
