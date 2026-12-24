@@ -7989,11 +7989,13 @@
     ],
     "paths": [
       "hermes_state.py",
-      "hermes_state_common.py",
+      "hermes_state_*.py",
       "hermes_cli/auth.py",
-      "hermes_cli/auth_spotify.py",
+      "hermes_cli/auth_*.py",
       "hermes_cli/debug.py",
+      "hermes_cli/debug_*.py",
       "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
       "gateway/restart_when_idle.py"
     ],
     "why": "hermes-home and hermes-skills scripts import these names and parse these log lines, and no test here runs those scripts. On the 2026-12-23 parity tree (05acd4a9e1c9) the weekly state.db prune, the no-reply watch, Spotify casting and the redaction of a model prompt were broken with 180,000 tests green. Upstream hashes the sender and chat in the inbound line; the fork keeps them, by operator ruling. Card t_37b02caa.",
