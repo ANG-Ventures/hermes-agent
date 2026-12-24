@@ -111,7 +111,7 @@ def deferrable(kinds: Iterable[str]) -> bool:
 def row_key(board: Optional[str], sub: dict) -> str:
     return "|".join((
         str(board or ""), str(sub.get("task_id") or ""), str(sub.get("platform") or ""),
-        str(sub.get("chat_id") or ""), str(sub.get("session_id") or ""),
+        str(sub.get("chat_id") or ""), str(sub.get("thread_id") or ""),
     ))
 
 

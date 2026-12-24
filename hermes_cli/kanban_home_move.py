@@ -55,7 +55,7 @@ def send_pointer(sub: dict, line: str) -> tuple[bool, str]:
 def _same_chat(sub: dict, target: Any) -> bool:
     from gateway.kanban_home_route import same_chat
 
-    return same_chat(target, sub.get("platform"), sub.get("chat_id"), sub.get("session_id"))
+    return same_chat(target, sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"))
 
 
 def finish_move(
