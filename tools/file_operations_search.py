@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, List, Optional
 
-from agent.file_safety import get_read_block_error
+from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from tools import interrupt as tool_interrupt
 from tools.file_operations_common import ExecuteResult, SearchMatch, SearchResult
@@ -309,6 +309,11 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
         truncated=total > offset + limit or bool(limit_reason), limit_reason=limit_reason, warning=warning,
     )
 
+
+# Kept out of every hint probe: a probe keeps a bounded number of lines, and files the read rules refuse
+# would push allowed ones out of it. ``_read_refused`` is the rule; these names are its bulk.
+_HINT_REFUSED_GLOBS = " ".join(
+    f"--iglob '!{name}'" for name in (*sorted(_BLOCKED_PROJECT_ENV_BASENAMES), "browser-profile", "mcp-tokens", ".hub"))
 
 # Bounds of the "gitignored files match too" probe behind a search that found something.
 _IGNORED_NOTE_TIMEOUT_S = 2
@@ -670,12 +675,11 @@ class SearchMixin:
     # (rg flags, message template) probes for a 0-match content search, in order.
     # The fixed-string probe only runs when the pattern has regex metacharacters.
     _ZERO_MATCH_PROBES = (
-        ("-i", "0 exact matches, but {total} case-insensitive match(es) in {n} file(s): "
-               "{paths} — the pattern's casing may be wrong."),
+        ("-i", "0 exact matches, but case-insensitive matches exist in: {paths} — the pattern's casing may be wrong."),
         # rg skips dotdirs and .gitignore'd files by default; say so instead of a bare zero.
-        ("--hidden --no-ignore", "0 matches in visible files, but {total} match(es) in {n} "
-                                 "hidden or gitignored file(s): {paths} — these are excluded by default."),
-        ("-F", "0 regex matches, but {total} literal match(es) in {n} file(s): {paths} — the "
+        ("--hidden --no-ignore", "0 matches in visible files, but hidden or gitignored files "
+                                 "match: {paths} — these are excluded by default."),
+        ("-F", "0 regex matches, but literal matches exist in: {paths} — the "
                "pattern contains regex metacharacters that likely need escaping "
                "(or pass a simpler substring)."),
     )
@@ -699,32 +703,36 @@ class SearchMixin:
                 glob_expr_probe = f"{glob_expr} {self._search_prune_glob_args()}"
             else:
                 glob_expr_probe = glob_expr
-            probe_words = [rg, flags, "--count-matches", glob_expr_probe,
+            # --with-filename: for a single file rg prints a bare count, with no path to check.
+            probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe, _HINT_REFUSED_GLOBS, "--",
                            self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
-            total, per_file = 0, []
+            allowed = []
             for line in (probe.stdout or "").strip().splitlines():
                 p, _sep, n = line.rpartition(":")
                 if n.isdigit() and not self._read_refused(p):
-                    total += int(n)
-                    per_file.append(p)
-            if total > 0:
-                extra = len(per_file) - 5
-                paths = ", ".join(per_file[:5]) + (f" (+{extra} more)" if extra > 0 else "")
-                return template.format(total=total, n=len(per_file), paths=paths)
+                    allowed.append(p)
+            if allowed:
+                return template.format(paths=self._hint_paths(sorted(allowed)))
         return None
 
-    def _read_refused(self, path: str) -> bool:
-        """Whether the read rules refuse ``path`` (as the search backend names it). A hint
-        must not name or count such a file: that would confirm guesses about its content."""
-        return bool(get_read_block_error(_normalized_filename_search_root(self.env, path, self.cwd)))
+    @staticmethod
+    def _hint_paths(allowed: List[str]) -> str:
+        """Up to five paths and no number: a number would move when a refused file matches."""
+        return ", ".join(allowed[:5]) + (" (and more)" if len(allowed) > 5 else "")
 
-    def _is_remote_home(self, path: str) -> bool:
-        """Whether ``path`` is, or holds, the home of a non-local backend's user."""
+    def _read_refused(self, path: str) -> bool:
+        """Whether the read rules refuse ``path`` (as the search backend names it). A hint must
+        not name or count such a file: that would confirm guesses about its content. ``path`` is
+        not normalised first: ``link/../auth.json`` sits beside the link's target, not the link."""
+        return bool(get_read_block_error(os.path.join(getattr(self.env, "cwd", None) or self.cwd, path)))
+
+    def _holds_user_home(self, path: str) -> bool:
+        """Whether ``path`` is, or holds, the home of the backend's user."""
         from tools.environments.local import LocalEnvironment
 
         if isinstance(self.env, LocalEnvironment):
-            return False  # _heavy_filename_root knows the local home
+            return self._is_broad_local_search_root(path)
         home = getattr(self, "_remote_home", None)
         if home is None:
             home = self._remote_home = posixpath.normpath(self._expand_path("~"))
@@ -739,7 +747,7 @@ class SearchMixin:
         ``complete``: ``result`` holds every visible match."""
         rg_executable = self._resolve_command("rg")
         if (not rg_executable or result.limit_reason or _heavy_filename_root(self.env, [path], self.cwd)
-                or self._is_remote_home(path)):
+                or self._holds_user_home(path)):
             return None
 
         flags = []
@@ -749,6 +757,7 @@ class SearchMixin:
             flags.append("--pcre2")
         if file_glob:
             flags.extend(["--glob", self._escape_shell_arg(file_glob)])
+        flags.append(_HINT_REFUSED_GLOBS)  # after file_glob: the last matching glob wins
 
         def matching_files(*extra: str) -> Optional[set[str]]:
             words = [self._quote_executable(rg_executable), "--files-with-matches", *flags, *extra,
@@ -778,18 +787,11 @@ class SearchMixin:
             if visible is None:
                 return None
             left_out -= visible
-        readable = (f for f in sorted(left_out) if not self._read_refused(f))
-        if len(everything) >= _IGNORED_NOTE_MAX_FILES:
-            named = list(itertools.islice(readable, 5))  # the total is unknown, so check no more than are named
-            count, more = "many", " (and more)"
-        else:
-            files = list(readable)
-            named, rest = files[:5], len(files) - 5
-            count, more = str(len(files)), f" (+{rest} more)" if rest > 0 else ""
-        if not named:
+        allowed = list(itertools.islice((f for f in sorted(left_out) if not self._read_refused(f)), 6))
+        if not allowed:
             return None
-        return (f"Incomplete: {count} more file(s) match but are hidden or gitignored, so they are "
-                f"excluded by default: {', '.join(named)}{more}. Search such a file by its own path to see its matches.")
+        return ("Incomplete: more files match but are hidden or gitignored, so they are "
+                f"excluded by default: {self._hint_paths(allowed)}. Search such a file by its own path to see its matches.")
 
     def _is_broad_local_search_root(self, path: str) -> bool:
         """Whether a no-rg LOCAL root (filesystem root, $HOME or an ancestor of it) is

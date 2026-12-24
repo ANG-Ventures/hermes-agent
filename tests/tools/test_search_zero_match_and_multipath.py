@@ -159,7 +159,7 @@ class TestIgnoredMatchNote:
                                    task_id=f"t-ig-{output_mode}-{limit}"))
         w = r.get("warning", "")
         assert r["total_count"] >= 1
-        assert "2 more file(s)" in w and "gone.txt" in w and "b.txt" in w
+        assert "more files match" in w and "gone.txt" in w and "b.txt" in w
         # visible, skipped by .rgignore on purpose, pruned dependency tree
         assert not any(name in w for name in ("a.py", "c.py", "d.py"))
 
@@ -183,10 +183,46 @@ class TestIgnoredMatchNote:
         w = r.get("warning", "")
         assert ".env" not in w and "match" not in w
 
-    def test_a_refused_file_beside_a_hidden_one_is_not_counted(self, catch_all):
-        (catch_all / "seen" / ".env").write_text("NOTE_TOKEN = 1\n")
-        r = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all / "seen"), task_id="t-ig-env-count"))
-        assert "1 more file(s)" in r["warning"] and "gone.txt" in r["warning"] and ".env" not in r["warning"]
+    @staticmethod
+    def _warnings(refused, text, pattern, task, path):
+        """The warning when ``pattern`` is in the refused files, and when it is not."""
+        out = []
+        for hit in (True, False):
+            for f in refused:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(text if hit else "nothing here\n")
+            out.append(json.loads(search_tool(pattern, path=str(path), task_id=f"{task}-{hit}")).get("warning", ""))
+        return out
+
+    @pytest.mark.parametrize("pattern", ["NOTE_TOKEN", "note_token", "NOTE_TOKEN = [0-9]"])
+    @pytest.mark.parametrize("root", ["seen", "dark"])  # partial, zero-match
+    @pytest.mark.parametrize("copies", [1, 60])  # 60: more refused files than a zero-match probe keeps lines
+    def test_the_note_is_the_same_whether_or_not_a_refused_file_matches(self, catch_all, pattern, root, copies):
+        refused = [catch_all / root / f"p{i}" / ".env" for i in range(copies)]
+        hit, miss = self._warnings(refused, "NOTE_TOKEN = 1\n", pattern, f"t-ig-same-{pattern}-{root}-{copies}",
+                                   catch_all / root)
+        assert hit == miss and ".env" not in hit
+
+    def test_a_single_refused_file_in_a_path_list_is_not_confirmed(self, catch_all):
+        # For one file rg prints a bare count with no name, so there was no path to check.
+        env = catch_all / "seen" / ".env"
+        hit, miss = self._warnings([env], "FAKEKEY_A = 1\n", "^fakekey_a", "t-ig-single",
+                                   f"{env},{catch_all / 'seen' / 'a.py'}")
+        assert hit == miss and "case-insensitive" not in hit
+
+    @pytest.mark.parametrize("pattern", ["NOTE_TOKEN", "note_token"])
+    def test_a_refused_file_reached_through_a_link_and_dotdot_is_not_named(self, tmp_path, monkeypatch, pattern):
+        home, work = tmp_path / ".hermes", tmp_path / "work"
+        (home / "skills").mkdir(parents=True)
+        work.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        (work / "lnk").symlink_to(home / "skills")
+        (work / "a.py").write_text("other = 1\n")
+        (home / ".gitignore").write_text("auth.json\n")
+        (home / ".git").mkdir()
+        for path in (f"{work}/lnk/../auth.json,{work}/a.py", f"{work}/lnk/..,{work}/a.py"):
+            hit, miss = self._warnings([home / "auth.json"], "NOTE_TOKEN = 1\n", pattern, f"t-ig-lnk-{pattern}-{path}", path)
+            assert hit == miss and "match" not in hit
 
     @pytest.mark.parametrize("output_mode", ["content", "files_only", "count"])
     def test_visible_files_with_odd_names_or_bytes_are_not_called_hidden(self, tmp_path, monkeypatch, output_mode):
@@ -200,12 +236,23 @@ class TestIgnoredMatchNote:
                                    task_id=f"t-ig-odd-{output_mode}"))
         assert r["total_count"] >= 1 and "Incomplete" not in r.get("warning", "")
 
-    def test_more_hidden_matches_than_the_bound_say_many(self, catch_all, monkeypatch):
-        monkeypatch.setattr("tools.file_operations_search._IGNORED_NOTE_MAX_FILES", 4)
+    @pytest.mark.parametrize("root", ["seen", "dark"])
+    def test_more_than_five_files_name_five_and_no_number(self, catch_all, root):
         for i in range(8):
-            (catch_all / "seen" / f"gone{i}.txt").write_text("NOTE_TOKEN = 1\n")
-        r = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all / "seen"), task_id="t-ig-many"))
-        assert "Incomplete: many more file(s)" in r["warning"] and "(and more)" in r["warning"]
+            (catch_all / root / f"f{i}.txt").write_text("NOTE_TOKEN = 1\n")
+        w = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all / root), task_id=f"t-ig-five-{root}"))["warning"]
+        assert w.count(".txt") == 5 and "(and more)" in w and " 8" not in w and " 9" not in w
+
+    @pytest.mark.parametrize("root", ["home/u", "home", "link"])
+    def test_no_note_at_the_local_home_or_above_it_or_through_a_link(self, tmp_path, monkeypatch, root):
+        home = tmp_path / "home" / "u"
+        home.mkdir(parents=True)
+        for name in ("a.py", ".netrc"):
+            (home / name).write_text("NOTE_TOKEN = 1\n")
+        (tmp_path / "link").symlink_to(home)
+        monkeypatch.setattr("tools.file_operations._HOME", str(home))
+        r = json.loads(search_tool("NOTE_TOKEN", path=str(tmp_path / root), task_id=f"t-ig-home-{root}"))
+        assert r["total_count"] == 1 and "warning" not in r
 
     @pytest.mark.parametrize("root, noted", [("home/u", False), ("home", False), ("home/u/repo", True)])
     def test_no_note_at_a_remote_users_home(self, tmp_path, root, noted):
