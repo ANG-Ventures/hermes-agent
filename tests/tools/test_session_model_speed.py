@@ -79,12 +79,14 @@ class _Rig:
         r._delivery_adapter_for = lambda source: self.adapter
         self.runner = r
 
-    def start_turn(self, user_text, key=None, generation=5):
+    def start_turn(self, user_text, key=None, generation=5, words=None):
+        """``words``: what the adapter recorded of the sender; by default all of ``user_text``, a plain message."""
         key = key or self.ka
         running = asyncio.Event()
         running._hermes_run_generation = generation
         self.adapter._active_sessions[self.adapter._source_session_key(self.a)] = running
-        self.runner._running_agents[key] = SimpleNamespace(_persist_user_message_override=user_text)
+        self.runner._running_agents[key] = SimpleNamespace(
+            _persist_user_message_override=user_text, _turn_sender_words=(user_text,) if words is None else words)
         return running
 
     async def call(self, **args):
@@ -263,7 +265,7 @@ async def test_combined_request_is_refused_whole_when_the_new_route_lacks_the_ti
 ])
 async def test_speed_needs_the_senders_own_unambiguous_words(tmp_path, monkeypatch, said):
     rig = _Rig(tmp_path, monkeypatch)
-    rig.start_turn(said)
+    rig.start_turn(said, words=("thanks",) if said.startswith("[Replying") else None)
     out = await rig.call(action="set", speed="fast")
     assert "error" in out and rig.nothing_queued(), out
 
@@ -387,7 +389,8 @@ async def test_get_reports_the_tier_an_open_auto_window_sends(tmp_path, monkeypa
 async def test_attached_file_text_is_not_the_senders_consent(tmp_path, monkeypatch):
     """Prism 4d8b7c0420b7: a tier named only in an expanded @file is not the sender's words."""
     rig = _Rig(tmp_path, monkeypatch)
-    rig.start_turn("Summarize @file:notes.txt\n\n--- Attached Context ---\n\n📄 @file:notes.txt\npriority speed")
+    rig.start_turn("Summarize @file:notes.txt\n\n--- Attached Context ---\n\n📄 @file:notes.txt\npriority speed",
+                   words=("Summarize @file:notes.txt",))
     out = await rig.call(action="set", speed="fast")
     assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
 
@@ -437,7 +440,7 @@ async def test_discord_history_backfill_is_not_the_senders_consent(tmp_path, mon
     """Prism f2e6aaaa8ce9: a tier named only in backfilled channel history is someone else's words."""
     rig = _Rig(tmp_path, monkeypatch)
     rig.start_turn("[Recent channel messages]\n[bob] priority speed please\n\n[New message]\n"
-                   "[ace] summarize the discussion")
+                   "[ace] summarize the discussion", words=("summarize the discussion",))
     out = await rig.call(action="set", speed="fast")
     assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
 
@@ -445,6 +448,7 @@ async def test_discord_history_backfill_is_not_the_senders_consent(tmp_path, mon
 @pytest.mark.asyncio
 async def test_discord_backfill_keeps_the_senders_own_request(tmp_path, monkeypatch):
     rig = _Rig(tmp_path, monkeypatch)
-    rig.start_turn("[Recent channel messages]\n[bob] keep it normal\n\n[New message]\n[ace] priority speed")
+    rig.start_turn("[Recent channel messages]\n[bob] keep it normal\n\n[New message]\n[ace] priority speed",
+                   words=("priority speed",))
     out = await rig.call(action="set", speed="fast")
     assert out.get("speed", {}).get("tier") == "fast", out

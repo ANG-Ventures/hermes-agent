@@ -457,8 +457,9 @@ def _refuse_system(runner: Any, items: List[Any], *indices: int) -> Optional[str
     return None
 
 
-def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
-    """list / rm / edit / move / clear / help. Returns the reply (always non-empty, I4)."""
+def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any = None) -> str:
+    """list / rm / edit / move / clear / help. Returns the reply (always non-empty, I4). *by* is the message that
+    carried the verb: whose words an edit is (``inbound_record.retyped``)."""
     if op.kind == "list":
         return format_list(runner, key, adapter)
     if op.kind == "help":
@@ -505,7 +506,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
             ev.text = op.text  # D19: text only; attachments stay
-            ev._said = inbound_record.retyped(ev, op.text)   # session_model consent reads the edit
+            ev._said = inbound_record.retyped(ev, by)   # session_model consent reads the edit
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):

@@ -316,7 +316,7 @@ async def test_voice_sender_words_leave_out_the_reply_quote(body, relation, capt
     """t_73b5f25b: session_model consent reads the caption; the record keeps the raw body."""
     a = adapter()
     a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
-    e = event(msgtype="m.audio", body=body, url="mxc://example.org/v",
+    e = event(msgtype="m.audio", body=body, filename="clip.ogg", url="mxc://example.org/v",   # MSC2530
               **{"org.matrix.msc3245.voice": {}, "m.relates_to": relation})
     await a._on_room_message(e)
     msg = a.handle_message.await_args.args[0]

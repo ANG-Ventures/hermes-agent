@@ -49,10 +49,6 @@ _COPULA_DENIAL_AFTER = re.compile(
     r"^\s*(?:(?:reasoning|effort|thinking|model|mode)\s+)?"
     r"(?:(?:is|are|was|were|would|will|should|shall|must|be)\s+(?:no|not|never)\b"
     r"|(?:is|are|was|were|would|will|should|must|does|do|did)n['\u2019]?t\b)", re.I)
-# gateway/run_inbound.py _expand_inbound_context_references (agent/context_references.py) appends
-# the expanded @file/@url text after these markers: file content, never the sender's words.
-_EXPANSION_MARKERS = ("\n\n--- Context Warnings ---\n", "\n\n--- Attached Context ---\n")
-_BACKFILL_MARKER = "\n\n[New message]\n"
 _LOOP_WAIT_S = 15.0
 
 # Speed: the tool's argument words -> the /fast argument queued (cold is not offered here).
@@ -99,36 +95,13 @@ def _refusal() -> str | None:
     return None
 
 
-def _current_user_text(runner, session_key: str) -> str:
-    """Text the sender wrote in the message that opened the running turn ('' when unknown).
-
-    The persisted override is the sender's own text whenever the gateway wrapped the API copy
-    (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
-    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    content = getattr(agent, "_persist_user_message_override", None)
-    if content is None:
-        row = getattr(agent, "_turn_user_row", None) or {}
-        content = row.get("content") if isinstance(row, dict) else None
-    if isinstance(content, list):
-        content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    text = _strip_reply_quote(str(content or ""))
-    # Discord history backfill (_prefix_inbound_sender_context) is other people's words, joined
-    # before the trigger message as '<backfill>\n\n[New message]\n<text>'.
-    marker = text.rfind(_BACKFILL_MARKER)
-    if marker >= 0:
-        text = text[marker + len(_BACKFILL_MARKER):]
-    cut = min((i for i in (text.find(m) for m in _EXPANSION_MARKERS) if i >= 0), default=len(text))
-    return text[:cut]
-
-
 def _turn_texts(runner, session_key: str) -> list:
-    """The opener's text, then the typed or spoken words of each mid-turn steer from the SAME sender
-    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone. Where the gateway
-    recorded what the opener's sender said (gateway.inbound_record.sender_words: one text per message, none when
-    nothing in it is his), that is the opener and the assembled turn text is never read (t_73b5f25b)."""
+    """What the opener's sender said, one text per message, then the typed or spoken words of each mid-turn steer
+    from the SAME sender delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone.
+    Only what the gateway recorded of his words counts (gateway.inbound_record.sender_words); with nothing recorded
+    the opener is [""] and every change is refused. The assembled turn text is never read (t_21e40b88)."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    said = getattr(agent, "_turn_sender_words", None)
-    opener = [*said] or [""] if isinstance(said, (tuple, list)) else [_current_user_text(runner, session_key)]
+    opener = [*(getattr(agent, "_turn_sender_words", None) or ("",))]
     try:
         from gateway.run_busy import turn_steer_texts
         from gateway.session_context import get_session_env
@@ -176,20 +149,6 @@ _DISABLED = {"speed": "disable fast", "effort": "no reasoning", "model": ""}
 
 _ALL_EFFORT_WORDS = "|".join(_EFFORT_WORDS.values())
 _ALL_SPEED_WORDS = "|".join(_SPEED_WORDS.values())
-
-
-# gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
-# outermost but for a timestamp / Discord note. The quote is someone else's words, never consent.
-_REPLY_QUOTE = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)*\[Replying to[^\n:]*: \"")
-
-
-def _strip_reply_quote(text: str) -> str:
-    """The sender's text without a leading reply quote. The quote may itself hold '"]\\n\\n', so
-    cut at the LAST one: an ambiguous split drops sender words (refuses), never keeps quoted ones."""
-    if not _REPLY_QUOTE.match(text):
-        return text
-    end = text.rfind('"]\n\n')
-    return text[end + 4:] if end >= 0 else ""
 
 
 def user_asked_for(words: str, user_text: str, *, denial_after: bool = False, copula_denial: bool = False) -> bool:
@@ -295,7 +254,7 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
     level = parsed["effort"]
     if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text, copula_denial=True):
         return None, (f"effort '{level}' is set only when the user asks for it in this message; "
-                      "ask the user.")
+                      f"if they did, ask them to type /reasoning {level}.")
     return level, None
 
 
@@ -312,7 +271,7 @@ def normalize_speed(speed: str, user_text: str) -> tuple[str | None, str | None]
     named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, text, denial_after=True)}
     if tier not in named:
         return None, (f"speed '{tier}' is set only when the user asks for it in this message; "
-                      "ask the user.")
+                      f"if they did, ask them to type /fast {tier}.")
     if len(named) > 1:
         return None, (f"the user's message names more than one speed ({', '.join(sorted(named))}); "
                       "ask which one.")
@@ -387,8 +346,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error("session_model changes this session only; drop --global/--once.")
         model_text = _deciding_text("model", _model_words(model), texts)
         if not user_asked_for(_model_words(model), model_text, copula_denial=True):
-            return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
-                              "to a model the user asked for, or ask the user.")
+            return tool_error(f"'{model}' is not named in the user's message this turn; switch only to a model "
+                              "the user asked for. If they did ask, ask them to type /model NAME --session.")
         model, flag_level, dropped, error = _split_reasoning(
             model, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
         if error is None and flag_level and effort:

@@ -17,6 +17,7 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, NamedTuple
 
 KEY = "inbound_record"
@@ -95,8 +96,8 @@ def mark_merged(target: Any, *others: Any) -> None:
         target.inbound_merged = True
         parts = [getattr(e, "_said", None) for e in (target, *others)]
         if any(p is not None for p in parts):   # typed messages of one sender stay his, each its own; else none
-            one = len({str(getattr(getattr(e, "source", None), "user_id", None)) for e in (target, *others)}) == 1
-            typed = one and all(p and not any(s[1] for s in p) for p in parts)
+            who = {getattr(e, "user_id", None) or getattr(getattr(e, "source", None), "user_id", None) for e in (target, *others)}
+            typed = len(who) == 1 and None not in who and all(p and not any(s[1] for s in p) for p in parts)
             target._said = tuple(s for p in parts for s in p or ()) if typed else ()
     except Exception:
         pass
@@ -134,21 +135,26 @@ class Said(NamedTuple):
     (never a reply quote, attachment text or notice), the cache file names of his own ``clips`` (never one he replied
     to or forwarded; a name survives the move into a profile's cache) and what the gateway's STT step ``heard`` in
     them. ``MessageEvent._said`` holds one per message, written once by the adapter (``said``); ``()`` = nothing in
-    the event is its sender's, None = the adapter does not say. Never in a transcript row, never logged."""
+    the event is its sender's, None = nobody recorded it, which consent reads as ``()``. Never in a transcript row,
+    never logged."""
     typed: str = ""
     clips: tuple = ()
     heard: tuple = ()
 
 
+# A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message. The first one may
+# follow the command that leads the message (``/queue > ...``, ``/queue edit 1 > ...``).
+_LEAD = r"\A\s*/\S+\s+(?:add\s+|(?:edit|set)\s+\d+\s+)?"
+_QUOTED = re.compile(rf"(?:^[ \t]*|{_LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
+
+
+def _own_text(typed: Any) -> str:
+    return _QUOTED.sub("", typed or "")
+
+
 def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
-    """``MessageEvent._said`` of one platform message; a forward holds none of its sender's words."""
-    return () if forwarded else (Said(typed or "", tuple(os.path.basename(str(p)) for p in own_media or ())),)
-
-
-def said_in_record(event: Any) -> tuple:
-    """``said`` of a message whose adapter kept an inbound record (Telegram): its raw text, and the event's media."""
-    rec = (getattr(event, "metadata", None) or {}).get(KEY) or {}
-    return said(rec.get("text"), event.media_urls, forwarded=rec.get("forwarded"))
+    """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words."""
+    return () if forwarded else (Said(_own_text(typed), tuple(os.path.basename(str(p)) for p in own_media or ())),)
 
 
 def heard(event: Any, clips: Any) -> None:
@@ -159,45 +165,46 @@ def heard(event: Any, clips: Any) -> None:
                         for typed, own, _heard in getattr(event, "_said", None) or ())
 
 
-def retyped(event: Any, text: str) -> Any:
-    """``_said`` after ``/queue`` or ``/queue edit`` replaced the item's text: *text*, not what was sent, is what he
-    typed; the clips that were his own still are. No consent (a merged batch, a forward) stays no consent."""
+def retyped(event: Any, by: Any) -> Any:
+    """``_said`` of a queued *event* whose text ``/queue edit`` replaced: what the editing message *by* recorded as
+    typed, if the item's own sender sent it; anyone else's edit, or one nobody recorded, leaves no typed words. The
+    clips that were his own still are. No consent (a merged batch, a forward) stays no consent, and an event nobody
+    recorded stays unrecorded."""
     old = getattr(event, "_said", None)
-    if getattr(event, "inbound_merged", False) or (old is not None and not old):
-        return ()
-    return (Said(text, tuple(c for part in old or () for c in part[1])),)
+    if getattr(event, "inbound_merged", False) or not old:
+        return old and ()
+    his = by is not None and by.sender_id() and str(by.sender_id()) == str(event.sender_id())
+    return (Said("\n".join(sender_words(by)) if his else "", tuple(c for part in old for c in part[1])),)
 
 
-def sender_words(event: Any) -> Any:
-    """The one reader of ``_said``: the sender's own words in each message of *event*, in order; ``()`` when none
-    are his (a forward, a merged batch, an internal turn, a clip nobody vouched for). None = no record and no clip:
-    the reader keeps its own rule for typed text."""
-    if event is None or getattr(event, "internal", False):
-        return None if event is None else ()
-    return _words(getattr(event, "_said", None))
+def sender_words(event: Any) -> tuple:
+    """The one reader of ``_said``: the sender's own words in each message of *event*, in order. ``()`` when none are
+    his (a forward, a merged batch, an internal turn) and when nobody recorded them (t_21e40b88): an adapter or a
+    constructor that says nothing gives no consent, and nothing reads ``event.text`` or the turn text instead."""
+    return () if getattr(event, "internal", False) else _words(getattr(event, "_said", None))
 
 
-def _words(recorded: Any) -> Any:
-    return recorded if recorded is None else tuple("\n".join([*spoken, typed]).strip() for typed, _c, spoken in recorded)
+def _words(recorded: Any) -> tuple:
+    return tuple("\n".join([*spoken, typed]).strip() for typed, _c, spoken in recorded or ())
 
 
 class SteerMetadata(dict):
-    """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words)`` of each steer in the text that the
-    gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
+    """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
+    that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
     gateway. An attribute, so it is never persisted."""
 
     said: Any = None
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
-    """``_said`` of the turn an unread steer becomes: one ``Said`` per steer of *source*'s user, so each stays its
-    own message."""
+    """``_said`` of the turn an unread steer becomes: one ``Said`` per message of *source*'s user, so each stays its
+    own."""
     steers = getattr(meta, "said", None)
     return steers if steers is None else tuple(
-        Said(words) for sender, words in steers if sender == str(getattr(source, "user_id", None)))
+        Said(text) for sender, texts in steers if sender == str(getattr(source, "user_id", None)) for text in texts)
 
 
-def followup_words(event: Any, meta: Any, source: Any) -> Any:
+def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     """``sender_words`` of a follow-up turn: its event's, else those of the leftover steer that opens it eventless."""
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
