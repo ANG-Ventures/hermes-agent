@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -680,7 +681,7 @@ def test_the_hidden_file_notes_stay_small_with_very_long_paths(tmp_path, monkeyp
     _bind_local(monkeypatch, tmp_path)
     proj = tmp_path / "proj"
     deep = proj / ".hidden"
-    for _ in range(12):
+    for _ in range(2):  # each path fits macOS's 1,024 bytes; five together are far past the note's bound
         deep = deep / ("d" * 240)
     deep.mkdir(parents=True)
     for i in range(5):
@@ -690,3 +691,79 @@ def test_the_hidden_file_notes_stay_small_with_very_long_paths(tmp_path, monkeyp
     warning = _j(search_tool(pattern="onlyhidden", path=str(proj), task_id="t-long"))["warning"]
     assert "f0.txt" in complete and len(complete.encode()) < 2000
     assert ".txt" in warning and len(warning.encode()) < 2000
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_newlines_in_a_name_do_not_use_up_the_page(tmp_path, monkeypatch, lane):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    odd = proj / "a\nb\nc.txt"
+    odd.write_text("needle\n", encoding="utf-8")
+    ops = _lane_ops(monkeypatch, lane, f"t-page-{lane}")
+    one = ops.search("needle", path=str(proj), limit=1)
+    assert [m.path for m in one.matches] == [str(odd)] and not one.truncated and not one.warning
+    assert ops.search("needle", path=str(proj), limit=1, output_mode="count").counts == {str(odd): 1}
+    (proj / "z.txt").write_text("needle\n", encoding="utf-8")
+    pages = [ops.search("needle", path=str(proj), limit=1, offset=at) for at in (0, 1)]
+    assert {m.path for page in pages for m in page.matches} == {str(odd), str(proj / "z.txt")}
+    assert [page.truncated for page in pages] == [True, False] and not pages[0].warning
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_file_named_like_a_binary_notice_is_found(tmp_path, monkeypatch, lane):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    named = proj / "binary file (found copy).txt"
+    named.write_text("needle\n", encoding="utf-8")
+    found = _lane_ops(monkeypatch, lane, f"t-notice-{lane}").search("needle", path=str(proj))
+    assert [m.path for m in found.matches] == [str(named)] and not found.warning
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_count_that_fails_is_not_given_to_the_next_file(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "bad.txt").write_text("needle\n", encoding="utf-8")
+    good = proj / "head\ntail.txt"
+    good.write_text("needle\n", encoding="utf-8")
+    count = tmp_path / "count.sh"
+    count.write_text('case "$1" in *bad.txt) exit 2;; esac\ngrep -c needle -- "$1"\n', encoding="utf-8")
+    ops = _lane_ops(monkeypatch, "grep", "t-badcount")
+    monkeypatch.setattr(ops.searcher, "_grep_count_cmd", lambda pattern, mode: f"sh '{count}'")
+    result = ops.search("needle", path=str(proj), output_mode="count")
+    assert result.counts == {str(good): 1} and "1 result row(s) could not be read" in result.warning
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_directories_with_a_newline_keep_ignore_rules_and_newest_first_order(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    for name in ("scratch\ncopy.txt", "folder.txt"):
+        (proj / name).mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(proj)], check=True)
+    (proj / ".gitignore").write_text("scratch*/\n", encoding="utf-8")
+    newest = proj / "new\ncopy.txt"
+    for path, age in ((proj / "old.txt", 300), (newest, 0)):
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (time.time() - age,) * 2)
+    os.utime(proj / "folder.txt", (time.time() - 100,) * 2)
+    ops = _lane_ops(monkeypatch, "native", "t-dirs")
+    assert ops.search("*.txt", path=str(proj), target="files", order="modified").files == [
+        str(newest), str(proj / "folder.txt"), str(proj / "old.txt")]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_grouped_text_is_not_used_for_a_path_that_spans_lines(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    odd = proj / "a\nb.txt"
+    odd.write_text("needle\n" * 5, encoding="utf-8")
+    _lane_ops(monkeypatch, "native", "t-grouped")
+    reply = _j(search_tool(pattern="needle", path=str(proj), task_id="t-grouped"))
+    assert "matches_text" not in reply and [m["path"] for m in reply["matches"]] == [str(odd)] * 5

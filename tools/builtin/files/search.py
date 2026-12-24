@@ -205,8 +205,17 @@ class _Rows(NamedTuple):
 
 
 def _head_records(limit: int, nul: bool) -> str:
-    """Pipe stage keeping the first ``limit`` NUL- or newline-terminated records (no ``head -z`` on BSD)."""
-    return f"{_SWAP_NUL_NEWLINE} | head -n {limit} | {_SWAP_NUL_NEWLINE}" if nul else f"head -n {limit}"
+    """Pipe stage keeping the first ``limit`` names (``nul``) or ``name NUL rest newline`` rows. No ``head -z``
+    on BSD, so NUL and newline trade places: a newline inside a name is never counted. Swapped, a line of
+    rows runs from one name's end to the next, so ``limit`` rows are ``limit + 1`` lines and the last is a
+    name with nothing behind it, which ``_split_rows`` drops."""
+    return f"{_SWAP_NUL_NEWLINE} | head -n {limit if nul else limit + 1} | {_SWAP_NUL_NEWLINE}"
+
+
+def _swapped_names(paths: list[str]) -> str:
+    """``paths`` as stdin for ``_SWAP_NUL_NEWLINE``, which turns it into NUL-separated names. Sent as lines
+    because some backends carry stdin in a heredoc, which drops NULs and ends in a newline of its own."""
+    return "\n".join(path.replace("\n", "\0") for path in paths)
 
 
 def _rows_command(pipeline: str) -> str:
@@ -242,18 +251,24 @@ def _split_names(text: str) -> list[str]:
     return text.split("\0")[:-1]
 
 
+# A whole notice line at the front of a name; a file merely called ``binary file (found x).txt`` is none.
+_BINARY_NOTICE_RE = re.compile(r"inary file.* \(found [^\n]*\)\n", re.DOTALL)
+
+
 def _split_rows(text: str, root: str = "") -> tuple[list[tuple[str, str]], int]:
     """``([(path, rest of the line)], rows left out)`` from ``path NUL rest newline`` output. The lines
     rg prints without a name (its binary-file notice, the ``--`` between context groups) are removed:
     left in place, they would become part of the next path and hide it from the read check. rg starts
     every path with the search ``root`` as given, so a row that does not is left out, never guessed at."""
     path, *pieces = text.split("\0")
+    if pieces and not pieces[-1].rstrip("\n"):
+        pieces.pop()  # the name ``_head_records`` stopped at (``cut`` may have ended its line)
     rows: list[tuple[str, str]] = []
     unreadable = 0
     for piece in pieces:
         rest, _, following = piece.partition("\n")
         if (path and path.startswith(root) and len(path.encode("utf-8", "replace")) <= _PATH_BYTES
-                and "inary file" not in path.rpartition(" (found ")[0]):  # a notice not recognised below
+                and not _BINARY_NOTICE_RE.search(path)):  # a notice not recognised below
             rows.append((path, rest))
         else:
             unreadable += 1
@@ -449,21 +464,21 @@ def _find_exit_verdict(exit_code: int, raw_files: list[str], diagnostics: list[s
                              "permissions); results are partial.")
 
 
-def _drain_records(pipe, end: bytes, limit: int, chunks: list[bytes], bounded: threading.Event,
+def _drain_records(pipe, ends: tuple[bytes, ...], limit: int, chunks: list[bytes], bounded: threading.Event,
                    overflow: threading.Event) -> None:
-    """Read ``pipe`` until ``limit`` records ending in ``end`` (then ``bounded``), ``_STDOUT_RETAIN_BYTES``
-    (then ``overflow``) or EOF. Each byte is looked at once, however long a record is."""
-    kept = 0
+    """Read ``pipe`` until ``limit`` records (then ``bounded``), ``_STDOUT_RETAIN_BYTES`` (then ``overflow``)
+    or EOF. A record ends once each of ``ends`` was seen in turn: a row is a name up to its NUL, then
+    the rest up to a newline. Each byte is looked at once, however long a record is."""
+    kept = seen = 0
     while chunk := pipe.read1(65536):
-        found = chunk.count(end)
-        if found >= limit:
-            at = -1
-            for _ in range(limit):
-                at = chunk.index(end, at + 1)
-            chunks.append(chunk[:at + 1])
-            bounded.set()
-            return
-        limit -= found
+        at = 0
+        while at := chunk.find(ends[seen], at) + 1:
+            seen = (seen + 1) % len(ends)
+            limit -= not seen
+            if limit <= 0:
+                chunks.append(chunk[:at])
+                bounded.set()
+                return
         chunks.append(chunk)
         kept += len(chunk)
         if kept >= _STDOUT_RETAIN_BYTES:
@@ -630,10 +645,8 @@ def _parse_search_output(rows: _Rows, output_mode: str, limit: int, offset: int,
         skipped_warning = f"{error_warning} {skipped_warning}" if skipped_warning else error_warning
     if skipped_warning:
         warning = skipped_warning if not warning else f"{skipped_warning} {warning}"
-    # 141: the native reader stopped at its byte bound. Rows are counted against the fetch by newline,
-    # so names that hold one can use it up before the page is full.
-    cut_short = bool(limit_reason) or rows.exit_code == 141 or (
-        fetch_limit is not None and rows.text.count("\n") >= fetch_limit)
+    # 141: the native reader stopped at its byte bound.
+    cut_short = bool(limit_reason) or rows.exit_code == 141
     # The pipeline fetches one row past the page, so a longer list means more exist.
     if output_mode == "files_only":
         names = _split_names(rows.text)
@@ -642,6 +655,7 @@ def _parse_search_output(rows: _Rows, output_mode: str, limit: int, offset: int,
             truncated=len(names) > offset + limit or bool(limit_reason) or rows.exit_code == 141,
             limit_reason=limit_reason, warning=warning, **skip)
     records, unreadable = _split_rows(rows.text, root)
+    cut_short = cut_short or (fetch_limit is not None and len(records) + unreadable >= fetch_limit)
     if output_mode == "count":
         counted = [(path, int(n)) for path, n in records if n.isdigit()]
         unreadable += len(records) - len(counted)
@@ -799,8 +813,8 @@ class Searcher:
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
                        merge_stderr: bool = False, nul: bool = False) -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
-        ``fetch_limit`` lines (``nul``: NUL-terminated names) — the ``| head -n`` of the shell pipeline without the
-        two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
+        ``fetch_limit`` result rows (``nul``: NUL-terminated names; a probe: lines) — the
+        ``| head -n`` of the shell pipeline without the two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
         the shell path, so both transports see identical arguments. Exit code and
         stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
         output; 130 on interrupt; 141 past ``_STDOUT_RETAIN_BYTES``), so the parser is
@@ -835,9 +849,10 @@ class Searcher:
             proc.wait(timeout=5)
             return ExecuteResult(stdout="\0\0\0rg: stdout pipe unavailable", exit_code=2)
         chunks: list[bytes] = []
+        ends = (b"\0",) if nul else (b"\0", b"\n") if merge_stderr else (b"\n",)  # names, rows, a probe's lines
         bounded, overflow = threading.Event(), threading.Event()
         drainer = threading.Thread(  # health: allow HX012 -- pipe drainer, reads no profile-scoped state
-            target=_drain_records, args=(stdout_pipe, b"\0" if nul else b"\n", fetch_limit, chunks, bounded, overflow),
+            target=_drain_records, args=(stdout_pipe, ends, fetch_limit, chunks, bounded, overflow),
             daemon=True)
         drainer.start()
         err_chunks: list[bytes] = []
@@ -1236,11 +1251,12 @@ class Searcher:
             return paths
 
         result = self.shell.run(
-            f"git -c core.fsmonitor=false -C {escaped_root} check-ignore --stdin",
+            f"{_SWAP_NUL_NEWLINE} | git -c core.fsmonitor=false -C {escaped_root} check-ignore -z --stdin"
+            f" | {_SWAP_NUL_NEWLINE}",
             cwd=lookup_cwd, timeout=10,
-            stdin_data="\n".join(paths),
+            stdin_data=_swapped_names(paths),
         )
-        ignored = set(result.stdout.splitlines())
+        ignored = {name.replace("\0", "\n") for name in result.stdout.split("\n")}
         return [item_path for item_path in paths if item_path not in ignored]
 
     def _sort_paths_by_mtime(self, paths: list[str]) -> list[str]:
@@ -1249,15 +1265,14 @@ class Searcher:
             return paths
 
         script = (
-            'while IFS= read -r item || [ -n "$item" ]; do '
+            f"{_SWAP_NUL_NEWLINE} | while IFS= read -r -d '' item || [ -n \"$item\" ]; do "
             'mtime="$(stat -c%Y "$item" 2>/dev/null '
             '|| stat -f%m "$item" 2>/dev/null || true)"; '
             "printf '%s\\n' \"${mtime:-0}\"; "
             "done"
         )
         result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60,
-                                # one line per path: a name holding a newline sorts last, the rest stay aligned
-                                stdin_data="\n".join(p.replace("\n", "\r") for p in paths))
+                                stdin_data=_swapped_names(paths))
 
         mtimes = []
         for line in result.stdout.splitlines()[:len(paths)]:
@@ -1566,8 +1581,9 @@ class Searcher:
         if line_cap:  # grep/find pipelines: shell only, with the column cap
             pipeline = f"{' '.join(cmd_parts)} | {_head_records(fetch_limit, nul or bool(count_cmd))}"
             if count_cmd:  # BSD ``grep -c`` ignores --null: name the files, then count each one
-                pipeline += (f" | while IFS= read -r -d '' __f; do printf '%s\\000' \"$__f\"; "
-                             f"{count_cmd} \"$__f\" 2>/dev/null; done")
+                # A count that fails is ``?``: the row is left out and reported, never paired with the next name.
+                pipeline += (f" | while IFS= read -r -d '' __f; do __n=$({count_cmd} \"$__f\" 2>/dev/null); "
+                             "printf '%s\\000%s\\n' \"$__f\" \"${__n:-?}\"; done")
             elif not nul:
                 pipeline += f" | LC_ALL=C cut -b1-{_PATH_BYTES + _LINE_BYTES}"
             rows = _read_rows(self.shell.run(_rows_command(pipeline), timeout=60))
