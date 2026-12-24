@@ -11965,8 +11965,24 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         if not isinstance(cfg, dict) or cfg.get("pre_pr") != "on":
             return []
         script = str(root / "scripts" / "lib" / "landable.py")
-    if not os.path.isfile(script) or not refs:
+    if not refs:
         return []
+    out = []
+
+    def not_checked(ref, why):
+        _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
+        out.append((f"{ref.repo}#{ref.number}",
+                    _NotChecked(f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}")))
+
+    try:
+        with open(script, "rb") as fh:
+            fh.read(1)
+    except (FileNotFoundError, NotADirectoryError):  # truly absent: this host has no check to run
+        return []
+    except OSError as exc:  # cannot tell; launched anyway, Python would exit 2, which reads as a pass below
+        for ref in refs:
+            not_checked(ref, f"the check script cannot be read ({exc})")
+        return out
     # The verifier reads GitHub as the card's profile, never as whichever process runs complete_task (a
     # multiplexed gateway's launch env carries ANOTHER profile's HERMES_HOME and gh login; Prism 3728a4da34a1).
     # Same seam as the acceptance gate: the assignee's home, its own credentials overlaid. Unresolvable = did
@@ -11978,17 +11994,6 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
                      task_id, worker, env)
         return []
     from agent import shell_hook_spawner
-    out = []
-
-    def not_checked(ref, why):
-        _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
-        out.append((f"{ref.repo}#{ref.number}",
-                    _NotChecked(f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}")))
-
-    if not os.access(script, os.R_OK):  # Python would exit 2, which reads as a pass below
-        for ref in refs:
-            not_checked(ref, f"the check script cannot be read ({script})")
-        return out
     out_of_time = f"time limit ({_PRE_PR_BUDGET_S:.0f} s for all PRs of a handoff)"
     deadline = time.monotonic() + _PRE_PR_BUDGET_S
     for ref in refs:

@@ -325,6 +325,36 @@ def test_an_unreadable_check_script_is_not_a_pass(tmp_path, monkeypatch):
     assert all("not checked: the check script cannot be read" in text for _, text in got)
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches every directory")
+def test_a_check_script_in_a_closed_directory_is_not_an_absent_one(tmp_path, monkeypatch):
+    """isfile() is False for both, so a directory the worker may not search passed every handoff (Prism 5b5294a983ed)."""
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    lib = tmp_path / "closed"
+    lib.mkdir()
+    script = Path(os.environ["KANBAN_PRE_PR_SCRIPT"]).rename(lib / "landable.py")
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(script))
+    monkeypatch.setattr(shell_hook_spawner, "run", lambda *a, **k: pytest.fail("launched"))
+    lib.chmod(0)
+    try:
+        got = kb._pre_pr_refusals(op.extract_pr_refs("o/r#7"), task_id="t_x", worker="")
+    finally:
+        lib.chmod(0o700)
+    assert [pr for pr, _ in got] == ["o/r#7"]
+    assert "not checked: the check script cannot be read" in got[0][1]
+
+
+@pytest.mark.parametrize("absent", ["no-such-dir/landable.py", "a-file/landable.py"])
+def test_an_absent_check_script_still_passes(tmp_path, monkeypatch, absent):
+    from agent import shell_hook_spawner
+
+    (tmp_path / "a-file").write_text("")
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(tmp_path / absent))
+    monkeypatch.setattr(shell_hook_spawner, "run", lambda *a, **k: pytest.fail("launched"))
+    assert kb._pre_pr_refusals(op.extract_pr_refs("o/r#7"), task_id="t_x", worker="") == []
+
+
 @pytest.mark.parametrize("left, launched", [(4.9, False), (5.1, True)])
 def test_no_check_is_started_with_less_time_than_a_launch_may_take(tmp_path, monkeypatch, left, launched):
     """A launch with 1 ms left gave up on a healthy spawner and dropped it (15 of 25 tries), so later hook servers
