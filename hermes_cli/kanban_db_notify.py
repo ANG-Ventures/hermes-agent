@@ -770,7 +770,7 @@ def dedupe_notify_subs(conn: sqlite3.Connection, *, apply: bool = False) -> list
             with _kbc.write_txn(conn):
                 _drop_notify_subs(conn, drop)
         brief = lambda x: {"platform": x["platform"], "chat_id": x["chat_id"],
-                           "session_id": x.get("thread_id") or ""}
+                           "thread_id": x.get("thread_id") or ""}
         out.append({
             "task_id": g["task_id"], "platform": g["plat"], "reason": reason,
             "kept": brief(keep), "dropped": [brief(x) for x in drop],
