@@ -177,7 +177,20 @@ def receipt_for_response(response: Any, provider: Any, model: Any) -> Optional[d
     """The call's receipt when it went out on the exact duet route, else None (other routes unchanged)."""
     if not is_duet_route(provider):
         return None
-    return parse(getattr(response, "duet_headers", None), getattr(response, "id", None))
+    rec = parse(getattr(response, "duet_headers", None), getattr(response, "id", None))
+    counts = session_counts(getattr(response, "usage", None))
+    return {**rec, "session": counts} if counts else rec
+
+
+def session_counts(usage: Any) -> Optional[dict[str, int]]:
+    """The run's real token counts, from the shim's ``usage.duet_session``; None when absent or malformed. Provenance
+    for the cache audit (t_c3c8b86f): prompt_tokens has no cache split, so the ledger's cache columns read 0. Never
+    priced."""
+    raw = usage.get("duet_session") if isinstance(usage, dict) else getattr(usage, "duet_session", None)
+    names = ("input_tokens", "cache_read_tokens", "cache_write_tokens")
+    if not isinstance(raw, dict) or any(type(raw.get(n)) is not int or raw[n] < 0 for n in names):
+        return None
+    return {n: raw[n] for n in names}
 
 
 def price_receipt_calls(calls: list[dict]) -> tuple[Decimal, int, int]:

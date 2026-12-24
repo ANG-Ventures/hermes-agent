@@ -1262,7 +1262,7 @@ class GatewayInboundMixin(
         if op.kind == "run":
             return True, await queue_mgmt.release(self, _quick_key, source, adapter, busy=False)
         if op.is_management:
-            return True, queue_mgmt.apply_management(self, op, _quick_key, adapter)
+            return True, queue_mgmt.apply_management(self, op, _quick_key, adapter, by=event)
         has_media = bool(getattr(event, "media_urls", None))
         if not op.text and not has_media:
             return True, t("gateway.queue.usage")

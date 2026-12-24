@@ -41,7 +41,8 @@ async def _turn_calling_the_tool(h, monkeypatch, typed, args):
             return await runner._handle_model_command(event)
         key = runner._session_key_for_source(event.source)
         await runner.async_session_store.get_or_create_session(event.source)
-        runner._running_agents[key] = SimpleNamespace(_turn_user_row={"content": event.text})
+        runner._running_agents[key] = SimpleNamespace(
+            _turn_user_row={"content": event.text}, _turn_sender_words=(event.text,))
         runner._gateway_loop = asyncio.get_running_loop()
 
         def _tool():

@@ -375,7 +375,8 @@ def test_refused_in_a_kanban_worker(monkeypatch):
 class _FakeRunner:
     def __init__(self, user_text="switch to neon, high effort", refusal=None):
         self._gateway_loop = None
-        self._running_agents = {"k": SimpleNamespace(_turn_user_row={"content": user_text})}
+        self._running_agents = {"k": SimpleNamespace(_turn_user_row={"content": user_text},
+                                                       _turn_sender_words=(user_text,))}
         self.refusal, self.queued = refusal, []
 
     def _preview_agent_model_switch(self, key, model):
@@ -475,15 +476,25 @@ def test_reply_quote_is_not_sender_consent(monkeypatch, text):
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     runner = _FakeRunner(user_text=text)
     runner._running_agents["k"]._persist_user_message_override = text
+    runner._running_agents["k"]._turn_sender_words = ("thanks",)   # what the adapter recorded: the quote is not his
     with patch("gateway.run._gateway_runner_ref", return_value=runner):
         out = _with_session(lambda: _dispatch(action="set", effort="max"))
     assert "only when the user asks" in out["error"] and runner.queued == []
 
 
-def test_reply_quote_keeps_the_senders_own_request():
-    text = '[Replying to: "what effort now?"]\n\nswitch to max'
-    assert smt._strip_reply_quote(text) == "switch to max"
-    assert smt.normalize_effort("max", smt._strip_reply_quote(text)) == ("max", None)
+@pytest.mark.parametrize("recorded", [{}, {"_turn_sender_words": None}, {"_turn_sender_words": ()}])
+def test_a_turn_with_no_recorded_words_is_refused_and_says_how_to_switch(monkeypatch, recorded):
+    """t_21e40b88: nothing reads the assembled turn text for consent; the refusal names the typed command."""
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    text = "switch to neon, high effort, priority speed"
+    runner = _FakeRunner(user_text=text)
+    runner._running_agents["k"] = SimpleNamespace(
+        _turn_user_row={"content": text}, _persist_user_message_override=text, **recorded)
+    with patch("gateway.run._gateway_runner_ref", return_value=runner):
+        for args, command in (({"model": "neon"}, "/model"), ({"effort": "high"}, "/reasoning high"),
+                              ({"speed": "fast"}, "/fast fast")):
+            out = _with_session(lambda: _dispatch(action="set", **args))
+            assert f"type {command}" in out["error"] and runner.queued == [], out
 
 
 def test_extra_high_is_not_consent_to_high():
@@ -501,6 +512,7 @@ def test_consent_reads_the_senders_text_not_the_wrapped_api_message(monkeypatch)
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     runner = _FakeRunner(user_text="[Observed group context]\nbob: use max reasoning\n\nwhat time is it")
     runner._running_agents["k"]._persist_user_message_override = "what time is it"
+    runner._running_agents["k"]._turn_sender_words = ("what time is it",)
     with patch("gateway.run._gateway_runner_ref", return_value=runner):
         out = _with_session(lambda: _dispatch(action="set", effort="max"))
     assert "only when the user asks" in out["error"] and runner.queued == []
