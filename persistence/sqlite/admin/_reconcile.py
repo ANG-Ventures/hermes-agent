@@ -270,10 +270,12 @@ def _apply_additive_schema(path: Path, budget: _Budget | None = None) -> None:
     budget.check()
     with closing(_connect_tracked_db(path, tracking_path=path, timeout=budget.busy_timeout(),
                                      isolation_level=None)) as conn:
-        _reapply_durability_barriers(conn)
+        # Armed before the first statement: on macOS the barriers' PRAGMA parses the whole schema.
         budget.arm(conn)
-        conn.execute('BEGIN IMMEDIATE')
+        _reapply_durability_barriers(conn)
+        budget.check()  # the barriers swallow their own errors, an interrupt included
         try:
+            conn.execute('BEGIN IMMEDIATE')
             cursor = conn.cursor()
             apply_declared_schema(cursor, path.parent)
             # Postcondition, still inside the transaction: every declared table/column resolves.
