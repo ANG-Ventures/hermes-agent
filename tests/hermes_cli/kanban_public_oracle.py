@@ -63,6 +63,7 @@ KANBAN_PATH_PINS = ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB",
 # stays the real clock. Masked to presence only.
 VOLATILE_COLUMNS = {
     ("task_events", "boottime"),
+    ("board_identity", "board_id"),   # random, one per board file
 }
 
 # Live host measurements the dispatcher prints in its load-gate line (CPU busy
@@ -70,6 +71,7 @@ VOLATILE_COLUMNS = {
 HOST_MEASUREMENTS = (
     (re.compile(r"cpu_busy=[0-9.]+"), "cpu_busy=<host>"),
     (re.compile(r"\bload [0-9.]+ not read"), "load <host> not read"),
+    (re.compile(r"\bbrd_[0-9a-f]{16}\b"), "brd_<random>"),
 )
 
 # Home directories outside the board's effects: logs, and the config loader's

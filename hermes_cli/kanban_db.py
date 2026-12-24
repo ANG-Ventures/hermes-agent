@@ -74,6 +74,7 @@ from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_revi
 from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
+from hermes_cli import kanban_records_schema as _krs
 _log = logging.getLogger(__name__)
 
 
@@ -2607,7 +2608,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- JSON list of the closed card's artifact pointers (PR/ref, attachments, URLs, doc
     -- paths), stamped on close; retention never prunes the tasks row (t_328f78fc).
     -- NULL = never stamped, '[]' = nothing found. hermes_cli/kanban_artifact_pointer.py.
-    artifact_pointer     TEXT
+    artifact_pointer     TEXT,
+    -- Typed card records (kanban_records_schema.COLUMNS; t_f9dcfae5). NULL = not recorded.
+    close_kind           TEXT,  -- completed | superseded | duplicate | external | abandoned | not_needed
+    assignee_actor       TEXT,
+    creator_actor        TEXT,
+    home_kind            TEXT,  -- conversation | operator | none
+    home_conversation_id TEXT,
+    home_actor_id        TEXT,
+    creator_session_id   TEXT,
+    creator_class        TEXT,
+    card_kind            TEXT   -- card | delegation_unit
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2643,7 +2654,12 @@ CREATE TABLE IF NOT EXISTS task_comments (
     -- runs in that running cron attempt's script child. Never caller-supplied.
     cron_job            TEXT,
     cron_execution_id   TEXT,
-    cron_receipt_sha256 TEXT
+    cron_receipt_sha256 TEXT,
+    -- Who the author is and how that was proven (slice C1); NULL = not recorded.
+    actor_id            TEXT,
+    actor_kind          TEXT,
+    actor_proof         TEXT,
+    via_child           INTEGER
 );
 
 -- Retained across config rollback so old volatile paths stay fenced.
@@ -2705,7 +2721,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     host                TEXT,
     -- Why this run started no worker (t_4b313c15): operator | synthetic | refused.
     -- NULL = a worker ran (its `placement` event says where), the run is open, or a legacy row.
-    no_worker_class     TEXT
+    no_worker_class     TEXT,
+    role                TEXT   -- implement | review; NULL = not recorded
 );
 
 -- Files attached to a task (PDFs, images, source documents). The blob
@@ -2759,6 +2776,7 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    conversation_id TEXT,  -- the conversation a waking row wakes; NULL = not recorded
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
@@ -2846,7 +2864,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
-"""
+""" + _krs.TABLES_SQL
 
 
 def _read_dispatch_lock_holder(db_path: Path) -> dict:
@@ -18037,6 +18055,7 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs", "obligations"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+    _krs.delete_card_rows(conn, task_id)
 
 
 def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, linear_out=None) -> bool:
