@@ -2064,6 +2064,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "usage_limit": result.get("usage_limit"),
             "partial": result.get("partial", False), "completed": result.get("completed"),
             "interrupted": result.get("interrupted", False), "interrupt_message": result.get("interrupt_message"),
+            "interrupt_reason": result.get("interrupt_reason"),
             "error": result.get("error"),
             # e.g. "safeguard_refusal": the transcript-skip log names the real class (t_438a9c74).
             "error_code": result.get("error_code"),
