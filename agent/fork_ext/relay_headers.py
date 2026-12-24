@@ -174,6 +174,7 @@ def _provider_base_url(name):
 
 def reset_affinity_relay_origins() -> None:
     _origins_cache.clear()
+    _loopback_lane_origins.clear()
 
 
 def _relay_origins_of(names: frozenset) -> frozenset:
@@ -678,6 +679,9 @@ ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # gemini-elr is bundled and its registered endpoint follows GEMINI_ELR_BASE_URL, so "dials its registered
 # origin" alone would trust an off-host override. Its relay is on this machine: loopback only, like claude-duet.
 _LOOPBACK_ONLY_ELR = frozenset({"gemini-elr"})
+# Origins require_loopback_lane has admitted, so a caller that holds only the URL (an async rebuild, an
+# auxiliary task on the main runtime's endpoint) still finds the lane when the relay is on another port.
+_loopback_lane_origins: dict[str, str] = {}
 
 
 def require_loopback_lane(base_url, *names) -> None:
@@ -694,11 +698,58 @@ def require_loopback_lane(base_url, *names) -> None:
     except ValueError:
         parts, host = None, ""
     if parts is not None and parts.scheme in ("http", "https") and host in _LOOPBACK_HOSTS:
+        _loopback_lane_origins[_relay_origin(base_url)] = lane
         return
     env_var = lane.upper().replace("-", "_") + "_BASE_URL"
     raise ValueError(f"{lane} serves only a relay on this machine, but its base URL points at "
                      f"{host or 'no readable host'!r}. Nothing was sent. Unset {env_var} (or the base_url "
                      "configured for this provider), or set it to a loopback address.")
+
+
+def loopback_lane(base_url, *names) -> str:
+    """The loopback-only credit lane that ``names`` or the origin of ``base_url`` belongs to, else ``""``."""
+    lane = next((n for n in (str(name or "").strip().lower() for name in names) if n in _LOOPBACK_ONLY_ELR), "")
+    origin = "" if lane else _relay_origin(base_url)
+    if not origin or urlsplit(origin).hostname not in _LOOPBACK_HOSTS:
+        return lane
+    return _loopback_lane_origins.get(origin) or next(
+        (n for n in sorted(_LOOPBACK_ONLY_ELR) if _profile_origin(n) == origin), "")
+
+
+def loopback_lane_http_client(lane, sdk, build, **kwargs):
+    """``build(**kwargs)``, an httpx client that dials ``lane``'s relay directly and accepts no redirect.
+
+    An environment proxy or a redirect target would receive the caller key and the prompt. A 3xx answer raises
+    ``sdk``'s own error type (the SDK would wrap any other as a retryable connection error)."""
+    import httpx
+
+    from agent.anthropic_adapter import _redirect_refused_type
+
+    def refuse(response):
+        if 300 <= response.status_code < 400:
+            raise _redirect_refused_type(sdk)(
+                f"{lane}: the relay on this machine answered HTTP {response.status_code}, a redirect. It was not "
+                "followed: this lane talks only to its own relay.", response.request, body=None)
+
+    async def refuse_async(response):
+        refuse(response)
+
+    client = build(trust_env=False, follow_redirects=False, **kwargs)
+    hooks = client.event_hooks
+    hook = refuse_async if isinstance(client, httpx.AsyncClient) else refuse
+    client.event_hooks = {**hooks, "response": [*hooks["response"], hook]}
+    return client
+
+
+def loopback_lane_openai_http_client(lane, *, async_mode=False, **kwargs):
+    """:func:`loopback_lane_http_client` for the OpenAI SDK, with ``build_keepalive_http_client``'s limits."""
+    import httpx
+    import openai
+
+    return loopback_lane_http_client(
+        lane, openai, httpx.AsyncClient if async_mode else httpx.Client,
+        limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0),
+        timeout=httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0), **kwargs)
 
 
 def _registered_origin(name) -> str:

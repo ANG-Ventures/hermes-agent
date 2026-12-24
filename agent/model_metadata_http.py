@@ -70,6 +70,14 @@ def resolve_verify(base_url: str = ""):
     )
 
 
+def lane_client_policy(base_url: str) -> dict:
+    """``httpx.Client`` kwargs for a probe of *base_url*: a loopback-only credit lane is dialed directly, since a
+    probe carries its caller key. ``{}`` (the environment's proxy policy) for every other endpoint."""
+    from agent.fork_ext.relay_headers import loopback_lane
+
+    return {"trust_env": False, "follow_redirects": False} if loopback_lane(base_url) else {}
+
+
 @contextmanager
 def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     import httpx
@@ -98,8 +106,8 @@ def stream(url: str, *, headers=None, params=None, timeout=10.0, verify=None):
     with httpx.Client(
         verify=resolve_verify() if verify is None else verify,
         timeout=timeout,
-        follow_redirects=True,
         event_hooks={"request": [scope_credentials]},
+        **{"follow_redirects": True, **lane_client_policy(url)},
     ) as client:
         def fetch():
             response = client.send(client.build_request("GET", url, headers=headers, params=params), stream=True)

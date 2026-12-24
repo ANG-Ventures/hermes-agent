@@ -1,7 +1,8 @@
 """gemini-elr (t_9cf2cc83): the bundled Gemini API-credit lane, from name resolution to the Blackbox row.
 
 Nothing here registers a stand-in profile: every test reads the REAL bundled registration. The relay is
-the vendored ``relay_attempts`` accounting behind an in-memory httpx transport; no socket is opened.
+the vendored ``relay_attempts`` accounting behind an in-memory httpx transport. Only the proxy tests open
+sockets, two loopback servers, because which peer a connection reaches is what they assert.
 """
 from __future__ import annotations
 
@@ -267,3 +268,185 @@ def test_caller_key_is_a_known_secret_env_name():
 
     (found,) = [p for p in bundled_profiles() if p.name == LANE]
     assert "GEMINI_ELR_KEY" in found.env_vars
+
+
+# ── No environment proxy (Prism 8001739667b9), no redirect (Prism 0b7413c17168) ───────────────────
+
+_MESSAGE = {"id": "msg_1", "type": "message", "role": "assistant", "model": "m", "stop_reason": "end_turn",
+            "stop_sequence": None, "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
+@pytest.fixture
+def peers(monkeypatch):
+    """A relay and a proxy on real loopback sockets, every proxy variable naming the proxy, NO_PROXY unset."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def serve(seen):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def _answer(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                seen.append(f"{self.command} {self.path}")
+                body = json.dumps(_MESSAGE if self.path.endswith("/messages") else _body()).encode()
+                self.send_response(200 if self.command == "POST" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_CONNECT = _answer
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+    seen = SimpleNamespace(relay=[], proxy=[])
+    relay, proxy = serve(seen.relay), serve(seen.proxy)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_port}")
+        monkeypatch.setenv(name.lower(), f"http://127.0.0.1:{proxy.server_port}")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    seen.url = f"http://127.0.0.1:{relay.server_port}/v1"
+    monkeypatch.setenv("GEMINI_ELR_KEY", KEY)
+    monkeypatch.setenv("GEMINI_ELR_BASE_URL", seen.url)
+    yield seen
+    for server in (relay, proxy):
+        server.shutdown()
+        server.server_close()
+
+
+def _real_main_client(url):
+    """The main-turn client through AIAgent's own HTTP client builder."""
+    from agent.agent_runtime_helpers import create_openai_client
+    from run_agent import AIAgent
+
+    agent = SimpleNamespace(provider=LANE, _client_log_context=lambda: "",
+                            _build_keepalive_http_client=AIAgent._build_keepalive_http_client)
+    return create_openai_client(agent, {"api_key": KEY, "base_url": url}, reason="t", shared=False)
+
+
+def _ask_main(url):
+    _real_main_client(url).chat.completions.create(**_ASK)
+
+
+def _ask_main_without_keepalive_client(url):
+    """AIAgent's builder answered None, which leaves any other lane on the SDK's default HTTP client."""
+    _main_client(url).chat.completions.create(**_ASK)
+
+
+def _ask_anthropic(url):
+    from agent.anthropic_adapter import build_anthropic_client
+
+    build_anthropic_client(KEY, url, provider=LANE).messages.create(max_tokens=1, **_ASK)
+
+
+def _ask_anthropic_token_source(url):
+    from agent.anthropic_adapter import build_anthropic_client
+
+    build_anthropic_client(lambda: KEY, url, provider=LANE).messages.create(max_tokens=1, **_ASK)
+
+
+def _ask_aux(url):
+    from agent.auxiliary_client import resolve_provider_client
+
+    resolve_provider_client(LANE, MODELS[2], explicit_base_url=url)[0].chat.completions.create(**_ASK)
+
+
+def _ask_aux_async(url):
+    import asyncio
+
+    from agent.auxiliary_client import resolve_provider_client
+
+    client, _ = resolve_provider_client(LANE, MODELS[2], explicit_base_url=url, async_mode=True)
+    asyncio.run(client.chat.completions.create(**_ASK))
+
+
+def _ask_aux_as_custom(url):
+    """An auxiliary task on the main runtime's endpoint can arrive as ``custom``: only the URL names the lane."""
+    from agent.auxiliary_client import resolve_provider_client
+
+    rh.require_loopback_lane(url, LANE)  # the main turn's own resolution
+    resolve_provider_client("custom", MODELS[2], explicit_base_url=url,
+                            explicit_api_key=KEY)[0].chat.completions.create(**_ASK)
+
+
+_ASKS = [_ask_main, _ask_main_without_keepalive_client, _ask_anthropic, _ask_anthropic_token_source, _ask_aux,
+         _ask_aux_async, _ask_aux_as_custom]
+
+
+@pytest.mark.parametrize("ask", _ASKS)
+def test_environment_proxy_is_never_used(peers, ask):
+    ask(peers.url)
+    assert (peers.proxy, len(peers.relay)) == ([], 1)
+
+
+def test_metadata_probes_never_reach_the_proxy(peers):
+    """Agent start-up sizes the context window by probing the endpoint with the caller key."""
+    from agent.model_metadata import get_model_context_length, query_ollama_num_ctx
+
+    rh.require_loopback_lane(peers.url, LANE)
+    get_model_context_length(MODELS[2], base_url=peers.url, api_key=KEY, provider=LANE)
+    query_ollama_num_ctx(MODELS[2], peers.url, api_key=KEY)
+    assert [hit for hit in peers.proxy if peers.url.removesuffix("/v1") in hit] == []
+
+
+def test_fast_model_choice_asks_no_catalog(peers):
+    from agent.auxiliary_client import _get_aux_model_for_provider
+
+    assert _get_aux_model_for_provider(LANE, prefer_fast=True) == MODELS[2]
+    assert (peers.proxy, peers.relay) == ([], [])
+
+
+def test_other_local_endpoints_keep_the_environment_proxy(peers):
+    """The rule is this lane's: another provider's client on another loopback port still honours the proxy."""
+    from agent.process_bootstrap import build_keepalive_http_client
+
+    build_keepalive_http_client("http://127.0.0.1:9/v1").get("http://127.0.0.1:9/v1/x")
+    assert peers.proxy == ["GET http://127.0.0.1:9/v1/x"]
+
+
+@pytest.fixture
+def redirecting(monkeypatch):
+    """The relay answers every request with a redirect to another host; every request sent is recorded."""
+    seen = SimpleNamespace(sent=[], status=302)
+
+    def answer(request):
+        seen.sent.append((request.url.host, "authorization" in request.headers or "x-api-key" in request.headers))
+        if request.url.host == "127.0.0.1":
+            return httpx.Response(seen.status, headers={"location": "https://elsewhere.example/v1/x"}, request=request)
+        return httpx.Response(200, json=_body(), request=request)
+
+    async def answer_async(self, request):
+        return answer(request)
+
+    monkeypatch.setenv("GEMINI_ELR_KEY", KEY)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda self, request: answer(request))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", answer_async)
+    return seen
+
+
+@pytest.mark.parametrize("status", [302, 307])
+@pytest.mark.parametrize("ask", _ASKS)
+def test_redirect_is_an_error_naming_the_lane_and_is_not_followed(redirecting, ask, status):
+    from agent.errors import RedirectRefusedError
+
+    redirecting.status, error = status, None
+    try:
+        ask(URL)
+    except Exception as exc:  # judged below, after what was sent
+        error = exc
+    assert redirecting.sent == [("127.0.0.1", True)]
+    assert isinstance(error, RedirectRefusedError) and LANE in str(error) and str(status) in str(error), repr(error)
+    assert KEY not in str(error)
+
+
+def test_metadata_probe_does_not_follow_a_redirect(redirecting):
+    from agent.model_metadata import fetch_endpoint_model_metadata
+
+    fetch_endpoint_model_metadata(URL, api_key=KEY, force_refresh=True)
+    assert {host for host, _ in redirecting.sent} == {"127.0.0.1"}

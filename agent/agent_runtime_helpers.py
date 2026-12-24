@@ -1760,9 +1760,9 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     client_kwargs = dict(client_kwargs)
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
-    from agent.fork_ext.relay_headers import require_loopback_lane
-    require_loopback_lane(client_kwargs.get("base_url"), getattr(agent, "provider", ""),
-                          getattr(agent, "requested_provider", ""))
+    from agent.fork_ext.relay_headers import loopback_lane, loopback_lane_openai_http_client, require_loopback_lane
+    route = (client_kwargs.get("base_url"), getattr(agent, "provider", ""), getattr(agent, "requested_provider", ""))
+    require_loopback_lane(*route)
     try:
         from providers import get_provider_profile
 
@@ -1828,6 +1828,8 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         configure_bedrock_openai_client_kwargs(
             client_kwargs, timeout=timeout if isinstance(timeout, (int, float)) else None,
         )
+    if lane := loopback_lane(*route):
+        client_kwargs["http_client"] = loopback_lane_openai_http_client(lane, verify=httpx_verify)
     if "http_client" not in client_kwargs:
         keepalive_http = agent._build_keepalive_http_client(client_kwargs.get("base_url", ""), verify=httpx_verify)
         if keepalive_http is not None:
