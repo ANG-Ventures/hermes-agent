@@ -33,7 +33,7 @@ def identity_route_error(url: str) -> Optional[str]:
         site = f"https://{parts.hostname}{parts.path}"
         r = subprocess.run([sys.executable, str(script), "pick", f"--site={site}"], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=_PICK_TIMEOUT_S)
+                           timeout=_PICK_TIMEOUT_S, check=False)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         logger.warning("browser identity route lookup failed, navigation allowed: %s", type(e).__name__)
         return None
