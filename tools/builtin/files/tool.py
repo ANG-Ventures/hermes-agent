@@ -260,17 +260,19 @@ def _resolved_match_path(path: str, task_id: str) -> str:
         return path
 
 
-def _filter_read_blocked_search_results(result, task_id: str = "default") -> int:
+def _filter_read_blocked_search_results(result, task_id: str = "default", ran_in: str = "") -> int:
     """Remove credential/cache/env paths from a SearchResult in-place; return the omitted count.
 
     Each path is resolved against the task cwd first (search backends may
-    return cwd-relative paths; the process cwd can differ).
+    return cwd-relative paths; the process cwd can differ), and against ``ran_in``, the directory the
+    search ran in: tasks share one shell, so another task's ``cd`` moves it away from this task's cwd.
     """
     omitted = 0
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)):
+        if get_read_block_error(_resolved_match_path(path, task_id)) or (
+                ran_in and get_read_block_error(os.path.join(ran_in, path))):
             omitted += 1
             return False
         return True
@@ -1303,10 +1305,12 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         if cached_search_nf is not None:
             return cached_search_nf
 
-        result = _get_file_ops(task_id).search(
+        ops = _get_file_ops(task_id)
+        ran_in = ops.shell.cwd
+        result = ops.search(
             pattern=pattern, path=path, target=target, file_glob=file_glob,
             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
-        omitted = _filter_read_blocked_search_results(result, task_id)
+        omitted = _filter_read_blocked_search_results(result, task_id, ran_in)
         for m in getattr(result, "matches", None) or ():
             if getattr(m, "content", None):
                 m.content = redact_sensitive_text(

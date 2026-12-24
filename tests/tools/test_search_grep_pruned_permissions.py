@@ -6,7 +6,7 @@ With ``rg`` unavailable, a search rooted under a dot-directory takes the
 as a confident, warning-free result (find exits 1 with a nonempty payload and
 its ``find: '<dir>': Permission denied`` diagnostic never reached the parser).
 
-Contract: the matches (or counts) are returned AND the skipped path is named in
+Contract: the matches (or counts) are returned AND the skipped path is counted in
 ``warning``; clean searches stay warning-free.
 """
 
@@ -67,27 +67,27 @@ def locked_dir(hidden_root):
 
 
 @live
-def test_content_mode_partial_results_name_unreadable_subtree(
+def test_content_mode_partial_results_count_unreadable_subtree(
         hidden_root, locked_dir, monkeypatch):
     result = _grep_only_ops(hidden_root, monkeypatch).search(
         "needle", path=str(hidden_root), target="content")
 
     assert result.error is None
     assert [m.path for m in result.matches] == [str(hidden_root / "open" / "a.txt")]
-    assert "unreadable path" in (result.warning or "")
-    assert str(locked_dir) in (result.warning or "")
+    assert "Skipped 1 unreadable path(s)" in (result.warning or "")
+    assert str(locked_dir) not in result.warning
 
 
 @live
-def test_count_mode_partial_results_name_unreadable_subtree(
+def test_count_mode_partial_results_count_unreadable_subtree(
         hidden_root, locked_dir, monkeypatch):
     result = _grep_only_ops(hidden_root, monkeypatch).search(
         "needle", path=str(hidden_root), target="content", output_mode="count")
 
     assert result.error is None
     assert result.counts == {str(hidden_root / "open" / "a.txt"): 1}
-    assert "unreadable path" in (result.warning or "")
-    assert str(locked_dir) in (result.warning or "")
+    assert "Skipped 1 unreadable path(s)" in (result.warning or "")
+    assert str(locked_dir) not in result.warning
 
 
 @live
@@ -98,7 +98,7 @@ def test_no_match_beside_unreadable_subtree_still_warns(
 
     assert result.error is None
     assert result.total_count == 0
-    assert str(locked_dir) in (result.warning or "")
+    assert "Skipped 1 unreadable path(s)" in (result.warning or "")
 
 
 @live
@@ -127,12 +127,12 @@ def test_clean_no_match_has_no_warning(hidden_root, monkeypatch, output_mode):
 def test_find_permission_diagnostic_is_recognized_in_both_quote_styles(quoted):
     line = f"find: {quoted}: Permission denied"
 
-    found = _read_diagnostics(line, ["/r"], lambda path: False)
-    assert found.permission_only and found.skipped == ["/r/locked"]
+    found = _read_diagnostics(line, ["/r"])
+    assert found.permission_only and found.skipped == 1
     rows = _read_rows(ExecuteResult(stdout=f"\0/r/a.txt\x001:needle\n\0\0{line}"))
     assert (rows.diagnostics, rows.text) == (line, "/r/a.txt\x001:needle\n")
 
 
 def test_unrecognized_find_diagnostic_is_not_a_permission_error():
     line = "find: \u2018/r\u2019: No such file or directory"
-    assert not _read_diagnostics(line, ["/r"], lambda path: False).permission_only
+    assert not _read_diagnostics(line, ["/r"]).permission_only

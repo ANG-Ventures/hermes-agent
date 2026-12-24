@@ -343,10 +343,11 @@ def test_old_rg_exit2_keeps_status_and_tags_stderr(tmp_path, old_rg, monkeypatch
         failing.chmod(0o755)
         res = searcher._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", 1, rg_executable=str(failing))
         assert not res.matches
-        if unreadable:  # nothing readable is an empty result that names the path, not a failed search
-            assert res.error is None and res.skipped_paths == [named]
+        assert named not in f"{res.error} {res.warning}"
+        if unreadable:  # nothing readable is an empty result that counts the path, not a failed search
+            assert res.error is None and res.skipped_count == 1
         else:
-            assert res.error is not None and error in res.error
+            assert res.error is not None and "not shown" in res.error
 
 
 @pytest.mark.parametrize("native", ["0", "1"])
