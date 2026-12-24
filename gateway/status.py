@@ -784,6 +784,11 @@ def gateway_spawn_intent_subcommand(command: str | None) -> str | None:
     direct = _gateway_command_subcommand(command)
     if direct is not None or not command:
         return direct
+    # Every match below needs the word itself, or a base64 launcher that can hide it. Without either, skip the
+    # suffix walk: it re-tokenizes the rest per token, 0.25 s for a terminal tool's 9 KB `bash -c` wrapper.
+    lowered = command.lower()
+    if "gateway" not in lowered and "b64decode" not in lowered:
+        return None
     try:
         raw_tokens = shlex.split(command, posix=False)
     except ValueError:

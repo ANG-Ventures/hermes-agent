@@ -9,8 +9,11 @@ process and ``status``/``start`` report false positives.
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
+from gateway import status
 from gateway.status import (
     gateway_spawn_intent_subcommand as spawn_intent,
     looks_like_gateway_command_line as matches,
@@ -154,6 +157,21 @@ def test_spawn_intent_keeps_read_only_subcommands_spawnable():
 
 def test_spawn_intent_ignores_inline_source_without_a_gateway_argv():
     assert spawn_intent('python -c "import time; time.sleep(1)" 14980') is None
+
+
+def test_spawn_intent_reads_a_long_shell_wrapper_once(monkeypatch):
+    """A terminal tool's `bash -c` wrapper is ~700 tokens; matching every suffix cost 0.25 s per spawn."""
+    calls = []
+    monkeypatch.setattr(status, "_gateway_command_subcommand", lambda cmd: calls.append(cmd))
+    assert spawn_intent("bash -c " + "x=${A-} " * 700) is None
+    assert len(calls) == 1
+
+
+def test_spawn_intent_opens_a_base64_launcher_behind_a_wrapper():
+    """The one gateway spawn whose command line does not contain the word."""
+    source = base64.b64encode(b"import os, re, sys\nfrom gateway.run import main\nsys.exit(main())").decode()
+    cmd = f'python -c "import os" 14980 python -c "import base64; exec(base64.b64decode(\'{source}\'))"'
+    assert "gateway" not in cmd.lower() and spawn_intent(cmd) == "run"
 
 
 # Atomic Hermes' bundled desktop runner (regression for #22418): it shares

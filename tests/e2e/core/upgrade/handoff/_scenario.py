@@ -617,8 +617,10 @@ def worker_handoff_verdict(o) -> str:
     if first.get("outcome") == "crashed":
         sid = re.search(r"(?m)^Session:\s*(\S+)", first_log)
         # The failed import can reach the model as a tool error it answers over, so the worker's own log
-        # ends in its reply; the traceback is then only in errors.log.
-        m = _CANNOT_IMPORT.search(first_log) or (sid and next(filter(None, (
+        # ends in its reply; the traceback is then only in errors.log. A log that names its own end
+        # (an error's ``Details:`` line, a signal) is taken at its word.
+        explained = re.search(r"(?m)^Details:|\bterminated\b", first_log)
+        m = _CANNOT_IMPORT.search(first_log) or (sid and not explained and next(filter(None, (
             _CANNOT_IMPORT.search(r) for r in re.split(r"(?m)^(?=\d{4}-\d{2}-\d{2} )", o.errors_log or "")
             if f"[{sid.group(1)}]" in r)), None))
         if m:

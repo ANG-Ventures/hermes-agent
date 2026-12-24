@@ -115,7 +115,7 @@
               "type": "object"
             },
             "placement": {
-              "description": "Optional. 'pool' = run this child's terminal, file and execute_code commands on a fleet pool host (ci-box, ace-ai, ...) leased from the allocator, as the pool worker account with that host's own credentials; its model loop and the web/browser/kanban/memory tools stay here. Use it only for a child that needs nothing but a repo at a ref it can fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, macOS tools) and must not edit your checkout (its edits stay on that host unless it pushes). Honoured only when delegation.pool_placement is opt_in; otherwise, or when no host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. 'studio' = this child needs this host (the live state above) and must never go to the pool. While the operator has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. The dispatch result's `placement` list says where each task runs.",
+              "description": "Optional. 'pool' = run this child's terminal, file and execute_code commands on a fleet pool host (ci-box, ace-ai, ...) leased from the allocator, as the pool worker account with that host's own credentials; its model loop and the web/browser/kanban/memory tools stay here. Use it only for a child that needs nothing but a repo at a ref it can fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, macOS tools) and must not edit your checkout (its edits stay on that host unless it pushes). Honoured only when delegation.pool_placement is on; otherwise, or when no host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. 'studio' = this child needs this host (the live state above) and must never go to the pool. While the operator has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. The dispatch result's `placement` list says where each task runs.",
               "enum": [
                 "pool",
                 "studio"
@@ -142,6 +142,10 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "studio_reason": {
+              "description": "Only with placement='studio': what this child needs that exists only on this host. Required (non-blank) when delegation.pool_placement is default; shown in the dispatch reply and the child's goal.",
+              "type": "string"
             }
           },
           "required": [

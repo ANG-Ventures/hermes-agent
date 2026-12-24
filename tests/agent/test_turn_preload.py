@@ -154,6 +154,11 @@ def test_worker_handoff_n1_gate_matches_only_first_run_tool_executor_import_cras
     )
     assert re.search(pattern, worker_handoff_verdict(make_outcome(log_run1, matching_trace)))
 
+    # The model answered over the failed import: the worker's log ends in its reply, only errors.log names it.
+    answered = "Session: local-1\ncard closed\n[kanban-worker-exit] rc=0\n"
+    assert re.search(pattern, worker_handoff_verdict(make_outcome(answered, matching_trace)))
+    assert not re.search(pattern, worker_handoff_verdict(make_outcome(answered)))
+
     missing_mod = "Session: local-1\nDetails: No module named 'unrelated_pkg'\n[kanban-worker-exit] rc=1\n"
     assert not re.search(pattern, worker_handoff_verdict(make_outcome(missing_mod, matching_trace)))
 

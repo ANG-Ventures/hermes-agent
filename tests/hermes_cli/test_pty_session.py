@@ -753,7 +753,8 @@ def test_hosts_pid_sees_the_lease_holding_grandchild_of_a_real_pty():
     )
     try:
         out, deadline = b"", time.monotonic() + 10
-        while b"CHILD" not in out and time.monotonic() < deadline:
+        # Up to the newline: an unbuffered child writes the word, the pid and the newline one by one.
+        while b"\n" not in out.partition(b"CHILD")[2] and time.monotonic() < deadline:
             out += bridge.read(timeout=0.2) or b""
         grandchild = int(out.split(b"CHILD", 1)[1].split()[0])
         session = PtySession("tok", bridge, buffer_cap=8, read_timeout=0.01)
