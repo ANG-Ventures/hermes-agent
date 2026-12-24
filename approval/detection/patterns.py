@@ -32,8 +32,10 @@ from approval.detection.grep_spans import _grep_safe_detection_variant, _quoted_
 from approval.detection.hermes_store import _HERMES_HOME_BARE, _HERMES_STORE_FILE, _HERMES_STORE_PATH, _HERMES_STORE_ROOT
 from approval.detection.home_fold import _rewrite_resolved_hermes_home, _rewrite_resolved_user_home
 from approval.detection.shell_tokens import _shell_tokens_with_spans
+from approval.detection.rule_search import COMMAND_START as _COMMAND_START, RE_FLAGS as _RE_FLAGS, LiveRules, Rule, RuleTable
 from approval.detection.windows_hardline import whatif_preview_is_real, windows_hardline_patterns, windows_whatif_strict_patterns
 from approval.detection.applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRIPT_RISKY_DESCRIPTION, classify_osascript
+from approval.detection.prompt_expansion import _may_expand_prompt_string
 from approval.detection.quoted_args import unquoted_word_variant
 from approval.detection.quoted_newlines import _mask_quoted_newlines
 from approval.detection.variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
@@ -129,11 +131,6 @@ _WRITE_TARGET_BOUNDARY = r'(?=[\s;&|<>"\']|$)'
 _CMD_PATH = r'(?:/?+(?:[^\s/)=<>]++/)*+)?+'
 _MULTI_CALL_PREFIX = r'(?:' + _CMD_PATH + r'(?:busybox|toybox)\b\s++)?+'
 
-# Every run is possessive: a failed command-name match must not re-split a whitespace run between the
-# leading and trailing \s (cubic on a long blank-line run, and re.search holds the GIL while it runs).
-# Only the last newline of a whitespace run starts a match: an earlier one consumes the same run and
-# reaches the same command word, so trying each would rescan the run once per newline.
-_COMMAND_START = r'(?:^|\n(?![^\S\n]*+\n)|`|\$\()\s*+'
 _COMMAND_PREFIX = (
     r'(?:sudo\s++(?:-[^\s]++\s++)*+)?' r'(?:env\s++(?:\w+=\S*+\s++)*+)?'  # optional sudo with flags, env VAR=VAL pairs
     r'(?:(?:exec|nohup|setsid|time)\s++)*+' r'\s*+'  # optional wrapper commands
@@ -230,17 +227,17 @@ HARDLINE_PATTERNS = [
 
 # Pre-compiled at module load so the hot-path matcher never pays the cold re.compile fan-out
 # (re._cache can be evicted by unrelated regex work).
-_RE_FLAGS = re.IGNORECASE | re.DOTALL
 # Positionless hardline rules matched against quote-masked variants (see above).
 _QUOTE_MASKED_HARDLINE_DESCRIPTIONS = frozenset({"redirect to raw block device", "fork bomb"})
 HARDLINE_PATTERNS_COMPILED = [
-    (re.compile(p, _RE_FLAGS), d, d in _QUOTE_MASKED_HARDLINE_DESCRIPTIONS) for p, d in HARDLINE_PATTERNS
+    (Rule(p), d, d in _QUOTE_MASKED_HARDLINE_DESCRIPTIONS) for p, d in HARDLINE_PATTERNS
 ]
 _WHATIF_STRICT = windows_whatif_strict_patterns(_CMDPOS)
 _HARDLINE_PATTERNS_NO_WHATIF = [
-    (re.compile(_WHATIF_STRICT[d], _RE_FLAGS), d, q) if d in _WHATIF_STRICT else (r, d, q)
+    (Rule(_WHATIF_STRICT[d]), d, q) if d in _WHATIF_STRICT else (r, d, q)
     for r, d, q in HARDLINE_PATTERNS_COMPILED
 ]
+_HARDLINE_TABLE, _HARDLINE_TABLE_NO_WHATIF = RuleTable(HARDLINE_PATTERNS_COMPILED), RuleTable(_HARDLINE_PATTERNS_NO_WHATIF)
 # Commands that hand a quoted argument to another shell to EXECUTE: quoted text is code, not
 # prose, so quote-masked hardline rules scan the raw string.
 _SHELL_CARRIER_NAMES = frozenset({"eval", "sh", "bash", "zsh", "ksh", "dash", "source", "."})
@@ -398,7 +395,8 @@ def _reboot_shutdown_allowed() -> bool:
 
 def detect_hardline_command(command: str) -> tuple:
     """Check hardline patterns (NEVER bypassable, even in YOLO) -> (is_hardline, description). The size
-    and real-nesting limits refuse. A scan that runs out of its step budget refuses only when the
+    and real-nesting limits refuse, and so does running out of CPU time: what a slow host left unread may
+    hold what a fast one refuses. A scan that runs out of its step budget refuses only when the
     linear :func:`_hardline_fallback` matches a rule; otherwise it returns (False, None) and
     :func:`detect_dangerous_command` reports it as a finding only a human may approve, once."""
     complete = True
@@ -407,9 +405,16 @@ def detect_hardline_command(command: str) -> tuple:
             verdict = _detect_hardline_command(command)
     except RecursionError:
         verdict = (True, _PARSER_LIMIT_DESCRIPTION)
+    except _parser_budget.ScanTimeExceeded:
+        verdict, complete = (True, _PARSER_LIMIT_DESCRIPTION), False
     except _parser_budget.ParserBudgetExceeded:
-        fallback = _hardline_fallback(command)
-        verdict, complete = ((True, fallback + _FALLBACK_MATCH_SUFFIX) if fallback else (False, None)), False
+        complete = False
+        try:
+            with _parser_budget.parser_budget(command):
+                fallback = _hardline_fallback(command)
+            verdict = (True, fallback + _FALLBACK_MATCH_SUFFIX) if fallback else (False, None)
+        except _parser_budget.ParserBudgetExceeded:
+            verdict = (True, _PARSER_LIMIT_DESCRIPTION)  # not even the quick read finished: nothing vouches for it
     _parser_budget.record_scan(command, complete)
     return verdict
 
@@ -435,52 +440,26 @@ def _hardline_fallback(command: str) -> str | None:
     (false refusals) and adds no super-linear pattern. It is not complete: what it misses gets the
     human-only once/deny prompt."""
     allow_reboot = _reboot_shutdown_allowed()
+    rules = LiveRules(_HARDLINE_TABLE)
     for text in (command, expand_ansi_c_quotes(command), _normalize_command_for_detection(command)):
         lowered = text.lower()
         unquoted = lowered.replace("'", "").replace('"', "")
         for variant in (lowered, _FALLBACK_COMMAND_START_RE.sub("\n", lowered),
                         unquoted, _FALLBACK_UNQUOTED_START_RE.sub("\n", unquoted)):
-            for pattern_re, description, _quote_masked in HARDLINE_PATTERNS_COMPILED:
+            for pattern_re, description, _quote_masked in rules.for_variant(variant):
                 if pattern_re.search(variant) and not (allow_reboot and description in _REBOOT_HARDLINE_DESCS):
                     return description
     return None
 
 
 def hardline_scan_incomplete(command: str) -> bool:
-    """True when the hardline scan of *command* ran out of budget before reading all of it, or when
-    the command may expand text as a prompt string (:func:`_may_expand_prompt_string`)."""
-    complete = _parser_budget.recorded_scan(command)
-    if complete is None:
+    """True when the hardline scan or the sudo stdin check of *command* stopped before reading all of
+    it, or when the command may expand text as a prompt string (:func:`_may_expand_prompt_string`)."""
+    from approval.detection.sudo_stdin import sudo_scan_incomplete  # health: allow PLC0415 -- the guard module builds on this module's shell parser
+    if (complete := _parser_budget.recorded_scan(command)) is None:
         detect_hardline_command(command)
         complete = _parser_budget.recorded_scan(command)
-    return complete is False or _may_expand_prompt_string(command)
-
-
-# Bash expands `${name@P}` and, under `set -x`, PS4 as prompt strings: prompt escapes are decoded
-# (`\140` is a backtick) and, with `promptvars` on (the default), command substitution then runs, so
-# a value that reads as data (`a='\140touch marker\140'`) executes when expanded. The other
-# @-transforms (Q K k A a E u U L) do not prompt-expand: they produce a word that is not re-parsed —
-# no more hidden than a plain `$name`.
-_QUOTE_CHARS = str.maketrans("", "", "'\"\\")
-
-
-def _may_expand_prompt_string(command: str) -> bool:
-    """Whether *command* contains ``@P}`` or names PS4, wherever it appears.
-
-    Bash only accepts the operator as a literal ``@P}`` (modulo backslash-newline), so the text test
-    is exact for what runs, but where it runs is not judged: heredoc bodies, ANSI-C quoting, quotes
-    inside ``$(…)`` and carriers such as ``xargs bash -c`` or ``trap`` make a quote or comment walk
-    disagree with bash. A quoted or commented mention is flagged too. PS4 is matched as a substring
-    with quotes and backslashes removed (``export P"S4"=…`` assigns it), with no name boundary: an
-    option cluster can carry the name (``printf -vPS4``), so ``GPS4`` or ``$PS40`` prompt too. Both
-    checks also run on the ``$'…'``-decoded text, as the hardline floor reads it: a shell started
-    with ``bash -c $'${a@\\x50}'`` reads the decoded operator. Both are linear in the length."""
-    return any(_names_prompt_expansion(text) for text in (command, expand_ansi_c_quotes(command)))
-
-
-def _names_prompt_expansion(command: str) -> bool:
-    text = command.replace("\\\n", "")  # bash joins backslash-newline before it reads `${`
-    return "@P}" in text or "PS4" in text.translate(_QUOTE_CHARS)
+    return complete is not True or _may_expand_prompt_string(command) or sudo_scan_incomplete(command)
 
 
 def _detect_hardline_command(command: str, *, read_data_bodies: bool = False) -> tuple:
@@ -503,13 +482,14 @@ def _detect_hardline_command(command: str, *, read_data_bodies: bool = False) ->
 
     # The -WhatIf preview exemption holds only when every guarded statement previews on its own (judged on the raw
     # command: masking a quoted newline joins statements); otherwise those rules apply without it.
-    patterns = HARDLINE_PATTERNS_COMPILED
+    table = _HARDLINE_TABLE
     if "whatif" in command.lower() and not whatif_preview_is_real(command):
-        patterns = _HARDLINE_PATTERNS_NO_WHATIF
+        table = _HARDLINE_TABLE_NO_WHATIF
+    rules = LiveRules(table)
     capped: list[str] = []
     for command_variant in hardline_detection_variants(command, capped=capped):
         variant_lower = command_variant.lower()
-        for pattern_re, description, quote_masked in patterns:
+        for pattern_re, description, quote_masked in rules.for_variant(command_variant):
             if not pattern_re.search(variant_lower):
                 continue
             # Positionless rules see quoted prose as DATA, except under shell carriers
@@ -943,10 +923,26 @@ _CUSTOM_MATCHERS = {
     _DEV_TCP_REDIRECT_DESCRIPTION: _DevSocketRedirectMatcher,
     _DOWNLOAD_THEN_RUN_DESCRIPTION: lambda: DownloadThenRunMatcher(_SHELL_NAMES_RE),
 }
+# Directories before a file name decide nothing after `.*` or at the start of a rule, but were read again from every `/`.
+_PATH_DIRS = r"""(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*"""
+_DIRLESS_FORMS = [
+    (r"""\btee\b.*["\']?""" + _PROJECT_SENSITIVE_WRITE_TARGET,
+     r"\btee\b.*" + _PROJECT_SENSITIVE_WRITE_TARGET.replace(_PATH_DIRS, "")),
+    (_SECRET_FILE + r"[^|;&\n]*\|", _SECRET_FILE.replace(_PATH_DIRS, "") + r"[^|;&\n]*\|"),
+]
+
+
+def _dirless(pattern: str) -> str:
+    return functools.reduce(lambda text, form: text.replace(*form), _DIRLESS_FORMS, pattern)
+
+
 DANGEROUS_PATTERNS_COMPILED = [
-    (_CUSTOM_MATCHERS[d]() if d in _CUSTOM_MATCHERS else re.compile(p, _RE_FLAGS), d)
+    (_CUSTOM_MATCHERS[d]() if d in _CUSTOM_MATCHERS
+     else re.compile(p, _RE_FLAGS) if d == _CREDENTIAL_UPLOAD_DESCRIPTION  # its every match is looked at
+     else Rule(_dirless(p)), d)
     for p, d in DANGEROUS_PATTERNS
 ]
+_DANGEROUS_TABLE = RuleTable(DANGEROUS_PATTERNS_COMPILED)
 # Dynamic-word rules look for glob/brace characters, which are ordinary data inside quotes
 # (`find . -name 'log-del*'`), so they scan the quote-masked variant like the positionless hardline rules.
 _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS = frozenset({
@@ -1198,6 +1194,7 @@ def _shell_segment_tokens(segment: str, start: int) -> list[str] | None:
     """Tokenize an already-bounded command segment. ``None`` distinguishes malformed quoting from
     an empty segment so callers can fail closed for a program-bearing option rather than silently
     skip it."""
+    _parser_budget.check_time()
     try:
         lexer = shlex.shlex(segment[start:], posix=True, punctuation_chars="<>")
         lexer.whitespace_split, lexer.commenters = True, ""
@@ -1345,9 +1342,11 @@ def _execution_flag_findings(command: str):
     for segment in _iter_top_level_shell_segments(command):
         for start, _, word in _iter_shell_command_word_spans(segment):
             executable = _deobfuscate_shell_word_for_detection(word)
-            tokens = _shell_segment_tokens(segment, start)
             executable_name = os.path.basename(executable).lower()
             family = _interpreter_family(executable)
+            if family is None and executable_name not in _SHELL_NAMES and executable_name not in _READ_TOOL_EXEC_FLAGS:
+                continue  # nothing below reads its arguments, and lexing the rest from every word is quadratic
+            tokens = _shell_segment_tokens(segment, start)
             if tokens is None:
                 if family is not None or executable_name in _READ_TOOL_EXEC_FLAGS:
                     yield (_MALFORMED_EXEC_DESCRIPTION, None)
@@ -1974,16 +1973,16 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
         # First, on the raw command: the osascript keys are manual-only, so they must lead the findings
         # (`do shell script "rm ..."` would otherwise surface as a guardian-reviewable rm rule).
         yield from sorted(classify_osascript(unicodedata.normalize("NFKC", command.replace("\x00", ""))))
-    patterns = DANGEROUS_PATTERNS_COMPILED if only is None else [
-        (pattern_re, description) for pattern_re, description in DANGEROUS_PATTERNS_COMPILED if description in only
-    ]
-    if not _reboot_shutdown_allowed():  # the fork's reboot rows exist only for the opt-in; else hardline answers
-        patterns = [row for row in patterns if row[1] not in _REBOOT_HARDLINE_DESCS]
+    # the fork's reboot rows exist only for the opt-in; else hardline answers
+    skipped = frozenset() if _reboot_shutdown_allowed() else _REBOOT_HARDLINE_DESCS
+    rules = LiveRules(_DANGEROUS_TABLE)
     capped: list[str] = []
     for command_variant in _command_detection_variants(command, capped=capped):
         command_lower = _lower_preserving_flags(command_variant)
         masked_lower: str | None = None
-        for pattern_re, description in patterns:
+        for pattern_re, description in rules.for_variant(command_variant):
+            if description in skipped or (only is not None and description not in only):
+                continue
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS or description == _PS_PIPE_ALIAS_DESCRIPTION:
                 if masked_lower is None:
                     # Masked prose is a long run of spaces, on which these rules backtrack for seconds.
@@ -2049,6 +2048,7 @@ def detect_content_rule_keys(command: str) -> list[str]:
         with _parser_budget.parser_budget(command):
             return list(dict.fromkeys(_iter_dangerous_descriptions(command, only=_CONTENT_RULE_DESCRIPTIONS)))
     except (_parser_budget.ParserBudgetExceeded, RecursionError):
-        # Safe only because the hardline scan walks every variant under an equal budget, so it ran
-        # out too, and the gates then require a one-shot approval for the whole command (pinned).
-        return []
+        # The hardline scan walks every variant under an equal step budget, so it usually ran out too, and the
+        # gates then require a one-shot approval for the whole command (pinned). Its CPU time is its own, though:
+        # when it did finish, say here that this scan did not.
+        return [] if hardline_scan_incomplete(command) else [_SCAN_INCOMPLETE_DESCRIPTION]

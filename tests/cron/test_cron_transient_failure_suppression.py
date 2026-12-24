@@ -74,6 +74,14 @@ def test_rate_limit_is_transient():
     assert sched._is_transient_cron_failure(RATE_LIMIT) is True
 
 
+def test_429_inside_an_id_is_not_transient():
+    """12-23 16:16 blackbox-orphan-guard: turn ids in its findings held these two and its page was suppressed."""
+    findings = ("Script exited with code 1\nstdout:\nblackbox: 193 turn(s) have no turns row\n"
+                "  c67f709a-8a30-429a-bea3-c1c1, bf39-20158bca2b7d:429d7ad2")
+    assert sched._is_transient_cron_failure(findings) is False
+    assert sched._is_transient_cron_failure("HTTP 429: slow down") is True
+
+
 def test_timeout_is_transient():
     assert sched._is_transient_cron_failure(TIMEOUT) is True
 

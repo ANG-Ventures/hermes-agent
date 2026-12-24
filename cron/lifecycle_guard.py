@@ -145,6 +145,8 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bhermes\b[^\n;|&]*\bgateway)"
     r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bgateway\b[^\n;|&]*\bhermes)"
 )
+# Every branch above names hermes. Asked first: 100 KB of `kill` without it took over a minute to search.
+_NAMES_HERMES_RE = re.compile(r"(?i)hermes")
 
 
 # A lifecycle command wrapped in an ssh invocation targets a *remote* host's
@@ -1065,7 +1067,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # Collapse POSIX shell line-continuations first (#62891) so a multi-line
     # invocation cannot slip past the `[^\\n]*` branches.
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    for match in _GATEWAY_LIFECYCLE_PATTERN.finditer(normalized):
+    for match in _GATEWAY_LIFECYCLE_PATTERN.finditer(normalized) if _NAMES_HERMES_RE.search(normalized) else ():
         # ssh-wrapped remote lifecycle commands are legitimate fleet ops.
         if _match_is_ssh_remote(normalized, match.start()):
             continue
@@ -1124,7 +1126,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     #     blocked) and the match must be the Branch-A `hermes …` form.
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
-        if not joined:
+        if not _NAMES_HERMES_RE.search(joined):
             continue
         if _SSH_COMMAND_RE.search(joined) and not _LOOPBACK_HOST_RE.search(joined):
             continue
@@ -3061,7 +3063,6 @@ def _mask_quoted_argument_data(text: str) -> str:
     i, n = 0, len(text)
     seg_start = 0
     changed = False
-    line_start = 0
     line_unmaskable = bool(_LINE_FEEDS_EXECUTOR_RE.search(text[: text.find("\n") if "\n" in text else n]))
     while i < n:
         ch = text[i]
@@ -3082,7 +3083,6 @@ def _mask_quoted_argument_data(text: str) -> str:
             i += 1
             seg_start = i
             if ch == "\n":
-                line_start = i
                 nl = text.find("\n", i)
                 line_unmaskable = bool(_LINE_FEEDS_EXECUTOR_RE.search(text[i: n if nl == -1 else nl]))
             continue

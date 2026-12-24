@@ -228,8 +228,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return 0.0 if self.started_at is None else time.monotonic() - self.started_at
 
     # Active-work accounting
-    def _active_work_count(self) -> int:
-        """All agent work the gateway must expose and drain as one total."""
+    def _active_work_count(self, delegations: Optional[int] = None) -> int:
+        """All agent work the gateway must expose and drain as one total. ``delegations``: that count
+        when the caller already read it off the loop."""
         return (
             self._running_agent_count()
             + managed_turn_count(self)
@@ -239,7 +240,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             # /compress builds a throwaway AIAgent off ``_running_agents``; a restart armed by an
             # unrelated session once SIGTERMed a 792-message compaction 73s in (2026-08-10).
             + self._active_compaction_count()
-            + _active_async_delegation_count()
+            + (_active_async_delegation_count() if delegations is None else delegations)
         )
 
     @staticmethod
@@ -764,6 +765,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     self._persist_active_agents()
                 else:
                     self._exit_external_drain()
+                    await self._republish_dropped_work_count()  # ty: ignore[missing-attribute]  # cache mixin
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

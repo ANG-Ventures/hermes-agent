@@ -59,6 +59,20 @@ def packaged_git(child_env, monkeypatch):
         yield entry, writable / entry.name
 
 
+def _shell_only(root):
+    """A copytree ``ignore`` that keeps what a login bash needs to start and find git and ssh:
+    ``etc`` and the program dirs. The rest of a Git install (``git-core``, perl, docs) is never
+    run here, and this test copies and hashes the tree several times over."""
+    keep = {".": {"bin", "cmd", "etc", "usr", "mingw64", "ucrt64", "clangarm64"}}
+    keep.update(dict.fromkeys(("usr", "mingw64", "ucrt64", "clangarm64"), {"bin"}))
+
+    def ignore(directory, names):
+        kept = keep.get(Path(directory).relative_to(root).as_posix())
+        return [] if kept is None else [n for n in names if n not in kept]
+
+    return ignore
+
+
 @pytest.mark.platforms("windows")
 def test_terminal_git_and_ssh_resolve_outside_the_package(child_env, monkeypatch, tmp_path):
     """The terminal ran the packaged login bash, whose /etc/profile put the packaged git and
@@ -85,7 +99,7 @@ def test_terminal_git_and_ssh_resolve_outside_the_package(child_env, monkeypatch
     # then with ProgramFiles naming its WindowsApps root, so package_full_name finds the package.
     store = child_env / "WindowsApps/Hermes_1.0.0.0_x64__publisher/payload/tools"
     shipped = store / package.store_entry("test", target)
-    shutil.copytree(system_git, shipped, ignore=shutil.ignore_patterns("doc", "man", "locale", "info", "*.html"))
+    shutil.copytree(system_git, shipped, ignore=_shell_only(system_git))
     (store.parent / "manifest.json").write_text("{}", encoding="utf-8")
     Facts(store / "facts.json").record("git", "test", shipped.name, package.env(shipped, target), store,
                                        target=target, artifacts=[artifact], digest=tree_digest(shipped))

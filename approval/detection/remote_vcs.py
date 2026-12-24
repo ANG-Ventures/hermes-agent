@@ -117,8 +117,10 @@ def detect_remote_writes(command: str) -> list[str]:
         with _parser_budget.parser_budget(command):
             for variant in hardline_detection_variants(command):
                 lowered = _lower_preserving_flags(variant)
-                found.update((description, None) for pattern_re, description in _COMPILED
-                             if description not in found and pattern_re.search(lowered))
+                for pattern_re, description in _COMPILED:
+                    _parser_budget.check_time()
+                    if description not in found and pattern_re.search(lowered):
+                        found[description] = None
     except (_parser_budget.ParserBudgetExceeded, RecursionError):
         found[_SCAN_INCOMPLETE_DESCRIPTION] = None
     return list(found)

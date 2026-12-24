@@ -49,6 +49,7 @@ from agent.subagents.config import (
 from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
+from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -2752,69 +2753,12 @@ def _run_single_child(
     # target it by subagent_id (kill, pause, status queries).  Unregistered
     # in the finally block, even when the child raises.  Test doubles that
     # hand us a MagicMock don't carry stable ids; skip registration then.
-    _raw_sid = getattr(child, "_subagent_id", None)
-    _subagent_id = _raw_sid if isinstance(_raw_sid, str) else None
-    if _subagent_id:
-        if owner_session_id is None:
-            try:
-                from gateway.session_context import get_session_env
-
-                owner_session_id = get_session_env("HERMES_UI_SESSION_ID", "") or None
-            except Exception:
-                owner_session_id = None
-        if owner_session_id and (
-            owner_transport is None or owner_session_record is None
-        ):
-            owner_transport, owner_session_record = (
-                _capture_gateway_steer_authority(owner_session_id)
-            )
-        _raw_depth = getattr(child, "_delegate_depth", 1)
-        _tui_depth = max(0, _raw_depth - 1) if isinstance(_raw_depth, int) else 0
-        _parent_sid = getattr(child, "_parent_subagent_id", None)
-        # Durable ownership spine: the OWNING CONVERSATION's session id (the
-        # same lineage the delivery path routes completions by). Sourced from
-        # the child's _parent_session_id stamp so it stays correct even when
-        # parent_agent has been rebuilt between dispatch and this run.
-        _owner_agent_session_id = (
-            str(getattr(child, "_parent_session_id", "") or "")
-            or str(getattr(parent_agent, "session_id", "") or "")
-        )
-        _delegation_id = getattr(child, "_delegation_id", None)
-        _register_subagent(
-            {
-                # I1: every steer accepted for this child is ledgered here.
-                "steer_ledger": _SteerLedger.for_child(child, _subagent_id),
-                "subagent_id": _subagent_id,
-                "parent_id": _parent_sid if isinstance(_parent_sid, str) else None,
-                "depth": _tui_depth,
-                "goal": goal,
-                # Precomputed outside the registry lock for the roster polls (upstream _register_child).
-                "goal_preview": _preview_goal(goal),
-                "owner_profile_home": _derive_owner_profile_home(child, parent_agent, owner_session_record),
-                "delegation_id": (
-                    _delegation_id if isinstance(_delegation_id, str) else None
-                ),
-                "model": (
-                    getattr(child, "model", None)
-                    if isinstance(getattr(child, "model", None), str)
-                    else None
-                ),
-                "started_at": time.time(),
-                "status": "running",
-                "tool_count": 0,
-                "agent": child,
-                # Durable conversation lineage for the model-facing control
-                # plane (list/steer/stop). The weakref identity chain breaks
-                # when the CLI rebuilds its AIAgent mid-session; this id is
-                # the same spine completion delivery routes by.
-                "owner_agent_session_id": _owner_agent_session_id or None,
-                # Immutable live gateway/TUI session that commissioned this
-                # child. Empty outside those hosts; RPC authority fails closed.
-                "owner_session_id": owner_session_id,
-                "owner_transport": owner_transport,
-                "owner_session_record": owner_session_record,
-            }
-        )
+    # Replaces the ``queued`` record its build left (child_starter).
+    _subagent_id = _register_child(
+        child, parent_agent, goal, owner_session_id=owner_session_id, owner_transport=owner_transport,
+        owner_session_record=owner_session_record,
+        # I1: every steer accepted for this child is ledgered here.
+        steer_ledger=lambda sid: _SteerLedger.for_child(child, sid))
 
     # Upstream's run state: what the durable record, ``continue`` and the receipts read (resumable.py). Finished by
     # the teardown door (_finish_run_record), whichever path ends the child.
@@ -2892,6 +2836,14 @@ def _run_single_child(
             raise RuntimeError(
                 "delegated child was closed by its parent before its run started"
             )
+        if (getattr(child, "_delegate_stop_requested", False) is True
+                and getattr(child, "_delegate_run_origin", None) not in ("auto", "continue")):
+            # Stopped while it was queued (a continue's stop is settled against its claim, by refused_start).
+            _stopped_entry = _fabricated_entry(task_index, "interrupted", "Stopped before it started", child)
+            _with_missed_steer(_stopped_entry, "", _close_and_read_missed(_subagent_id, child))
+            _safe_progress(child_progress_cb, "subagent.complete", preview=_stopped_entry["error"],
+                           status="interrupted", duration_seconds=0, summary=_stopped_entry["error"])
+            return _finish_entry(_stopped_entry)
         _heartbeat_thread.start()
         if child_progress_cb:
             try:
@@ -3744,6 +3696,7 @@ def _close_child_persistence(child: Any) -> None:
     Only the teardown door (``_teardown`` / ``_release_hold``) calls this,
     and never while the child's run or a turn of it is live (I2).
     """
+    drop_queued_child(child)  # its run never started
     # Close tool resources (terminal sandboxes, browser daemons,
     # background processes, httpx clients) so subagent subprocesses
     # don't outlive the delegation.
@@ -4939,6 +4892,7 @@ def _delegate_task_impl(
     )
 
     _async_ok = False  # set below for a background call: can a detached result reach this session?
+    _wake_sid: Optional[str] = ""
     if background:
         # Finite sessions cannot route a detached subagent result back to the
         # agent after their turn/process ends. This includes stateless HTTP
@@ -5037,6 +4991,10 @@ def _delegate_task_impl(
         admission=_admission, batch_owned=_batch_owned, detached=_get_detached_background,
         joined_event=not background and bool(_recovery_spec),
         durable=_batch_owned and not _backend_routed and _durable_intent_expected(cfg))
+    failures = starter.notices = FailureNotices(
+        _batch_owned, starter.unit_id, task_list, parent_agent, origin_ui_session_id=_origin_ui_session_id,
+        origin_session_id=_wake_sid, live_paths=live_paths, show_paths=_show_paths,
+        context=context, role=top_role, model=creds.get("model"), refused=refused)
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -5184,6 +5142,7 @@ def _delegate_task_impl(
             sign_grants = mint_for_children(children, parent_agent, inherit_context=inherit_context,
                                             inherit_mode=inherit_mode, batch_bound=_batch_owned)
         except SignGrantError as exc:
+            starter.discard()
             return tool_error(f"sign_grant refused: {exc}")
         if _batch_owned:
             # Background (t_4548202f): the grant belongs to the BATCH, not the parent turn. The batch's own end
@@ -5194,6 +5153,7 @@ def _delegate_task_impl(
                 track_batch_grants(sign_grants, delegation_id=live_deleg_id)
             except Exception as exc:
                 revoke_batch_grants(sign_grants)
+                starter.discard()
                 logger.error("delegate_task: sign grant owner record unwritable (%s); grant revoked", exc)
                 return tool_error(f"sign_grant refused: the background grant's owner record could not be written "
                                   f"({type(exc).__name__}); retry, or run the delegation in the foreground")
@@ -5260,6 +5220,7 @@ def _delegate_task_impl(
         timed_out_running child is still live, so each such entry is replaced
         by that child's real late result (bounded by the hang ceiling).
         """
+        failures.join_started()
         if join_late:
             for _ji, _jt, _jc in children:
                 try:
@@ -5268,12 +5229,13 @@ def _delegate_task_impl(
                     pass
         _child_by_id = {_i: _c for _i, _t, _c in children}
 
-        def _record_finished(entry):
+        def _record_finished(entry, siblings_live=False):
             # Upstream #116000: a finished child of a detached unit is on the unit's row before the join, so an
             # owner death loses only the children still running. Boot recovery reads it.
             unit_id = getattr(children[0][2], "_delegation_unit_id", None)
             if not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING:
-                _batch_mod.record_unit_child(unit_id, entry)
+                if _batch_mod.record_unit_child(unit_id, entry) != "dropped" and siblings_live:
+                    failures.report(entry)
 
         if n_tasks == 1:
             # Single task -- run directly (no thread pool overhead)
@@ -5377,7 +5339,7 @@ def _delegate_task_impl(
                             }
                         results.append(entry)
                         completed_count += 1
-                        _record_finished(entry)
+                        _record_finished(entry, siblings_live=any(not f.done() for f in futures))
 
                         # Print per-task completion line above the spinner
                         idx = entry["task_index"]
@@ -5746,6 +5708,7 @@ def _delegate_task_impl(
                             _teardown(_c, "detached_spawned")
 
                 _detached = {"live_delegation_id": live_deleg_id, "on_spawned": _on_detached_spawned}
+        starter.leaving(_kanban or _detached)
         try:
             dispatch = dispatch_async_delegation_batch(
                 goals=_goals,
@@ -5781,32 +5744,22 @@ def _delegate_task_impl(
             )
         except BaseException:
             _end_batch_grants()
-            starter.stop()
+            starter.discard()
             raise
 
         if dispatch.get("status") == "dispatched":
             if _admission is not None:
                 _admission.note_submitted()
-            n = len(children)  # running children; tasks their backend refused are listed under "refused"
-            note = (
-                "Subagent is running in the background. You and the user can "
-                "keep working; its full result re-enters the conversation as a "
-                "new message when it finishes. Do not wait or poll — just "
-                "continue."
-                if n == 1 else
-                f"{n} subagents are running in parallel in the background. You "
-                f"and the user can keep working; they wait on each other and "
-                f"their consolidated results re-enter the conversation as a "
-                f"single message once ALL of them finish. Do not wait or poll "
-                f"— just continue."
-            )
+            n = len(children)  # built children; tasks their backend refused are listed under "refused"
+            _states = starter.states()
             payload = {
                 "status": "dispatched",
                 "mode": "background",
                 "count": n,
                 "delegation_id": dispatch["delegation_id"],
                 "goals": _goals,
-                "note": note,
+                "child_states": _states,
+                "note": dispatch_note(_states),
             }
             if route_refused:
                 payload["refused"] = route_refused
