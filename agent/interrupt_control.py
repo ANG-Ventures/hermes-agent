@@ -56,15 +56,15 @@ def reset_intervention(agent) -> None:
     """Turn start. A steer accepted before the loop started is still buffered: it joined this turn."""
     with _ic_lock(agent, "_pending_steer_lock"):
         agent._turn_user_intervened = False
-        if not getattr(agent, "_pending_steer", None):
+        if not _ic_slot(agent, "_pending_steer_lock", "_pending_steer"):
             agent._turn_input_joined_at = 0.0
 
 
 def export_intervention(agent, result) -> None:
     """Turn end: whether the user stepped in, and when the newest message joined (absent: none did)."""
     if isinstance(result, dict):
-        result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
-        if joined_at := getattr(agent, "_turn_input_joined_at", 0.0):
+        result["user_intervened"] = bool(agent._turn_user_intervened)
+        if joined_at := agent._turn_input_joined_at:
             result["input_joined_at"] = joined_at
 
 
@@ -535,6 +535,7 @@ class InterruptControlMixin:
 
     _tool_interrupt_reason: Optional[str]  # cleared by _reset_interrupt_flags; declared for the type checker
     _turn_user_intervened: bool  # set per turn by reset_intervention / _note_input_joined
+    _turn_input_joined_at: float = 0.0  # when the newest message joined the turn; 0.0 = none did
 
     def interrupt(
         self, message: Optional[str] = None, *, hard_cancel: bool = False,
