@@ -35,14 +35,19 @@ from approval.detection.ansi_c import _is_shell_comment_start
 # super-linear rescans the #7485 stalls need (thousands of steps per char) run it out.
 MAX_SCAN_UNITS, SCAN_UNITS_PER_CHAR = 4_000_000, 16
 # CPU seconds one detection call may use. Rule searches are not steps, so the budget above does not see them. CPU and
-# not wall clock: a busy host must not change a verdict. Checked between searches, so a call can overrun by one.
+# not wall clock: a busy host must not change a verdict. Checked between searches, before a command word's arguments are
+# lexed and whenever steps are charged, so a call can overrun by one such piece of work.
 SCAN_CPU_SECONDS = 10.0
 
 _active: contextvars.ContextVar[_Budget | None] = contextvars.ContextVar("approval_parser_budget", default=None)
 
 
 class ParserBudgetExceeded(Exception):
-    """One detection call spent more than its scanner budget or its CPU time."""
+    """One detection call spent more than its scanner budget."""
+
+
+class ScanTimeExceeded(ParserBudgetExceeded):
+    """One detection call used up its CPU time. How far it got depends on the host, so the floors refuse."""
 
 
 class _Budget:
@@ -59,6 +64,11 @@ class _Budget:
         self.remaining -= units
         if self.remaining < 0:
             raise ParserBudgetExceeded
+        self.check_time()
+
+    def check_time(self) -> None:
+        if time.thread_time() > self.deadline:
+            raise ScanTimeExceeded
 
 
 @contextlib.contextmanager
@@ -88,8 +98,8 @@ def charge(units: int) -> None:
 def check_time() -> None:
     """Raise once the active detection call has used its CPU time (no-op outside one)."""
     budget = _active.get()
-    if budget is not None and time.thread_time() > budget.deadline:
-        raise ParserBudgetExceeded
+    if budget is not None:
+        budget.check_time()
 
 
 def charge_runs(chars: int) -> None:

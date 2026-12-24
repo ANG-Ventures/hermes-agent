@@ -32,6 +32,7 @@ def _inline_script(lines: int) -> str:
     pytest.param("`" * 4000 + "\n", 6, id="backticks"),
     pytest.param("echo x > .env" + ".a" * 40 + "/b", 2, id="dotted-env-name"),  # doubled with each part
     pytest.param("kill -a " * 12_000 + "\n", 14, id="kills"),
+    pytest.param("sudo " * 4000 + "ls\n", 4, id="wrappers"),  # the rest was lexed again from every word: 20 s
 ])
 def test_long_command_is_scanned_quickly(command, limit, monkeypatch):
     monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", float("inf"))
@@ -68,7 +69,34 @@ def test_unfinished_scan_is_never_an_allow(no_time):
     assert detection.detect_dangerous_command("ls")[:2] == (True, detection._SCAN_INCOMPLETE_DESCRIPTION)
 
 
-def test_unfinished_scan_that_the_quick_read_clears_still_needs_a_person(no_time, monkeypatch):
+@pytest.mark.parametrize("tail", ["command shutdown -h now", "xargs reboot", "nice rm -rf '/usr'/../*"])
+@pytest.mark.parametrize("seconds", [float("inf"), 10.0, 0.05, 0.0, -1.0])
+def test_a_slow_host_does_not_turn_a_refusal_into_a_question(tail, seconds, monkeypatch):
+    """The quick re-read cannot see through wrappers, so it must not stand in for a scan the clock cut short."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", seconds)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    for command in (tail, "sudo " * 4000 + "ls\n" + tail):
+        assert detection.detect_hardline_command(command)[0] is True
+
+
+def test_unfinished_sudo_check_is_refused(no_time, monkeypatch):
+    from approval.detection import sudo_stdin
+    monkeypatch.setattr(sudo_stdin, "_sudo_password_configured", lambda: False)
+    assert sudo_stdin.check_sudo_stdin_guard("echo $x; xargs sudo -S id")[0] is True
+
+
+def test_time_is_checked_while_variants_are_built(monkeypatch):
+    """`$(a) ` repeated took 232 CPU seconds with a 10 s limit: no rule search ran, so nothing looked at the clock."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 0.2)
+    command = "bash -c a $(bash b) " * 1500 + "\n"
+    start = time.thread_time()
+    assert detection.detect_hardline_command(command) == (True, detection._PARSER_LIMIT_DESCRIPTION)
+    assert time.thread_time() - start < 3
+
+
+def test_out_of_steps_that_the_quick_read_clears_still_needs_a_person(monkeypatch):
+    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", -1000)
+    monkeypatch.setattr(parser_budget, "_scans", {})
     monkeypatch.setattr(detection, "_hardline_fallback", lambda _: None)
     assert detection.detect_hardline_command("ls") == (False, None)
     assert detection.hardline_scan_incomplete("ls")
@@ -206,6 +234,31 @@ def test_no_matching_rule_is_skipped_across_similar_variants():
                 assert not [rule[1] for rule in skipped if rule[0].search(text)], text
             at = rnd.randint(0, len(text))
             text = text[:at] + rnd.choice(["", rnd.choice(_RULE_WORDS), "'"]) + text[at + rnd.randint(0, 3):]
+
+
+def test_dotted_capital_i_does_not_turn_rule_skipping_off():
+    """U+0130 lowercases to two characters. One of them made every rule run on every variant: a scan that finished
+    on main ran out of time."""
+    for _, table in _RULE_TABLES:
+        plain, dotted = (len(list(rule_search.LiveRules(table).for_variant(f"echo {char}stanbul; ls -la")))
+                         for char in "I\u0130")
+        assert dotted == plain < len(table.rules) / 2
+
+
+def test_no_matching_rule_is_skipped_next_to_a_dotted_capital_i():
+    rnd = random.Random(3)
+    for _ in range(300):
+        live = [rule_search.LiveRules(table) for _, table in _RULE_TABLES]
+        text = _rule_soup(rnd)
+        for _ in range(6):
+            at = rnd.randint(0, len(text))
+            text = text[:at] + rnd.choice(["\u0130", "\u0130", rnd.choice(_RULE_WORDS)]) + text[at + rnd.randint(0, 1):]
+            for rules, (_, table) in zip(live, _RULE_TABLES):
+                offered = list(rules.for_variant(text))
+                for rule in table.rules:
+                    if rule not in offered:
+                        read = (text.lower(), detection._lower_preserving_flags(text))
+                        assert not any(rule[0].search(lowered) for lowered in read), (rule[1], text)
 
 
 @pytest.mark.parametrize("tail, description", [

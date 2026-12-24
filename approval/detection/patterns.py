@@ -396,7 +396,8 @@ def _reboot_shutdown_allowed() -> bool:
 
 def detect_hardline_command(command: str) -> tuple:
     """Check hardline patterns (NEVER bypassable, even in YOLO) -> (is_hardline, description). The size
-    and real-nesting limits refuse. A scan that runs out of its step budget refuses only when the
+    and real-nesting limits refuse, and so does running out of CPU time: what a slow host left unread may
+    hold what a fast one refuses. A scan that runs out of its step budget refuses only when the
     linear :func:`_hardline_fallback` matches a rule; otherwise it returns (False, None) and
     :func:`detect_dangerous_command` reports it as a finding only a human may approve, once."""
     complete = True
@@ -405,6 +406,8 @@ def detect_hardline_command(command: str) -> tuple:
             verdict = _detect_hardline_command(command)
     except RecursionError:
         verdict = (True, _PARSER_LIMIT_DESCRIPTION)
+    except _parser_budget.ScanTimeExceeded:
+        verdict, complete = (True, _PARSER_LIMIT_DESCRIPTION), False
     except _parser_budget.ParserBudgetExceeded:
         complete = False
         try:
@@ -1192,6 +1195,7 @@ def _shell_segment_tokens(segment: str, start: int) -> list[str] | None:
     """Tokenize an already-bounded command segment. ``None`` distinguishes malformed quoting from
     an empty segment so callers can fail closed for a program-bearing option rather than silently
     skip it."""
+    _parser_budget.check_time()
     try:
         lexer = shlex.shlex(segment[start:], posix=True, punctuation_chars="<>")
         lexer.whitespace_split, lexer.commenters = True, ""
@@ -1339,9 +1343,11 @@ def _execution_flag_findings(command: str):
     for segment in _iter_top_level_shell_segments(command):
         for start, _, word in _iter_shell_command_word_spans(segment):
             executable = _deobfuscate_shell_word_for_detection(word)
-            tokens = _shell_segment_tokens(segment, start)
             executable_name = os.path.basename(executable).lower()
             family = _interpreter_family(executable)
+            if family is None and executable_name not in _SHELL_NAMES and executable_name not in _READ_TOOL_EXEC_FLAGS:
+                continue  # nothing below reads its arguments, and lexing the rest from every word is quadratic
+            tokens = _shell_segment_tokens(segment, start)
             if tokens is None:
                 if family is not None or executable_name in _READ_TOOL_EXEC_FLAGS:
                     yield (_MALFORMED_EXEC_DESCRIPTION, None)

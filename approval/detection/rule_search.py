@@ -181,19 +181,25 @@ class LiveRules:
 
     def for_variant(self, text: str):
         check_time()
-        # U+0130 is the one character lowercasing turns into two, so it can create a word boundary.
-        if "\u0130" in text:
-            candidates = self._table.rules
-        else:
-            margin = self._table.margin
-            start, end = min((_changed_span(seen, text) for seen in self._previous), key=lambda span: span[1] - span[0])
-            changed = text[max(0, start - margin):end + margin]
-            self._missing = frozenset(fragment for fragment in self._missing if not fragment.search(changed))
-            self._previous = (self._previous[1], text)
-            candidates = [rule for rule, needed in self._table.needs if needed.isdisjoint(self._missing)]
-        for rule in candidates:
+        margin = self._table.margin
+        start, end = min((_changed_span(seen, text) for seen in self._previous), key=lambda span: span[1] - span[0])
+        changed = text[max(0, start - margin):end + margin]
+        self._missing = frozenset(fragment for fragment in self._missing if not fragment.search(changed))
+        if "\u0130" in changed:
+            # The one character lowercasing turns into two (`i` and a combining dot), which can create a word
+            # boundary the rules then see: near it a fragment counts as found without its boundaries.
+            lowered = changed.replace("\u0130", "\u0130".lower())
+            self._missing = frozenset(fragment for fragment in self._missing if not _unbounded(fragment).search(lowered))
+        self._previous = (self._previous[1], text)
+        for rule in [rule for rule, needed in self._table.needs if needed.isdisjoint(self._missing)]:
             yield rule
             check_time()
+
+
+@functools.cache
+def _unbounded(fragment: re.Pattern[str]) -> re.Pattern[str]:
+    r"""*fragment* without its ``\b``: matches wherever *fragment* does, and more."""
+    return re.compile(re.sub(r"\\(.)", lambda escape: "" if escape[1] == "b" else escape[0], fragment.pattern), re.IGNORECASE)
 
 
 def _changed_span(old: str, new: str) -> tuple[int, int]:

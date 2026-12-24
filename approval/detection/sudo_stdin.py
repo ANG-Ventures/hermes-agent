@@ -180,6 +180,8 @@ def check_sudo_stdin_guard(command: str) -> tuple:
     try:
         with _parser_budget.parser_budget(command):
             return _scan(command)
+    except _parser_budget.ScanTimeExceeded:
+        return (True, _PARSER_LIMIT_DESCRIPTION)  # a slow host must not pass what a fast one refuses
     except (RecursionError, _parser_budget.ParserBudgetExceeded):
         if _SUDO_STDIN_FALLBACK_RE.search(command):
             return (True, SUDO_STDIN_DESCRIPTION)
