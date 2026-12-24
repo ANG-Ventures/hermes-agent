@@ -819,3 +819,146 @@ async def test_an_edited_typed_telegram_message_steers_with_the_edit(tmp_path, m
     assert agent._drain_pending_steer()
     out = await rig.call(action="set", model=_MODEL)
     assert _model_refused(out), out
+
+
+# ------------------------------------------------------------ one value, every constructor (t_73b5f25b)
+
+def _restart_replay(e):
+    import json
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs
+    return MessageEvent(text=e.text, source=e.source, **event_kwargs(json.loads(json.dumps(event_fields(e)[0]))))
+
+
+def _durable_queue(e):
+    """As ``session_envelope.restore_native`` rebuilds it: only the envelope's fields (``_said`` is not one)."""
+    from gateway import session_envelope as env
+    assert "_said" not in env._EVENT_FIELDS + env._CONTEXT_FIELDS
+    kept = {n: getattr(e, n) for n in env._EVENT_FIELDS + env._CONTEXT_FIELDS}
+    return MessageEvent(text=e.text, source=e.source, message_type=e.message_type, media_urls=list(e.media_urls),
+                        media_types=list(e.media_types), **kept)
+
+
+def _leftover(e):
+    from gateway.run import GatewayRunner
+    from gateway.run_busy import _steer_consent
+    meta = inbound_record.steer_display_metadata(e.text, [(e.text, False, None, (None, *_steer_consent(e, False)))])
+    return GatewayRunner._leftover_steer_event(e.text, meta, e.source, None)
+
+
+def _merged(how):
+    def build(e):
+        from gateway import queue_mgmt
+        from gateway.platforms.base import merge_pending_message_event
+        typed = MessageEvent(text="look", message_type=MessageType.TEXT, source=e.source, message_id="m8")
+        if how == "queue merge":
+            return queue_mgmt.merge_user_events([e, typed])
+        if how == "pending merge":
+            merge_pending_message_event({"k": e}, "k", typed, merge_text=True)
+        else:   # the text debounce and batch sites
+            inbound_record.mark_merged(e, typed)
+            e.absorb_debounced_text(typed)
+        return e
+    return build
+
+
+def _rehomed(e):
+    from gateway.run_inbound_media import rehome_inbound_media
+    rehome_inbound_media(e)
+    return e
+
+
+def _queued(e):
+    from gateway.run import GatewayRunner
+    return GatewayRunner._queued_turn_event(e, "what did they say?", True)
+
+
+def _queue_edited(e):
+    e.text = "what did they say?"
+    e._said = inbound_record.retyped(e, e.text)
+    return e
+
+
+_CONSTRUCTORS = {
+    "copy": lambda e: __import__("copy").copy(e),
+    "dataclasses.replace": lambda e: __import__("dataclasses").replace(e, text="rewritten"),
+    "restart replay": _restart_replay, "durable queue": _durable_queue, "re-home": _rehomed,
+    "/queue": _queued, "/queue edit": _queue_edited, "leftover steer": _leftover,
+    "queue merge": _merged("queue merge"), "pending merge": _merged("pending merge"), "debounce merge": _merged("debounce"),
+}
+_SOURCES = {   # event, what STT hears per clip, whether the model is named in HIS words
+    "own clip": ({}, {_CLIP: _ASK}, True),
+    "voice reply to another's clip": ({"clips": (_CLIP, _OTHER_CLIP)}, {_CLIP: "what does he say", _OTHER_CLIP: _ASK}, False),
+    "typed reply to another's clip": ({"own": 0, "text": "hm"}, {_CLIP: _ASK}, False),
+    "forward": ({"own": 0, "forwarded": True}, {_CLIP: _ASK}, None),
+}
+
+
+@pytest.mark.parametrize("source", _SOURCES)
+@pytest.mark.parametrize("constructor", _CONSTRUCTORS)
+def test_every_event_built_from_another_carries_the_senders_words_or_none(constructor, source):
+    """Whatever builds an event from a voice message, the result holds the sender's words as recorded at intake,
+    or no consent (``()``): never an unknown (None) once its clips went through STT, never another's words."""
+    kw, said, his = _SOURCES[source]
+    clips = [{"path": path, "transcript": text} for path, text in said.items()]
+    original = _voice(**kw)
+    inbound_record.heard(original, clips)
+    before = inbound_record.sender_words(original)
+    assert (before == ()) if his is None else (_MODEL in "".join(before)) is his
+    built = _CONSTRUCTORS[constructor](original)
+    inbound_record.heard(built, clips)      # the built event's own turn runs STT again
+    words = inbound_record.sender_words(built)
+    assert words is not None and (words == () or his or _MODEL not in "".join(words)), words
+    if his is None:
+        assert not any(words)       # a forward: no words of his, whatever built the event
+    if constructor in ("copy", "dataclasses.replace", "restart replay", "re-home"):
+        assert words == before
+    if "merge" in constructor or constructor == "durable queue":
+        assert words == ()
+
+
+@pytest.mark.asyncio
+async def test_a_queue_reply_to_anothers_clip_does_not_count(tmp_path, monkeypatch):
+    """Prism 0431a96b9965: the busy ``/queue`` copy keeps whose clip it is."""
+    rig = _voice_rig(tmp_path, monkeypatch, _ASK)
+    queued = rig.runner._queued_turn_event(_voice("/queue What did they say?", own=0), "What did they say?", True)
+    out, seen = await _open(rig, queued, followup=True, model=_MODEL)
+    assert _MODEL in seen and _model_refused(out) and rig.nothing_queued(), (out, seen)
+
+
+def test_a_voice_message_merged_with_a_forward_is_no_consent():
+    """Prism 0663b5aa1c06 / d90820314c60: no caption survives the merge, for the opener or for a steer."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.run_busy import _steer_consent
+    voice = _voice(f"switch to {_MODEL}")
+    merge_pending_message_event({"k": voice}, "k", _forward("fwd"), merge_text=True)
+    inbound_record.heard(voice, [{"path": _CLIP, "transcript": "hello"}])
+    assert inbound_record.sender_words(voice) == () and _steer_consent(voice, False) == ("ace", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last,counts", [("Leave the model unchanged", False), ("and be quick about it", True)])
+async def test_unread_steers_stay_separate_messages(tmp_path, monkeypatch, last, counts):
+    """Prism 85951b5b7f08: a later typed steer that declines beats the earlier spoken request in the leftover turn."""
+    from gateway.run_busy import leftover_steer_display_metadata
+    from gateway.run_turn import _LEFTOVER_STEER_META
+    rig = _voice_rig(tmp_path, monkeypatch, f"Switch to {_MODEL}")
+    r = rig.runner
+    _r, agent = _turn(rig, "check the tablets")
+    r._session_state(rig.ka).turn.agent = agent
+    assert await r._steer_busy_followup(_voice(), rig.ka, agent) == "steered"
+    typed = MessageEvent(text=last, message_type=MessageType.TEXT, source=_source("901", user_id="ace"), message_id="m10")
+    assert r._try_agent_verb(agent, "steer", typed.text, rig.ka, event=typed)
+    left = agent._drain_pending_steer()
+    assert _MODEL in left and last in left
+    result = {"pending_steer": left, "messages": [], _LEFTOVER_STEER_META: leftover_steer_display_metadata(agent, left)}
+    out, seen = await _open(rig, None, followup=True, pending=left, result=result, model=_MODEL)
+    assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), (out, seen)
+
+
+@pytest.mark.asyncio
+async def test_a_clip_nobody_recorded_the_owner_of_does_not_count(tmp_path, monkeypatch):
+    """A platform whose adapter records no ``_said``: the transcript is in the turn text, and is no consent."""
+    rig = _voice_rig(tmp_path, monkeypatch, _ASK)
+    out, seen = await _open(rig, _voice(own=None), model=_MODEL)
+    assert _MODEL in seen and _model_refused(out) and rig.nothing_queued(), (out, seen)
+
