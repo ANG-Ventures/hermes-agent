@@ -373,6 +373,8 @@ class TestRunsHandlerPrecedence:
                 headers=_headers(KEY),
             )
             assert resp.status in (200, 202)
+            run_id = (await resp.json())["run_id"]
+            assert await _await_run(adapter, run_id), "run never settled"
 
         assert seen and seen[0]["session_id"] == "sess-live"
 
@@ -391,6 +393,8 @@ class TestRunsHandlerPrecedence:
                 headers=_headers(KEY),
             )
             assert resp.status in (200, 202)
+            run_id = (await resp.json())["run_id"]
+            assert await _await_run(adapter, run_id), "run never settled"
 
         assert seen and seen[0]["session_id"] == "explicit-session"
         # KEY still resolves to its own conversation, never the explicit one.
@@ -398,15 +402,16 @@ class TestRunsHandlerPrecedence:
 
 
 async def _await_run(adapter, run_id, timeout=10.0):
-    """Wait for a /v1/runs worker to finish, so settlement has happened."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while asyncio.get_running_loop().time() < deadline:
-        if run_id not in adapter._active_run_agents:
-            # One more tick so the executor thread's finally can retire.
-            await asyncio.sleep(0.05)
-            return True
-        await asyncio.sleep(0.02)
-    return False
+    """Join a /v1/runs task, so its agent was built and settlement has happened.
+
+    The handler registers the task before it answers and the task drops itself
+    as its last step, so a missing entry means the run already finished.
+    """
+    task = adapter._active_run_tasks.get(run_id)
+    if task is None:
+        return True
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    return bool(done)
 
 
 def _stub_agent(adapter, session_id, seen):
