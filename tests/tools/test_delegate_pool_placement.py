@@ -262,6 +262,43 @@ def test_run_single_child_places_and_releases_on_success(fleet_home, pool):
     assert dpp.bound_env_key() is None
 
 
+@pytest.mark.parametrize("fork", [True, False], ids=["fork", "fresh"])
+@pytest.mark.parametrize("routed", [False, True], ids=["parent-profile", "profile-route"])
+def test_placed_child_runs_inside_a_bound_profile_scope(fleet_home, pool, tmp_path, fork, routed):
+    # deleg_36823663 (t_22a981d1): a gateway turn binds its profile's scope, and all 8 placed children died in
+    # ScopeSwitchRefused because the pool policy named no owner.
+    import agent.subagents.spawn as dt
+    from agent.runtime_scope import bind_profile_scope
+    from terminal_backends.terminal_scope import terminal_env
+    from hermes_scope import current_scope
+
+    seen = {}
+    answers = _child_that_reports(seen)
+
+    def _behavior(self):
+        seen["agent"] = current_scope().agent
+        return answers(self)
+
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-pool", parent=parent, behavior=_behavior)
+    if fork:
+        child._fork_history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "ok"}]
+    owner = fleet_home
+    if routed:
+        owner = tmp_path / "other-profile"
+        owner.mkdir()
+        child._delegate_profile_home = str(owner)
+    dt._attach_placement(child, {"goal": "g", "placement": "pool"})
+    with bind_profile_scope(fleet_home, hydrate_secrets=False):
+        before = terminal_env("TERMINAL_ENV")
+        entry = dt._run_single_child(0, "pool goal", child, parent)
+        assert terminal_env("TERMINAL_ENV") == before != "ssh"  # the parent's policy is untouched
+    assert entry["status"] == "completed", entry
+    assert seen["host"] == "192.0.2.16" and seen["key"] == "delegate-pool:sa-0-pool"
+    assert seen["agent"] == str(owner)
+    assert pool["release"] == ["rid-sa-0-pool"]
+
+
 def test_run_single_child_releases_when_the_child_raises(fleet_home, pool):
     import agent.subagents.spawn as dt
 
