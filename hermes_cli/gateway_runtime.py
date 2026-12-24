@@ -14,6 +14,7 @@ from hermes_cli.gateway_lock_repair import decided, holding, lock_decision
 
 if TYPE_CHECKING:
     from gateway.runtime_contract import RuntimeState
+    from hermes_cli.gateway_runtime_service import ExistingService
 
 # Total startup deadline a client waits for a cold daemon. A cold boot imports the whole
 # runtime, seeds the skill library and warms the turn machinery: ~10-20 s on a loaded
@@ -247,6 +248,15 @@ def _awaited_root_refusal(home: Path, reserved: Path | None, waiting) -> str | N
     awaits (in ``waiting``), else None. *home*'s own pending start is never a root."""
     roots = dict.fromkeys(root for root in (reserved, *waiting) if root is not None and root != home)
     return next(filter(None, map(_standalone_multiplexer_reason, roots)), None)
+
+
+def _own_start_past_refusal(reason: str) -> bool:
+    """May a client start an on-demand gateway for a named profile whose live root refused to multiplex?
+    Not when the root is standalone only for want of a second profile: its reconcile watcher starts
+    serving the new profile in place. Not under s6, where ``gateway run`` starts the profile's full slot."""
+    from hermes_cli.gateway_multiplex_mode import SINGLE_PROFILE_REASON
+    from hermes_cli.service_manager import _s6_running
+    return reason != SINGLE_PROFILE_REASON and not _s6_running()
 
 
 def _parked_by_multiplexer(payload: dict, home: Path) -> GatewayDiscovery | None:
@@ -516,6 +526,25 @@ def _owner_has_live_work(control_home: Path) -> bool:
     return work is None or bool(work.get("active_agents") or work.get("active_work"))
 
 
+def _start_target(home: Path, own_start: bool, deadline: float) -> tuple[Path, ExistingService | None]:
+    """The home whose gateway a client of absent *home* must start, and its installed service if any.
+
+    A named profile the default multiplexer serves has no daemon of its own: start (or await) the
+    MULTIPLEXER. A per-profile spawn here would become a second owner that blocks the multiplexer's
+    next all-or-nothing reserve. *own_start*: the live root refused to serve *home*, so it is *home*."""
+    from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
+    from hermes_cli.gateway_runtime_service import discover_existing_gateway_service
+    if own_start:
+        return home, discover_existing_gateway_service(home, deadline=deadline)
+    target = multiplexer_serves_home(home) or home
+    service = discover_existing_gateway_service(target, deadline=deadline)
+    if service is None and target == home and (host := implied_host_root(home)) is not None:
+        # Main's guard refuses a named profile a gateway of its own unless it is standalone
+        # or already installed; with no multiplexer evidence yet, the host is still its owner.
+        return host, discover_existing_gateway_service(host, deadline=deadline)
+    return target, service
+
+
 def _spawn_mode(sessions_only: bool) -> dict:
     """``spawn_unmanaged_gateway``'s mode keywords; none for a full or plain idle-exit start."""
     return {"sessions_only": True} if sessions_only else {}
@@ -560,11 +589,13 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     cron ticker (the dashboard's session relay). Any running owner is attached to unchanged, except
     that with ``replace_existing`` a full-gateway caller (``idle_exit`` and ``sessions_only`` both False)
     replaces a ready sessions-only owner once, then starts the full gateway like an absent one.
+    A named profile whose live root published a standalone refusal has no gateway to wait for: an
+    ``idle_exit`` client starts the profile's own (its installed service, else always sessions-only, so
+    it never polls a bot the refusal is about); any other caller gets ``profile_parked`` (t_36816aaf).
     """
     import time
     from hermes_cli.gateway_runtime_service import (
-        RuntimeStartError, discover_existing_gateway_service, remaining,
-        start_existing_gateway_service,
+        RuntimeStartError, remaining, start_existing_gateway_service,
     )
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
 
@@ -581,6 +612,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     # still held for a moment after its control socket closes, which reads as "starting"), then
     # start the replacement this call owes the client.
     retiring = False
+    own_start = False  # the live root refused to serve this profile: start the profile's own gateway
     replaced: set[Path] | None = set() if replace_existing else None
     delay = 0.025
     try:
@@ -630,24 +662,19 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
             # Every pass, not only before joining: a root reserves before it publishes a standalone
             # refusal, and its CPU (now sampled) must not stretch a doomed wait.
             if reason := _awaited_root_refusal(home, reserved, waiting):
-                return GatewayDiscovery("inaccessible", reason_code="profile_parked", detail=reason)
+                if not (idle_exit and _own_start_past_refusal(reason)):
+                    return GatewayDiscovery("inaccessible", reason_code="profile_parked", detail=reason)
+                # Stop awaiting the root (one this call started included); the profile is still owed its start.
+                own_start, reserved, child = True, None, None
+                requested = observed.state != "absent"
+                waiting = {home: None} if requested else {}
             # A default multiplexer that is still starting will serve this named profile; never
             # spawn a competing per-profile daemon while its reservation is pending.
             if reserved is not None:
                 requested = True
                 waiting[reserved] = None
             if observed.state == "absent" and not requested:
-                # A named profile the default multiplexer serves has no daemon of its own: start
-                # (or await) the MULTIPLEXER. A per-profile spawn here would become a second owner
-                # that blocks the multiplexer's next all-or-nothing reserve.
-                from hermes_cli.gateway_runtime_multiplex import implied_host_root, multiplexer_serves_home
-                target = multiplexer_serves_home(home) or home
-                service = discover_existing_gateway_service(target, deadline=deadline)
-                if service is None and target == home and (host := implied_host_root(home)) is not None:
-                    # Main's guard refuses a named profile a gateway of its own unless it is standalone
-                    # or already installed; with no multiplexer evidence yet, the host is still its owner.
-                    target = host
-                    service = discover_existing_gateway_service(target, deadline=deadline)
+                target, service = _start_target(home, own_start, deadline)
                 # Runtime locks settle races remaining after this second probe.
                 observed = discover_gateway_endpoint(home, timeout=remaining(deadline))
                 if observed.state != "absent":
@@ -659,7 +686,9 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                     from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway, stdio_log_size
                     child_home, child_offset = target, stdio_log_size(target)
                     child = spawn_unmanaged_gateway(target, deadline=deadline, idle_exit=idle_exit,
-                                                    **_spawn_mode(sessions_only))
+                                                    **_spawn_mode(sessions_only or own_start),
+                                                    # past the run-side guard that sends it to the root
+                                                    **({"force": True} if own_start else {}))
                 requested = True
                 waiting[target] = None
             # Never raises: an exhausted budget gets one more sample (top of loop) before its verdict.
