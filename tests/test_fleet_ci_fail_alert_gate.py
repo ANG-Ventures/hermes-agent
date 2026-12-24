@@ -7,6 +7,8 @@ and pull_request reds stay on the PR.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import shutil
 import subprocess
@@ -2052,3 +2054,51 @@ def test_main_red_delayed_sweep_leg_sees_what_the_run_saw_at_completion(tmp_path
                       (39, "2026-10-04T05:00:00Z", "2026-10-04T05:05:00Z", "success", _E2E_GREEN)])
     got = _main_route(tmp_path, api, env_extra={"RUN_JSON": json.dumps(y)})
     assert got["route"] == "alerts" and "(also run 40)" in got["summary"], got["_stdout"]
+
+
+# --- the gateway 404s a body-only X-Webhook-Signature: every sender signs "<ts>.<body>" as V2 (t_4000121c, t_840d793e)
+_FAKE_CURL_SIGNED = r"""#!/usr/bin/env bash
+case "$*" in *webhooks/*) ;; *) exit 22 ;; esac
+for a in "$@"; do case "$prev" in -H) printf 'H %s\n' "$a" ;; --data) printf 'D %s\n' "$a" ;; esac; prev="$a"; done >> "$SENT"
+case "$*" in *webhooks/ci-fail-known*) printf 404 ;; *) printf 200 ;; esac
+"""
+
+
+@pytest.mark.skipif(not shutil.which("openssl"), reason="needs openssl")
+@pytest.mark.parametrize("job,name,route,posts", [
+    ("notify-on-failure", "Sign and POST", "alerts", 1),
+    ("notify-on-failure", "Sign and POST", "logs", 2),  # the known-red POST, then its #alerts fallback
+    ("sweep", "Page when the sweep", "", 1),
+])
+def test_posts_are_signed_v2(tmp_path, job, name, route, posts):
+    step = next(s for s in _workflow()["jobs"][job]["steps"] if s.get("name", "").startswith(name))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "curl").write_text(_FAKE_CURL_SIGNED, encoding="utf-8")
+    (bindir / "curl").chmod(0o755)
+    sent = tmp_path / "sent"
+    env = {"PATH": f"{bindir}:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "SENT": str(sent), "ROUTE": route,
+           "CARD": "t_x", "CI_FAIL_WEBHOOK_SECRET": "s", "WEBHOOK_URL": "https://hooks.example/webhooks/ci-fail", "WF_NAME": "CI",
+           "WF_BRANCH": "main", "WF_SHA": "abc", "WF_URL": "u", "WF_ACTOR": "a", "REPO": "o/r", "WF_EVENT": "push",
+           "WF_RUN_ID": "42", "EVENT_NAME": "schedule", "GITHUB_RUN_ID": "9", "GITHUB_SHA": "abc", "RUN_URL": "u",
+           "GH_TOKEN": "x", "PAGE_STEP": "p"}
+    proc = subprocess.run(["bash", _script(tmp_path, step["run"])], env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    heads, bodies = [{}], []
+    for line in sent.read_text(encoding="utf-8").splitlines():
+        if line.startswith("H "):
+            key, value = line[2:].split(": ", 1)
+            heads[-1][key] = value
+        else:
+            bodies.append(line[2:])
+            heads.append({})
+    assert len(bodies) == posts
+    for head, body in zip(heads, bodies):
+        want = hmac.new(b"s", f"{head['X-Webhook-Timestamp']}.{body}".encode(), hashlib.sha256).hexdigest()
+        assert head["X-Webhook-Signature-V2"] == want
+
+
+def test_no_workflow_sends_the_rejected_v1_signature():
+    bad = [p.name for p in WORKFLOW.parent.glob("*.yml") if "X-Webhook-Signature:" in p.read_text(encoding="utf-8")]
+    assert bad == []
