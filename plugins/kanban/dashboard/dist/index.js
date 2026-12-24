@@ -863,6 +863,11 @@
       board: board, tenant: tenantFilter, assignee: assigneeFilter, home: homeFilter,
       includeArchived: includeArchived, session: viewerSession, q: searchQuery, doneLimit: doneLimit,
     });
+    // Dependency pickers offer cards the filters hide, as they did when the page
+    // held the whole board; null when this board load already has them.
+    const linkTasksUrl = searchQuery || assigneeFilter || homeFilter !== "all" ? boardQueryUrl({
+      board: board, tenant: tenantFilter, includeArchived: includeArchived, session: viewerSession, doneLimit: DONE_PAGE,
+    }) : null;
     const boardUrlRef = useRef(boardUrl);
     boardUrlRef.current = boardUrl;
     const loadBoard = useCallback(() => {
@@ -1523,6 +1528,7 @@
       onRefresh: loadBoard,
       renderMarkdown: renderMd,
       allTasks: loadedTasks,
+      linkTasksUrl: linkTasksUrl,
       assignees: (boardData && boardData.assignees) || [],
       eventTick: taskEventTick[selectedTaskId] || 0,
       // Hook for the side-drawer's doPatch to use the same in-app
@@ -1644,6 +1650,7 @@
           onOpen: setSelectedTaskId,
           onCreate: createTask,
           allTasks: loadedTasks,
+          linkTasksUrl: linkTasksUrl,
           onShowMore: function () { setDoneLimit(function (n) { return n + DONE_PAGE; }); },
         }),
         drawer,
@@ -3228,6 +3235,7 @@
           onOpen: props.onOpen,
           onCreate: props.onCreate,
           allTasks: props.allTasks,
+          linkTasksUrl: props.linkTasksUrl,
           onShowMore: props.onShowMore,
         });
       }),
@@ -3341,6 +3349,7 @@
       showCreate ? h(InlineCreate, {
         columnName: props.column.name,
         allTasks: props.allTasks,
+        linkTasksUrl: props.linkTasksUrl,
         defaultWorkspaceKind: (props.boardMeta && props.boardMeta.default_workspace_kind) || "scratch",
         defaultWorkspacePath: (props.boardMeta && props.boardMeta.default_workdir) || "",
         onSubmit: function (body) {
@@ -3592,8 +3601,28 @@
   // resizable-window friendly and every field has a visible label.
   // -------------------------------------------------------------------------
 
+  // Cards a dependency picker offers: the ones on the page (a search can bring in
+  // an old done card), plus the unfiltered board while a filter hides cards.
+  function useLinkTasks(props) {
+    const shown = props.allTasks || [];
+    const url = props.linkTasksUrl;
+    const [extra, setExtra] = useState({ url: null, tasks: [] });
+    useEffect(function () {
+      if (!url) return undefined;
+      let live = true;
+      SDK.fetchJSON(url).then(function (data) {
+        if (live) setExtra({ url: url, tasks: data.columns.reduce(function (acc, c) { return acc.concat(c.tasks); }, []) });
+      }).catch(function () { /* the cards on the page are still offered */ });
+      return function () { live = false; };
+    }, [url]);
+    if (!url || extra.url !== url) return shown;
+    const ids = new Set(shown.map(function (tk) { return tk.id; }));
+    return shown.concat(extra.tasks.filter(function (tk) { return !ids.has(tk.id); }));
+  }
+
   function InlineCreate(props) {
     const { t } = useI18n();
+    const linkTasks = useLinkTasks(props);
     const [title, setTitle] = useState("");
     const [assignee, setAssignee] = useState("");
     const [priority, setPriority] = useState(0);
@@ -3775,7 +3804,7 @@
               title: "Optional parent task. A child stays blocked in its current column until the parent is marked done.",
             }, selectChangeHandler(setParent)),
               h(SelectOption, { value: "" }, tx(t, "noParent", "— no parent —")),
-              (props.allTasks || []).map(function (task) {
+              linkTasks.map(function (task) {
                 return h(SelectOption, { key: task.id, value: task.id },
                   `${task.id} — ${(task.title || "").slice(0, 50)}`);
               }),
@@ -4129,6 +4158,7 @@
           linearSave: linearReceiptFor(lastSave, { board: boardSlug || null, task: props.taskId }),
           renderMarkdown: props.renderMarkdown,
           allTasks: props.allTasks,
+          linkTasksUrl: props.linkTasksUrl,
           assignees: props.assignees || [],
           boardSlug: boardSlug,
           onPatch: doPatch,
@@ -4391,7 +4421,7 @@
       }),
       h(DependencyEditor, {
         task: t,
-        links, allTasks: props.allTasks,
+        links, allTasks: props.allTasks, linkTasksUrl: props.linkTasksUrl,
         onAddParent: props.onAddParent,
         onRemoveParent: props.onRemoveParent,
         onAddChild: props.onAddChild,
@@ -4971,12 +5001,13 @@
 
   function DependencyEditor(props) {
     const { t } = useI18n();
-    const { task, links, allTasks } = props;
+    const { task, links } = props;
+    const allTasks = useLinkTasks(props);
     const [newParent, setNewParent] = useState("");
     const [newChild, setNewChild] = useState("");
     // Filter out self + existing links when offering the "add" dropdown.
     const candidatesFor = function (excludeSet) {
-      return (allTasks || []).filter(function (tk) {
+      return allTasks.filter(function (tk) {
         return tk.id !== task.id && !excludeSet.has(tk.id);
       });
     };

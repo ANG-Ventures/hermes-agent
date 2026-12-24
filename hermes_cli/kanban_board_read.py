@@ -32,18 +32,23 @@ def board_tasks(
             where += f" AND {col} = ?"
             params.append(val)
     if home == "unstamped":
-        where += " AND COALESCE(session_id, '') = ''"
+        # ``unhomed`` is the stored form of "no home session"; Task.from_row reads it as None.
+        where += " AND TRIM(COALESCE(session_id, '')) IN ('', ?)"
+        params.append(kanban_db.UNHOMED_SESSION)
     elif home in ("this", "worker"):
         col, wanted = ("session_id", viewer_home) if home == "this" else ("id", worker_created)
         where += f" AND {col} IN ({_placeholders(list(wanted))})"
         params.extend(wanted)
     if q:
-        like = "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
-        where += (
-            " AND (id || ' ' || title || ' ' || COALESCE(body, '') || ' ' || COALESCE(result, '') || ' ' ||"
-            " COALESCE(assignee, '') || ' ' || COALESCE(tenant, '') LIKE ? ESCAPE '\\'"
-            " OR id IN (SELECT task_id FROM task_runs WHERE summary LIKE ? ESCAPE '\\'))")
-        params += [like, like]
+        match, needle = "{} LIKE ? ESCAPE '\\'", "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
+        if not q.isascii():  # LIKE folds ASCII case only; the Python call per row is slower, so only when needed
+            conn.create_function("board_lower", 1, _lower, deterministic=True)
+            match, needle = "instr(board_lower(CAST({} AS BLOB)), ?)", q.lower()
+        text = ("(id || ' ' || title || ' ' || COALESCE(body, '') || ' ' || COALESCE(result, '') || ' ' ||"
+                " COALESCE(assignee, '') || ' ' || COALESCE(tenant, ''))")
+        where += (f" AND ({match.format(text)}"
+                  f" OR id IN (SELECT task_id FROM task_runs WHERE {match.format('summary')}))")
+        params += [needle, needle]
     if not include_archived:
         where += " AND status != 'archived'"
     # One scan (a text search reads every body), and SQLite picks the cards: handing every done row to Python
@@ -60,6 +65,11 @@ def board_tasks(
     cards = {r["id"]: r for r in conn.execute(f"SELECT * FROM tasks WHERE id IN ({marks})", ids)}
     order = conn.execute(f"SELECT id FROM tasks WHERE id IN ({marks}) ORDER BY priority DESC, created_at ASC", ids)
     return [kanban_db.Task.from_row(cards[r["id"]]) for r in order.fetchall() if r["id"] in cards], sum(r["n"] for r in rows)
+
+
+def _lower(raw: Optional[bytes]) -> Optional[str]:
+    # Bytes, because SQLite fails the whole query on a cell that is not valid UTF-8.
+    return None if raw is None else raw.decode("utf-8", "replace").lower()
 
 
 def _placeholders(ids: list) -> str:

@@ -41,8 +41,7 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
-from hermes_cli.kanban_board_read import (
-    DONE_LIMIT, DONE_LIMIT_MAX, _compute_task_diagnostics, _placeholders, _warnings_summary_from_diagnostics, board_tasks)
+from hermes_cli import kanban_board_read as kbr
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -448,7 +447,7 @@ def _attach_diagnostics(task_d: dict, diags: Optional[list[dict]]) -> None:
     """Full list in the payload (drawer renders without a second round-trip); card badge gets the summary."""
     if diags:
         task_d["diagnostics"] = diags
-        task_d["warnings"] = _warnings_summary_from_diagnostics(diags)
+        task_d["warnings"] = kbr._warnings_summary_from_diagnostics(diags)
 
 
 def _links_for(conn: sqlite3.Connection, task_id: str) -> dict[str, list[str]]:
@@ -480,14 +479,14 @@ def get_board(
     tenant: Optional[str] = None, include_archived: bool = False, board: Optional[str] = None,
     workflow_template_id: Optional[str] = None,
     current_step_key: Optional[str] = None, session: Optional[str] = None, assignee: Optional[str] = None,
-    q: Optional[str] = None, home: Optional[str] = None, done_limit: int = DONE_LIMIT) -> dict[str, Any]:
+    q: Optional[str] = None, home: Optional[str] = None, done_limit: int = kbr.DONE_LIMIT) -> dict[str, Any]:
     """The board grouped by status column: open columns complete, ``done`` the newest ``done_limit`` cards plus
     the column's ``total``. Cards leave out what only the drawer shows (:data:`_DETAIL_ONLY_FIELDS`, diagnostics)."""
     q = (q or "").strip()
     with _board_conn(board) as (board, conn):
         viewer_home = _viewer_home_ids(session)
         worker_created = _worker_created_ids(conn)
-        tasks, done_total = board_tasks(
+        tasks, done_total = kbr.board_tasks(
             conn, equals={"tenant": tenant, "assignee": assignee, "workflow_template_id": workflow_template_id,
                           "current_step_key": current_step_key},
             include_archived=include_archived, q=q, home=home, viewer_home=viewer_home,
@@ -500,16 +499,16 @@ def get_board(
             link_counts.setdefault(row["child_id"], {"parents": 0, "children": 0})["parents"] += 1
         comment_counts: dict[str, int] = {
             r["task_id"]: r["n"] for r in conn.execute(
-                f"SELECT task_id, COUNT(*) AS n FROM task_comments WHERE task_id IN ({_placeholders(card_ids)}) GROUP BY task_id",
+                f"SELECT task_id, COUNT(*) AS n FROM task_comments WHERE task_id IN ({kbr._placeholders(card_ids)}) GROUP BY task_id",
                 card_ids)}
         progress: dict[str, dict[str, int]] = {}  # per parent: children done / total, rendered as "N/M"
         for row in conn.execute(
             "SELECT l.parent_id AS pid, t.status AS cstatus FROM task_links l JOIN tasks t ON t.id = l.child_id "
-            f"WHERE l.parent_id IN ({_placeholders(card_ids)})", card_ids).fetchall():
+            f"WHERE l.parent_id IN ({kbr._placeholders(card_ids)})", card_ids).fetchall():
             p = progress.setdefault(row["pid"], {"done": 0, "total": 0})
             p["total"] += 1
             p["done"] += row["cstatus"] == "done"
-        diagnostics_per_task = _compute_task_diagnostics(conn, [t.id for t in tasks if t.status != "archived"])
+        diagnostics_per_task = kbr._compute_task_diagnostics(conn, [t.id for t in tasks if t.status != "archived"])
         latest_event_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()["m"]
         columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
         if include_archived:
@@ -536,7 +535,7 @@ def get_board(
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
             if diagnostics_per_task.get(t.id):
-                d["warnings"] = _warnings_summary_from_diagnostics(diagnostics_per_task[t.id])
+                d["warnings"] = kbr._warnings_summary_from_diagnostics(diagnostics_per_task[t.id])
             columns[t.status if t.status in columns else "todo"].append(d)
 
         # Queue lanes keep the list_tasks dispatch order; the done column is
@@ -583,7 +582,7 @@ async def get_board_endpoint(
     assignee: Optional[str] = Query(None, description="Restrict to one assignee"),
     q: Optional[str] = Query(None, max_length=1000, description="Text search over id, title, body, result, run summaries, assignee, tenant"),
     home: Optional[str] = Query(None, pattern="^(this|unstamped|worker)$", description="Home-session facet; 'this' needs session"),
-    done_limit: int = Query(DONE_LIMIT, ge=0, le=DONE_LIMIT_MAX, description="Newest done cards to include; the column's total is always sent"),
+    done_limit: int = Query(kbr.DONE_LIMIT, ge=0, le=kbr.DONE_LIMIT_MAX, description="Newest done cards to include; the column's total is always sent"),
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
     compress = "gzip" in request.headers.get("accept-encoding", "").lower()
@@ -625,7 +624,7 @@ def get_task(
         links = _links_for(conn, task_id)
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
-        _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
+        _attach_diagnostics(task_d, kbr._compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
         linear = _linear_card_state(conn, task_id)
         if linear is not None:
             task_d["linear"] = linear
@@ -1262,7 +1261,7 @@ def list_diagnostics(
     """Tasks with an active diagnostic, highest severity first then most recent; also
     consumed by ``hermes kanban diagnostics`` when the dashboard runs."""
     with _board_conn(board) as (board, conn):
-        diags_by_task = _compute_task_diagnostics(conn, task_ids=None)
+        diags_by_task = kbr._compute_task_diagnostics(conn, task_ids=None)
         if severity and diags_by_task:
             diags_by_task = {
                 tid: keep
@@ -1272,7 +1271,7 @@ def list_diagnostics(
             return {"diagnostics": [], "count": 0}
         ids = list(diags_by_task.keys())
         rows = {r["id"]: r for r in conn.execute(
-            f"SELECT id, title, status, assignee FROM tasks WHERE id IN ({_placeholders(ids)})", tuple(ids)).fetchall()}
+            f"SELECT id, title, status, assignee FROM tasks WHERE id IN ({kbr._placeholders(ids)})", tuple(ids)).fetchall()}
         out = []
         for tid, dl in diags_by_task.items():
             r = rows.get(tid) or {"title": None, "status": None, "assignee": None}

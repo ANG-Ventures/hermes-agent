@@ -40,6 +40,9 @@ def seeded(tmp_path, monkeypatch):
         conn.execute("UPDATE tasks SET body = 'the needle' WHERE id = 't_d0001'")
         conn.execute("UPDATE tasks SET title = '100% sure' WHERE id = 't_d0002'")
         conn.execute("INSERT INTO task_runs(task_id, status, started_at, summary) VALUES ('t_d0003', 'completed', 1, 'haystack')")
+        conn.execute("UPDATE tasks SET title = 'Échéance de livraison' WHERE id = 't_d0005'")
+        conn.execute("UPDATE tasks SET body = CAST(x'ff' || 'RÉSUMÉ' AS TEXT) WHERE id = 't_d0006'")
+        conn.execute("UPDATE tasks SET session_id = CASE id WHEN 't_d0007' THEN 'unhomed' WHEN 't_d0008' THEN NULL ELSE 's1' END")
         conn.execute("INSERT INTO task_comments(task_id, author, body, created_at) VALUES ('t_d0229', 'ann', 'hi', 1)")
     return naming_board(TestClient(app))
 
@@ -75,6 +78,9 @@ def test_cards_leave_out_drawer_text_and_the_response_is_compressed(seeded):
     ({"q": "100%"}, ["t_d0002"]),          # LIKE wildcards are literal
     ({"q": "haystack"}, ["t_d0003"]),      # run summary
     ({"q": "t_d0004"}, ["t_d0004"]),
+    ({"q": "échéance"}, ["t_d0005"]),      # any case outside ASCII too
+    ({"q": "résumé"}, ["t_d0006"]),        # in a cell that is not valid UTF-8
+    ({"home": "unstamped"}, ["t_d0008", "t_d0007"]),  # no home session: NULL or the stored ``unhomed``
     ({"assignee": "ann"}, [f"t_d{i:04d}" for i in range(4, -1, -1)]),
 ])
 def test_filters_reach_done_cards_outside_the_first_load(seeded, params, ids):
@@ -84,12 +90,14 @@ def test_filters_reach_done_cards_outside_the_first_load(seeded, params, ids):
     assert not first & set(ids)
 
 
-def test_card_link_shows_its_drawer_while_the_board_loads():
+@pytest.mark.parametrize("probe_name", ["kanban_card_link_first_paint_probe.js", "kanban_link_picker_probe.js"])
+def test_page_probe(probe_name):
+    """A card link shows its drawer while the board loads; dependency pickers offer cards a search hides."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node not available")
     root = Path(__file__).resolve().parents[2]
-    probe = Path(__file__).parent / "fixtures" / "kanban_card_link_first_paint_probe.js"
+    probe = Path(__file__).parent / "fixtures" / probe_name
     result = subprocess.run([node, str(probe), str(root / "plugins/kanban/dashboard/dist/index.js")],
                             capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
