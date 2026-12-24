@@ -5,7 +5,7 @@ callback (cli.py, gateway/run.py, tui_gateway)."""
 import copy
 import json
 import uuid
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from approval.human_input_hooks import ClarifyQuestion, human_input_request
 from gateway import ask_store
@@ -324,7 +324,7 @@ def _listed_schema() -> dict:
     """The extra parameters while the "Needs you" list is on; ``{}`` leaves the stock schema untouched."""
     if not ask_store.owner_lane():
         return {}
-    parameters = copy.deepcopy(CLARIFY_SCHEMA["parameters"])
+    parameters: Any = copy.deepcopy(CLARIFY_SCHEMA["parameters"])
     parameters["properties"]["questions"]["items"]["properties"].update({
         "blocks": {"type": "string", "description": (
             "Required with wait=false. What waits on the answer, in one plain sentence; say so if nothing does.")},

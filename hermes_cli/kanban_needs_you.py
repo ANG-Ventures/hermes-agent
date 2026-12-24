@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from fastapi import HTTPException
+
 from gateway import ask_store
 from persistence.core.errors import STORE_FAILURES
 from persistence_assembly import open_persistence_reader
@@ -135,7 +137,7 @@ def _chat(origin: Any) -> Optional[dict]:
 
 def _attach_chats(rows: list[dict], homes: list[Path], unread: list[str]) -> None:
     """Replace each row's ``session`` with the ``chat`` it was asked in, looked up once per session."""
-    wanted = {tuple(row["session"].items())[0] for row in rows}
+    wanted = {next(iter(row["session"].items())) for row in rows}
     chats: dict[tuple, Optional[dict]] = {}
     for home in homes:
         missing = [key for key in wanted if key[1] and key not in chats]
@@ -152,7 +154,7 @@ def _attach_chats(rows: list[dict], homes: list[Path], unread: list[str]) -> Non
             logger.warning("needs-you: sessions of %s cannot be read", home, exc_info=True)
             unread.append(f"chats of {home.name}")
     for row in rows:
-        row["chat"] = chats.get(tuple(row.pop("session").items())[0])
+        row["chat"] = chats.get(next(iter(row.pop("session").items())))
 
 
 def collect(lane: str) -> dict:
@@ -162,3 +164,15 @@ def collect(lane: str) -> dict:
     _attach_chats(rows, homes, unread)
     rows.sort(key=lambda row: row["asked_at"], reverse=True)
     return {"rows": rows, "unread": unread}
+
+
+def enabled() -> bool:
+    return bool(ask_store.owner_lane())
+
+
+def endpoint() -> dict:
+    """``GET /api/plugins/kanban/needs-you``."""
+    lane = ask_store.owner_lane()
+    if not lane:
+        raise HTTPException(status_code=404, detail="dashboard.kanban.needs_you is off")
+    return collect(lane)

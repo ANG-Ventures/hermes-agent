@@ -29,13 +29,15 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from gateway import ask_store
 from hermes_cli import kanban_db, kanban_event_status, kanban_needs_you, kanban_workflow
 from hermes_cli.kanban_identity import safe_comment_provenance
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
-from hermes_cli import kanban_db_connect as kbc, kanban_db_notify as kbn, kanban_db_dispatch as kbd
-from hermes_cli import kanban_db_workspace as kbw, kanban_diagnostics as kd
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -1595,14 +1597,9 @@ def get_config():
         "default_tenant": k_cfg.get("default_tenant") or "",
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
-        "render_markdown": bool(k_cfg.get("render_markdown", True)), "needs_you": bool(ask_store.owner_lane())}
+        "render_markdown": bool(k_cfg.get("render_markdown", True)), "needs_you": kanban_needs_you.enabled()}
 
-
-@router.get("/needs-you")
-def get_needs_you():
-    if not (lane := ask_store.owner_lane()):
-        raise HTTPException(status_code=404, detail="dashboard.kanban.needs_you is off")
-    return kanban_needs_you.collect(lane)
+router.add_api_route("/needs-you", kanban_needs_you.endpoint)
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------

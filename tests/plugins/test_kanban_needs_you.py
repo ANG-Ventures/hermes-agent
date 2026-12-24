@@ -146,5 +146,5 @@ def test_page_example_and_read_only_rows():
     root = Path(__file__).resolve().parents[2]
     probe = Path(__file__).parent / "fixtures" / "kanban_needs_you_probe.js"
     result = subprocess.run([node, str(probe), str(root / "plugins/kanban/dashboard/dist/index.js")],
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0 and "PASS" in result.stdout, result.stdout + result.stderr
