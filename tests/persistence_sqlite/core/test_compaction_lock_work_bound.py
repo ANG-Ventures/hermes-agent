@@ -78,8 +78,10 @@ def _compaction(db: StoreHolder, tag: str, tail: int = 4) -> dict:
 
 
 def _session(path: Path, total: int, turns=_turns) -> StoreHolder:
-    """About *total* rows: a history archived by several compactions, then ``LIVE`` live rows."""
+    """About *total* rows: a history archived by several compactions, then ``LIVE`` live rows. The
+    index is one the live store has and no current build creates: it offers the planner a walk over the history."""
     db = StoreHolder(path)
+    _sql(db, "CREATE INDEX idx_messages_session_role_ts ON messages(session_id, role, timestamp)")
     create_session(db, SID, source="test")
     step = max(1, (total - LIVE) // 5)
     for start in range(0, total - LIVE, step):
@@ -89,8 +91,8 @@ def _session(path: Path, total: int, turns=_turns) -> StoreHolder:
     return db
 
 
-def _steps_under_lock(db: StoreHolder, monkeypatch) -> int:
-    """SQLite VM steps on the writer connection between BEGIN IMMEDIATE and the end of the commit."""
+def _steps_under_lock(db: StoreHolder, monkeypatch, write) -> int:
+    """SQLite VM steps on the writer connection between BEGIN IMMEDIATE and the end of the commit of *write*."""
     steps = [0]
     started, ended = _holder.hold_started, _holder.hold_ended
 
@@ -106,11 +108,10 @@ def _steps_under_lock(db: StoreHolder, monkeypatch) -> int:
         db._conn.set_progress_handler(None, 0)
         return ended(token)
 
-    args = _compaction(db, "measured")
     with monkeypatch.context() as patched:
         patched.setattr(_holder, "hold_started", on_start)
         patched.setattr(_holder, "hold_ended", on_end)
-        store.archive_and_compact(db, SID, **args)
+        write()
     return steps[0]
 
 
@@ -121,12 +122,43 @@ def test_work_under_the_write_lock_does_not_grow_with_the_history(tmp_path, monk
         db = _session(tmp_path / f"{total}.db", total, turns)
         try:
             assert len(_rows(db)) >= total
-            steps[total] = _steps_under_lock(db, monkeypatch)
+            args = _compaction(db, "measured")
+            steps[total] = _steps_under_lock(db, monkeypatch, lambda: store.archive_and_compact(db, SID, **args))
         finally:
             db.close()
     print(f"VM steps under the write lock ({turns.__name__}):", steps)
     assert steps[2_000] > 0
     assert steps[20_000] < 1.5 * steps[2_000], steps
+
+
+def test_a_plain_append_that_seeds_its_tail_does_not_walk_the_history(tmp_path, monkeypatch):
+    """A tool result without a ``tool_call_uid`` looks its call up in the live tail, on every such append."""
+    steps, plans = {}, {}
+    for total in (2_000, 20_000):
+        db = _session(tmp_path / f"{total}.db", total, _live_shaped)
+        try:
+            store.append_messages_batch(db, SID, [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_x", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]}])
+            ran: list[str] = []
+            db._conn.set_trace_callback(ran.append)
+            try:
+                steps[total] = _steps_under_lock(db, monkeypatch, lambda: store.append_messages_batch(
+                    db, SID, [{"role": "tool", "content": "ok", "tool_call_id": "call_x", "tool_name": "terminal"}]))
+            finally:
+                db._conn.set_trace_callback(None)
+            call, result = _rows(db, "active = 1")[-2:]
+            assert result["tool_call_uid"] == json.loads(call["tool_call_uids"])["call_x"]
+            [seed] = [sql for sql in ran if sql.startswith("SELECT tool_calls, tool_call_uids FROM messages")]
+            plans[total] = [row[3] for row in db._conn.execute(f"EXPLAIN QUERY PLAN {seed}")]
+        finally:
+            db.close()
+    print("VM steps under the write lock (append):", steps, plans[20_000])
+    assert steps[2_000] > 0
+    assert steps[20_000] < 1.5 * steps[2_000], (steps, plans)
+    for plan in plans.values():
+        assert not [step for step in plan if "idx_messages_session_role_ts" in step], plan
 
 
 @pytest.mark.requires_wal  # in DELETE mode any open read blocks a commit, whoever holds it

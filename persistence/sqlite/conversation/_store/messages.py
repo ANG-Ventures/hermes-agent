@@ -649,11 +649,13 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
     inserted = tool_calls_total = 0
     batch_tool_index = {} if batch_index is None else batch_index
     if _needs_tail_seed(messages) if seed_tail is None else seed_tail:
-        # +id: the live rows through their own index, not a walk over every archived row (t_f50434a9).
+        # Pinned to the live rows' index: left to choose, the planner walks the whole history, either by id just after
+        # a compaction archived the live rows, or by role on a store that has such an index (t_f50434a9).
         tail_rows = conn.execute(
-            "SELECT tool_calls, tool_call_uids FROM messages WHERE session_id = ? AND active = 1 AND role = 'assistant'"
-            " AND +id > COALESCE((SELECT MAX(+id) FROM messages WHERE session_id = ? AND active = 1 AND role != 'assistant'), 0)"
-            " ORDER BY +id ASC",
+            "SELECT tool_calls, tool_call_uids FROM messages INDEXED BY idx_messages_session_active"
+            " WHERE session_id = ? AND active = 1 AND role = 'assistant' AND id > COALESCE(("
+            "SELECT MAX(id) FROM messages INDEXED BY idx_messages_session_active"
+            " WHERE session_id = ? AND active = 1 AND role != 'assistant'), 0) ORDER BY id ASC",
             (session_id, session_id)).fetchall()
         for tr in tail_rows:
             if tc := _parse_tool_calls(tr["tool_calls"]):
