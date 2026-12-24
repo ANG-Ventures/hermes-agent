@@ -117,6 +117,9 @@ def scratch(tmp_path, request):
         (units / "hermes-dashboard.service").write_text(_UNIT, encoding="utf-8")
     env = home_env(home, user)
     env["XDG_CONFIG_HOME"] = str(user / ".config")
+    # The serve's startup update check asks `gh auth token`; a recent gh then writes its own telemetry id
+    # under ~/.local/state/gh, at any moment of the comparison.
+    env["GH_TELEMETRY"] = "false"
     port = free_port()
     log_path = tmp_path / "serve.log"
     with log_path.open("w") as log:
