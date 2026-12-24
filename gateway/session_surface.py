@@ -19,7 +19,7 @@ from persistence.core.errors import AuthorityRefusal
 from session_rules.voice_transcripts import VOICE_CONTEXT_LIMIT as _VOICE_CONTEXT_LIMIT
 
 SURFACES = REPLY_SURFACES | {'hud', 'voice-live'}
-_SUBMIT_FIELDS = ('surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside')
+_SUBMIT_FIELDS = ('surface', 'voice_context', 'interrupted', 'voice_turn', 'voice_aside', 'system_context')
 _surface_turn = ContextVar('surface_turn', default=None)
 
 
@@ -32,7 +32,7 @@ def admit_surface(params):
     """Wire ``surface`` / ``voice_context`` / ``interrupted`` / ``voice_turn`` and the owner-stamped
     ``client`` -> committed ``surface_v1`` (``{}`` when absent). ``voice_turn`` marks a spoken voice-mode
     turn: it runs on ``auxiliary.voice_chat``."""
-    surface, context, interrupted, voice_turn, voice_aside = (params.get(key) for key in _SUBMIT_FIELDS)
+    surface, context, interrupted, voice_turn, voice_aside, system_context = (params.get(key) for key in _SUBMIT_FIELDS)
     client = params.get('client')
     if surface is not None and surface not in SURFACES:
         raise AuthorityRefusal('invalid_params')
@@ -61,6 +61,9 @@ def admit_surface(params):
     if aside_mode:
         # Words said aloud to a voice chat that become this turn (agent/voice_turn_route.py).
         committed['voice_aside'] = {'spoken': True, 'mode': aside_mode}
+    from tui_gateway.server import _turn_system_context
+    if system_context := _turn_system_context(system_context).strip():
+        committed['system_context'] = system_context
     if client is not None:
         committed['client'] = normalized_client(client)
     return {'surface_v1': committed} if committed else {}
@@ -150,12 +153,28 @@ def surface_turn_note(agent):
     return surface_note(committed, getattr(agent, 'valid_tool_names', None))
 
 
+def _arm_fork_turn(agent):
+    """Fork: this turn's ``system_context`` after the agent's own ephemeral prompt (a reused agent drops the
+    previous turn's), and the session's declared prompt-cache scope."""
+    from gateway.session_policy import active_policy, declared_cache_scope
+    from tui_gateway.server import _with_turn_system_context
+    context = (_surface_turn.get() or {}).get('system_context') or ''
+    if context or hasattr(agent, '_ephemeral_before_context'):
+        if not hasattr(agent, '_ephemeral_before_context'):
+            agent._ephemeral_before_context = getattr(agent, 'ephemeral_system_prompt', None)
+        agent.ephemeral_system_prompt = _with_turn_system_context(agent._ephemeral_before_context, context)
+    policy = active_policy()
+    if policy is not None and (scope := declared_cache_scope(policy)):
+        agent._declared_cache_scope = scope
+
+
 def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
     """Project the executing admission's surface onto the agent's one-turn inputs, the same way in
     process and in a managed worker: the ``auxiliary.voice_chat`` marker, the spoken-reply marker
     (agent/voice_turn_route.py::voice_turn_note) and the must-deliver notes
     that ride the current user message (never the system prompt). Assigned unconditionally so a
     reused agent never replays a stale note or route."""
+    _arm_fork_turn(agent)
     # An attached viewer can change how a local reply is rendered, not the session's
     # platform, tools or delivery policy. A legacy submit returns to the launch format.
     surface = (_surface_turn.get() or {}).get('surface')

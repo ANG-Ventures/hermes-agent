@@ -5737,7 +5737,7 @@ export interface CanonicalGroupsPeerRegisterParams {
 export interface CanonicalCreateParams {
   profile?: string | null
   request_id?: string | null
-  source?: 'cli' | 'tui' | 'gui' | 'acp' | 'tool' | 'oneshot'
+  source?: string
   cwd?: string | null
   row_cwd?: string | null
   project_id?: string | null
@@ -5767,6 +5767,7 @@ export interface CanonicalCreateParams {
   client_env?: Record<string, string> | null
   client?: CanonicalClientIdentity | null
   cols?: number | null
+  cache_scope?: string | null
 }
 export interface CanonicalSnapshot {
   session_id: string
@@ -5876,6 +5877,8 @@ export interface CanonicalSnapshotInfo {
   tool_count?: number | null
   credential_hint?: string | null
   config_warning?: string | null
+  turn_system_context?: boolean | null
+  declared_cache_scope?: boolean | null
 }
 export interface CanonicalResumeParams {
   profile?: string | null
@@ -5929,7 +5932,7 @@ export interface CanonicalSessionListRow {
 export interface CanonicalInterruptParams {
   profile?: string | null
   session_id: string
-  execution_generation: number
+  execution_generation?: number | null
   hold_queue?: boolean | null
 }
 /** ``session.interrupt``'s handle. ``hold_stored`` is ``false`` only when a Stop's ``hold_queue`` held queued input but the owner could not store that hold: the turn is stopped and this owner keeps the queue paused, but an owner restart releases it. Absent otherwise. */
@@ -6021,6 +6024,8 @@ export interface CanonicalSubmitParams {
   model_override?: CanonicalModelOverride | null
   clarify_batch?: boolean
   observe_computer?: boolean
+  system_context?: string | null
+  room?: string | null
 }
 export interface CanonicalTurnAuthor {
   id?: string | null

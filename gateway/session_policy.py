@@ -6,6 +6,7 @@ from functools import cached_property
 import contextlib
 import json
 import logging
+import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from persistence.core.errors import AuthorityRefusal
@@ -17,7 +18,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            'yolo', 'safe_mode', 'ignore_user_config',
                            'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'project_id',
-                           'client_env', 'client'})
+                           'client_env', 'client', 'cache_scope'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
 # turn (main's Bot Chat row), credentials included: a frozen key never crosses a profile route change.
 FOLLOW_MODEL_SECTIONS = ('model', 'providers', 'custom_providers', 'fallback_providers', 'fallback_model', 'model_aliases')
@@ -127,6 +128,27 @@ _KEEP_STORED_LABEL = frozenset({'tool', 'oneshot'})
 STORED_AS_LOCAL = frozenset(SURFACES) - _KEEP_STORED_LABEL
 # Routing labels and the accounting placeholder: never a creating surface.
 _NOT_A_SURFACE = frozenset({None, '', 'local', 'unknown'})
+
+
+# Fork: old main's ``tui_gateway/server.py::_CLIENT_SOURCE_RE``.
+_CLIENT_LABEL = re.compile(r'[a-z][a-z0-9_-]{0,23}')
+
+
+def client_label(source):
+    """Fork: whether *source* is a wire client's own label (the voice hub's ``clanker-warm-client``), as old
+    main took on ``session.create``. Such a session is stored and run under the label, with the terminal
+    client's toolsets (``_resolve_toolsets``) and none of the grants keyed on a surface name. A surface, a
+    messaging platform and an automation label are never one."""
+    from gateway.session_persistence import _messaging_labels
+    from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES, NOT_CLIENT_LABELS
+    return (isinstance(source, str) and _CLIENT_LABEL.fullmatch(source) is not None
+            and source not in LEGACY_LOCAL_SOURCES | NOT_CLIENT_LABELS | _messaging_labels())
+
+
+def declared_cache_scope(policy):
+    """Fork: the prompt-cache scope *policy*'s creation request declared (``declared:<value>``), or None."""
+    from tui_gateway.server import _declared_cache_scope_param
+    return _declared_cache_scope_param(json.loads(policy.request_json).get('cache_scope'))
 
 
 def created_surface(label):
@@ -482,7 +504,7 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
         from gateway.session_a2a import build_forward_policy
         return build_forward_policy(params, config, private_secrets=private_secrets)
     unknown = sorted(set(params) - CREATE_FIELDS)
-    if unknown or not isinstance(source, str) or source not in SURFACES:
+    if unknown or not isinstance(source, str) or not (source in SURFACES or client_label(source)):
         _refuse(f'params.{unknown[0]}' if unknown else 'source',
                 'unknown create field' if unknown else f'not a surface: {source!r}')
     bad_bypass = next((name for name in BYPASS_FIELDS if name in params and type(params[name]) is not bool), None)
@@ -533,7 +555,7 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     # The posture is opt-in (``session.create`` only) and needs a folder the client named: the daemon's own
     # directory (the fallback above) is no workspace, and ``tool`` is a third-party integration. An explicit
     # pick wins anyway; skipping it here also spares the probe.
-    named = workspace_posture and source != 'tool' and cwd_named and 'toolsets' not in params
+    named = workspace_posture and source in SURFACES and source != 'tool' and cwd_named and 'toolsets' not in params
     coding_posture = named and _in_coding_workspace(config, source, cwd)
     enabled = _resolve_toolsets(params, config, source, safe_mode, coding_posture, bypass=ignore_user_config)
     terminal = build_profile_terminal_scope(get_hermes_home()) if profile_terminal else default_terminal_scope()
@@ -557,7 +579,7 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     private_editor_request(request, private_secrets)
     _extract_config_secrets(config, private_secrets)
     _extract_config_secrets(terminal, private_secrets, (None,))
-    return LocalSessionPolicy(source, SURFACES[source], cwd, model, tuple(sorted(enabled)),
+    return LocalSessionPolicy(source, SURFACES.get(source, source), cwd, model, tuple(sorted(enabled)),
                               json.dumps(config), json.dumps(request, sort_keys=True), json.dumps(terminal),
                               safe_mode=safe_mode, ignore_user_config=ignore_user_config,
                               coding_posture=coding_posture, client_env_json=client_env,
@@ -809,7 +831,7 @@ def _resolve_toolsets(params, config, source, safe_mode, coding_posture=False, b
         effective = {t for name in enabled for t in resolve_toolset(name)} | (_OPT_IN_TOOLS - set(explicit))
         if not requested <= effective:
             _refuse('toolsets', f"not available on this surface: {', '.join(sorted(requested - effective))}")
-    if explicit is None and source in {'tui', 'gui'}:
+    if explicit is None and (source in {'tui', 'gui'} or client_label(source)):
         # Same surface toolsets as the native TUI factory, without its env inference.
         # The fold-in lands after _get_platform_tools subtracted agent.disabled_toolsets, so
         # subtract again or `disabled_toolsets: [project]` is a no-op here (#54433).
@@ -1225,7 +1247,8 @@ def _check_stored_surface(policy) -> None:
     # (#148473): that pair restores; a ``local`` label on any other platform still refuses.
     source_ok = ((policy.source in surfaces and policy.platform == surfaces[policy.source])
                  or (policy.source == 'local'
-                     and policy.platform in {SURFACES[name] for name in STORED_AS_LOCAL}))
+                     and policy.platform in {SURFACES[name] for name in STORED_AS_LOCAL})
+                 or (policy.platform == policy.source and client_label(policy.source)))
     if not is_forward_policy(policy) and not source_ok:
         raise _policy_refused('source', f'stored source/platform {policy.source}/'
                                         f'{policy.platform} is not a known surface pair')
