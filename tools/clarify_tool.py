@@ -152,8 +152,6 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
     if error:
         return tool_error(error)
     posting = not wait and ask_callback is not None
-    if callback is None and not posting:
-        return tool_error(_UNAVAILABLE)
     from agent.redact import redact_approval_display
 
     def prose(texts):
@@ -179,6 +177,8 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
             return tool_error(error)
     if headless_callback is not None and (reply := headless_callback()) is not None:
         return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
+    if callback is None and not posting:
+        return tool_error(_UNAVAILABLE)
     if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
