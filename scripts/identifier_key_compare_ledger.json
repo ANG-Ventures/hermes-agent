@@ -192,15 +192,15 @@
    "why": "board slugs are canonical lower-case: _normalize_board_slug folds then validates against ^[a-z0-9][a-z0-9-_]{0,63}$, every writer goes through it, so the fold is the canonicalization applied on both sides, not a lossy compare.",
    "where": "hermes_cli/kanban_db.py:1664 board_state_dir"
   },
-  "hermes_cli/kanban_db.py::complete_task::fold::repo::key = (r.repo.lower(), r.number)": {
+  "hermes_cli/kanban_db.py::complete_task::fold::repo::if (r.repo.lower(), r.number) in routed_keys]": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
-   "where": "hermes_cli/kanban_db.py:10847 complete_task"
+   "where": "hermes_cli/kanban_db.py:13213 complete_task"
   },
-  "hermes_cli/kanban_db.py::complete_task::fold::repo::own_keys = {(r.repo.lower(), r.number) for r in own}": {
+  "hermes_cli/kanban_open_pr.py::own_pr_slugs::fold::repo::out.setdefault((ref.repo.lower(), ref.number), f\"{ref.repo}#{ref.number}\")": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
-   "where": "hermes_cli/kanban_db.py:10844 complete_task"
+   "where": "hermes_cli/kanban_open_pr.py:184 own_pr_slugs"
   },
   "hermes_cli/kanban_db.py::complete_task::fold::repo::routed_keys = {(r.repo.lower(), r.number) for r in still_open}": {
    "verdict": "kept",
