@@ -36,7 +36,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     goals._DB_CACHE.clear()
     goals._get_session_db()  # warm from a sync context (see test_goal_verdict_send.py)
@@ -109,7 +109,7 @@ def _set_goal(sid, **kw):
 
 async def _turn(runner, adapter, entry, src, event):
     """One post-turn judge with verdict `continue`; returns the events it queued (and drains them)."""
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more to do", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "more to do", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="did a step", event=event)
     queued = list(adapter._pending_messages.values())
     adapter._pending_messages.clear()
@@ -193,7 +193,7 @@ async def test_check_in_budget_spent_the_goal_turn_is_still_held(hermes_home):
 
 def _fire_check_in(sid, checkin_minutes=30, max_checkins=3):
     """The idle poller's wake once the backed-off interval has passed: returns its prompt or None."""
-    from hermes_cli.goals import _CHECKIN_BACKOFF_CAP, GoalManager
+    from hermes_cli.goals.manager import _CHECKIN_BACKOFF_CAP, GoalManager
 
     mgr = GoalManager(sid)
     s = mgr.state
@@ -431,3 +431,91 @@ def test_a_person_message_is_never_removed_or_reordered(self_chain):
         runner._enqueue_fifo(key, ev, adapter)
     order = [adapter._pending_messages[key]] + runner._session_state(key).conversation.queued_events
     assert order == items
+
+
+@pytest.mark.asyncio
+async def test_quiet_reports_survives_the_gateway_turn_that_called_it(hermes_home):
+    """Prism ae20b454afb9: the post-turn hook undid it for the event that had opened the turn."""
+    from hermes_cli.goals import GoalManager, load_goal
+
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id, report_minutes=60)
+    event = _event("stop the reports until there is new work", internal=False, src=src)
+    event._goal_event_started_at = time.time() - 5
+    await asyncio.to_thread(lambda: GoalManager(entry.session_id).quiet_reports())
+    await _turn(runner, adapter, entry, src, event)
+    assert (await asyncio.to_thread(load_goal, entry.session_id)).report_quiet
+    event._goal_event_started_at = time.time() + 5       # a later event ends it
+    await _turn(runner, adapter, entry, src, event)
+    assert not (await asyncio.to_thread(load_goal, entry.session_id)).report_quiet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own, deeper", [(False, None), (False, 9e9), (True, None)])
+async def test_the_chain_carries_the_start_of_its_newest_real_event(own, deeper):
+    """A quiet made in the opener's turn is older than a worker result drained behind it, so that result ends it."""
+    from tests.gateway.test_queued_final_ledger import _chain_runner_and_ctx
+    from gateway.queue_mgmt import mark_inflight
+    from gateway.run_turn import GatewayTurnMixin
+
+    followup = {"final_response": "ok", "messages": [], **({"goal_event_started_at": deeper} if deeper else {})}
+    GatewayRunner, runner, turn_ctx, pending_event = _chain_runner_and_ctx(followup)
+    pending_event.internal, pending_event._goal_self_continuation = True, own
+    runner._is_goal_continuation_event = lambda event: own
+    turn_ctx.channel_prompt = None
+    mark_inflight(runner, turn_ctx.session_key, pending_event)
+    before = time.time()
+    merged = await GatewayRunner._run_agent_queued_followup(
+        runner, turn_ctx, adapter=None, pending="next", pending_event=pending_event,
+        response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
+    at = merged.get("goal_event_started_at")
+    assert at is None if own else at == deeper if deeper else before <= at <= time.time()
+
+    opener = _event("hi")
+    opener._goal_event_started_at = 1.0
+    opener._notification_reply_muted = True              # returns right after the stamps
+    await GatewayTurnMixin()._hmwa_deliver_turn_response(opener, None, None, "k", 1, merged, [], "ok", "", False)
+    assert opener._goal_event_started_at == (at or 1.0)
+    assert getattr(opener, "_goal_chain_real_event", False) is not own
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", ["report", "checkin"])
+@pytest.mark.parametrize("drained, quiet", [("human", False), ("absorbed", False), ("goal", True)])
+async def test_a_real_event_drained_behind_an_idle_wake_ends_the_quiet(hermes_home, wake, drained, quiet):
+    """Prism 4858f5aa6219: the opener's goal text hid the follow-up, so the reports stayed off."""
+    from hermes_cli.goals import manager as goals
+
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id, report_minutes=60, idle_wakes=2)
+    await asyncio.to_thread(lambda: goals.GoalManager(entry.session_id).quiet_reports())
+    text = (goals.GOAL_REPORT_PROMPT_TEMPLATE.format(goal="land the queue") if wake == "report" else
+            goals.GOAL_CHECKIN_PROMPT_TEMPLATE.format(n=1, max=3, idle_min=31, goal="land the queue"))
+    opener = _event(text)
+    opener._goal_chain_not_self = drained != "absorbed"
+    opener._goal_event_started_at = time.time() + 5
+    opener._goal_chain_real_event, opener._absorbed_person_input = drained == "human", drained == "absorbed"
+    await _turn(runner, adapter, entry, src, opener)
+    state = await asyncio.to_thread(goals.load_goal, entry.session_id)
+    assert state.report_quiet is quiet and state.idle_wakes == (2 if quiet else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("internal", [False, True])
+async def test_only_a_generated_gate_retry_is_discarded_without_a_goal(hermes_home, internal):
+    """Prism 9884b6518135: a person's queued message with the pasted gate-retry header was dropped."""
+    from tests.gateway.test_queued_final_ledger import _chain_runner_and_ctx
+    from gateway.queue_mgmt import mark_inflight
+    from hermes_cli.goals.manager import GOAL_GATE_FAILED_PREFIX
+
+    GatewayRunner, runner, turn_ctx, pending_event = _chain_runner_and_ctx({"final_response": "ok", "messages": []})
+    del runner._is_goal_continuation_event               # the real classifier
+    runner._goal_still_active_for_session = lambda *_: False
+    pending_event.text, pending_event.internal = GOAL_GATE_FAILED_PREFIX + " investigate this log", internal
+    turn_ctx.channel_prompt = None
+    mark_inflight(runner, turn_ctx.session_key, pending_event)
+    assert (runner._session_state(turn_ctx.session_key).conversation.inflight_followup is pending_event) is not internal
+    await GatewayRunner._run_agent_queued_followup(
+        runner, turn_ctx, adapter=None, pending="next", pending_event=pending_event,
+        response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
+    assert runner._run_agent.await_count == (0 if internal else 1)

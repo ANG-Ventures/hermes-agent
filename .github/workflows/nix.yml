@@ -15,6 +15,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       release:
         description: 'Stable-release candidate run: force the flake-check lane regardless of the classifier.'
         required: false
@@ -38,6 +42,10 @@ concurrency:
   group: nix-${{ inputs.release == true && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ inputs.release != true && github.event_name == 'pull_request' }}
 
+env:
+  # A stable run is on the default branch, so GITHUB_SHA is not the candidate.
+  CANDIDATE_COMMIT: ${{ inputs.commit || github.sha }}
+
 jobs:
   # The flake packages the product, and nine of the checks run the built
   # binary, so a change to hermes_cli/ alone can fail `nix flake check`. PRs
@@ -54,17 +62,44 @@ jobs:
     outputs:
       nix: ${{ steps.classify.outputs.nix }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
-          # github.sha is the exact candidate commit on a stable tag-dispatched
-          # caller and the head SHA on every other event.
-          ref: ${{ github.sha }}
+          # A stable run passes the claim commit. Every other event tests its own head SHA.
+          ref: ${{ inputs.commit || github.sha }}
 
       - name: Detect affected areas
         id: classify
         uses: ./.github/actions/detect-changes
         with:
           github-token: ${{ github.token }}
+
+  pnpm-deps-hash:
+    name: pnpm deps hash
+    needs: [detect]
+    if: needs.detect.outputs.nix == 'true' || inputs.release == true
+    # Hosted, like flake-check below: the nix install needs root.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+
+      - uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342 # v31.11.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # fetchPnpmDeps is a fixed-output derivation: a pnpm-lock.yaml change needs a
+      # new nix/pnpm-deps-hash. flake-check fails too, with the hash buried in its
+      # log; this job fails fast and names the hash Nix computed.
+      - name: Check nix/pnpm-deps-hash
+        run: |
+          set -o pipefail
+          if nix build .#pnpm-deps --no-link --print-build-logs 2>&1 | tee "$RUNNER_TEMP/pnpm-deps.log"; then exit 0; fi
+          got=$(sed -n 's/^ *got: *\(sha256-[A-Za-z0-9+/=]*\)$/\1/p' "$RUNNER_TEMP/pnpm-deps.log")
+          [ -n "$got" ] && echo "::error file=nix/pnpm-deps-hash::pnpm-lock.yaml changed the pnpm store. Set nix/pnpm-deps-hash to $got (or run: nix run .#update-pnpm-lockfile)"
+          exit 1
 
   flake-check:
     name: nix flake check
@@ -84,11 +119,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
-          # github.sha is the exact candidate commit on a stable tag-dispatched
-          # caller and the head SHA on every other event.
-          ref: ${{ github.sha }}
+          # A stable run passes the claim commit. Every other event tests its own head SHA.
+          ref: ${{ inputs.commit || github.sha }}
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -149,13 +183,16 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/release-source"
-          git archive "$GITHUB_SHA" | tar -x -C "$RUNNER_TEMP/release-source"
+          git archive "$CANDIDATE_COMMIT" | tar -x -C "$RUNNER_TEMP/release-source"
           python3 scripts/releases/stamping.py --tree "$RUNNER_TEMP/release-source" \
             --version "$RELEASE_VERSION"
 
       - name: nix flake check
         # --print-build-logs: a check that fails then prints the assertion
         # that failed, and not only the derivation that failed to build.
+        # A path: flake has no git metadata, so the release source names its
+        # commit with ?rev=: without it self.rev is null, the install stamp
+        # carries no commit, and the packaged CLI reports "unknown".
         #
         # One retry, only for a FETCH failure (t_d43e73aa). 2026-09-30 01:00Z
         # main went red at 7c57ca748 because cache.nixos.org answered a resumed
@@ -167,11 +204,11 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/nix-flake-check.log"
-          nix flake check "${{ inputs.release == true && format('path:{0}/release-source', runner.temp) || '.' }}" --print-build-logs 2>&1 | tee "$log" && exit 0
+          nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, env.CANDIDATE_COMMIT) || '.' }}" --print-build-logs 2>&1 | tee "$log" && exit 0
           if grep -Eq "unable to download '[^']+': (HTTP error [0-9]+|Timeout was reached|Couldn't resolve host|Failure when receiving data)|substituter '[^']+' is disabled|is required, but there is no substituter that can build it" "$log"; then
             echo "::warning::nix flake check hit a transient fetch failure; retrying once"
             sleep 30
-            nix flake check "${{ inputs.release == true && format('path:{0}/release-source', runner.temp) || '.' }}" --print-build-logs
+            nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, env.CANDIDATE_COMMIT) || '.' }}" --print-build-logs
           else
             exit 1
           fi
@@ -181,13 +218,16 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          package="$(nix build "path:$RUNNER_TEMP/release-source#hermes-agent" --no-link --print-out-paths)"
+          source="path:$RUNNER_TEMP/release-source?rev=$CANDIDATE_COMMIT"
+          package="$(nix build "$source#default" --no-link --print-out-paths)"
           actual="$("$package/bin/hermes" --version)"
           ACTUAL_VERSION="$actual" python3 - <<'PY'
           import os
 
           expected = os.environ["RELEASE_VERSION"]
-          actual = os.environ["ACTUAL_VERSION"].split()[-1].removeprefix("v")
+          # Line one is "Hermes Agent v<version> (...)"; later lines (Python, OpenAI SDK) carry other versions.
+          first = os.environ["ACTUAL_VERSION"].splitlines()[0].split()
+          actual = first[2].removeprefix("v") if first[:2] == ["Hermes", "Agent"] and len(first) > 2 else ""
           if actual != expected:
               raise SystemExit(f"Nix package version mismatch: expected {expected}, got {actual}")
           PY

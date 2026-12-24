@@ -243,7 +243,7 @@ def test_full_import_restores_the_pair_or_nothing(home, tmp_path, monkeypatch, s
     from cron import jobs as cj
     from hermes_cli.backup import run_import
 
-    monkeypatch.setattr(gw, "ensure_gateway_service", lambda **kw: True)
+    monkeypatch.setattr("hermes_cli.gateway_setup_service.ensure_gateway_service", lambda **kw: True)
     monkeypatch.setattr(gw, "_is_service_running", lambda: True)
     jid = _job(cj, "live", 7)
     definition = {k: v for k, v in cj.get_job(jid).items()}
@@ -424,7 +424,7 @@ def test_import_refuses_a_cron_dir_linked_outside_the_home(home, tmp_path, monke
     import hermes_cli.gateway as gw
     from hermes_cli.backup import run_import
 
-    monkeypatch.setattr(gw, "ensure_gateway_service", lambda **kw: True)
+    monkeypatch.setattr("hermes_cli.gateway_setup_service.ensure_gateway_service", lambda **kw: True)
     monkeypatch.setattr(gw, "_is_service_running", lambda: True)
     outside = tmp_path / "outside-cron"
     outside.mkdir()
@@ -736,7 +736,7 @@ def test_import_refuses_a_live_runtime_db_linked_outside_the_home(home, tmp_path
     import hermes_cli.gateway as gw
     from hermes_cli.backup import run_import
 
-    monkeypatch.setattr(gw, "ensure_gateway_service", lambda **kw: True)
+    monkeypatch.setattr("hermes_cli.gateway_setup_service.ensure_gateway_service", lambda **kw: True)
     monkeypatch.setattr(gw, "_is_service_running", lambda: True)
     ocron, ojson, orows = _other_store(tmp_path)
     assert orows
@@ -986,7 +986,8 @@ def test_prompt_restore_keeps_a_job_created_before_the_publish(home):
     jid = _job(cj, "brief", 1)
     snap = backup.create_quick_snapshot(hermes_home=home)
     cj.update_job(jid, {"prompt": "brief"})  # degraded: prompt collapsed to the name
-    real, created = backup._load_cron_jobs_doc, []
+    from hermes_cli import backup_cron_prompts
+    real, created = backup_cron_prompts._load_cron_jobs_doc, []
 
     def load(path):
         doc = real(path)
@@ -994,11 +995,11 @@ def test_prompt_restore_keeps_a_job_created_before_the_publish(home):
             created.append(_job(cj, "late", 1))  # a sibling create between read and write
         return doc
 
-    backup._load_cron_jobs_doc = load
+    backup_cron_prompts._load_cron_jobs_doc = load
     try:
-        result = backup.restore_cron_prompt_fields_if_degraded(snap, hermes_home=home)
+        result = backup_cron_prompts.restore_cron_prompt_fields_if_degraded(snap, hermes_home=home)
     finally:
-        backup._load_cron_jobs_doc = real
+        backup_cron_prompts._load_cron_jobs_doc = real
     assert created and result and result["prompts"] == 1
     assert cj.get_job(jid)["prompt"] == "p"
     assert cj.get_job(created[0]) is not None

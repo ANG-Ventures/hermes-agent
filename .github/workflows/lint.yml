@@ -1,23 +1,37 @@
 name: Lint (ruff + ty)
 
-# Two things here:
-#   1. Advisory diff — ruff + ty diagnostics as a diff vs the target branch.
-#      Writes a Markdown summary to the run page. Exit zero always.
-#   2. Blocking ``ruff check .`` — enforces the explicit rules in
-#      ``[tool.ruff.lint.select]`` (currently PLW1514). Failure blocks merge.
-#      Separate job so the advisory diff still runs even when enforcement
-#      fails.
+# One job, four checks. They used to be four jobs on the same runner, each repeating the same
+# checkout + setup-pm (+ pinned ruff) for 10-60s of work. Each check keeps its own gate and runs
+# whether or not the others failed (`!cancelled()`), so one red check never hides another:
+#   1. Windows footguns and sibling static guards (blocking, `python`). They run first, on the
+#      setup-pm interpreter, before the pinned-tool install below re-points `python`.
+#   2. Blocking ``ruff check --config pyproject.toml .`` (`python`) — enforces the fork's rules in
+#      ``[tool.ruff.lint.select]``. Upstream's own rules are in ``ruff.toml``.
+#   3. Advisory code-health ratchet (``scripts/code_health``) for Python and TypeScript (PRs).
+#      Upstream blocks on it; on the fork its output is visible but never fails a PR (ruling 2026-12-22).
+#   4. Advisory ruff + ty diff vs the target branch (PRs, `python`). Upstream's ty new-error gate
+#      blocks; on the fork the ty diff was never a gate, so it stays a report.
+# ``just check`` (``python scripts/check``) runs upstream's blocking checks locally with the same
+# pinned tools; each guard step below runs one of them by name, from the one list in scripts/check.
 #
-# CI-sensitive file review was previously here as a ``ci-review`` job but
-# has moved to ``review-labels.yml`` so it can be rerun independently.
+# CI-sensitive file review is the ``ci-reviewed`` label gate in ``review-labels.yml``
+# (fork: .github/CODEOWNERS is a record here, not enforced).
 
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       event_name:
         description: The event name from the calling orchestrator (pull_request or push).
         type: string
         required: true
+      python:
+        description: Python changed. A frontend-only PR runs just the code-health ratchet (TS).
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,188 +39,73 @@ permissions:
 # push:main keys by run_id and never cancels: under CI_MAIN_GROUP_PER_SHA two
 # main runs are live at once and a shared ref group would cancel one's child.
 concurrency:
-  group: lint-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+  group: lint-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
-  lint-diff:
-    name: ruff + ty diff
-    # Runs on pull_request AND merge_group. This is a REQUIRED check, so on the
-    # merge queue's batched branch it must actually run (not skip) or the queue
-    # wedges on a pending required context. The advisory diff is exit-zero
-    # always; the base-ref else-branch (HEAD~1) below covers the merge_group case.
-    if: inputs.event_name == 'pull_request' || inputs.event_name == 'merge_group'
-    # Hosted by design: short, and gates nothing on the LAN. The 17-slot
-    # self-hosted pool is the scarce resource — a PR/merge_group run wants 26
-    # self-hosted jobs (16 test slices + 10 non-test), so every non-test job
-    # left on the pool displaces a test slice. This job's checkout is already
-    # blobless, which is what made it viable on the pool; it is equally viable
-    # hosted, where it never competes with the matrix.
+  lint:
+    name: Python lints
+    # A frontend-only push has nothing to check here (the ratchet is PR-only).
+    if: inputs.python || inputs.event_name == 'pull_request'
+    # Hosted by design: short, and gates nothing on the LAN, so it never takes a
+    # self-hosted slot from a test slice.
     runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # 30, not 20: the fork's guards alone ran out a 5-minute budget on a loaded ci-box
+    # (mirror run 39900711727, t_3475d957), and all four checks now share this job.
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          # pull_request: the checked-out ref is GitHub's refs/pull/N/merge
-          # commit, whose first parent IS the diff base, so depth 2 (one ref,
-          # full blobs) is all this job needs. The old fetch-depth 0 +
-          # blob:none fetched every branch/tag (~2k refs) then lazy-fetched
-          # the tree's blobs at checkout: 14s typical, 42-164s tail, the
-          # largest part of this job on the PR critical path (t_0c562b56).
-          # merge_group keeps the full blobless history unchanged.
-          fetch-depth: ${{ inputs.event_name == 'pull_request' && 2 || 0 }}
-          filter: ${{ inputs.event_name != 'pull_request' && 'blob:none' || '' }} # blobless on merge_group: commit graph + trees; worktree at BASE_SHA batch-fetches blobs. Full ~1 GiB pack blows the job timeout on self-hosted
+          ref: ${{ inputs.commit }}
+          # The checked-out ref of a pull request is GitHub's refs/pull/N/merge commit, whose
+          # first parent IS the diff base, so depth 2 (one ref, full blobs) is all this job
+          # needs. A full fetch took 14s typical, 42-164s tail (t_0c562b56), and the ~1 GiB
+          # pack blows the job timeout on self-hosted. Steps that need another base fetch it.
+          fetch-depth: 2
 
       - uses: ./.github/actions/setup-pm
+        id: setup
         with:
           cache-python: true
           prune-python-cache: true
 
-      - name: Install ruff + ty
-        uses: ./.github/actions/retry
-        with:
-          command: python -m scripts.ci.python_packages ruff==0.15.10 ty==0.0.82
+      # ── Windows footguns and sibling static guards (blocking) ─────────────────────────────
 
-      - name: Determine base ref
-        id: base
-        run: |
-          # For PRs, diff against the merge base with the target branch.
-          # For pushes to main, diff against the previous commit on main.
-          if [ "${{ inputs.event_name }}" = "pull_request" ]; then
-            BASE_REF="origin/${{ github.base_ref }}"
-            if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
-              # Merge ref: parent 1 is the base tip GitHub merged into, which
-              # is what merge-base(origin/<base>, HEAD) resolved to before.
-              BASE_SHA=$(git rev-parse 'HEAD^1')
-            else
-              # Not a merge ref (unexpected): fail open to the full-history
-              # merge-base the shallow checkout cannot answer on its own.
-              git fetch --no-tags --unshallow --filter=blob:none origin \
-                "+refs/heads/${{ github.base_ref }}:refs/remotes/origin/${{ github.base_ref }}"
-              BASE_SHA=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
-            fi
-          else
-            BASE_SHA=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
-            BASE_REF="HEAD~1"
-          fi
-          echo "sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
-          echo "ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
-          echo "Base SHA: ${BASE_SHA}"
-          echo "Base ref: ${BASE_REF}"
+      # Run all blocking static guards in one single-process `just check` invocation across
+      # the runner's vCPUs with a shared file/AST index. A frontend-only PR (`inputs.python`
+      # false) runs only desktop-design-tokens. Every selected guard runs to completion even
+      # if another fails, emitting grouped output, exact rule IDs and GitHub annotations.
+      # A pull request judges what its diff against the base tip can affect (`--changed`: a
+      # guard whose own code or baseline changed still runs whole; rules in
+      # scripts/code_health/scope.py); a push runs every guard on the whole tree.
+      # Fork: this step holds the guards that already blocked here, plus the design-token check.
+      - name: Run static guards
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: >-
+          just check ${{ inputs.event_name == 'pull_request' && '--changed --base HEAD^1' || '--full' }}
+          --only ${{ inputs.python
+            && 'footguns,config-writers,os-marker-fakes,desktop-design-tokens'
+            || 'desktop-design-tokens' }}
 
-      - name: Run ruff + ty on HEAD
-        run: |
-          mkdir -p .lint-reports/head
-          ruff check --output-format json --exit-zero \
-            > .lint-reports/head/ruff.json || true
-          ty check --output-format gitlab --exit-zero \
-            > .lint-reports/head/ty.json || true
-          echo "HEAD ruff: $(wc -c < .lint-reports/head/ruff.json) bytes"
-          echo "HEAD ty:   $(wc -c < .lint-reports/head/ty.json) bytes"
+      # Fork: detached-spawns and config-readers were report only here before parity slice 3 (parity s2
+      # lane 18 ledger); the rest are new from upstream and fork-only code has not been ruled on yet.
+      # Move a name to the step above once the whole tree passes it.
+      - name: Run static guards the fork does not enforce yet (report only)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
+        continue-on-error: true
+        run: >-
+          just check ${{ inputs.event_name == 'pull_request' && '--changed --base HEAD^1' || '--full' }}
+          --only detached-spawns,config-readers,install-root,backend-imports,dotenv-readers,profile-create-entry,tool-discovery,packaged-imports,shims
 
-      - name: Run ruff + ty on base (via git worktree)
-        run: |
-          mkdir -p .lint-reports/base
-          # Use a worktree so we don't clobber the main checkout. If the basex
-          # SHA is identical to HEAD (e.g. first commit), skip and leave the
-          # base reports empty — the diff script handles missing files.
-          HEAD_SHA=$(git rev-parse HEAD)
-          BASE_SHA="${{ steps.base.outputs.sha }}"
-          if [ "$BASE_SHA" = "$HEAD_SHA" ]; then
-            echo "Base SHA == HEAD SHA, skipping base scan."
-            echo '[]' > .lint-reports/base/ruff.json
-            echo '[]' > .lint-reports/base/ty.json
-          else
-            git worktree add --detach /tmp/lint-base "$BASE_SHA"
-            (
-              cd /tmp/lint-base
-              ruff check --output-format json --exit-zero \
-                > "$GITHUB_WORKSPACE/.lint-reports/base/ruff.json" || true
-              ty check --output-format gitlab --exit-zero \
-                > "$GITHUB_WORKSPACE/.lint-reports/base/ty.json" || true
-            )
-            git worktree remove --force /tmp/lint-base
-          fi
-          echo "base ruff: $(wc -c < .lint-reports/base/ruff.json) bytes"
-          echo "base ty:   $(wc -c < .lint-reports/base/ty.json) bytes"
-
-      - name: Generate diff summary
-        env:
-          HEAD_REF: ${{ inputs.event_name == 'pull_request' && github.head_ref || github.ref_name }}
-        run: |
-          uv run --no-project --python 3.11 python scripts/lint_diff.py \
-            --base-ruff .lint-reports/base/ruff.json \
-            --head-ruff .lint-reports/head/ruff.json \
-            --base-ty   .lint-reports/base/ty.json \
-            --head-ty   .lint-reports/head/ty.json \
-            --base-ref  "${{ steps.base.outputs.ref }}" \
-            --head-ref  "$HEAD_REF" \
-            --output    .lint-reports/summary.md
-          cat .lint-reports/summary.md >> "$GITHUB_STEP_SUMMARY"
-
-  ruff-blocking:
-    # Enforce the rules in pyproject.toml [tool.ruff.lint.select]. Currently
-    # PLW1514 (unspecified-encoding) — catches bare ``open()`` /
-    # ``read_text()`` / ``write_text()`` calls that default to locale
-    # encoding on Windows. Failure here blocks merge; the advisory
-    # ``lint-diff`` job above runs independently so reviewers still get
-    # the diff comment even when enforcement fails.
-    name: ruff enforcement (blocking)
-    # Hosted by design — short, no LAN dependency. See `lint-diff` above.
-    runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-
-      - uses: ./.github/actions/setup-pm
-        with:
-          cache-python: true
-          prune-python-cache: true
-
-      - name: Install ruff
-        uses: ./.github/actions/retry
-        with:
-          command: python -m scripts.ci.python_packages ruff==0.15.10
-
-      - name: ruff check .
-        # No --exit-zero, no || true. Exit code propagates to the job,
-        # which propagates to the required-check gate.
-        run: |
-          ruff check .
-
-  windows-footguns:
-    # Static guardrails on Windows-unsafe Python primitives — os.kill(pid, 0),
-    # os.killpg, os.setsid, signal.SIGKILL without getattr fallback,
-    # shebang scripts via subprocess, bare open() without encoding=, etc.
-    # See scripts/check-windows-footguns.py for the full rule list.
-    name: Windows footguns (blocking)
-    # Hosted by design — short, no LAN dependency. See `lint-diff` above.
-    runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    # 16 serial lint steps: 5m0s ran out at step 13 on a loaded ci-box once step 1 stopped failing
-    # (mirror run 39900711727, t_3475d957).
-    timeout-minutes: 10
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
-
-      - uses: ./.github/actions/setup-pm
-        with:
-          cache-python: true
-          prune-python-cache: true
-
-      - name: Run footgun checker
-        run: python scripts/check-windows-footguns.py --all
-
-      - name: Require portable Bash shebangs
-        run: python scripts/check_bash_shebangs.py
+      # ── Fork-only static guards (blocking unless a step says report only, python lane) ─────
 
       # Class I (t_8ca8c919): GitHub's abuse heuristics count RUNS. A workflow_run listener on many
       # upstreams (1,039 runs/day here, 967 skipped) or a pull_request workflow with no paths: and no
       # concurrency: inflates the count without doing work. Markers: `# trigger-storm-ok: <why>`,
       # `# no-paths-ok: <why>`. Same script as hermes-home scripts/workflow-trigger-storm-lint.py.
       - name: Refuse workflow trigger storms
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: |
           # PyYAML is a TEST-env pin only (pyproject), so bring it here; same version uv.lock resolves.
           uv run --no-project --python 3.11 --with pyyaml==6.0.3 python scripts/ci/workflow_trigger_storm_lint.py --selftest
@@ -215,22 +114,16 @@ jobs:
       # Public mirror load guard (t_868e850a): only .github/ci/public-workflow-allowlist.txt may self-trigger.
       # Kill switch: repo variable PUBLIC_WORKFLOW_ALLOWLIST=off.
       - name: Public workflow allowlist
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         env:
           PUBLIC_WORKFLOW_ALLOWLIST: ${{ vars.PUBLIC_WORKFLOW_ALLOWLIST }}
         run: uv run --no-project --python 3.11 --with pyyaml==6.0.3 python scripts/lints/public-workflow-allowlist-lint.py --repo .
-
-      # /tmp is not portable (Termux has none, native Windows has none, macOS aliases it to
-      # /private/tmp, Linux mounts it as a small tmpfs). Production code resolves scratch space
-      # through the scratch-dir helper; skills, docs and prompts must not teach the model a
-      # literal /tmp either. `no-tmp: ok — <why>` marks a deliberate line; _BASELINE in the
-      # script is the burn-down list of pre-existing hits.
-      - name: Forbid literal /tmp paths outside the baseline
-        run: python scripts/check_no_tmp_literals.py
 
       # t_21a7ace3 (Ace 2026-10-20 05:0x): the word slots leaves fleet work allocation. No NEW slot/slots token in
       # the allocation paths of scripts/lints/slots-vocabulary.json; its per-file baseline only shrinks (graded
       # against the PR base copy). Same lint bytes as hermes-home, prism-router, fleet-ops-scripts.
       - name: Refuse new slots vocabulary in the allocation paths
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -251,6 +144,7 @@ jobs:
       # base, nothing read. Its tests (tests/scripts/test_limit_reason_lint.py) run in the normal test matrix.
       # Same lint bytes as hermes-home scripts/lints/limit-reason-lint.py (the source copy).
       - name: Name each limit a PR adds with no written reason (report only)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         env:
           EVENT_NAME: ${{ inputs.event_name }}
         run: |
@@ -265,21 +159,19 @@ jobs:
       # never a loopback/LAN literal; a host move leaves a literal client writing to the retired box.
       # Allow-list with a reason: scripts/mem0_host_literal_allow.txt.
       - name: Forbid mem0 store host literals
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/mem0_host_literal_lint.py
-
-      # config.yaml is hand-edited and commented; a PyYAML dump of it destroys every comment
-      # (#92554, regressed repeatedly). All writers go through the hermes_cli.config writer seam.
-      - name: Forbid config.yaml writers that bypass the comment-preserving writer
-        run: python scripts/check_config_yaml_writers.py
 
       # Any host, any checkout (t_20fa16c7): a GitHub worktree card stays on the Studio only for an
       # enumerated, justified reason; never because of where its checkout lives.
       - name: Worktree cards stay local only for enumerated reasons
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_worktree_local_reasons.py
 
       # HERMES_KANBAN_LINEAGE survives scrub_kanban_env (option C, K6), so it reaches a
       # worker's delegated children. It is a reap tag only; any reader but the reaper fails.
       - name: Forbid readers of the kanban lineage reap tag
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_kanban_lineage_readers.py
 
       # Kanban store slice 1 (S1-D): raw board access (opens, SQL on board tables, handle escapes,
@@ -287,6 +179,7 @@ jobs:
       # by call site in scripts/kanban_board_access_exceptions.json; on a pull request the file is
       # graded against the base copy, so a widening needs a new approval reference.
       - name: Ratchet raw kanban board access in the runtime
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -301,6 +194,7 @@ jobs:
       # (kanban_identity fixture or --parent/--session/--home/--unhomed); an ambient one made
       # #1825 green in a worker shell and red off-box (t_f4c584e2).
       - name: Forbid kanban-spawning tests without a stated identity
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_kanban_test_identity.py
 
       # A test that replaces a liveness primitive (os.kill, os.waitpid, socket.connect,
@@ -308,79 +202,159 @@ jobs:
       # poll-until-exception loop in the tree into a hang (t_69572750: 34.6 GiB, ACE-AI reset).
       # _BASELINE in the script is the burn-down list of pre-existing single-shot recorders.
       - name: Forbid non-raising stand-ins for liveness primitives in tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_liveness_patches.py
 
       # Identifier keys (model ids, task ids, SHAs, lanes, providers) compare byte-exact in the kanban
       # modules: no LIKE / .lower() / startswith / substring on a key without a ledgered verdict
       # (#1921: LIKE let `custommodel` inherit `CustomModel`'s force exemption; t_75fdedd4).
       - name: Forbid non-byte-exact compares on kanban identifier keys
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_identifier_key_compare.py
 
       # A gateway service definition (systemd unit / launchd plist) is written or removed only through
       # gateway_service_owner.assert_may_mutate, which checks the file's pinned HERMES_HOME against the
       # caller's (t_8749a807: a scratch gateway's boot refresh rewrote ACE-AI's real unit by NAME).
       - name: Forbid gateway service-definition writers that bypass the ownership chokepoint
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_service_definition_writers.py
 
       # A kanban route entry (_route_row / origin_route / clear_lost_state) can spawn or MUTATE a card, so the
       # fleet pause hold decides before every one of them; a new entry without the hold is red (t_133d6efd,
       # Prism 76b7233abe29: origin_route cleared a paused card's origin before the post-route hold saw it).
       - name: Forbid kanban route entries that bypass the fleet pause hold
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_pause_hold_route_entries.py --selftest && python scripts/check_pause_hold_route_entries.py
 
       # Every place that starts an agent asks the Studio agent pause first, or is a row that says why it does not
       # (t_e48a3549).
       - name: Forbid agent starts that ignore the Studio agent pause
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_studio_agent_pause_sites.py --selftest && python scripts/check_studio_agent_pause_sites.py
 
-      # The OS lanes import only files carrying the matching marker, so a test that fakes
-      # macOS (is_macos -> True, sys.platform -> "darwin") without `platforms("macos")` is green on
-      # Linux over a faked branch and never runs on macOS (#111866, AGENTS.md § Don't fake the host OS).
-      - name: Forbid unmarked macOS fakes in tests
-        run: python scripts/ci/check_os_marker_fakes.py
+      # ── Advisory footgun-family reports (pull requests, python lane) ──────────────────────
 
-      # Advisory: profile-scope hazard shapes on the lines this PR adds (child env from os.environ,
-      # raw os.getenv of a platform credential, HOME-only RPC binding, bare-PID liveness). One
-      # process serves many profiles; every pattern leaked the launch profile at least once. Printed
-      # into the log for the reviewer; never fails the job (root AGENTS.md § Code Shape Rules).
+      # Advisory: continue-on-error and a step timeout each, so neither a failure nor an overrun
+      # reaches the blocking checks. Compare HEAD^1 (the base branch tip merged into HEAD) to
+      # HEAD directly without extra network deepening.
       - name: Profile-scope patterns on added lines (advisory)
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python && github.event_name == 'pull_request' }}
         continue-on-error: true
         timeout-minutes: 3
-        env:
-          PR_HEAD: "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-head"
-        run: |
-          git fetch --no-tags --deepen=200 origin "${{ github.base_ref }}" "$PR_HEAD"
-          for i in 1 2 3; do
-            git merge-base "origin/${{ github.base_ref }}" origin/pr-head >/dev/null 2>&1 && break
-            git fetch --no-tags --deepen=1000 origin "${{ github.base_ref }}" "$PR_HEAD"
-          done
-          python scripts/check_profile_scope_patterns.py --base "origin/${{ github.base_ref }}" --head origin/pr-head
+        run: python scripts/check_profile_scope_patterns.py --base HEAD^1 --head HEAD
 
-      # Advisory: dropped public names / methods / test defs vs the PR base, printed into the log.
-      # A refactor that silently removes a public symbol breaks plugins that import it; the Sep 2026
-      # decomposition opened with 1,703 such drops that reviewers had to find by hand.
-      # Advisory: it never fails the job. The checkout above is depth-1, so deepen both sides until
-      # a merge-base exists (the script refuses to report a clean diff without one, by design).
-      # Diff the PR head ref, not the checked-out refs/pull/N/merge commit: that synthetic commit
-      # is recomputed server-side whenever main moves, and once it is unreachable no amount of
-      # deepening ever reaches its parents (run 34285107265: 4 fetches, 4m15s, "no merge-base").
       - name: Public-surface diff vs base (advisory)
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python && github.event_name == 'pull_request' }}
         continue-on-error: true
-        # Bound the advisory step so a long deepen/fetch (e.g. a distant or missing
-        # merge-base) can't consume the blocking job's 5-minute budget and cancel it.
-        # continue-on-error already keeps a step *failure* off the job; a step-level
-        # timeout keeps a step *overrun* off the job-level timeout the same way.
-        # Sizing: a --deepen=200 fetch took ~56s and a --deepen=1000 ~67s on the runner, and
-        # main gains ~170 commits/day, so a day-old branch legitimately needs both (~2 min).
         timeout-minutes: 3
-        env:
-          PR_HEAD: "+refs/pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr-head"
+        run: python scripts/ci/check_public_surface.py --base HEAD^1 --head HEAD
+
+      # ── Pinned ruff (+ ty for PR diffs and main baseline generation) ──────────────────────
+
+      # Exports the ci-tools environment as `python` / `ruff` / `ty` for every later step.
+      - name: Install pinned ruff${{ inputs.python && (inputs.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && ' + ty' || '' }}
+        id: tools
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: ./.github/actions/retry
+        with:
+          command: python -m scripts.ci.python_packages "$(python -m scripts.code_health --print-pins)" ${{ inputs.python && (inputs.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && '"$(python scripts/ci/lint_baseline.py ty-pin)"' || '' }}
+
+      # ── Blocking ruff (python lane) ────────────────────────────────────────────────────────
+
+      # Enforce the fork's rules in pyproject.toml [tool.ruff.lint.select] (PLW1514 among them:
+      # bare ``open()`` / ``read_text()`` / ``write_text()`` calls that default to the locale
+      # encoding on Windows). No --exit-zero, no || true: the exit code fails the job, which
+      # fails the required-check gate. ruff.toml (upstream's) would win without --config.
+      - name: ruff check --config pyproject.toml .
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.python }}
+        run: ruff check --config pyproject.toml .
+
+      # ── Advisory code-health ratchet (pull requests, Python and TypeScript) ───────────────
+
+      # Per-unit ratchet: every function and file keeps its own cap (its value on main when it is
+      # already over target, else the target) and pattern rules compare fingerprints, so a PR
+      # cannot trade one violation for another. The merge commit is compared with its first
+      # parent (current main), so an improvement that lands on main is locked in at once.
+      - name: Ratchet the PR against the base branch tip
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.event_name == 'pull_request' }}
+        continue-on-error: true  # fork: a red ratchet must not turn `lint` (and all-checks-pass) red
+        run: just check --only health --base HEAD^1
+
+      # ── Main baseline cache (push to main, python lane) ───────────────────────────────────
+
+      - name: Compute lint baseline key (main)
+        id: main-baseline-key
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.python }}
+        continue-on-error: true
+        run: python scripts/ci/lint_baseline.py key --base-sha "$(git rev-parse HEAD)"
+
+      - name: Generate lint baseline (main)
+        id: main-baseline-gen
+        if: ${{ !cancelled() && steps.main-baseline-key.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.python }}
+        continue-on-error: true
+        run: python scripts/ci/lint_baseline.py generate --out-dir "$RUNNER_TEMP/lint-baseline"
+
+      - name: Save lint baseline cache (main)
+        if: ${{ !cancelled() && steps.main-baseline-gen.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.python }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lint-baseline
+          key: ${{ steps.main-baseline-key.outputs.key }}
+
+      # ── Advisory ruff/ty diff with the new-error verdict (pull requests, python lane) ─────
+
+      - name: Determine base ref and baseline cache key
+        id: base
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && inputs.event_name == 'pull_request' && inputs.python }}
         run: |
-          git fetch --no-tags --deepen=200 origin "${{ github.base_ref }}" "$PR_HEAD"
-          for i in 1 2 3; do
-            git merge-base "origin/${{ github.base_ref }}" origin/pr-head >/dev/null 2>&1 && break
-            git fetch --no-tags --deepen=1000 origin "${{ github.base_ref }}" "$PR_HEAD"
-          done
-          python scripts/ci/check_public_surface.py --base "origin/${{ github.base_ref }}" --head origin/pr-head
+          BASE_SHA=$(git rev-parse HEAD^1 2>/dev/null || git merge-base "origin/${{ github.base_ref }}" HEAD)
+          echo "ref=HEAD^1" >> "$GITHUB_OUTPUT"
+          python scripts/ci/lint_baseline.py key --base-sha "$BASE_SHA"
+
+      - name: Restore main lint baseline cache
+        id: baseline-cache
+        if: ${{ !cancelled() && steps.base.outcome == 'success' && steps.base.outputs.key != '' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/lint-baseline
+          key: ${{ steps.base.outputs.key }}
+
+      # Reports live under $RUNNER_TEMP, not the checkout: the clean-worktree step at the end of
+      # the job fails on untracked files. Both CI and local `scripts/check --only ty` pin the same
+      # isolated stdlib + first-party analysis environment (`--python` empty venv, no third-party
+      # site-packages), so `import-not-found` stays advisory and results cannot drift across local
+      # `.venv`s or base/head trees; `tests/` stays advisory so test doubles do not block PRs.
+      # On cache hit, diffs full HEAD against cached main JSON with zero base scan; on cache miss,
+      # scans full base and head trees for ty while keeping ruff scoped to changed `.py` files.
+      - name: Run ruff + ty diff gate
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        continue-on-error: true  # fork: the ty diff has always been a report here, never a gate
+        env:
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          R="$RUNNER_TEMP/lint-reports"
+          set +e
+          python scripts/ci/lint_baseline.py diff \
+            --base-sha "${{ steps.base.outputs.sha }}" \
+            --base-ref "${{ steps.base.outputs.ref }}" \
+            --head-ref "$HEAD_REF" \
+            --baseline-dir "$RUNNER_TEMP/lint-baseline" \
+            --out-dir "$R" \
+            --ty-gate
+          rc=$?
+          set -e
+          if [ -f "$R/summary.md" ]; then
+            cat "$R/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree

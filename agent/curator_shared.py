@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 def _fleet_child_env(root: Path) -> Dict[str, str]:
     """Exact-inherit env for the fleet gate/mover scripts, pointed at *root*."""
     from hermes_constants import FLEET_HOME_ENV
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
 
     return build_subprocess_env(scrub_secrets=False, inherit_profile_home=False,
                                 extra={FLEET_HOME_ENV: str(root)})

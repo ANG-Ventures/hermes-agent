@@ -168,8 +168,7 @@ def _gateway_turn_runner(adapter, loop) -> TurnRunner:
         source=source,
         _run_still_current=lambda: True,
         _loop_for_step=loop,
-        _status_adapter=adapter,
-        _current_status_adapter=lambda: owner._adapter_for_source(source),
+        _status_adapter_resolver=lambda: owner._adapter_for_source(source),
         _status_chat_id=source.chat_id,
         _status_thread_metadata={"thread_id": "incident-thread"},
     )
@@ -223,7 +222,7 @@ def _multimodal_history() -> tuple[list[dict], list[str]]:
 def _make_agent(*, stream: bool) -> AIAgent:
     with (
         patch("agent.model_metadata.get_model_context_length", return_value=256_000),
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI"),
     ):

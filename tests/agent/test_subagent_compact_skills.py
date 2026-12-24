@@ -46,11 +46,12 @@ class SubagentCompactIndexTest(unittest.TestCase):
         _make_skills_tree(self.tmp)
         # Patch the module's skills-dir resolution + kill the caches.
         import agent.prompt_builder as pb
+        from agent.skill_utils import TIER_LOCAL
 
         self.pb = pb
         self._patches = [
             mock.patch.object(pb, "get_skills_dir", return_value=self.tmp),
-            mock.patch.object(pb, "get_all_skills_dirs", return_value=[self.tmp]),
+            mock.patch.object(pb, "get_skill_search_roots", return_value=[(TIER_LOCAL, self.tmp)]),
             mock.patch.object(pb, "get_disabled_skill_names", return_value=set()),
         ]
         for p in self._patches:

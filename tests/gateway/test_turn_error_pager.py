@@ -112,7 +112,9 @@ async def test_matrix_session_key_conflict_pages_once_per_episode(home, monkeypa
 
     await _fail_turn(adapter, _event(Platform.MATRIX), error)
 
-    assert len(adapter.sent) == 1 and "SessionKeyConflict" in adapter.sent[0]
+    assert len(adapter.sent) == 1
+    # The chat gets the plain notice; the error's class and room go to the page only.
+    assert "couldn't finish this reply" in adapter.sent[0] and "SessionKeyConflict" not in adapter.sent[0]
     assert order == [1]  # the page is dispatched only after the user notice went out
     calls = _calls(home)
     assert len(calls) == 1

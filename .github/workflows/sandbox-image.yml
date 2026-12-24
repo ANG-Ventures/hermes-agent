@@ -3,15 +3,18 @@ name: Sandbox desktop image
 # nousresearch/hermes-sandbox:desktop is the terminal-backend sandbox base
 # (nikolaik/python-nodejs) plus a display stack; Bot Screen, computer_use and
 # the bot's browser run inside it when terminal.backend is docker/ssh/etc.
-# It contains NO Hermes code, so it does not need to track main: it changes
-# when its Dockerfile changes, not when the agent changes.
+# It contains NO Hermes code, so it does not need to track main.
 #
 # Triggers: a PR that edits the Dockerfile/smoke (build + smoke, no push),
-# a release (publish :<tag>-desktop and roll :desktop), and manual dispatch.
-# Deliberately NOT on every main push: two 4 GB multi-arch builds per commit
-# for an image that changes a few times a year.
+# a successful Stable Release (publish :<tag>-desktop and roll :desktop), a
+# weekly rebuild (roll :desktop from main's Dockerfile, so a Dockerfile change on
+# main reaches users within a week, not at the next release), and manual dispatch.
+# Deliberately NOT on every main push: two 4 GB multi-arch builds per commit.
+# Its CVEs come from the floating base tag and the apt packages, so freshness
+# is a rebuild on a clock, not a Dockerfile change: every publishing run
+# builds without layer cache and re-pulls the base.
 
-# t_868e850a: public mirror load guard -- self-triggers removed (pull_request, release); dispatch-only until re-enabled on a card.
+# t_868e850a: public mirror load guard -- self-triggers removed (pull_request, workflow_run, schedule); dispatch-only until re-enabled on a card.
 on:
   workflow_dispatch:
     inputs:
@@ -24,7 +27,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: sandbox-image-${{ github.event.pull_request.number || github.ref }}
+  # Every Stable Release completion gets its own group: a skipped one can't replace a green
+  # release's pending run, and a weekly or dispatch run can't replace a pending release run.
+  # A release run may race a weekly one to move :desktop; both build main's Dockerfile.
+  group: sandbox-image-${{ github.event.pull_request.number || (github.event_name == 'workflow_run' && github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -33,21 +39,27 @@ env:
 jobs:
   # PR code: secret-free build + smoke per arch.
   build:
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (github.repository == 'NousResearch/hermes-agent') }}
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') &&
+      github.repository == 'NousResearch/hermes-agent' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.display_title, 'Stable release ')))
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest-32-core
+            runner: ubuntu-latest
             platform: linux/amd64
           - arch: arm64
-            runner: ubuntu-latest-32-arm-core
+            runner: ubuntu-24.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -60,6 +72,12 @@ jobs:
           platforms: ${{ matrix.platform }}
           tags: ${{ env.IMAGE_NAME }}:test
           load: true
+          # A publishing run starts fresh so it picks up base and apt fixes; publish normally
+          # reuses these layers through the cache written below (a cache miss or a moved base
+          # tag between the jobs means publish builds cold). `pull` matters once the builder
+          # keeps state between runs.
+          no-cache: ${{ github.event_name != 'pull_request' }}
+          pull: ${{ github.event_name != 'pull_request' }}
           cache-from: type=gha,scope=sandbox-${{ matrix.arch }}
           cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=sandbox-{0}', matrix.arch) || '' }}
 
@@ -69,7 +87,8 @@ jobs:
 
   # Trusted source only; the sole Docker Hub credential boundary.
   publish:
-    if: github.repository == 'NousResearch/hermes-agent' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish))
+    # Every non-PR event publishes, except a dispatch without publish=true.
+    if: github.repository == 'NousResearch/hermes-agent' && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish)
     needs: [build]
     environment: container-publish
     strategy:
@@ -77,15 +96,15 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest-32-core
+            runner: ubuntu-latest
             platform: linux/amd64
           - arch: arm64
-            runner: ubuntu-latest-32-arm-core
+            runner: ubuntu-24.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -123,8 +142,12 @@ jobs:
 
   # Registry-side stitch of the two digests into one tagged manifest list.
   merge:
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (!cancelled() && github.repository == 'NousResearch/hermes-agent' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish))) }}
+    # Implicit success(): runs only when both publish legs pushed.
     needs: [publish]
+    # imagetools needs no BuildKit, but it reads the current builder's buildkitd.toml
+    # registry config. Not useblacksmith/setup-docker-builder: its no-cache-key fallback marks
+    # docker.io `http = true`, Docker Hub 301s the plain-HTTP manifest PUT to HTTPS, Go replays
+    # it as a GET, and the commit 404s (v0.22.3 rc.1-rc.4).
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: container-publish
@@ -137,6 +160,8 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: docker  # no builder: imagetools then reads no registry config
 
       - name: Log in to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -147,7 +172,11 @@ jobs:
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          # Stable Release's run-name is "Stable release rc.<N>-v<version>" (claim_run_title in
+          # scripts/releases/stable.py; the tag grammar is _ATTEMPT_REF_RE in
+          # scripts/releases/versioning.py + STABLE_TAG_RE in hermes_cli/update_channel.py);
+          # the release is v<version>.
+          RUN_TITLE: ${{ github.event.workflow_run.display_title }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -159,10 +188,16 @@ jobs:
             echo "::error::want 2 digests, found ${#args[@]} (a publish leg failed)"
             exit 1
           fi
-          # :desktop is the stable tag docker_image points at; releases also get a pinned tag.
+          # :desktop is the stable tag docker_image points at. A green Stable Release also gets
+          # :v<version>-desktop, built from main's Dockerfile when that run completes, which can be
+          # before the sequencer publishes the GitHub release.
           tags=(-t "${IMAGE_NAME}:desktop")
-          if [ -n "${RELEASE_TAG}" ]; then
-            tags+=(-t "${IMAGE_NAME}:${RELEASE_TAG}-desktop")
+          if [ "${GITHUB_EVENT_NAME}" = workflow_run ]; then
+            if [[ ! "${RUN_TITLE}" =~ ^Stable\ release\ rc\.[1-9][0-9]*-(v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]; then
+              echo "::error::no release tag in Stable Release run title: ${RUN_TITLE}"
+              exit 1
+            fi
+            tags+=(-t "${IMAGE_NAME}:${BASH_REMATCH[1]}-desktop")
           fi
           for i in 1 2 3; do
             if docker buildx imagetools create "${tags[@]}" "${args[@]}"; then

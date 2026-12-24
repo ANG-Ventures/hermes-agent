@@ -91,8 +91,12 @@ class TestTickerClosesItsLedgerRows:
         # fire-claim wrapper; the ledger bookkeeping lives in the SHARED
         # _run_one_job_body both entry points call (OPERATOR-DECISION 1,
         # godfile-scheduler EVIDENCE). The contract holds at that shared body.
-        ticker = _body("_process_one_job") + _body("_run_one_job_body")
-        provider = _body("run_one_job") + _body("_run_one_job_body")
+        # Upstream v0.21.6 moved the claimed -> running step into _start_owned_run, which that body calls.
+        shared = _body("_run_one_job_body")
+        assert "_start_owned_run(" in shared
+        shared += _body("_start_owned_run")
+        ticker = _body("_process_one_job") + shared
+        provider = _body("run_one_job") + shared
         for call in ("mark_execution_running(", "finish_execution("):
             assert (call in ticker) == (call in provider), (
                 f"{call} present in only one firing body — the ledger contract "

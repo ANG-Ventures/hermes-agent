@@ -29,7 +29,7 @@ import pytest
 
 def _real_mautrix_importable() -> bool:
     try:
-        import mautrix.types  # noqa: F401
+        import mautrix.types
     except ImportError:
         return False
     return isinstance(getattr(sys.modules.get("mautrix"), "__file__", None), str)
@@ -151,9 +151,9 @@ def _run(adapter, event):
     adapter._approval_prompts_by_event[prompt_event_id] = prompt
     adapter._redact_bot_approval_reactions = AsyncMock()
 
-    fake_approval = types.ModuleType("tools.approval")
+    fake_approval = types.ModuleType("approval.gate")
     fake_approval.resolve_gateway_approval = lambda session_key, choice: 1
-    with patch.dict(sys.modules, {"tools.approval": fake_approval}):
+    with patch.dict(sys.modules, {"approval.gate": fake_approval}):
         asyncio.run(adapter._on_reaction(event))
 
     return prompt.resolved

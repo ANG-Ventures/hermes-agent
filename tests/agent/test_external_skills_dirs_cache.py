@@ -16,11 +16,11 @@ from unittest.mock import patch
 
 import pytest
 
-from agent import skill_utils
 from agent.skill_utils import (
     _external_dirs_cache_clear,
     get_external_skills_dirs,
 )
+from hermes_cli import config as hermes_config
 
 
 @pytest.fixture
@@ -155,24 +155,16 @@ def test_hot_path_does_not_reread_or_reparse_config(hermes_home_with_config):
     _write_dirs(config, external, external.parent / "missing_skills")
     _external_dirs_cache_clear()
 
-    parses = []
     reads = []
-    real_yaml_load = skill_utils.yaml_load
-    real_read_text = Path.read_text
+    real_read = hermes_config.read_config_doc  # the raw-config cache's reader and parser of config.yaml
 
-    def counting_yaml_load(content):
-        parses.append(1)
-        return real_yaml_load(content)
-
-    def counting_read_text(self, *a, **kw):
-        if self == config:
+    def counting_read(path, *a, **kw):
+        if Path(path) == config:
             reads.append(1)
-        return real_read_text(self, *a, **kw)
+        return real_read(path, *a, **kw)
 
-    with patch.object(skill_utils, "yaml_load", counting_yaml_load), \
-            patch.object(Path, "read_text", counting_read_text):
+    with patch.object(hermes_config, "read_config_doc", counting_read):
         results = [get_external_skills_dirs() for _ in range(200)]
 
     assert all(r == [external.resolve()] for r in results)
-    assert len(parses) == 1
     assert len(reads) == 1

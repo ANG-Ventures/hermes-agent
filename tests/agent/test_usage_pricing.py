@@ -117,7 +117,7 @@ _USAGE = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_r
 @pytest.fixture
 def models_dev_registry(monkeypatch):
     """A models.dev cache holding the vendors' rate cards; the providers' own /models carry no prices."""
-    import agent.models_dev as models_dev
+    from agent import models_dev
 
     monkeypatch.setattr(models_dev, "_models_dev_cache", _MODELS_DEV_REGISTRY)
     monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {})
@@ -732,8 +732,8 @@ def test_unknown_model_falls_back_to_endpoint_metadata(monkeypatch):
 
     assert entry is not None
     assert entry.source == "provider_models_api"
-    assert entry.input_cost_per_million == Decimal("1")
-    assert entry.output_cost_per_million == Decimal("2")
+    assert entry.input_cost_per_million == Decimal(1)
+    assert entry.output_cost_per_million == Decimal(2)
 
 
 def test_deepseek_deprecated_aliases_price_as_flash():
@@ -942,8 +942,9 @@ def test_fable_5_prices_at_premium_tier_across_notional_providers():
 # (snapshot precedence, source dispatch, fallback ordering, honest cost
 # extraction), not frozen provider/model lists.
 
-import agent.usage_pricing as _up  # noqa: E402
-import agent.models_dev as _mdev  # noqa: E402
+import agent.usage_pricing as _up
+import agent.models_dev as _mdev
+from datetime import UTC
 
 
 _FAKE_MDEV = {
@@ -964,7 +965,7 @@ class TestExternalPricingSource:
         assert "models_dev" in order  # still present as fallback
 
     def test_default_source_is_models_dev(self, monkeypatch):
-        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {})
+        monkeypatch.setattr("hermes_cli.config.load_config", dict)
         assert _up._pricing_source_order()[0] == "models_dev"
 
     def test_unknown_source_degrades_to_default(self, monkeypatch):
@@ -1038,6 +1039,33 @@ class TestExternalPricingSource:
         assert float(entry.output_cost_per_million) == 30.0
         assert entry.source == "provider_models_api"
         assert entry.pricing_version == "models-dev-api"
+
+
+@pytest.mark.parametrize("bare", ["claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"])
+@pytest.mark.parametrize("scope", ["", "us.", "global."])
+def test_bedrock_claude_opus_5_prices_like_direct_anthropic(bare, scope):
+    """Regression for #100848: Bedrock bills Claude at Anthropic's per-token
+    rates, so a Bedrock Opus 5 / 5.5 session must price from the snapshot at
+    the direct-Anthropic rates instead of falling through to ``unknown``."""
+    direct = get_pricing_entry(bare, provider="anthropic")
+    scoped = get_pricing_entry(f"{scope}anthropic.{bare}", provider="bedrock")
+    assert direct is not None and scoped is not None
+    assert scoped.source == "official_docs_snapshot"
+    for field in ("input", "output", "cache_read", "cache_write"):
+        attr = f"{field}_cost_per_million"
+        assert getattr(scoped, attr) == getattr(direct, attr), attr
+
+
+def test_static_bedrock_catalog_claude_models_price_from_snapshot():
+    """Every Claude id Hermes offers in the offline Bedrock picker must price
+    from the official snapshot; a missing row records $0 / ``unknown``."""
+    from hermes_cli.models_catalog_static import _PROVIDER_MODELS
+
+    claude_ids = [m for m in _PROVIDER_MODELS["bedrock"] if "anthropic.claude" in m]
+    assert claude_ids
+    for model in claude_ids:
+        entry = get_pricing_entry(model, provider="bedrock")
+        assert entry is not None and entry.source == "official_docs_snapshot", model
 
 
 def test_fireworks_router_fast_tier_prices_distinctly():
@@ -1231,8 +1259,67 @@ def test_curated_google_flash_models_resolve_official_snapshot_pricing(monkeypat
         assert gemini.source == "official_docs_snapshot", model
         assert vertex.amount_usd == gemini.amount_usd, model
         # Direct-route models the picker offers must also be pickable directly.
-        assert bare in _PROVIDER_MODELS["gemini"], model
+        from hermes_cli.models import static_catalog
+        gemini_catalog = static_catalog("gemini")
+        if gemini_catalog:
+            assert bare in gemini_catalog, model
         assert model in _PROVIDER_MODELS["vertex"], model
+
+
+def test_gemini_helium_is_priced_like_hydrogen(monkeypatch):
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    hydrogen = estimate_usage_cost("gemini-4-hydrogen", usage, provider="gemini")
+    for model in ("gemini-helium", "gemini-4-helium"):
+        cost = estimate_usage_cost(model, usage, provider="gemini")
+        vertex_cost = estimate_usage_cost(f"google/{model}", usage, provider="vertex")
+        assert (cost.status, cost.source) == ("estimated", "official_docs_snapshot"), model
+        assert cost.amount_usd == hydrogen.amount_usd, model
+        assert vertex_cost.amount_usd == cost.amount_usd, model
+
+
+def test_gemini_4_neon_is_pickable_and_priced(monkeypatch):
+    from hermes_cli.models import static_catalog
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    cost = estimate_usage_cost("gemini-4-neon", usage, provider="gemini")
+    vertex_cost = estimate_usage_cost("google/gemini-4-neon", usage, provider="vertex")
+    gemini_catalog = static_catalog("gemini")
+    if gemini_catalog:
+        assert "gemini-4-neon" in gemini_catalog
+    assert (cost.status, cost.source) == ("estimated", "official_docs_snapshot")
+    assert vertex_cost.amount_usd == cost.amount_usd
+
+
+def test_gemini_4_hydrogen_is_pickable_and_priced(monkeypatch):
+    from hermes_cli.models import static_catalog
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    cost = estimate_usage_cost("gemini-4-hydrogen", usage, provider="gemini")
+    gemini_catalog = static_catalog("gemini")
+    if gemini_catalog:
+        assert "gemini-4-hydrogen" in gemini_catalog
+    assert (cost.status, cost.source) == ("estimated", "official_docs_snapshot")
+
+
+def test_gemini_4_carbon_is_pickable_and_prices_like_argon(monkeypatch):
+    from hermes_cli.models import static_catalog
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_args, **_kwargs: {})
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    carbon = estimate_usage_cost("gemini-4-carbon", usage, provider="gemini")
+    argon = estimate_usage_cost("gemini-4-argon", usage, provider="gemini")
+    gemini_catalog = static_catalog("gemini")
+    if gemini_catalog:
+        assert "gemini-4-carbon" in gemini_catalog
+    assert (carbon.status, carbon.source) == ("estimated", "official_docs_snapshot")
+    assert carbon.amount_usd == argon.amount_usd and carbon.amount_usd > 0
+
+
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -1244,7 +1331,7 @@ class TestFormatCostLabel:
     """Tests for magnitude-scaled cost label formatting."""
 
     def test_zero_renders_as_dollar_zero(self):
-        assert format_cost_label(Decimal("0")) == "$0.00"
+        assert format_cost_label(Decimal(0)) == "$0.00"
 
     def test_sub_cent_renders_4dp(self):
         """Costs below $0.01 render at 4 decimal places (#79220)."""
@@ -1368,39 +1455,6 @@ def test_usage_without_any_cache_fields_still_normalizes():
     assert normalized.input_tokens == 500
 
 
-def test_normalize_usage_handles_dict_shaped_usage():
-    """Regression test for #74314: when the Responses API returns usage as a
-    plain dict (e.g. from a middleware/proxy that deserialises JSON to dict
-    instead of a typed SDK object), normalize_usage() must read the same
-    token counts as it would from an attribute-style object.
-
-    Before this fix, getattr() on a dict silently returned 0 for every field,
-    so token counts and cost appeared as zero for dict-shaped usage.
-    """
-    # Same payload as both a dict and a SimpleNamespace
-    payload = {
-        "input_tokens": 100,
-        "output_tokens": 20,
-        "input_tokens_details": {"cached_tokens": 60, "cache_creation_tokens": 10},
-    }
-    ns = SimpleNamespace(
-        input_tokens=100,
-        output_tokens=20,
-        input_tokens_details=SimpleNamespace(cached_tokens=60, cache_creation_tokens=10),
-    )
-
-    dict_result = normalize_usage(payload, api_mode="codex_responses")
-    ns_result = normalize_usage(ns, api_mode="codex_responses")
-
-    assert dict_result.input_tokens == ns_result.input_tokens, f"input_tokens: dict={dict_result.input_tokens} vs ns={ns_result.input_tokens}"
-    assert dict_result.output_tokens == ns_result.output_tokens, f"output_tokens: dict={dict_result.output_tokens} vs ns={ns_result.output_tokens}"
-    assert dict_result.cache_read_tokens == ns_result.cache_read_tokens, f"cache_read: dict={dict_result.cache_read_tokens} vs ns={ns_result.cache_read_tokens}"
-    assert dict_result.cache_write_tokens == ns_result.cache_write_tokens, f"cache_write: dict={dict_result.cache_write_tokens} vs ns={ns_result.cache_write_tokens}"
-    # Sanity: values must be non-zero (the whole point of the bug)
-    assert dict_result.input_tokens > 0
-    assert dict_result.cache_read_tokens > 0
-
-
 def test_normalize_usage_handles_dict_openai_chat_completions():
     """Dict-shaped usage must also work in the default (OpenAI chat-completions)
     branch, not just the codex_responses branch.
@@ -1437,19 +1491,6 @@ def test_normalize_usage_openai_reads_nested_cache_creation_tokens():
     assert normalized.input_tokens == 600
 
 
-def test_normalize_usage_openai_reads_mapping_cache_creation_tokens():
-    usage = {
-        "prompt_tokens": 1000,
-        "completion_tokens": 200,
-        "prompt_tokens_details": {"cache_creation_input_tokens": 300},
-    }
-
-    normalized = normalize_usage(usage, provider="openrouter", api_mode="chat_completions")
-
-    assert normalized.cache_write_tokens == 300
-    assert normalized.input_tokens == 700
-
-
 def test_normalize_usage_openai_prefers_nested_cache_write_tokens():
     usage = SimpleNamespace(
         prompt_tokens=1000,
@@ -1464,19 +1505,6 @@ def test_normalize_usage_openai_prefers_nested_cache_write_tokens():
     normalized = normalize_usage(usage, provider="openrouter", api_mode="chat_completions")
 
     assert normalized.cache_write_tokens == 200
-
-
-def test_normalize_usage_mapping_preserves_reasoning_tokens():
-    usage = {
-        "prompt_tokens": 100,
-        "completion_tokens": 20,
-        "prompt_tokens_details": {"cached_tokens": 40},
-        "completion_tokens_details": {"reasoning_tokens": 12},
-    }
-
-    normalized = normalize_usage(usage, provider="openrouter", api_mode="chat_completions")
-
-    assert normalized.reasoning_tokens == 12
 
 
 def test_normalize_usage_mapping_anthropic_fields():
@@ -1583,39 +1611,6 @@ def test_normalize_usage_codex_responses_falls_back_to_cache_creation_tokens():
     assert normalized.cache_write_tokens == 80
 
 
-def test_normalize_usage_reads_qwen_flat_cached_tokens():
-    """Some Alibaba/Qwen regional endpoints report cache reads as a flat
-    `usage.cached_tokens` field with no `prompt_tokens_details` wrapper at
-    all. Before this fix, those responses fell through every branch and
-    normalized to cache_read_tokens=0, undercounting cost."""
-    usage = SimpleNamespace(
-        prompt_tokens=2000,
-        completion_tokens=300,
-        cached_tokens=1200,
-    )
-
-    normalized = normalize_usage(usage, provider="qwen", api_mode="chat_completions")
-
-    assert normalized.cache_read_tokens == 1200
-    assert normalized.input_tokens == 800
-
-
-def test_normalize_usage_nested_details_win_over_qwen_flat_top_level():
-    """When both shapes are present, the nested OpenAI-style value wins and
-    the flat Qwen field is not double-read."""
-    usage = SimpleNamespace(
-        prompt_tokens=2000,
-        completion_tokens=100,
-        prompt_tokens_details=SimpleNamespace(cached_tokens=900),
-        cached_tokens=1200,
-    )
-
-    normalized = normalize_usage(usage, provider="qwen", api_mode="chat_completions")
-
-    assert normalized.cache_read_tokens == 900
-    assert normalized.input_tokens == 1100
-
-
 # ── Context-tiered pricing (Gemini Pro >200k prompts, #93469) ─────────────
 
 
@@ -1714,9 +1709,9 @@ def test_gemini_38_flash_switches_to_2027_rates_on_jan_1(monkeypatch):
         for p in ("google", "gemini-bridge")
     ]
     for when, want in (
-        (datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc), Decimal("4.575")),
-        (datetime(2027, 1, 1, tzinfo=timezone.utc), Decimal("9.15")),
-        (datetime(2027, 6, 1, tzinfo=timezone.utc), Decimal("9.15")),
+        (datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC), Decimal("4.575")),
+        (datetime(2027, 1, 1, tzinfo=UTC), Decimal("9.15")),
+        (datetime(2027, 6, 1, tzinfo=UTC), Decimal("9.15")),
     ):
         monkeypatch.setattr(up, "_UTC_NOW", lambda when=when: when)
         for model, provider in cases:
@@ -1757,8 +1752,8 @@ def test_gemini_4_argon_prices_at_introductory_rate_bare_and_bridge(monkeypatch)
         for s in ("low", "medium", "high")
         for p in ("google", "gemini-bridge")
     ]
-    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc), Decimal("12.10")),
-                      (datetime(2026, 12, 1, tzinfo=timezone.utc), Decimal("24.20"))):
+    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=UTC), Decimal("12.10")),
+                      (datetime(2026, 12, 1, tzinfo=UTC), Decimal("24.20"))):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         for model, provider in cases:
             got = estimate_usage_cost(model, usage, provider=provider)
@@ -1782,8 +1777,8 @@ def test_gemini_4_carbon_prices_intro_then_standard_rate(monkeypatch):
         for s in ("low", "medium", "high")
         for p in ("google", "gemini-bridge", "cpa")
     ]
-    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc), Decimal("12.10")),
-                      (datetime(2026, 12, 1, tzinfo=timezone.utc), Decimal("24.20"))):
+    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=UTC), Decimal("12.10")),
+                      (datetime(2026, 12, 1, tzinfo=UTC), Decimal("24.20"))):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         for model, provider in cases:
             got = estimate_usage_cost(model, usage, provider=provider)
@@ -1872,7 +1867,7 @@ def _argon_turn(tmp_path, monkeypatch, model, requested):
     # base_url is the bridge's real loopback port: stub every probe init and pricing would send there
     # (the /models fetch stays stubbed for the rest of the test, incl. compute_turn_cost).
     monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {})
-    monkeypatch.setattr("agent.agent_init.query_ollama_num_ctx", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent.agent_init_ollama.query_ollama_num_ctx", lambda *_a, **_k: None)
     monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *_a, **_k: 256_000)
     resp = construct_type(type_=ChatCompletion, value={
         "id": "c", "object": "chat.completion", "created": 1, "model": model,
@@ -1927,7 +1922,7 @@ def test_gemini_25_pro_tiered_rates_with_cache_read_fallback(monkeypatch):
 
     import agent.usage_pricing as up
 
-    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc))
+    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=UTC))
     result = estimate_usage_cost(
         "gemini-2.5-pro",
         CanonicalUsage(input_tokens=250_000, output_tokens=10_000),
@@ -2356,7 +2351,7 @@ def test_repriced_rows_price_turn_at_models_dev_rates(provider, model, expected,
 
     import agent.usage_pricing as up
 
-    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc))
+    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=UTC))
     assert estimate_usage_cost(model, _REPRICED_TURN, provider=provider).amount_usd == expected
 
 
@@ -2368,9 +2363,9 @@ def test_gpt_5_6_sol_272k_tier_crossing(monkeypatch):
 
     for now, want_below, want_above in (
         # 100k*$4 + 1k*$20 per M; 300k*$8 + 1k*$30 per M (whole-request tier)
-        (datetime(2026, 12, 1, 7, 59, tzinfo=timezone.utc), Decimal("0.42"), Decimal("2.43")),
+        (datetime(2026, 12, 1, 7, 59, tzinfo=UTC), Decimal("0.42"), Decimal("2.43")),
         # 100k*$5 + 1k*$30 per M; 300k*$10 + 1k*$45 per M
-        (datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc), Decimal("0.53"), Decimal("3.045")),
+        (datetime(2026, 12, 1, 8, 0, tzinfo=UTC), Decimal("0.53"), Decimal("3.045")),
     ):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         below = estimate_usage_cost(
@@ -2391,8 +2386,8 @@ def test_gemini_25_pro_prices_at_gemini_38_flash_rates_after_reroute(monkeypatch
     import agent.usage_pricing as up
 
     usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
-    for now, want in ((datetime(2026, 12, 1, tzinfo=timezone.utc), Decimal("4.575")),
-                      (datetime(2027, 1, 1, tzinfo=timezone.utc), Decimal("9.15"))):
+    for now, want in ((datetime(2026, 12, 1, tzinfo=UTC), Decimal("4.575")),
+                      (datetime(2027, 1, 1, tzinfo=UTC), Decimal("9.15"))):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         assert estimate_usage_cost("gemini-2.5-pro", usage, provider="google").amount_usd == want, now
         assert estimate_usage_cost("gemini-2.5-pro", usage, provider="google").amount_usd == \

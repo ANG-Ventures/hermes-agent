@@ -3,20 +3,29 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
+
+from approval.human_input_hooks import ClarifyQuestion, human_input_request
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
 MAX_QUESTIONS = 5  # independent questions per call
 # Per-choice cap. Surfaces wrap long choice text (newlines kept), so anything longer is rejected here, at the
 # source, instead of a surface silently dropping a choice that ``choices_offered`` still reports as shown.
 MAX_CHOICE_CHARS = 8000
+# wait=false: question and options share one chat message (Discord: 2000 characters, 80 per button).
+ASK_QUESTION_CHARS = 280
+ASK_CHOICE_CHARS = 75
+_ASK_POSTED = (
+    "Not asked yet: the question goes out right under your final message of this turn. End the turn normally and "
+    "do not repeat the question or its options in that message. The answer arrives later as a user message that "
+    "quotes the question, or as a typed reply.")
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
 _SHAPE = "Pass questions=[{question, choices?, multi_select?}]; a single question is a one-entry array."
 
 
-def mark_recommended(choices: List[str]) -> List[str]:
+def mark_recommended(choices: list[str]) -> list[str]:
     """Suffix the first choice (schema says best-first) with RECOMMENDED_LABEL; idempotent,
     and a lone choice is left untouched (nothing to prefer it over)."""
     first = str(choices[0]).strip() if choices else ""
@@ -92,34 +101,98 @@ def _response_status(qid: str, answers: dict, multi: bool) -> tuple:
     return ("skipped" if qid in answers else "unanswered"), None
 
 
-def _result(normalized: List[dict], reply: dict) -> str:
+def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None) -> str:
     """Result JSON from a callback reply ``{"answers": {qid: raw | None}, "outcome", "notice"?}``:
     every response carries ``status`` and ``user_response`` (null unless answered); ``outcome``
-    says how the wait ended and ``notice`` (surface-supplied) says why."""
+    says how the wait ended and ``notice`` (surface-supplied) says why. A picked display-copy
+    choice (from ``shown``) maps back to the raw choice by position."""
     answers = reply.get("answers") or {}
     responses = []
-    for entry in normalized:
+    for entry, seen in zip(normalized, shown or normalized):
         status, value = _response_status(entry["qid"], answers, entry["multi_select"])
+        back = dict(zip(seen["choices_offered"] or [], entry["choices_offered"] or []))
+        if back and value:
+            value = [back.get(v, v) for v in value] if isinstance(value, list) else back.get(value, value)
         responses.append({"question": entry["question"], "choices_offered": entry["choices_offered"],
                           "status": status, "user_response": value})
-    result: Dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
+    result: dict[str, object] = {"responses": responses, "outcome": reply["outcome"]}
     if reply.get("notice"):
         result["notice"] = str(reply["notice"])
     return json.dumps(result, ensure_ascii=False)
 
 
-def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
+def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
+    """Validate the wait=false form -> ``(asks, error)``. ``irreversible`` has no default: a mis-tap
+    is easy, so the agent has to say for every question whether one would matter."""
+    asks = []
+    for index, (item, entry) in enumerate(zip(questions, normalized)):
+        choices = entry["choices_offered"] or []
+        where = f"questions[{index}]"
+        if not 2 <= len(choices) == len(item["choices"]) or entry["multi_select"]:
+            return None, f"{where}: wait=false needs 2 to {MAX_CHOICES} non-blank choices and no multi_select."
+        if not isinstance(item.get("irreversible"), bool):
+            return None, (f"{where}.irreversible is required with wait=false: true if an answer spends money or "
+                          "starts something that cannot be undone, else false.")
+        if len(entry["question"]) > ASK_QUESTION_CHARS or max(map(len, choices)) > ASK_CHOICE_CHARS:
+            return None, (f"{where}: wait=false allows {ASK_QUESTION_CHARS} characters for the question and "
+                          f"{ASK_CHOICE_CHARS} per choice. Put the detail in your message.")
+        asks.append({"question": entry["question"], "choices": choices, "irreversible": item["irreversible"],
+                     "prefix": f"{index + 1}. " if len(questions) > 1 else ""})
+    return asks, None
+
+
+def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = True,
+                 ask_callback: Optional[Callable] = None, headless_callback: Optional[Callable] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
-    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list."""
+    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
+    ``wait=False`` goes to ``ask_callback(asks) -> bool`` where the surface has one (messaging
+    gateway) and returns before anyone answers; elsewhere it asks and waits as usual.
+    ``headless_callback() -> reply | None`` answers either form at once while nobody can be asked."""
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
-    if callback is None:
+    if headless_callback is not None and (reply := headless_callback()) is not None:
+        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
+    posting = not wait and ask_callback is not None
+    if callback is None and not posting:
         return tool_error(_UNAVAILABLE)
-    try:
-        return _result(normalized, callback(normalized))
-    except Exception as exc:
-        return tool_error(f"Failed to get user input: {exc}")
+    from agent.redact import redact_approval_display
+
+    def prose(texts):
+        if not texts:
+            return texts
+        out: list[str] = []
+        for text in (redact_approval_display(t, prose=True) for t in texts):
+            label, n = text, 1
+            while label in out:  # choices that redact alike (two `***` secrets) stay distinct, so a pick maps back to its own raw
+                n += 1
+                label = f"{text} ({n})"
+            out.append(label)
+        return out
+    # Every surface renders the prose display copy of the question and choices; the result echoes the raw text.
+    shown = []
+    for q in normalized:
+        offered = prose(q["choices_offered"])
+        shown.append({**q, "question": prose([q["question"]])[0], "choices_offered": offered,
+                      "choices": mark_recommended(list(offered)) if offered else None})
+    if posting:
+        asks, error = _build_asks(questions, shown)
+        if error:
+            return tool_error(error)
+        if not ask_callback(asks):
+            return tool_error("There is no chat to post the question to.")
+        return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
+    # Observers see the questions only; the answers stay in the tool result.
+    asked = tuple(ClarifyQuestion(str(q["qid"]), str(q["question"]), tuple(q["choices_offered"] or ()), bool(q["multi_select"]))
+                  for q in shown)
+    with human_input_request("clarify", prompt="\n".join(str(q["question"]) for q in shown), questions=asked) as human:
+        try:
+            reply = callback(shown)
+            human.outcome = str(reply.get("outcome") or "")
+            return _result(normalized, reply, shown)
+        except Exception as exc:
+            human.outcome = "error"
+            return tool_error(f"Failed to get user input: {exc}")
 
 
 def check_clarify_requirements() -> bool:
@@ -130,13 +203,17 @@ def check_clarify_requirements() -> bool:
 CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
-        "Ask the user one or more questions when you need a decision, "
-        "clarification, or feedback before proceeding. Pass every question "
-        f"in `questions` (1-{MAX_QUESTIONS} entries) — a single question is a "
+        "Ask the user one or more questions when you need a decision or feedback. In a chat "
+        "(Discord, Telegram, ...) end your turn with wait=false when the "
+        "work can stop there: the call returns at once, the options appear "
+        "under your final message (as buttons where the chat has them), and the answer arrives later "
+        "as a user message, even hours later. The default waits for the "
+        "answer. Pass every question "
+        "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
         "change another question, ask separately). Per question: "
-        f"single-select (up to {MAX_CHOICES} choices — put your recommended "
+        "single-select (put your recommended "
         "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "
         "open-ended (omit choices). Options go ONLY in `choices`, never "
@@ -169,13 +246,29 @@ CLARIFY_SCHEMA = {
                         "question": {"type": "string"},
                         "choices": {
                             "type": "array",
-                            "items": {"type": "string", "maxLength": MAX_CHOICE_CHARS},
+                            "items": {"type": "string"},  # no maxLength: llama.cpp's grammar converter rejects >=2000 (#131278); the limit is enforced above
                             "maxItems": MAX_CHOICES,
                         },
                         "multi_select": {"type": "boolean"},
+                        "irreversible": {
+                            "type": "boolean",
+                            "description": (
+                                "Required with wait=false. true if any answer "
+                                "spends money or starts something that cannot "
+                                "be undone: no buttons, the user types it."
+                            ),
+                        },
                     },
                     "required": ["question"],
                 },
+            },
+            "wait": {
+                "type": "boolean",
+                "description": (
+                    "false: post the question under your final message and "
+                    f"return at once (2-{MAX_CHOICES} choices each, question up to "
+                    f"{ASK_QUESTION_CHARS} characters, choice up to {ASK_CHOICE_CHARS}). Default true."
+                ),
             },
         },
         "required": ["questions"],
@@ -192,4 +285,5 @@ registry.register(
     handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback")),
     check_fn=check_clarify_requirements,
     emoji="❓",
+    self_checked_args=("questions",),
 )

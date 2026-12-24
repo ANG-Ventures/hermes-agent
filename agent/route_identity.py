@@ -418,12 +418,13 @@ def _persist_note_on_fold_head(agent: Any, db: Any, tail: Dict[str, Any], note: 
     line; the note leads the folded message, so it belongs on the FIRST row's sidecar. Written only
     when that row's stored wire is the head of what was sent, so the restored fold is the sent bytes.
     Without it the note lived only in memory and the next rebuild sent the message without it."""
-    from agent.message_metadata import ABSORBED_MESSAGE_UIDS, message_uid_or_none
-    from agent.session_persistence import _persist_lock
+    from session_rules.turns import ABSORBED_MESSAGE_UIDS, message_uid_or_none
+    from agent.session_persistence import _persist_lock, _user_row_verbs
     uid = message_uid_or_none(tail)
     if uid is None or not tail.get(ABSORBED_MESSAGE_UIDS):
         return
-    found = db.active_user_row_by_message_uid(agent.session_id, uid)
+    rows = _user_row_verbs(agent)
+    found = rows.active_user_row_by_message_uid(agent.session_id, uid)
     if found is None:
         return
     head_id, head_content, head_wire = found
@@ -432,8 +433,9 @@ def _persist_note_on_fold_head(agent: Any, db: Any, tail: Dict[str, Any], note: 
         logger.info("route note: fold head row %s is not the head of the sent bytes; note not persisted", head_id)
         return
     with _persist_lock(agent):
-        _require_row(db.set_message_api_content(agent.session_id, head_id, head_content, f"{note}\n\n{wire}",
-                                                display_metadata_patch=patch),
+        # int(): the storage interface answers a bool, which ``_require_row`` does not judge.
+        _require_row(int(rows.set_message_api_content(agent.session_id, head_id, head_content, f"{note}\n\n{wire}",
+                                                      display_metadata_patch=patch)),
                      "set_message_api_content (fold head)")
 
 

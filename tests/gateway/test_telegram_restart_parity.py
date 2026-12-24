@@ -97,8 +97,11 @@ def _build_connect_harness(monkeypatch, captured, adapter=None):
         "gateway.status.acquire_scoped_lock",
         lambda scope, identity, metadata=None: (True, None),
     )
+    # Under a mocked telegram the processor's base class is a mock; this file is about the queue flag.
     monkeypatch.setattr(
-        "gateway.status.release_scoped_lock",
+        "plugins.platforms.telegram.update_admission.build_update_processor", lambda adapter: MagicMock())
+    monkeypatch.setattr(
+        "gateway.status_scoped_locks.release_scoped_lock",
         lambda scope, identity: None,
     )
 
@@ -136,6 +139,7 @@ def _build_connect_harness(monkeypatch, captured, adapter=None):
     builder.token.return_value = builder
     builder.request.return_value = builder
     builder.get_updates_request.return_value = builder
+    builder.concurrent_updates.return_value = builder
     builder.build.return_value = app
     monkeypatch.setattr(
         "plugins.platforms.telegram.adapter.Application",

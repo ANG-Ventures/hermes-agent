@@ -768,6 +768,10 @@ def stop_file_path() -> Path:
 _LAST_ENABLED: dict = {}
 
 
+# Sender name of this module's lines in notify.py's send ledger.
+_NOTIFY_PRODUCER = "boomerang-wake"
+
+
 def _default_post_logs(text: str) -> None:
     """One line to #logs through notify.py, off the caller's thread (enabled() runs on the loop)."""
     def _send() -> None:
@@ -776,7 +780,8 @@ def _default_post_logs(text: str) -> None:
 
             script = _kw._alert_notify_script()  # noqa: SLF001
             if script is not None:
-                _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[1]])  # noqa: SLF001
+                _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[1]],  # noqa: SLF001
+                                 producer=_NOTIFY_PRODUCER)
         except Exception as exc:
             logger.debug("kanban boomerang-wake: #logs line not posted: %s", exc)
 
@@ -794,7 +799,8 @@ def _default_post_alerts(text: str) -> None:
     script = _kw._alert_notify_script()  # noqa: SLF001
     if script is None:
         raise RuntimeError("notify.py unavailable")
-    if not _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[0]]):  # noqa: SLF001
+    if not _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[0]],  # noqa: SLF001
+                            producer=_NOTIFY_PRODUCER):
         raise RuntimeError("notify.py send failed")
 
 
@@ -830,6 +836,9 @@ ROW_MECHANICAL_WAKE = "mechanical_wake"
 ROW_REVIEW_HUMAN = "own_repo_review_human"
 #: Its stop file, read every tick: present = that handoff is ``none`` again (today's plain wake).
 REVIEW_HANDOFF_STOP_FILE = "boomerang-wake-review-handoff.disabled"
+#: t_e5ac47cf, read every tick: present = a card that says ``operator-read: required`` gets the first-read child
+#: again; absent = its hand-off to a human reviewer wakes the home session at once.
+OPERATOR_READ_STOP_FILE = "boomerang-wake-operator-read.disabled"
 #: Outcomes of a handoff child that answered its review episode (the deadman's child is then skipped).
 #: request_changes: a handoff child's send-back. Not comment_why_waits (t_ff6f4be4 round 2): a park-return child's
 #: receipt is claimed on the review_requested event, which hermes-home's deadman does not count, so its page
@@ -854,6 +863,12 @@ def review_handoff_stop_file_path() -> Path:
     from hermes_constants import get_hermes_home
 
     return get_hermes_home() / "state" / REVIEW_HANDOFF_STOP_FILE
+
+
+def operator_read_stop_file_path() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "state" / OPERATOR_READ_STOP_FILE
 
 
 def park_return_stop_file_path() -> Path:
@@ -890,6 +905,14 @@ def human_reviewer(payload: Optional[dict], task: Any) -> bool:
     if not kb.is_human_reviewer(reviewer):
         return False
     return not review_handoff_stop_file_path().exists()
+
+
+def operator_read(task: Any) -> bool:
+    """t_e5ac47cf: the card body says ``operator-read: required`` (the landing rule's own pattern). False while
+    the row's stop file is present."""
+    from hermes_cli.kanban_operator_read import REQUIRED_RE
+
+    return bool(REQUIRED_RE.search(_field(task, "body") or "")) and not operator_read_stop_file_path().exists()
 
 
 def review_episode_answered(state: "BoomerangWakeState", board: Optional[str], task_id: str,
@@ -1122,6 +1145,7 @@ def collect_candidates(kb: Any, conn: Any, board: str, task: Any, events: list, 
             payload = review_payload(kb, conn, task_id, _field(task, "result"), ev.payload, ev.run_id,
                                      pr_health, memo)
             payload["human_reviewer"] = human_reviewer(ev.payload, task)
+            payload["operator_read"] = operator_read(task)
             payload["park_return"] = park_return(ev.payload, task)
         disp = classify_event(ev.kind, payload, task, retries)
         if disp.verdict == "auto":
@@ -2270,8 +2294,24 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "attempts": 0, "created_at": _time.time()}
 
 
+ONE_COMMENT_STOP_FILE = "boomerang-one-comment.disabled"
+
+
+def _verdict_on_card(comments: list, summary: str, tag: str) -> bool:
+    """t_cf95bcf6: the executor's own ``[boomerang-wake] <action>:`` comment of this delegation already says
+    ``summary``, so the ``boomerang:`` breadcrumb would repeat it (12-16..12-23: 6,079 of 13,133 comments by this
+    author were such repeats). Kill switch: ``<HERMES_HOME>/state/boomerang-one-comment.disabled``."""
+    from hermes_constants import get_hermes_home
+
+    if (get_hermes_home() / "state" / ONE_COMMENT_STOP_FILE).exists():
+        return False
+    return any(c.author == AUTHOR and c.body.startswith(f"{MARKER} ") and summary in c.body
+               and tag[:-1] in c.body for c in comments)
+
+
 def _breadcrumb(entry: dict, result: dict) -> None:
-    """The card's ``boomerang:`` comment, once per delegation. Best-effort: a failure logs and never
+    """The card's ``boomerang:`` comment, once per delegation and only when no executor comment of that delegation
+    carries the same summary. Best-effort: a failure logs and never
     raises past the handback (ruling t_e98f651e-handback-first-then-everything, Prism 9def48086ed1)."""
     from hermes_cli import kanban_db as kb
 
@@ -2281,8 +2321,10 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     try:
         conn = kb.connect(board=entry.get("board"))
         try:
-            if not any(c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
-                       for c in kb.list_comments(conn, entry["task_id"])):
+            comments = kb.list_comments(conn, entry["task_id"])
+            if not _verdict_on_card(comments, summary, tag) and not any(
+                    c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
+                    for c in comments):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
                     kb.add_comment(conn, entry["task_id"], AUTHOR, f"boomerang: {row} {summary} {tag}")
         finally:
@@ -3501,7 +3543,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     if status == "stopped" or (status == "completed" and str(final or "").strip()):
         return status, final
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
-    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
+    from agent.subagents.registry import EXPLICIT_STOP_PREFIX
 
     if status == "interrupted" and final == _INTERRUPT_REASON_GATEWAY_RESTART:
         return status, final   # the restart's: the claim stays open for the next boot, no second child
@@ -3532,8 +3574,8 @@ def _ran_on(parent: Any) -> str:
 
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
     from gateway.kanban_wake_child_route import delegate_kwargs
-    from tools.delegate_tool import delegate_task
-    from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+    from agent.subagents.spawn import delegate_task
+    from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
     # t_cc0f520a: the child runs detached from the home session's turn. Anything that interrupts the home
     # agent (/stop, /queue, a lease loss, a watchdog) fanned out over its ``_active_children`` to every wake
@@ -3604,7 +3646,7 @@ def _gateway_stopping(runner: Any) -> bool:
 
 def find_live_child(delegation_id: str) -> Optional[dict]:
     """The live-registry record of this claim's child (its goal carries the delegation id)."""
-    from tools import delegate_tool_registry as _reg
+    from agent.subagents import registry as _reg
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
@@ -3618,7 +3660,7 @@ def is_wake_child(agent: Any) -> bool:
     """True when *agent* is a live child this module dispatched: its registry record is this agent and
     its goal is :func:`build_goal`'s. Such a child has a fixed goal and returns one verdict, so an
     owner message steered into the home session is not its to act on (t_6efc32d0)."""
-    from tools import delegate_tool_registry as _reg
+    from agent.subagents import registry as _reg
 
     sid = getattr(agent, "_subagent_id", None)
     if not isinstance(sid, str) or not sid:
@@ -3630,7 +3672,7 @@ def is_wake_child(agent: Any) -> bool:
 
 def _cancel_child_default(entry: dict) -> bool:
     """The stop primitive P0.5 named: ``interrupt_subagent`` → ``request_hard_interrupt``."""
-    from tools.delegate_tool_registry import interrupt_subagent
+    from agent.subagents.registry import interrupt_subagent
 
     rec = find_live_child(entry["delegation_id"])
     return bool(rec and rec.get("subagent_id") and interrupt_subagent(rec["subagent_id"]))
@@ -3683,7 +3725,7 @@ def _rerun_interrupted(runner: Any, route: Optional[dict], status: str, final: A
     (``interrupt_subagent``: delegate_task action=stop, the budget cancel), and not when an overridden
     route already ran a second child on the parent (t_54bbaca0)."""
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
-    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
+    from agent.subagents.registry import EXPLICIT_STOP_PREFIX
 
     text = str(final or "")
     return (status == "interrupted" and text != _INTERRUPT_REASON_GATEWAY_RESTART
@@ -3717,7 +3759,7 @@ def interrupt_wake_children(runner: Any, reason: str) -> int:
     """Hard-interrupt every live boomerang-wake child with ``reason``; the count interrupted. A wake child is
     detached from its home session's turn (t_cc0f520a), so the shutdown's interrupt of running agents no
     longer reaches it through a parent: the gateway calls this on its way down instead."""
-    from tools import delegate_tool_registry as _reg
+    from agent.subagents import registry as _reg
 
     try:
         setattr(runner, _SHUTDOWN_REASON_ATTR, reason)   # before the snapshot: a later registrant's watcher reads it
@@ -4303,7 +4345,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
             if i.get("kind") == "review_requested":
                 # the owner-wake queues a review handback only when its fleet PR is red/dirty
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
-                               human_reviewer=human_reviewer(i.get("payload"), task))
+                               human_reviewer=human_reviewer(i.get("payload"), task),
+                               operator_read=operator_read(task))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)

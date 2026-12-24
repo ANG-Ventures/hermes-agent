@@ -19,17 +19,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Event
 
-# Notifier reaction to a terminal event: "notify" = passive adapter.send only
-# (default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
-# These three are the only STORED modes.
-_NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
+# The three plain modes are the only STORED modes.
+from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
 # Modes that start an agent turn in the subscriber's session.
 NOTIFY_WAKE_MODES = ("notify+wake", "wake")
-# Boomerang wake level (t_7be18632): accepted on a REQUEST only. The level lives on
-# ``tasks.boomerang_wake``; the row is stored as the plain wake mode, so a gateway that
-# predates the level still wakes on it (Apollo F-1: no stored mode an old notifier
-# cannot read).
-BOOMERANG_REQUEST_MODES = {"notify+boomerang": "notify+wake", "boomerang": "wake"}
 
 
 def card_level(boomerang_wake: Any, subs: list) -> str:
@@ -218,11 +211,12 @@ def card_home_chat(
 
 
 def _sub_matches_chat(sub: Mapping[str, Any], chat: Optional[tuple[str, str]]) -> bool:
+    """A topic's row is the topic, not its parent chat, as in :func:`card_home_chat`."""
     if not chat:
         return False
     platform, chat_id = chat
     return (str(sub.get("platform") or "").lower() == platform
-            and chat_id in {str(sub.get("chat_id") or ""), str(sub.get("thread_id") or "")})
+            and chat_id == str(sub.get("thread_id") or sub.get("chat_id") or ""))
 
 
 def _notify_sub_admission(
@@ -286,7 +280,7 @@ def _set_card_boomerang_wake(conn: sqlite3.Connection, task_id: str, value: bool
     _kbc.write_card_boomerang_wake(conn, task_id, stored)   # also re-syncs a stale legacy mirror
     if row[0] == stored:
         return False
-    _kb._append_event(conn, task_id, "boomerang_wake_set", {"boomerang_wake": bool(value)})  # noqa: SLF001
+    _kb._append_event(conn, task_id, "boomerang_wake_set", {"boomerang_wake": bool(value)})
     return True
 
 
@@ -607,6 +601,10 @@ def add_notify_sub(
         merged_metadata = dict(existing_metadata or {})
         if delivery_metadata:
             merged_metadata.update(delivery_metadata)
+        if chat_type:
+            # The column defaults to 'dm' when no type is given; the metadata copy records that a
+            # caller really supplied one, which the notifier's route gate takes as evidence.
+            merged_metadata["chat_type"] = chat_type
         metadata_json = _encode_notify_delivery_metadata(merged_metadata) if merged_metadata else None
         conn.execute(
             """
@@ -915,6 +913,26 @@ def remove_notify_sub(
     return cur.rowcount > 0
 
 
+def retarget_notify_subs(
+    conn: sqlite3.Connection, *, platform: str, from_chat_ids: Iterable[str], to_chat_id: str,
+) -> int:
+    """Re-key subscriptions bound to any of ``from_chat_ids`` onto ``to_chat_id`` (cursor kept), returning
+    how many moved. A row whose new key already exists is dropped: the owner's own subscription wins."""
+    ids = sorted({c for c in from_chat_ids if c and c != to_chat_id})
+    if not ids:
+        return 0
+    moved = 0
+    with _kb.write_txn(conn):
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            where = f"LOWER(platform) = LOWER(?) AND chat_id IN ({','.join('?' * len(chunk))})"
+            moved += conn.execute(
+                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ? WHERE {where}", (to_chat_id, platform, *chunk),
+            ).rowcount
+            conn.execute(f"DELETE FROM kanban_notify_subs WHERE {where}", (platform, *chunk))
+    return moved
+
+
 def purge_stale_done_notify_subs(conn: sqlite3.Connection, *, max_age_days: int = 30) -> int:
     """Delete notify subs whose task sat in ``done``/``blocked`` untouched for
     longer than ``max_age_days`` (``<= 0`` disables); returns rows deleted.
@@ -1140,5 +1158,5 @@ def rehome_card(
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
-from hermes_cli import kanban_db as _kb  # noqa: E402
-from hermes_cli import kanban_db_connect as _kbc  # noqa: E402
+from hermes_cli import kanban_db as _kb
+from hermes_cli import kanban_db_connect as _kbc

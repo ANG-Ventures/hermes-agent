@@ -200,7 +200,7 @@ def test_settings_default_on_and_fail_open():
 def test_needs_input_page_sends_under_its_own_producer(monkeypatch, tmp_path):
     """t_c0b84f8e: every needs-input send names producer kanban-needs-ruling to notify.py (NOTIFY_PRODUCER),
     on the home, #alerts and #logs paths; without it the ledger booked the gateway's `hermes_cli.main`.
-    Other _notify_send callers stay unnamed."""
+    A _notify_send caller that names nobody is booked as `gateway`."""
     log = tmp_path / "sends.log"
     script = tmp_path / "notify.py"
     script.write_text(
@@ -218,7 +218,7 @@ def test_needs_input_page_sends_under_its_own_producer(monkeypatch, tmp_path):
     assert kw._notify_send(script, "other caller", ["--target", "123"])
     logs = kw._needs_input_channels()[1]
     assert log.read_text().splitlines() == [
-        f"kanban-needs-ruling {CHAN}", "kanban-needs-ruling error", f"kanban-needs-ruling {logs}", "- 123"]
+        f"kanban-needs-ruling {CHAN}", "kanban-needs-ruling error", f"kanban-needs-ruling {logs}", "gateway 123"]
 
 
 def test_send_routes_origin_target_without_alerts_mirror(monkeypatch, tmp_path):

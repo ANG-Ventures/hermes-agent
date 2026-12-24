@@ -7,6 +7,7 @@ HERMES_HOME pointed at the scratch dir), so every later restart died ``200/CHDIR
 The collision is simulated by pointing the unit/plist path at a file that pins another home.
 """
 
+import os
 import plistlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_cli.gateway as gw
-from hermes_cli import gateway_launchd
+from hermes_cli import gateway_launchd, gateway_service_owner
 from hermes_cli.gateway_service_owner import INSTALL_DISABLED_ENV
 
 _REAL_RETIRE_DROPIN = gw._retire_hermes_replace_dropin
@@ -40,7 +41,7 @@ def homes(tmp_path, monkeypatch):
     # The process is the scratch gateway; the temp-dir guard is the OTHER defence
     # (/srv/ci/scratch is not a temp dir), so it is out of the way here.
     monkeypatch.setenv("HERMES_HOME", str(scratch))
-    monkeypatch.setattr(gw, "_refuse_temp_home_service_write", lambda definition, kind: False)
+    monkeypatch.setattr(gateway_service_owner, "refuse_temp_home_service_write", lambda definition, kind: False)
     return SimpleNamespace(real=real, scratch=scratch)
 
 
@@ -260,8 +261,10 @@ class TestSystemdWriters:
         # names the right home, and the unit is that home's own.
         monkeypatch.delenv("HERMES_HOME")
         monkeypatch.setattr(gw, "_native_service_homes", lambda: {gw.get_hermes_home().resolve()})
-        gw.systemd_install(system=True, force=True, non_interactive=True)
-        assert Path(gw.get_hermes_home()) == homes.real
+        with gateway_service_owner.service_operation():  # the adoption lasts for one service command (upstream v0.24)
+            gw.systemd_install(system=True, force=True, non_interactive=True)
+            assert Path(gw.get_hermes_home()) == homes.real
+        assert "HERMES_HOME" not in os.environ
         assert f"HERMES_HOME={homes.real}" in systemd_unit.path.read_text(encoding="utf-8")
 
     def test_direct_install_refuses_a_scratch_home(self, systemd_unit, homes, monkeypatch):
@@ -915,3 +918,68 @@ class TestDropInsDecideTheOwner:
         with pytest.raises(SystemExit):
             gw.systemd_install(force=True, non_interactive=True)
         assert systemd_unit.path.read_text(encoding="utf-8") == before
+
+
+# ---- upstream cases (#135340 and the temp-home guard that moved here from test_gateway_service.py)
+UNIT = (
+    "[Service]\n"
+    "ExecStart=/home/ace/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
+    "WorkingDirectory={home}\n"
+    'Environment="HERMES_HOME={home}"\n'
+)
+
+
+@pytest.fixture
+def unit(tmp_path, monkeypatch):
+    real = tmp_path / "account" / ".hermes"
+    scratch = tmp_path / "scratch" / "fakehome" / ".hermes"
+    real.mkdir(parents=True)
+    scratch.mkdir(parents=True)
+    path = tmp_path / "systemd" / "hermes-gateway.service"
+    path.parent.mkdir()
+    path.write_text(UNIT.format(home=real), encoding="utf-8")
+    calls = []
+    # The temp-root guard only sees homes under a temp dir; scratch homes elsewhere are what slipped past.
+    monkeypatch.setattr(gateway_service_owner, "refuse_temp_home_service_write", lambda definition, kind: False)
+    monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: path)
+    monkeypatch.setattr(gw, "systemd_unit_is_current", lambda system=False: False)
+    monkeypatch.setattr(gw, "_retire_hermes_replace_dropin", lambda system=False: False)
+    monkeypatch.setattr(gw, "_prepare_service_launcher", lambda system=False, run_as_user=None: None)
+    monkeypatch.setattr(gw, "generate_systemd_unit", lambda system=False, run_as_user=None: "ExecStart=new\n")
+    monkeypatch.setattr(gw, "_run_systemctl", lambda args, **kw: calls.append(tuple(args)) or
+                        SimpleNamespace(returncode=0, stdout="", stderr=""))
+    return SimpleNamespace(path=path, real=real, scratch=scratch, calls=calls,
+                           original=path.read_text(encoding="utf-8"))
+
+
+def test_refresh_from_another_home_leaves_the_unit_untouched(unit, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_HOME", str(unit.scratch))
+    assert gw.refresh_systemd_unit_if_needed(system=False) is False
+    assert unit.path.read_text(encoding="utf-8") == unit.original
+    assert ("daemon-reload",) not in unit.calls
+    assert "Refusing to rewrite" in capsys.readouterr().out
+
+
+def test_refresh_from_the_pinned_home_still_rewrites_a_stale_unit(unit, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(unit.real))
+    assert gw.refresh_systemd_unit_if_needed(system=False) is True
+    assert unit.path.read_text(encoding="utf-8") == "ExecStart=new\n"
+    assert ("daemon-reload",) in unit.calls
+
+
+class TestTempHomeServiceDefinitionGuard:
+    """temp_home_in_service_definition() — structural temp-dir detection."""
+
+    def test_detects_tmp_home_in_systemd_unit(self):
+        unit = '[Service]\nEnvironment="HERMES_HOME=/tmp/hermes-e2e-41264"\n'
+        assert (
+            gateway_service_owner.temp_home_in_service_definition(unit)
+            == "/tmp/hermes-e2e-41264"
+        )
+
+    def test_detects_tempdir_env_home(self, monkeypatch, tmp_path):
+        import tempfile as _tempfile
+
+        monkeypatch.setattr(_tempfile, "gettempdir", lambda: str(tmp_path))
+        unit = f'[Service]\nEnvironment="HERMES_HOME={tmp_path}/hermes-home"\n'
+        assert gateway_service_owner.temp_home_in_service_definition(unit) is not None

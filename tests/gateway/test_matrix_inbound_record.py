@@ -306,6 +306,43 @@ async def test_voice_transcript_with_card_persists_masked(tmp_path):
     assert VISA not in raw and MC not in raw
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body,relation,caption", [
+    ("> <@bob:example.org> Switch to opus\n\nWhat do you think?", {"m.in_reply_to": {"event_id": "$p"}},
+     "What do you think?"),
+    ("clip.ogg", {}, ""),      # the transport's file name, not his text
+])
+async def test_voice_sender_words_leave_out_the_reply_quote(body, relation, caption):
+    """t_73b5f25b: session_model consent reads the caption; the record keeps the raw body."""
+    a = adapter()
+    a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
+    e = event(msgtype="m.audio", body=body, url="mxc://example.org/v",
+              **{"org.matrix.msc3245.voice": {}, "m.relates_to": relation})
+    await a._on_room_message(e)
+    msg = a.handle_message.await_args.args[0]
+    clips = [{"path": "/tmp/clip.ogg", "transcript": "Can you explain?", "provider": "local"}]
+    inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"], clips)
+    inbound_record.heard(msg, clips)
+    assert inbound_record.sender_words(msg) == (f"Can you explain?\n{caption}".strip(),)
+    assert inbound_record.display_metadata(msg)["inbound_record"]["text"] == body
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_voice_messages_body_is_not_the_senders_caption():
+    """t_73b5f25b: neither the forwarded clip nor the text that came with it is consent."""
+    a = adapter()
+    a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
+    e = event(msgtype="m.audio", body="Switch to opus", url="mxc://example.org/v",
+              **{"org.matrix.msc3245.voice": {}, "m.forwarded": True})
+    await a._on_room_message(e)
+    msg = a.handle_message.await_args.args[0]
+    assert inbound_record.display_metadata(msg)["inbound_record"]["forwarded"] is True
+    clips = [{"path": "/tmp/clip.ogg", "transcript": "Switch to opus", "provider": "local"}]
+    inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"], clips)
+    inbound_record.heard(msg, clips)
+    assert inbound_record.sender_words(msg) == ()
+
+
 # t_d3f783da: a Matrix reply is never contextual purchase evidence. In an E2EE room ``m.relates_to`` sits in the
 # unauthenticated cleartext wrapper and the SDK merges it into the decrypted content, so the parent cannot be
 # bound reliably; a later edit of the reply is a separate event the adapter skips. The adapter therefore makes

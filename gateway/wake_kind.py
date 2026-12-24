@@ -29,6 +29,12 @@ STEER = "steer"
 RECALL = "recall"
 #: t_fae510f4: the one queued item wakes past a busy session's wake budget fold into.
 DIGEST = "digest"
+#: Parity slice 2: upstream's durable producers. A bot-chat message, and a scheduled job's delivery.
+BOT = "bot"
+CRON = "cron"
+
+#: ``session_automation.admit_route_wake(producer=)`` name -> kind.
+ROUTE_PRODUCER_KINDS = {"goal-continuation": GOAL, "kanban-wake": KANBAN, "loop-tick": LOOP, "cron": CRON}
 
 #: Header label per kind (Ace 2026-11-08 17:53/18:05 PT). Keep them short: the sub-kind, caller name
 #: and card follow as `` · `` parts.
@@ -47,6 +53,8 @@ WAKE_KIND_LABELS = {
     STEER: "steer",
     RECALL: "message recalled",
     DIGEST: "wake digest",
+    BOT: "bot message",
+    CRON: "cron wake",
 }
 
 WAKE_KIND_KEY = "wake_kind"

@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from tools.interrupt import set_interrupt
+from tools.context import set_interrupt
 
 # Holder for the child agent under test, populated by the patched
 # ``run_conversation`` below so the mocked API call can observe the same
@@ -122,7 +122,7 @@ class TestRealSubagentInterrupt(unittest.TestCase):
         parent._client_kwargs = {"api_key": "***", "base_url": "http://localhost:1"}
         parent._execution_thread_id = None
 
-        from tools.delegate_tool import _run_single_child
+        from agent.subagents.spawn import _run_single_child
 
         child_started = threading.Event()
         result_holder = [None]

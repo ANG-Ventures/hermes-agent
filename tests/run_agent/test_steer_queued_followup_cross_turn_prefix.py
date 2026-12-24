@@ -29,8 +29,8 @@ from agent.tool_dispatch_helpers import make_tool_result_message
 from gateway.run import _build_gateway_agent_history
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
 from tests.run_agent.append_only_oracle import append_only_breaks
+from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
-    SessionDB,
     _attach_real_session_db,
     _make_agent,
     _mock_response,
@@ -108,7 +108,7 @@ def test_queued_followup_replays_steer_bare(tmp_path):
     # Turn N+1: ordinary turn, history reloaded from state.db (the class-A path, already stable).
     db = SessionDB(db_path=db_path)
     try:
-        rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+        rows = db.get_messages_as_conversation(session_id, repair_alternation=True)
     finally:
         db.close()
     history, _ = _build_gateway_agent_history(rows, inject_timestamps=True)

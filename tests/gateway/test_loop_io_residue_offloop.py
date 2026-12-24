@@ -35,7 +35,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from gateway import status
+from gateway import status, status_scoped_locks
 from gateway.platforms.base import BasePlatformAdapter
 
 
@@ -190,7 +190,7 @@ def _held_registry(monkeypatch, held: set, release_threads: list):
         held.discard((scope, identity))
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
-    monkeypatch.setattr(status, "release_scoped_lock", _fake_release)
+    monkeypatch.setattr(status_scoped_locks, "release_scoped_lock", _fake_release)
 
 
 @pytest.mark.asyncio
@@ -297,11 +297,12 @@ def test_drain_watcher_awaits_to_thread_for_the_marker_read():
 
 def test_plugin_home_key_does_not_resolve_on_every_call(tmp_path, monkeypatch):
     from hermes_cli import plugins
+    from hermes_constants import reset_hermes_home_key_cache
 
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    plugins._resolve_plugin_home.cache_clear()
+    reset_hermes_home_key_cache()
 
     real_resolve = Path.resolve
     calls: list[str] = []
@@ -312,7 +313,7 @@ def test_plugin_home_key_does_not_resolve_on_every_call(tmp_path, monkeypatch):
 
     with patch.object(Path, "resolve", counting):
         keys = {plugins._plugin_home_key() for _ in range(50)}
-    assert keys == {real_resolve(home)}
+    assert keys == {str(real_resolve(home))}
     assert len(calls) <= 1, calls
 
 
@@ -325,6 +326,6 @@ def test_plugin_home_key_still_follows_a_home_switch(tmp_path, monkeypatch):
     link = tmp_path / "link"
     link.symlink_to(a)
     monkeypatch.setenv("HERMES_HOME", str(link))
-    assert plugins._plugin_home_key() == a.resolve()
+    assert plugins._plugin_home_key() == str(a.resolve())
     monkeypatch.setenv("HERMES_HOME", str(b))
-    assert plugins._plugin_home_key() == b.resolve()
+    assert plugins._plugin_home_key() == str(b.resolve())

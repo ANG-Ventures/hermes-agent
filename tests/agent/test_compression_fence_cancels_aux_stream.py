@@ -23,6 +23,8 @@ import pytest
 import agent.auxiliary_client as aux
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.conversation_compression import CompressionCommitFence, _SummaryCancelSignal
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
 
 
 def _chunk(text: str):
@@ -127,7 +129,7 @@ def test_signal_without_cancellation_is_not_set():
 
 
 def test_compress_context_fence_cancel_mid_summary_aborts_stream_and_releases_lock(caplog):
-    """End to end through AIAgent._compress_context with a real SessionDB.
+    """End to end through AIAgent._compress_context with a real store.
 
     The engine's compress() consumes a streamed summary through the real
     protected aux provider seam; the host cancels the fence mid-stream (what
@@ -135,8 +137,6 @@ def test_compress_context_fence_cancel_mid_summary_aborts_stream_and_releases_lo
     chunk, the transcript must come back unchanged, the durable lock must be
     free, and telemetry must say commit_fence_cancelled.
     """
-    from hermes_state import SessionDB
-
     fence = CompressionCommitFence()
     stream = _EndlessStream()
 
@@ -153,9 +153,9 @@ def test_compress_context_fence_cancel_mid_summary_aborts_stream_and_releases_lo
         return [{"role": "user", "content": "should-not-commit"}]
 
     with tempfile.TemporaryDirectory() as td:
-        db = SessionDB(db_path=Path(td) / "state.db")
+        db = storage_handle(Path(td))
         session_id = "T139733D1_FENCE_STREAM"
-        db.create_session(session_id, source="cli")
+        seed_session(db, session_id, "cli")
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
             from run_agent import AIAgent
 
@@ -164,7 +164,7 @@ def test_compress_context_fence_cancel_mid_summary_aborts_stream_and_releases_lo
                 base_url="https://openrouter.ai/api/v1",
                 model="test/model",
                 quiet_mode=True,
-                session_db=db,
+                persistence=db,
                 session_id=session_id,
                 skip_context_files=True,
                 skip_memory=True,
@@ -192,6 +192,6 @@ def test_compress_context_fence_cancel_mid_summary_aborts_stream_and_releases_lo
         time.sleep(0.1)
         assert stream.yielded == at_close
         assert at_close <= 12, f"{at_close} chunks consumed; cancel landed at 10"
-        assert db.get_compression_lock_holder(session_id) is None
+        assert db.coordination.get_compression_lock_holder(session_id=session_id) is None
         assert "commit fence cancelled by host" in caplog.text
         assert '"failure_class":"commit_fence_cancelled"' in caplog.text

@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from tui_gateway import contracts
-from tui_gateway.contracts.registry import validate_params
+from tui_gateway.contracts.registry import CANONICAL_METHODS, canonical_param_problems, validate_params
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "warm_wire_contract.json"
 
@@ -64,6 +64,25 @@ def test_every_recorded_frame_validates_against_its_contract(doc):
         if problem:
             problems.append(f"{frame['method']} ({frame['case']}): {problem}")
     assert not problems, "\n".join(problems)
+
+
+def test_every_recorded_frame_passes_the_canonical_contract_the_gateway_checks_first(doc):
+    # The live dispatcher reads CANONICAL_METHODS before METHODS (gateway/session_controls.py). RED on
+    # 113f6eba7922: session.create refused ``source`` and ``cache_scope`` (t_435f47e2).
+    problems = []
+    for frame in doc["frames"]:
+        contract = CANONICAL_METHODS.get(frame["method"])
+        if contract is not None and (refused := canonical_param_problems(contract, frame["params"])):
+            problems.append(f"{frame['method']} ({frame['case']}): {refused}")
+    assert not problems, "\n".join(problems)
+    assert {"session.create", "prompt.submit", "session.interrupt"} <= set(CANONICAL_METHODS)
+    # The other labels the voice host sends, and the closed set around them.
+    create = CANONICAL_METHODS["session.create"]
+    for source in ("clanker-probe-client", "codex-health-probe"):
+        assert canonical_param_problems(create, {"source": source}) == []
+    for source in ("telegram", "cron", "a2a"):
+        assert canonical_param_problems(create, {"source": source}) == ["source"]
+    assert canonical_param_problems(create, {"cache_scopee": "x"}) == ["cache_scopee"]
 
 
 def test_the_incident_params_are_in_the_fixture(doc):

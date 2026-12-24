@@ -122,16 +122,19 @@ def _current_user_text(runner, session_key: str) -> str:
 
 
 def _turn_texts(runner, session_key: str) -> list:
-    """The opener's text, then the raw typed text of each mid-turn steer from the SAME sender
-    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone."""
-    opener = _current_user_text(runner, session_key)
+    """The opener's text, then the typed or spoken words of each mid-turn steer from the SAME sender
+    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone. Where the gateway
+    recorded what the opener's sender said (gateway.inbound_record.sender_words: one text per message, none when
+    nothing in it is his), that is the opener and the assembled turn text is never read (t_73b5f25b)."""
+    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    said = getattr(agent, "_turn_sender_words", None)
+    opener = [*said] or [""] if isinstance(said, (tuple, list)) else [_current_user_text(runner, session_key)]
     try:
         from gateway.run_busy import turn_steer_texts
         from gateway.session_context import get_session_env
-        agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-        return [opener, *turn_steer_texts(agent, get_session_env("HERMES_SESSION_USER_ID", ""))]
+        return [*opener, *turn_steer_texts(agent, get_session_env("HERMES_SESSION_USER_ID", ""))]
     except Exception:
-        return [opener]
+        return opener
 
 
 # Each setting's own nouns: a steer that names only the noun decides only when it declines the setting.
@@ -237,6 +240,10 @@ def _model_words(model: str) -> str:
     return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
 
 
+# Upstream lists it as a level; only a typed /reasoning turns the 24 h mode on, never the agent (t_470c9456).
+_TYPED_ONLY_EFFORT = "persistent"
+
+
 def _split_reasoning(model: str, user_text: str) -> tuple[str, str | None, str, str | None]:
     """``(model without --reasoning, level for /reasoning or None, dropped flag or "", refusal or None)``.
     Chat /model refuses a --reasoning (#1051), so it is taken out: queued as its own /reasoning when
@@ -251,7 +258,8 @@ def _split_reasoning(model: str, user_text: str) -> tuple[str, str | None, str, 
         return model, None, "", "give one --reasoning level in model, or pass the effort in effort."
     value = tokens[i + 1]
     raw = value.lower()
-    parsed = {"enabled": False} if raw == "off" else parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
+    parsed = ({"enabled": False} if raw == "off" else None if raw == _TYPED_ONLY_EFFORT
+              else parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw)))
     if parsed is None:
         from agent.i18n import t
         return model, None, "", t("gateway.reasoning.unknown_arg", arg=value)
@@ -280,7 +288,7 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
     raw = REASONING_EFFORT_SYNONYMS.get(raw, raw)
     if raw in {"none", "off", "disabled", "false"}:
         raw = "minimal"
-    parsed = parse_reasoning_effort(raw)
+    parsed = None if raw == _TYPED_ONLY_EFFORT else parse_reasoning_effort(raw)
     if parsed is None or parsed.get("enabled") is False:
         from agent.i18n import t
         return None, t("gateway.reasoning.unknown_arg", arg=effort)
@@ -439,8 +447,8 @@ def check_session_model_requirements() -> bool:
 SESSION_MODEL_SCHEMA = {
     "name": "session_model",
     "description": (
-        "Read or change the model, reasoning effort and speed tier of THIS chat session, when the "
-        "user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', "
+        "Read or change this chat session's model, reasoning effort and speed tier. Change it only when "
+        "the user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', "
         "'priority speed', 'ultra fast'). 'set' takes effect after your current reply, through the "
         "same path as the user's /model, /reasoning and /fast, for this session only; your current "
         "turn keeps its model. Report the resolved provider/model/effort/speed from the result, or "

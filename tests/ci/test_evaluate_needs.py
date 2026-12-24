@@ -25,14 +25,8 @@ _JOBS = (
     "tests-os",
     "bootstrap-installer",
     "js-tests",
-    "e2e-desktop",
     "docs-site",
-    "history-check",
-    "contributor-check",
-    "uv-lockfile",
-    "lockfile-diff",
-    "docker-lint",
-    "supply-chain",
+    "repo-guards",
     "review-labels",
     "osv-scanner",
 )
@@ -112,17 +106,24 @@ def test_tests_os_all_children_unselected_passes():
     # A reusable workflow reports skipped when every child job is legitimately skipped.
     assert evaluate_needs(_needs(
         results={"tests-os": "skipped"},
-        detect_outputs={"python": "true", "hosted_os": "true", "desktop_updater": "true"},
+        detect_outputs={"python": "true", "hosted_os": "true"},
     )) == {}
 
 
-@pytest.mark.parametrize("lane", ["os_tests", "e2e", "e2e_upgrade"])
-def test_tests_os_selected_child_cannot_disappear(lane):
+@pytest.mark.parametrize("lane", ["os_tests", "desktop_updater", "e2e", "e2e_upgrade"])
+@pytest.mark.parametrize("python", ["true", "false"])
+def test_tests_os_selected_child_cannot_disappear(lane, python):
     violations = evaluate_needs(_needs(
         results={"tests-os": "skipped"},
-        detect_outputs={"python": "true", "hosted_os": "true", lane: "true"},
+        detect_outputs={"python": python, "hosted_os": "true", lane: "true"},
     ))
     assert set(violations) == {"tests-os"}
+
+
+@pytest.mark.parametrize("job,lane", [("tests", "e2e"), ("tests", "e2e_upgrade"), ("lint", "frontend")])
+def test_a_lane_that_selects_a_job_without_python_makes_its_skip_a_failure(job, lane):
+    violations = evaluate_needs(_needs(results={job: "skipped"}, detect_outputs={lane: "true"}))
+    assert set(violations) == {job}
 
 
 def test_tests_skipped_while_python_unchanged_passes():
@@ -143,7 +144,7 @@ def test_tests_skipped_while_python_unchanged_passes():
             "tests-os",
             {"python": "true", "hosted_os": "true", "os_tests": "true"},
             {},
-            "detect.outputs.python == 'true' and detect.outputs.hosted_os == 'true'",
+            "detect.outputs.hosted_os == 'true' and at least one tests-os child lane",
             id="tests-os-python-hosted-os",
         ),
         pytest.param(
@@ -168,46 +169,11 @@ def test_tests_skipped_while_python_unchanged_passes():
             id="docs-site",
         ),
         pytest.param(
-            "history-check",
+            "repo-guards",
+            {"event_name": "push"},
             {},
-            {},
-            "detect.outputs.event_name == 'pull_request'",
-            id="history-check-pull-request",
-        ),
-        pytest.param(
-            "contributor-check",
-            {"python": "true"},
-            {},
-            "detect.outputs.python == 'true'",
-            id="contributor-check-python",
-        ),
-        pytest.param(
-            "lockfile-diff",
-            {"npm_lock": "true"},
-            {},
-            "pull_request and detect.outputs.npm_lock == 'true'",
-            id="lockfile-diff",
-        ),
-        pytest.param(
-            "docker-lint",
-            {"docker_meta": "true"},
-            {},
-            "detect.outputs.docker_meta == 'true'",
-            id="docker-lint",
-        ),
-        pytest.param(
-            "supply-chain",
-            {"scan": "true"},
-            {},
-            "pull_request and (detect.outputs.scan == 'true' or detect.outputs.deps == 'true')",
-            id="supply-chain-scan",
-        ),
-        pytest.param(
-            "supply-chain",
-            {"deps": "true"},
-            {},
-            "pull_request and (detect.outputs.scan == 'true' or detect.outputs.deps == 'true')",
-            id="supply-chain-deps",
+            "it runs on every event",
+            id="repo-guards",
         ),
         pytest.param(
             "review-labels",
@@ -226,9 +192,9 @@ def test_tests_skipped_while_python_unchanged_passes():
         pytest.param(
             "review-labels",
             {},
-            {"supply-chain": {"critical_findings": "true"}},
+            {"repo-guards": {"critical_findings": "true"}},
             "pull_request and a review-label trigger is true",
-            id="review-labels-supply-chain",
+            id="review-labels-critical-findings",
         ),
     ],
 )
@@ -273,13 +239,7 @@ def test_classifier_jobs_may_skip_when_no_condition_requires_them():
         "tests-os",
         "bootstrap-installer",
         "js-tests",
-        "e2e-desktop",
         "docs-site",
-        "history-check",
-        "contributor-check",
-        "lockfile-diff",
-        "docker-lint",
-        "supply-chain",
         "review-labels",
     }
 
@@ -308,80 +268,3 @@ def test_main_preserves_compact_needs_json_shape(tmp_path, monkeypatch, capsys):
     expected = 'needs-json={"detect": "success", "tests": "skipped"}'
     assert capsys.readouterr().out.splitlines()[0] == expected
     assert output.read_text(encoding="utf-8") == expected + "\n"
-
-
-# ── e2e-desktop: intentionally disabled (upstream #76627) ────────────────────
-
-
-def test_e2e_desktop_may_skip_while_intentionally_disabled():
-    """The classifier must NOT require a job ci.yml deliberately disables.
-
-    ci.yml guards e2e-desktop with a constant `if: false` because this branch takes
-    upstream's apps/desktop verbatim and inherits their broken Playwright
-    suite (#76627: the mock-backend Electron window never gets a title).
-    Requiring it here would fail the umbrella gate on a skip we chose.
-    """
-    assert evaluate_needs(_needs(results={"e2e-desktop": "skipped"})) == {}
-    assert (
-        evaluate_needs(
-            _needs(results={"e2e-desktop": "skipped"}, detect_outputs={"python": "true"})
-        )
-        == {}
-    )
-
-
-def test_e2e_desktop_failure_still_fails_the_gate():
-    """Exempt from 'must run' is NOT exempt from 'must not fail'.
-
-    If someone re-enables the job and it goes red, the umbrella must still
-    catch it -- the exemption only forgives `skipped`, never `failure`.
-    """
-    violations = evaluate_needs(_needs(results={"e2e-desktop": "failure"}))
-    assert set(violations) == {"e2e-desktop"}
-    assert "failure" in violations["e2e-desktop"]
-
-
-def test_e2e_desktop_exemption_matches_the_ci_yml_guard():
-    """Pin the exemption to the ACTUAL ci.yml guard so the two cannot drift.
-
-    The failure mode this prevents: upstream fixes #76627, someone deletes the
-    `false &&` in ci.yml, and the classifier exemption silently survives -- so
-    a genuinely-skipped required job stops being noticed again, which is the
-    exact hole #476 closed. If the guard is gone, the exemption must go too.
-    """
-    import re
-    from pathlib import Path
-
-    # parity 2026-08-30: merged tree adopted upstream rename ci.yml -> ci.yaml
-    # (RESOLUTION-LEDGER H1-H3); same guard, new filename.
-    ci_yml = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yaml"
-    text = ci_yml.read_text(encoding="utf-8")
-
-    # parity 2026-10-01: upstream dropped the pyyaml dependency (284dbaf5370, "unify
-    # YAML on ruamel"); hermes_yaml is the ruamel-backed safe_load every other test uses.
-    import hermes_yaml
-
-    job = hermes_yaml.safe_load(text)["jobs"].get("e2e-desktop")
-    assert job, "could not locate the e2e-desktop job in ci.yml"
-    cond = job.get("if")
-    # Constant false in any spelling GitHub accepts (t_bc0052b9 replaced the
-    # parser-crashing `${{ false && (...) }}` with a bare `if: false`).
-    disabled_in_ci = cond is False or (
-        isinstance(cond, str)
-        and (re.sub(r"\s+", "", cond) in {"false", "${{false}}"}
-             or re.match(r"\$\{\{\s*false\s*&&", cond) is not None)
-    )
-
-    exempt_in_classifier = (
-        evaluate_needs(
-            _needs(results={"e2e-desktop": "skipped"}, detect_outputs={"python": "true"})
-        )
-        == {}
-    )
-
-    assert disabled_in_ci == exempt_in_classifier, (
-        "ci.yml and evaluate_needs.py disagree about e2e-desktop: "
-        f"disabled_in_ci={disabled_in_ci} exempt_in_classifier={exempt_in_classifier}. "
-        "Re-enabling the job means deleting BOTH the constant-false guard and the "
-        "classifier exemption."
-    )

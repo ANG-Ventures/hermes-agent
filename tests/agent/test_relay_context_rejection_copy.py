@@ -34,6 +34,7 @@ def _drive(compression_attempts, *, shrinks=True, provider="claude-dtlr", error=
     printed = []
     agent = SimpleNamespace(
         model="claude-fable-5-2", log_prefix="", provider=provider, base_url=RELAY, tools=None, max_tokens=None,
+        _interrupt_requested=False, _adopt_nous_key_before_expiry=lambda: None,
         context_compressor=SimpleNamespace(context_length=1_000_000),
         _flush_status_buffer=lambda: None, _persist_session=lambda *a, **k: None,
         _vprint=lambda msg, *a, **k: printed.append(str(msg)),
@@ -48,8 +49,7 @@ def _drive(compression_attempts, *, shrinks=True, provider="claude-dtlr", error=
     agent._compress_context = lambda msgs, *a, **k: ([{"role": "user", "content": "x"}], None)
     after = 10 if shrinks else 155_618
     with patch("agent.model_metadata.estimate_request_tokens_rough", return_value=155_618), \
-         patch("agent.model_metadata.estimate_messages_tokens_rough", side_effect=[155_618, after, after, after]), \
-         patch("agent.turn_overflow.time.sleep", lambda _: None):
+         patch("agent.model_metadata.estimate_messages_tokens_rough", side_effect=[155_618, after, after, after]):
         verdict = _recover_context_length(st, TurnRetryState(), error)
     return verdict, printed
 

@@ -937,10 +937,6 @@ def _site_triggers():
         ctx["plan"] = None
         return "studio", "twin", "origin_host_absent"
 
-    def unassigned(m, ctx):
-        upd("UPDATE tasks SET assignee=NULL WHERE id=?", ctx)
-        return "studio", "twin", "unassigned"
-
     def default_assignee_write(m, ctx):
         upd("UPDATE tasks SET assignee=NULL WHERE id=?", ctx)
         ctx["kanban_cfg"] = {"default_assignee": "alpha"}
@@ -1296,8 +1292,7 @@ def _site_triggers():
         "route: _origin_route or ('local', None)": no_plan_origin,
         "route: ('wait', _held)": no_plan_studio_deny,
         "continue: wait is not None": route_row,
-        "continue: _default_assignee and _default_assignee_resolved": unassigned,
-        "continue: except Exception (try: _kbc.write_txn)": default_assignee_write,
+        "continue: not row_assignee": default_assignee_write,
         "continue: profile_exists is not None and (not profile_exists(row_assignee))": profile,
         "continue: current >= _row_cap": per_profile_cap,
         "continue: flagship_refused(row['id'], row_assignee)": flagship,

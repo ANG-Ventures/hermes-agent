@@ -1,0 +1,36 @@
+{
+ "lane": "04",
+ "card": "t_9cde28df",
+ "branch": "parity/s2/lane-04",
+ "base": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce",
+ "resolved": [
+  "gateway/run_config_loaders.py",
+  "gateway/turn_context.py",
+  "tests/gateway/test_suppression_contract_matrix.py",
+  "gateway/response_filters.py",
+  "gateway/turn_lease.py",
+  "gateway/run_turn.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "gateway/run_background.py",
+  "gateway/run_turn_hygiene.py",
+  "gateway/run_turn_persistence.py",
+  "gateway/run_turn_prepare.py"
+ ],
+ "followups": [
+  "gateway/run_turn_runner.py (lane 03) needs four things. (a) Upstream's API request tier writes `runner._service_tier = tier`; that slot is no longer read, so it must set the local `service_tier` passed to `_resolve_turn_agent_config`. (b) Two checks `persist_user_display_kind == \"internal_notification\"` should use `is_machinery_display_kind`. (c) To avoid choice 7's side effect, drop interim messages there for a muted wake, as for a heartbeat, then remove the `interim_assistant_messages_enabled` line in `_run_agent_inner`. (d) Keep `with_origin=True` and the `refuse_fallback` call.",
+  "agent/conversation_compression.py and agent/compression_facade.py (lane 23) need to accept both `trigger` and `trigger_reason`; the hygiene call passes both.",
+  "gateway/run.py (lane 09) needs both keywords on the codex hygiene `_compress_context` call (conflict hunk near line 257): `trigger=\"gateway_hygiene\", trigger_reason=\"session_hygiene\"`.",
+  "gateway/run_busy.py (lane 11) needs to keep `_defer_past_exhaustion_reset` and `_take_wake_admitted_before_drain`, which run_turn.py calls. `_merge_leftover_steer` and `_requeue_at_depth_cap` have no caller now: the fork's steer queue and put-back replace them.",
+  "gateway/stream_consumer.py (lane 03) needs the fork's `strip_trailing_silence_marker` config gate kept; `_build_stream_consumer_config` still passes it.",
+  "tests/agent/test_compaction_attribution_lint.py needs `gateway/run_turn_hygiene.py` in CALLER_FILES (the call left run_turn.py, so the lint no longer sees it).",
+  "tests/agent/test_relay_lane_quota_store_lint.py needs the `failure_cooldown_seconds` row keyed to `gateway/run_turn_hygiene.py`.",
+  "tests/gateway/test_c3_followup_t_7da6cadf.py needs to read `run_turn_hygiene.py` for `_build_hyg_agent`.",
+  "tests/gateway/test_inbound_record.py needs to read `run_turn_persistence.py` as well for the third user-row site.",
+  "tests/hermes_cli/test_agent_host_shell_hook_coverage.py needs `gateway/run_background.py` and `gateway/run_turn_hygiene.py` in place of `gateway/run_turn.py`.",
+  "tests/gateway/test_goal_incomplete_backoff.py and tests/gateway/test_goal_status_delivery_dedupe.py need to patch `gateway.run_turn_persistence.diagnostic_wake_muted`. The old target still exists, so the patch would silently do nothing.",
+  "tests/gateway/test_local_viewer_events_turn.py needs its fallback-roster test to give the turn context a `source` and the runner a `_fallback_baseline_model` that returns another model. It pins upstream's evict-on-any-fallback rule, which ruling 9 replaces.",
+  "docs/sync/fork-features.json needs row 25's `call_site` moved to `gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_runtime_footer_line`."
+ ]
+}

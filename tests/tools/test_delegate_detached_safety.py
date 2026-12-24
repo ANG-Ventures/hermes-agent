@@ -25,9 +25,9 @@ from pathlib import Path
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import delegate_detached as dd
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 _REAL_SPAWN_CHILD = dd.spawn_child  # captured before the conftest guard patches it per test
 DEAD_BOOT = "2147483646:1.0"
@@ -35,7 +35,7 @@ DEAD_BOOT = "2147483646:1.0"
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     # _child_main runs in THIS process here and sets the process-wide FORCE_CROSS_PROCESS (#154,
@@ -210,7 +210,7 @@ def test_sigkill_escalation_reaches_a_tool_that_outlived_its_leader(_isolated, t
 # ── 2d058dbbdb27: a spawned child is never lost to a pid.json failure ──────
 def test_pid_file_failure_after_popen_still_returns_the_live_child(_isolated, tmp_path, monkeypatch):
     from types import SimpleNamespace
-    monkeypatch.setattr("tools.process_registry.restart_safe_gateway_child_argv",
+    monkeypatch.setattr("gateway.systemd_scope.restart_safe_gateway_child_argv",
                         lambda command, **kw: SimpleNamespace(mode="in_process", argv=command))
     real_popen = subprocess.Popen
 
@@ -416,8 +416,7 @@ def test_a_result_published_between_probe_checks_is_never_read_as_dead(tmp_path,
 def test_reconstructed_parent_runs_its_children_on_the_profiles_session_db(monkeypatch):
     import types
 
-    import hermes_state_registry
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     class _Agent:
         def __init__(self, **kwargs):
@@ -425,8 +424,8 @@ def test_reconstructed_parent_runs_its_children_on_the_profiles_session_db(monke
 
     sentinel, released, seen = object(), [], {}
     monkeypatch.setitem(sys.modules, "run_agent", types.SimpleNamespace(AIAgent=_Agent))
-    monkeypatch.setattr(hermes_state_registry, "acquire", lambda *a, **k: sentinel)
-    monkeypatch.setattr(hermes_state_registry, "release_or_close", released.append)
+    monkeypatch.setattr(dd, "_acquire_session_db", lambda: sentinel)
+    monkeypatch.setattr(dd, "_release_session_db", released.append)
     monkeypatch.setattr(dt, "build_recovered_delegation_runner",
                         lambda record, continuation, parent, source: lambda: seen.update(db=parent._session_db) or {})
 
@@ -445,7 +444,7 @@ def test_explicit_inherit_mode_persists_the_childs_inherited_context(monkeypatch
 
     from gateway import status as gateway_status
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     monkeypatch.setattr(gateway_status, "get_current_boot_id", lambda: "boot-a:1.0")
     fold = [{"role": "user", "content": "[inherited] deploy target is ace-media"}]
@@ -487,7 +486,7 @@ def test_an_age_capped_orphan_is_killed_by_the_next_boot_too(_isolated, tmp_path
 
 # ── 4c4528618a53: process checkpoints ──────────────────────────────────────
 def test_the_detached_worker_never_writes_the_gateways_process_checkpoint(tmp_path, monkeypatch):
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
 
     monkeypatch.setattr(pr, "CHECKPOINT_PATH", pr.CHECKPOINT_PATH)  # restored after the test
     gateway_checkpoint = pr._checkpoint_path()
@@ -517,7 +516,7 @@ def test_the_detached_child_arms_the_profiles_shell_hooks_before_building_the_pa
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"hooks_auto_accept": True, "hooks": {"pre_tool_call": [
         {"command": shlex.join([sys.executable, str(script)]), "matcher": "write_file", "fail_closed": True}]}}))
     monkeypatch.delenv("HERMES_ACCEPT_HOOKS", raising=False)
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
 
     monkeypatch.setattr(pr, "CHECKPOINT_PATH", pr.CHECKPOINT_PATH)  # _child_main repoints it
     monkeypatch.setattr(dd.signal, "signal", lambda *_a: None)  # no SIGTERM handler left on the test process
@@ -563,7 +562,7 @@ def _background_spec_for(monkeypatch, tmp_path, _prefill=None, _child_attrs=None
 
     from gateway import status as gateway_status
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     captured: dict = {}
     monkeypatch.setattr(gateway_status, "get_current_boot_id", lambda: "boot-a:1.0")
@@ -599,7 +598,7 @@ def test_call_level_images_and_skills_are_persisted_into_the_detached_task(monke
 
 # 689f06f8643e: a session-isolated sandbox stays in-process
 def test_a_session_isolated_sandbox_keeps_the_unit_in_process(monkeypatch, tmp_path):
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     monkeypatch.setattr(dt, "_get_detached_background", lambda: True)
     monkeypatch.setattr("tools.delegate_detached.spawn_mode", lambda: "in_process")
@@ -613,7 +612,7 @@ def test_a_session_isolated_sandbox_keeps_the_unit_in_process(monkeypatch, tmp_p
 
 # ca62d9c4cab7 / be9a89e1a7e1: no handoff that cannot cross the process boundary
 def test_the_detached_worker_refuses_a_process_handoff_it_cannot_deliver(tmp_path, monkeypatch):
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
 
     monkeypatch.setattr(pr, "CHECKPOINT_PATH", pr.CHECKPOINT_PATH)
     monkeypatch.setattr(pr, "HANDOFF_UNAVAILABLE", getattr(pr, "HANDOFF_UNAVAILABLE", None), raising=False)
@@ -625,9 +624,10 @@ def test_the_detached_worker_refuses_a_process_handoff_it_cannot_deliver(tmp_pat
 
     import weakref
 
-    from tools.delegate_tool import _register_subagent, _unregister_subagent
+    from agent.subagents.spawn import _register_subagent, _unregister_subagent
+    from tools.process_manage_tool import _handle_process
 
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", False)
+    monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: False)
     class _Agent:
         pass
 
@@ -640,7 +640,7 @@ def test_the_detached_worker_refuses_a_process_handoff_it_cannot_deliver(tmp_pat
                         "started_at": time.time(), "status": "running", "tool_count": 0, "agent": child})
     proc = pr.process_registry.spawn_local("sleep 30", task_id=sid, owner_task_id=sid)
     try:
-        out = json.loads(pr._handle_process({"action": "handoff", "session_id": proc.id, "data": "collect it"},
+        out = json.loads(_handle_process({"action": "handoff", "session_id": proc.id, "data": "collect it"},
                                             task_id=sid))
         assert out.get("status") != "handed_off", "a handoff the gateway can never receive was reported done"
         assert "detached" in out.get("error", "")
@@ -653,7 +653,7 @@ def test_the_detached_worker_refuses_a_process_handoff_it_cannot_deliver(tmp_pat
 # 65089d8d2a59: the worker runs PM's dependency boot (lease + activate) before its imports
 def test_spawned_worker_is_marked_to_boot_pm_dependencies(_isolated, tmp_path, monkeypatch):
     from types import SimpleNamespace
-    monkeypatch.setattr("tools.process_registry.restart_safe_gateway_child_argv",
+    monkeypatch.setattr("gateway.systemd_scope.restart_safe_gateway_child_argv",
                         lambda command, **kw: SimpleNamespace(mode="in_process", argv=command))
     seen: dict = {}
     real_popen = subprocess.Popen
@@ -740,7 +740,7 @@ def test_patch_locks_serialize_the_same_file_across_processes(tmp_path):
     hold = tmp_path / "held"
     code = (
         "import sys,time,pathlib\n"
-        "from tools import file_state\n"
+        "from tools.builtin.files import state as file_state\n"
         "with file_state.lock_path(sys.argv[1]):\n"
         "    pathlib.Path(sys.argv[2]).write_text('1')\n"
         "    time.sleep(3)\n")
@@ -751,7 +751,7 @@ def test_patch_locks_serialize_the_same_file_across_processes(tmp_path):
         while not hold.exists() and time.time() < deadline:
             time.sleep(0.05)
         assert hold.exists()
-        from tools import file_state
+        from tools.builtin.files import state as file_state
 
         started = time.monotonic()
         with file_state.lock_path(str(target)):
@@ -991,7 +991,7 @@ def test_an_exit_is_not_confirmed_while_a_tool_outlives_its_leader(_isolated, tm
 @pytest.mark.platforms("posix")  # detached workers are POSIX-only (Windows runs units in-process)
 def test_a_sibling_write_in_another_live_process_refuses_a_stale_edit(_isolated, tmp_path):
     _detached_knob_on(tmp_path)
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     target = tmp_path / "shared.txt"
     target.write_text("v1")
@@ -1001,7 +1001,7 @@ def test_a_sibling_write_in_another_live_process_refuses_a_stale_edit(_isolated,
     done = tmp_path / "written"
     code = (
         "import sys,time,pathlib\n"
-        "from tools import file_state\n"
+        "from tools.builtin.files import state as file_state\n"
         "p=sys.argv[1]; pathlib.Path(p).write_text('v2')\n"
         "file_state.note_write('sibling', p)\n"
         "pathlib.Path(sys.argv[2]).write_text('1')\n"
@@ -1029,7 +1029,7 @@ def test_lock_path_survives_a_filesystem_that_rejects_flock(_isolated, tmp_path,
 
     import fcntl
 
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     def _no_flock(*_a):
         raise OSError(errno.ENOLCK, "No locks available")
@@ -1100,7 +1100,7 @@ def test_forget_task_removes_its_writer_record_only_under_the_path_lock(tmp_path
     _detached_knob_on(tmp_path)
     import fcntl
 
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     target = str(tmp_path / "f.txt")
     (tmp_path / "f.txt").write_text("x")
@@ -1132,7 +1132,7 @@ def test_forget_task_removes_its_writer_record_only_under_the_path_lock(tmp_path
 def test_an_inherited_route_is_not_turned_into_a_pin_on_reconstruction(monkeypatch, tmp_path):
     import types
 
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     spec = _background_spec_for(monkeypatch, tmp_path, tasks=[{"goal": "summarize the doc"}])
     assert spec["execution"]["credential_ref"].get("inherited_route") is True
@@ -1163,7 +1163,7 @@ def test_an_inherited_route_is_not_turned_into_a_pin_on_reconstruction(monkeypat
 def test_an_inherited_route_recovery_does_not_re_resolve_the_model_alias(monkeypatch, tmp_path):
     import types
 
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     from hermes_cli import model_switch
 
     spec = _background_spec_for(monkeypatch, tmp_path, tasks=[{"goal": "summarize the doc"}])
@@ -1331,7 +1331,7 @@ def test_a_cancelled_attempts_surviving_tool_is_killed_by_a_fresh_boot(_isolated
 # before the detached work: no install-wide lock file, no published writer, no foreign-writer refusal.
 @pytest.mark.platforms("posix")  # a sibling process
 def test_with_detached_background_off_file_state_stays_process_local(_isolated, tmp_path):
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     # Both knobs that enable the cross-process layer are pinned off: background_runtime defaults to
     # "kanban" since option C P3 (#2470), so an absent config.yaml no longer means "off".
@@ -1346,7 +1346,7 @@ def test_with_detached_background_off_file_state_stays_process_local(_isolated, 
     done = tmp_path / "written"
     code = (
         "import sys,time,pathlib\n"
-        "from tools import file_state\n"
+        "from tools.builtin.files import state as file_state\n"
         "p=sys.argv[1]; pathlib.Path(p).write_text('v2')\n"
         "with file_state.lock_path(p):\n"
         "    file_state.note_write('sibling', p)\n"
@@ -1394,8 +1394,8 @@ def test_a_retained_recovery_factory_keeps_its_own_profiles_delegation_config(tm
 
     with patch("hermes_cli.profiles.profiles_to_serve", return_value=list(homes.items())), \
          patch("hermes_cli.config.load_config", side_effect=lambda: next(cfgs)), \
-         patch("tools.async_delegation.recover_async_delegations", side_effect=recover), \
-         patch("tools.async_delegation.enqueue_pending_outbox", return_value=0), \
+         patch("agent.subagents.background.recover_async_delegations", side_effect=recover), \
+         patch("agent.subagents.background.enqueue_pending_outbox", return_value=0), \
          patch("tools.delegate_detached.build_parent_and_runner", side_effect=build):
         runner._recover_async_delegations_once()
         factories[str(homes["a"])]({}, "continue")  # a retry timer for profile A, after the loop moved to B
@@ -1414,7 +1414,7 @@ def test_reconstruction_resolves_the_provider_for_the_persisted_model(monkeypatc
         return {"provider": provider}
 
     monkeypatch.setattr(run_agent, "AIAgent", lambda **kw: type("P", (), {"interrupt": lambda *a: None})())
-    monkeypatch.setattr("tools.delegate_tool.build_recovered_delegation_runner", lambda *a, **k: (lambda: {}))
+    monkeypatch.setattr("agent.subagents.spawn.build_recovered_delegation_runner", lambda *a, **k: (lambda: {}))
     record = {"execution": {"model": "claude-sonnet-4-6",
                             "credential_ref": {"source": "provider", "provider": "opencode-zen"}}, "route": {}}
     dd.build_parent_and_runner(record, None, {}, resolve_default=lambda: {},

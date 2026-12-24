@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts import run_tests_parallel as rtp
+
 _REPO = Path(__file__).resolve().parents[2]
 _PATH = _REPO / "scripts" / "ci" / "test_impact.py"
 _spec = importlib.util.spec_from_file_location("test_impact", _PATH)
@@ -228,6 +230,6 @@ def test_runner_generates_matrix_from_files_from(tmp_path: Path) -> None:
     )
     matrix = json.loads(proc.stdout)
     got = sorted(
-        f for s in matrix["slice"] for f in str(s["files"]).split(":") if f
+        f for s in matrix["slice"] for f in rtp._split_pathspec(s["files"])
     )
     assert got == sorted(listed)

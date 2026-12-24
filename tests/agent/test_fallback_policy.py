@@ -460,6 +460,23 @@ def test_sticky_survives_compaction_that_rotates_session_id(store):
     assert fss.lineage_root_for_agent(_Agent("lonely")) == "lonely"
 
 
+def test_lineage_root_is_read_from_the_agents_storage_interface(tmp_path):
+    """The live agent's ``_session_db`` is the hermes_state stand-in, which has no ``get_compression_lineage``: without
+    the storage interface the sticky key fell back to the session id and a rotating compaction lost the episode."""
+    from tests.fixtures.storage_seed import seed_session
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        seed_session(db._store, "seg-1", "cli", end_reason="compression")
+        seed_session(db._store, "seg-2", "cli", parent_session_id="seg-1")
+        agent = _Agent("seg-2", db)
+        agent.persistence = db._store
+        assert fss.lineage_root_for_agent(agent) == "seg-1"
+    finally:
+        db.close()
+
+
 def test_subagent_with_other_primary_does_not_share(store):
     fp.arm_sticky(store, StickyKey.build("r", *FABLE), cls="conn", now=T0,
                   failing=FABLE, fallback=OPUS, jitter=1.0)
@@ -749,6 +766,7 @@ import sqlite3 as _sqlite3
 import time as _time
 import types as _types
 
+import hermes_time
 import agent.auxiliary_client as _ac
 from agent import fallback_events as _fbe
 from agent import fallback_wiring as _fw
@@ -898,7 +916,7 @@ def test_wiring_conn_failover_arms_sticky_not_legacy_clock(wired):
     assert _fail(a, CONN(), reason=_FR.rate_limit) is True
     assert (a.provider, a.model) == OPUS
     assert calls["gate"] == 0
-    assert (a._rate_limited_until or 0) <= _time.monotonic()
+    assert (a._rate_limited_until or 0) <= hermes_time.deadline_clock()
     st = _state(a)
     assert st.active and st.cls == "conn" and st.fallback_model == OPUS[1]
     [row] = _rows(home, "failover")
@@ -984,7 +1002,7 @@ def test_wiring_content_policy_keeps_legacy_60s(wired):
     _fbe.stash_api_error(a, _Err("content_policy blocked", 400), 400, {"message": "content_policy"})
     assert _activate(a, reason=_FR.rate_limit) is True
     assert calls["gate"] == 1
-    assert a._rate_limited_until > _time.monotonic()
+    assert a._rate_limited_until > hermes_time.deadline_clock()
     assert _state(a) is None
 
 
@@ -1331,8 +1349,11 @@ _READ_ALLOW = {
     ("agent/chat_completion_helpers.py", "try_activate_fallback"),  # the writer (its own max())
     # upstream split the writer's body (2026-10-01 sync): the exhausted-chain cooldown arm and the
     # announce's same-error backoff + cooldown rider are try_activate_fallback's own max()/read.
-    ("agent/chat_completion_helpers.py", "_fallback_chain_exhausted"),
+    ("agent/fallback_cooldown.py", "_fallback_chain_exhausted"),
     ("agent/chat_completion_helpers.py", "_announce_fallback_switch"),
+    # Not a restore decision: whether the gateway rebuilds the cached agent (upstream #167360). It must not follow the
+    # sticky gate, or a sticky fallback to another model would never be evicted.
+    ("agent/fallback_cooldown.py", "primary_still_benched"),
     ("agent/fallback_wiring.py", "restore_allowed"),                # the one restore predicate
     ("agent/fallback_policy.py", "restore_allowed"),
     ("agent/fallback_sticky_store.py", "get"),                     # the store accessor

@@ -18,9 +18,9 @@ def _build_agent(model_cfg, custom_providers=None, model=None):
         # its lookup; without this one a rejected context_length probes the local base_url.
         patch("agent.context_compressor.get_model_context_length", return_value=128_000),
         # Same for Ollama's num_ctx probe (memoized per server, so which test pays it is order-dependent).
-        patch("agent.agent_init.query_ollama_num_ctx", return_value=None),
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("agent.agent_init_ollama.query_ollama_num_ctx", return_value=None),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         from run_agent import AIAgent

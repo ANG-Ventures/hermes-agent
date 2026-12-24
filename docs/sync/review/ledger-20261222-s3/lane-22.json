@@ -1,0 +1,131 @@
+{
+ "lane": "22",
+ "card": "t_7d0240b4",
+ "branch": "parity/s3/lane-22",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "agent/prompt_builder.py",
+  "agent/background_review.py",
+  "agent/memory_manager.py",
+  "tools/skill_manager_batch.py",
+  "tests/tools/test_skill_manager_tool.py",
+  "tools/skill_manager_tool.py",
+  "agent/memory_caller_scope.py",
+  "agent/memory_context.py",
+  "tests/agent/test_memory_provider.py",
+  "tools/skills_tool.py",
+  "agent/coding_context.py",
+  "agent/context_references.py",
+  "agent/curator.py",
+  "agent/memory_provider.py",
+  "agent/system_prompt.py",
+  "hermes_cli/subcommands/memory.py",
+  "plugins/memory/__init__.py",
+  "tests/agent/test_memory_skill_scaffolding.py",
+  "tests/agent/test_memory_sync_redaction.py",
+  "tests/agent/test_memory_user_id.py",
+  "tests/agent/test_prompt_builder.py",
+  "tests/tools/test_skill_improvements.py",
+  "tools/skill_usage.py",
+  "tools/skills_hub_github.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "agent/curator_shared.py",
+  "agent/skill_utils.py",
+  "tests/agent/test_background_review_cache_parity.py",
+  "tests/agent/test_background_review_plugin_skip.py",
+  "tests/agent/test_background_review_session_tag.py",
+  "tests/agent/test_memory_provider_instance_claim.py",
+  "tests/agent/test_skill_parse_cache.py",
+  "tests/tools/test_skill_manage_exec_refusal.py",
+  "tests/tools/test_skill_manage_library_fallback.py",
+  "tests/tools/test_skill_manager_create_shared.py",
+  "tests/tools/test_skill_manager_index.py",
+  "tests/tools/test_skill_manager_neardup.py",
+  "tests/tools/test_skill_manager_remove_file_carries_content.py",
+  "tests/tools/test_skills_tool_session_groups.py"
+ ],
+ "followups": [
+  {
+   "file": "session_rules/turns.py",
+   "lane": "33",
+   "function": "_INTERNAL_NOTE_RE",
+   "status": "OPEN",
+   "change": "replace `authoritative reference data[^\\]]*` with `(?:authoritative|untrusted) reference data[^\\]]*` in the pattern. Our recalled-memory note says `untrusted reference data`, so without this sanitize_context does not strip it. Not in parity/s3/lane-33-wip 3da3d6d7b797",
+   "test": "tests/agent/test_memory_manager_label.py"
+  },
+  {
+   "file": "plugins/memory/mem0/__init__.py",
+   "lane": "50",
+   "function": "import of DaemonThreadPoolExecutor",
+   "status": "OPEN",
+   "change": "import it from agent.daemon_pool, not tools.daemon_pool. Lane 50 had pushed no branch when I looked",
+   "test": "tests/agent/test_memory_user_id.py"
+  },
+  {
+   "file": "agent/redact.py",
+   "lane": "13",
+   "function": "redact_for_egress, register_credential_redaction_value",
+   "status": "KEEP",
+   "change": "keep the signature redact_for_egress(text, *, urls=False, keep_phone_numbers=False); agent/memory_manager.py passes both keywords. mem0 imports register_credential_redaction_value. Signature is there on parity/s3/lane-13-wip 3b11e6aed40f",
+   "test": "tests/agent/test_memory_sync_redaction.py"
+  },
+  {
+   "file": "gateway/session_context.py",
+   "lane": "34",
+   "function": "resolve_current_session_id",
+   "status": "KEEP",
+   "change": "keep the function. tools/skills_tool.py swallows the ImportError, so losing it stops session skill groups with no error. Present on parity/s3/lane-34-wip ec327fa3f83e",
+   "test": "tests/tools/test_skills_tool_session_groups.py"
+  },
+  {
+   "file": "hermes_cli/_subprocess_compat.py",
+   "lane": "11",
+   "function": "bounded_git_probe",
+   "status": "KEEP",
+   "change": "keep GIT_OPTIONAL_LOCKS=0 in the probe env. The name is present on parity/s3/lane-11-wip 0fb5b383c5eb",
+   "test": "tests/agent/test_coding_context.py"
+  },
+  {
+   "file": "hermes_cli/profiles.py",
+   "lane": "11",
+   "function": "profile export ignore filter",
+   "status": "KEEP",
+   "change": "still leave out the root file .skill_parse_cache.json. Present on parity/s3/lane-11-wip 0fb5b383c5eb",
+   "test": "tests/agent/test_skill_parse_disk_cache.py"
+  },
+  {
+   "file": "tools/context.py",
+   "lane": "45",
+   "function": "propagate_context_to_thread",
+   "status": "KEEP",
+   "change": "carry the thread-local log session id (hermes_logging._session_context.session_id) to the worker, as tools/thread_context.py did. Helpers present on parity/s3/lane-45-wip 2cccce838676",
+   "test": "tests/agent/test_background_review_session_tag.py"
+  },
+  {
+   "file": "tools/toolsets.py",
+   "lane": "45",
+   "function": "_HERMES_CORE_TOOLS",
+   "status": "KEEP",
+   "change": "mem0_remember stays in the core tools. Present on parity/s3/lane-45-wip 2cccce838676",
+   "test": "tests/agent/test_background_review_mem0_remember.py"
+  },
+  {
+   "file": "hermes_cli/config_defaults.py",
+   "lane": "03",
+   "function": "curator defaults",
+   "status": "KEEP",
+   "change": "stale_after_days 60 and archive_after_days 120. Present on parity/s3/lane-03-wip f4c7a03c341c",
+   "test": "tests/agent/test_curator_ladder_prism_round1.py"
+  },
+  {
+   "file": "approval/write_approval.py",
+   "lane": "13",
+   "function": "_create_preview, skill_pending_diff",
+   "status": "KEEP",
+   "change": "the staged create preview. Present on parity/s3/lane-13-wip 3b11e6aed40f",
+   "test": "tests/tools/test_skill_manager_neardup.py"
+  }
+ ]
+}

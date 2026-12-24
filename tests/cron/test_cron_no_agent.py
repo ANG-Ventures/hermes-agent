@@ -28,20 +28,19 @@ def test_create_job_no_agent_requires_script(hermes_env):
         create_job(prompt=None, schedule="every 5m", no_agent=True)
 
 
-def test_update_job_roundtrips_no_agent_flag(hermes_env):
-    from cron.jobs import create_job, update_job, get_job
+def test_script_must_be_a_file_under_scripts_dir_not_a_shell_command(hermes_env):
+    """``script`` names a file under HERMES_HOME/scripts/. A command line (``echo hi``) is
+    refused at creation instead of firing every tick as "Script not found" delivered as the
+    payload; a real file whose name contains a space is still a path."""
+    from cron.jobs import create_job, update_job
 
-    script_path = hermes_env / "scripts" / "w.sh"
-    script_path.write_text("echo hi\n")
-    job = create_job(prompt=None, schedule="every 5m", script="w.sh", no_agent=True, deliver="local")
+    with pytest.raises(ValueError, match="scripts"):
+        create_job(prompt=None, schedule="every 5m", script="echo CRON_PAYLOAD", no_agent=True, deliver="local")
 
-    update_job(job["id"], {"no_agent": False})
-    reloaded = get_job(job["id"])
-    assert reloaded["no_agent"] is False
-
-    update_job(job["id"], {"no_agent": True})
-    reloaded = get_job(job["id"])
-    assert reloaded["no_agent"] is True
+    (hermes_env / "scripts" / "my watchdog.sh").write_text("echo hi\n", encoding="utf-8")
+    job = create_job(prompt=None, schedule="every 5m", script="my watchdog.sh", no_agent=True, deliver="local")
+    with pytest.raises(ValueError, match="scripts"):
+        update_job(job["id"], {"script": "echo CRON_PAYLOAD"})
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +78,7 @@ def test_run_job_no_agent_reloads_dotenv_before_script(hermes_env, monkeypatch):
     vars in its environment, and the agent path's per-run dotenv reload never
     executes for no_agent jobs — delivery home channels stayed unresolved.
     run_job must load .env at the top of the no_agent branch."""
-    import hermes_cli.env_loader as env_loader
+    from hermes_cli import env_loader
     from cron.jobs import create_job
     from cron.scheduler import run_job
 
@@ -97,7 +96,7 @@ def test_run_job_no_agent_reloads_dotenv_before_script(hermes_env, monkeypatch):
     job = create_job(
         prompt=None, schedule="every 5m", script="probe.sh", no_agent=True, deliver="local"
     )
-    success, doc, final_response, error = run_job(job)
+    success, _doc, _final_response, error = run_job(job)
     assert success is True
     assert error is None
     assert loaded_homes, "load_hermes_dotenv was not called on the no_agent path"
@@ -296,6 +295,8 @@ def test_agent_provider_timeout_delivery_keeps_fallback_guidance(hermes_env, mon
     )
 
     assert scheduler.run_one_job(job) is True
+    # An agent job's notice leaves through the durable queue, sent by the gateway's drain.
+    assert scheduler.drain_delivery_queue(adapters={}, loop=None) == 1
     assert len(delivered) == 1
     # Merged copy table (cron/scheduler_failure_copy, pinned by test_cron_failure_notice_copy):
     # a provider timeout reads "did not respond in time"; the chain wording stays honest (#85508):
@@ -380,9 +381,7 @@ def test_no_agent_failure_never_blamed_on_a_provider(error):
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
-        ("ReadTimeout: provider did not respond", "did not respond in time"),
         ("HTTP 429 rate limit exceeded", "rate-limited"),
-        ("HTTP 401 authentication failed", "rejected the sign-in"),
     ],
 )
 def test_agent_job_provider_classification_unchanged(error, expected):

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 from tools.terminal_tool_background import _register_completion_watcher
 
 
@@ -60,7 +60,7 @@ def test_real_background_child_never_arms_parent_delivery(tmp_path, monkeypatch,
     import threading
     from contextlib import nullcontext
 
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     from agent.delegation_context import delegated_child_context
     from gateway.session_context import set_session_vars, clear_session_vars
     from tools.terminal_tool_background import spawn_background_process
@@ -115,7 +115,7 @@ def _launch_with_mode(tmp_path, monkeypatch, mode, *, notify, patterns=None):
     """Launch a real gateway-routed background process with the gateway's agent-notify loader
     pinned to *mode*. The raw-config resolver is pinned to the opposite answer, so a hint that
     consults it instead of the gateway loader (what delivery uses) fails these tests."""
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
 
     monkeypatch.setattr(pr, "resolve_agent_notify_mode",
                         lambda: "off" if mode == "empty-success" else "empty-success")
@@ -127,7 +127,7 @@ def _launch_with_mode(tmp_path, monkeypatch, mode, *, notify, patterns=None):
 def _launch(tmp_path, monkeypatch, runner, *, notify=True, patterns=None):
     import json
 
-    import tools.process_registry as pr
+    import terminal_backends.process_registry as pr
     from gateway.session_context import set_session_vars, clear_session_vars
     from tools.terminal_tool_background import spawn_background_process
 
@@ -177,7 +177,7 @@ def test_notify_false_keeps_the_silent_background_hint_unchanged(tmp_path, monke
     assert result["hint"] == _SILENT_BACKGROUND_HINT
     # The terminal description says not to use notify=true for bounded jobs; the hint must not ask for it.
     assert "notify" not in result["hint"]
-    assert "process(action='wait'" in result["hint"]
+    assert "process_manage(action='wait'" in result["hint"]
 
 
 def test_pattern_list_notify_gets_no_empty_success_hint(tmp_path, monkeypatch):
@@ -248,7 +248,7 @@ def _real_gateway_runner():
 def test_managed_off_over_raw_empty_success_gives_no_hint(tmp_path, monkeypatch):
     """The raw file says empty-success, but the managed overlay pins off: delivery reads the
     effective config (off, nothing wakes), so the launch must not promise empty-success."""
-    from tools.process_registry import resolve_agent_notify_mode
+    from terminal_backends.process_registry import resolve_agent_notify_mode
 
     _real_config(tmp_path, monkeypatch, "display:\n  background_process_agent_notify: empty-success\n",
                  managed_yaml="display:\n  background_process_agent_notify: 'off'\n")
@@ -262,7 +262,7 @@ def test_managed_off_over_raw_empty_success_gives_no_hint(tmp_path, monkeypatch)
 
 def test_env_reference_resolving_to_empty_success_gives_the_hint(tmp_path, monkeypatch):
     """``${WAKE_MODE}`` is expanded by the gateway's effective loader, not by the raw reader."""
-    from tools.process_registry import resolve_agent_notify_mode
+    from terminal_backends.process_registry import resolve_agent_notify_mode
     from tools.terminal_tool_background import _EMPTY_SUCCESS_NOTIFY_HINT
 
     monkeypatch.setenv("WAKE_MODE", "empty-success")

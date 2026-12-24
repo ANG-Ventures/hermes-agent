@@ -223,6 +223,7 @@ def _default_notify(board: Optional[str], body: str) -> None:
             [sys.executable, script, "--channel", "discord", "--target", _kbudget.RECOVERY_TARGET,
              "--send", body],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # detached-spawn: ok — one-shot notify.py send, must outlive the short kanban command
             start_new_session=True,
         )
     except Exception as exc:  # best-effort by contract

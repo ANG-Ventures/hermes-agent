@@ -134,6 +134,7 @@ def send_alert(model: str, provider: str) -> bool:
                 ALERTS_CHANNEL_ID,
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER="blackbox-pricing-sentinel"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

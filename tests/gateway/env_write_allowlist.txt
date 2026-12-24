@@ -11,17 +11,27 @@ gateway/fork_ext/restart_policy.py::_bridge_agent_config_to_env::set _env_var  #
 gateway/media_policy.py::_set_env_default::set env  # (a): media-policy bridge (apply_media_policy_env), called by process_bootstrap._bridge_config_to_env
 gateway/config_loader.py::bridge_core_env_settings::set 'GATEWAY_ALLOW_ALL_USERS'  # (a): load_gateway_config(); the runner bootstrap calls load_gateway_config(). Also dropped from children by the subprocess env scrub
 gateway/config_loader.py::bridge_core_env_settings::pop 'GATEWAY_ALLOW_ALL_USERS'  # (a): same bridge, the config-flipped-to-false clear
-gateway/config_loader.py::bridge_core_env_settings::set 'TELEGRAM_REQUIRE_MENTION'  # (a): load_gateway_config(), run by both start paths
-gateway/config_loader.py::bridge_core_env_settings::set 'SIGNAL_REQUIRE_MENTION'  # (a): load_gateway_config(), run by both start paths
 gateway/platforms/_shared.py::yaml_env_setter.set_env::set name  # (a): platform plugins' apply_yaml_config_fn hooks inside load_gateway_config(), run by both start paths
+gateway/platforms/_shared.py::yaml_env_setter.set_env::set marker  # (a): digest marker beside the bridged name; same hooks, both start paths
+gateway/platforms/_shared.py::_YamlEnvLoad.retract_leftovers::pop name  # (a): load_gateway_config() drops a name an earlier process bridged and config.yaml no longer sets; both start paths
+gateway/platforms/_shared.py::_YamlEnvLoad.retract_leftovers::pop marker  # (a): same retraction, the digest marker
+gateway/platforms/_shared.py::_YamlEnvLoad.restore::pop key  # (a): load_gateway_config() undoes its own bridge when the load fails; both start paths
+gateway/platforms/_shared.py::_YamlEnvLoad.restore::set key  # (a): same undo, puts the prior value back
 
 # (b) not child-visible start-path writes
 gateway/run.py::_ensure_windows_gateway_venv_imports::set 'VIRTUAL_ENV'  # (b): win32 only (the runner is macOS-only, spec §2); VIRTUAL_ENV is also scrubbed from children
-gateway/run.py::_ensure_windows_gateway_venv_imports::set 'PYTHONPATH'  # (b): win32 only (the runner is macOS-only, spec §2)
 gateway/run.py::main::setdefault 'AI_AGENT'  # (b): popped from every cron script child env (cron/scheduler_script.py, t_7fee0f83)
 gateway/run.py::main::setdefault 'HERMES_AGENT'  # (b): popped from every cron script child env (cron/scheduler_script.py, t_7fee0f83)
 gateway/session_context.py::set_current_session_id::set 'HERMES_SESSION_ID'  # (b): guarded by _HERMES_GATEWAY != 1, so never written in a gateway; per-turn, not start-path
-gateway/platforms/yuanbao.py::AutoSetHomeMiddleware._persist_home::set 'YUANBAO_HOME_CHANNEL'  # (b): written on an inbound Yuanbao message (live adapter); the runner has no adapters
-gateway/relay/__init__.py::self_provision_relay::set 'GATEWAY_RELAY_ID'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
-gateway/relay/__init__.py::self_provision_relay::set 'GATEWAY_RELAY_SECRET'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
-gateway/relay/__init__.py::self_provision_relay::set 'GATEWAY_RELAY_DELIVERY_KEY'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
+gateway/platforms/_shared.py::replace_bridged_env::set name  # (b): live setting change on a running adapter, not start-path
+gateway/platforms/_shared.py::replace_bridged_env::set marker  # (b): same, the digest marker
+gateway/relay/__init__.py::_provision_each_platform::set 'GATEWAY_RELAY_ID'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
+gateway/relay/__init__.py::_provision_each_platform::set 'GATEWAY_RELAY_SECRET'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
+gateway/relay/__init__.py::_provision_each_platform::set 'GATEWAY_RELAY_DELIVERY_KEY'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
+gateway/run_bootstrap.py::_start_gateway_own_process_env::pop key  # (b): drops an inherited HERMES_SERVE_HEADLESS (#158262); the runner never serves a dashboard
+gateway/run_api.py::GatewayDashboardMount.ensure::pop key  # (b): drops HERMES_SERVE_HEADLESS when the dashboard mounts; gateway only
+gateway/run_platform_reconcile.py::GatewayPlatformReconcileMixin._apply_dotenv_changes::set key  # (b): live .env edit on a running gateway, not start-path
+gateway/run_platform_reconcile.py::GatewayPlatformReconcileMixin._apply_dotenv_changes::pop key  # (b): live .env edit on a running gateway, not start-path
+gateway/run_platform_reconcile.py::GatewayPlatformReconcileMixin._apply_dotenv_changes._undo::pop key  # (b): undo of the same live edit
+gateway/run_platform_reconcile.py::GatewayPlatformReconcileMixin._apply_dotenv_changes._undo::set key  # (b): undo of the same live edit
+gateway/session_kanban.py::bind_worker_context::update env  # (b): only the private exec of a gateway-run kanban worker, never a gateway start

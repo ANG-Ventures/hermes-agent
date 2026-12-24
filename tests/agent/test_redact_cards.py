@@ -304,18 +304,11 @@ def test_submit_time_user_row_is_masked_when_switched_on(tmp_path):
 
     written = []
 
-    class _DB:
-        def append_message(self, target, role, content=None, **kw):
-            written.append(content)
-            return 1
+    from contextlib import nullcontext
 
-    from contextlib import contextmanager
-
-    @contextmanager
-    def _db(_session):
-        yield _DB()
-
-    with patch.object(session_workdir, "_session_db", _db), \
+    store = SimpleNamespace(messages=SimpleNamespace(append=lambda target, row: written.append(row.content) or 1))
+    with patch.object(session_workdir, "_session_db", lambda _session: nullcontext(None)), \
+            patch.object(session_workdir, "_persistence_for", lambda _db: nullcontext(store)), \
             patch.object(session_workdir, "_submit_row_target_key", lambda s: "k"):
         with _cfg(mask_card_numbers_user_messages=True):
             staged = session_workdir._write_submit_user_row({"session_key": "k"}, f"card {VISA}", None)
@@ -354,7 +347,7 @@ def test_executor_masks_a_result_before_it_spills():
         return kw["content"]
 
     with _cfg(), patch.object(agent, "_invoke_tool", return_value=f"card {VISA}"), \
-            patch("model_tools.handle_function_call", return_value=f"card {VISA}"), \
+            patch("tools.calls.handle_function_call", return_value=f"card {VISA}"), \
             patch("agent.tool_executor.maybe_persist_tool_result", side_effect=persist):
         agent._execute_tool_calls_sequential(SimpleNamespace(content="", tool_calls=[call]), [], "task-1")
     assert spilled == ["card XXXXXXXXXXXX0366"]
@@ -851,24 +844,15 @@ def test_multimodal_text_part_is_masked_before_it_spills():
 
 def test_submit_row_adoption_does_not_rewrite_the_card_back(tmp_path):
     """Path 5 (Prism e847bb92b9cf): the row written masked must not be rewritten unmasked at adoption."""
-    from contextlib import contextmanager
+    from contextlib import nullcontext
     from tui_gateway import session_workdir
     rewrites = []
-
-    class _DB:
-        def append_message(self, target, role, content=None, **kw):
-            return 7
-
-        def set_user_message_content(self, key, row_id, content):
-            rewrites.append(content)
-
-    @contextmanager
-    def _db(_session):
-        yield _DB()
-
+    store = SimpleNamespace(messages=SimpleNamespace(
+        append=lambda target, row: 7, set_user_message_content=lambda key, row_id, content: rewrites.append(content)))
     agent = SimpleNamespace(_pending_cli_user_message=None)
     raw = f"card {DISC}"
-    with patch.object(session_workdir, "_session_db", _db), \
+    with patch.object(session_workdir, "_session_db", lambda _session: nullcontext(None)), \
+            patch.object(session_workdir, "_persistence_for", lambda _db: nullcontext(store)), \
             patch.object(session_workdir, "_submit_row_target_key", lambda s: "k"), \
             _cfg(mask_card_numbers_user_messages=True):
         session = {"session_key": "k"}
@@ -899,8 +883,8 @@ def test_codex_mcp_tool_results_are_masked():
     fake_server = types.ModuleType("mcp.server")
     fake_server.MCPServer = _FakeMCP
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
-            patch("model_tools.handle_function_call", return_value=json.dumps({"analysis": f"card {DISC}"})), _cfg():
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
+            patch("tools.calls.handle_function_call", return_value=json.dumps({"analysis": f"card {DISC}"})), _cfg():
         srv._build_server()
         out = handlers["vision_analyze"](question="what card?")
     assert DISC not in out and "XXXXXXXXXXXX0993" in out
@@ -981,8 +965,8 @@ def test_codex_mcp_exception_response_is_masked():
     fake_server = types.ModuleType("mcp.server")
     fake_server.MCPServer = _FakeMCP
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
-            patch("model_tools.handle_function_call", side_effect=RuntimeError(f"vision echoed card {DISC}")), _cfg():
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
+            patch("tools.calls.handle_function_call", side_effect=RuntimeError(f"vision echoed card {DISC}")), _cfg():
         srv._build_server()
         out = handlers["vision_analyze"](question="what card?")
     assert DISC not in out and "XXXXXXXXXXXX0993" in out
@@ -1053,8 +1037,8 @@ def test_codex_mcp_native_vision_envelope_is_masked():
     fake_server.MCPServer = _FakeMCP
     envelope = _build_native_vision_tool_result("x.png", f"is {DISC} on it?", "data:image/png;base64,AA", 2)
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
-            patch("model_tools.handle_function_call", return_value=envelope), _cfg():
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
+            patch("tools.calls.handle_function_call", return_value=envelope), _cfg():
         srv._build_server()
         out = handlers["vision_analyze"](question="what card?")
     sent = json.dumps(out)
@@ -1182,8 +1166,8 @@ def test_codex_mcp_native_vision_meta_is_masked():
                                                 "data:image/png;base64,AA", 2)
     envelope["meta"]["annotations"] = [{"id": 1, "label": "Card %s" % DISC}]
     with patch.dict(sys.modules, {"mcp": types.ModuleType("mcp"), "mcp.server": fake_server}), \
-            patch("model_tools.get_tool_definitions", return_value=defs), \
-            patch("model_tools.handle_function_call", return_value=envelope), _cfg():
+            patch("tools.schemas.get_tool_definitions", return_value=defs), \
+            patch("tools.calls.handle_function_call", return_value=envelope), _cfg():
         srv._build_server()
         out = handlers["browser_vision"](question="what is on the page?")
     sent = json.dumps(out)
@@ -1357,12 +1341,12 @@ def test_final_reconciliation_edit_is_masked():
     """Prism 688fd1611a31: run_turn's in-place reconciliation edit goes out masked."""
     import asyncio
     from types import SimpleNamespace as NS
-    from gateway.run_turn import GatewayTurnMixin
+    from gateway.run_turn_final_reconcile import edit_streamed_message
     sent = []
     sc = NS(adapter=_final_adapter(sent), message_id="m1")
     response = {}
-    asyncio.run(GatewayTurnMixin._run_agent_edit_streamed_message(
-        None, sc, NS(chat_id="8"), response, f"Your card: {DISC} (verified)", _sk="k",
+    asyncio.run(edit_streamed_message(
+        sc, NS(chat_id="8"), response, f"Your card: {DISC} (verified)", sk="k",
         ok=("ok",), fail_result="%s %s", fail_exc="%s %s"))
     assert response.get("already_sent") and sent == ["Your card: XXXXXXXXXXXX0993 (verified)"]
 

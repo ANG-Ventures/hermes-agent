@@ -205,7 +205,7 @@ def _make_agent():
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI", return_value=MagicMock()),
     ):
@@ -238,6 +238,7 @@ def _run(agent, fake_api_call, clock, *, door_wait_s=90.0):
         patch.object(agent, "_cleanup_task_resources"),
         patch("run_agent.OpenAI", return_value=MagicMock()),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
         # create=True so the contract runs (RED) on a tree without the fix.
         patch("agent.fallback_wiring.relay_door_wait_s", return_value=door_wait_s, create=True),
         patch("agent.retry_utils.jittered_backoff", return_value=0.05),

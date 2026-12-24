@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-from typing import Sequence
+from typing import Mapping, Optional, Sequence
 
 # Studio home tree 2026-11-11 (30,578 files, 1,150 registrations, load1 36): two timed adds took 32.0 s and 106.1 s,
 # and 83 of 6,540 spawns in 7 days failed at the old 60 s. 300 s is ~3x the slowest measured add; a run past it is
@@ -52,11 +52,13 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def run_git_group(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess:
+def run_git_group(argv: Sequence[str], timeout: float,
+                  env: Optional[Mapping[str, str]] = None) -> subprocess.CompletedProcess:
     """``argv`` in its own session; on timeout every process of that group is killed, then
     :class:`WorktreeAddTimeout` is raised. Never raises on a non-zero exit."""
     proc = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace", start_new_session=True)
+                            # detached-spawn: ok — awaited git; timeout or interrupt kills the group (_kill_group)
+                            text=True, encoding="utf-8", errors="replace", start_new_session=True, env=env)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:

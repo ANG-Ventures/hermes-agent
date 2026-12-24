@@ -233,10 +233,11 @@ def test_breakpoints_stay_where_the_planner_put_them(lane_registry, provider, mo
 
 
 # Requests of routes that carry no preserved thinking (b/c/d families, direct anthropic.com): the
-# wire must not move. sha256 of the request JSON, recorded on main eba69f24f7 before this change.
+# wire must not move. sha256 of the request JSON; flag-off recorded on main eba69f24f7, direct on the
+# v0.21.6 parity merge (anthropic.com now replays every turn's signed thinking block).
 _GOLDEN = {
     "flag-off": "072b22a767e27b8541d431da3dcc511166432ca96718f2873b1d26fdf0bf9d9d",
-    "direct": "5d813608020e547b2ee79ae4769a0ff7fad055e743088e4aaac129967cc17d4d",
+    "direct": "7a389e8ccb0d950e05d72f1743bd65bf78302dba3b06690ecc1057be1151490d",
 }
 
 
@@ -319,8 +320,8 @@ def test_tail_walk_and_preflight_agree_when_only_requested_provider_names_the_la
     lane_registry["window"] = "latest"  # kill switch: both sides flip together
     assert _agent_stale_thinking_on_wire(agent) is False and cc._stale_thinking_on_wire() is False
 
-    with (patch("model_tools.get_tool_definitions", return_value=[]),
-          patch("model_tools.check_toolset_requirements", return_value={}),
+    with (patch("tools.schemas.get_tool_definitions", return_value=[]),
+          patch("tools.schemas.check_toolset_requirements", return_value={}),
           patch("agent.process_bootstrap.OpenAI")):
         real = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1",  # gitleaks:allow
                        quiet_mode=True, skip_context_files=True, skip_memory=True)

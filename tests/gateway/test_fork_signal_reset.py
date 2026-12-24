@@ -119,20 +119,23 @@ def test_without_registration_child_inherits_parent_wakeup_fd():
 
 
 def test_start_gateway_installs_reset_before_add_signal_handler():
-    """Wiring contract: start_gateway calls install_fork_signal_reset() before its first add_signal_handler."""
+    """Wiring contract: the gateway's signal setup calls install_fork_signal_reset() before its first
+    add_signal_handler, and start_gateway runs that setup (upstream v0.23 moved both to gateway/run_bootstrap.py)."""
     import ast
-    tree = ast.parse((REPO / "gateway" / "run.py").read_text(encoding="utf-8"))
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, ast.AsyncFunctionDef) and n.name == "start_gateway")
+    tree = ast.parse((REPO / "gateway" / "run_bootstrap.py").read_text(encoding="utf-8"))
+    setup = "_start_gateway_install_signal_handlers"
+    fns = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
-    def call_lines(name):
+    def call_lines(name, fn=fns[setup]):
         return sorted(c.lineno for c in ast.walk(fn) if isinstance(c, ast.Call) and (
             (isinstance(c.func, ast.Name) and c.func.id == name)
             or (isinstance(c.func, ast.Attribute) and c.func.attr == name)))
 
     installs, adds = call_lines("install_fork_signal_reset"), call_lines("add_signal_handler")
-    assert installs, "start_gateway no longer calls install_fork_signal_reset()"
-    assert adds, "start_gateway no longer calls add_signal_handler"
+    assert installs, "the signal setup no longer calls install_fork_signal_reset()"
+    assert adds, "the signal setup no longer calls add_signal_handler"
+    assert call_lines("_start_gateway_runtime", fns["start_gateway"])
+    assert call_lines(setup, fns["_start_gateway_runtime"]), "start_gateway no longer installs its signal handlers"
     assert installs[0] < adds[0], (installs, adds)
 
 

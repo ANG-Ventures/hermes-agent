@@ -27,9 +27,9 @@ KEPT = "Nothing in the command is known to contain a gateway lifecycle command"
 
 @pytest.fixture(autouse=True)
 def _supervised(monkeypatch):
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
 
 
 class _Env:

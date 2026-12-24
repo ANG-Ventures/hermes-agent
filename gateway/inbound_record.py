@@ -16,7 +16,8 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 
 from __future__ import annotations
 
-from typing import Any
+import os
+from typing import Any, NamedTuple
 
 KEY = "inbound_record"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -86,11 +87,17 @@ def seal_normalized(rec: Any, turn_text: Any) -> Any:
     return out
 
 
-def mark_merged(target: Any) -> None:
-    """``target`` absorbed another message (text or media batching): its record no longer names one message.
-    Rebinds a fresh ``metadata`` dict, so a shallow copy's source event keeps its own record."""
+def mark_merged(target: Any, *others: Any) -> None:
+    """``target`` absorbed ``others`` (text or media batching): its record no longer names one message, and its
+    ``_said`` is that of the batch. Rebinds a fresh ``metadata`` dict, so a shallow copy's source
+    event keeps its own record."""
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target.inbound_merged = True
+        parts = [getattr(e, "_said", None) for e in (target, *others)]
+        if any(p is not None for p in parts):   # typed messages of one sender stay his, each its own; else none
+            one = len({str(getattr(getattr(e, "source", None), "user_id", None)) for e in (target, *others)}) == 1
+            typed = one and all(p and not any(s[1] for s in p) for p in parts)
+            target._said = tuple(s for p in parts for s in p or ()) if typed else ()
     except Exception:
         pass
     meta = getattr(target, "metadata", None)
@@ -122,6 +129,79 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
     event.metadata = {**meta, KEY: rec}
 
 
+class Said(NamedTuple):
+    """What ONE message's sender said in it, for the session_model tool's consent (t_73b5f25b): the text he ``typed``
+    (never a reply quote, attachment text or notice), the cache file names of his own ``clips`` (never one he replied
+    to or forwarded; a name survives the move into a profile's cache) and what the gateway's STT step ``heard`` in
+    them. ``MessageEvent._said`` holds one per message, written once by the adapter (``said``); ``()`` = nothing in
+    the event is its sender's, None = the adapter does not say. Never in a transcript row, never logged."""
+    typed: str = ""
+    clips: tuple = ()
+    heard: tuple = ()
+
+
+def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
+    """``MessageEvent._said`` of one platform message; a forward holds none of its sender's words."""
+    return () if forwarded else (Said(typed or "", tuple(os.path.basename(str(p)) for p in own_media or ())),)
+
+
+def said_in_record(event: Any) -> tuple:
+    """``said`` of a message whose adapter kept an inbound record (Telegram): its raw text, and the event's media."""
+    rec = (getattr(event, "metadata", None) or {}).get(KEY) or {}
+    return said(rec.get("text"), event.media_urls, forwarded=rec.get("forwarded"))
+
+
+def heard(event: Any, clips: Any) -> None:
+    """The STT step transcribed *event*'s ``clips`` (as in ``attach_transcript``): keep what was said in the sender's
+    own. An event with no ``_said`` gets ``()``: nobody recorded whose clip it is, so its text is no consent."""
+    by_name = {os.path.basename(str(c.get("path"))): c.get("transcript") for c in clips or [] if c.get("transcript")}
+    event._said = tuple(Said(typed, tuple(own), tuple(by_name[n] for n in own if n in by_name))
+                        for typed, own, _heard in getattr(event, "_said", None) or ())
+
+
+def retyped(event: Any, text: str) -> Any:
+    """``_said`` after ``/queue`` or ``/queue edit`` replaced the item's text: *text*, not what was sent, is what he
+    typed; the clips that were his own still are. No consent (a merged batch, a forward) stays no consent."""
+    old = getattr(event, "_said", None)
+    if getattr(event, "inbound_merged", False) or (old is not None and not old):
+        return ()
+    return (Said(text, tuple(c for part in old or () for c in part[1])),)
+
+
+def sender_words(event: Any) -> Any:
+    """The one reader of ``_said``: the sender's own words in each message of *event*, in order; ``()`` when none
+    are his (a forward, a merged batch, an internal turn, a clip nobody vouched for). None = no record and no clip:
+    the reader keeps its own rule for typed text."""
+    if event is None or getattr(event, "internal", False):
+        return None if event is None else ()
+    return _words(getattr(event, "_said", None))
+
+
+def _words(recorded: Any) -> Any:
+    return recorded if recorded is None else tuple("\n".join([*spoken, typed]).strip() for typed, _c, spoken in recorded)
+
+
+class SteerMetadata(dict):
+    """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words)`` of each steer in the text that the
+    gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
+    gateway. An attribute, so it is never persisted."""
+
+    said: Any = None
+
+
+def leftover_said(meta: Any, source: Any) -> Any:
+    """``_said`` of the turn an unread steer becomes: one ``Said`` per steer of *source*'s user, so each stays its
+    own message."""
+    steers = getattr(meta, "said", None)
+    return steers if steers is None else tuple(
+        Said(words) for sender, words in steers if sender == str(getattr(source, "user_id", None)))
+
+
+def followup_words(event: Any, meta: Any, source: Any) -> Any:
+    """``sender_words`` of a follow-up turn: its event's, else those of the leftover steer that opens it eventless."""
+    return sender_words(event) if event is not None else _words(leftover_said(meta, source))
+
+
 def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
@@ -129,16 +209,19 @@ def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     several messages, or from text no entry accounts for (a steer that bypassed the gateway), carries the first
     record marked ``merged``, which approves nothing. No record on any entry: ``{}``."""
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
+    out = SteerMetadata()
+    out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
-        return {}
+        return out
     rec = dict(recs[0])
     if rec.get("platform") == "matrix":
         rec = dict(seal_normalized(rec, str(drained_text or "")))
     whole = len(entries) == 1 and str(entries[0][0]).strip() == str(drained_text or "").strip()
     if not whole:
         rec["merged"] = True
-    return {KEY: rec}
+    out[KEY] = rec
+    return out
 
 
 def display_metadata(event: Any) -> dict:

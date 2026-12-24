@@ -19,7 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from agent.context_compressor import ContextCompressor
-from agent.context_engine import ContextEngine
+from agent.context_engine.contract import ContextEngine
 
 
 @pytest.fixture(autouse=True)
@@ -166,7 +166,7 @@ class TestT1NeverRaises:
     propagate out of record_skew_from_real into the live turn."""
 
     def test_broken_logger_handler_does_not_propagate(self, compressor):
-        with patch("agent.context_engine.logger") as mock_logger:
+        with patch("agent.context_engine.contract.logger") as mock_logger:
             mock_logger.info.side_effect = RuntimeError("handler exploded")
             compressor.note_rough_sent(1000)
             # must NOT raise — the ratio is still recorded, the log failure is swallowed

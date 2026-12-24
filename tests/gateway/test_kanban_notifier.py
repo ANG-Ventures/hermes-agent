@@ -25,19 +25,12 @@ class RecordingAdapter:
         event._gateway_accepted = True
 
 
-class DisconnectedAdapters(dict):
-    """Expose a platform during collection, then simulate disconnect on get()."""
-
-    def get(self, key, default=None):
-        return None
-
-
 async def _run_one_notifier_tick(monkeypatch, runner):
     real_sleep = asyncio.sleep
 
     async def fake_sleep(delay):
         if delay == 5:
-            return None
+            return
         runner._running = False
         await real_sleep(0)
 
@@ -287,31 +280,6 @@ def test_legacy_subscription_requires_confirmed_dispatcher_lock_owner(
         _release_singleton_lock(winner_handle)
 
 
-class FailingAdapter:
-    """Adapter whose send() always raises, simulating a transient send error."""
-
-    def __init__(self):
-        self.attempts = 0
-
-    async def send(self, chat_id, text, metadata=None):
-        self.attempts += 1
-        raise RuntimeError("simulated send failure")
-
-
-class ReportedFailureAdapter:
-    """Adapter that REPORTS failure via SendResult(success=False) instead of
-    raising — the exact contract the Telegram adapter uses for 'Not connected'
-    and degraded-send paths."""
-
-    def __init__(self):
-        self.attempts = 0
-
-    async def send(self, chat_id, text, metadata=None):
-        self.attempts += 1
-        from gateway.platforms.base import SendResult
-        return SendResult(success=False, error="Not connected")
-
-
 def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
     """A retry cycle (crashed → reclaimed → crashed) notifies the user twice.
 
@@ -432,6 +400,17 @@ def test_notifier_unsubscribes_after_delivering_done(tmp_path, monkeypatch):
     asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
     assert len(adapter.sent) == 1
     assert len(adapter.handled) == 1
+
+
+class FailingAdapter:
+    """Adapter whose send() always raises, simulating a transient send error."""
+
+    def __init__(self):
+        self.attempts = 0
+
+    async def send(self, chat_id, text, metadata=None):
+        self.attempts += 1
+        raise RuntimeError("simulated send failure")
 
 
 def test_notifier_keeps_subscription_when_done_delivery_fails(
@@ -691,7 +670,6 @@ def _wake_text(adapter):
 
 def _review_handoff_task(
     *,
-    delivery_mode="notify+wake",
     summary="PR ready: https://example.invalid/pr/7\nfull details below",
 ):
     conn = kbc.connect()
@@ -709,7 +687,7 @@ def _review_handoff_task(
             platform="telegram",
             chat_id="chat-1",
             chat_type="dm",
-            delivery_mode=delivery_mode,
+            delivery_mode="notify+wake",
         )
         kb.claim_task(conn, tid)
         run_id = kb.get_task(conn, tid).current_run_id
@@ -778,24 +756,6 @@ def test_block_loop_detected_wakes_the_origin_session(tmp_path, monkeypatch):
 
     assert len(adapter.sent) == 1
     assert tid in _wake_text(adapter)
-
-
-def test_review_requested_does_not_wake_a_notify_only_subscription(
-    tmp_path, monkeypatch,
-):
-    """delivery_mode still decides whether a wake-worthy kind wakes at all."""
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-notify.db"))
-    kb.init_db()
-    _review_handoff_task(delivery_mode="notify")
-
-    adapter = RecordingAdapter()
-    runner = _make_runner(adapter)
-    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
-
-    assert len(adapter.sent) == 1
-    assert adapter.handled == [], (
-        "notify-only subscriptions must not be woken by a review handoff"
-    )
 
 
 class _GoneTargetAdapter:

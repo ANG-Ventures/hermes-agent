@@ -57,7 +57,7 @@ def test_run_conversation_continues_after_first_web_search_cap_denial():
     ]
     agent.client.chat.completions.create.side_effect = responses
     with (
-        patch("model_tools.handle_function_call", return_value=json.dumps({"ok": True})) as mock_hfc,
+        patch("tools.calls.handle_function_call", return_value=json.dumps({"ok": True})) as mock_hfc,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
@@ -101,7 +101,7 @@ def test_run_conversation_same_batch_repeat_does_not_halt():
     ]
     agent.client.chat.completions.create.side_effect = responses
     with (
-        patch("model_tools.handle_function_call", return_value=json.dumps({"ok": True})),
+        patch("tools.calls.handle_function_call", return_value=json.dumps({"ok": True})),
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),

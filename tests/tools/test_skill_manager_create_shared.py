@@ -64,7 +64,7 @@ def _fleet_home(tmp_path, groups=("devops", "general", "research")):
         (shared / g).mkdir(parents=True, exist_ok=True)
     _plant_tier_reader(home)
     with patch.object(smt, "HERMES_HOME", home), \
-         patch.object(smt, "SKILLS_DIR", local), \
+         patch("tools.skills_tool.SKILLS_DIR", local), \
          patch("agent.skill_utils.get_all_skills_dirs",
                return_value=[local] + [shared / g for g in groups]):
         yield home, local, shared
@@ -77,7 +77,7 @@ def _vanilla_home(tmp_path):
     local = home / "skills"
     local.mkdir(parents=True, exist_ok=True)
     with patch.object(smt, "HERMES_HOME", home), \
-         patch.object(smt, "SKILLS_DIR", local), \
+         patch("tools.skills_tool.SKILLS_DIR", local), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[local]):
         yield home, local
 
@@ -100,7 +100,7 @@ def _profile_home(tmp_path, profile="athena", root_name="root",
         (shared / g).mkdir(parents=True, exist_ok=True)
     _plant_tier_reader(root)
     with patch.object(smt, "HERMES_HOME", home), \
-         patch.object(smt, "SKILLS_DIR", local), \
+         patch("tools.skills_tool.SKILLS_DIR", local), \
          patch("agent.skill_utils.get_all_skills_dirs",
                return_value=[local] + [shared / g for g in groups]):
         yield root, home, local, shared

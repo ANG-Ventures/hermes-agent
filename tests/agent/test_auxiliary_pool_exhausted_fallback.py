@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import agent.auxiliary_client as aux
+import agent.auxiliary_error_policy as aux_errors
 import agent.auxiliary_wire  # noqa: F401  (openai import at collection, not inside the I/O guard)
 from agent.auxiliary_health import fallback_candidate_quarantine_ttl
 
@@ -30,14 +31,13 @@ def _no_backoff(monkeypatch):
 
 
 def test_pool_exhausted_classification():
-    assert aux._is_pool_exhausted_error(_Relay503(_CAPPED))
-    assert aux._is_pool_exhausted_error(Exception(_CAPPED))  # status lost on the exception
-    assert not aux._is_pool_exhausted_error(_Relay503("Error code: 503 - upstream overloaded"))
+    def label(error):
+        verdict = aux_errors.classify_attempt(error, "claude-alr")
+        return aux_errors.fallback_label(aux_errors.Failure(error, verdict))
 
-    class _Relay400(Exception):
-        status_code = 400
-
-    assert not aux._is_pool_exhausted_error(_Relay400(_CAPPED))
+    assert label(_Relay503(_CAPPED)) == "sub pool exhausted"
+    assert label(Exception(_CAPPED)) == "sub pool exhausted"  # status lost on the exception
+    assert label(_Relay503("Error code: 503 - upstream overloaded")) != "sub pool exhausted"
 
 
 def test_pool_exhausted_503_walks_main_fallback_chain():

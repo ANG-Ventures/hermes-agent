@@ -22,8 +22,9 @@ import pytest
 import run_agent  # noqa: F401  Bootstrap recovery before the per-test home-I/O guard.
 
 from gateway.session_context import set_session_vars
-from tools import async_delegation, async_delegation_store
-from tools.process_registry import process_registry
+from agent.subagents import background as async_delegation
+from tools import async_delegation_store
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +56,7 @@ def _parent():
 
 def _seams(monkeypatch):
     """Count child builds, runs and closes through delegate_tool's real seams."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     seen = {"built": [], "ran": [], "closed": []}
 
@@ -75,7 +76,7 @@ def _seams(monkeypatch):
 
     monkeypatch.setattr(dt, "_build_child_agent", build)
     monkeypatch.setattr(dt, "_run_single_child", run)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: {
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: {
         "model": "m", "provider": None, "base_url": None, "api_key": None,
         "api_mode": None, "command": None, "args": None})
     monkeypatch.setattr(dt, "_get_detached_background", lambda: False)
@@ -210,7 +211,7 @@ def test_finite_session_keeps_its_synchronous_contract(monkeypatch):
 
 def test_refusal_note_offers_the_foreground_only_when_the_caller_can_use_it():
     """t_cf8d3646 S3: only a call carrying a sign_grant can rerun in this turn with background=false."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     granted = json.loads(dt._background_not_started({"reason": "pool_capacity"}, ["g"], foreground_ok=True))
     ungranted = json.loads(dt._background_not_started({"reason": "pool_capacity"}, ["g"]))
@@ -222,7 +223,7 @@ def test_refusal_note_offers_the_foreground_only_when_the_caller_can_use_it():
 def test_background_completion_carries_output_schema_failure(monkeypatch):
     """t_cf8d3646 S1 (Prism fadbcaca6370): a background batch whose child failed output_schema validation tells the
     parent so in the completion message, as the foreground tool result does (schema_valid/errors/note)."""
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
 
     dt, seen = _seams(monkeypatch)
 
@@ -251,7 +252,7 @@ def test_background_completion_carries_output_schema_failure(monkeypatch):
 def test_schema_diagnostics_are_bounded():
     """Prism a3078664a189 / f51910001a50: a jsonschema message can quote the whole rejected value; the block keeps the
     failure marker and the first errors, each capped, and counts the rest."""
-    from tools.process_registry_notifications import _schema_lines
+    from agent.completion_notices.rendering import _schema_lines
 
     huge = "$: " + "x" * 200_000 + " is not of type 'object'"
     lines = _schema_lines({"schema_valid": False, "schema_retries": 1,
@@ -267,7 +268,7 @@ def test_schema_diagnostics_are_bounded():
 def test_single_event_completion_carries_output_schema_failure():
     """S1 gap (t_d2f74bed): a recovery-built single-goal event (is_batch False, no results list) renders the schema
     outcome too, not the raw answer as if it satisfied the schema."""
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
 
     text = _format_async_delegation({"delegation_id": "d-1", "goal": "investigate X", "status": "completed",
                                      "summary": "not json at all", "schema_valid": False,
@@ -287,10 +288,10 @@ def _schema_failed_result():
 def test_single_goal_completion_builders_carry_the_schema_outcome(monkeypatch):
     """Prism c13e41309c6f: both single-goal event builders (the in-memory push and the durable terminal payload) keep
     the child's schema fields, so the single-event formatter can say the answer is unvalidated."""
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
     from tools import async_delegation_store as store
-    from tools.process_registry import process_registry
-    from tools.process_registry_notifications import _format_async_delegation
+    from terminal_backends.process_registry import process_registry
+    from agent.completion_notices.rendering import _format_async_delegation
 
     record = {"delegation_id": "d-s1", "attempt": {"attempt_id": "a1"}, "created_at": 1.0,
               "source": {"kind": "single", "tasks": [{"goal": "investigate X"}]}, "route": {}, "execution": {}}
@@ -312,7 +313,7 @@ def test_single_goal_completion_builders_carry_the_schema_outcome(monkeypatch):
 
 def test_clipped_schema_error_keeps_the_reason():
     """Prism 4cad3b84ff97: jsonschema puts the reason after the quoted value; a clipped line keeps both ends."""
-    from tools.process_registry_notifications import _schema_lines
+    from agent.completion_notices.rendering import _schema_lines
 
     text = "\n".join(_schema_lines({"schema_valid": False, "schema_errors": ["$: " + "x" * 10_000 + " is not of type 'object'"]}))
     assert "is not of type 'object'" in text
@@ -322,7 +323,7 @@ def test_clipped_schema_error_keeps_the_reason():
 def test_dispatch_and_completion_say_where_each_task_runs(monkeypatch):
     """t_8c9f70c0: an unplaced task is visible at dispatch, inside the JSON; the completion names the real host."""
     from tools import delegate_pool_placement as dpp
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
 
     dt, _seen = _seams(monkeypatch)
     set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
@@ -351,7 +352,7 @@ def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypa
     """t_4b6e6c7a: in ``opt_in`` mode a pool outage runs the child here; both messages say so before all else."""
     from tools import async_delegation_store as store
     from tools import delegate_pool_placement as dpp
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
 
     dt, _seen = _seams(monkeypatch)
     set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",

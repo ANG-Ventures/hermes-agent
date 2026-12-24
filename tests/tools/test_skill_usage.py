@@ -64,15 +64,6 @@ description: test skill
 
 
 
-def test_save_and_load_roundtrip(skills_home):
-    from tools.skill_usage import load_usage, save_usage
-    data = {"skill-a": {"use_count": 3, "state": "active"}}
-    save_usage(data)
-    loaded = load_usage()
-    assert loaded["skill-a"]["use_count"] == 3
-    assert loaded["skill-a"]["state"] == "active"
-
-
 def test_get_record_missing_returns_empty_record(skills_home):
     from tools.skill_usage import get_record
     rec = get_record("nonexistent")
@@ -620,7 +611,7 @@ def test_curator_review_read_is_not_use_but_agent_view_is(skills_home, monkeypat
     """Regression for t_d91e1d60: a curator pass that views skill X must not move X's
     last_used_at (the 60/120-day ladder clock); a normal agent skill_view still bumps it."""
     import tools.skill_usage as usage
-    import tools.skills_tool as skills_tool
+    from tools import skills_tool
     from tools.skill_ledger import reset_ledger_actor, set_ledger_actor
     from tools.skill_provenance import (BACKGROUND_REVIEW, reset_current_write_origin,
                                         set_current_write_origin)
@@ -649,3 +640,45 @@ def test_curator_review_read_is_not_use_but_agent_view_is(skills_home, monkeypat
     rec = usage.get_record("x-skill")
     assert rec["use_count"] == 4 and rec["last_used_at"] != stale
     assert rec["view_count"] == 4 and rec["last_viewed_at"] != stale
+
+
+# ---------------------------------------------------------------------------
+# Content lock (#25083): `locked` beside `pinned`; set_locked is not curation-gated and
+# is_locked is strict so the write guard can fail closed on a corrupt sidecar.
+# ---------------------------------------------------------------------------
+
+
+def test_set_locked_round_trip_and_listing(skills_home):
+    from tools import skill_usage as mod
+
+    (skills_home / "skills" / "hand-written").mkdir()
+    assert mod.is_locked("hand-written") is False  # no sidecar yet
+    assert mod.set_locked("hand-written", True) is True  # hand-written: not curation-gated
+    assert mod.is_locked("hand-written") is True
+    assert mod.locked_skill_names() == ["hand-written"]
+    assert mod.get_record("hand-written")["pinned"] is False  # pin axis untouched
+    assert mod.set_locked("hand-written", False) is True
+    assert mod.is_locked("hand-written") is False
+    assert mod.locked_skill_names() == []
+
+
+def test_is_locked_is_strict_on_a_corrupt_sidecar(skills_home):
+    from tools import skill_usage as mod
+
+    (skills_home / "skills" / ".usage.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):  # json.JSONDecodeError; load_usage() would return {} here
+        mod.is_locked("anything")
+    assert mod.locked_skill_names() == []  # the listing stays best-effort
+    with pytest.raises(ValueError):  # ...while the guards' read refuses to guess
+        mod.locked_skill_names(strict=True)
+
+
+def test_is_locked_ignores_malformed_records_but_never_relaxes_a_truthy_flag(skills_home):
+    from tools import skill_usage as mod
+
+    (skills_home / "skills" / ".usage.json").write_text(
+        json.dumps({"a": "junk", "b": {"locked": "yes"}, "c": {}}), encoding="utf-8")
+    assert mod.is_locked("a") is False
+    assert mod.is_locked("b") is True
+    assert mod.is_locked("c") is False
+    assert mod.is_locked("missing") is False

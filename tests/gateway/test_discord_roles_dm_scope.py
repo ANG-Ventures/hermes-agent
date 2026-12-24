@@ -135,6 +135,18 @@ def test_guild_message_rejects_author_roles_from_different_guild(monkeypatch):
     )
 
 
+def test_revoked_role_is_not_admitted_from_the_member_cache():
+    """The Member an interaction or message carries has the roles held now; the cached Member of the
+    same guild can still hold a role revoked since. No Member passed (voice): the cache decides."""
+    guild, _cached = _guild_with_member(guild_id=222222, member_id=42, role_ids=[5555])
+    adapter = _make_adapter(allowed_roles=[5555], guilds=[guild])
+    for roles in ([_role(222222)], []):
+        author = SimpleNamespace(id=42, roles=roles, guild=guild)
+        assert adapter._is_allowed_user("42", author=author, guild=guild) is False
+    assert adapter._is_allowed_user("42", author=None, guild=guild) is True
+    assert adapter._is_allowed_user("42", author=SimpleNamespace(id=42), guild=guild) is True
+
+
 # ---------------------------------------------------------------------------
 # Backwards-compatibility — user-ID allowlist still works in both contexts
 # ---------------------------------------------------------------------------
