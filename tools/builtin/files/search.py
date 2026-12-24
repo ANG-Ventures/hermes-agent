@@ -830,9 +830,9 @@ class Searcher:
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
                        merge_stderr: bool = False, nul: bool = False) -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
-        ``fetch_limit`` result rows (``nul``: NUL-terminated names) — the
-        ``| head -n`` of the shell pipeline without the two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
-        the shell path, so both transports see identical arguments. Exit code and
+        ``fetch_limit`` result rows (``nul``: NUL-terminated names) — the ``| head -n`` of
+        the shell pipeline without the two bash spawns. ``shlex.split`` undoes the escaping
+        the builders apply for the shell path, so both transports see identical arguments. Exit code and
         stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
         output; 130 on interrupt; 141 past ``_STDOUT_RETAIN_BYTES``), so the parser is
         shared. Once the bound is reached rg is killed like ``head`` closing the pipe would.
@@ -1251,7 +1251,8 @@ class Searcher:
             return
         if left_out:
             note = ("Incomplete: more files match but are hidden or gitignored, so they are excluded by default: "
-                    f"{named_files(sorted(left_out), number=False)}. Search such a file by its own path to see its matches.")
+                    f"{named_files(sorted(left_out), number=False)}. "
+                    "Search such a file by its own path to see its matches.")
             result.warning = f"{result.warning} {note}" if result.warning else note
 
     def _is_broad_local_search_root(self, path: str, home: Optional[str] = None) -> bool:
