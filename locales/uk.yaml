@@ -1235,6 +1235,7 @@ platform:
       negate: "Ні"
       other: "✏️ Інше (ввести відповідь)"
       clarify_already_answered: "На цей запит вже відповіли~"
+      clarify_not_delivered: "Вашу відповідь не доставлено. Натисніть ще раз трохи згодом."
       answered_by: "Відповів {user}: {choice}"
       awaiting_typed: "Очікуємо текстову відповідь від {user}…"
     picker:

@@ -100,6 +100,7 @@ def _special(mgr, kind, target, call, args, kwargs):
                                                user_message=reply,
                                                verify_at=kwargs.get("verify_at") or 0.0,
                                                real_event=kwargs.get("real_event") is True,
+                                               turn_started_at=kwargs.get("turn_started_at") or 0.0,
                                                count_reply_misses=bool(kwargs.get("count_reply_misses", True)))
             if mgr.superseded:
                 decision = mgr.continue_after_edit(decision) or decision

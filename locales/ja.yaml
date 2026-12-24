@@ -1235,6 +1235,7 @@ platform:
       negate: "いいえ"
       other: "✏️ その他 (自由入力)"
       clarify_already_answered: "このプロンプトはすでに回答済みです~"
+      clarify_not_delivered: "回答は届きませんでした。少し待ってからもう一度タップしてください。"
       answered_by: "{user} の回答: {choice}"
       awaiting_typed: "{user} の入力を待っています…"
     picker:

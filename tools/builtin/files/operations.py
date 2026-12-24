@@ -1970,5 +1970,5 @@ class ShellFileOperations(FileOperations):
             pattern, path=path, target=target, file_glob=file_glob, limit=limit,
             offset=offset, output_mode=output_mode, context=context, order=order)
 
-    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None):
-        return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob)
+    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None, shown=()):
+        return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob, shown=shown)

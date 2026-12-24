@@ -5968,7 +5968,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _cache_replied_media(self, msg: Any, event: MessageEvent) -> None:
         """Cache media from the message this turn replies to, if any (see telegram_media_fetch)."""
-        await cache_replied_media(self, msg, event)
+        await cache_replied_media(self, msg, event, inbound_record.said_in_record)
 
     def _observed_media_source(self, msg: Message):
         """Return (telegram_file_source, filename, mime, default_kind) or Nones."""
@@ -6315,7 +6315,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                                    route_key=lambda ev: ev.source and self._event_session_key(ev),
                                    reroute=lambda ev: resolve_routing(self, ev, unbound_again=True))
         if pending[lane] is not event:
-            inbound_record.mark_merged(pending[lane])
+            inbound_record.mark_merged(pending[lane], event)
         return lane
 
     def _enqueue_photo_event(self, batch_key: str, event: MessageEvent) -> None:
@@ -6516,6 +6516,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             await self._cache_inbound_av(msg, event, video, "video file" if msg.video else "video note", "video", ".mp4", "video/mp4")
         elif msg.document and await self._cache_inbound_document(msg, event):
             return
+        if msg.voice or msg.audio:   # session_model consent: his caption and this clip, unless he forwarded them
+            event._said = inbound_record.said_in_record(event)
         absorb_claimed_text(self, msg, event)  # the comment sent just before this attachment joins its turn
         media_group_id = getattr(msg, "media_group_id", None)
         if media_group_id:

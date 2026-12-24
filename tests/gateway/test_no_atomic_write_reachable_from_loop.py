@@ -158,7 +158,6 @@ REACHABLE_BASELINE = frozenset({
     "gateway/run_compression_hold.py compression_active_for_decision -> os.fsync",
     "gateway/run_compression_hold.py hold_for_inflight_compression -> os.fsync",
     "gateway/run_compression_hold.py wait_until_clear -> os.fsync",
-    "gateway/run_turn.py _handle_message_with_agent_admitted -> os.fsync",
     "plugins/platforms/matrix/adapter.py _on_reaction -> os.fsync",
     # The room-grant secret, also created once per home: the four room-grant rows above, new callers.
     "gateway/platforms/api_server_room_grants.py _handle_room_member_run_close -> os.fsync",

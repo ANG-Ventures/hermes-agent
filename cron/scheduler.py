@@ -125,8 +125,9 @@ def _is_transient_cron_failure(error: str | None) -> bool:
     # inflight ceiling). Both are momentary and clear on the next tick.
     if "no eligible sub" in lower or "all_capped" in lower or "pool at capacity" in lower:
         return True
-    # Provider rate/usage limits and 429s.
-    if "429" in text or "rate limit" in lower or "usage limit" in lower or "quota" in lower:
+    # Provider rate/usage limits and 429s. A bare status only: the "429" inside a UUID in a script's
+    # findings suppressed the orphan-guard page (t_e7505f16). Same pattern as cron/incidents.py.
+    if re.search(r"\b429\b", text) or "rate limit" in lower or "usage limit" in lower or "quota" in lower:
         return True
     # Provider timeouts (read/connect/inactivity).
     if "readtimeout" in lower or "timed out" in lower or "timeout" in lower:
@@ -2703,7 +2704,10 @@ def _run_no_agent_job(
             f"{output}\n\n"
             f"Time: {now_iso}"
         )
-        return False, f"{header}**Status:** script failed\n\n{output}\n", alert, output
+        exited = _SCRIPT_EXIT_RE.match(output)
+        findings = exited and is_declared_findings_exit(job, output)
+        status = f"findings (exit {exited.group(1)})" if exited and findings else "script failed"
+        return False, f"{header}**Status:** {status}\n\n{output}\n", alert, output
 
     # wakeAgent=false is a silent signal, same as empty stdout.
     if not _parse_wake_gate(output):
@@ -4044,7 +4048,10 @@ def _process_one_job(
 
         mark_job_run(job["id"], success, error, delivery_error=delivery_error, **_defer_kw)
         if execution_id:
-            finish_execution(execution_id, success=success, error=error)
+            if not success and is_declared_findings_exit(job, error):
+                finish_execution(execution_id, success=False, error=error, findings=True)
+            else:
+                finish_execution(execution_id, success=success, error=error)
         return {
             "processed": True,
             "success": success,

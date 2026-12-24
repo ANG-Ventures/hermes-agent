@@ -815,9 +815,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             mem_notif = "on" if mem_notif else "off"
         agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
         agent.clarify_callback = self._clarify_callback_sync
-        from gateway.run_turn_runner_clarify_delivery import clarify_context_sink
+        from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, nobody_to_ask_reply
         agent.clarify_context_callback = None if want_interim_messages else clarify_context_sink(self)
         agent.ask_callback = self._ask_callback
+        agent.clarify_headless_callback = lambda: nobody_to_ask_reply(self)  # asked per call: viewers come and go
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
@@ -893,13 +894,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         """Answer the clarify tool's questions (clarify_tool's synchronous contract): one card per
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
-        from gateway.run_turn_runner_clarify_delivery import UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE
+        from gateway.run_turn_runner_clarify_delivery import (
+            UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE, headless_reply)
         from approval.clarify_gateway import CANCELLED, SKIPPED
-        if _finite_viewer_turn():
-            # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
-            # Answer headless at once, as main's _single_query_clarify_callback did in process.
-            from gateway.session_finite import finite_clarify_reply
-            return finite_clarify_reply()
+        if (headless := headless_reply(self, finite=_finite_viewer_turn())) is not None:
+            return headless
         from gateway.session_cli_turn import clarify_batch_turn
         if clarify_batch_turn(self):
             # Main's batch panel (classic CLI, Ink TUI) shows every question at once: one request.
@@ -929,12 +928,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
-    def _ask_callback(self, questions: List[dict]) -> bool:
+    def _ask_callback(self, questions: list[dict]) -> bool:
         """``clarify(wait=false)``: post the questions right under this turn's final message. Returns
-        at once; False when there is no chat to post to."""
+        at once; False when there is no chat to post to (an API client only gets the response it asked for)."""
         ctx = self._ctx
         adapter = self._status_adapter_now()
-        if not adapter or not ctx.session_key:
+        if not adapter or not ctx.session_key or ctx.source.platform == Platform.API_SERVER:
             return False
 
         async def _post() -> None:
@@ -1497,7 +1496,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 from gateway.response_filters import silence_allowed
                 # Where a bare marker would become the "needed a reply" warning, the agent ends a
                 # marker that follows a written reply on that reply, before transform/persistence.
-                agent._silence_marker_needs_reply = not silence_allowed(
+                agent._turn_sender_words, agent._silence_marker_needs_reply = ctx.sender_words, not silence_allowed(
                     ctx.persist_user_display_kind, ctx.reply_expected)
                 if (not agent._silence_marker_needs_reply and not ctx.mute_notification_reply
                         and ctx.source.platform == Platform.LOCAL and _accepts_keyword(agent.run_conversation, "hold_silence_reply")):

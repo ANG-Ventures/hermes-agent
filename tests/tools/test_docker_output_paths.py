@@ -46,13 +46,20 @@ def test_binary_resource(backend, tmp_path, monkeypatch, flow):
 
 
 def test_foreground_overflow(backend, tmp_path, monkeypatch):
+    copied = {}
+
+    def execute(cmd, stdin_data=None, **_kw):
+        if stdin_data is not None:
+            copied[cmd.rpartition('> ')[2]] = stdin_data
+        return {'returncode': 0, 'output': ''}
+
     monkeypatch.setattr('tools.results.get_max_bytes', lambda: 4096)
     collector = _new_output_collector(object(), True)
     output = 'start\n' + 'abcdefg\n' * 20000 + 'end\n'
     collector.append(output)
     result = _finalize_wait_result(collector, collector.render(), 0)
     obj = json.loads(finalize_foreground_result(
-        command='show', result=result, env=SimpleNamespace(),
+        command='show', result=result, env=SimpleNamespace(execute=execute, uses_host_filesystem=backend == 'local'),
         env_type=backend if backend in ('local', 'ssh') else 'docker', effective_task_id='session',
         task_id='session', session_id='session', session_key='k', workdir=None, command_cwd=None, approval_note=None))
     assert 'start' in obj['output'] and 'end' in obj['output'] and obj['output_total_chars'] == len(output)
@@ -62,7 +69,11 @@ def test_foreground_overflow(backend, tmp_path, monkeypatch):
         assert 'full_output_path' not in obj and path.name not in str(obj)
         assert 'unavailable in this sandbox' in obj['truncation_note'] and 'read_file' not in obj['truncation_note']
     else:
-        assert obj['full_output_path'] == str(path) and 'page it with read_file' in obj['truncation_note']
+        assert 'page it with read_file' in obj['truncation_note']
+        if backend == 'local':
+            assert obj['full_output_path'] == str(path) and not copied
+        else:  # cache/terminal-output is neither mounted nor synced: the sandbox gets its own copy (t_a4726ebe)
+            assert copied == {obj['full_output_path']: output}
 
 
 def test_manual_job_completion(backend, monkeypatch):

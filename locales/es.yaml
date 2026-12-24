@@ -1235,6 +1235,7 @@ platform:
       negate: "No"
       other: "✏️ Otra (escribir respuesta)"
       clarify_already_answered: "Este prompt ya fue respondido~"
+      clarify_not_delivered: "Tu respuesta no se entregó. Vuelve a pulsar en un momento."
       answered_by: "Respondido por {user}: {choice}"
       awaiting_typed: "Esperando la respuesta escrita de {user}…"
     picker:

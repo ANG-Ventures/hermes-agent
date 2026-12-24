@@ -31,6 +31,37 @@ SEND_ACK_WINDOW = 15
 # (cancelled, answered elsewhere, session reset) while it waited for its explanation.
 WITHDRAWN = "clarify_withdrawn"
 
+NOBODY_TO_ASK = (
+    "nobody can be asked on this platform: the question was not sent. Pick the best choice using your own "
+    "judgment, or make the most reasonable assumption you can, and continue.")
+
+
+def nobody_can_answer(runner) -> bool:
+    """True when this turn's platform has no way to answer a question: every webhook / msgraph_webhook
+    turn (a send there goes to the route's delivery target, which nobody replies from), and an
+    api_server turn with no client attached that could answer it."""
+    from approval.context import _NOTIFIER_BLIND_APPROVAL_PLATFORMS, is_api_turn_without_approver
+    platform = getattr(getattr(runner._ctx, "source", None), "platform", None)
+    name = getattr(platform, "value", platform)
+    return name in _NOTIFIER_BLIND_APPROVAL_PLATFORMS or (
+        name == "api_server" and is_api_turn_without_approver("session:respond"))
+
+
+def nobody_to_ask_reply(runner) -> Optional[dict]:
+    """clarify_tool's reply when nobody can answer right now, else ``None``. The tool asks on every call,
+    before it posts anything or tells observers that a person is being asked."""
+    return {"answers": {}, "outcome": "undelivered", "notice": NOBODY_TO_ASK} if nobody_can_answer(runner) else None
+
+
+def headless_reply(runner, *, finite: bool) -> Optional[dict]:
+    """clarify_tool's immediate reply when nobody can answer this turn's question, else ``None``."""
+    if finite:
+        # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
+        # Answer headless at once, as main's _single_query_clarify_callback did in process.
+        from gateway.session_finite import finite_clarify_reply
+        return finite_clarify_reply()
+    return nobody_to_ask_reply(runner)
+
 
 def text_fallback_coro(adapter, **send_kwargs):
     """The base numbered-text ``send_clarify`` as a fresh coroutine, or ``None`` when the adapter has
@@ -217,6 +248,9 @@ async def deliver_clarify(runner, entry, send):
     opens its record for viewers and a later owner. Module-level so a turn stand-in needs only
     ``_approval_owner``."""
     result = await send
+    if result.success and (text := getattr(runner, "_clarify_context_text", "")):
+        runner._clarify_context_text = ""
+        runner._publish_execution("message.interim", {"text": text, "already_streamed": False})
     if runner._approval_owner is not None and result.success:
         authority, session_id, generation = runner._approval_owner
         from gateway import local_viewer_events
@@ -251,8 +285,14 @@ def clarify_context_sink(runner) -> Optional[Callable[..., None]]:
 
     def send(text: str, *, already_streamed: bool = False) -> None:
         adapter = ctx._status_adapter
+        if getattr(getattr(ctx.source, "platform", None), "value", None) == "api_server":
+            # The API adapter's send() publishes nothing. ``deliver_clarify`` puts this on the session stream
+            # with the question, so a call that is rejected or reaches nobody shows no explanation either.
+            runner._clarify_context_text = "" if already_streamed else text
+            return
         if (already_streamed or adapter is None or not str(text or "").strip() or not ctx._run_still_current()
-                or not automatic_notices_allowed(ctx.source)):
+                or not automatic_notices_allowed(ctx.source)
+                or nobody_can_answer(runner)):  # no question follows, so no explanation of one either
             return
         from gateway.run import _interim_metadata
         fut = runner._schedule(

@@ -47,6 +47,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from hermes_cli.managed_scope import pinned_terminal_backend
+
 logger = logging.getLogger(__name__)
 
 PLACEMENT_POOL = "pool"
@@ -57,6 +59,8 @@ ENV_KEY_PREFIX = "delegate-pool:"
 NOTE_PREFIX = "[pool placement]"
 #: ``Outcome.host`` of a child that got no pool host in ``default`` mode: it never started.
 NOT_STARTED = "none"
+#: Refusal code: the administrator pins another terminal backend. Waiting for a host does not change it.
+MANAGED_BACKEND = "managed_backend"
 _RM_TIMEOUT_S = 8
 
 # Sized from the live allocator, 2026-12-22 (t_8c9f70c0): 715 real admits in 1 h p50 0.65 s, p95 2.2 s, max 4.5 s;
@@ -564,7 +568,7 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
                 _unplaced_host(), True, "cancelled")
         if got.code != "cancelled":  # else the deadline cut this ask short: the refusal before it is the reason
             last = got
-        if time.monotonic() + PAUSE_POLL_S >= deadline:
+        if last.code == MANAGED_BACKEND or time.monotonic() + PAUSE_POLL_S >= deadline:
             break
         logger.info("delegate pool placement: child %s waits for a pool host: %s", child_task_id, last.detail)
         next_report = _tell_wait(child_task_id, f"waiting: no pool host yet ({last.code})", on_wait, next_report)
@@ -572,7 +576,8 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
     _count(f"not_started:{last.code}")
     with _lane_lock:
         _tally.fell[last.code] += 1
-    line = (f"Not started: no pool host took this child within {budget:.0f} s: {last.detail}."
+    why = "" if last.code == MANAGED_BACKEND else f"no pool host took this child within {budget:.0f} s: "
+    line = (f"Not started: {why}{last.detail}."
             + (f" Hosts: {last.hosts}." if last.hosts else "")
             + " It never runs on this host instead; dispatch it again later, or, only if it needs this host, with "
               "placement \"studio\" and a studio_reason.")
@@ -645,6 +650,9 @@ def _usable_hosts():
     """The active pool hosts, or the :class:`Refusal` that says why there are none."""
     if mode() == MODE_OFF:
         return Refusal("knob_off", "delegation.pool_placement is off")
+    pinned = pinned_terminal_backend()
+    if pinned not in (None, "ssh"):  # a lease is always ssh (placement_env): its overlay would replace the pin
+        return Refusal(MANAGED_BACKEND, f"placement refused, the managed config pins terminal.backend to {pinned}")
     try:
         hosts = _pool_hosts()
     except Exception as exc:
@@ -725,11 +733,14 @@ def bound(lease: Optional[PoolLease]) -> Iterator[None]:
         yield
         return
     from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from hermes_scope import current_scope
     scope = _scope_with(lease.values)
     if scope is None:
         yield
         return
-    scope_token = set_terminal_scope(scope)
+    # The overlay is built on the bound profile's own policy, so that profile owns it.
+    owner = current_scope()
+    scope_token = set_terminal_scope(scope, profile_home=owner.home() if owner is not None else None)
     key_token = _env_key_var.set(lease.env_key)
     try:
         yield

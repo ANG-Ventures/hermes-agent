@@ -40,7 +40,7 @@ def request_editor_edit(proposal):
     from approval.gateway_wait import _await_gateway_decision
     route = get_current_session_key()
     notify = approval._gateway_notify_cb(route)
-    if notify is None:
+    if notify is None or approval.unasked_answer() is False:  # off and no one attached: refuse, never park a prompt
         return False
     # Each diff is a one-use consent, never a command-pattern or session grant.
     data = {'command': f'Edit {proposal.path}', 'description': 'Approve proposed file change',

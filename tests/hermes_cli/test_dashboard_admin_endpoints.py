@@ -428,46 +428,10 @@ class TestWebhookEndpoints:
 
         assert r.status_code == 200
         assert r.json() == {
-            "ok": True,
-            "platform": "webhook",
-            "enabled": True,
-            "needs_restart": False,
-            "restart_started": True,
-            "restart_action": "gateway-restart",
-            "restart_pid": 4242,
-        }
-        # The default home is named explicitly: a bare child would re-read the sticky active_profile.
-        assert restart_calls == [(["-p", "default", "gateway", "restart"], "gateway-restart")]
+            "ok": True, "platform": "webhook", "enabled": True, "needs_restart": True, "restart_started": False}
+        assert restart_calls == []  # fork: the button does not say restart, so nothing restarts
         assert load_config()["platforms"]["webhook"]["enabled"] is True
         assert self.client.get("/api/webhooks").json()["enabled"] is True
-
-
-    def test_enable_platform_reuses_inflight_gateway_restart(self, monkeypatch):
-        from hermes_cli.config import load_config
-
-        _web_server_gateway._ACTION_PROCS.pop("gateway-restart", None)
-
-        class FakeRunningProc:
-            pid = 5151
-
-            def poll(self):
-                return None
-
-        monkeypatch.setitem(_web_server_gateway._ACTION_PROCS, "gateway-restart", FakeRunningProc())
-
-        def fail_spawn_action(subcommand, name):
-            raise AssertionError("must not spawn a second concurrent restart")
-
-        monkeypatch.setattr(_web_server_gateway, "_spawn_hermes_action", fail_spawn_action)
-
-        r = self.client.post("/api/webhooks/enable")
-
-        assert r.status_code == 200
-        data = r.json()
-        assert data["needs_restart"] is False
-        assert data["restart_started"] is True
-        assert data["restart_pid"] == 5151
-        assert load_config()["platforms"]["webhook"]["enabled"] is True
 
 
 class TestOpsEndpoints:
@@ -1342,32 +1306,22 @@ def test_desktop_lifespan_terminates_managed_gateway_restart(monkeypatch):
     assert calls == ["terminate"]
 
 
-def test_desktop_lifespan_reaps_orphans_with_a_startup_grace(monkeypatch):
-    """The boot sweep must pass the startup grace, not reap a just-launching gateway (#122533).
-
-    Asserting only "the reaper ran" would not catch a revert to the bare
-    ``_reap_unsupervised_gateway_orphans()`` call, which is exactly the regression.
-    """
+def test_desktop_lifespan_never_reaps_a_gateway(monkeypatch):
+    """Fork (t_2f060952): starting a Desktop backend stops no gateway; ``gateway stop|restart`` reaps orphans."""
     import hermes_cli.web_server as ws
-    from hermes_cli.dashboard_procs import _REAP_MIN_AGE_SECONDS
-
-    seen = {}
-
-    def _fake_reap(extra_exclude=None, *, min_age_s=0.0):
-        seen["min_age_s"] = min_age_s
-        return False
 
     monkeypatch.setenv("HERMES_DESKTOP", "1")
     monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "desktop-spawn-token")
     monkeypatch.setattr(ws, "_warm_gateway_module", lambda: None)
     monkeypatch.setattr(ws, "_start_desktop_cron_ticker", lambda *_args: None)
-    monkeypatch.setattr("hermes_cli.gateway._reap_unsupervised_gateway_orphans", _fake_reap)
+    reaped = []
+    monkeypatch.setattr("hermes_cli.gateway._reap_unsupervised_gateway_orphans", lambda *a, **k: reaped.append(k))
 
     client, _header = _client()
     with client:
         pass
 
-    assert seen["min_age_s"] == _REAP_MIN_AGE_SECONDS
+    assert reaped == []
 
 
 class TestSkillHubUpdatesEndpoint:

@@ -1,0 +1,399 @@
+"""Schema of the typed card records (ontology D1, D2, D3; skeleton t_f9dcfae5).
+
+One block, one order: D1 (PRs, reviews, holds, rulings), D2 (waits, attributes, actors, landing), D3 (run
+workers, workspaces, owed wakes, board identity). ``kanban_db.SCHEMA_SQL`` ends with :data:`TABLES_SQL`;
+:func:`migrate` adds the columns to boards that already exist. Leaf module: it imports nothing of the store.
+
+Older processes keep opening these boards after a deploy, so everything here is additive, every added column is
+nullable, and two tables that older code reads or writes by position are NOT widened:
+
+* ``task_links``: ``kanban_continuation`` runs ``INSERT INTO task_links VALUES (?,?,'derived-from')``. A release is
+  a row in ``task_link_releases``.
+* ``obligations``: ``Obligation.from_row`` is ``cls(**row)`` over ``SELECT *``. The wait names the obligation
+  (``task_waits.obligation_id``), not the other way round.
+
+One vocabulary for the three designs (the design notes differ; this is what is built):
+
+* switch: ``records.<name>`` = ``off | shadow | on``. None exists yet: the slice that writes a record adds and reads
+  its own
+* a card's own PR: ``card_prs.role = 'implements'``; merged is ``end_reason = 'merged'`` at ``ended_at``
+* ``tasks.card_kind`` (``card | delegation_unit``) is D3's; ``work_kind`` is D2's attribute (``code``, ...)
+"""
+from __future__ import annotations
+
+import contextlib
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from typing import Optional
+
+
+D1_SQL = """
+-- Ontology D1. On the card's board.
+CREATE TABLE IF NOT EXISTS card_prs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    repo        TEXT NOT NULL,      -- 'owner/name', lower case
+    number      INTEGER NOT NULL,
+    role        TEXT NOT NULL,      -- implements | works_on
+    source      TEXT NOT NULL,      -- opened | handback | branch | verb | stamp | rebuilt | imported
+    base_ref    TEXT,               -- base branch the CARD declares; NULL = the repo's landing branch
+    run_id      INTEGER,
+    created_at  INTEGER NOT NULL,
+    ended_at    INTEGER,            -- NULL = the card still has this PR
+    end_reason  TEXT                -- merged | superseded | abandoned | reassigned | mistake
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_open ON card_prs(task_id, repo, number) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_impl ON card_prs(repo, number)
+    WHERE role = 'implements' AND ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_card_prs_pr ON card_prs(repo, number);
+
+CREATE TABLE IF NOT EXISTS review_cycles (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    implementer  TEXT,              -- who gets the card back; NULL = unknown, a send-back must name one
+    reviewer     TEXT,
+    opened_at    INTEGER NOT NULL,
+    open_event   INTEGER,           -- task_events.id
+    closed_at    INTEGER,
+    close_event  INTEGER,
+    outcome      TEXT               -- NULL while open | approved | changes_requested | withdrawn
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_cycles_open ON review_cycles(task_id) WHERE closed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS pr_verdicts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    cycle_id     INTEGER,
+    repo         TEXT,              -- NULL with number NULL = every PR of the card
+    number       INTEGER,
+    head_sha     TEXT,              -- 40 hex; NULL = no head named (holds, never permits)
+    base_sha     TEXT,
+    verdict      TEXT NOT NULL,     -- approve | changes_requested | no_verdict
+    kind         TEXT NOT NULL,     -- operator | derived | owner | auto_revert | verifier | review
+    by_actor     TEXT NOT NULL,
+    proof        TEXT NOT NULL,     -- operator | grant | worker_run | machine | unverified | rebuilt | imported
+    read_event   INTEGER,           -- newest task_events.id the writer had read
+    override_why TEXT,
+    record       TEXT NOT NULL,     -- the review_coverage JSON as posted
+    comment_id   INTEGER,
+    event_id     INTEGER,
+    grant_id     TEXT,
+    run_id       INTEGER,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pr_verdicts_pr ON pr_verdicts(repo, number, id);
+CREATE INDEX IF NOT EXISTS idx_pr_verdicts_task ON pr_verdicts(task_id, id);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id     TEXT NOT NULL,
+    kind        TEXT NOT NULL,      -- finding | finding_scope | round_cap | model_route | ruling | waiver
+    subject     TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    target      TEXT,               -- the sha for 'fixed', the card id for 'deferred'
+    reason      TEXT,
+    repo        TEXT,
+    number      INTEGER,
+    head_sha    TEXT,
+    by_actor    TEXT NOT NULL,
+    proof       TEXT NOT NULL,
+    source_msg  TEXT,               -- Discord message id the ruling cites
+    answers_wait_id INTEGER,        -- task_waits.id a ruling answers (D2)
+    comment_id  INTEGER,
+    grant_id    TEXT,
+    run_id      INTEGER,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id, kind, subject, id);
+CREATE INDEX IF NOT EXISTS idx_decisions_pr ON decisions(repo, number, kind, subject, id);
+
+CREATE TABLE IF NOT EXISTS close_conditions (
+    task_id     TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,      -- merge | manual | evidence
+    detail      TEXT,
+    state       TEXT NOT NULL,      -- open | met | waived
+    evidence    TEXT,
+    set_by      TEXT NOT NULL,
+    proof       TEXT NOT NULL,
+    set_at      INTEGER NOT NULL,
+    settled_by  TEXT,
+    settled_at  INTEGER,
+    comment_id  INTEGER
+);
+
+-- D1, rows about a PR alone: written and read on the default board only. A pr_holds row that names a card is that
+-- card's: it is on the card's board and goes where the card goes.
+CREATE TABLE IF NOT EXISTS pr_holds (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo         TEXT,              -- a PR hold sets repo and number
+    number       INTEGER,
+    task_id      TEXT,              -- a card hold sets task_id: every PR of that card
+    blocks       TEXT NOT NULL,     -- all | derived
+    cause        TEXT NOT NULL,     -- operator | operator_read | worker_draft | label
+    reason       TEXT NOT NULL,
+    set_by       TEXT NOT NULL,
+    set_proof    TEXT NOT NULL,
+    set_at       INTEGER NOT NULL,
+    reads        TEXT,              -- JSON list of read files whose LAND verdict lifts it
+    lifted_at    INTEGER,
+    lifted_by    TEXT,
+    lifted_head  TEXT,              -- a lift is for this head only; NULL = every head
+    lift_reason  TEXT,
+    CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
+CREATE INDEX IF NOT EXISTS idx_pr_holds_task ON pr_holds(task_id, id);
+
+CREATE TABLE IF NOT EXISTS pr_changes (
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL,
+    head_sha    TEXT NOT NULL,
+    base_ref    TEXT NOT NULL,
+    merge_base  TEXT NOT NULL,
+    change_id   TEXT NOT NULL,      -- '<repo>#<number>:<head first seen with this change>'
+    patch_id    TEXT,
+    proof       TEXT NOT NULL,      -- first | merge_only | retarget | same_change | generated | new
+    from_head   TEXT,
+    computed_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, number, head_sha)
+);
+
+CREATE TABLE IF NOT EXISTS pr_links (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo        TEXT NOT NULL,
+    number      INTEGER NOT NULL,
+    kind        TEXT NOT NULL,      -- lands_after | superseded_by
+    to_repo     TEXT NOT NULL,
+    to_number   INTEGER NOT NULL,
+    to_head     TEXT,
+    set_by      TEXT NOT NULL,
+    proof       TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    ended_at    INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_links_open
+    ON pr_links(repo, number, kind, to_repo, to_number) WHERE ended_at IS NULL;
+"""
+
+D2_SQL = """
+-- Ontology D2.
+CREATE TABLE IF NOT EXISTS task_waits (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT NOT NULL,
+    scope           TEXT NOT NULL,   -- park | review | spawn
+    kind            TEXT NOT NULL,   -- pr_merged | ruling | ... | unknown; the list is slice W1's
+    target          TEXT,
+    on_actor        TEXT,            -- actor id that must act; NULL = clears without a person
+    release_by      TEXT NOT NULL,   -- auto | operator | opener
+    due_at          INTEGER,         -- satisfied at this time at the latest
+    resume_status   TEXT,            -- ready | review | todo
+    reason          TEXT,            -- display only; no code may parse it
+    source          TEXT NOT NULL,   -- declared | event | trigger | backfill
+    opened_event_id INTEGER,
+    opened_run_id   INTEGER,
+    opened_by       TEXT,
+    opened_at       INTEGER NOT NULL,
+    obligation_id   TEXT,            -- obligations.id chasing this wait (D3)
+    state           TEXT NOT NULL DEFAULT 'open',  -- open | satisfied | released | withdrawn
+    closed_at       INTEGER,
+    closed_by       TEXT,
+    evidence        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_waits_open ON task_waits(task_id) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_waits_kind ON task_waits(kind, target) WHERE state = 'open';
+
+CREATE TABLE IF NOT EXISTS task_attrs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    name       TEXT NOT NULL,        -- requires | host | ...; the list is slice P1's
+    value      TEXT NOT NULL,
+    strength   TEXT NOT NULL DEFAULT 'hard',  -- hard | soft
+    source     TEXT NOT NULL,        -- flag | body | inherited | skill | reroute | operator | backfill
+    reason     TEXT,
+    set_by     TEXT,
+    set_at     INTEGER NOT NULL,
+    removed_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attrs_live ON task_attrs(task_id, name, value) WHERE removed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_attrs_name ON task_attrs(name, value) WHERE removed_at IS NULL;
+
+-- A released after-merge edge keeps its row and kind in task_links (module docstring: why not two columns there).
+CREATE TABLE IF NOT EXISTS task_link_releases (
+    parent_id    TEXT NOT NULL,
+    child_id     TEXT NOT NULL,
+    released_at  INTEGER NOT NULL,
+    released_why TEXT NOT NULL,
+    PRIMARY KEY (parent_id, child_id)
+);
+"""
+
+D3_SQL = """
+-- Ontology D3. The one-open-run index and the claim mirror triggers are slice D3-04, not here.
+CREATE TABLE IF NOT EXISTS run_workers (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          INTEGER NOT NULL,
+    task_id         TEXT NOT NULL,
+    process_host    TEXT NOT NULL,   -- machine that runs the worker process
+    exec_host       TEXT,            -- where its tools run; equals task_runs.host
+    pid             INTEGER NOT NULL,
+    fingerprint     TEXT NOT NULL,   -- 'unverified' when capture failed
+    start_token     REAL,
+    boot_id         TEXT,
+    pgid            INTEGER,
+    sid             INTEGER,
+    recorded_by     TEXT NOT NULL CHECK (recorded_by IN ('launcher','worker')),
+    claim_lost      INTEGER NOT NULL DEFAULT 0,
+    reservation_id  TEXT,
+    reservation_via TEXT,
+    state           TEXT NOT NULL CHECK (state IN ('live','ended')),
+    exit_code       INTEGER,
+    exit_reason     TEXT CHECK (exit_reason IN
+        ('clean','nonzero','signalled','reaped','quota','protocol_violation','lost')),
+    spawned_at      INTEGER NOT NULL,
+    ended_at        INTEGER,
+    UNIQUE (run_id, pid, fingerprint)
+);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id            TEXT PRIMARY KEY,  -- 'ws_' + 12 hex
+    owner_task_id TEXT NOT NULL,
+    host          TEXT NOT NULL,     -- 'studio' or a pool host id
+    path          TEXT NOT NULL,
+    kind          TEXT NOT NULL,     -- tasks.workspace_kind values
+    state         TEXT NOT NULL CHECK (state IN ('placeholder','live','held','carrying','moved','gone')),
+    holder_run_id INTEGER,
+    source_id     TEXT,              -- the workspace this one was carried from
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workspaces_place ON workspaces(host, path)
+    WHERE state NOT IN ('moved','gone');
+CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_task_id);
+
+CREATE TABLE IF NOT EXISTS owed_wakes (
+    id             TEXT PRIMARY KEY, -- 'ow_' + 12 hex
+    task_id        TEXT NOT NULL,
+    cause_event_id INTEGER NOT NULL, -- task_events.id
+    recipient      TEXT NOT NULL,    -- conversation_id
+    trigger        TEXT NOT NULL,
+    state          TEXT NOT NULL CHECK (state IN
+        ('owed','deferred','claimed','delivered','handled','dropped','dead')),
+    reason         TEXT,
+    not_before     INTEGER,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    holder         TEXT CHECK (holder IN ('notifier','owner_wake','boomerang')),
+    holder_boot_id TEXT,
+    claim_expires  INTEGER,
+    delegation_id  TEXT,
+    outcome        TEXT,
+    detail         TEXT,             -- JSON owned by the holder
+    gen            INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL,
+    UNIQUE (task_id, cause_event_id, recipient)
+);
+
+CREATE TABLE IF NOT EXISTS board_identity (
+    singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
+    board_id        TEXT NOT NULL,   -- 'brd_' + 16 hex
+    slug            TEXT NOT NULL,
+    source_board_id TEXT,            -- the board an import was exported from
+    created_at      INTEGER NOT NULL
+);
+"""
+
+TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
+
+# (table, column, ddl), in migration order D2 then D3 (D1 widens no table). ``tasks`` columns are also in
+# SCHEMA_SQL's CREATE TABLE, as are the others in theirs; the DDL must match.
+COLUMNS = (
+    ("tasks", "close_kind", "close_kind TEXT"),
+    ("tasks", "assignee_actor", "assignee_actor TEXT"),
+    ("tasks", "creator_actor", "creator_actor TEXT"),
+    ("task_comments", "actor_id", "actor_id TEXT"),
+    ("task_comments", "actor_kind", "actor_kind TEXT"),
+    ("task_comments", "actor_proof", "actor_proof TEXT"),
+    ("task_comments", "via_child", "via_child INTEGER"),
+    ("tasks", "home_kind", "home_kind TEXT"),
+    ("tasks", "home_conversation_id", "home_conversation_id TEXT"),
+    ("tasks", "home_actor_id", "home_actor_id TEXT"),
+    ("tasks", "creator_session_id", "creator_session_id TEXT"),
+    ("tasks", "creator_class", "creator_class TEXT"),
+    ("tasks", "card_kind", "card_kind TEXT"),
+    ("task_runs", "role", "role TEXT"),
+    ("kanban_notify_subs", "conversation_id", "conversation_id TEXT"),
+)
+
+# Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
+CARD_TABLES = ("card_prs", "review_cycles", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
+               "task_waits", "task_attrs", "run_workers", "owed_wakes")
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Add :data:`COLUMNS` to a board that predates them (caller's transaction). A partial board that lacks a
+    whole table is left alone, like the rest of the additive migration."""
+    from hermes_cli.sqlite_util import add_column_if_missing
+
+    for table, name, ddl in COLUMNS:
+        have = _columns(conn, table)
+        if have and name not in have:
+            add_column_if_missing(conn, table, name, ddl)
+
+
+def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:
+    """Write the board's id once. ``slug`` None = no board owns this file (a snapshot, a copy): no id."""
+    if slug:
+        conn.execute("INSERT OR IGNORE INTO board_identity (singleton, board_id, slug, created_at) "
+                     "VALUES (1, ?, ?, ?)", ("brd_" + secrets.token_hex(8), slug, int(time.time())))
+
+
+def delete_card_rows(conn: sqlite3.Connection, task_id: str) -> None:
+    for table in CARD_TABLES:
+        conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+    conn.execute("DELETE FROM task_link_releases WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
+    conn.execute("DELETE FROM workspaces WHERE owner_task_id = ?", (task_id,))
+
+
+def scrub_local(conn: sqlite3.Connection) -> None:
+    """Board export and import: drop what names this machine, its chats or its sessions. An exported board may
+    predate the tables."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links"):
+        if table in tables:   # the pr_* rows belong to a default board; an import never lands as one
+            conn.execute(f"DELETE FROM {table}")
+    if "pr_holds" in tables:   # a card's hold stays with its card
+        conn.execute("DELETE FROM pr_holds WHERE task_id IS NULL")
+    if "home_conversation_id" in _columns(conn, "tasks"):
+        conn.execute("UPDATE tasks SET home_kind = NULL, home_conversation_id = NULL, home_actor_id = NULL, "
+                     "creator_session_id = NULL")
+
+
+def archived_board_id(db_path: Path) -> Optional[str]:
+    """The id an archive's database carries; None when it predates the records. Read it before ``init_db``, which
+    gives a database without an id a new one."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with contextlib.closing(connect_tracked(db_path)) as conn:
+        if not _columns(conn, "board_identity"):
+            return None
+        row = conn.execute("SELECT board_id FROM board_identity").fetchone()
+    return row[0] if row else None
+
+
+def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional[str]) -> None:
+    """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board. The tables
+    exist: ``import_board`` runs ``init_db`` on the copy first."""
+    for table in ("pr_verdicts", "decisions", "close_conditions"):
+        conn.execute(f"UPDATE {table} SET proof = 'imported'")
+    conn.execute("UPDATE pr_holds SET set_proof = 'imported'")
+    conn.execute("UPDATE card_prs SET source = 'imported'")
+    conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
+    conn.execute("DELETE FROM board_identity")
+    ensure_identity(conn, slug)
+    conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))

@@ -536,8 +536,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "snapshot_threshold": 15000,  # max chars before snapshot truncate-and-store (min 1000)
         "record_sessions": False,  # auto-record browser sessions as WebM videos
         "inactivity_timeout": 120,
-        # Seconds a local Chromium launch may take to open its DevTools port; a launch always waits
-        # at least 120 s (a cold first start unpacks the profile).
+        # Seconds a local Chromium launch may take to open its DevTools port (at least 120: cold starts unpack the profile)
         "command_timeout": 30,
         # headed: visible Chromium window (local); skips per-turn cleanup, idle reaper still applies
         "headed": False,
@@ -555,6 +554,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "chromium_args": [],  # extra Chromium flags for local sessions, e.g. ["--lang=de"]
         # Cloud provider: LAN/localhost URLs open in a local Chromium (ignores allow_private_urls; False refuses)
         "auto_local_for_private_urls": True,
+        "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,

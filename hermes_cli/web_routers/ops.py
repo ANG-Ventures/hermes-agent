@@ -25,7 +25,6 @@ from hermes_cli.config import redact_key
 from hermes_cli.config_backend import ConfigBackendUnavailable, require_file_tooling
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_files import _path_is_under
-from hermes_cli.web_server_gateway import _restart_gateway_after
 from hermes_cli.web_server_memory import _normalize_memory_provider_name, _require_memory_provider_ready
 from hermes_cli.web_models import (
     BackupRequest, CredentialPoolAdd, HookCreate, HookDelete, ImportRequest, MemoryProviderSelect,
@@ -186,13 +185,14 @@ async def enable_webhooks(profile: Optional[str] = None):
 
     with http_failure("Failed to enable webhook platform from dashboard", 500, detail="Failed to enable webhook platform."):
         await asyncio.to_thread(_run)
-    restart_result = _restart_gateway_after(profile, what="enabling webhooks", label="Webhook enable")
     return {
         "ok": True,
         "platform": "webhook",
         "enabled": True,
-        "needs_restart": not restart_result["restart_started"],
-        **restart_result,
+        # Fork (t_2f060952): the button does not say it restarts the gateway, so it does not. Both pages
+        # then offer "Restart gateway".
+        "needs_restart": True,
+        "restart_started": False,
     }
 
 

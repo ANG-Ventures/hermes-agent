@@ -81,3 +81,30 @@ def test_findings_exit_resets_the_failure_streak(tmp_cron_dir):
     assert got["last_status"] == "error" and got["last_error"] == FOUND  # crons.ace still badges `findings`
     mark_job_run(job["id"], success=False, error=CRASH)
     assert get_job(job["id"])["failure_streak"] == 1
+
+
+@pytest.mark.parametrize("fire", ["run_one_job", "_process_one_job"])
+@pytest.mark.parametrize(("rc", "status", "doc_status"), [
+    (4, "completed", "**Status:** findings (exit 4)"),
+    (3, "failed", "**Status:** script failed"),
+])
+def test_the_run_records_name_a_findings_exit(tmp_cron_dir, monkeypatch, fire, rc, status, doc_status):
+    """t_6dd0fb05: the notice and the streak knew a findings exit, but the executions ledger and the
+    run's output doc still said "failed" (unifi-client-check, 2026-12-23 23:49)."""
+    from cron import executions
+
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_cron_dir / "cron" / "executions.db")
+    monkeypatch.setattr(scheduler, "_run_job_script_with_claim_heartbeat",
+                        lambda *a, **kw: (False, f"Script exited with code {rc}\nstderr:\n1 finding"))
+    monkeypatch.setattr(scheduler, "_deliver_result", lambda *a, **kw: None)
+    job = create_job(prompt="x", schedule="every 1h", deliver="local")
+    update_job(job["id"], {"no_agent": True, "script": "unifi-client-check.py", "findings_rc": 4})
+    execution_id = executions.create_execution(job["id"], source="direct")["id"]
+    getattr(scheduler, fire)(dict(get_job(job["id"]), execution_id=execution_id))
+
+    row = executions.get_execution(execution_id)
+    assert row["status"] == status
+    assert f"Script exited with code {rc}" in row["error"]
+    assert row["error"].startswith("findings: ") is (rc == 4)
+    doc, = (tmp_cron_dir / "cron" / "output" / job["id"]).glob("*.md")
+    assert doc_status in doc.read_text(encoding="utf-8")

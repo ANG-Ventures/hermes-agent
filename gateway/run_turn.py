@@ -68,7 +68,7 @@ def _leftover_steer_meta(result: Any, pending: Optional[str]) -> dict[str, Any]:
     if not isinstance(result, dict) or not pending or pending != result.get("pending_steer"):
         return {}
     meta = result.get(_LEFTOVER_STEER_META)
-    return dict(meta) if isinstance(meta, dict) else {}
+    return meta if isinstance(meta, dict) else {}
 
 
 def _leftover_steer_message_id(meta: Any) -> Optional[str]:
@@ -313,6 +313,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             event._heartbeat_execution_started = True
             _turn_channel_prompt, _turn_source = channel
             event._goal_execution_started = True
+            event._goal_event_started_at = time.time()
             inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start",
                                       entered_at=_msg_start_time)
             agent_result = await self._run_agent(
@@ -321,7 +322,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 run_generation=run_generation, event_message_id=self._reply_anchor_for_event(event),
                 inbound_message_id=str(event.message_id) if event.message_id else None,
                 channel_prompt=_turn_channel_prompt,
-                title_user_message=prepared.title_user_message,
+                title_user_message=prepared.title_user_message, sender_words=inbound_record.sender_words(event),
                 persist_user_message=prepared.persist_user_message,
                 persist_user_timestamp=prepared.persist_user_timestamp,
                 persist_user_display_kind=prepared.persist_user_display_kind,
@@ -1729,7 +1730,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _mark_turn(turn_ctx.session_key, turn_ctx.run_generation)
 
     def _queue_leftover_steer(self, text: str, source: SessionSource, session_key: str, *,
-                              display_metadata: dict[str, Any], internal: bool = False,
+                              display_metadata: Optional[dict[str, Any]], internal: bool = False,
                               channel_prompt: Optional[str] = None) -> None:
         """Append a leftover /steer to the session's /queue overflow (behind the pending follow-up);
         a leftover "/stop" or "/new" must never reach the agent."""
@@ -1748,6 +1749,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
                          wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
                          message_id=_leftover_steer_message_id(display_metadata), channel_prompt=channel_prompt,
+                         _said=inbound_record.leftover_said(display_metadata, source) or (),
                          allow_gateway_control=False)  # replayed later: never the answer to an open prompt
         )
         logger.info(
@@ -1787,9 +1789,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _leftover_steer_event(text: str, meta: Any, source: Any, channel_prompt: Optional[str]) -> MessageEvent:
         """A person's unread steer as the queued event it becomes: its inbound record, the turn's channel
         prompt (R6), and ``_leftover_steer`` (its text runs as-is)."""
-        meta = meta or {}
-        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta),
-                                message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt)
+        leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
+                                message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt,
+                                _said=inbound_record.leftover_said(meta, source) or ())
         leftover._leftover_steer = True
         return leftover
 
@@ -1848,8 +1850,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if not internal:
             channel_prompt, source = self._pinned_channel_inputs(session_key, channel_prompt, source, internal=True)
         self._queue_leftover_steer(result["pending_steer"], source, session_key, internal=internal,
-                                   display_metadata=result.get(_LEFTOVER_STEER_META) or {},
-                                   channel_prompt=channel_prompt)
+                                   display_metadata=result.get(_LEFTOVER_STEER_META), channel_prompt=channel_prompt)
 
     def _park_past_failed_settlement(self, result: dict, adapter: Any, source: SessionSource, session_key: str,
                                      pending_event: Any, channel_prompt: Optional[str], *, steer_queued: bool) -> bool:
@@ -2146,8 +2147,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _meta = _leftover_steer_meta(result, pending)
                 _prompt, _pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
                 pending_event = MessageEvent(text=pending, message_type=MessageType.TEXT, source=_pinned_source,
-                                             channel_prompt=_prompt,
-                                             metadata=_meta, message_id=_leftover_steer_message_id(_meta))
+                                             channel_prompt=_prompt, metadata=dict(_meta),
+                                             message_id=_leftover_steer_message_id(_meta), _said=inbound_record.leftover_said(_meta, source) or ())
             if adapter and pending_event and claimed:   # a reclaimed event is in held already
                 # The drain already promoted the overflow head into the slot; merging would REPLACE it
                 # (two internal TEXT wakes never merge), losing an accepted wake (t_f36d21e8). Put the
@@ -2293,6 +2294,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # A /stop or other invalidation put it back into held meanwhile: never run it twice.
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             inbox_log.log_disposition("became-next-turn", next_session_key, pending_event, path="followup")
+            _followup_started_at = time.time()
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
             with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
                 # A late /steer shares the admission. The first reply can keep streaming after
@@ -2306,8 +2308,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event_message_id=next_message_id, inbound_message_id=next_inbound_id,
                     channel_prompt=next_channel_prompt, message_type=next_message_type,
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
-                    persist_user_display_kind=next_display_kind,
-                    reply_expected=next_reply_expected, persist_user_display_metadata={
+                    sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source),
+                    persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
                         **display_metadata_for_event(pending_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
                         **wake_display_metadata(pending_event), **inbound_record.display_metadata(pending_event),
@@ -2346,6 +2348,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if isinstance(merged, dict) and (not getattr(pending_event, "_goal_self_continuation", False)
                                          or getattr(pending_event, "_absorbed_person_input", False)):
             merged = {**merged, "goal_chain_not_self": True}
+        # When the chain's newest real event began (a goal turn or check-in is none): a deeper one is newer and wins.
+        if isinstance(merged, dict) and (not self._is_goal_continuation_event(pending_event)
+                                         or getattr(pending_event, "_absorbed_person_input", False)):
+            merged = {"goal_event_started_at": _followup_started_at, **merged}
         # ...and whether a person's input was among the drained turns: a wake drained behind the
         # loop's own continuation is judged as a wake, not as the person the chain never had.
         if isinstance(merged, dict) and (pending_event is None or queue_mgmt.is_person_item(self, pending_event)):
@@ -2596,7 +2602,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         persist_user_display_metadata: Optional[dict] = None,
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
-        title_user_message: Optional[str] = None,
+        title_user_message: Optional[str] = None, sender_words: Optional[tuple] = None,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -2650,7 +2656,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             session_id=session_id, _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
             channel_prompt=channel_prompt,
-            title_user_message=title_user_message,
+            title_user_message=title_user_message, sender_words=sender_words,
             persist_user_message=persist_user_message,
             persist_user_timestamp=persist_user_timestamp,
             persist_user_display_kind=persist_user_display_kind,

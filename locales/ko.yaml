@@ -1235,6 +1235,7 @@ platform:
       negate: "아니요"
       other: "✏️ 기타 (직접 입력)"
       clarify_already_answered: "이 프롬프트는 이미 답변되었어요~"
+      clarify_not_delivered: "답변이 전달되지 않았어요. 잠시 후 다시 눌러 주세요."
       answered_by: "{user}의 답변: {choice}"
       awaiting_typed: "{user}의 직접 입력을 기다리고 있어요…"
     picker:

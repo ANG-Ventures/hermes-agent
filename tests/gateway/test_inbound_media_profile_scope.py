@@ -83,3 +83,19 @@ def test_cache_media_bytes_returns_host_path_and_translates_in_note(two_homes):
         cached = cache_media_bytes(b"%PDF-1.4 x", filename="report.pdf", mime_type="application/pdf")
         assert Path(cached.path).is_file() and Path(cached.path).parent == b / "cache" / "documents"
         assert cached.context_note().startswith("[document 'report.pdf' saved at: /root/.hermes/cache/documents/doc_")
+
+
+def test_a_dropped_attachment_does_not_shift_whose_clip_is_whose(two_homes):
+    """t_73b5f25b: the sender's clip is gone from the cache; the clip he replied to must not become his."""
+    from gateway import inbound_record
+    a, b = two_homes
+    own, other = _adapter_cached(a, "audio", "own.ogg"), _adapter_cached(a, "audio", "other.ogg")
+    Path(own).unlink()
+    event = MessageEvent(text="", message_type=MessageType.VOICE, source=None, media_urls=[own, other],
+                         media_types=["audio/ogg"] * 2)
+    event._said = inbound_record.said("", [own])
+    with _profile_runtime_scope(b):
+        rehome_inbound_media(event)
+    assert len(event.media_urls) == 1 and event.media_urls[0].endswith("other.ogg")
+    inbound_record.heard(event, [{"path": event.media_urls[0], "transcript": "switch to opus"}])
+    assert inbound_record.sender_words(event) == ("",)

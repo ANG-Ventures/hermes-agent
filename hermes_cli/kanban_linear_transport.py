@@ -235,6 +235,12 @@ def _project(field: str, text: Any, real_text: bool = False, *, large: bool = Fa
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
 
+def wire_text(field: str, text: Any) -> Any:
+    """What :func:`_project` returns for a text it lets through, with no judgement: only ever compared with the
+    receipt of what Linear already holds, never sent."""
+    return (eg.strip_origin_stamp(text) or "") if field == "body" else text
+
+
 def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False, large: bool = False,
                    attribution_on: bool = False, released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
@@ -1396,6 +1402,48 @@ class LinearTransport:
             if reason:
                 self.last_refusal = f"{rev.kind} {rev.key}: {reason}"
         return self.last_refusal
+
+    def refused_texts(self, kind: str, key: str, state: dict, pending: bool) -> list:
+        """t_21816ec3: every text of the card or comment ``key`` a send refuses, ``[(field, code, hash)]``: the field as
+        ``linear-release-secret --field`` names it, the code without that field, the sha256 of the local text. The
+        answer of ``kanban_linear_out._refusal`` (its memory of refused texts included) and of :meth:`_send_card`, but
+        of every field and with no write, so the checkpoint can ask inside its own transaction. ``pending``: the key
+        itself is unsent. A card's record carries its texts again, so they are judged also when only its priority
+        changed; for a card with nothing unsent only a remembered refusal still counts.
+        Raises :class:`TransportRefused` when the secret stores cannot be read: that says nothing about a text."""
+        released = self._released(kind, key)
+        if kind == "card":
+            local = lo._text_values({f: state.get(f) for f in lo.TEXT_FIELDS})
+            wire = dict(zip(lo.TEXT_FIELDS, self._wire(key, state.get("title"), state.get("body"))))
+            judged = tuple(local) if pending else ()
+        else:
+            local = wire = {"comment": state.get("body"), "author": state.get("author"),
+                            "created_at": state.get("created_at")}
+            judged = tuple(local) if self.attribution else ("comment",)
+        out = []
+        for field, text in local.items():
+            digest = lo.text_hash(text if text is None or isinstance(text, str) else str(text))
+            code = ""
+            try:
+                if field == "created_at":
+                    if field in judged:
+                        attribution_shape("a", text)
+                elif text and sr.known(self.conn, digest):
+                    code = f"egress:{SECRET_PATTERN}"
+                elif field in judged:
+                    if field == "author":
+                        attribution(text, 1, released)
+                    else:
+                        _project(field, wire[field], self.real_text, large=self.large, released=released)
+                elif text and lo.remembered_secret(self.conn, kind, key, field, digest):
+                    _no_secret(field, wire_text(field, wire[field]), released)
+            except TransportRefused as exc:
+                if f":{sr.UNREADABLE}:" in exc.code:
+                    raise
+                code = exc.code.rpartition(":")[0]
+            if code:
+                out.append((field if kind == "card" else f"{field}:{key}", code, digest))
+        return out
 
     def _released(self, kind: str, key: str) -> Callable[[str, str], bool]:
         """t_a8b33652: ``(field, value) -> bool`` for the key's texts, asked only about a value the redactor would

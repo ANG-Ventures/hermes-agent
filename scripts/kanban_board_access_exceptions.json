@@ -58,6 +58,10 @@
   "hermes_cli/kanban_db_workspace.py": {
    "reason": "the SQLite store, split out of kanban_db.py",
    "approved": "legacy-baseline"
+  },
+  "hermes_cli/kanban_records_schema.py": {
+   "reason": "the SQLite store: schema of the typed card records",
+   "approved": "t_f9dcfae5"
   }
  },
  "sites": {

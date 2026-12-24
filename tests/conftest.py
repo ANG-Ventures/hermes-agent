@@ -351,6 +351,10 @@ os.environ["HERMES_TEST_ISOLATION"] = os.environ.get("HERMES_HOME", "") or "1"
 # ran a real `uv pip install boto3` into the shared venv while other files raced
 # on whether botocore was importable yet.
 os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+# Same for EC2 metadata lookups: the per-test fixture's value is gone between tests, and a daemon thread that
+# outlives its test (the serve lifespan's free-tier-bootstrap) read it there, then dialed 169.254.169.254
+# during a later test, which the lane-door guard failed (t_db82c327).
+os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
 # ...and it reaches children whose env is rebuilt without it (see the module docstring).
 from tests._fixtures.child_lazy_install_fence import install as _install_child_lazy_install_fence
 

@@ -718,11 +718,19 @@ Canonical controls do not accept identityless or bulk responses. Stale generatio
 foreign prompt IDs, and settled runs return HTTP 409. Existing run authentication
 and hosted-room approval restrictions still apply.
 
+A text turn sent to the profile's canonical Bot Chat, through `/v1/runs` or
+`/api/sessions/{id}/chat[/stream]`, is handed to that chat: under the canonical
+gateway owner it always runs in the chat's own local session, and without one it
+runs in the Desktop app that holds the chat live, if any. Prompts of a handed-over
+turn belong to that chat, not to the run's `/approval` or `/clarify` endpoint.
+
 ### POST /v1/runs/\{run_id\}/clarify
 
 Answer a canonical clarification with `request_id`, `execution_generation`, and
 `answer` (a string). This authenticated endpoint and WebSocket `clarify.respond`
 resolve the same waiting tool; answering does not submit another inference turn.
+Only turns with an open approval channel can ask: `/v1/runs`, streaming Chat Completions, and `/api/sessions/{id}/chat/stream`. Non-streaming Chat Completions, `/v1/responses` (streaming or not), and `/api/sessions/{id}/chat` have none of their own, so unless an attached viewer can answer approvals, a flagged command there is decided at once by [`approvals.unattended_mode`](../security.md): the default `deny` refuses it and the tool result says so.
+
 MCP trust-gate consent — a write-capable tool on a server configured `trust: untrusted` — surfaces the same way: the run emits an `approval.request` event and parks in `waiting_for_approval` until this endpoint resolves it (`once` runs the tool, `deny` blocks it).
 
 ## Jobs API (background scheduled work)

@@ -7,7 +7,7 @@ import logging
 import re
 from typing import Any, Optional
 from session_rules.turns import (
-    MODEL_ONLY_DISPLAY_METADATA_KEY,
+    INFLIGHT_TASK_RESTATEMENT, MODEL_ONLY_DISPLAY_METADATA_KEY, STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._schema_ddl import _sql_json_extract
 from persistence.sqlite.conversation._store.rules import (
@@ -84,6 +84,12 @@ _ACTIVE_IDS_SQL = "SELECT id FROM messages WHERE session_id = ? AND active = 1 O
 # ``messages_display_identity_update`` trigger watches, plus the metadata.
 _RECONCILE_KEY_COLUMNS = ("id, role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
                           "display_metadata")
+
+
+# What a display re-fold reads of a row, and which rows it reads: the visible ones and the removed steers.
+_DISPLAY_FOLD_COLUMNS = ("id, display_order, display_identity, message_uid, _compressed_summary, active, compacted, "
+                         f"instr(COALESCE(display_metadata, ''), '{INFLIGHT_TASK_RESTATEMENT}') AS _restates")
+_DISPLAY_FOLD_ROWS = f"(active = 1 OR compacted = 1 OR display_kind = '{STEER_DISPLAY_KIND}')"
 
 
 _LIVE_IDENTITY_SQL = ("SELECT id, role, content, tool_call_id, tool_calls, message_uid FROM messages "

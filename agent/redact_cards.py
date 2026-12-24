@@ -105,6 +105,8 @@ def _card_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
     as a start, so two numbers that share a group are both found. ``strict`` (the mask) also requires a
     network prefix and no letter/digit touching the number; non-strict is the hook gate's OCR check."""
     for run in _RUN.finditer(text):
+        if run.end() - run.start() < 15:
+            continue  # shorter than any GROUPINGS shape: skipping it here is most of the scan's cost on long text
         groups = [g for g in _GROUP.finditer(run.group(0)) if g.group(0)[0] != "\\"]
         for i in range(len(groups)):
             for shape in GROUPINGS:

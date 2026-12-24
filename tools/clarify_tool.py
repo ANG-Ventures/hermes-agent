@@ -3,7 +3,7 @@ Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
 
 from approval.human_input_hooks import ClarifyQuestion, human_input_request
 
@@ -121,7 +121,7 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     return json.dumps(result, ensure_ascii=False)
 
 
-def _build_asks(questions: List[dict], normalized: List[dict]) -> tuple:
+def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
     """Validate the wait=false form -> ``(asks, error)``. ``irreversible`` has no default: a mis-tap
     is easy, so the agent has to say for every question whether one would matter."""
     asks = []
@@ -142,11 +142,12 @@ def _build_asks(questions: List[dict], normalized: List[dict]) -> tuple:
 
 
 def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = True,
-                 ask_callback: Optional[Callable] = None) -> str:
+                 ask_callback: Optional[Callable] = None, headless_callback: Optional[Callable] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
     is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
     ``wait=False`` goes to ``ask_callback(asks) -> bool`` where the surface has one (messaging
-    gateway) and returns before anyone answers; elsewhere it asks and waits as usual."""
+    gateway) and returns before anyone answers; elsewhere it asks and waits as usual.
+    ``headless_callback() -> reply | None`` answers either form at once while nobody can be asked."""
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
@@ -176,6 +177,9 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
         asks, error = _build_asks(questions, shown)
         if error:
             return tool_error(error)
+    if headless_callback is not None and (reply := headless_callback()) is not None:
+        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
+    if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
         return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
