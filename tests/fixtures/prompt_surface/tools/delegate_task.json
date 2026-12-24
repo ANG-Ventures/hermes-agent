@@ -131,7 +131,7 @@
               "type": "string"
             },
             "sign_grant": {
-              "description": "Optional scoped board-signing grant (needs kanban.sign_grants: on, inherit_context, and an operator session): {cards: [t_...], verbs: [verdict, approve, request_changes, release], expires_in_min: <=120 (default 45), by: 'reviewer'}. The child may sign comments as `by` on those cards only. In the background (the default where a later result can reach you) it ends with the batch: a completed child's stamps stay valid until expiry, any other outcome voids them. With background=false it ends with your turn.",
+              "description": "Optional scoped board-signing grant (needs kanban.sign_grants: on, inherit_context, and an operator session): {cards: [t_...], verbs: [verdict, approve, request_changes, release], expires_in_min: <=120 (default 45), by: 'reviewer'}. The child may sign comments as `by` on those cards only. A grant-signed not-a-bug or by-design verdict line never answers a P0, nor a P1 under prism_gate serious-holds: only the operator's own line does. In the background (the default where a later result can reach you) it ends with the batch: a completed child's stamps stay valid until expiry, any other outcome voids them. With background=false it ends with your turn.",
               "properties": {},
               "required": [],
               "type": "object"
