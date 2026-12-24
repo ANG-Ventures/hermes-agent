@@ -12051,9 +12051,19 @@ class NotLandableError(ValueError):
             if unchecked:
                 lines.append("Also not checked, with nothing to fix in these PRs:")
         elif repeated:
+            # The whole call, so it is accepted as written: kanban_block refuses needs_input without Need/Why/How to
+            # reply and an unblock_when line, and a goal_mode card may use no other kind for this.
+            cause = " ".join("; ".join(unchecked).split())
+            reason = (f"{cause}\n"
+                      "Need: make the pre-PR check finish for this card, or land its PR without it.\n"
+                      "Why: the check did not finish on two handoffs in a row, so the card cannot hand back.\n"
+                      "How to reply: comment what you did on the card, then unblock it.\n"
+                      f"unblock_when: ruling:{task_id}-pre-pr-check")
             lines.append("handoff refused: the pre-PR verifier (scripts/lib/landable.py check) did not finish, and did "
-                         "not on this card's previous handoff either. This is not a PR fault. Do not hand back again: "
-                         "call kanban_block with the cause below, for the operator.")
+                         "not on this card's previous handoff either. This is not a PR fault. Do not hand back again. "
+                         "Make this call, for the operator:\n"
+                         f"kanban_block(kind=\"needs_input\", reason={json.dumps(reason, ensure_ascii=False)})")
+            unchecked = []  # the call carries the causes
         else:
             lines.append("handoff refused: the pre-PR verifier (scripts/lib/landable.py check) did not finish. This "
                          "is not a PR fault. Hand back again to retry.")
@@ -12065,7 +12075,8 @@ def _last_handoff_not_checked(conn: sqlite3.Connection, task_id: str) -> bool:
     block the operator has since lifted, starts the count again."""
     row = conn.execute(
         "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('completion_blocked_pre_pr', "
-        "'completion_blocked_draft_pr', 'review_requested', 'completed', 'blocked') ORDER BY id DESC LIMIT 1",
+        "'completion_blocked_draft_pr', 'review_requested', 'completed', 'blocked', "
+        "'block_loop_detected') ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     return bool(row and row["kind"] == "completion_blocked_pre_pr"

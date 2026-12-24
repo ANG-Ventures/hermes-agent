@@ -289,7 +289,7 @@ def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tm
             assert "not checked: time limit" in text and "not a PR fault" in text and "fix the PR" not in text
         assert "Hand back again to retry" in first and "kanban_block" not in first
         for text in (second, third):
-            assert "call kanban_block with the cause" in text and "again to retry" not in text
+            assert "kanban_block(" in text and "again to retry" not in text
         # A real refusal in between ends the row, and keeps its own instruction.
         refuses["rc"] = 1
         real = _hand_back(conn, tid)
@@ -299,6 +299,46 @@ def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tm
         # So does a block the operator lifted.
         assert kb.block_task(conn, tid, reason="checks need more than 180 s", kind="capability")
         assert kb.unblock_task(conn, tid)
+        kb.claim_task(conn, tid)
+        assert "kanban_block" not in _hand_back(conn, tid)
+
+
+@pytest.mark.parametrize("goal_mode", [False, True])
+def test_the_block_call_a_refusal_names_is_accepted_as_written(kanban_home, tmp_path, monkeypatch, goal_mode):
+    """Prism 73328670ec8a: the text said to call kanban_block "with the cause", which kanban_block refuses. Prism
+    9ad4da18b56d: the second such block goes to triage, and that ends the row like any other block."""
+    import ast
+
+    from agent import shell_hook_spawner
+    from tools import kanban_tools as kt
+
+    def run(argv, timeout, env=None):
+        raise OSError('no "spawner"\nsocket')
+
+    _stub(tmp_path, monkeypatch, 0)
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    monkeypatch.setenv("HERMES_PROFILE", "daedalus")
+    for var in ("HERMES_SESSION_ID", "HERMES_KANBAN_OWNER_PID"):  # set when a worker runs this file
+        monkeypatch.delenv(var, raising=False)
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="impl", assignee="daedalus", goal_mode=goal_mode)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        for landed in ("blocked", "triage"):
+            kb.claim_task(conn, tid)
+            monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb.get_task(conn, tid).current_run_id))
+            assert "kanban_block" not in _hand_back(conn, tid)
+            [line] = [ln for ln in _hand_back(conn, tid).splitlines() if ln.startswith("kanban_block(")]
+            args = {k.arg: ast.literal_eval(k.value) for k in ast.parse(line, mode="eval").body.keywords}
+            out = json.loads(kt._handle_block(args))
+            assert out.get("ok") is True, out
+            assert kb.get_task(conn, tid).status == landed
+            assert 'not checked: the check could not start (no "spawner" socket)' in args["reason"]
+            assert f"\nunblock_when: ruling:{tid}-pre-pr-check" in args["reason"]
+            if landed == "blocked":
+                assert kb.unblock_task(conn, tid)
+        # The operator resolves the triage card: the next refusal is a first one again.
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+        conn.commit()
         kb.claim_task(conn, tid)
         assert "kanban_block" not in _hand_back(conn, tid)
 
