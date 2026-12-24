@@ -1235,6 +1235,7 @@ platform:
       negate: "否"
       other: "✏️ 其他（輸入回答）"
       clarify_already_answered: "這個提示已回答過～"
+      clarify_not_delivered: "你的回答沒有送達。請稍後再點一次。"
       answered_by: "{user} 的回答：{choice}"
       awaiting_typed: "等待 {user} 輸入回覆…"
     picker:
