@@ -211,10 +211,11 @@ def _log(msg: str) -> None:
     print(f"[loop-stub] {msg}", flush=True)
 
 
-def import_transcript(data: bytes) -> tuple[int, int]:
-    """Import a per-run store into this profile's store: (sessions added, sessions sent). A session already here is
-    left as it is. The file is checked and read whole before the first write. This is the store-to-store move, not the
-    session-file import, which refuses a session over 5 MiB and drops its usage rows."""
+def import_transcript(data: bytes) -> tuple[int, int, int]:
+    """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
+    session already here is left as it is; one that could not be exported counts only in the last number. The file is
+    checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
+    refuses a session over 5 MiB and drops its usage rows."""
     from persistence.conversation.sessions import SessionWindow
     from persistence_assembly import (
         AdminUnsupported, open_persistence_reader, open_profile_repair, open_store_admin, profile_scope)
@@ -234,8 +235,8 @@ def import_transcript(data: bytes) -> tuple[int, int]:
         with open_persistence_reader(path) as store:
             ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
         sent = _parents_first([p for p in map(source.export_session_for_move, ids) if p is not None])
-    added = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
-    return added.count("imported"), len(sent)
+    landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
+    return landed.count("imported"), landed.count("present"), len(ids)
 
 
 class Stub:
@@ -303,14 +304,16 @@ class Stub:
         _record_kanban_budget_exhausted(self.task, msg["used"], msg["max"], logging.getLogger(__name__))
 
     def on_transcript(self, msg: dict) -> bool:
-        """Whether the run's transcript is in the profile's store now. A refusal never changes the run's own exit."""
+        """Whether every session of the run's store is in the profile's store now. False never changes the run's exit."""
         try:
-            added, sent = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
+            added, present, total = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
         except Exception as exc:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False
-        _log(f"transcript: {added} of {sent} sessions imported")
-        return True
+        whole = added + present == total
+        _log(f"transcript: {added} added, {present} present, of {total} sessions"
+             + ("" if whole else f"; incomplete, it stays on {self.host}"))
+        return whole
 
     def on_exit(self, msg: dict) -> None:
         from hermes_cli.kanban_worker_exit import write_exit_status

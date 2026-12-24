@@ -312,14 +312,14 @@ def test_the_transcript_is_imported_once_over_the_one_connection(card, tmp_path,
     code, seen = _serve(tmp_path, script)
     assert (code, seen["left"]) == (0, [])
     assert _profile_rows() == want
-    assert "transcript: 2 of 2 sessions imported" in capsys.readouterr().out
+    assert "transcript: 2 added, 0 present, of 2 sessions\n" in capsys.readouterr().out
     from persistence_assembly import open_persistence, profile_scope
     with open_persistence(profile_scope()) as store:    # listed, readable and searchable, as a Studio run is
         assert [str(e.session.session_id) for e in store.sessions.search_sessions(sources=["kanban"])] == ["run-b", "run-a"]
         assert [h.session_id for h in store.search.search_messages("done here")] == ["run-b"]
     assert _serve(tmp_path, script)[0] == 0             # the same store again adds nothing
     assert _profile_rows() == want
-    assert "transcript: 0 of 2 sessions imported" in capsys.readouterr().out
+    assert "transcript: 0 added, 2 present, of 2 sessions\n" in capsys.readouterr().out
 
 
 def test_a_truncated_or_unreadable_store_is_refused_whole(card, tmp_path, capsys):
@@ -356,6 +356,29 @@ def test_a_truncated_or_unreadable_store_is_refused_whole(card, tmp_path, capsys
         assert _profile_rows() == rows
     stub.on_transcript(_packed(whole))                  # the control: the same store, whole
     assert len(_profile_rows()) == 4
+
+
+def test_a_transcript_is_home_only_when_every_session_landed(card, tmp_path, monkeypatch, capsys):
+    from persistence.sqlite.admin.profile_repair import SQLiteProfileRepairAdmin as Repair
+    from persistence_assembly import open_persistence, profile_scope
+    stub = stub_mod.Stub(COMMIT)
+    for scope in (profile_scope(home=tmp_path), profile_scope()):
+        with open_persistence(scope) as store:
+            assert store.sessions.count_sessions() == 0     # the first use makes the file
+    assert stub.on_transcript(_packed((tmp_path / "state.db").read_bytes())) is True      # no session to move
+    assert "transcript: 0 added, 0 present, of 0 sessions\n" in capsys.readouterr().out
+    msg, export = _packed(_run_store(tmp_path / "run").read_bytes()), Repair.export_session_for_move
+    for kept, counts in (((), "0 added, 0 present"), (("run-a",), "1 added, 0 present"),
+                         (("run-a",), "0 added, 1 present")):
+        monkeypatch.setattr(Repair, "export_session_for_move",
+                            lambda self, sid, kept=kept: export(self, sid) if sid in kept else None)
+        assert stub.on_transcript(msg) is False
+        assert f"transcript: {counts}, of 2 sessions; incomplete, it stays on " in capsys.readouterr().out
+        assert tuple(r[0] for r in _profile_rows()) == kept
+    monkeypatch.setattr(Repair, "export_session_for_move", export)
+    for counts in ("1 added, 1 present", "0 added, 2 present"):
+        assert stub.on_transcript(msg) is True
+        assert f"transcript: {counts}, of 2 sessions\n" in capsys.readouterr().out
 
 
 def test_a_transcript_that_cannot_be_sent_stays_and_does_not_change_the_exit(tmp_path, capsys):
