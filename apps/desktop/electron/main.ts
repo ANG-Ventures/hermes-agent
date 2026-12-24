@@ -3,7 +3,7 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
 import type { GatewayEndpoint } from './local-gateway'
-import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, primaryGatewayLaunch, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
+import { configurePythonGatewayTicketClient, createLocalGatewayDials, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
 import { looksBinary } from './looks-binary'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
@@ -3543,7 +3543,7 @@ function packageUpdateHandoff(payload: PayloadInfo, waitForExitSeconds?: number)
   })
 }
 
-async function restoreBundledBackend(mode?: 'store-rollback'): Promise<void> {
+async function restoreBundledBackend(): Promise<void> {
   try {
     // A failed stop retains its process handle. Retry before enabling a new start.
     await teardownBundledBackend()
@@ -3553,7 +3553,7 @@ async function restoreBundledBackend(mode?: 'store-rollback'): Promise<void> {
   }
 
   backendStartFailure = null
-  await startHermes(undefined, false, mode)
+  await startHermes()
 }
 
 // Set to true when the desktop is about to quit so a detached swap/install/
@@ -10586,7 +10586,7 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
     // Update waits yield: retirement or profile deletion may win in that gap.
     assertPoolEntryStillOwned(poolKey, entry)
     assertLocalProfileCanStart(profile, profileDeletionGate, key => directoryExists(path.join(HERMES_HOME, 'profiles', key)))
-  }, restartStaleLocalGateway)
+  }, rememberLog)
 
   assertPoolEntryStillOwned(poolKey, entry)
   getFirstRunSetupGate().markLocalGatewayReady()
@@ -10614,10 +10614,6 @@ async function restartLocalGatewayOwner(ownerProfile: string): Promise<void> {
   const reason = `${result.stdout}\n${result.stderr}`.trim().split(/\r?\n/).filter(Boolean).pop()
   rememberLog(`[gateway] hermes --profile ${ownerProfile} gateway restart exited ${result.code}${reason ? `: ${reason}` : ''}`)
 }
-
-// A ready gateway whose boot commit differs from this Hermes (it outlived `hermes update`) is
-// restarted once before attaching instead of being re-attached on every dial.
-const restartStaleLocalGateway = createStaleGatewayRestarter(restartLocalGatewayOwner, rememberLog)
 
 // Models-page "Restart Hermes": restart the local gateway behind `profile`'s cached descriptor.
 // A descriptor without an endpoint, or whose endpoint is another host's, touches nothing here.
@@ -10828,7 +10824,7 @@ function latchedBootFailure(): Error | null {
   return bootstrapFailure ?? backendStartFailure ?? remoteReauthFailure ?? null
 }
 
-async function startHermes(requestedProfile?: string, inheritsPrimary = false, mode?: 'store-rollback') {
+async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
   // Only the single-instance lock holder may reap/spawn/claim the desktop
   // backend. A lock-losing instance must stay inert even if some path reaches
   // here (e.g. the deferred-quit window before `ready`): its reapOrphans()
@@ -10953,7 +10949,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
       rememberLog(`[env] login-shell PATH resolution unavailable (${loginShellPath.reason}); keeping inherited PATH`)
     }
 
-    const { args: backendArgs, restartStale } = primaryGatewayLaunch(restartStaleLocalGateway, mode)
+    const backendArgs = ['gateway', 'ensure', '--json']
 
     // Pin the desktop's chosen profile via the global --profile flag. This is
     // deterministic (it wins over the sticky ~/.hermes/active_profile file) and
@@ -11028,7 +11024,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false, m
         onAfter: async () => { localBackendLifecycle.assertCanStart(); backendConnectionState.assertCurrentAttempt(connectionAttempt); await advanceBootProgress('backend.starting', 'Starting Hermes gateway...', 55) }
       }),
       undefined,
-      restartStale
+      rememberLog
     )
 
     backendConnectionState.assertCurrentAttempt(connectionAttempt)

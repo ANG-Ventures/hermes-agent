@@ -2176,6 +2176,7 @@
     "feature": "the gateway imports every first-party module at boot, before MCP discovery, so a checkout moved under it cannot mix code versions; HERMES_GATEWAY_BOOT_PRELOAD=0 turns it off",
     "tests": [
       "tests/fork_canaries/test_fork_canary_gateway_boot_preload.py",
+      "tests/fork_canaries/test_fork_canary_boot_preload_imports_clean.py",
       "tests/gateway/test_boot_preload.py",
       "tests/e2e/test_gateway_boot_preload_checkout_move.py"
     ],
@@ -8038,6 +8039,33 @@
       "gateway",
       "cron"
     ]
+  },
+  {
+    "feature": "No client stops a running gateway: the dashboard, Desktop, the TUI, chat, cron and kanban report a gateway of another version and leave it running",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py",
+      "tests/fork_canaries/test_fork_canary_gateway_stop_callers.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_runtime.py",
+      "hermes_cli/gateway_runtime_*.py",
+      "hermes_cli/web_server_app.py",
+      "apps/desktop/electron/local-gateway.ts",
+      "hermes_cli/web_server_session_relay.py",
+      "hermes_cli/web_server_session_relay_*.py",
+      "hermes_cli/gateway_client.py",
+      "hermes_cli/webapp_launcher.py"
+    ],
+    "why": "2026-12-23 22:22:44: the dashboard restarted on parity tree 44c112094112, its session relay called ensure_gateway_runtime, and ensure sent SIGTERM to the default gateway because it still ran the old code. No restart was approved. Upstream defaults replace_existing to True; the fork defaults it to False and `gateway ensure` never passes True. The same stop sat in hermes webapp, Desktop's first attach, the Desktop backend's orphan reap and the webhook toggle; all removed. On a parity merge keep that default and those removals. Card t_2f060952.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "tui"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py (RED-proven t_2f060952: 7 of 7 red on 44c112094112)"
   },
   {
     "feature": "approvals.mode off shows no approval prompt anywhere: the action runs unasked, and a new prompt site turns the canary red",

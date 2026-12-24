@@ -105,7 +105,7 @@ To open it locally, run one command:
 hermes webapp
 ```
 
-`hermes webapp` turns `webapp.enabled` on if it is still off, builds the bundle when out of date, starts or restarts the gateway if needed, and opens a one-use sign-in link at `http://127.0.0.1:9120` (see [Configuration → Webapp](./configuration.mdx#webapp) for host and port options). Chats run inside that gateway, the same process that serves the CLI, native Desktop, and messaging, so every client sees one conversation and one queue.
+`hermes webapp` turns `webapp.enabled` on if it is still off, builds the bundle when out of date, starts the gateway if none runs, and opens a one-use sign-in link at `http://127.0.0.1:9120` (see [Configuration → Webapp](./configuration.mdx#webapp) for host and port options). A gateway already running is never restarted: when it needs a restart to apply the setting, the command names it. Chats run inside that gateway, the same process that serves the CLI, native Desktop, and messaging, so every client sees one conversation and one queue.
 
 For a named agent, run `hermes -p work webapp`. Agents served by the default gateway share its Webapp; a standalone agent with its own gateway serves its own.
 

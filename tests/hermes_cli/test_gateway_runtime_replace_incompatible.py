@@ -1,4 +1,7 @@
-"""An owner from an older Hermes on the SAME home is replaced by ensure, never reported forever.
+"""An owner from an older Hermes on the SAME home is replaced by ensure when the caller opts in.
+
+Fork: only with ``replace_existing=True``; no client passes it (canary
+``tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py``).
 
 Upgrade path (Windows Desktop report, TUI "retrying in 30s" forever): the pre-protocol gateway a user
 left running answers ``identify`` without ``runtime_protocol``. Every client of this install ensures
@@ -56,7 +59,7 @@ def test_ensure_replaces_an_incompatible_owner_of_this_home(home, monkeypatch):
                         lambda h, deadline, idle_exit=False: SimpleNamespace(poll=lambda: None, pid=1))
     monkeypatch.setattr(start, "stdio_log_size", lambda h: 0)
 
-    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True)
 
     assert result.state == "ready"
     assert stopped == [home]
@@ -104,7 +107,7 @@ def test_a_current_protocol_owner_without_session_authority_is_not_replaced(home
     _script(monkeypatch, [GatewayDiscovery("incompatible", reason_code="session_authority_unavailable")])
     monkeypatch.setattr(replace, "replace_incompatible_owner",
                         lambda h, *, deadline: calls.append(h) or None)
-    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True)
     assert result.reason_code == "session_authority_unavailable" and calls == []
 
 
@@ -114,7 +117,7 @@ def test_ensure_replaces_at_most_once_then_reports(home, monkeypatch):
     monkeypatch.setattr(replace, "replace_incompatible_owner",
                         lambda h, *, deadline: calls.append(h) or None)
 
-    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True)
 
     assert (result.state, result.reason_code) == ("incompatible", "runtime_protocol")
     assert calls == [home]
@@ -125,7 +128,7 @@ def test_a_refused_replacement_is_reported_with_its_reason(home, monkeypatch):
     monkeypatch.setattr(replace, "replace_incompatible_owner",
                         lambda h, *, deadline: "foreign_install")
 
-    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True)
 
     assert (result.state, result.reason_code) == ("incompatible", "runtime_protocol")
     assert result.detail and "another Hermes install" in result.detail

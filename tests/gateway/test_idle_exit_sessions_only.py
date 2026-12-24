@@ -259,7 +259,7 @@ def test_a_full_gateway_caller_replaces_a_sessions_only_gateway(home, monkeypatc
     spawned = _spawns(monkeypatch)
     stopped = []
     monkeypatch.setattr(replace, "replace_incompatible_owner", lambda h, *, deadline: stopped.append(h) or None)
-    result = runtime.ensure_gateway_runtime(home, timeout=5, idle_exit=False)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, idle_exit=False, replace_existing=True)
     assert stopped == [home]
     assert result.state == "ready" and result.endpoint.sessions_only is False
     assert spawned == [{"idle_exit": False}]  # the full gateway: no --idle-exit, no --sessions-only
@@ -274,7 +274,7 @@ def test_a_full_gateway_caller_starts_the_installed_service_after_the_upgrade(ho
     monkeypatch.setattr(service, "discover_existing_gateway_service", lambda h, deadline: "unit")
     monkeypatch.setattr(service, "start_existing_gateway_service", lambda s, deadline: started.append(s))
     monkeypatch.setattr(replace, "replace_incompatible_owner", lambda h, *, deadline: None)
-    assert runtime.ensure_gateway_runtime(home, timeout=5).state == "ready"
+    assert runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True).state == "ready"
     assert started == ["unit"] and spawned == []
 
 
@@ -284,7 +284,7 @@ def test_a_refused_upgrade_attaches_to_the_sessions_only_gateway(home, monkeypat
     stops = []
     monkeypatch.setattr(replace, "replace_incompatible_owner",
                         lambda h, *, deadline: stops.append(h) or "owner_did_not_exit")
-    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True)
     assert result.state == "ready" and result.endpoint.sessions_only is True
     assert stops == [home] and spawned == []  # tried once, never a stop loop or a second owner
 
@@ -469,7 +469,7 @@ def test_a_full_gateway_caller_never_stops_a_sessions_only_gateway_with_live_wor
     _no_replace(monkeypatch)
     asked = []
     monkeypatch.setattr(runtime, "_owner_has_live_work", lambda control_home: asked.append(control_home) or True)
-    result = runtime.ensure_gateway_runtime(home, timeout=5)
+    result = runtime.ensure_gateway_runtime(home, timeout=5, replace_existing=True)
     assert asked == [home]
     assert result.state == "ready" and result.endpoint.sessions_only is True and spawned == []
 

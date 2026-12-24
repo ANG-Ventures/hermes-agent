@@ -399,7 +399,7 @@ hermes config set dashboard.oauth.self_hosted.client_id hermes-webapp
 hermes webapp --host 0.0.0.0 --port 9120 --no-open
 ```
 
-`webapp.public_url` tells the Webapp its callback URL is `http://localhost:9120/auth/callback` — matching the Keycloak client above — and `--host 0.0.0.0` restarts the gateway with the sign-in gate engaged.
+`webapp.public_url` tells the Webapp its callback URL is `http://localhost:9120/auth/callback` — matching the Keycloak client above — and `--host 0.0.0.0` turns the sign-in gate on. If a gateway was already running, the command leaves it running: run `hermes gateway restart` to apply both.
 
 **3. Sign in.** Open `http://localhost:9120/`, click **Sign in with Self-Hosted OIDC**, authenticate at Keycloak as `testuser` / `testpassword`, and return to the authenticated Webapp. `GET /api/auth/me` returns the verified session (`provider: self-hosted`, `email: testuser@example.com`).
 
