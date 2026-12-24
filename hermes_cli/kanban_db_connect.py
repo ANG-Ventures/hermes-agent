@@ -2121,17 +2121,7 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
 
 
 def _post_commit_open(conn) -> None:
-    _POST_COMMIT[id(conn)] = (conn, [], {})
-
-
-def txn_memo(conn, key: str, compute):
-    """``compute()`` once per outer ``write_txn`` on ``conn``; outside one, on every call."""
-    entry = _POST_COMMIT.get(id(conn))
-    if entry is None or entry[0] is not conn:
-        return compute()
-    if key not in entry[2]:
-        entry[2][key] = compute()
-    return entry[2][key]
+    _POST_COMMIT[id(conn)] = (conn, [])
 
 
 def _post_commit_mark(conn) -> int:
@@ -2191,7 +2181,6 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         conn.execute(f"SAVEPOINT {savepoint}")
         mark = _post_commit_mark(conn)
         try:
-            _kb._krec.before_write(conn)
             yield conn
         except Exception as exc:
             with contextlib.suppress(sqlite3.OperationalError):
@@ -2209,7 +2198,6 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     try:
         _kb._recheck_pending_operator_gate(conn)
         guarded_before = _kb._recheck_pending_home_session(conn)
-        _kb._krec.before_write(conn)
         yield conn
         if guarded_before is not None:
             _kb._record_pending_foreign_action(conn, guarded_before)

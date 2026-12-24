@@ -73,7 +73,7 @@ COLUMN_CLASSES: dict[str, dict[str, tuple[str, ...]]] = {
                         "max_retries", "goal_mode", "goal_max_turns", "session_id",
                         "block_kind", "no_worker", "workspace_of", "boomerang_wake",
                         "artifact_pointer", "asap", "completion_contract", "signature",
-                        # typed card records (t_f9dcfae5): written by hooks, no reader yet
+                        # typed card records (t_f9dcfae5): no writer and no reader yet
                         "close_kind", "assignee_actor", "creator_actor", "home_kind",
                         "home_conversation_id", "home_actor_id", "creator_session_id",
                         "creator_class", "card_kind"),

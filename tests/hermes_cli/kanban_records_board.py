@@ -60,10 +60,8 @@ def columns(conn: sqlite3.Connection, table: str) -> list:
 
 
 def make_legacy(db: Path) -> None:
-    """Take a board back to the schema before the records: no table, column, trigger or receipt of theirs."""
+    """Take a board back to the schema before the records: no table, column or receipt of theirs."""
     conn = sqlite3.connect(db)
-    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'tasks_wait_%'"):
-        conn.execute(f"DROP TRIGGER {name}")
     for table in (*D1_TABLES, *D2_TABLES, *D3_TABLES):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
     for group in (D2_COLUMNS, D3_COLUMNS):

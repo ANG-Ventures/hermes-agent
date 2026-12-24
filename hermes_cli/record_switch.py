@@ -24,8 +24,8 @@ from typing import Any, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# The switches the hook tables in kanban_records.py consult. A slice with a new record adds its name here, and its
-# default row in config_defaults.py when its writer lands.
+# The D1 and D2 records. Nothing consults a switch yet: the slice that writes a record reads its switch at the write,
+# and adds the default row in config_defaults.py. A slice with a new record adds its name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing")                                 # D2
 

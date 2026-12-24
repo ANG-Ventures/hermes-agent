@@ -1354,8 +1354,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END "
                              "WHERE id = ?", (found["title"], found["body"], held_priority, live["priority"], card))
-                from hermes_cli.kanban_records import on_body
-                on_body(conn, card, found["body"])
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

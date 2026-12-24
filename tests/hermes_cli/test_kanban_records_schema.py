@@ -1,33 +1,16 @@
-"""D1 records (slice A0): pinned tables, the switch, the kernel hooks and what follows a card or a board copy."""
+"""D1 records (slice A0): pinned tables, the switch and what follows a card or a board copy."""
 from __future__ import annotations
-
-import logging
-import sys
-import types
 
 import pytest
 
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_records as kr
 from hermes_cli import record_switch
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    monkeypatch.setattr(kr, "_absent", set())
     return rec.isolate(tmp_path, monkeypatch)
-
-
-@pytest.fixture
-def writer(monkeypatch):
-    """``writer(name, **hooks)``: the module a later slice will add."""
-    def add(name, **hooks):
-        module = types.ModuleType(f"hermes_cli.{name}")
-        for hook, fn in hooks.items():
-            setattr(module, hook, fn)
-        monkeypatch.setitem(sys.modules, module.__name__, module)
-    return add
 
 
 def _insert(conn, table, **row):
@@ -63,11 +46,9 @@ def test_new_and_upgraded_board_have_the_pinned_tables(home):
 # --- switch -------------------------------------------------------------------------------------
 
 def test_every_switch_ships_off_and_only_the_three_words_are_modes(home):
-    from hermes_cli.config import _coerce_config_set_value
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG["records"] == {"waits": "off"}
-    assert _coerce_config_set_value("records.waits", "on") == "on"   # `hermes config set` stores the word
+    assert "records" not in DEFAULT_CONFIG   # a default row comes with the record's writer
     assert set(record_switch.modes().values()) == {"off"}
     for written, mode in (("'on'", "on"), ('"shadow"', "shadow"), ("shadow", "shadow"), ("off", "off"), ("yes", "off"),
                           ("true", "off"), ("on", "off"), ("read", "off"), ("1", "off"), ("[on]", "off")):
@@ -84,111 +65,6 @@ def test_a_switch_follows_the_board_owner_not_the_active_profile(home, monkeypat
     rec.switch(profile, prs="on")
     monkeypatch.setenv("HERMES_HOME", str(profile))
     assert kb.kanban_home() == home and record_switch.mode("prs") == "shadow"
-
-
-# --- hooks --------------------------------------------------------------------------------------
-
-def test_with_every_switch_off_no_writer_is_looked_up_and_nothing_is_written(home, monkeypatch):
-    monkeypatch.setattr(kr, "import_module", lambda name: pytest.fail(f"{name} looked up while off"))
-    kb.init_db()
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="t", body="Repo: x/y", initial_status="blocked")
-        kb.add_comment(conn, tid, "ace", "hello")
-        kb.edit_task(conn, tid, body="new")
-        assert kb.unblock_task(conn, tid)
-        assert kb.block_task(conn, tid, kind="needs_input", reason="r")
-        tables = {*rec.D1_TABLES, *rec.D2_TABLES, *rec.D3_TABLES} - {"board_identity"}
-        assert {t: _count(conn, t) for t in tables} == dict.fromkeys(tables, 0)
-        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'tasks_wait_%'").fetchone()[0] == 0
-
-
-@pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_failing_writer_is_undone_in_shadow_and_fails_the_write_in_on(home, writer, mode):
-    def boom(conn, task_id, kind, payload, *, event_id, run_id):
-        _card_pr(conn, task_id)
-        raise RuntimeError("writer fault")
-    writer("kanban_records_prs", on_event=boom, on_comment=lambda *a: None)
-    kb.init_db()
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="t")
-        rec.switch(home, prs=mode)
-        if mode == "on":
-            with pytest.raises(RuntimeError, match="writer fault"):
-                kb.add_comment(conn, tid, "ace", "hello")
-        else:
-            kb.add_comment(conn, tid, "ace", "hello")
-        assert len(kb.list_comments(conn, tid)) == (0 if mode == "on" else 1)
-        assert _count(conn, "card_prs") == 0
-
-
-def test_a_writer_not_in_this_build_is_refused_when_on_and_reported_once_in_shadow(home, caplog):
-    kb.init_db()
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="t")
-        rec.switch(home, prs="shadow")
-        with caplog.at_level(logging.ERROR, logger=kr.__name__):
-            kb.add_comment(conn, tid, "ace", "one")
-            kb.add_comment(conn, tid, "ace", "two")
-        assert [r.getMessage() for r in caplog.records if "kanban_records_prs" in r.getMessage()] == [
-            "kanban records: a switch is shadow but this build has no hermes_cli.kanban_records_prs; nothing is written"]
-        rec.switch(home, prs="on")
-        with pytest.raises(kr.WriterAbsent, match="kanban_records_prs"):
-            kb.add_comment(conn, tid, "ace", "three")
-        assert [c.body for c in kb.list_comments(conn, tid)] == ["one", "two"]
-
-
-@pytest.fixture
-def seen(home, writer):
-    """Calls each hook got, against what the board stores."""
-    calls: dict = {"event": [], "comment": [], "body": {}}
-    writer("kanban_records_reviews", on_event=lambda c, t, kind, p, *, event_id, run_id: calls["event"].append(event_id),
-           on_comment=lambda c, t, cid: calls["comment"].append(cid))
-    writer("kanban_db_attrs", on_event=lambda *a, **k: None, sync_body=lambda c, t, body: calls["body"].update({t: body}))
-    rec.switch(home, reviews="on", attrs="on")
-
-    def check(conn):
-        for hook, table in (("event", "task_events"), ("comment", "task_comments")):
-            assert calls[hook] == [r[0] for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")], hook
-        assert calls["body"] == dict(tuple(r) for r in conn.execute("SELECT id, body FROM tasks"))
-    return check
-
-
-def test_every_stored_event_comment_and_body_reaches_its_hook(seen):
-    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import GOOD
-
-    kb.init_db()
-    with kb.connect_closing() as conn:
-        tid, other = (kb.create_task(conn, title=t, body="old", triage=t == "a") for t in "ab")
-        kb.add_comment(conn, other, "ace", "hello")
-        kb.edit_task(conn, other, body="edited")
-        kb._record_dispatch_collision_warning(conn, tid, [(other, ["hermes_cli/x.py"])])
-        assert kb.specify_triage_task(conn, tid, title="a", body="specified", author="ace")
-        third = kb.create_task(conn, title="c", triage=True)
-        assert kb.triage_resolve_task(conn, third, to="todo", reason="go", actor="ace")[0]
-        fourth = kb.create_task(conn, title="d", assignee="builder")
-        run = kb.claim_task(conn, fourth).current_run_id
-        assert kb.request_review(conn, fourth, summary="ready", reviewer="human", expected_run_id=run)
-        assert kb.request_changes(conn, fourth, reason="rework", claimer="apollo", coverage=GOOD)[0]
-        assert _count(conn, "task_comments") >= 6
-        seen(conn)
-
-
-def test_a_linear_release_in_favour_of_the_person_s_text_reaches_the_body_hook(home, seen, monkeypatch):
-    from tests.hermes_cli import test_kanban_linear_transport as wire
-    from hermes_cli import kanban_linear_out as lo
-
-    monkeypatch.setattr(wire.lt, "READ_DELAYS", (0.0,))
-    fake = wire.FakeLinear()
-    conn = kb.connect(home / "a.db")
-    transport = wire._transport(conn, fake)
-    tid = kb.create_task(conn, title="alpha card", body="synthetic fixture note")
-    assert lo.flush(conn, tid, transport).status == lo.CONFIRMED
-    fake.person_edit(wire._rid(conn, "card", tid), description="synthetic person text")
-    kb.edit_task(conn, tid, body="synthetic record green")
-    assert lo.flush(conn, tid, transport).status == lo.CONFLICT
-    lo.clear_conflict(conn, tid, transport, stands="person")
-    assert "synthetic person text" in kb.get_task(conn, tid).body
-    seen(conn)
 
 
 # --- what goes with a card, and with a copy of a board --------------------------------------------

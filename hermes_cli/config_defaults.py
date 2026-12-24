@@ -2317,11 +2317,6 @@ DEFAULT_CONFIG = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed card records (hermes_cli/record_switch.py): "off" | "shadow" | "on" (quoted), from the board owner's
-    # config.yaml only. waits = SQL triggers that open a task_waits row for a card that enters blocked or scheduled;
-    # "on" is refused until the module that writes typed waits is in the build.
-    # A record gets its row here in the slice that adds its writer.
-    "records": {"waits": "off"},
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.

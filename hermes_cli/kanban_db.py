@@ -38,7 +38,6 @@ from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missi
 from hermes_cli.kanban_lazy import Module
 _kbd = Module("hermes_cli.kanban_db_dispatch")
 _kwh = Module("hermes_cli.kanban_worker_hosts")
-_krec = Module("hermes_cli.kanban_records")
 from toolsets import get_toolset_names
 from utils import env_var_enabled
 import unicodedata  # noqa: E402
@@ -6801,7 +6800,6 @@ def _insert_task_row(conn, fields):
         raise ValueError('unknown task column')
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
-    _krec.on_body(conn, fields['id'], fields.get('body'))
 
 
 def create_task(
@@ -9614,7 +9612,6 @@ def _add_comment_txn(
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
-        _krec.on_comment(conn, task_id, int(cur.lastrowid or 0))
         _append_event(
             conn,
             task_id,
@@ -9948,11 +9945,10 @@ def _insert_comment(
     check_comment(author, body)
     _check_flagship_override_body(author, body)
     run_id, session_ref = _inline_comment_provenance(task_id)
-    cur = conn.execute(
+    conn.execute(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
-    _krec.on_comment(conn, task_id, int(cur.lastrowid or 0))
 
 
 _NO_JOURNAL_BOARD = object()
@@ -10034,18 +10030,15 @@ def _append_event(
                 "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
             )
-            _krec.on_event(conn, task_id, kind, payload, event_id=int(provisional[0]), run_id=run_id)
             _journal_append(conn, task_id, kind, payload, run_id=run_id)
             return
-    cur = conn.execute(
+    conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
         "actor_profile, actor_session_id, boottime, boot_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(time.time()), actor_profile, actor_session_id,
          boot[0] if boot else None, boot[1] if boot else None),
     )
-    # Typed records (t_f9dcfae5). Before the journal: a refusal here rolls the event back, the journal could not.
-    _krec.on_event(conn, task_id, kind, payload, event_id=int(cur.lastrowid or 0), run_id=run_id)
     # Append-only mutation journal (card t_357330bf). This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
@@ -14147,8 +14140,6 @@ def edit_task(
             f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
             (*params, task_id),
         )
-        if body is not None:
-            _krec.on_body(conn, task_id, body)
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -16994,7 +16985,6 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
-            _krec.on_comment(conn, task_id, int(comment_cur.lastrowid or 0))
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -18042,8 +18032,6 @@ def specify_triage_task(
         )
         if cur.rowcount != 1:
             return False
-        if "body" in changed_fields:
-            _krec.on_body(conn, task_id, body)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
@@ -18188,7 +18176,7 @@ def triage_resolve_task(
             # Inline INSERT: we're already inside this function's write_txn and
             # ``add_comment`` would open a nested BEGIN IMMEDIATE.
             _run_id, _sess_ref = _inline_comment_provenance(task_id)
-            resolve_cur = conn.execute(
+            conn.execute(
                 "INSERT INTO task_comments "
                 "(task_id, author, body, run_id, session_ref, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -18197,7 +18185,6 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
-            _krec.on_comment(conn, task_id, int(resolve_cur.lastrowid or 0))
         _append_event(
             conn, task_id, "triage_resolved",
             {"to": to, "reason": reason, "actor": actor},
@@ -23240,13 +23227,12 @@ def _insert_dispatcher_comment(
     body: str,
 ) -> None:
     now = int(time.time())
-    cur = conn.execute(
+    conn.execute(
         "INSERT INTO task_comments "
         "(task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, 'kanban-dispatcher', ?, NULL, NULL, ?)",
         (task_id, body, now),
     )
-    _krec.on_comment(conn, task_id, int(cur.lastrowid or 0))
     _append_event(
         conn,
         task_id,
