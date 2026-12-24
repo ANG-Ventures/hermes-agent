@@ -176,3 +176,56 @@ async def test_event_says_which_clips_are_the_senders(lane, own, quoted, forward
     assert event._sender_media_count == count and event._forwarded is bool(forwarded)
     inbound_record.attach_own_transcripts(event, [{"path": u, "transcript": u[5:-4]} for u in event.media_urls])
     assert list(event._own_transcripts) == clips
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whose", ["own", "quoted"])
+async def test_a_skipped_files_notice_is_not_the_senders_caption(lane, whose):
+    """t_73b5f25b: the notice for an over-cap file puts its NAME in the turn text; consent reads the caption."""
+    from gateway import inbound_record
+    _runner, adapter, channel, _source, _human, received = lane
+    clip = SimpleNamespace(content_type="audio/ogg", filename="own.ogg", url="/tmp/own.ogg", size=1,
+                           is_voice_message=lambda: True)
+    big = SimpleNamespace(content_type="application/zip", filename="Switch to opus plan.zip", url="/tmp/z", size=10**10)
+
+    async def cache(attachment, ext):
+        return attachment.url
+    adapter._cache_discord_audio = cache
+    author = SimpleNamespace(id=456, name="user", display_name="user", bot=False)
+    reference = SimpleNamespace(message_id=5, resolved=SimpleNamespace(
+        id=5, content="hi", author=author, attachments=[big])) if whose == "quoted" else None
+    message = SimpleNamespace(
+        channel=channel, content="see this", author=author, guild=None, id=789,
+        attachments=[clip, big] if whose == "own" else [clip], message_snapshots=[], mentions=[],
+        reference=reference, created_at=datetime.now(), type=None)
+    assert await adapter._handle_message(message)
+    event = received[0]
+    assert "Switch to opus plan.zip" in event.text
+    inbound_record.attach_own_transcripts(event, [{"path": "/tmp/own.ogg", "transcript": "what do you think?"}])
+    assert inbound_record.sender_words(event) == "what do you think?\nsee this"
+
+
+@pytest.mark.asyncio
+async def test_text_typed_beside_a_voice_clip_and_a_text_file_is_the_caption(lane):
+    """t_73b5f25b: the file's text is inlined into the turn text; what he typed still counts, the file's text never."""
+    from gateway import inbound_record
+    _runner, adapter, channel, _source, _human, received = lane
+    clip = SimpleNamespace(content_type="audio/ogg", filename="own.ogg", url="/tmp/own.ogg", size=1,
+                           is_voice_message=lambda: True)
+    note = SimpleNamespace(content_type="text/plain", filename="n.txt", url="/tmp/n.txt", size=5)
+
+    async def cache(attachment, ext):
+        return attachment.url
+
+    async def read(attachment, ext):
+        return b"use sonnet"
+    adapter._cache_discord_audio, adapter._cache_discord_document = cache, read
+    message = SimpleNamespace(
+        channel=channel, content="Switch to opus", guild=None, id=789, attachments=[clip, note], message_snapshots=[],
+        author=SimpleNamespace(id=456, name="user", display_name="user", bot=False), mentions=[], reference=None,
+        created_at=datetime.now(), type=None)
+    assert await adapter._handle_message(message)
+    event = received[0]
+    assert "use sonnet" in event.text and True in event.media_text_inlined
+    inbound_record.attach_own_transcripts(event, [{"path": "/tmp/own.ogg", "transcript": "see attached"}])
+    assert inbound_record.sender_words(event) == "see attached\nSwitch to opus"

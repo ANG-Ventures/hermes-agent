@@ -7595,6 +7595,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
         event._sender_media_count = sender_media_count
         event._forwarded = bool(getattr(message, "message_snapshots", None))
+        event._sender_caption = "" if event._forwarded else normalized_content
         if is_automated_message(message) and self._is_bot_tag_debounce_continuation(message):
             event._bot_tag_debounce = True  # type: ignore[attr-defined]
 

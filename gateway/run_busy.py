@@ -378,7 +378,8 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent and row is not None else None)
+                                consent=(row, *consent) if consent and row is not None else None,
+                                said=inbound_record.steer_said(event, internal))
     return accepted
 
 
@@ -388,7 +389,7 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
     session_model. A batch that merged several messages is refused: its text need not all be the sender's. With an
     inbound record (Telegram) a forward is refused and the text is the raw one, not the expanded (hidden links)."""
     try:
-        if not internal and getattr(event, "_own_transcripts", None):
+        if not internal and (getattr(event, "_own_transcripts", None) or getattr(event, "_forwarded", False) is True):
             sender, words = event.source.user_id, inbound_record.sender_words(event)
             return (str(sender), words) if sender and words else None
         if (internal or event is None or getattr(event, "internal", False)
@@ -406,9 +407,8 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
-    """The sender's words (``_steer_consent``) in each steer from *sender_id* recorded in and drained into *agent*'s
-    running turn, oldest first. Raises on anything unexpected (no lock, a malformed entry, a turn over
-    the cap): the caller then reads the opener alone."""
+    """The sender's words (``_steer_consent``) in each steer from *sender_id* drained into *agent*'s running turn, oldest
+    first. Raises on anything unexpected (no lock, malformed entry, over the cap): the caller reads the opener alone."""
     if not sender_id:
         return []
     with agent.__dict__[_STEER_LOCK_ATTR]:
@@ -475,7 +475,7 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None) -> None:
+                        consent: Optional[tuple] = None, said: Optional[tuple] = None) -> None:
     cleaned = (text or "").strip()
     if not cleaned:
         return
@@ -483,7 +483,7 @@ def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, r
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, said))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:

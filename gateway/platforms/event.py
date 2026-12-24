@@ -220,18 +220,6 @@ class MessageEvent:
     # An internal item that absorbed a person's message (platforms.base._note_absorbed_person_input):
     # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
     _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
-    # Whose attachments these are (t_73b5f25b): the first N of ``media_urls`` came with the sender's own message,
-    # the rest from the message replied to or forwarded. None = the adapter does not say. Set by Discord; the
-    # platforms with an ``inbound_record`` say it there.
-    _sender_media_count: Optional[int] = field(default=None, init=False, repr=False, compare=False)
-    # The message is a forward: neither its text nor its clips are the sender's words.
-    _forwarded: bool = field(default=False, init=False, repr=False, compare=False)
-    # The sender's typed text where the record's raw body is not it: Matrix (the body holds the reply quote) and
-    # a ``/queue edit``. None = the record's or the event's text.
-    _sender_caption: Optional[str] = field(default=None, init=False, repr=False, compare=False)
-    # The gateway's STT of the sender's OWN clips (inbound_record.attach_own_transcripts); None = no clip went
-    # through STT, or whose clip it is is unknown.
-    _own_transcripts: Optional[tuple] = field(default=None, init=False, repr=False, compare=False)
     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The
     # producer will not retry, so a restart drain runs this event instead of refusing it at the
     # drain gate or discarding it as a queued follow-up (#138123).
@@ -268,6 +256,19 @@ class MessageEvent:
     # (``base_delivery_ledger.reply_is_private``); None asks the adapter. An init field, so a copy
     # (``dataclasses.replace``) keeps it.
     _reply_private: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)
+    # What the sender himself said, for session_model's consent (``inbound_record.sender_words``, t_73b5f25b).
+    # Init fields, so a plugin rewrite and a restart replay keep them. The first N of ``media_urls`` came with his
+    # own message, the rest from the message replied to or forwarded; None = the adapter does not say.
+    _sender_media_count: Optional[int] = field(default=None, kw_only=True, repr=False, compare=False)
+    # The message is, or absorbed, a forward: only ``_sender_caption`` is his.
+    _forwarded: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    # His typed text, before attachment text and notices (Discord), without the reply quote (Matrix), or the
+    # ``/queue edit`` text. None = the inbound record's text.
+    _sender_caption: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
+    # STT of his OWN clips (``attach_own_transcripts``); None = no clip went through STT, or its owner is unknown.
+    _own_transcripts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # His words in the voice or forwarded steer this leftover event was; None = any other event.
+    _sender_words: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
     # Restart recovery skips this turn (``GatewayBusySessionMixin._rotate_durable_active_turn``).
     _no_restart_resume: bool = field(default=False, init=False, repr=False, compare=False)
     _interrupt_accepted: bool = field(default=False, init=False, repr=False, compare=False)
@@ -363,6 +364,15 @@ class MessageEvent:
         if self.reply_expected is not True and other.reply_expected is not False:
             self.reply_expected = other.reply_expected
 
+    def absorb_forward(self, other: "MessageEvent") -> None:
+        """One turn now holds a forward: only what its one sender typed beside it is his (``_sender_caption``)."""
+        if self._forwarded or other._forwarded:
+            same = self.sender_id() == other.sender_id()
+            self._sender_caption = "\n".join(filter(None, (self._sender_caption, other._sender_caption))) if same else ""
+            self._forwarded = True
+        if other._sender_words is not None:   # a leftover steer's text joined: it need not all be his
+            self._sender_words = ""
+
     def _burst_sender(self) -> Optional[tuple[str, ...]]:
         source = self.source  # duck-typed sources (relay, tests) may omit fields: getattr throughout
         if source is None:
@@ -409,6 +419,7 @@ class MessageEvent:
             self.text = f"{self.text}\n{other.text}" if self.text else other.text
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control
         self.absorb_reply_expected(other)
+        self.absorb_forward(other)
         self.absorb_reply_context(other)  # reply_to_* stays the quote; answers anchor on message_id
         if (latest_message_id := getattr(other, "message_id", None)) is not None:
             self.message_id = str(latest_message_id)
@@ -419,6 +430,7 @@ class MessageEvent:
         instead of to the first sender while it carries the second sender's text. Literal text from
         either input (``allow_gateway_control`` off) keeps the merged turn literal."""
         self.absorb_reply_expected(other)
+        self.absorb_forward(other)
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control
         if self.sender_id() != other.sender_id():
             self.user_id = self.user_name = ""

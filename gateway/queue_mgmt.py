@@ -505,7 +505,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
             ev.text = op.text  # D19: text only; attachments stay
-            ev._sender_caption = op.text   # session_model consent reads the edit, not the record's sent text
+            ev._sender_caption, ev._sender_words = op.text, None   # session_model consent reads the edit
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):
@@ -592,6 +592,7 @@ def merge_user_events(events: List[Any]) -> Any:
                 head.media_text_inlined.extend(getattr(e, "media_text_inlined", []) or [])
         if hasattr(head, "absorb_reply_expected"):
             try:
+                head.absorb_forward(e)
                 head.absorb_reply_expected(e)
             except Exception:
                 pass

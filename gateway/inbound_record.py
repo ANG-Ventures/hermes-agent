@@ -125,7 +125,7 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
 def attach_own_transcripts(event: Any, clips: Any) -> None:
     """Note which of the STT results (``clips``, as in ``attach_transcript``, which runs first) are the SENDER'S own
     speech, for the session_model tool's consent (t_73b5f25b). A platform with a record says it there; Discord by
-    ``_sender_media_count``. Neither: None (unknown). In memory only: never persisted, never logged."""
+    ``_sender_media_count``. Neither: None (unknown). Never in a transcript row, never logged."""
     rec = display_metadata(event).get(KEY)
     count = getattr(event, "_sender_media_count", None)
     if isinstance(rec, dict):
@@ -142,21 +142,51 @@ def attach_own_transcripts(event: Any, clips: Any) -> None:
 
 def sender_words(event: Any) -> Any:
     """What the sender of a message with transcribed clips said in it: his own clips' transcripts, then his typed
-    text. Never a reply quote, channel backfill, inlined file text, or a clip he forwarded or replied to. None
-    when there is nothing to say it from (no clip, unknown clip owner, merged or internal event): the reader then
-    keeps its own rule for the turn text (t_73b5f25b)."""
-    own = getattr(event, "_own_transcripts", None)
-    if own is None or getattr(event, "internal", False) or getattr(event, "inbound_merged", False):
+    caption. Never a reply quote, channel backfill, attachment text or notice, or a clip he forwarded or replied
+    to; '' for a forward and for a merged message with clips. None when there is nothing to say it from (no clip,
+    unknown clip owner, internal event): the reader then keeps its own rule for the turn text (t_73b5f25b)."""
+    if event is None or getattr(event, "internal", False):
         return None
     rec = display_metadata(event).get(KEY) or {}
-    if rec.get("merged"):
+    merged = getattr(event, "inbound_merged", False)
+    caption = getattr(event, "_sender_caption", None)
+    if rec.get("forwarded") or getattr(event, "_forwarded", False) is True:
+        return caption or ""
+    if (words := getattr(event, "_sender_words", None)) is not None:
+        return "" if merged else words
+    own = getattr(event, "_own_transcripts", None)
+    if own is None:
         return None
-    if rec.get("forwarded") or getattr(event, "_forwarded", False):
+    if merged or rec.get("merged"):
         return ""
-    typed = event._sender_caption
-    if typed is None:
-        typed = rec.get("text") if rec else None if any(event.media_text_inlined or ()) else event.text
-    return "\n".join([*own, typed or ""]).strip()
+    return "\n".join([*own, (rec.get("text") if caption is None else caption) or ""]).strip()
+
+
+class SteerMetadata(dict):
+    """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words)`` per steer in the text, or None when
+    each is plain typed text (the reader's own rule then applies). An attribute, so it is never persisted."""
+
+    said: Any = None
+
+
+def steer_said(event: Any, internal: bool) -> Any:
+    """``(sender id, words)`` of a steer with a transcribed clip or a forward, for the turn it opens if unread;
+    None for any other steer. '' when none of it is the sender's."""
+    words = None if internal else sender_words(event)
+    return None if words is None else (str(getattr(event.source, "user_id", None)), words)
+
+
+def steer_words(meta: Any, source: Any) -> Any:
+    """``sender_words`` of the turn a leftover steer becomes: what *source*'s user said in it."""
+    said = getattr(meta, "said", None)
+    if said is None:
+        return None
+    return "\n".join(words for sender, words in said if sender == str(getattr(source, "user_id", None)))
+
+
+def followup_words(event: Any, meta: Any, source: Any) -> Any:
+    """``sender_words`` of a follow-up turn: its event's, else those of the leftover steer that opens it eventless."""
+    return steer_words(meta, source) if event is None else sender_words(event)
 
 
 def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
@@ -166,16 +196,20 @@ def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     several messages, or from text no entry accounts for (a steer that bypassed the gateway), carries the first
     record marked ``merged``, which approves nothing. No record on any entry: ``{}``."""
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
+    out = SteerMetadata()
+    if any(len(e) > 4 and e[4] for e in entries):   # a clip or a forward among them: only consent words count
+        out.said = [e[4] or e[3][1:] for e in entries if len(e) > 4 and (e[4] or e[3])]
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
-        return {}
+        return out
     rec = dict(recs[0])
     if rec.get("platform") == "matrix":
         rec = dict(seal_normalized(rec, str(drained_text or "")))
     whole = len(entries) == 1 and str(entries[0][0]).strip() == str(drained_text or "").strip()
     if not whole:
         rec["merged"] = True
-    return {KEY: rec}
+    out[KEY] = rec
+    return out
 
 
 def display_metadata(event: Any) -> dict:
