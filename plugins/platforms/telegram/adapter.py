@@ -6092,8 +6092,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # Resolve once; _message_mentions_bot is not re-called below in guest mode.
         guest_mention = self._is_guest_mention(message)
         # allowed_chats whitelist: outside chats pass only via the guest-mode explicit mention.
-        allowed = self._telegram_allowed_chats()
-        if (allowed and chat_id_str not in allowed) or guest_mention:
+        if self._outside_allowed_chats(chat_id_str) or guest_mention:
             return guest_mention
         # Bot-to-bot loop breaker: another bot must explicitly @mention us (quote-replies and chatter don't
         # count). Before the free-response exemption, which is for humans only (#147623).

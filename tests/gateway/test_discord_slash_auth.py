@@ -594,3 +594,45 @@ async def test_skill_handler_known_and_unknown_produce_same_rejection(
     assert known_kwargs == unknown_kwargs
 
 
+# ---------------------------------------------------------------------------
+# chat_refusal: the slash gate's channel lists, asked for another chat (session_model target)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_refusal_is_the_slash_gates_channel_lists(adapter, monkeypatch):
+    import discord
+
+    thread = discord.Thread()
+    thread.id, thread.parent_id = 777, 555
+    channels = {777: thread, 888: SimpleNamespace(id=888, name="looper")}
+
+    async def fetch(_channel_id):
+        raise RuntimeError("404")
+
+    adapter._client.get_channel, adapter._client.fetch_channel = channels.get, fetch
+
+    async def ask(chat_id, thread_id=None):
+        return await adapter.chat_refusal(SimpleNamespace(chat_id=chat_id, thread_id=thread_id))
+
+    assert await ask("888") is None and await ask("777") is None
+    monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "555,#looper")  # by a thread's parent, and by name
+    assert "IGNORED" in await ask("777") and "IGNORED" in await ask("888")
+    monkeypatch.delenv("DISCORD_IGNORED_CHANNELS")
+    monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", "555")
+    assert await ask("777") is None and "ALLOWED_CHANNELS" in await ask("888")
+    assert "could not be read" in await ask("999")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignored,refused", [("200", True), ("100", True), ("300", False)])
+async def test_chat_refusal_gates_the_thread_itself_and_its_parent(adapter, monkeypatch, ignored, refused):
+    """An origin that stores the parent as chat_id and the thread as thread_id."""
+    import discord
+
+    thread = discord.Thread()
+    thread.id, thread.parent_id = 200, 100
+    adapter._client.get_channel = {200: thread, 100: SimpleNamespace(id=100, name="parent")}.get
+    monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", ignored)
+    out = await adapter.chat_refusal(SimpleNamespace(chat_id="100", thread_id="200"))
+    assert (out is not None and "IGNORED" in out) if refused else out is None
