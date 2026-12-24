@@ -29,7 +29,7 @@ from gateway.session_bot_outcome import owner_stopped
 from run_agent import AIAgent
 from tests.e2e.core.chaos._gateway_harness import GatewayProc
 from tests.e2e.core.chaos._helpers import kill_tagged, new_tag
-from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
+from tests.fakes.fake_llm_provider import FakeLLMServer, ToolCall
 from tests.gateway.test_steer_order_behind_queue import SK, _source, rig  # noqa: F401  (rig is a fixture)
 
 REPO = Path(__file__).resolve().parents[2]

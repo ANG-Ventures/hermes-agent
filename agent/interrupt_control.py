@@ -100,7 +100,7 @@ def interrupt_result_fields(agent) -> dict[str, Any]:
     """The pending interrupt's text and category for a turn result, ``{}`` without text. ``interrupt_reason``
     travels with the text because the text alone cannot say who wrote it: a person's next message and a
     stop's own wording ("Profile runtime is stopping") both arrive as ``interrupt_message``."""
-    message = getattr(agent, "_interrupt_message", None)
+    message = agent._interrupt_message
     if not message:
         return {}
     return {"interrupt_message": message, "interrupt_reason": _interrupt_reason(agent)}
