@@ -5968,7 +5968,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _cache_replied_media(self, msg: Any, event: MessageEvent) -> None:
         """Cache media from the message this turn replies to, if any (see telegram_media_fetch)."""
-        await cache_replied_media(self, msg, event)
+        await cache_replied_media(self, msg, event, inbound_record.said_in_record)
 
     def _observed_media_source(self, msg: Message):
         """Return (telegram_file_source, filename, mime, default_kind) or Nones."""

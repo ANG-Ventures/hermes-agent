@@ -16,8 +16,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from gateway import inbound_record
-
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
 # Backoff (seconds) before each further attempt of one inbound file fetch.
@@ -111,10 +109,11 @@ async def fetch_telegram_file(source: Any, what: str, local_root: str | None = N
             await asyncio.sleep(delay)
 
 
-async def cache_replied_media(adapter: Any, msg: Any, event: Any) -> None:
+async def cache_replied_media(adapter: Any, msg: Any, event: Any, said: Any) -> None:
     """Attach the media of the message this turn replies to. An attachment that cannot be cached
     leaves a note (as the observed-media path does), so the agent never answers from the caption
-    alone. A person's replied voice note keeps the reply's own type: retyped AUDIO it skipped STT."""
+    alone. A person's replied voice note keeps the reply's own type: retyped AUDIO it skipped STT.
+    *said* reads the sender's own words off the event (``inbound_record.said_in_record``)."""
     reply_msg = getattr(msg, "reply_to_message", None)
     if reply_msg is None:
         return
@@ -123,7 +122,7 @@ async def cache_replied_media(adapter: Any, msg: Any, event: Any) -> None:
     event.__dict__.setdefault(TYPED_ATTR, (event.text or "").strip())
     status, cached = await adapter._download_observed_media(reply_msg, "replied-to media")
     if status == "ok":
-        event._said = inbound_record.said_in_record(event)   # before the file joins media_urls: it is not his
+        event._said = said(event)   # before the file joins media_urls: it is not his
         spoken = getattr(reply_msg, "voice", None) is not None and not getattr(
             getattr(reply_msg, "from_user", None), "is_bot", False)
         # Keep the attachment identity until the receiving profile rehomes the event.
