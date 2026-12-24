@@ -1708,6 +1708,10 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             parse = getattr(raw_response, "parse", None)
             # A patched SDK ``create`` (test stand-in) already returns the parsed body.
             response = _stamp_pool_headers(parse() if callable(parse) else raw_response, _snapshot_pool_headers(raw_response))
+            if duet_receipt.is_duet_provider(getattr(agent, "provider", "")):
+                # t_71ff9a79: the loopback Duet shim is a seat-receipt lane now; its dollar receipt rides
+                # the same raw response (t_2fd76742), so it is stamped here as on the duet branch below.
+                duet_receipt.stamp(response, duet_receipt.snapshot(raw_response))
         elif duet_receipt.is_duet_provider(getattr(agent, "provider", "")):
             # t_2fd76742: the shim's dollar receipt is in the response headers the parsed body drops.
             raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
