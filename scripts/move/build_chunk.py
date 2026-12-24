@@ -140,7 +140,7 @@ def clear_destination(root: Path, target: Path) -> None:
     if target.is_dir():
         for cache in list(target.rglob("__pycache__")):
             shutil.rmtree(cache, ignore_errors=True)
-        left = sorted(str(p.relative_to(root)) for p in target.rglob("*") if not p.is_dir())
+        left = sorted(str(p.relative_to(root)) for p in target.rglob("*") if not p.is_dir())  # noqa: root-equality  display only
         if not left:
             shutil.rmtree(target)
             return

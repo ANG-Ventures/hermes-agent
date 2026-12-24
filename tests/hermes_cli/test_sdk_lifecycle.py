@@ -459,6 +459,8 @@ def test_hosted_companion_is_identified_before_its_code_is_read(tmp_path, monkey
         return payload
 
     monkeypatch.setattr(plugin_host_profiles, "_cached_extraction", changed_meanwhile)
+    # The extraction child can outlast the 1 s re-check on a slow host; a re-scan would unload the companion.
+    monkeypatch.setattr(providers, "_PLUGIN_DIR_STAMP_TTL_SECONDS", 3600.0)
     manager = plugins.get_plugin_manager()
     with isolated_provider_registry():
         try:

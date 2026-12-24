@@ -167,7 +167,9 @@ async def test_receipt_marker_cleanup_is_eligible_only_and_keeps_transform_origi
     runner.config = GatewayConfig()
     source = SessionSource(platform=Platform.LOCAL, chat_id="c", user_id="u", chat_type="dm")
     kind = "internal_notification" if eligible else None
-    original = {"final_response": RAW + "\n[SILENT]", "pre_transform_response": RAW,
+    # Longer than the short note an internal turn may drop beside a marker (#2060, SHORT_NOTE_WORDS).
+    raw = " ".join([RAW] * 4)
+    original = {"final_response": raw + "\n[SILENT]", "pre_transform_response": raw,
                 "response_transformed": True, "completed": True}
     delivered = dict(original)
     captured = {"result": original}
@@ -191,5 +193,5 @@ async def test_receipt_marker_cleanup_is_eligible_only_and_keeps_transform_origi
     finally:
         execution_result.reset(token)
     assert original["silenced"] is False
-    assert original["final_response"] == (RAW if eligible else RAW + "\n[SILENT]")
-    assert original["pre_transform_response"] == RAW
+    assert original["final_response"] == (raw if eligible else raw + "\n[SILENT]")
+    assert original["pre_transform_response"] == raw

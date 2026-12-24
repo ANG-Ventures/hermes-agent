@@ -195,7 +195,7 @@
    "expires": "2027-01-15"
   },
   {
-   "path": "tools/environments/ssh.py",
+   "path": "terminal_backends/ssh.py",
    "scope": "SSHEnvironment._ssh_bulk_download",
    "kind": "ssh",
    "count": 1,
@@ -203,7 +203,7 @@
    "expires": "2027-01-15"
   },
   {
-   "path": "tools/environments/ssh.py",
+   "path": "terminal_backends/ssh.py",
    "scope": "SSHEnvironment._ssh_bulk_upload",
    "kind": "ssh",
    "count": 2,
@@ -211,7 +211,7 @@
    "expires": "2027-01-15"
   },
   {
-   "path": "tools/environments/ssh.py",
+   "path": "terminal_backends/ssh.py",
    "scope": "SSHEnvironment.cleanup",
    "kind": "ssh",
    "count": 1,
