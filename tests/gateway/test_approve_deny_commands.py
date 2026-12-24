@@ -292,6 +292,11 @@ class TestBlockingApprovalE2E:
 
     @pytest.fixture(autouse=True)
     def _manual_approval_mode(self, monkeypatch):
+        # These E2E tests exercise manual gateway blocking; default config is
+        # approvals.mode=smart which may auto-approve/deny via aux LLM before
+        # notify_cb runs (flaky on CI when the LLM is slow or unavailable).
+        # Patch it here only: a second patch from setup_method is undone in the
+        # wrong order and leaves its mock installed for the rest of the process.
         monkeypatch.setattr("tools.approval_context._get_approval_mode", lambda: "manual")
 
     def setup_method(self):
@@ -301,17 +306,6 @@ class TestBlockingApprovalE2E:
         os.environ.pop("HERMES_GATEWAY_SESSION", None)
         os.environ.pop("HERMES_EXEC_ASK", None)
         os.environ.pop("HERMES_SESSION_KEY", None)
-        # These E2E tests exercise manual gateway blocking; default config is
-        # approvals.mode=smart which may auto-approve/deny via aux LLM before
-        # notify_cb runs (flaky on CI when the LLM is slow or unavailable).
-        self._approval_mode_patch = patch(
-            "tools.approval_context._get_approval_mode", return_value="manual"
-        )
-        self._approval_mode_patch.start()
-
-    def teardown_method(self):
-        self._approval_mode_patch.stop()
-
 
     @pytest.mark.parametrize(
         "approval_config",
