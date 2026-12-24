@@ -17,6 +17,7 @@ from tools import approval_context as _ctx
 from tools.approval_detection import (
     _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _SCAN_TIME_DESCRIPTION, _ScanTimeExceeded,
     _deny_command_variants, _scan_time_limit)
+from tools.spill_safety import ensure_spill_dir, write_text_exclusive
 
 logger = logging.getLogger("tools.approval")
 
@@ -72,7 +73,7 @@ def _save_blocked_payload(command: str) -> str | None:
     try:
         from hermes_constants import get_hermes_home
         script_dir = get_hermes_home() / "cache" / "blocked-scripts"
-        script_dir.mkdir(parents=True, exist_ok=True)
+        ensure_spill_dir(script_dir)  # owner-only: the command is saved unredacted
         # Opportunistic cleanup: blocked payloads older than 7 days.
         cutoff = time.time() - 7 * 86400
         for old in script_dir.glob("blocked-*.sh"):
@@ -80,7 +81,8 @@ def _save_blocked_payload(command: str) -> str | None:
                 if old.stat().st_mtime < cutoff:
                     old.unlink()
         path = script_dir / f"blocked-{int(time.time())}-{uuid.uuid4().hex[:8]}.sh"
-        path.write_text(
+        write_text_exclusive(
+            path,
             "#!/usr/bin/env bash\n"
             "# Auto-saved by Hermes: this command exceeded the inline command\n"
             "# parser limit and was blocked from direct execution. Review it,\n"

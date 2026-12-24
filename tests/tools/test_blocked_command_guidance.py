@@ -1,7 +1,10 @@
 """Tests for blocked-command recovery guidance (parser-limit + backgrounding)."""
 
+import os
 
-from tools.approval import _hardline_block_result
+import pytest
+
+from tools.approval import _hardline_block_result, check_all_command_guards
 from tools.approval_detection import _PARSER_LIMIT_DESCRIPTION
 from tools.terminal_tool import _foreground_background_guidance
 from tools import approval_floors
@@ -25,6 +28,24 @@ class TestParserLimitRecovery:
         assert cmd in body
         assert body.startswith("#!/usr/bin/env bash")
         assert f"bash {saved}" in r["message"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_saved_payload_is_owner_only(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        script_dir = tmp_path / ".hermes" / "cache" / "blocked-scripts"
+        script_dir.mkdir(parents=True)
+        script_dir.chmod(0o755)  # as an earlier version left it
+        monkeypatch.setattr("tools.approval_detection._SCAN_TIME_LIMIT_S", -1)
+        old_umask = os.umask(0o022)
+        try:
+            r = check_all_command_guards("printf TOKEN_TEST_VALUE", "local")
+        finally:
+            os.umask(old_umask)
+        assert r["approved"] is False
+        [saved] = script_dir.glob("blocked-*.sh")
+        assert "TOKEN_TEST_VALUE" in saved.read_text()
+        assert saved.stat().st_mode & 0o777 == 0o600
+        assert script_dir.stat().st_mode & 0o777 == 0o700
 
     def test_save_failure_falls_back_to_manual_recipe(self, monkeypatch):
         monkeypatch.setattr(approval_floors, "_save_blocked_payload", lambda c: None)

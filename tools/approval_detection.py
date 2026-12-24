@@ -1431,8 +1431,15 @@ class _ShellWords:
         self.paren_ends: dict[int, int | None] = {}
         self._word_ends: dict[int, int] = {}  # unquoted offset -> end of the word it is in
         self._stripped: dict[int, dict[int, tuple[str, int]]] = {}  # word end -> offset -> (stripped text, from)
-        self._expands = _MAY_EXPAND_RE.search(command) is not None
-        self._quoting = _QUOTING_RE.search(command) is not None
+
+    # Only deobfuscate() asks these: a single read() must not search the whole text.
+    @functools.cached_property
+    def _expands(self) -> bool:
+        return _MAY_EXPAND_RE.search(self.command) is not None
+
+    @functools.cached_property
+    def _quoting(self) -> bool:
+        return _QUOTING_RE.search(self.command) is not None
 
     def read(self, pos: int) -> tuple[int, int, str]:
         command, known = self.command, self._word_ends

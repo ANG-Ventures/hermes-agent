@@ -45,6 +45,16 @@ def test_long_command_is_scanned_quickly(command, limit, monkeypatch):
     assert spent < limit, f"scan took {spent:.1f} CPU seconds"
 
 
+def test_reading_single_words_does_not_search_the_whole_text():
+    """self_repo_guard asks for up to 64 words per command start; at 100,000 characters that took 60 CPU seconds."""
+    command = "echo aaaa bbbb cccc\n" * 2500
+    start = time.thread_time()
+    for pos in range(0, len(command), 5):
+        detection._read_shell_word(command, pos)
+    spent = time.thread_time() - start
+    assert spent < 1.5, f"reading took {spent:.1f} CPU seconds"
+
+
 # --- a scan that runs out of time -------------------------------------------------------------------------
 
 @pytest.fixture
