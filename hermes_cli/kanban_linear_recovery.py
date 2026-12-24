@@ -108,7 +108,8 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
     once, as that exact pair, and is then skipped before its text is looked at (it is never staged).
     ``withheld`` (t_21816ec3): the checkpoint's names of texts Linear was never sent. What Linear holds under such a
     name (an older text, or a write whose reply was lost) is not staged: a card whose own title or body is named
-    becomes a stub, with the comments and links that are not named, whether or not Linear has an issue for it."""
+    becomes a stub, with the comments and links that are not named. Its issue must be there when the checkpoint says
+    Linear confirmed one."""
     from hermes_cli.kanban_linear_checkpoint import STUB_TITLE, Withheld
 
     withheld = withheld or Withheld()
@@ -241,6 +242,8 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset(), wi
             details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]
         pending_links.append((iid, tid, links))
 
+    for tid, iid in withheld.issues.items():
+        _checked(seen_tasks.get(tid) == iid, f"card {tid}: its issue {iid} is missing")
     for tid in sorted(withheld.stubs - set(seen_tasks)):
         # No issue in Linear: a private placeholder id carries the stub in the stage, and `show` reports no issue.
         iid = seen_tasks[tid] = str(uuid.uuid5(uuid.NAMESPACE_URL, prefix + tid))

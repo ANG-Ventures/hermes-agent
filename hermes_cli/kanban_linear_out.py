@@ -789,6 +789,8 @@ def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reaso
 
 def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comments: Any) -> tuple[str, str, int]:
     """Read first, check for a person edit, send once under the stored id, read back. ``(status, reason, sends)``."""
+    from hermes_cli import kanban_linear_checkpoint as cp
+    cp.before_send(conn, transport)
     try:
         remote = transport.read(rev.kind, rev.remote_id)
     except Exception:
@@ -1205,6 +1207,8 @@ def _settled(conn: sqlite3.Connection, card: str, skipped: str) -> tuple[str, st
 
 def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments: Any, tally: dict, stop: Any) -> bool:
     """One batch of :func:`flush_cards`: read, decide, send, read back. True when the reply named an alias error."""
+    from hermes_cli import kanban_linear_checkpoint as cp
+    cp.before_send(conn, transport)
     try:
         try:
             transport.prefetch([rev for _, rev in batch])

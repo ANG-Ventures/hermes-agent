@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+import uuid
 
 import pytest
 
@@ -118,7 +119,8 @@ def test_refused_texts_are_certified_by_name_and_everything_else_is_rebuilt(fake
     assert step["exit"] == 3 and f" withheld_texts=4 ({SIZE}=3, {SECRET}=1); projected" in step["stdout"], step
     held = _witness()["withheld_texts"]
     assert held == {"codes": {SIZE: 3, SECRET: 1}, "texts": _four(ids),
-                    "waiting": {ids["titled"]: {"comments": [ids["behind"]], "links": [ids["good"]]}}}
+                    "waiting": {ids["titled"]: {"comments": [ids["behind"]], "links": [ids["good"]]}},
+                    "issues": {}}
     # Nothing about the refusal changed: not sent, and not claimable.
     assert not [t for t in (BIG_TITLE, BIG_BODY, BIG_COMMENT, FAKE_SECRET) if t in fake.sent_text()]
     with contextlib.closing(kb.connect()) as conn:
@@ -309,6 +311,120 @@ def test_a_text_sent_before_its_value_became_known_is_still_in_linear_and_restor
         assert _show(body)["recovery"]["stub"] is True
 
 
+def test_a_released_text_leaves_the_names_while_another_text_still_holds_its_card(fake, tmp_path, monkeypatch):
+    card = _card(BIG_TITLE, KEYED)
+    _sync()
+    assert [t[1:3] for t in _witness()["withheld_texts"]["texts"]] == [["body", SECRET], ["title", SIZE]]
+    assert _release(card)["exit"] == 0
+    _sync()   # nothing is sent and no generation moves, and still the names are new
+    assert [t[1:3] for t in _witness()["withheld_texts"]["texts"]] == [["title", SIZE]]
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert _names(_show(card)) == [("title", SIZE)]
+
+
+@pytest.mark.parametrize("door", ["linear-sync", "claim", "no transport"])
+def test_a_failed_retry_of_a_released_comment_drops_the_clean_witness_first(fake, tmp_path, monkeypatch, door):
+    card = _card("good", "plain")
+    comment = _comment(card, KEYED)
+    _sync()
+    assert _release(card, f"comment:{comment}")["exit"] == 0
+    before = _path().read_bytes()
+    if door == "no transport":   # nothing can be sent, so what Linear holds is still what the witness says
+        with contextlib.closing(kb.connect()) as conn:
+            assert lo.flush(conn, card, lo._Unavailable("no token")).status == lo.PENDING
+        assert _path().read_bytes() == before
+        return
+    fake.fail_alias["CommentCreate"] = "synthetic failure"
+    if door == "claim":   # publishes nothing itself
+        assert cli("claim", card)["exit"] != 0
+    else:
+        assert "checkpoint: unavailable" in cli("linear-sync")["stdout"]
+    assert not fake.fail_alias and set(_witness()) == LEGACY_KEYS and _witness()["state"] == "pending"
+    with _cold(tmp_path, monkeypatch):
+        refused("checkpoint is pending")
+    assert cli("linear-sync")["exit"] == 0 and _witness()["state"] == "clean"
+
+
+@pytest.mark.parametrize("case", ["comment", "link", "link after the edit"])
+def test_a_failed_send_that_no_refused_text_stopped_is_not_said_to_wait(fake, tmp_path, monkeypatch, case):
+    card, other = _card("good", "plain"), _card("other", "plain")
+    assert _sync()["exit"] == 0
+    if case == "comment":
+        _comment(card, "goes out on the card's old record")
+    elif case == "link":
+        _link(other, card)
+    _edit(card, body=BIG_BODY)
+    if case == "link after the edit":   # sent for its other card
+        _link(other, card, kind="derived-from")
+    fake.fail_alias["CommentCreate" if case == "comment" else "AttachmentCreate"] = "synthetic failure"
+    assert "checkpoint: unavailable: local changes, pause or conflicts remain" in _sync(clean=False)["stdout"]
+    assert not fake.fail_alias
+    _sync()
+    assert _witness()["withheld_texts"]["waiting"] == {}
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        view = _show(card)
+        assert (len(view["comments"]), len(view["parents"])) == ((1, 0) if case == "comment" else (0, 1))
+
+
+def test_a_link_behind_two_refused_cards_waits(fake, tmp_path, monkeypatch):
+    card, other = _card("good", "plain"), _card("other", "plain")
+    assert _sync()["exit"] == 0
+    _edit(card, body=BIG_BODY)
+    _edit(other, body=BIG_BODY)
+    _link(other, card, kind="derived-from")   # a gating link would revise the card after it
+    _sync()
+    assert _witness()["withheld_texts"]["waiting"] == {card: {"comments": [], "links": [other]}}
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert _show(card)["recovery"]["waiting_parents"] == [other]
+
+
+def test_an_unchanged_text_that_stops_its_cards_record_is_named(fake, tmp_path, monkeypatch):
+    card = _card("good", f"it is {OPAQUE}")
+    assert _sync()["exit"] == 0
+    _vault(OPAQUE)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET priority = 90 WHERE id = ?", (card,))
+    assert _sync()["exit"] == 3   # the record carries the text again
+    assert [t[:3] for t in _witness()["withheld_texts"]["texts"]] == [[card, "body", SECRET]]
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert _show(card)["recovery"]["stub"] is True
+    _edit(card, body="plain")
+    assert cli("linear-sync")["exit"] == 0 and set(_witness()) == LEGACY_KEYS
+
+
+def test_the_issue_of_a_stub_that_was_sent_must_still_be_in_linear(fake, tmp_path, monkeypatch):
+    sent, never, _ = _card("sent", "plain"), _card("never sent", BIG_BODY), _card("other", "plain")
+    lost = _card("lost", "plain")
+    _sync()
+    _edit(sent, body=BIG_BODY)
+    _edit(lost, body=BIG_BODY)
+    _sync()
+    issues = {card: _iid(fake, card) for card in (sent, lost)}
+    assert _witness()["withheld_texts"]["issues"] == issues and never not in issues
+    with _cold(tmp_path, monkeypatch):
+        assert "staged=4 " in matched()["stdout"]
+        del fake.issues[issues[lost]]
+        refused(f"card {lost}: its issue {issues[lost]} is missing")
+
+
+def test_an_issue_whose_create_was_never_confirmed_is_not_required(fake, tmp_path, monkeypatch):
+    card, _ = _card("good", "plain"), _card("other", "plain")
+    fake.lose.add("WriteBatch")
+    with monkeypatch.context() as ctx:   # the create landed; neither its reply nor a read-back came
+        ctx.setattr(lt.LinearTransport, "read_attempts", lambda self: 0)
+        _sync(clean=False)
+    _edit(card, body=BIG_BODY)
+    _sync()
+    assert _iid(fake, card) and _witness()["withheld_texts"]["issues"] == {}
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert _show(card)["stage"]["issue_id"] == _iid(fake, card)
+
+
 def test_a_refused_author_label_is_named_like_the_release_verb_names_it(fake, tmp_path, monkeypatch):
     cfg = kb.kanban_home() / "config.yaml"
     cfg.write_text(cfg.read_text() + f'        comment_attribution: {{approved_ref: "{APPROVED}", team_id: {TEAM}, '
@@ -322,6 +438,18 @@ def test_a_refused_author_label_is_named_like_the_release_verb_names_it(fake, tm
         assert _show(card)["comments"] == [] and FAKE_SECRET not in json.dumps(_show(card))
     assert _release(card, f"author:{comment}")["exit"] == 0
     assert cli("linear-sync")["exit"] == 0 and set(_witness()) == LEGACY_KEYS
+
+
+def test_a_known_author_label_holds_its_comment_also_without_attribution(fake):
+    card = _card("good", "plain")
+    _vault(OPAQUE)
+    first = _comment(card, OPAQUE)
+    _sync()                                                                      # refused, so written down as known
+    second = _comment(card, "fine", author=OPAQUE)
+    _sync()
+    assert "fine" not in [c["body"] for c in fake.comments.values()]             # the flush refuses it for its label
+    assert [t[1:3] for t in _witness()["withheld_texts"]["texts"]] == [
+        [f"author:{second}", SECRET], [f"comment:{first}", SECRET]]
 
 
 def test_a_bootstrap_certifies_the_same_names(fake, tmp_path, monkeypatch):
@@ -345,7 +473,8 @@ def test_the_witness_rejects_a_malformed_field(tmp_path):
     base = {"version": cp.FORMAT, "scope": ["default", "w", "t", "n"], "incarnation": "1" * 32, "file": [1, 1],
             "generation": 1, "state": "clean", "digest": "a" * 64, "serial": "2" * 32}
     good = {"codes": {SIZE: 1, SECRET: 1}, "texts": [[card, "comment:5", SECRET, digest], [stub, "title", SIZE, digest]],
-            "waiting": {stub: {"comments": [7, 9], "links": [card]}}}
+            "waiting": {stub: {"comments": [7, 9], "links": [card]}},
+            "issues": {stub: str(uuid.UUID(int=1))}}
     path = tmp_path / "w"
 
     def write(held, **over):
@@ -359,7 +488,9 @@ def test_the_witness_rejects_a_malformed_field(tmp_path):
            {**good, "waiting": {stub: {"comments": [], "links": []}}},
            {**good, "waiting": {stub: {"comments": [9, 7], "links": []}}},
            {**good, "waiting": {stub: {"comments": ["7"], "links": []}}},
-           {**good, "waiting": {stub: {"comments": [], "links": ["good"]}}}]
+           {**good, "waiting": {stub: {"comments": [], "links": ["good"]}}},
+           {k: v for k, v in good.items() if k != "issues"}, {**good, "issues": {card: str(uuid.UUID(int=1))}},
+           {**good, "issues": {stub: "1"}}, {**good, "issues": []}]
     for i, value in ((0, "good"), (1, "comment"), (1, "author:0"), (2, "secret_pattern"), (3, "b")):
         texts = [list(t) for t in good["texts"]]
         texts[0][i] = value
@@ -372,7 +503,8 @@ def test_the_witness_rejects_a_malformed_field(tmp_path):
     with pytest.raises(cp.CheckpointError):   # a certificate only beside the digest that binds it
         cp.read(path)
     # Only a witness with names may pass the old bound.
-    many = {"codes": {SIZE: 60}, "texts": [[f"t_{n:08x}", "body", SIZE, digest] for n in range(60)], "waiting": {}}
+    many = {"codes": {SIZE: 60}, "texts": [[f"t_{n:08x}", "body", SIZE, digest] for n in range(60)], "waiting": {},
+            "issues": {}}
     write(many)
     assert path.stat().st_size > cp.MAX_BYTES and cp.read(path)["withheld_texts"] == many
     path.write_text(json.dumps({**base, "scope": ["d" * 5000, "w", "t", "n"]}))

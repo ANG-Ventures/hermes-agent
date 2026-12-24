@@ -88,9 +88,10 @@ def withheld_count(obj):
 
 # t_21816ec3: the texts the send filter refuses, so Linear does not hold them. ``texts``: ``[card, field, code, sha256 of
 # the local text]``, the field as ``linear-release-secret --field`` names it; ``codes``: how many per code; ``waiting``:
-# per card whose own title or body is refused, the comment ids and link parents that wait behind it. A cold rebuild
-# ignores whatever Linear holds under one of these names and reports the name instead. Absent: none, and the witness
-# reads and digests as before. Only a clean witness carries it, and only such a witness may pass the 4096-byte bound.
+# per card whose own title or body is refused, the comment ids and link parents that wait behind it; ``issues``: the
+# issue id of each such card Linear has confirmed, which a rebuild must find. Otherwise a cold rebuild ignores whatever
+# Linear holds under one of these names and reports the name instead. Absent: none, and the witness reads and digests as
+# before. Only a clean witness carries it, and only such a witness may pass the 4096-byte bound.
 # Code from before the field refuses the witness and every write to its board, so it is written only where the board
 # owner's ``kanban.linear.boards.<slug>`` has this same key ``true``. Without it a refused text keeps the checkpoint
 # pending. Reading the field needs no switch.
@@ -106,8 +107,9 @@ class Withheld:
     """The names in a witness's :data:`TEXTS` field (``None``: no names), for both sides of the comparison."""
 
     def __init__(self, held=None):
-        held = held or {"texts": [], "waiting": {}}
-        self.waiting, self.by_card, self.stubs, self.comments = held["waiting"], {}, set(), set()
+        held = held or {"texts": [], "waiting": {}, "issues": {}}
+        self.waiting, self.issues = held["waiting"], held["issues"]
+        self.by_card, self.stubs, self.comments = {}, set(), set()
         for card, field, code, _ in held["texts"]:
             self.by_card.setdefault(card, []).append([field, code])
             if field in ("title", "body"):
@@ -128,8 +130,9 @@ class Withheld:
 def _texts_ok(held):
     from collections import Counter
 
-    if not (isinstance(held, dict) and set(held) == {"codes", "texts", "waiting"}
+    if not (isinstance(held, dict) and set(held) == {"codes", "texts", "waiting", "issues"}
             and isinstance(held["texts"], list) and held["texts"] and isinstance(held["waiting"], dict)
+            and isinstance(held["issues"], dict)
             and all(isinstance(t, list) and len(t) == 4 and all(isinstance(x, str) for x in t)
                     and _TASK.fullmatch(t[0]) and _FIELD.fullmatch(t[1]) and _CODE.fullmatch(t[2])
                     and _HASH.fullmatch(t[3]) for t in held["texts"])
@@ -138,6 +141,8 @@ def _texts_ok(held):
             and held["codes"] == Counter(t[2] for t in held["texts"])):
         return False
     stubs = {t[0] for t in held["texts"] if t[1] in ("title", "body")}
+    if not all(card in stubs and isinstance(iid, str) and _ISSUE.fullmatch(iid) for card, iid in held["issues"].items()):
+        return False
     return all(card in stubs and isinstance(w, dict) and set(w) == {"comments", "links"}
                and isinstance(w["comments"], list) and isinstance(w["links"], list) and (w["comments"] or w["links"])
                and all(type(c) is int and c >= 1 for c in w["comments"]) and w["comments"] == sorted(set(w["comments"]))
@@ -559,6 +564,27 @@ def invalidate(conn):
         _mark_pending(_path(db), obj)
 
 
+def before_send(conn, tr):
+    """Before a flush sends: mark a clean witness pending unless its names are still exactly what is refused. A release
+    moves no generation, and a send that then fails changes no guarded row. A witness without names needs no look: it is
+    clean only while nothing is unsent. Caller holds the board sync lock."""
+    from hermes_cli import kanban_db as kb
+
+    if not _present(conn) or not hasattr(tr, "refused_texts"):   # a transport that could not be built sends nothing
+        return
+    db, _ = _bound(conn)
+    with kb.write_txn(conn), _lock(_path(db)):
+        obj = read(_path(db))
+        if obj is None or TEXTS not in obj:
+            return
+        try:
+            current = _refused_texts(conn, tr)
+        except CheckpointError:
+            current = None
+        if current != obj[TEXTS]:
+            _mark_pending(_path(db), obj)
+
+
 def forget(conn, kind, keys):
     """t_d94d416c: drop the exact receipts of ``keys``, committed BEFORE a provider write that changes their record
     (the attribution upgrade). Until a fresh scoped read-back confirms the new record no publication can certify the
@@ -639,23 +665,42 @@ def _withheld(links, excluded, cards, sent, known):
 def _refused_texts(conn, tr):
     """The witness's :data:`TEXTS` field; {} when Linear has confirmed every local change.
 
-    Each unconfirmed key must be a refused text, or a comment or link that waits for a card whose own title or body is
-    refused. Anything else unconfirmed (a failed send, a refusal that is not of a text) refuses the checkpoint.
+    Each unconfirmed key must be a refused text, or a comment or link that a card's refused title or body stops. Anything
+    else unconfirmed (a failed send, a refusal that is not of a text) refuses the checkpoint.
     """
     from collections import Counter
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_transport as lt
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
     pending, judged, texts, waiting = unconfirmed(conn, draining=True), {}, set(), {}
-    excluded = lo.excluded_cards(conn) if pending else set()
+    if not pending:
+        return {}
+    excluded = lo.excluded_cards(conn)
+    issues = {card: lt.linear_id(rid) for card, rid in conn.execute(
+        "SELECT key, remote_id FROM kanban_linear_out_sent JOIN kanban_linear_out_confirmed USING (kind, key) "
+        "WHERE kind = 'card'")}
+    order = {(kind, key): (rev, kind, key) for kind, key, rev in conn.execute(
+        "SELECT kind, key, generation FROM kanban_capture_dirty")}
 
     def refused(kind, key, state):
         if (kind, key) not in judged:
             try:
-                judged[(kind, key)] = tr.refused_texts(kind, key, state) if state else []
+                judged[(kind, key)] = tr.refused_texts(kind, key, state, f"{kind}:{key}" in pending) if state else []
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"{kind} {key}: {exc.code}") from exc
         return judged[(kind, key)]
+
+    def card_texts(card):
+        return refused("card", card, cap._state(conn, "card", card))
+
+    def stopped(card, ref, ends):
+        """Is ``ref``, a comment or link on the refused ``card``, stopped by a refused text (``kanban_linear_out.flush``)?
+        Without an issue in Linear, or with a record there that cannot be written again: yes. Else it goes out on the
+        card's old record, unless it is newer than the refused revision of every card in ``ends``, whose queues hold it.
+        Not stopped and still unsent: its own send failed."""
+        return (card not in issues or f"card:{card}" not in pending or tr.pending_issue_ack(card)
+                or any(lo.sr.known(conn, lo.confirmed_guard(conn, card, f) or "") for f in lo.TEXT_FIELDS)
+                or all(f"card:{end}" in pending and order[ref] > order[("card", end)] and card_texts(end) for end in ends))
 
     for ref in sorted(pending):
         kind, _, key = ref.partition(":")
@@ -668,14 +713,15 @@ def _refused_texts(conn, tr):
             card = key if kind == "card" else (state or {}).get("task_id")
             mine, wait = refused(kind, key, state), ("comments", int(key) if kind == "comment" else 0)
         if not mine:
-            mine = refused("card", card, cap._state(conn, "card", card)) if card and kind != "card" else []
-            _require(mine, UNSETTLED)
+            mine = card_texts(card) if card and kind != "card" else []
+            _require(mine and stopped(card, (kind, key), key.split(">") if kind == "link" else [card]), UNSETTLED)
             waiting.setdefault(card, {"comments": [], "links": []})[wait[0]].append(wait[1])
         texts.update((card, *text) for text in mine)
     if not texts:
         return {}
     return {"codes": dict(Counter(t[2] for t in texts)), "texts": [list(t) for t in sorted(texts)],
-            "waiting": {card: {k: sorted(v) for k, v in w.items()} for card, w in waiting.items()}}
+            "waiting": {card: {k: sorted(v) for k, v in w.items()} for card, w in waiting.items()},
+            "issues": {t[0]: issues[t[0]] for t in texts if t[1] in ("title", "body") and t[0] in issues}}
 
 
 def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), withheld=None, refused=None):
@@ -881,7 +927,9 @@ def publish(conn, board, settings, enrollment, tr):
                 if now.revision != obj["generation"]:
                     _mark_pending(path, obj)
                     raise CheckpointError("clean checkpoint and local generation disagree")
-                return obj
+                if obj.get(TEXTS, {}) == (refused or {}):
+                    return obj
+                obj = _changed(path, obj, "pending")   # a release moves no generation: certify today's names
             return _certify(path, conn, tr, {**obj, "generation": now.revision}, excluded_pairs(obj), refused)
 
 

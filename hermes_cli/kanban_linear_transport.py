@@ -1403,19 +1403,19 @@ class LinearTransport:
                 self.last_refusal = f"{rev.kind} {rev.key}: {reason}"
         return self.last_refusal
 
-    def refused_texts(self, kind: str, key: str, state: dict) -> list:
-        """t_21816ec3: every text of the card or comment ``key`` the next flush refuses, ``[(field, code, hash)]``:
-        the field as ``linear-release-secret --field`` names it, the code without that field, the sha256 of the local
-        text. The answer of ``kanban_linear_out._refusal`` (its memory of refused texts and the confirmed pair
-        included), but of every field and with no write, so the checkpoint can ask inside its own transaction.
+    def refused_texts(self, kind: str, key: str, state: dict, pending: bool) -> list:
+        """t_21816ec3: every text of the card or comment ``key`` a send refuses, ``[(field, code, hash)]``: the field as
+        ``linear-release-secret --field`` names it, the code without that field, the sha256 of the local text. The
+        answer of ``kanban_linear_out._refusal`` (its memory of refused texts included) and of :meth:`_send_card`, but
+        of every field and with no write, so the checkpoint can ask inside its own transaction. ``pending``: the key
+        itself is unsent. A card's record carries its texts again, so they are judged also when only its priority
+        changed; for a card with nothing unsent only a remembered refusal still counts.
         Raises :class:`TransportRefused` when the secret stores cannot be read: that says nothing about a text."""
         released = self._released(kind, key)
         if kind == "card":
             local = lo._text_values({f: state.get(f) for f in lo.TEXT_FIELDS})
             wire = dict(zip(lo.TEXT_FIELDS, self._wire(key, state.get("title"), state.get("body"))))
-            held = lo._rows(self.conn, key)
-            # Text Linear is confirmed to hold is not judged again: only a remembered refusal still counts for it.
-            judged = () if all(held.get(f, (None,))[0] == lo.text_hash(local[f]) for f in local) else tuple(local)
+            judged = tuple(local) if pending else ()
         else:
             local = wire = {"comment": state.get("body"), "author": state.get("author"),
                             "created_at": state.get("created_at")}
