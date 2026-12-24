@@ -89,7 +89,8 @@ def _normalize_questions(questions) -> tuple:
             "qid": f"q{index}", "question": text,
             "choices": mark_recommended(list(choices)) if choices else None,
             "choices_offered": list(choices) if choices else None,
-            "multi_select": bool(item.get("multi_select")) and bool(choices)})
+            "multi_select": bool(item.get("multi_select")) and bool(choices),
+            "blocking": item.get("blocking") is True})
     return normalized, None
 
 
@@ -137,6 +138,7 @@ def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
             return None, (f"{where}: wait=false allows {ASK_QUESTION_CHARS} characters for the question and "
                           f"{ASK_CHOICE_CHARS} per choice. Put the detail in your message.")
         asks.append({"question": entry["question"], "choices": choices, "irreversible": item["irreversible"],
+                     "blocking": entry["blocking"],
                      "prefix": f"{index + 1}. " if len(questions) > 1 else ""})
     return asks, None
 
@@ -257,6 +259,14 @@ CLARIFY_SCHEMA = {
                                 "Required with wait=false. true if any answer "
                                 "spends money or starts something that cannot "
                                 "be undone: no buttons, the user types it."
+                            ),
+                        },
+                        "blocking": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional. true if work is stopped until the "
+                                "user answers: he may be texted, then "
+                                "called, while he is away."
                             ),
                         },
                     },

@@ -34,7 +34,8 @@ async def test_question_is_posted_only_after_the_turns_delivery():
 
     agent = SimpleNamespace(clarify_callback=_would_block, ask_callback=runner._ask_callback)
     result = json.loads(INLINE_TOOL_EXECUTORS["clarify"](agent, {
-        "wait": False, "questions": [{"question": "Ship?", "choices": ["Yes", "No"], "irreversible": False}]}, None))
+        "wait": False, "questions": [{"question": "Ship?", "choices": ["Yes", "No"], "irreversible": False,
+                                         "blocking": True}]}, None))
 
     assert result["outcome"] == "posted"
     adapter.send.assert_not_awaited()

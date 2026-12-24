@@ -203,3 +203,18 @@ def test_skip_hint_only_on_messaging_platforms(platform, hinted):
         runner._clarify_callback_sync(_ONE_QUESTION)
     assert adapter.asked[0].startswith("Pick one")
     assert ("skip" in adapter.asked[0]) is hinted, adapter.asked
+
+
+def test_a_question_that_raises_is_closed(monkeypatch):
+    """Otherwise ``owner_reach`` would text the owner about a question nobody waits on."""
+    from gateway import run_turn_runner
+    closed = []
+    monkeypatch.setattr(run_turn_runner.Asked, "closed", lambda self: closed.append(self.questions))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("card")
+
+    monkeypatch.setattr(run_turn_runner.TurnRunner, "_ask_clarify_question", boom)
+    with pytest.raises(RuntimeError):
+        _run_clarify(_CardAdapter(), questions=[{**_ONE_QUESTION[0], "blocking": True}])
+    assert closed == [["Pick one"]]

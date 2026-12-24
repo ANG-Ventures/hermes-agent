@@ -72,6 +72,46 @@ class CardAdapter(PluginAdapter): ...
 
 See [`PluginAdapter`](./platform.md#plugin-adapter).
 
+### CardAdapter.intake_age [#card-adapter-intake-age]
+
+Seconds since everything people had sent was certainly read here; None: unknown. Only an adapter that reports every inbound event from one place may give a number.
+
+```python
+CardAdapter.intake_age: Optional[float]
+```
+
+### CardAdapter.intake_owner_ids [#card-adapter-intake-owner-ids]
+
+The owner's user ids on this platform; empty while owner reach is off.
+
+```python
+CardAdapter.intake_owner_ids: frozenset[str]
+```
+
+### CardAdapter.read_intake [#card-adapter-read-intake]
+
+Run `read(*args)`, the adapter's own look at raw input. Never raises: a failure counts as a gap.
+
+```python
+CardAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
+```
+
+### CardAdapter.note_inbound [#card-adapter-note-inbound]
+
+Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+
+```python
+CardAdapter.note_inbound(user_id: Any, kind: str) -> None
+```
+
+### CardAdapter.note_intake_gap [#card-adapter-note-intake-gap]
+
+Events may be lost, or one came without saying who sent it. Never raises.
+
+```python
+CardAdapter.note_intake_gap(why: str) -> None
+```
+
 ### CardAdapter.connect [#card-adapter-connect]
 
 Connect the transport and mark the platform connected.
@@ -361,6 +401,46 @@ PluginAdapter(config: PlatformConfig, platform: Platform, transport: PlatformAda
 ```
 
 See [`Platform`](./platform.md#platform), [`PlatformAdapter`](./platform.md#platform-adapter).
+
+### PluginAdapter.intake_age [#plugin-adapter-intake-age]
+
+Seconds since everything people had sent was certainly read here; None: unknown. Only an adapter that reports every inbound event from one place may give a number.
+
+```python
+PluginAdapter.intake_age: Optional[float]
+```
+
+### PluginAdapter.intake_owner_ids [#plugin-adapter-intake-owner-ids]
+
+The owner's user ids on this platform; empty while owner reach is off.
+
+```python
+PluginAdapter.intake_owner_ids: frozenset[str]
+```
+
+### PluginAdapter.read_intake [#plugin-adapter-read-intake]
+
+Run `read(*args)`, the adapter's own look at raw input. Never raises: a failure counts as a gap.
+
+```python
+PluginAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
+```
+
+### PluginAdapter.note_inbound [#plugin-adapter-note-inbound]
+
+Call where all input of the platform passes, before any filter, merge or queue. Never raises.
+
+```python
+PluginAdapter.note_inbound(user_id: Any, kind: str) -> None
+```
+
+### PluginAdapter.note_intake_gap [#plugin-adapter-note-intake-gap]
+
+Events may be lost, or one came without saying who sent it. Never raises.
+
+```python
+PluginAdapter.note_intake_gap(why: str) -> None
+```
 
 ### PluginAdapter.connect [#plugin-adapter-connect]
 
