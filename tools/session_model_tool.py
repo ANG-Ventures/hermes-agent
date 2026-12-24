@@ -12,7 +12,8 @@ Every part is validated before anything is queued, so a refused part queues noth
 the handlers post their usual confirmation lines to the chat when they run.
 
 With ``target`` the same change lands in another chat of this gateway (``_switch_agent_route_target``): the
-consent is still read from the calling chat, and the sender must be a listed slash-command admin there.
+consent is still read from the calling chat and must name the target by its id (a Discord mention carries it),
+and the sender must be a listed slash-command admin there. A target in mid-turn is refused.
 
 Gateway sessions only: cron jobs, kanban workers and delegate children have their own model
 routing and are refused.
@@ -339,17 +340,9 @@ def _switch_target(runner, target_key: str, source, commands: list, out: dict) -
         return tool_error(f"could not switch {target_key}: {type(exc).__name__}: {exc}")
     if done.get("refused"):
         return tool_error(f"{target_key}: {done['refused']}")
-    status = out["now"] = runner._agent_route_status(target_key)
-    if done.get("queued"):
-        out["applies"] = ("that chat is mid-turn: applied when that turn ends, without a restart; read it back "
-                          "then with action=get and this target")
-        return json.dumps(out, ensure_ascii=False)
-    landed = {}
-    if wanted := out.get("model"):
-        landed["model"] = "/model" in done["landed"] and (status["model"]["provider"], status["model"]["model"]) == (
-            wanted["provider"], wanted["model"])
-    if wanted := out.get("effort"):
-        landed["effort"] = "/reasoning" in done["landed"] and status["effort"]["effort"] == wanted["level"]
+    out["now"] = runner._agent_route_status(target_key)
+    landed = {name: command in done["landed"]
+              for name, command in (("model", "/model"), ("effort", "/reasoning")) if name in out}
     if not any(landed.values()):
         return tool_error(f"nothing landed in {target_key}: " + " ".join(done["replies"]))
     for name, ok in landed.items():
@@ -404,6 +397,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         return tool_error("speed is set in that chat; with target, give only model and effort. Nothing changed.")
     model_result = None
     texts = _turn_texts(runner, session_key)
+    effort_text = _deciding_text("effort", _ALL_EFFORT_WORDS, texts)
+    consents = []  # the text each accepted model / effort was read from
 
     commands, out = [], {"success": True, **named, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -415,8 +410,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if not user_asked_for(_model_words(model), model_text, copula_denial=True):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only to a model "
                               "the user asked for. If they did ask, ask them to type /model NAME --session.")
-        model, flag_level, dropped, error = _split_reasoning(
-            model, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
+        consents.append(model_text)
+        model, flag_level, dropped, error = _split_reasoning(model, effort_text)
         if error is None and flag_level and effort:
             error = "give the effort once, in effort, not also as --reasoning in model."
         if error is not None:
@@ -432,12 +427,14 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if dropped:
             out["model"]["dropped"] = f"{dropped} (the user's message does not name this effort)"
         if flag_level:  # its own command, after /model: an effort never rides with /model in chat
+            consents.append(effort_text)
             commands.append(f"/reasoning {flag_level}")
             out["effort"] = {"requested": f"--reasoning {flag_level}", "level": flag_level}
     if effort:
-        level, error = normalize_effort(effort, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
+        level, error = normalize_effort(effort, effort_text)
         if error is not None:
             return tool_error(error)
+        consents.append(effort_text)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     if speed:
@@ -454,6 +451,10 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
         out["speed"] = {"requested": speed, "tier": tier}
     if target_key:
+        chat_id = str(target_source.thread_id or target_source.chat_id)
+        if not all(user_asked_for(re.escape(chat_id), text, copula_denial=True) for text in consents):
+            return tool_error(f"the user's message this turn does not name chat {chat_id} with the setting; nothing "
+                              "changed. If they meant that chat, ask them to name it by mention or id.")
         return _switch_target(runner, target_key, target_source, commands, out)
     try:
         user_id = get_session_env("HERMES_SESSION_USER_ID", "")
@@ -509,7 +510,8 @@ SESSION_MODEL_SCHEMA = {
                 "description": "Another chat of this gateway to read or change instead of this one: "
                                "'<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its "
                                "session key (a Telegram topic: only its session key). Omit for this chat. Only for a "
-                               "user on that platform's admin list; model and effort only, not speed.",
+                               "user on that platform's admin list; model and effort only, not speed. set needs that "
+                               "chat's mention or id in the user's message, and the chat idle.",
             },
         },
         "required": ["action"],

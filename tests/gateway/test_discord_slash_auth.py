@@ -612,8 +612,8 @@ async def test_chat_refusal_is_the_slash_gates_channel_lists(adapter, monkeypatc
 
     adapter._client.get_channel, adapter._client.fetch_channel = channels.get, fetch
 
-    async def ask(chat_id):
-        return await adapter.chat_refusal(SimpleNamespace(chat_id=chat_id))
+    async def ask(chat_id, thread_id=None):
+        return await adapter.chat_refusal(SimpleNamespace(chat_id=chat_id, thread_id=thread_id))
 
     assert await ask("888") is None and await ask("777") is None
     monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "555,#looper")  # by a thread's parent, and by name
@@ -622,3 +622,17 @@ async def test_chat_refusal_is_the_slash_gates_channel_lists(adapter, monkeypatc
     monkeypatch.setenv("DISCORD_ALLOWED_CHANNELS", "555")
     assert await ask("777") is None and "ALLOWED_CHANNELS" in await ask("888")
     assert "could not be read" in await ask("999")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ignored,refused", [("200", True), ("100", True), ("300", False)])
+async def test_chat_refusal_gates_the_thread_itself_and_its_parent(adapter, monkeypatch, ignored, refused):
+    """An origin that stores the parent as chat_id and the thread as thread_id."""
+    import discord
+
+    thread = discord.Thread()
+    thread.id, thread.parent_id = 200, 100
+    adapter._client.get_channel = {200: thread, 100: SimpleNamespace(id=100, name="parent")}.get
+    monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", ignored)
+    out = await adapter.chat_refusal(SimpleNamespace(chat_id="100", thread_id="200"))
+    assert (out is not None and "IGNORED" in out) if refused else out is None

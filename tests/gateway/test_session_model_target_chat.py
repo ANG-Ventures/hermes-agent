@@ -18,7 +18,7 @@ from tests.gateway.test_model_switch_reply_first import _Harness, _drained, _swi
 from tests.gateway.test_turn_lease_flush_window import _wait_for as _wait_5s
 
 OWNER, LOOPER = "u1", "-100777"
-ASK = "put the looper channel on gpt-5.5 at high effort"
+ASK = f"put the looper channel {LOOPER} on gpt-5.5 at high effort"
 SET = {"action": "set", "model": "gpt-5.5", "effort": "high"}
 
 
@@ -56,7 +56,7 @@ class _Rig(_Harness):
                 self.hold = asyncio.Event()
                 await self.hold.wait()
             elif event.source.chat_id == "12345":
-                runner._running_agents[key] = SimpleNamespace(_turn_user_row={"content": event.text})
+                runner._running_agents[key] = SimpleNamespace(_turn_sender_words=(event.text,))
                 runner._gateway_loop = asyncio.get_running_loop()
                 self.outs.append(await asyncio.to_thread(self._tool, key, event.source.user_id))
                 runner._running_agents.pop(key, None)
@@ -195,35 +195,55 @@ async def test_another_users_session_is_refused_to_an_admin_too(tmp_path, monkey
     h.assert_nothing_written(looper, other_dm)
 
 
-async def _busy(h, looper):
-    """A running turn in the target, its generation bound as the real turn start does."""
-    await h.adapter.handle_message(_event("long turn", _src(LOOPER), internal=True))
-    await _wait_for(lambda: h.hold is not None, "the target's running turn")
-    h.adapter._active_sessions[looper]._hermes_run_generation = 1
-
-
 @pytest.mark.asyncio
-async def test_a_busy_target_keeps_its_turn_and_switches_when_it_ends(tmp_path, monkeypatch):
+async def test_a_busy_target_is_refused_and_nothing_lands_when_its_turn_ends(tmp_path, monkeypatch):
     h = _Rig(tmp_path, monkeypatch)
     looper = await h.chat(_src(LOOPER))
-    await _busy(h, looper)
+    await h.adapter.handle_message(_event("long turn", _src(LOOPER), internal=True))
+    await _wait_for(lambda: h.hold is not None, "the target's running turn")
+    h.adapter._active_sessions[looper]._hermes_run_generation = 1  # as the real turn start binds it
     out = await h.ask(target=looper)
-    assert out["status"] == "queued" and "mid-turn" in out["applies"], out
-    assert out["now"]["queued_for_next_turn"] == ["/model gpt-5.5 --session", "/reasoning high"]
-    h.assert_nothing_written(looper)
+    assert "that chat is mid-turn; nothing changed, ask again when it is idle" in out["error"], out
     h.hold.set()
-    await _wait_for(lambda: h.pinned(looper) == "gpt-5.5", "the kept /model to land")
     await _drained(h, 60.0)
     assert next(t for t in h.turns if t[0] == "long turn")[1] == "old-model"
-    await h.adapter.handle_message(_event("tick", _src(LOOPER), internal=True))
-    await _wait_for(lambda: h.turns[-1][0] == "tick", "the timer turn")
-    assert h.turns[-1] == ("tick", "gpt-5.5", "high")
+    h.assert_nothing_written(looper)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy", [False, True])
-async def test_effort_never_lands_without_the_model_it_was_asked_with(tmp_path, monkeypatch, busy):
-    """The switch waits for a confirmation: /reasoning must not change the old route, idle or replayed."""
+@pytest.mark.parametrize("text,ok", [
+    ("switch <#777123> to gpt-5.5 at high effort", True),
+    ("switch this chat to gpt-5.5 at high effort", False),
+    ("switch <#7771234> to gpt-5.5 at high effort", False),
+    ("switch this chat to gpt-5.5 at high effort, not <#777123>", False),
+])
+async def test_the_owners_message_must_name_the_target(tmp_path, monkeypatch, text, ok):
+    h = _Rig(tmp_path, monkeypatch)
+    chat = await h.chat(_src("777123"))
+    out = await h.ask(text=text, target=chat)
+    await _drained(h, 60.0)
+    if ok:
+        assert out["status"] == "applied" and h.pinned(chat) == "gpt-5.5", out
+    else:
+        assert "does not name chat 777123" in out["error"] and "\n" not in out["error"]
+        h.assert_nothing_written(chat, h.runner._session_key_for_source(_src()))
+
+
+@pytest.mark.asyncio
+async def test_a_steer_that_changes_the_setting_must_name_the_target_too(tmp_path, monkeypatch):
+    """The setting is read from the steer, so the opener's mention of the target does not carry over."""
+    h = _Rig(tmp_path, monkeypatch)
+    looper = await h.chat(_src(LOOPER))
+    monkeypatch.setattr("gateway.run_busy.turn_steer_texts", lambda *_a: ["actually medium effort for this chat"])
+    out = await h.ask(target=looper, effort="medium")
+    assert "does not name chat" in out["error"]
+    await _drained(h, 60.0)
+    h.assert_nothing_written(looper)
+
+
+@pytest.mark.asyncio
+async def test_effort_never_lands_without_the_model_it_was_asked_with(tmp_path, monkeypatch):
+    """The switch waits for a confirmation: /reasoning must not change the old route."""
     h = _Rig(tmp_path, monkeypatch)
     looper = await h.chat(_src(LOOPER))
 
@@ -231,14 +251,8 @@ async def test_effort_never_lands_without_the_model_it_was_asked_with(tmp_path, 
         return "confirm this switch?"
 
     h.runner._handle_model_command = confirm
-    if busy:
-        await _busy(h, looper)
     out = await h.ask(target=looper)
-    if busy:
-        assert out["status"] == "queued", out
-        h.hold.set()
-    else:
-        assert "nothing landed" in out["error"] and "confirm this switch?" in out["error"]
+    assert "nothing landed" in out["error"] and "confirm this switch?" in out["error"]
     await _wait_for(lambda: h.sent_with("Not applied: /reasoning"), "the stop line")
     await _drained(h, 60.0)
     state = h.runner._peek_session_state(looper)
@@ -336,7 +350,7 @@ async def test_the_short_form_is_the_exact_chat_address(tmp_path, monkeypatch):
     assert "no session for it" in (await h.ask(target=f"telegram:{LOOPER}"))["error"]  # nor is the chat its topic
     await _drained(h, 60.0)
     h.assert_nothing_written(topic)
-    assert (await h.ask(target=topic))["status"] == "applied"
+    assert (await h.ask(text=ASK + " topic 42", target=topic))["status"] == "applied"
     await _drained(h, 60.0)
 
     def resolve(target):

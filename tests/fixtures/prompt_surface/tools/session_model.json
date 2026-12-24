@@ -23,7 +23,7 @@
         "type": "string"
       },
       "target": {
-        "description": "Another chat of this gateway to read or change instead of this one: '<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its session key (a Telegram topic: only its session key). Omit for this chat. Only for a user on that platform's admin list; model and effort only, not speed.",
+        "description": "Another chat of this gateway to read or change instead of this one: '<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its session key (a Telegram topic: only its session key). Omit for this chat. Only for a user on that platform's admin list; model and effort only, not speed. set needs that chat's mention or id in the user's message, and the chat idle.",
         "type": "string"
       }
     },

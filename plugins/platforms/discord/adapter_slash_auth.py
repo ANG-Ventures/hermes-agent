@@ -94,11 +94,12 @@ class DiscordSlashAuthMixin:
         """Why this adapter does not serve ``source``'s chat now, or None (session_model ``target``): the
         slash gate's channel lists. Who may ask is the gateway's admin check, not this."""
         self._refresh_live_gates()
+        channel_id = source.thread_id or source.chat_id  # a thread is gated as itself and by its parent
         try:
-            channel = await self._resolve_channel(source.chat_id)
+            channel = await self._resolve_channel(channel_id)
         except Exception as exc:  # deleted, or no longer visible to the bot
-            return f"Discord channel {source.chat_id} could not be read ({type(exc).__name__})"
-        return None if isinstance(channel, discord.DMChannel) else self._slash_channel_gate(channel, source.chat_id)[0]
+            return f"Discord channel {channel_id} could not be read ({type(exc).__name__})"
+        return None if isinstance(channel, discord.DMChannel) else self._slash_channel_gate(channel, channel_id)[0]
 
     def _slash_role_grant(self, interaction: discord.Interaction) -> bool:
         """``role_authorized`` for an event built from ``interaction``, with the message path's

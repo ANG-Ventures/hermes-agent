@@ -1072,19 +1072,17 @@ class GatewayModelCommandsMixin:
             return t("gateway.fast.preference_unavailable", route="<unreadable>")
         return self._fast_selection_refusal(tier, False, ctx)
 
-    def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "",
-                                   source=None) -> Optional[str]:
+    def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "") -> Optional[str]:
         """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``, ``/fast <tier>``) through the typed
         handlers at this session's next turn boundary: as the adapter's post-delivery callback,
         after the running turn's reply is sent and before the next message is taken. The running
         turn keeps its model. Returns None when queued, else the refusal line. Call ON the loop.
 
         ``user_id`` is the user whose message opened this turn: the commands run as that user, under
-        the same slash-command access policy as if they had typed them. ``source`` is given instead when
-        another chat orders it (``_switch_agent_route_target``).
+        the same slash-command access policy as if they had typed them.
 
         One pending request per session: a later call in the same turn replaces the commands."""
-        source = source or self._agent_route_source(session_key)
+        source = self._agent_route_source(session_key)
         if source is None:
             return "this session has no routing origin; ask the user to type /model instead"
         if user_id and str(getattr(source, "user_id", "") or "") != str(user_id):
@@ -1108,7 +1106,7 @@ class GatewayModelCommandsMixin:
         generation = getattr(active, "_hermes_run_generation", None)
         pending = self.__dict__.setdefault("_agent_route_requests", {})
         prior = pending.get(session_key)
-        pending[session_key] = {"commands": list(commands), "generation": generation, "source": source}
+        pending[session_key] = {"commands": list(commands), "generation": generation}
         if prior is not None and prior.get("generation") == generation:
             return None  # the callback registered earlier this turn reads the new commands
         ctx = contextvars.copy_context()
@@ -1117,7 +1115,7 @@ class GatewayModelCommandsMixin:
             request = pending.pop(session_key, None)
             if not request:
                 return
-            await self._run_agent_route_commands(session_key, request["source"], list(request["commands"]))
+            await self._run_agent_route_commands(session_key, source, list(request["commands"]))
 
         async def _after_delivery() -> None:
             # A fresh task: never the adapter's session task, so /model saves before it returns
@@ -1244,21 +1242,16 @@ class GatewayModelCommandsMixin:
         return await check(source)
 
     async def _switch_agent_route_target(self, session_key: str, source, commands: list) -> dict:
-        """Run ``commands`` as one batch in another chat of this gateway: now when it is idle, holding its
-        session guard as a typed command does, else at the end of its running turn
-        (``_queue_agent_route_request``). ``{"refused"}``, ``{"queued"}`` or the batch's result."""
+        """Run ``commands`` as one batch in another, idle chat of this gateway, holding its session guard as a
+        typed command does. ``{"refused"}`` (it is busy) or the batch's result."""
         from gateway.session_context import reset_session_vars
 
         reset_session_vars()  # this task's context is a copy of the CALLING chat's
         adapter = self._delivery_adapter_for(source)
         key = adapter._source_session_key(source)
         adapter._heal_stale_session_lock(key)
-        active = adapter._active_sessions.get(key)
-        if active is not None and getattr(active, "_hermes_run_generation", None) is not None:
-            refused = self._queue_agent_route_request(session_key, commands, source=source)
-            return {"refused": refused} if refused else {"queued": True}
-        if active is not None or self._is_session_running(session_key):  # no turn end to hang the batch on
-            return {"refused": "that chat is busy and not in a turn that can take this; nothing changed, ask again."}
+        if adapter._active_sessions.get(key) is not None or self._is_session_running(session_key):
+            return {"refused": "that chat is mid-turn; nothing changed, ask again when it is idle."}
         if adapter._session_task_is_stale(key):  # a finished owner would get the guard below healed away
             adapter._session_tasks.pop(key, None)
         guard = adapter._active_sessions[key] = asyncio.Event()
