@@ -12,6 +12,7 @@ card, and then only for :func:`opted_in` and :func:`stub_argv`.
 from __future__ import annotations
 
 import base64
+import gzip
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -127,23 +129,39 @@ def _plugin_file(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
     return None if skip or name.startswith("test_") else info
 
 
+class _HomeTar(tarfile.TarFile):
+    def gettarinfo(self, name=None, arcname=None, fileobj=None):
+        """None, which ``add`` skips, for a link whose target is gone: ``add`` stats it before any filter runs."""
+        try:
+            return super().gettarinfo(name, arcname, fileobj)
+        except OSError as exc:
+            _log(f"not sent: {arcname} ({exc.strerror})")
+            return None
+
+
 def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
-    """Add ``home/rel``, following links only inside it: a link that resolves anywhere else, and ``auth.json`` under
-    any name, is skipped and logged. The profile's ``plugins`` directory itself may be a link (it is, fleet-wide)."""
+    """Add ``home/rel``, following links only inside it: a link that resolves anywhere else or nowhere, and any
+    profile's ``auth.json`` under any name, is skipped and logged. Two links are followed out of the profile: its
+    ``plugins`` directory (one for the whole fleet) and a ``SOUL.md`` that is another profile's ``SOUL.md``."""
+    from hermes_constants import fleet_home_for
     top, _, rest = rel.partition("/")
     root = (home / top).resolve() / rest if rest else home.resolve() / rel
-    auth = home / "auth.json"
+    fleet = fleet_home_for(home.resolve())
+    soul = root.resolve()
+    if rel == soul.name == "SOUL.md" and soul.parent.parent == fleet / "profiles" and soul.is_file():
+        root = soul
+    auth = [a for a in (home / "auth.json", fleet / "auth.json", *fleet.glob("profiles/*/auth.json")) if a.exists()]
 
     def own(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
         path = root / info.name[len(rel):].lstrip("/")
         real = path.resolve()
         if (root.resolve() != root or not real.is_relative_to(root) or "auth.json" in (path.name, real.name)
-                or (auth.exists() and real.samefile(auth))):
+                or any(real.samefile(a) for a in auth)):
             _log(f"not sent: {info.name} (resolves to {real})")
             return None
         return _plugin_file(info)
 
-    if root.exists():
+    if os.path.lexists(root):
         tar.add(root, arcname=rel, filter=own)
 
 
@@ -154,7 +172,7 @@ def home_tar(home: Path) -> bytes:
     cfg = read_user_config_raw(home / "config.yaml")
     text = yaml.safe_dump(derive_config(cfg), sort_keys=False).encode()
     out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz", dereference=True) as tar:
+    with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
         info = tarfile.TarInfo("config.yaml")
         info.size, info.mode = len(text), 0o600
         tar.addfile(info, io.BytesIO(text))
@@ -191,6 +209,34 @@ def ssh_argv(commit: str, task_id: str) -> list[str]:
 
 def _log(msg: str) -> None:
     print(f"[loop-stub] {msg}", flush=True)
+
+
+def import_transcript(data: bytes) -> tuple[int, int, int]:
+    """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
+    session already here is left as it is; one that could not be exported counts only in the last number. The file is
+    checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
+    refuses a session over 5 MiB and drops its usage rows."""
+    from persistence.conversation.sessions import SessionWindow
+    from persistence_assembly import (
+        AdminUnsupported, open_persistence_reader, open_profile_repair, open_store_admin, profile_scope)
+    from hermes_cli.sessions_repair_profiles import _parents_first
+    with tempfile.TemporaryDirectory(prefix="loop-transcript-") as tmp:
+        path = Path(tmp) / "state.db"
+        path.write_bytes(data)
+        admin = open_store_admin(path)
+        source = open_profile_repair(profile_scope(home=path.parent), read_only=True)
+        target = open_profile_repair(profile_scope(), read_only=False)
+        if (isinstance(admin, AdminUnsupported) or isinstance(source, AdminUnsupported)
+                or isinstance(target, AdminUnsupported)):
+            raise ValueError("this profile's store takes no moved session")
+        check = admin.verify_file(path)
+        if check["valid"] is not True:
+            raise ValueError(check["message"])
+        with open_persistence_reader(path) as store:
+            ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
+        sent = _parents_first([p for p in map(source.export_session_for_move, ids) if p is not None])
+    landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
+    return landed.count("imported"), landed.count("present"), len(ids)
 
 
 class Stub:
@@ -256,6 +302,18 @@ class Stub:
         import logging
         from agent.turn_finalizer import _record_kanban_budget_exhausted
         _record_kanban_budget_exhausted(self.task, msg["used"], msg["max"], logging.getLogger(__name__))
+
+    def on_transcript(self, msg: dict) -> bool:
+        """Whether every session of the run's store is in the profile's store now. False never changes the run's exit."""
+        try:
+            added, present, total = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
+        except Exception as exc:
+            _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
+            return False
+        whole = added + present == total
+        _log(f"transcript: {added} added, {present} present, of {total} sessions"
+             + ("" if whole else f"; incomplete, it stays on {self.host}"))
+        return whole
 
     def on_exit(self, msg: dict) -> None:
         from hermes_cli.kanban_worker_exit import write_exit_status
