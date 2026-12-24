@@ -56,7 +56,8 @@ class ChildStarter:
         self.started: dict[int, Future] = {}
         self._lease: Any = None
         self._left = False
-        self.notices: Optional[FailureNotices] = None  # early failure reports, set by the caller
+        self.notices: FailureNotices  # early failure reports, set by the caller before the first build
+        self._n_tasks = len(task_list)
 
     def future(self, i: int, task: dict[str, Any], child: Any) -> Future:
         """The child's run: the one already started, else submitted now."""
@@ -69,13 +70,16 @@ class ChildStarter:
     def child_built(self) -> None:
         """The newest child is fully set up: list it as queued, then start every child that may start now."""
         _, task, child = self.children[-1]
+        may_leave = self._may_leave and not any(
+            getattr(c, "_inherit_mode", None) == "fork" for _, _, c in self.children)  # a fork child stays here
+        # Another process would rebuild this child from its task and run it: no stop is accepted until that is settled.
+        child._delegate_may_leave = may_leave
         _register_child(child, self.parent_agent, task["goal"], status="queued", **self._owner)
         if self.started:
             # A running sibling may have re-resolved the process-global tool names this build saved as the parent's.
             self.children[-1][2]._delegate_saved_tool_names = getattr(
                 self.children[0][2], "_delegate_saved_tool_names", None)
-        if not self._early or (self._may_leave and not any(
-                getattr(c, "_inherit_mode", None) == "fork" for _, _, c in self.children)):  # a fork child stays here
+        if not self._early or may_leave:
             return
         if not self.started and not self._admit():
             return
@@ -83,8 +87,7 @@ class ChildStarter:
             for i, task, child in self.children:
                 if i not in self.started:
                     self._start(i, task, child)
-            if self.notices is not None:
-                self.notices.watch(self.started)
+            self.notices.watch(self.started)
         except BaseException:
             self.discard()
             raise
@@ -103,6 +106,7 @@ class ChildStarter:
         return True
 
     def _start(self, i: int, task: dict[str, Any], child: Any) -> None:
+        child._delegate_may_leave = False
         if self.batch_owned:
             child._delegation_unit_id = self.unit_id  # the run's durable record names the unit that reports it
         if self.join_late:
@@ -115,14 +119,20 @@ class ChildStarter:
                 notify_lease._current.reset(token)
 
     def leaving(self, runtime: Any) -> None:
-        """The unit runs in another process (*runtime* is set): these copies are not its live children."""
+        """Where the unit runs is settled: in another process (*runtime* is set), so these copies are not its live
+        children, or here, so a queued one can be stopped."""
         self._left = runtime is not None
-        for _, _, child in self.children if self._left else ():
-            drop_queued_child(child)
+        for _, _, child in self.children:
+            if self._left:
+                drop_queued_child(child)
+            else:
+                child._delegate_may_leave = False
 
     def states(self) -> list[str]:
-        """Each child's state for the dispatch reply; a unit in another process only ``dispatched``."""
-        return ["dispatched" if self._left else child_state(child) for _, _, child in self.children]
+        """Each task's state for the dispatch reply, aligned with its goals; ``refused``: it got no child. A unit in
+        another process is only ``dispatched``."""
+        built = {i: "dispatched" if self._left else child_state(child) for i, _, child in self.children}
+        return [built.get(i, "refused") for i in range(self._n_tasks)]
 
     def release_lease(self) -> None:
         lease, self._lease = self._lease, None
@@ -131,8 +141,7 @@ class ChildStarter:
 
     def stop(self) -> None:
         """The call fails after some children started: stop them. Each one's teardown runs when its run ends."""
-        if self.notices is not None:
-            self.notices.mute()  # the call's own reply reports the failure
+        self.notices.mute()  # the call's own reply reports the failure
         if not self.started:
             return
         logger.warning("delegate_task: stopping %d child(ren) of %s started before the call failed",

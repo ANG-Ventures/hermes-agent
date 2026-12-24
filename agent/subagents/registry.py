@@ -184,9 +184,15 @@ def interrupt_subagent(subagent_id: str) -> bool:
     return interrupt_child(agent, subagent_id)
 
 
+def stop_must_wait(agent: Any) -> bool:
+    """True for a queued child whose batch may still move to another process, which would rebuild and run it: a stop
+    accepted here would be lost (child_starter sets and clears the mark)."""
+    return getattr(agent, "_delegate_may_leave", False) is True
+
+
 def interrupt_child(agent: Any, subagent_id: str, *, source: str = "TUI") -> bool:
     """Stop the authorized child object even if its public id is reassigned."""
-    if agent is None:
+    if agent is None or stop_must_wait(agent):
         return False
     message = f"Interrupted via {source} ({subagent_id})"
     agent._delegate_stop_requested = True  # read where a run that never started settles its record
@@ -468,6 +474,9 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
     if outcome is None:
         return tool_error(f"Unknown action '{action}'. Use spawn, list, steer, stop, or continue.")
     status, note, failure = outcome
+    if action == "stop" and stop_must_wait(record.get("agent")):
+        return tool_error(f"Subagent '{sid}' is queued, cannot stop yet: its batch is still being built. It was not "
+                          "stopped. Try again once the batch is dispatched.")
     ok = interrupt_child(record.get("agent"), sid) if action == "stop" else steer_subagent(sid, message.strip())
     if ok:
         return json.dumps({"action": action, "subagent_id": sid, "status": status, "note": note}, ensure_ascii=False)

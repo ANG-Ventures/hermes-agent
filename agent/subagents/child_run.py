@@ -526,6 +526,8 @@ def _register_child(
     _subagent_id = getattr(child, "_subagent_id", None)
     if not isinstance(_subagent_id, str) or not _subagent_id:
         return None
+    if status != "queued":
+        child._delegate_may_leave = False  # it runs here, also when a hand-off to another process fell back
     if owner_session_id is None:
         with _quiet(None):
             from gateway.session_context import get_session_env

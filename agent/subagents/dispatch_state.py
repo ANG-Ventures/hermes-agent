@@ -3,6 +3,7 @@ are queued, running or finished, the dispatch reply's text, and the early notice
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
 from functools import partial
@@ -18,8 +19,8 @@ def drop_queued_child(child: Any) -> None:
     sid = getattr(child, "_subagent_id", None)
     with _active_subagents_lock:
         record = _active_subagents.get(sid) if isinstance(sid, str) else None
-        if isinstance(sid, str) and record is not None and record.get("agent") is child and record.get("status") == "queued":
-            del _active_subagents[sid]
+        if record is not None and record.get("agent") is child and record.get("status") == "queued":
+            del _active_subagents[record["subagent_id"]]
 
 
 def child_state(child: Any) -> str:
@@ -36,6 +37,7 @@ def child_state(child: Any) -> str:
 
 def dispatch_note(states: list[str]) -> str:
     """The dispatch reply's text. It says ``running`` only for a child whose run has started."""
+    states = [s for s in states if s != "refused"]  # no child: listed under "refused"
     if len(states) == 1:
         lead = {"queued": "Subagent is queued in the background and has not started yet.",
                 "running": "Subagent is running in the background.",
@@ -75,7 +77,8 @@ class FailureNotices:
             return
         for i in started.keys() - self._watched:
             self._watched.add(i)
-            started[i].add_done_callback(partial(self._ended_early, i, started))
+            # In the caller's context, as the run itself: its profile decides what the notice redacts.
+            started[i].add_done_callback(partial(contextvars.copy_context().run, self._ended_early, i, started))
 
     def _ended_early(self, i: int, started: dict[int, Any], future: Any) -> None:
         if self._joining.is_set() or future.cancelled():
@@ -91,17 +94,18 @@ class FailureNotices:
 
     def mute(self) -> None:
         """The call failed: its reply says so, and nothing more may arrive from it."""
-        self._origin = None
+        with self._lock:  # a report under way is queued before this returns; none follows
+            self._origin = None
 
     def report(self, entry: dict[str, Any]) -> None:
-        origin, index = self._origin, entry.get("task_index")
-        if origin is None or entry.get("status") not in SUBAGENT_FAILURE_STATUSES or _waiting_on_resume(entry):
+        index = entry.get("task_index")
+        if entry.get("status") not in SUBAGENT_FAILURE_STATUSES or _waiting_on_resume(entry):
             return
-        with self._lock:
-            if index in self._reported:
+        with self._lock, _quiet("task failure notice failed", exc_info=True):
+            origin = self._origin
+            if origin is None or index in self._reported:
                 return
             self._reported.add(index)
-        with _quiet("task failure notice failed", exc_info=True):
             from agent.subagents.background import push_task_failure_notice
             path = self.live_paths[index] if isinstance(index, int) and index < len(self.live_paths) else None
             push_task_failure_notice(self.unit_id, {**entry, **({"live_transcript": path} if path else {})},
