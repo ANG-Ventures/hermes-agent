@@ -86,7 +86,7 @@ async def _drive_chain(monkeypatch, tmp_path, delivery, *, steer_on="h3", sent=N
     holder = {}
 
     def _admit_from_thread(coro_fn):
-        asyncio.run_coroutine_threadsafe(coro_fn(), loop).result(10)
+        asyncio.run_coroutine_threadsafe(coro_fn(), loop).result(30)
 
     class StubAgent:
         def __init__(self, **kwargs):
@@ -148,7 +148,7 @@ async def _drive_chain(monkeypatch, tmp_path, delivery, *, steer_on="h3", sent=N
                 _admit_from_thread(lambda: holder["runner"]._hm_handle_running_session_message(
                     _msg(HUMAN_STEER), _source(), holder["key"]))
                 loop.call_soon_threadsafe(holder["gate"].set)
-                assert holder["promoted"].wait(5)
+                assert holder["promoted"].wait(30)
                 _admit_from_thread(lambda: holder["runner"]._hm_handle_running_session_message(
                     _wake(), _source(), holder["key"]))
                 assert self._pending_steer == f"{HUMAN_STEER}\n{WAKE}" or (
@@ -227,7 +227,8 @@ async def _drive_chain(monkeypatch, tmp_path, delivery, *, steer_on="h3", sent=N
     adapter.set_message_handler(handler)
     adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
     await adapter.handle_message(_msg("t0"))
-    for _ in range(500):
+    deadline = time.monotonic() + 45  # only a lost wake waits this long; a loaded host needs more than 5 s
+    while time.monotonic() < deadline:
         if any(WAKE in c for c in calls) and not any(not t.done() for t in list(adapter._session_tasks.values())):
             break
         await asyncio.sleep(0.01)

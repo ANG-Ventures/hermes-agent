@@ -167,3 +167,26 @@ def test_no_backup_when_nothing_changes(_isolated_hermes_home):
     set_config_value("agent.reasoning_effort", "medium")  # already medium in FIXTURE
 
     assert list(_isolated_hermes_home.glob("config.yaml.bak-configset-*")) == []
+
+
+@pytest.mark.parametrize("line, comments", [
+    ("  k: 'a # b'", []),
+    ("  k: 'a # b'  # note", ["# note"]),
+    (r'  - k: "a \" # b"  # note', ["# note"]),
+    ("  - 'it''s # b' # note", ["# note"]),
+    ("  k: it's # note 'x'", ["# note 'x'"]),
+    ("  k: ['a', b] # note", ["# note"]),
+    ("  k: 'open # still counted", ["# still counted"]),
+    ("  # k: 'a # b'", ["# k: 'a # b'"]),
+])
+def test_comment_census_skips_a_hash_inside_a_quoted_value(line, comments):
+    from hermes_cli.config import _yaml_comment_lines
+
+    assert list(_yaml_comment_lines(line).elements()) == comments
+
+
+def test_set_replaces_a_quoted_value_that_contains_a_hash(_isolated_hermes_home):
+    config = _isolated_hermes_home / "config.yaml"
+    config.write_text("updates:\n  parked_branch_strategy: 'x # y'  # why\n", encoding="utf-8")
+    set_config_value("updates.parked_branch_strategy", "switch")
+    assert config.read_text(encoding="utf-8") == "updates:\n  parked_branch_strategy: switch  # why\n"

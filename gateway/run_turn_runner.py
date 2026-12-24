@@ -816,9 +816,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             mem_notif = "on" if mem_notif else "off"
         agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
         agent.clarify_callback = self._clarify_callback_sync
-        from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, nobody_to_ask_reply
+        from gateway.run_turn_runner_clarify_delivery import clarify_context_sink, close_asks, nobody_to_ask_reply
         agent.clarify_context_callback = None if want_interim_messages else clarify_context_sink(self)
         agent.ask_callback = self._ask_callback
+        agent.ask_close_callback = lambda refs: close_asks(self, refs)
         agent.clarify_headless_callback = lambda: nobody_to_ask_reply(self)  # asked per call: viewers come and go
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
@@ -934,16 +935,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         return reply
 
     def _ask_callback(self, questions: list[dict]) -> bool:
-        """``clarify(wait=false)``: post the questions right under this turn's final message. Returns
-        at once; False when there is no chat to post to (an API client only gets the response it asked for)."""
-        ctx = self._ctx
-        adapter = self._status_adapter_now()
-        if not adapter or not ctx.session_key or ctx.source.platform == Platform.API_SERVER:
-            return False
-        from gateway.run_turn_runner_clarify_delivery import ask_poster
-        adapter.register_post_delivery_callback(
-            ctx.session_key, ask_poster(self, adapter, questions), generation=ctx.run_generation)
-        return True
+        """``clarify(wait=false)``: see :func:`post_ask`."""
+        from gateway.run_turn_runner_clarify_delivery import post_ask
+        return post_ask(self, questions)
 
     def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True) -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).

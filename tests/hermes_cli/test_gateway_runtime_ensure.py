@@ -530,6 +530,57 @@ def test_ensure_reports_a_standalone_host_reason_for_an_unserved_named_profile(t
     assert spawned == []
 
 
+@pytest.mark.parametrize("sessions_only", [True, False], ids=["one-shot", "chat"])
+def test_a_client_starts_an_unserved_profiles_own_sessions_only_gateway(tmp_path, monkeypatch, sessions_only):
+    """t_36816aaf: the live root never serves this profile, so an on-demand client starts the profile's own
+    gateway, once: past the run-side guard, and without the bots the root's refusal may be about."""
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_start as start
+
+    home, _ = _standalone_host(tmp_path, monkeypatch, {
+        "gateway_state": "running", "pid": os.getpid(), "served_profiles": [],
+        "multiplex_standalone_reason": _REASON})
+    spawned = []
+    monkeypatch.setattr(start, "spawn_unmanaged_gateway",
+                        lambda target, *, deadline, **kw: spawned.append((Path(target), kw)))
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint",
+                        lambda *a, **k: runtime.GatewayDiscovery("conflict" if spawned else "absent"))
+
+    result = runtime.ensure_gateway_runtime(home, timeout=5, idle_exit=True, sessions_only=sessions_only)
+
+    assert result.state == "conflict"  # the started owner's own answer, whatever it is
+    assert spawned == [(home.resolve(), {"idle_exit": True, "sessions_only": True, "force": True})]
+
+
+def test_a_root_that_refuses_after_a_client_joined_it_hands_the_start_to_the_profile(tmp_path, monkeypatch):
+    from hermes_cli import gateway_runtime as runtime
+
+    home, spawned = _standalone_host(tmp_path, monkeypatch, None)
+    asked = []
+
+    def refusal(root):
+        asked.append(root)
+        return _REASON if len(asked) > 3 else None
+
+    monkeypatch.setattr(runtime, "_standalone_multiplexer_reason", refusal)
+    result = runtime.ensure_gateway_runtime(home, timeout=1, idle_exit=True)
+    assert (result.state, result.reason_code) == ("starting", "deadline")
+    assert spawned == [home.resolve()]
+
+
+@pytest.mark.parametrize("why", ["single-profile", "s6"])
+def test_a_client_never_starts_a_gateway_the_root_or_s6_will_own(tmp_path, monkeypatch, why):
+    from hermes_cli import gateway_runtime as runtime, service_manager
+    from hermes_cli.gateway_multiplex_mode import SINGLE_PROFILE_REASON
+
+    reason = SINGLE_PROFILE_REASON if why == "single-profile" else _REASON
+    home, spawned = _standalone_host(tmp_path, monkeypatch, {
+        "gateway_state": "running", "pid": os.getpid(), "multiplex_standalone_reason": reason})
+    monkeypatch.setattr(service_manager, "_s6_running", lambda: why == "s6")
+    result = runtime.ensure_gateway_runtime(home, timeout=1, idle_exit=True)
+    assert (result.state, result.reason_code, result.detail) == ("inaccessible", "profile_parked", reason)
+    assert spawned == []
+
+
 @pytest.mark.parametrize("record", [
     None,  # the host has not written its state yet
     {"gateway_state": "running", "pid": os.getpid()},  # a multiplexer: no refusal

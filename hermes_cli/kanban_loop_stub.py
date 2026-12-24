@@ -1,0 +1,341 @@
+"""Studio side of a worker whose agent loop runs on the card's pool host (card line ``loop: host``).
+
+The dispatcher starts this module where it starts ``hermes chat`` today, so its pid is the worker pid: claim, liveness,
+timeout and exit receipt are unchanged. It claims the owner grant, sends the loop a per-run home and environment over
+ONE ssh connection, then blocks on that pipe and answers the loop's requests (one JSON line each,
+``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant, the run id and ``auth.json`` never leave
+this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
+
+Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
+card, and then only for :func:`opted_in` and :func:`stub_argv`.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST_GATE = "/opt/hermes-gate/hooks/gate_portable.py"
+INFRA_EXIT = 126           # in kanban_db.KANBAN_INFRA_EXIT_CODES: requeue, no failure counted
+FREE_LOSSES = 3            # connection losses per card before a loss exits 1 and the normal counter applies
+EXIT_WAIT_SECONDS = 60     # the loop's own teardown after its receipt, then ssh is ended
+STARTED, REFUSED, LOST = "loop_host_started", "loop_host_refused", "loop_host_lost"
+
+# What the dispatcher stamped on this process that the loop needs too. The grant, run id, claim lock, board path and
+# lineage tag (it holds the run id) are deliberately absent.
+_SPAWN_NAMES = (
+    "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_BRANCH", "HERMES_KANBAN_DECOMPOSES",
+    "HERMES_KANBAN_CARD_BRAIN", "HERMES_KANBAN_SHIM_MODEL_CAPPED_FROM", "KANBAN_CLAIMED_CARD_PIN",
+    "KANBAN_PLACEMENT_CAPS", "KANBAN_DEADLINE_EPOCH", "KANBAN_MAX_RUNTIME_S", "TERMINAL_TIMEOUT",
+    "TERMINAL_MAX_FOREGROUND_TIMEOUT", "HERMES_PROFILE", "HERMES_SESSION_SOURCE", "HERMES_TENANT", "GH_CALLER",
+    "HERMES_GATEWAY_INSTALL_DISABLED", "BROWSER_LEASE_URL", "BROWSER_LEASE_TOKEN", "BROWSER_LEASE_CLASS",
+    "BROWSER_LEASE_EXPIRES_AT", "BROWSER_RUN_TOKEN")
+# Never taken from the profile's .env, like every HERMES_KANBAN_* name: board authority, and what is the host's own.
+_NEVER_SENT = frozenset({
+    "KANBAN_OPERATOR_TOKEN", "KANBAN_WORKER_PLACEMENT", "HERMES_HOME", "HOME", "PATH", "PYTHONPATH", "TMPDIR"})
+_SKILLS = re.compile(r"^(?:~|\$HOME|\$\{HOME\}|/Users/[^/]+)/\.hermes/skills-shared(?=/|$)")
+_HOST_SKILLS = "${HOME}/.hermes-worker/skills-shared"     # the hosts' existing one-way mirror
+
+
+def runtime_commit() -> Optional[str]:
+    """Full sha of the tree this process runs from; None when it cannot be read."""
+    from hermes_cli.checkout_bytecode import _read_git_revision_fingerprint
+    sha = (_read_git_revision_fingerprint(ROOT) or "").rsplit(":", 1)[-1]
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def opted_in(conn, task_id: str) -> bool:
+    """Whether a card that carries ``loop: host`` runs its loop on a host now. No for a goal-loop card (its judge loop
+    reads the board in process), for a native-lane profile (it runs no agent loop) and for a card a host already
+    refused for this runtime commit: each runs the old way."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_native_worker import worker_command
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+    task, commit = kb.get_task(conn, task_id), runtime_commit()
+    if not (task and task.assignee and commit) or task.goal_mode:
+        return False
+    try:
+        if worker_command(resolve_profile_env(normalize_profile_name(task.assignee))) is not None:
+            return False
+    except FileNotFoundError:
+        return False
+    return not any(
+        e.kind == REFUSED and (e.payload or {}).get("commit") == commit for e in kb.list_events(conn, task_id))
+
+
+def stub_argv(loop_argv: list[str]) -> list[str]:
+    """argv of this stub for a loop that would have been ``hermes <loop_argv>``."""
+    return [sys.executable, "-P", "-m", "hermes_cli.kanban_loop_stub", *loop_argv]
+
+
+# -- what is sent -------------------------------------------------------------------------------------------------
+
+def _portable(value: Any) -> Any:
+    """``value`` with skill dirs on the host's mirror and every other ``/Users/`` path dropped."""
+    if isinstance(value, dict):
+        return {k: _portable(v) for k, v in value.items() if "/Users/" not in str(k) and _keeps(v)}
+    if isinstance(value, list):
+        return [_portable(v) for v in value if _keeps(v)]
+    return _SKILLS.sub(lambda _m: _HOST_SKILLS, value) if isinstance(value, str) else value
+
+
+def _keeps(value: Any) -> bool:
+    return not isinstance(value, str) or "/Users/" not in _SKILLS.sub("", value)
+
+
+def derive_config(cfg: dict) -> dict:
+    """The loop's config: the profile's without cron, gateway and platform blocks, on the local terminal, behind the
+    host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the Studio's
+    gate judges the board calls here."""
+    from gateway.config import Platform, platform_value
+    platforms = {p.value for p in Platform} | Platform._bundled_plugin_platforms()[0]
+    out = {k: v for k, v in cfg.items()
+           if k not in ("cron", "gateway", "platforms", "hooks") and platform_value(k) not in platforms}
+    out = _portable(out)
+    if isinstance(out.get("platform_toolsets"), dict):
+        out["platform_toolsets"] = {k: v for k, v in out["platform_toolsets"].items() if k == "cli"}
+    out["terminal"] = {**(out.get("terminal") or {}), "backend": "local"}
+    out["hooks"] = {"pre_tool_call": [{"command": f"/usr/bin/python3 -I {HOST_GATE}", "matcher": "(?!kanban_).*",
+                                       "timeout": 10, "fail_closed": True}]}
+    return out
+
+
+def loop_env(home: Path) -> dict[str, str]:
+    """The profile's whole ``.env`` (owner ruling 2026-12-24) plus the card's own spawn values."""
+    from agent.secret_scope import build_profile_secret_scope
+    env = {k: v for k, v in build_profile_secret_scope(home).items()
+           if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
+    env.update({k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ})
+    env.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
+    return env
+
+
+def _plugin_file(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+    name = info.name.rsplit("/", 1)[-1]
+    skip = name in ("__pycache__", ".git", "node_modules", "golden", "tests") or ".bak" in name
+    return None if skip or name.startswith("test_") else info
+
+
+def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
+    """Add ``home/rel``, following links only inside it: a link that resolves anywhere else, and ``auth.json`` under
+    any name, is skipped and logged. The profile's ``plugins`` directory itself may be a link (it is, fleet-wide)."""
+    top, _, rest = rel.partition("/")
+    root = (home / top).resolve() / rest if rest else home.resolve() / rel
+    auth = home / "auth.json"
+
+    def own(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+        path = root / info.name[len(rel):].lstrip("/")
+        real = path.resolve()
+        if (root.resolve() != root or not real.is_relative_to(root) or "auth.json" in (path.name, real.name)
+                or (auth.exists() and real.samefile(auth))):
+            _log(f"not sent: {info.name} (resolves to {real})")
+            return None
+        return _plugin_file(info)
+
+    if root.exists():
+        tar.add(root, arcname=rel, filter=own)
+
+
+def home_tar(home: Path) -> bytes:
+    """The per-run home: derived config, soul, and the provider and enabled plugins (the model lane is one of them)."""
+    import hermes_yaml as yaml
+    from hermes_cli.config import read_user_config_raw
+    cfg = read_user_config_raw(home / "config.yaml")
+    text = yaml.safe_dump(derive_config(cfg), sort_keys=False).encode()
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz", dereference=True) as tar:
+        info = tarfile.TarInfo("config.yaml")
+        info.size, info.mode = len(text), 0o600
+        tar.addfile(info, io.BytesIO(text))
+        plugins = (cfg.get("plugins") or {}).get("enabled") or []
+        for rel in ("SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)):
+            if ".." not in rel:
+                _add_own_files(tar, home, rel)
+    return out.getvalue()
+
+
+def ssh_argv(commit: str, task_id: str) -> list[str]:
+    """The one connection. The host starts only the named commit's generation, with its environment and the gate;
+    anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
+    from hermes_cli.kanban_worker_pool import PoolHost, _ssh_argv
+    placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
+    env = placed["env"]
+    host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
+                    ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
+                    slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
+    boot = ("import sys; sys.path.insert(0, sys.argv.pop()); "
+            "from hermes_cli.kanban_loop_remote import main; main()")
+    # The task assignment is spelled out: fleet-worker-shell picks the session's TMPDIR from it.
+    remote = (f'export HERMES_KANBAN_TASK={shlex.quote(task_id)}; '
+              f'g="$HOME/.hermes-worker/hermes-cli/gen-{commit[:12]}"; '
+              f'[ -x "$g/venv/bin/python" ] && [ -f {HOST_GATE} ] || '
+              f'{{ echo "loop host: no linked environment for {commit[:12]}, or no gate" >&2; exit 96; }}; '
+              f'HERMES_DISABLE_LAZY_INSTALLS=1 exec "$g/venv/bin/python" -P -c {shlex.quote(boot)} "$g/checkout"')
+    ssh, *rest = _ssh_argv(host, remote)
+    return [ssh, "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", *rest]
+
+
+# -- answering the loop -------------------------------------------------------------------------------------------
+
+def _log(msg: str) -> None:
+    print(f"[loop-stub] {msg}", flush=True)
+
+
+class Stub:
+    def __init__(self, commit: str):
+        from hermes_cli.config import load_config
+        from agent.shell_hooks.runner import _make_callback
+        from agent.shell_hooks.spec import _parse_hooks_block
+        from tools import kanban_tools
+        self.kt, self.commit = kanban_tools, commit
+        self.task = os.environ["HERMES_KANBAN_TASK"]
+        self.host = json.loads(os.environ.get("KANBAN_WORKER_PLACEMENT") or "{}").get("host")
+        self.gates = [_make_callback(s) for s in _parse_hooks_block(load_config().get("hooks"))
+                      if s.event == "pre_tool_call"]
+        self.started = False
+        self.code: Optional[int] = None
+
+    def _event(self, kind: str, **payload: Any) -> None:
+        from hermes_cli.kanban_worker_route import _append_run_event
+        _append_run_event(kind, {"host": self.host, "commit": self.commit, **payload})
+
+    def answer(self, msg: dict) -> Any:
+        return getattr(self, "on_" + str(msg.get("op")))(msg)
+
+    def on_hello(self, msg: dict) -> None:
+        self.started = True
+        self._event(STARTED, home=msg["home"], transcript=msg["transcript"])
+
+    def on_tool(self, msg: dict) -> str:
+        """The registry's own handler, behind the Studio's gate. Only the kanban toolset: the loop must not reach any
+        other tool on this host."""
+        from tools.registry import registry, tool_error
+        name, args = str(msg["name"]), dict(msg["args"])
+        entry = registry.get_entry(name)
+        if entry is None or entry.toolset != "kanban":
+            return tool_error(f"{name} is not a board tool")
+        os.environ["HERMES_SESSION_ID"] = str(msg.get("session") or "")     # provenance on comments and handbacks
+        for gate in self.gates:
+            verdict = gate(tool_name=name, args=args, session_id=msg.get("session") or "") or {}
+            if verdict.get("action") in ("block", "approve"):               # nobody is here to approve
+                return tool_error(str(verdict.get("message") or f"{name} refused by the gate"))
+            args.update(verdict.get("args") or {})
+        try:
+            return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
+        except Exception as exc:
+            return tool_error(f"{name}: {type(exc).__name__}: {exc}")
+
+    def on_tick(self, msg: dict) -> list[str]:
+        """Heartbeat when due (the existing bridge keeps its own 60 s interval) and new operator comments."""
+        notes: list[str] = []
+        self.kt.heartbeat_current_worker_from_env(progress_at=msg.get("progress_at"))
+        self.kt.inject_new_comments_from_env(SimpleNamespace(steer=lambda text: notes.append(text) or True))
+        return notes
+
+    def on_refusal(self, msg: dict) -> bool:
+        from hermes_cli.kanban_worker_exit import block_on_safeguard_refusal
+        return block_on_safeguard_refusal(msg["result"])
+
+    def on_absent(self, msg: dict) -> bool:
+        from hermes_cli.kanban_worker_exit import block_on_rail_absent
+        return block_on_rail_absent(msg["message"])
+
+    def on_budget(self, msg: dict) -> None:
+        import logging
+        from agent.turn_finalizer import _record_kanban_budget_exhausted
+        _record_kanban_budget_exhausted(self.task, msg["used"], msg["max"], logging.getLogger(__name__))
+
+    def on_exit(self, msg: dict) -> None:
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        self.code = int(msg["code"])
+        write_exit_status(self.code, msg.get("failure_reason"), exit_class=msg.get("exit_class"),
+                          model_turn_completed=bool(msg.get("model_turn_completed")))
+
+    def ended(self, rc: int) -> int:
+        """Exit code for a connection that ended with no receipt from the loop."""
+        from hermes_cli.kanban_db_dispatch import task_and_events
+        task, events = task_and_events(self.task)
+        if task is None or str(task.current_run_id) != os.environ.get("HERMES_KANBAN_RUN_ID"):
+            return 0                                                       # handed back before the connection ended
+        if not self.started and 0 <= rc != 255:
+            _log(f"{self.host} refused the loop for {self.commit[:12]} (rc {rc}); the card's next run is a Studio loop")
+            self._event(REFUSED, rc=rc)
+            return INFRA_EXIT
+        losses = sum(e.kind == LOST for e in events)
+        _log(f"connection to {self.host} ended (rc {rc}), loss {losses + 1} on this card")
+        self._event(LOST, rc=rc)
+        return INFRA_EXIT if losses < FREE_LOSSES else 1
+
+
+def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
+    """Send ``start``, answer requests until the pipe ends, and return this process's exit code."""
+    to_loop, from_loop = proc.stdin, proc.stdout
+    assert to_loop is not None and from_loop is not None, "the loop's connection is two pipes"
+
+    def send(value: Any) -> None:
+        to_loop.write(json.dumps(value).encode() + b"\n")
+        to_loop.flush()
+
+    try:
+        send(start)
+        # After the receipt the wait is bounded: a process the loop left behind can hold the channel open.
+        while stub.code is None or select.select([from_loop], [], [], EXIT_WAIT_SECONDS)[0]:
+            line = from_loop.readline()
+            if not line:
+                break
+            send({"answer": stub.answer(json.loads(line))})
+    except (BrokenPipeError, ConnectionResetError, json.JSONDecodeError) as exc:
+        _log(f"connection broke: {type(exc).__name__}")
+    try:
+        to_loop.close()
+    except OSError:
+        pass
+    try:
+        rc = proc.wait(EXIT_WAIT_SECONDS if stub.code is None else 5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        rc = 255
+    return stub.ended(rc) if stub.code is None else stub.code
+
+
+def main() -> int:
+    from agent.delegation_context import claim_kanban_worker_authority
+    claim_kanban_worker_authority()
+    home = Path(os.environ["HERMES_HOME"])
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.env_loader import load_hermes_dotenv
+    from hermes_cli.process_env_files import apply_process_env_files
+    env = loop_env(home)                # before this process loads the profile's .env for its own handlers
+    load_hermes_dotenv(hermes_home=home)
+    apply_process_env_files(load_config_readonly())
+    commit = runtime_commit() or ""
+    stub = Stub(commit)
+    if not stub.kt.register_current_worker_from_env():
+        return 0                        # the run was already reclaimed
+    stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
+    _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
+    start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env,
+             "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode()}
+    proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    code = serve(proc, start, stub)
+    if stub.code is None:
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        write_exit_status(code)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

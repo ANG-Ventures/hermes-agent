@@ -8,9 +8,11 @@ import socket
 import sqlite3
 import stat
 import struct
+import time
 import zipfile
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -30,6 +32,15 @@ def _no_real_gateway_service(monkeypatch):
 
     monkeypatch.setattr(service_setup, "ensure_gateway_service", lambda **kw: False)
     monkeypatch.setattr(gateway_mod, "_is_service_running", lambda: False)
+
+
+def _fake_copy_clock(monkeypatch, monotonic) -> None:
+    """Script the SQLite copy guard's clock. Only backup_sqlite's ``time`` name is swapped: a patched
+    ``time.monotonic`` is process-wide, so the async log writer's thread would consume scripted ticks."""
+    from hermes_cli import backup_sqlite
+
+    monkeypatch.setattr(backup_sqlite, "time", SimpleNamespace(
+        monotonic=monotonic, sleep=time.sleep, time=time.time))
 
 
 def _advance_backup_clock(seconds: float = 1.1) -> None:
@@ -2114,7 +2125,7 @@ class TestSafeCopyDb:
             return next(connections)
 
         monkeypatch.setattr(sqlite3, "connect", fake_connect)
-        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
+        _fake_copy_clock(monkeypatch, lambda: next(clock))
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
         assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
@@ -2167,7 +2178,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
+        _fake_copy_clock(monkeypatch, lambda: next(clock))
 
         assert backup_mod._safe_copy_db(src, dst) is True
 
@@ -2236,7 +2247,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
+        _fake_copy_clock(monkeypatch, lambda: next(clock))
 
         with caplog.at_level(logging.WARNING, logger="hermes_cli.backup"):
             assert backup_mod._safe_copy_db(src, dst) is False
@@ -2292,7 +2303,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
+        _fake_copy_clock(monkeypatch, lambda: next(clock))
 
         assert backup_mod._safe_copy_db(src, dst) is False
         assert not dst.exists()
@@ -2343,7 +2354,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
+        _fake_copy_clock(monkeypatch, lambda: next(clock))
 
         assert backup_mod._safe_copy_db(src, dst) is True
 
@@ -2355,8 +2366,6 @@ class TestSafeCopyDb:
         fleet-backup-local failure on the live state.db. The safe-copy holds a read
         snapshot on the source, so the copy finishes and holds the pre-copy rows.
         """
-        import time as real_time
-
         from hermes_cli import backup_sqlite
 
         src = tmp_path / "hot.db"
@@ -2381,11 +2390,10 @@ class TestSafeCopyDb:
             writer.commit()
             return float(ticks["n"])
 
-        monkeypatch.setattr(backup_sqlite.time, "monotonic", clock)
+        _fake_copy_clock(monkeypatch, clock)
         try:
             ok = backup_sqlite._safe_copy_db(src, dst)
         finally:
-            monkeypatch.setattr(backup_sqlite.time, "monotonic", real_time.monotonic)
             writer.close()
 
         assert ok is True
@@ -2403,8 +2411,6 @@ class TestSafeCopyDb:
         the whole copy, so every writer gets 'database is locked'. The unpinned
         backup_step releases the lock between steps.
         """
-        import time as real_time
-
         from hermes_cli import backup_sqlite
 
         src = tmp_path / "cold.db"
@@ -2439,11 +2445,10 @@ class TestSafeCopyDb:
                 outcomes.append(str(exc))
             return float(ticks["n"])
 
-        monkeypatch.setattr(backup_sqlite.time, "monotonic", clock)
+        _fake_copy_clock(monkeypatch, clock)
         try:
             ok = backup_sqlite._safe_copy_db(src, dst)
         finally:
-            monkeypatch.setattr(backup_sqlite.time, "monotonic", real_time.monotonic)
             writer.close()
 
         assert ok is True

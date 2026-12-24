@@ -411,7 +411,7 @@ def _pnpm_graph(source):
     # while pnpm itself installs a tiny, entirely local workspace graph.
     tools = {}
     node, pnpm = shutil.which("node"), shutil.which("pnpm")
-    assert node and pnpm, "source completion acceptance requires Node and pnpm"
+    assert node, "source completion acceptance requires Node"
     # Each compiler resolves from the workspace that declares it, as the builders resolve it.
     for name, workspace in (("esbuild", "ui-tui"), ("typescript", "web"), ("vite", "web")):
         probe = subprocess.run([node, "-p", f"require.resolve('{name}/package.json')"],
@@ -421,6 +421,7 @@ def _pnpm_graph(source):
             # install E2E workflow (source updates rebuild the products there).
             pytest.skip(f"source completion acceptance requires {name} from the checkout's node_modules")
         tools[name] = str(Path(probe.stdout.strip()).parent)
+    assert pnpm, "source completion acceptance requires pnpm"  # a checkout with the JS install must have it
     root = {"name": "completion-graph", "version": "1.0.0", "private": True, "type": "module",
             "scripts": {"postinstall": "node prepare-tools.mjs"}}
     _put(source, "pnpm-workspace.yaml", "packages:\n  - ui-tui\n  - web\n  - packages/value\n")

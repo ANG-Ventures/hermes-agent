@@ -115,6 +115,14 @@
    "expires": "2027-01-15"
   },
   {
+   "path": "hermes_cli/kanban_loop_stub.py",
+   "scope": "main",
+   "kind": "ssh",
+   "count": 1,
+   "reason": "the one connection of a `loop: host` worker (t_bae4dadb), places no new work: the dispatcher booked this card on this host before it started the stub, and holds that reservation until the run ends. Same registration as the per-tool-call worker ssh (terminal_backends/ssh.py)",
+   "expires": "2027-01-15"
+  },
+  {
    "path": "hermes_cli/kanban_survivor.py",
    "scope": "remove_workspace_dir",
    "kind": "ssh",

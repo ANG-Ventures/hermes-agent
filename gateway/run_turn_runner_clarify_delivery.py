@@ -16,6 +16,8 @@ import logging
 import time
 from typing import Any, Callable, Optional
 
+from gateway import ask_store
+from gateway.config import Platform
 from gateway.owner_reach import Asked
 
 logger = logging.getLogger(__name__)
@@ -250,6 +252,7 @@ def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
     asked, ctx = Asked(questions), runner._ctx
 
     async def post() -> None:
+        asked._read(questions)  # ``close_asks`` may have taken some out since: he is not reached about those
         result = await (runner._status_adapter_now() or adapter).send_ask(
             ctx._status_chat_id, questions, source=ctx.source, session_key=ctx.session_key,
             metadata=ctx._status_thread_metadata)
@@ -351,3 +354,45 @@ async def await_clarify_context(runner) -> None:
                        SEND_ACK_WINDOW)
     except Exception:  # a failed explanation send was already logged; the card still goes
         logger.debug("clarify context send failed before the prompt", exc_info=True)
+
+
+def _ask_adapter(runner):
+    """The adapter of the chat a ``wait=false`` question goes to; None without one (an API client only
+    gets the response it asked for)."""
+    ctx = runner._ctx
+    adapter = runner._status_adapter_now()
+    return adapter if ctx.session_key and ctx.source.platform != Platform.API_SERVER else None
+
+
+def post_ask(runner, questions: list[dict]) -> bool:
+    """Post the questions right under this turn's final message. Returns at once; False when there is no
+    chat to post to."""
+    ctx, adapter = runner._ctx, _ask_adapter(runner)
+    if not adapter:
+        return False
+
+    queued = list(questions)  # ``close_asks`` takes a question out again until it is posted
+    runner._queued_asks = [*getattr(runner, "_queued_asks", ()), queued]
+
+    post = ask_poster(runner, adapter, queued)
+
+    async def _post() -> None:
+        runner._queued_asks.remove(queued)
+        if queued:
+            await post()
+
+    adapter.register_post_delivery_callback(ctx.session_key, _post, generation=ctx.run_generation)
+    return True
+
+
+def close_asks(runner, refs: list[str]) -> Optional[dict]:
+    """``clarify(close=[...])``: the asking agent settled or dropped these. None when this turn has no chat."""
+    adapter = _ask_adapter(runner)
+    if not adapter:
+        return None
+    result = ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key)
+    for queued in getattr(runner, "_queued_asks", ()):  # asked this turn, not posted yet
+        result["closed"] += [q["ref"] for q in queued if q.get("ref") in refs]
+        queued[:] = [q for q in queued if q.get("ref") not in refs]
+        result["open"] += [{"id": q["ref"], "question": q["question"]} for q in queued if q.get("ref")]
+    return result

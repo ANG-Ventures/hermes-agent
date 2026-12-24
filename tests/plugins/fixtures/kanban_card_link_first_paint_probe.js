@@ -66,6 +66,7 @@ function find(node, name) {
   for (let i = 0; i < 30; i++) {
     at = 0; effects = [];
     tree = Page({});
+    if (tree.type.name === "KanbanPage") tree = tree.type(tree.props);  // the page behind the "Needs you" switch
     effects.forEach((run) => run());
     await new Promise((r) => setImmediate(r));
   }

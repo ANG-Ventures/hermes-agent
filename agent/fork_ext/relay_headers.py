@@ -355,13 +355,15 @@ def on_pool_capability_relay(agent) -> bool:
     return bool(origin) and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS)
 
 
-def pool_capability_lane(provider) -> bool:
+def pool_capability_lane(provider, base_url=None) -> bool:
     """:func:`on_pool_capability_relay` for a lane NAME with no agent (a ledger row): by name,
-    or by the relay origin the registry entry dials (t_4e567af3)."""
+    or by the relay origin ``base_url`` (the resolved endpoint, when the caller knows it) dials,
+    else the one the registry entry dials (t_4e567af3)."""
     p = str(provider or "").strip().lower()
     if p in _POOL_CAPABILITY_PROVIDERS:
         return True
-    own = _relay_origins_of(frozenset({p})) if p else frozenset()
+    resolved = _relay_origin(base_url) if base_url else ""
+    own = frozenset({resolved}) if resolved else _relay_origins_of(frozenset({p})) if p else frozenset()
     return bool(own & _relay_origins_of(_POOL_CAPABILITY_PROVIDERS))
 
 

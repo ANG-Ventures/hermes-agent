@@ -15,6 +15,8 @@ import pytest
 import run_agent  # Bootstrap recovery before the per-test home-I/O guard.
 
 from agent.subagents import background as ad
+from agent.subagents.child_starter import ChildStarter
+from approval import notify_lease
 from gateway.session_context import restore_session_vars, set_session_vars
 from terminal_backends.process_registry import process_registry
 from tests.tools.test_delegate_apiserver_background import _drain_one, _fake_parent, _patch_delegate
@@ -241,6 +243,45 @@ def test_a_session_stop_mid_build_reaches_the_started_children_and_starts_no_mor
     out = r.call(background=True)
     assert (out["status"], out["reason"], out["started"]) == ("rejected", "stopped", True)
     assert sorted(r.runs) == [0, 1]
+    assert ad.active_count() == 0
+
+
+def test_a_stop_after_registration_starts_no_child(rig, monkeypatch):
+    r = rig("fork")
+    r.early_wait = 0.5
+    acquire, leases = notify_lease.acquire, []
+
+    def stop_then_acquire(key):  # the unit is registered, its first child not yet submitted
+        assert ad.interrupt_for_session(session_key="k") == 1
+        leases.append(acquire(key))
+        return leases[-1]
+
+    monkeypatch.setattr(notify_lease, "acquire", stop_then_acquire)
+    out = r.call(background=True)
+    assert (out["status"], out["reason"], out["started"]) == ("rejected", "stopped", False)
+    assert r.runs == []
+    assert [lease.active for lease in leases] == [False]
+    assert ad.active_count() == 0
+
+
+def test_a_stop_during_a_submission_waits_for_it_and_then_reaches_the_child(rig, monkeypatch):
+    r = rig("fork")
+    submit, stops, stopped_before_submit = ChildStarter.future, [], []
+
+    def stop_while_submitting(self, i, task, child):
+        if not stops:
+            stops.append(threading.Thread(target=ad.interrupt_for_session, kwargs={"session_key": "k"}))
+            stops[0].start()
+            stops[0].join(0.5)
+            stopped_before_submit.extend(r.stopped)
+        return submit(self, i, task, child)
+
+    monkeypatch.setattr(ChildStarter, "future", stop_while_submitting)
+    out = r.call(background=True)
+    stops[0].join(10)
+    assert stopped_before_submit == []
+    assert (out["status"], out["reason"], out["started"]) == ("rejected", "stopped", True)
+    assert 0 in r.stopped
     assert ad.active_count() == 0
 
 

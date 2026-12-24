@@ -832,7 +832,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Any, Callable, Awaitable
 if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
 from gateway.config import Platform, PlatformConfig
-from gateway import inbound_record, inbox_log
+from gateway import ask_store, inbound_record, inbox_log
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
@@ -2243,6 +2243,7 @@ class BasePlatformAdapter(OwnerIntakeMixin, _SessionModelSettingsMixin, ABC):
     def __init__(self, config: PlatformConfig, platform: Platform):
         self.config = config
         self.platform = platform
+        self._asks_dir = ask_store.asks_dir()  # saved questions, in the home this adapter is built for
         self._message_handler: Optional[MessageHandler] = None
         self._no_message_handler_logged: bool = False
         self._reaction_handler: Optional[Callable[[dict[str, Any]], Awaitable[None]]] = None
@@ -3564,18 +3565,17 @@ class BasePlatformAdapter(OwnerIntakeMixin, _SessionModelSettingsMixin, ABC):
         return await self.send(chat_id=chat_id, content=text, metadata=metadata)
 
     async def send_ask(
-        self, chat_id: str, questions: List[dict], *, source: "SessionSource", session_key: str,
-        metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        self, chat_id: str, questions: list[dict], *, source: "SessionSource", session_key: str,
+        metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Questions nobody waits for (``clarify(wait=false)``): each has ``question``, ``choices``,
         ``irreversible`` and ``prefix`` (``"2. "`` when there are several). The answer is the user's
         next ordinary message. Default: numbered text; adapters with lasting buttons override."""
-        lines: List[str] = []
-        for q in questions:
-            lines += [t("gateway.clarify.question", question=f"{q['prefix']}{q['question']}"),
-                      *(t("gateway.clarify.option_line", index=i, choice=choice)
-                        for i, choice in enumerate(q["choices"], start=1)), ""]
-        return await self.send(
-            chat_id=chat_id, content="\n".join([*lines, t("gateway.clarify.hint_single")]), metadata=metadata)
+        result = await self.send(chat_id=chat_id, content=ask_store.typed_text(questions), metadata=metadata)
+        if result.success:
+            await asyncio.to_thread(
+                ask_store.save_typed, self._asks_dir, questions, session_key=session_key,
+                user_id="" if source.is_bot else source.user_id)  # a bot that started the turn is not who is asked
+        return result
 
     async def send_private_notice(
         self, chat_id: str, user_id: Optional[str], content: str, reply_to: Optional[str] = None,

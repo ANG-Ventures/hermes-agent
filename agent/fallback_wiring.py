@@ -32,7 +32,6 @@ import hermes_time
 from agent import fallback_policy as fp
 from agent import fallback_sticky_store as fss
 from agent.fallback_sticky_store import StickyKey, StickyState
-from agent.relay_lanes import is_relay_pinned
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +200,18 @@ def primary_route(agent: Any) -> Tuple[str, str]:
     return str(getattr(agent, "provider", "") or ""), str(getattr(agent, "model", "") or "")
 
 
+def primary_endpoint(agent: Any) -> Optional[str]:
+    """The URL the primary dials, from the ``_primary_runtime`` snapshot (the live route may be the
+    fallback). None when the snapshot has none: callers use the registry default."""
+    rt = getattr(agent, "_primary_runtime", None)
+    if not isinstance(rt, dict):
+        return None
+    url = rt.get("base_url")
+    if rt.get("api_mode") == "anthropic_messages":
+        url = rt.get("anthropic_base_url") or url
+    return str(url) if url else None
+
+
 def key_for(agent: Any) -> StickyKey:
     p, m = primary_route(agent)
     return StickyKey.build(fss.lineage_root_for_agent(agent), p, m)
@@ -367,6 +378,7 @@ def restore_allowed(agent: Any, *, probe: bool, now: Optional[float] = None) -> 
             state, now, probe=probe,
             live_session_id=str(getattr(agent, "session_id", "") or "") or None,
             primary_provider=key.primary_provider,
+            primary_endpoint=primary_endpoint(agent),
             eligibility=_eligibility_fn(agent) if probe else None,
             direct_pin_benched=_bench_fn(agent, key, now) if probe else None,
             refusal_arm=warm_refusal_arm(key) if probe else False,
@@ -532,8 +544,9 @@ def same_error_on_failover(agent: Any, *, failing: Tuple[Any, Any], cls: Optiona
     return the rider fields for the row, including ``same_err_backoff_s``:
     the caller (``try_activate_fallback``, the one writer of
     ``_rate_limited_until``) benches the primary for that long. Else ``{}``.
-    A relay pin refused for capacity (``cls`` pool_pressure) is never benched here: its
-    sticky cooldown (at most 5 min) alone decides the next retry (t_50251747).
+    A pin the relay refused for capacity (``cls`` pool_pressure) is never benched here: its
+    sticky cooldown (at most 5.5 min: the 5 min ceiling times the 1.1 jitter) alone decides the
+    next retry (t_50251747). A box pin that dials its own box is benched like any other primary.
     Never raises."""
     try:
         from agent import fallback_events as fbe
@@ -555,7 +568,8 @@ def same_error_on_failover(agent: Any, *, failing: Tuple[Any, Any], cls: Optiona
             now=now, last_return_ts=getattr(agent, "_last_primary_return_ts", None), seat=seat,
             route=failing)
         agent._same_err_episode = ep
-        if ep["backoff_s"] is None or (cls == "pool_pressure" and is_relay_pinned(failing[0])):
+        if ep["backoff_s"] is None or (
+                cls == "pool_pressure" and fp.capacity_pin_on_relay(failing[0], primary_endpoint(agent))):
             return {}
         logger.warning(
             "same error as %s on %s/%s (seat %s, err_hash %s, repeat %d): "
@@ -745,6 +759,7 @@ def decide_rebuild_for_agent(agent: Any, *, user_route: bool = False) -> str:
             return "primary"
         sid = str(getattr(agent, "session_id", "") or "") or None
         rd = fp.decide_rebuild(store(), key, now, live_session_id=sid,
+                               primary_endpoint=primary_endpoint(agent),
                                capacity_hold=lambda: _primary_capacity_hold(agent),
                                eligibility=_eligibility_fn(agent),
                                direct_pin_benched=_bench_fn(agent, key, now),

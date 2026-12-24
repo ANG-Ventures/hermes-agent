@@ -1659,6 +1659,131 @@
   }
 
   // -------------------------------------------------------------------------
+  // "Needs you" (dashboard.kanban.needs_you): every open saved question and
+  // every card in the owner's lane, newest first. Read-only: options are
+  // text, not buttons; the answer is given in the linked chat.
+  // -------------------------------------------------------------------------
+
+  // One example answer for the hint. It never goes against a recommendation:
+  // it is the first recommended option, else "Done" for a card. A question
+  // that cannot be undone, or that recommends nothing, is never the example.
+  function needsYouExample(rows) {
+    const safe = rows.map(function (row, i) {
+      const pick = row.irreversible ? null
+        : row.card ? row.options[0] : row.options.find(function (o) { return o.recommended; });
+      return pick ? { n: i + 1, say: pick.say, card: !!row.card } : null;
+    }).filter(Boolean);
+    return safe.find(function (e) { return !e.card; }) || safe[0] || null;
+  }
+
+  // The address of the board itself: ``view`` would open the list again.
+  function boardUrl(href) {
+    const url = new URL(href);
+    url.searchParams.delete("view");
+    return url.href;
+  }
+
+  function NeedsYouRow(props) {
+    const { t } = useI18n();
+    const row = props.row;
+    const chat = row.chat;
+    const ext = { target: "_blank", rel: "noopener noreferrer" };
+    return h("li", { className: "hermes-kanban-needs-row" },
+      h("div", { className: "hermes-kanban-needs-number" }, props.number),
+      h("div", { className: "hermes-kanban-needs-main" },
+        h("div", { className: "hermes-kanban-needs-question" }, row.question),
+        h("div", { className: "hermes-kanban-needs-meta" },
+          tx(t, "needsYou.asked", "Asked {when}", { when: new Date(row.asked_at * 1000).toLocaleString([],
+            { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) }),
+          chat && chat.name ? ` · ${chat.name}` : "",
+          row.card ? ` · ${row.card.id}` : ""),
+        row.blocks ? h("div", { className: "hermes-kanban-needs-blocks" },
+          tx(t, "needsYou.blocks", "Waiting on this: "), row.blocks) : null,
+        row.irreversible ? h("div", { className: "hermes-kanban-needs-typed" },
+          tx(t, "needsYou.typed", "Spends money or cannot be undone. Type your answer in the chat.")) : null,
+        h("ul", { className: "hermes-kanban-needs-options" }, row.options.map(function (o, i) {
+          return h("li", {
+            key: i,
+            className: cn("hermes-kanban-needs-option", o.recommended && "hermes-kanban-needs-option--recommended"),
+          },
+            h("span", null, o.text),
+            o.recommended ? h("strong", null, ` (${tx(t, "needsYou.recommended", "recommended")})`) : null,
+            o.say === o.text ? null : h("span", { className: "hermes-kanban-needs-say" },
+              tx(t, "needsYou.say", "say “{say}”", { say: o.say })));
+        })),
+        h("div", { className: "hermes-kanban-needs-links" },
+          chat && chat.url ? h("a", Object.assign({ href: chat.url }, ext), tx(t, "needsYou.openChat", "Open the chat")) : null,
+          row.card ? h("a", {
+            href: taskLinkUrl(boardUrl(window.location.href), row.card.id, row.card.board),
+          }, tx(t, "needsYou.openCard", "Open the card")) : null,
+          row.link && !row.link.image ? h("a", Object.assign({ href: row.link.url }, ext),
+            tx(t, "needsYou.openPage", "See the page")) : null)),
+      row.link && row.link.image ? h("a", Object.assign({ href: row.link.url, className: "hermes-kanban-needs-picture" }, ext),
+        h("img", { src: row.link.url, loading: "lazy", referrerPolicy: "no-referrer",
+          alt: tx(t, "needsYou.picture", "Picture for question {n}", { n: props.number }) })) : null);
+  }
+
+  function NeedsYouView(props) {
+    const { t } = useI18n();
+    const [data, setData] = useState(null);
+    const [error, setError] = useState(null);
+    useEffect(function () {
+      let live = true;
+      function load() {
+        SDK.fetchJSON(`${API}/needs-you`).then(function (d) {
+          if (live) { setData(d); setError(null); }
+        }).catch(function (e) { if (live) setError(parseApiErrorMessage(e)); });
+      }
+      load();
+      const timer = setInterval(load, 60000);
+      return function () { live = false; clearInterval(timer); };
+    }, []);
+    const rows = data ? data.rows : [];
+    const example = needsYouExample(rows);
+    return h("section", { className: "hermes-kanban hermes-kanban-needs", "data-kanban-needs-you": "" },
+      h("div", { className: "hermes-kanban-needs-head" },
+        h("h2", null, data ? tx(t, "needsYou.title", "Needs you: {n}", { n: rows.length })
+          : tx(t, "needsYou.tab", "Needs you")),
+        h(Button, { size: "sm", onClick: props.onClose }, tx(t, "needsYou.back", "Back to the board"))),
+      error ? h("div", { className: "text-xs text-destructive" }, error) : null,
+      data && data.unread.length ? h("div", { className: "hermes-kanban-needs-typed" },
+        tx(t, "needsYou.unread", "Not shown, could not be read: "), data.unread.join(", ")) : null,
+      data && data.left_out.length ? h("div", { className: "hermes-kanban-needs-meta" },
+        tx(t, "needsYou.leftOut", "Questions left out: "), data.left_out.join("; ")) : null,
+      !data && !error ? h("p", null, tx(t, "needsYou.loading", "Loading…")) : null,
+      data && !rows.length ? h("p", null, tx(t, "needsYou.empty", "Nothing is waiting on you.")) : null,
+      rows.length ? h("p", { className: "hermes-kanban-needs-meta" },
+        tx(t, "needsYou.hint", "Newest first. Answer each one in its own chat; the short answer is enough."),
+        example ? " " + tx(t, "needsYou.example", "For number {n}: “{say}”.", example) : "") : null,
+      h("ol", null, rows.map(function (row, i) {
+        return h(NeedsYouRow, { key: row.id, row: row, number: i + 1 });
+      })));
+  }
+
+  // The switch and the two pages. Off (the default) this is the board alone,
+  // with one config read; ``?view=needs-you`` opens the list directly.
+  function KanbanTab() {
+    const { t } = useI18n();
+    const [on, setOn] = useState(false);
+    const [open, setOpen] = useState(function () {
+      return new URLSearchParams(window.location.search).get("view") === "needs-you";
+    });
+    useEffect(function () {
+      SDK.fetchJSON(`${API}/config`).then(function (c) { setOn(c.needs_you === true); }).catch(function () {});
+    }, []);
+    if (!on) return h(KanbanPage, null);
+    if (open) return h(ErrorBoundary, null, h(NeedsYouView, { onClose: function () {
+      window.history.replaceState(window.history.state, "", boardUrl(window.location.href));
+      window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));  // as writeTaskLink
+      setOpen(false);
+    } }));
+    return h("div", { className: "flex flex-col gap-4" },
+      h("div", null, h(Button, { size: "sm", onClick: function () { setOpen(true); } },
+        tx(t, "needsYou.tab", "Needs you"))),
+      h(KanbanPage, null));
+  }
+
+  // -------------------------------------------------------------------------
   // Attention strip — surfaces every task with active diagnostics,
   // severity-marked (warning/error/critical). Collapsed by default; click
   // Show to expand into per-task rows with Open buttons. Dismissible
@@ -5270,6 +5395,6 @@
   // -------------------------------------------------------------------------
 
   if (window.__HERMES_PLUGINS__ && typeof window.__HERMES_PLUGINS__.register === "function") {
-    window.__HERMES_PLUGINS__.register("kanban", KanbanPage);
+    window.__HERMES_PLUGINS__.register("kanban", KanbanTab);
   }
 })();

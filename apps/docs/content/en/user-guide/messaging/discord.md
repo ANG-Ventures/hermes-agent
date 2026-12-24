@@ -821,6 +821,8 @@ discord:
 
 Changes to these two keys apply after a gateway restart.
 
+To see every open question in one place, turn on the kanban dashboard's ["Needs you" list](../features/kanban#the-needs-you-list).
+
 ### Prompt layout
 
 Interactive prompts (command approvals, `clarify` questions, and slash-command confirmations) share one layout: the **plain message** carries the full payload — the command and why it was flagged plus the approval deadline, or the question and reply hint — the **embed card** underneath is a header only, and the buttons sit below the card. Everything you need to decide is in the plain text, so the prompt reads correctly on clients that hide or detach embeds, and nothing is shown twice on clients that render them.
