@@ -131,6 +131,40 @@ def test_no_new_head_is_not_a_handback(sent_back, monkeypatch, scenario):
     assert comments[-1] == f"no new head since {A[:10]}; the send-back stands"
 
 
+def _send_back_again(tid, *, merge_main):
+    """A later send-back on the same card, its coverage still at head A."""
+    with kb.connect() as conn:
+        assert kb.request_changes(conn, tid, reason="again", claimer="apollo", coverage=_coverage(A).split(": ", 1)[1],
+                                  merge_main=merge_main)[0]
+
+
+@pytest.mark.parametrize("scenario", ["fold_merge", "fold_same_base"])
+def test_a_merge_the_send_back_asked_for_is_a_handback(sent_back, monkeypatch, scenario):
+    """t_ad65d464: t_6946d553 / t_07f2b98b merged main as the operator asked and were bounced as merge_only."""
+    assert _complete_as_worker(sent_back, monkeypatch, "new_commit")[0] == "review"
+    _send_back_again(sent_back, merge_main=True)
+    status, kinds, _ = _complete_as_worker(sent_back, monkeypatch, scenario)
+    assert status == "review"
+    assert "review_requested" in kinds and nh.EVENT not in kinds
+
+
+def test_a_merge_main_send_back_still_needs_the_merge(sent_back, monkeypatch):
+    assert _complete_as_worker(sent_back, monkeypatch, "new_commit")[0] == "review"
+    _send_back_again(sent_back, merge_main=True)
+    status, kinds, _ = _complete_as_worker(sent_back, monkeypatch, "unchanged")
+    assert status == "ready" and nh.EVENT in kinds
+
+
+def test_only_the_newest_send_back_can_ask_for_the_merge(sent_back, monkeypatch):
+    """A finding sent back after a merge-main round is not answered by another merge of main."""
+    assert _complete_as_worker(sent_back, monkeypatch, "new_commit")[0] == "review"
+    _send_back_again(sent_back, merge_main=True)
+    assert _complete_as_worker(sent_back, monkeypatch, "fold_merge")[0] == "review"
+    _send_back_again(sent_back, merge_main=False)
+    status, kinds, _ = _complete_as_worker(sent_back, monkeypatch, "fold_merge")
+    assert status == "ready" and nh.EVENT in kinds
+
+
 def test_bounced_run_keeps_the_workers_handoff(sent_back, monkeypatch):
     """Prism 9c7fd6708b92: the bounce must not drop the run's own summary and metadata."""
     monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS["unchanged"])

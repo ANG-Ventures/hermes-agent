@@ -635,6 +635,22 @@ def test_cli_operator_kind_machine_reaches_the_event(
         assert _changes_requested_payload(conn, tid)["operator_kind"] == "machine"
 
 
+@pytest.mark.parametrize("flags,asked", [(["--merge-main"], True), ([], None)])
+def test_cli_merge_main_reaches_the_event(
+    board: Path, monkeypatch: pytest.MonkeyPatch, flags, asked,
+) -> None:
+    """t_ad65d464: the no-op handback gate keys on this field, never on the reason text."""
+    monkeypatch.setenv("HERMES_SESSION_ID", "20260927_090000_operator")
+    with kb.connect() as conn:
+        tid = _parked_review(conn)
+    top = argparse.ArgumentParser()
+    kp.build_parser(top.add_subparsers(dest="cmd"))
+    ns = top.parse_args(["kanban", "request-changes", tid, "merge main in", "--operator", OPERATOR, *flags])
+    assert kc._cmd_request_changes(ns) == 0
+    with kb.connect() as conn:
+        assert _changes_requested_payload(conn, tid).get("merge_main") is asked
+
+
 def test_cli_without_operator_still_needs_coverage(
     board: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
