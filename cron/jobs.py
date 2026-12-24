@@ -1875,6 +1875,8 @@ def load_jobs() -> list[dict[str, Any]]:
         # files can still be definitions-only, and the merged flush that follows removes the
         # mirror, so it must be adopted here first. A merged jobs.json leaves no candidates
         # (runtime-carrying jobs adopt from the file above), and a missing mirror adopts nothing.
+        # A job whose file holds only completion ids is in both lists: the mirror record, listed
+        # last, wins and includes those ids.
         adopt += _runtime_from_mirror(jobs, rows)
         if adopt and not locked:
             with _jobs_lock():
@@ -1986,9 +1988,10 @@ def _runtime_from_mirror(jobs: list[dict[str, Any]],
                          rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Definitions-only mode (t_3c8fa4d6): every row-less, runtime-free job of *jobs* for which the
     untracked mirror holds runtime, as the record to adopt (its definition + that runtime). A
-    missing or unreadable mirror adopts nothing, as a fresh store would."""
+    missing or unreadable mirror adopts nothing, as a fresh store would. A job whose file carries
+    only completion ids counts as runtime-free; those ids are kept beside the mirror's."""
     candidates = [j for j in jobs if str(j.get("id") or "") and str(j.get("id")) not in rows
-                  and not _rs.has_runtime(j)]
+                  and (not _rs.has_runtime(j) or _rs.only_completions(j))]
     if not candidates:
         return []
     mirror = _mirror_runtime_by_id()
@@ -1997,7 +2000,11 @@ def _runtime_from_mirror(jobs: list[dict[str, Any]],
         runtime = mirror.get(str(job.get("id")))
         if runtime:
             record = copy.deepcopy(job)
+            file_ids = record.get(_rs.COMPLETIONS) or []
             _rs.apply_runtime(record, copy.deepcopy(runtime))
+            if file_ids:
+                ids = runtime.get(_rs.COMPLETIONS) or []
+                record[_rs.COMPLETIONS] = [i for i in file_ids if i not in ids] + ids
             out.append(record)
     return out
 
@@ -2534,13 +2541,18 @@ def _strip_runtime_list(payload: list[Any]) -> list[Any]:
     """Definitions-only view of a jobs list (overlay for a definitions-only jobs.json write; runs
     under ``_jobs_lock`` BEFORE the rename). Runtime that a job with NO row still carries here (the
     shrink-merge read it from a legacy merged file, or an old-code sibling wrote it) is adopted into
-    a row first, as ``load_jobs`` would, so stripping it from the file never loses it (I1)."""
-    pulled = {str(j["id"]): _rs.split_job(j)[1] for j in payload
-              if isinstance(j, dict) and j.get("id") and _rs.has_runtime(j)}
-    if pulled:
+    a row first, as ``load_jobs`` would, so stripping it from the file never loses it (I1). The same
+    goes for completion ids an existing row never held."""
+    carriers = [j for j in payload if isinstance(j, dict) and j.get("id") and _rs.has_runtime(j)]
+    if carriers:
         with _runtime_txn() as conn:
             existing = _rs._rows_of(conn)
-            _rs.upsert_rows(conn, {jid: r for jid, r in pulled.items() if jid not in existing})
+            carriers += _runtime_from_mirror(carriers, existing)  # listed last, so it wins
+            pulled = {str(j["id"]): _rs.split_job(j)[1] for j in carriers}
+            _rs.upsert_rows(conn, {
+                jid: {**existing[jid], _rs.COMPLETIONS: r[_rs.COMPLETIONS]}
+                if jid in existing else r for jid, r in pulled.items()
+                if jid not in existing or _rs.file_only_completions(r, existing[jid])})
     return [_rs.strip_runtime(j) if isinstance(j, dict) else j for j in payload]
 
 

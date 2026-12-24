@@ -293,6 +293,12 @@ def has_runtime(job: Dict[str, Any]) -> bool:
     return isinstance(rep, dict) and "completed" in rep
 
 
+def only_completions(job: Dict[str, Any]) -> bool:
+    """True when completion ids are the only runtime *job* carries: a definitions-only jobs.json an
+    older build wrote (see ``file_only_completions``), so the rest of its runtime is elsewhere."""
+    return set(split_job(job)[1]) == {COMPLETIONS}
+
+
 def apply_runtime(job: Dict[str, Any], runtime: Dict[str, Any]) -> None:
     """Overlay *runtime* onto *job* in place (the inverse of ``split_job``)."""
     for key, value in runtime.items():
