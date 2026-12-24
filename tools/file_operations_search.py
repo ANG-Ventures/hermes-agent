@@ -500,7 +500,8 @@ class SearchMixin:
         rg ends each name with a NUL and only a NUL splits them here: a name can hold a newline, a
         carriage return or U+2028, and a piece of a refused path would pass the read check."""
         rg, *args = words
-        words = [rg, "--null", *args]
+        # Pinned: a user's ripgrep config could color the names or change their separator.
+        words = [rg, "--null", "--color=never", "--path-separator=/", *args]
         if self._native_read_enabled():
             result = self._run_rg_native(words, limit, timeout, nul=True)
             names = (result.stdout or "").split("\0")

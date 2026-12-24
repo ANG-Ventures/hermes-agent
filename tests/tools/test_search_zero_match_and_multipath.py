@@ -250,6 +250,30 @@ class TestIgnoredMatchNote:
             ",".join(str(catch_all / root) for root in roots.split(",")))
         assert hit == miss and "report.txt" not in hit and "tail.txt" not in hit
 
+    @pytest.mark.parametrize("option", ["--color=always", "--pretty", "--path-separator=|"])
+    @pytest.mark.parametrize("root, name, pattern", [
+        ("seen", "report.txt", "NOTE_TOKEN"), ("dark", "report.txt", "NOTE_TOKEN"),
+        ("dark/.hermes", "report.py", "note_token"),  # the case probe lists visible files only
+    ], ids=["partial", "zero-match", "zero-match-case"])
+    def test_a_users_ripgrep_config_does_not_get_a_refused_file_named(
+            self, catch_all, monkeypatch, transport, option, root, name, pattern):
+        """Color codes or another separator in a hint path made the read check miss it."""
+        from tools.environments.local import LocalEnvironment
+        from tools.file_operations import ShellFileOperations
+
+        config = catch_all.parent / "ripgreprc"
+        config.write_text(option + "\n")
+        monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(config))
+        vault = catch_all / root.partition("/")[0] / ".hermes" / "vault"
+        vault.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(vault.parent))
+        # An environment of its own: the session search_tool shares would keep the variable for later tests.
+        ops, warnings = ShellFileOperations(LocalEnvironment(str(catch_all))), []
+        for text in ("NOTE_TOKEN = 1\n", "nothing here\n"):
+            (vault / name).write_text(text)
+            warnings.append(ops.search(pattern, path=str(catch_all / root), target="content").warning or "")
+        assert warnings[0] == warnings[1] and name not in warnings[0]
+
     @pytest.mark.parametrize("sep", ["\u2028", "\n", "\r"], ids=["u2028", "newline", "cr"])
     @pytest.mark.parametrize("root", ["seen", "dark"])
     def test_an_allowed_file_with_a_line_break_in_its_name_is_named_whole(self, catch_all, transport, sep, root):
