@@ -350,3 +350,27 @@ def test_adopt_tmux_orphans_raises_oserror_on_prctl_failure(monkeypatch, fail_on
         assert len(reaped) == 1
     if fail_on == "get":
         assert calls == [(_classic._PR_GET_CHILD_SUBREAPER, 0)]
+
+
+@pytest.mark.platforms("posix")
+def test_a_grandchild_started_late_stays_ours_after_its_parent_is_killed(tmp_path):
+    """The kill of a parent hands its child to init. A child younger than the test by more than a second was then
+    refused as foreign, so on a loaded runner the goal judge's reaper could never end it (t_37b02caa)."""
+    import signal
+    import sys
+    import time
+
+    from tests.waiting import wait_until
+
+    pid_file = tmp_path / "pid"
+    time.sleep(1.5)  # process start times are cut to whole seconds of boot time
+    parent = subprocess.Popen([sys.executable, "-c", (
+        "import subprocess, sys, time, os\n"
+        "child = subprocess.Popen(['sleep', '60'], start_new_session=True)\n"
+        "open(sys.argv[1] + '.tmp', 'w').write(str(child.pid)); os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+        "time.sleep(60)"), str(pid_file)])
+    wait_until(pid_file.exists, what="the parent to start its child")
+    child = int(pid_file.read_text())
+    os.kill(parent.pid, signal.SIGKILL)
+    parent.wait()
+    os.killpg(child, signal.SIGKILL)  # windows-footgun: ok — posix-only test

@@ -59,7 +59,8 @@ MagicMock adapters in older tests auto-create truthy attributes.
 
 Logs reach `hermes debug share` uploads: never log bodies, subjects, display names, addresses or
 phones at INFO+. Log `len(text)`, an id, `hash_for_log(chat_id)` or `redact_phone(...)`; the raw
-value goes to DEBUG (HX017).
+value goes to DEBUG (HX017). Fork exception: the `inbound message:` line keeps name, chat id and an
+80-character preview, because the fleet's own watches parse it.
 
 ## Background process notifications
 

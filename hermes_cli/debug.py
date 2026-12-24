@@ -17,6 +17,8 @@ from typing import Optional
 
 from hermes_constants import get_hermes_home
 from hermes_cli.debug_redaction import redact_debug_support_text
+# Fork: old name. The fleet's debug-report-gather.py imports it and prints UNREDACTED log lines when it is missing.
+from hermes_cli.debug_redaction import redact_debug_support_text as _redact_log_text  # noqa: F401
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)

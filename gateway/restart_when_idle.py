@@ -223,11 +223,14 @@ async def await_idle(runner) -> bool:
         return not force.is_set()
     cap = float(getattr(runner, "_restart_after_turn_timeout", 0.0) or 0.0)
     if cap <= 0:
-        logger.info("Restart requested with work in flight; restart_after_turn_timeout=0, entering "
-                    "stop()/drain immediately: %s", _log_view(runner._describe_active_work()))
+        logger.info("Restart requested with %d active work unit(s); restart_after_turn_timeout=0, entering "
+                    "stop()/drain immediately: %s", runner._active_work_count(),
+                    _log_view(runner._describe_active_work()))
         return False
-    logger.info("Restart requested; deferring stop() until in-flight work finishes (cap=%.0fs) so its turns "
-                "are not amputated (#77184): %s", cap, _log_view(runner._describe_active_work()))
+    # Fork: the fleet's resume-latency tool reads "with N active" and "cap=Ns" here.
+    logger.info("Restart requested with %d active work unit(s); deferring stop() until in-flight work finishes "
+                "(cap=%.0fs) so its turns are not amputated (#77184): %s", runner._active_work_count(), cap,
+                _log_view(runner._describe_active_work()))
     loop = asyncio.get_running_loop()
     started = loop.time()
     deadline = started + cap

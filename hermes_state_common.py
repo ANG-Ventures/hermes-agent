@@ -14,4 +14,14 @@ TITLE_SOURCE_LLM = "llm"
 
 __all__ = ["TITLE_SOURCE_DERIVED", "TITLE_SOURCE_LLM"]
 
+
+def __getattr__(name: str):
+    """Fork: the fleet's state-db-close-orphans.py builds its dry-run count from this SQL helper."""
+    if name == "_sql_session_last_active":
+        import hermes_state
+
+        return getattr(hermes_state, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # CREATE TABLE IF NOT EXISTS session_admissions
