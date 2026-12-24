@@ -15,7 +15,13 @@ from approval import clarify_gateway
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.webhook import WebhookAdapter
-from gateway.session_api_turn import api_execution
+from gateway.run_turn_runner import TurnRunner
+from gateway.run_turn_runner_clarify_delivery import clarify_context_sink
+from gateway.session_api_turn import admit_api_turn, api_execution
+from gateway.session_contract import SessionActor
+from gateway.session_ingress import execute_admission
+from gateway.session_results import execution_result
+from tests.gateway.session_claims import claim
 from tests.gateway.test_run_progress_topics import ProgressCaptureAdapter, _run_with_agent
 
 QUIET = {"display": {"tool_progress": "off", "interim_assistant_messages": False}, "streaming": {"enabled": False}}
@@ -169,13 +175,57 @@ async def test_explanation_goes_out_only_with_its_question(run_clarify, monkeypa
     capabilities = turn["live"].subscribers["viewer"].capabilities
     change = capabilities.add if answerable else capabilities.discard
     monkeypatch.setattr(_ClarifyAgent, "before_prose", staticmethod(lambda: change("session:respond")))
+    published = []
+    monkeypatch.setattr(TurnRunner, "_publish_execution", lambda _self, *frame: published.append(frame))
     token = api_execution.set(turn)
     try:
         adapter, _, waits = await run_clarify(Platform.API_SERVER)
     finally:
         api_execution.reset(token)
-    explained = any(sent["content"] == "Here is why I ask." for sent in adapter.sent)
-    assert (explained, len(waits)) == ((True, 1) if answerable else (False, 0))
+    explanation = ("message.interim", {"text": "Here is why I ask.", "already_streamed": False})
+    assert (published.count(explanation), len(waits)) == ((1, 1) if answerable else (0, 0))
+    assert not any(sent["content"] == "Here is why I ask." for sent in adapter.sent)  # the real API send() is a no-op
+
+
+@pytest.mark.asyncio
+async def test_late_api_viewer_reads_the_explanation_before_the_question(api, owner, monkeypatch):
+    """Real API adapter, session authority and event stream: a viewer attaches once the turn is running."""
+    admitted = admit_api_turn(api, session_id="late", user_message="hello", conversation_history=[])
+    _, ref, row = admitted
+    frames = []
+
+    async def handle(_event):
+        live = owner.sessions[ref.session_id]
+        turn = object.__new__(TurnRunner)
+        turn._ctx = SimpleNamespace(
+            source=SimpleNamespace(platform=Platform.API_SERVER), _status_adapter=api, _run_still_current=lambda: True,
+            _status_chat_id=ref.session_id, _status_thread_metadata=None)
+        turn._schedule = lambda coro, _message: coro.close()
+        turn._approval_owner = (
+            owner, ref.session_id, owner.persistence.sessions.get(ref.session_id).runtime_generation)
+        sink = clarify_context_sink(turn)
+        publish = live.event_stream.publish
+
+        def record(session_id, payload, *, event_type="message.complete", **kwargs):
+            frames.append((event_type, payload.get("text") or payload.get("question")))
+            return publish(session_id, payload, event_type=event_type, **kwargs)
+        monkeypatch.setattr(live.event_stream, "publish", record)
+        sink("Nobody reads this.")
+        live.subscribers["viewer"] = SessionActor(
+            "uid", "default", frozenset({"session:read", "session:respond"}), "t")
+        sink("Here is why I ask.")
+        entry = clarify_gateway.register("clarify-late", "api", "Merge it?", ["Yes", "No"])
+        owner.register_clarify(ref.session_id, turn._approval_owner[2], entry)
+        entry.event.set()
+        del live.subscribers["viewer"]
+        execution_result.get()["result"] = {"final_response": "ok"}
+        return "ok"
+    owner.runner._handle_message = handle
+    row = claim(owner, ref, row)
+    owner.executing[ref.session_id] = row["generation"]  # as the owner's drain does before it executes the claim
+    await execute_admission(owner, ref, row)
+    assert [f for f in frames if f[0] in ("message.interim", "clarify.request")] == [
+        ("message.interim", "Here is why I ask."), ("clarify.request", "Merge it?")]
 
 
 @pytest.mark.asyncio

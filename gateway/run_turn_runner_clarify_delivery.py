@@ -286,6 +286,10 @@ def clarify_context_sink(runner) -> Optional[Callable[..., None]]:
                 or not automatic_notices_allowed(ctx.source)
                 or nobody_can_answer(runner)):  # asked per send, as the tool does: no question, no explanation
             return
+        if getattr(getattr(ctx.source, "platform", None), "value", None) == "api_server":
+            # The API adapter's send() publishes nothing; its viewers read the stream the question lands on.
+            runner._publish_execution("message.interim", {"text": text, "already_streamed": False})
+            return
         from gateway.run import _interim_metadata
         fut = runner._schedule(
             adapter.send(ctx._status_chat_id, text, metadata=_interim_metadata(ctx._status_thread_metadata)),
