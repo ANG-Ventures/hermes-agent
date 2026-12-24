@@ -126,6 +126,19 @@ def test_offload_is_idempotent_and_skips_pending_records():
     assert marker["sha256"] == hashlib.sha256((path.parent / marker["sidecar"]).read_bytes()).hexdigest()
 
 
+def test_a_backlog_of_oversized_records_is_offloaded_a_few_per_write():
+    """Every sidecar is fsynced under the registry lock, so one write must not drain a whole
+    backlog (t_ea364620); the following writes finish it."""
+    _seed({f"big{i}": _big_done_record(f"big{i}", size=45_000) for i in range(10)})
+    path = store.registry_path()
+    counts = []
+    for _ in range(3):
+        assert store.admission_refusal() is None
+        counts.append(len(list(store.sidecar_dir(path).glob("*.json"))))
+    assert counts == [4, 8, 10]
+    assert all("offloaded" in record for record in _load()["records"].values())
+
+
 def test_pruned_offloaded_record_removes_its_sidecar():
     _seed({"big": _big_done_record("big")})
     store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",

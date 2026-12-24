@@ -851,6 +851,9 @@ def _backup_before_first_compaction(path: Path) -> bool:
 OFFLOAD_RECORD_BYTES = 32 * 1024
 #: Characters kept of each offloaded free-text field (summary, error, context).
 OFFLOAD_PREVIEW_CHARS = 2000
+#: Records offloaded per locked write; the rest wait for the next one. Each costs two fsyncs under the
+#: registry lock, and in a busy gateway 44 at once held it for 9 s against a 5 s lock wait (t_ea364620).
+MAX_OFFLOADS_PER_WRITE = 4
 _SIDECAR_ID_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 
@@ -936,10 +939,11 @@ def _preview_source(source: Any) -> Any:
 
 
 def _offload_oversized(registry: dict[str, Any], path: Path) -> int:
-    """Bound every settled terminal record to roughly ``OFFLOAD_RECORD_BYTES``; returns how many
-    were offloaded. Idempotent (an offloaded record is skipped) and doubles as the migration for
-    records written before the bound existed. Nothing is offloaded until the one-time
-    pre-compaction backup exists; a sidecar write failure leaves that record untouched."""
+    """Bound settled terminal records to roughly ``OFFLOAD_RECORD_BYTES``, at most
+    ``MAX_OFFLOADS_PER_WRITE`` per call; returns how many were offloaded. Idempotent (an offloaded
+    record is skipped) and doubles as the migration for records written before the bound existed.
+    Nothing is offloaded until the one-time pre-compaction backup exists; a sidecar write failure
+    leaves that record untouched."""
     invalid_record_ids = set(registry.get("_invalid_record_ids", []))
     big: list[tuple[str, dict[str, Any], bytes]] = []
     for delegation_id, record in registry["records"].items():
@@ -956,6 +960,8 @@ def _offload_oversized(registry: dict[str, Any], path: Path) -> int:
             continue
         if len(body) > OFFLOAD_RECORD_BYTES:
             big.append((str(delegation_id), record, body))
+            if len(big) >= MAX_OFFLOADS_PER_WRITE:
+                break
     if not big or not _backup_before_first_compaction(path):
         return 0
     # The sidecar directory's own entry in the registry's parent must be durable before any stub
