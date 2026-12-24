@@ -87,4 +87,4 @@ def test_a_real_error_past_the_stderr_cap_is_not_read_as_permission_only(monkeyp
     text = b"".join(chunks).decode()
     assert "No such file or directory" in text
     assert omitted[0] == 4  # permission lines past the cap
-    assert not file_operations_search._is_permission_only_error(text)
+    assert not file_operations_search._read_diagnostics(text, ["/r"], lambda path: False).permission_only

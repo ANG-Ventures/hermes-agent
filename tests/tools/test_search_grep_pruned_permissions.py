@@ -18,8 +18,7 @@ from terminal_backends.local import LocalEnvironment
 from tools.builtin.files.models import ExecuteResult
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.search import (
-    _extract_unreadable_paths,
-    _is_permission_only_error,
+    _read_diagnostics,
     _read_rows,
 )
 
@@ -128,11 +127,12 @@ def test_clean_no_match_has_no_warning(hidden_root, monkeypatch, output_mode):
 def test_find_permission_diagnostic_is_recognized_in_both_quote_styles(quoted):
     line = f"find: {quoted}: Permission denied"
 
-    assert _is_permission_only_error(line)
-    assert _extract_unreadable_paths(line) == ["/r/locked"]
+    found = _read_diagnostics(line, ["/r"], lambda path: False)
+    assert found.permission_only and found.skipped == ["/r/locked"]
     rows = _read_rows(ExecuteResult(stdout=f"\0/r/a.txt\x001:needle\n\0\0{line}"))
     assert (rows.diagnostics, rows.text) == (line, "/r/a.txt\x001:needle\n")
 
 
 def test_unrecognized_find_diagnostic_is_not_a_permission_error():
-    assert not _is_permission_only_error("find: \u2018/r\u2019: No such file or directory")
+    line = "find: \u2018/r\u2019: No such file or directory"
+    assert not _read_diagnostics(line, ["/r"], lambda path: False).permission_only

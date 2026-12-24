@@ -17,8 +17,7 @@ from hypothesis import strategies as st
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files.operations import ExecuteResult, ShellFileOperations
 from tools.builtin.files.search import (
-    _extract_unreadable_paths,
-    _is_permission_only_error,
+    _read_diagnostics,
     _split_rows,
     named_files,
 )
@@ -484,9 +483,9 @@ def test_find_and_rg_budget_timeout_sigpipe_and_engine_errors(tmp_path):
 
 def test_git_fsmonitor_hardening_hidden_dirs_and_permission_helpers(tmp_path):
     # Pure permission diagnostic classification & path extraction.
-    assert _is_permission_only_error("rg: /a/locked: Permission denied (os error 13)")
-    assert not _is_permission_only_error("rg: regex parse error")
-    assert _extract_unreadable_paths("rg: /a/locked: Permission denied (os error 13)") == ["/a/locked"]
+    denied = _read_diagnostics("rg: /a/locked: Permission denied (os error 13)", ["/a"], lambda path: False)
+    assert denied.permission_only and denied.skipped == ["/a/locked"]
+    assert not _read_diagnostics("rg: regex parse error", ["/a"], lambda path: False).permission_only
 
     # Real git repo: .gitignore honored and core.fsmonitor never executed.
     if shutil.which("git") is None:
@@ -793,6 +792,8 @@ def test_directories_with_a_newline_keep_ignore_rules_and_newest_first_order(tmp
         os.utime(path, (time.time() - age,) * 2)
     os.utime(proj / "folder.txt", (time.time() - 100,) * 2)
     ops = _lane_ops(monkeypatch, "native", "t-dirs")
+    if ops.searcher._modified_rg_capability_error(ops.shell.resolve_command("rg")):
+        pytest.skip("needs ripgrep 14 or newer")
     assert ops.search("*.txt", path=str(proj), target="files", order="modified").files == [
         str(newest), str(proj / "folder.txt"), str(proj / "old.txt")]
 
@@ -807,6 +808,89 @@ def test_grouped_text_is_not_used_for_a_path_that_spans_lines(tmp_path, monkeypa
     _lane_ops(monkeypatch, "native", "t-grouped")
     reply = _j(search_tool(pattern="needle", path=str(proj), task_id="t-grouped"))
     assert "matches_text" not in reply and [m["path"] for m in reply["matches"]] == [str(odd)] * 5
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("refused_first", [True, False])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_match_that_is_not_utf8_does_not_hide_the_next_path(tmp_path, monkeypatch, lane, refused_first):
+    """``grep -I`` holds such a match back but still prints its ``--``, which joined the refused path after it."""
+    _bind_local(monkeypatch, tmp_path)
+    vault = tmp_path / ".hermes" / "vault"
+    vault.mkdir(parents=True)
+    files = [(vault / "x.txt", b"NEEDLE QSECRET\n"),
+             *((vault / f"{i}.dat", b"caf\xe9 NEEDLE\n") for i in range(6)),  # some are read before x.txt
+             (tmp_path / ".hermes" / "fine.txt", b"NEEDLE visible\n")]
+    for path, content in files if refused_first else files[::-1]:
+        path.write_bytes(content)
+    _lane_ops(monkeypatch, lane, f"t-sep-{lane}")
+    raw = search_tool(pattern="NEEDLE", path=str(tmp_path / ".hermes"), context=1, task_id=f"t-sep-{lane}")
+    assert "QSECRET" not in raw and "x.txt" not in raw and "fine.txt" in raw
+
+
+def test_every_run_of_group_separators_is_removed():
+    text = "--\n--\n/r/a\x001:x\n--\n--\n--\n/r/b\x002:y\n"
+    for root in ("/r", ""):
+        assert _split_rows(text, root) == ([("/r/a", "1:x"), ("/r/b", "2:y")], 0)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode-000 files")
+@pytest.mark.parametrize("name", ["head.txt", "head\ntail.txt", "head: Permission denied\nrg: tail.txt"])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_an_unreadable_refused_file_is_counted_but_not_named(tmp_path, monkeypatch, lane, name):
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / ".hermes"
+    (home / "vault").mkdir(parents=True)
+    (home / "fine.txt").write_text("needle visible\n", encoding="utf-8")
+    refused, allowed = home / "vault" / name, home / "locked.txt"
+    for path in (refused, allowed):
+        path.write_text("needle\n", encoding="utf-8")
+        path.chmod(0)
+    for shape in ("content", "files_only", "count"):
+        for pattern in ("needle", "absent"):
+            task = f"t-locked-{lane}"
+            _lane_ops(monkeypatch, lane, task)
+            raw = search_tool(pattern=pattern, path=str(home), output_mode=shape, task_id=task)
+            assert "head" not in raw and "tail" not in raw, raw
+            warning = _j(raw)["warning"]
+            assert "Skipped 2 unreadable path(s)" in warning and str(allowed) in warning and "(+1 more)" in warning
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("option", ["--null-data", "--debug", "--trace"])
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_a_ripgrep_config_does_not_bring_a_refused_file_back(tmp_path, monkeypatch, lane, option):
+    _bind_local(monkeypatch, tmp_path)
+    config = tmp_path / "ripgreprc"
+    config.write_text(f"{option}\n--sort=path\n", encoding="utf-8")
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(config))
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    home = tmp_path / ".hermes"
+    (home / "vault").mkdir(parents=True)
+    (home / "vault" / "head: Permission denied\nrg: tail.txt").write_text("needle SECRET\n", encoding="utf-8")
+    (home / "a.txt").write_text("needle one\nneedle two\n", encoding="utf-8")
+    (home / "z.txt").write_text("needle three\n", encoding="utf-8")
+    # A new environment: a live shell keeps the config path it started with.
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(home)), cwd=str(home))
+    if not ops.shell.has_command("rg"):
+        pytest.skip("rg not installed")
+    monkeypatch.setattr(file_tool, "_get_file_ops", lambda task_id="default": ops)
+    for shape, context in _SHAPES[:4]:
+        raw = search_tool(pattern="needle", path=str(home), output_mode=shape, context=context, task_id=f"t-cfg-{lane}")
+        assert "SECRET" not in raw and "head" not in raw and "tail" not in raw, raw
+        assert "a.txt" in raw and "z.txt" in raw, raw
+    assert len(ops.search("needle", path=str(home / "a.txt")).matches) == 2
+
+
+@pytest.mark.parametrize("notice", [
+    "/r/a.bin: WARNING: stopped searching binary file after match (found \"\\0\" byte around offset 9)",
+    "/r/a.bin: binary file matches (found \"\\0\" byte around offset 9)",
+    "WARNING: stopped searching binary file /r/a.bin after match (found \"\\0\" byte around offset 9)",
+    "Binary file /r/a.bin matches (found \"\\0\" byte around offset 9)"])
+def test_the_row_behind_a_known_binary_notice_is_kept(notice):
+    text = f"/r/a.bin\x001:hit\n{notice}\n--\n/r/c.txt\x001:hit\n"
+    assert _split_rows(text, "/r") == ([("/r/a.bin", "1:hit"), ("/r/c.txt", "1:hit")], 0)
 
 
 # --- hidden and gitignored matches: what a note may say (t_988a689b, t_ab46e5cf) -----------------

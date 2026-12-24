@@ -329,7 +329,8 @@ def test_old_rg_exit2_keeps_status_and_tags_stderr(tmp_path, old_rg, monkeypatch
     # rg's exit 2 survives the transport and its stderr arrives tagged "rg: ",
     # so a pure failure surfaces the error and a partial one keeps the match.
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
-    line = "app.log-2-backup: Permission denied (os error 13)"
+    named = f"{tmp_path}/app.log-2-backup"
+    line = f"{named}: Permission denied (os error 13)"
     monkeypatch.setenv("OLD_RG_ERROR", line)
     monkeypatch.setenv("OLD_RG_ROOT", "/r")
     searcher = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path)).searcher
@@ -337,13 +338,13 @@ def test_old_rg_exit2_keeps_status_and_tags_stderr(tmp_path, old_rg, monkeypatch
     assert raw.exit_code == 2
     assert (raw.diagnostics, raw.text) == (f"rg: {line}", "/r/app.log\x001:needle\n")
     failing = tmp_path / "failing-rg"
-    for error, unreadable in ((line, True), ("app.log-2-backup: Input/output error (os error 5)", False)):
+    for error, unreadable in ((line, True), (f"{named}: Input/output error (os error 5)", False)):
         failing.write_text(f"#!/bin/sh\nprintf '%s\\n' '{error}' >&2\nexit 2\n")
         failing.chmod(0o755)
         res = searcher._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", 1, rg_executable=str(failing))
         assert not res.matches
         if unreadable:  # nothing readable is an empty result that names the path, not a failed search
-            assert res.error is None and res.skipped_paths == ["app.log-2-backup"]
+            assert res.error is None and res.skipped_paths == [named]
         else:
             assert res.error is not None and error in res.error
 
