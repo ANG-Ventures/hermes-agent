@@ -7981,5 +7981,32 @@
       "gateway",
       "cron"
     ]
+  },
+  {
+    "feature": "approvals.mode off shows no approval prompt anywhere: the action runs unasked, and a new prompt site turns the canary red",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_approvals_off_never_prompts.py"
+    ],
+    "paths": [
+      "approval/gate.py",
+      "approval/prompt.py",
+      "approval/slash_confirm.py",
+      "approval/write_approval.py",
+      "acp_adapter/edit_approval.py",
+      "tools/builtin/files/guards.py",
+      "tools/connectors/mcp_ops.py",
+      "tools/connectors/run.py",
+      "tools/mcp/elicitation.py"
+    ],
+    "why": "The owner, 2026-12-23 (Discord 1585510405864689817): no approval prompts at all across the fleet. Upstream keeps consent calls that ignore approvals.mode: off (MCP events, MCP connections, spend limits, server yes/no questions, protected instruction writes, editor edits), and each sync can add one. approval.gate.approvals_off() is the one switch they all read; the canary drives each site and compares its list with a scan of the product tree. Refusals (approvals.deny, the command floor, the home-deletion guard, a preapproved-only chat) and vault.payment_fill_confirm are unchanged. Card t_7d8b5fe0.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron",
+      "desktop"
+    ]
   }
 ]
