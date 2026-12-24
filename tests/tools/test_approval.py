@@ -974,6 +974,25 @@ class TestWebhookApprovalExclusion:
         result = check_all_command_guards("sudo systemctl restart nginx", "local")
         assert result["approved"] is True
 
+    @pytest.mark.parametrize("platform", ["api_server", "webhook", "msgraph_webhook"])
+    def test_ask_mode_skips_unattended_approve(self, monkeypatch, platform):
+        """Pins today's behaviour: a gateway sets HERMES_EXEC_ASK=1, and then
+        unattended_mode: approve does not auto-approve a flagged command."""
+        from tools.approval import check_all_command_guards
+
+        self._isolate(monkeypatch)
+        monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
+        monkeypatch.setattr(approval_context, "_get_unattended_approval_mode", lambda: "approve")
+        monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_GATEWAY_SESSION", raising=False)
+        monkeypatch.delenv("HERMES_INTERACTIVE", raising=False)
+        monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+        monkeypatch.setenv("HERMES_SESSION_PLATFORM", platform)
+        monkeypatch.setenv("HERMES_SESSION_KEY", f"test-ask-mode-{platform}")
+
+        result = check_all_command_guards("sudo systemctl restart nginx", "local")
+        assert result["approved"] is False
+
     def test_webhook_safe_command_still_approves(self, monkeypatch):
         """Non-dangerous commands on unattended platforms are unaffected."""
         from tools.approval import check_all_command_guards
