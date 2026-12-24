@@ -259,7 +259,8 @@ def _split_rows(text: str, root: str = "") -> tuple[list[tuple[str, str]], int]:
     """``([(path, rest of the line)], rows left out)`` from ``path NUL rest newline`` output. The lines
     rg prints without a name (its binary-file notice, the ``--`` between context groups) are removed:
     left in place, they would become part of the next path and hide it from the read check. rg starts
-    every path with the search ``root`` as given, so a row that does not is left out, never guessed at."""
+    every path with the search ``root`` as given, so a row that does not is left out, never guessed at.
+    grep passes no ``root``: its rows hold no notice."""
     path, *pieces = text.split("\0")
     if pieces and not pieces[-1].rstrip("\n"):
         pieces.pop()  # the name ``_head_records`` stopped at (``cut`` may have ended its line)
@@ -268,7 +269,7 @@ def _split_rows(text: str, root: str = "") -> tuple[list[tuple[str, str]], int]:
     for piece in pieces:
         rest, _, following = piece.partition("\n")
         if (path and path.startswith(root) and len(path.encode("utf-8", "replace")) <= _PATH_BYTES
-                and not _BINARY_NOTICE_RE.search(path)):  # a notice not recognised below
+                and not (root and _BINARY_NOTICE_RE.search(path, len(root)))):  # a notice not recognised below
             rows.append((path, rest))
         else:
             unreadable += 1

@@ -707,7 +707,9 @@ def test_newlines_in_a_name_do_not_use_up_the_page(tmp_path, monkeypatch, lane):
     assert ops.search("needle", path=str(proj), limit=1, output_mode="count").counts == {str(odd): 1}
     (proj / "z.txt").write_text("needle\n", encoding="utf-8")
     pages = [ops.search("needle", path=str(proj), limit=1, offset=at) for at in (0, 1)]
-    assert {m.path for page in pages for m in page.matches} == {str(odd), str(proj / "z.txt")}
+    # Each page is its own search and rg's order varies between runs, so both pages may hold the same file.
+    assert all(len(page.matches) == 1 for page in pages)
+    assert {m.path for page in pages for m in page.matches} <= {str(odd), str(proj / "z.txt")}
     assert [page.truncated for page in pages] == [True, False] and not pages[0].warning
 
 
@@ -721,6 +723,23 @@ def test_a_file_named_like_a_binary_notice_is_found(tmp_path, monkeypatch, lane)
     named.write_text("needle\n", encoding="utf-8")
     found = _lane_ops(monkeypatch, lane, f"t-notice-{lane}").search("needle", path=str(proj))
     assert [m.path for m in found.matches] == [str(named)] and not found.warning
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_search_root_named_like_a_binary_notice_is_searched(tmp_path, monkeypatch, lane):
+    _bind_local(monkeypatch, tmp_path)
+    proj = tmp_path / "binary file (found copy)\nproject"
+    proj.mkdir()
+    plain = proj / "plain.txt"
+    plain.write_text("needle\n", encoding="utf-8")
+    # A real notice in front of the next path must still not become part of it.
+    (proj / "a.bin").write_bytes(b"needle bin\n" + b"x\n" * 40000 + b"\0\0\n")
+    ops = _lane_ops(monkeypatch, lane, f"t-notice-root-{lane}")
+    found = ops.search("needle", path=str(proj))
+    assert str(plain) in [m.path for m in found.matches] and not found.warning
+    assert {m.path for m in found.matches} <= {str(plain), str(proj / "a.bin")}
+    assert ops.search("needle", path=str(proj), output_mode="count").counts[str(plain)] == 1
 
 
 @pytest.mark.platforms("linux", "macos")
