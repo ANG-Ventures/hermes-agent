@@ -675,6 +675,9 @@ _ELR_SEAT_RES = {
     "gemini-elr": re.compile(rf"^gemini-credit:{_ELR_KEY}$"),
 }
 ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+# gemini-elr is bundled and its registered endpoint follows GEMINI_ELR_BASE_URL, so "dials its registered
+# origin" alone would trust an off-host override. Its relay is on this machine: loopback only, like claude-duet.
+_LOOPBACK_ONLY_ELR = frozenset({"gemini-elr"})
 
 
 def _registered_origin(name) -> str:
@@ -686,6 +689,13 @@ def _registered_origin(name) -> str:
     return next(iter(origins)) if len(origins) == 1 else ""
 
 
+def _elr_origin_ok(provider, origin) -> bool:
+    """``origin`` is ``provider``'s registered relay origin, and loopback where the lane requires it."""
+    if not origin or origin != _registered_origin(provider):
+        return False
+    return provider not in _LOOPBACK_ONLY_ELR or urlsplit(origin).hostname in _LOOPBACK_HOSTS
+
+
 def credit_seat_ok(provider, seat) -> bool:
     """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
     rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
@@ -694,16 +704,16 @@ def credit_seat_ok(provider, seat) -> bool:
 
 def credit_receipt_trusted(provider, base_url=None) -> bool:
     """A credit lane dialing its registered relay endpoint. openai-elr / gemini-elr need BOTH a
-    registered endpoint and a matching origin. claude-elr keeps its name-based contract only where the
-    origin cannot be checked (no base_url, or no registry entry for it here); a known mismatch is untrusted."""
+    registered endpoint and a matching origin; gemini-elr's must also be loopback. claude-elr keeps its
+    name-based contract only where the origin cannot be checked (no base_url, or no registry entry for it
+    here); a known mismatch is untrusted."""
     p = str(provider or "").strip().lower()
     if p not in _ELR_SEAT_RES:
         return False
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
-    registered = _registered_origin(p)
-    if p == _CREDIT_LANE and (not origin or not registered):
+    if p == _CREDIT_LANE and (not origin or not _registered_origin(p)):
         return True
-    return bool(origin) and origin == registered
+    return _elr_origin_ok(p, origin)
 
 
 def receipt_relay_class(provider, base_url=None) -> str:
@@ -768,7 +778,7 @@ class _AuxRoute:
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
         if p in _ELR_SEAT_RES:
-            return bool(self.origin) and self.origin == _registered_origin(p)
+            return _elr_origin_ok(p, self.origin)
         return registry_relay_receipt(p, self.origin)
 
     def id_for(self, provider):
