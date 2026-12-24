@@ -154,3 +154,39 @@ def test_removing_an_ignored_launch_only_line_keeps_the_launch_value(gateway, mo
     (home / ".env").write_text(kept, encoding="utf-8")
     _edit_and_reconcile(home, runner, "watcher")
     assert os.environ.get("HERMES_MANAGED_DIR") == managed
+
+
+def test_removing_a_hot_added_source_stops_the_platform(gateway, monkeypatch):
+    """A source variable the reconcile itself published is not the environment's: once its line is gone,
+    the token that expands it is gone too."""
+    home, runner, platform = gateway
+    monkeypatch.delenv("ENVHOUSE_SOURCE", raising=False)
+    token = f"{_TOKEN}=${{ENVHOUSE_SOURCE}}\nENVHOUSE_URL=http://127.0.0.1:9\n"
+    (home / ".env").write_text("ENVHOUSE_SOURCE=tok\n" + token, encoding="utf-8")
+    _edit_and_reconcile(home, runner, "startup")
+    assert os.environ[_TOKEN] == "tok" and platform in runner.adapters
+    (home / ".env").write_text(token, encoding="utf-8")
+    _edit_and_reconcile(home, runner, "watcher")
+    assert "ENVHOUSE_SOURCE" not in os.environ
+    assert not os.environ.get(_TOKEN)
+    assert platform not in runner.adapters
+
+
+@pytest.mark.parametrize("line_removed", [False, True])
+def test_reconcile_leaves_an_administrator_managed_value_alone(gateway, monkeypatch, line_removed):
+    """The managed ``.env`` won at launch; the profile's own line neither replaces nor removes its value."""
+    from gateway.run_platform_reconcile import boot_platform_baseline
+    from hermes_cli import env_loader
+
+    home, runner, _platform = gateway
+    kept = (home / ".env").read_text(encoding="utf-8")
+    profile = "0" if line_removed else "1"
+    monkeypatch.setenv("ENVHOUSE_ALLOW_ALL_USERS", "0")
+    monkeypatch.setattr(env_loader, "_MANAGED_DOTENV_KEYS", {"ENVHOUSE_ALLOW_ALL_USERS"})
+    (home / ".env").write_text(kept + f"ENVHOUSE_ALLOW_ALL_USERS={profile}\n", encoding="utf-8")
+    runner._boot_platform_baseline = boot_platform_baseline(home)
+    asyncio.run(runner._note_boot_platform_signature())
+    if line_removed:
+        (home / ".env").write_text(kept, encoding="utf-8")
+    _edit_and_reconcile(home, runner, "watcher")
+    assert os.environ.get("ENVHOUSE_ALLOW_ALL_USERS") == "0"

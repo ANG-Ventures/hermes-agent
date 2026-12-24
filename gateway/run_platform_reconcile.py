@@ -283,12 +283,13 @@ def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -
                 setattr(current, name, getattr(new, name))
 
 
-def _read_dotenv(home: Path) -> dict:
+def _read_dotenv(home: Path, lookup_env: dict | None = None) -> dict:
     """The launch ``home``'s ``.env`` as the launch loader publishes it into ``os.environ``: ``${VAR}``
     expanded, credentials ASCII-only. Compared with the literal line, a removed token never matched and
-    stayed, and an unchanged one was overwritten with its template."""
+    stayed, and an unchanged one was overwritten with its template. ``lookup_env``: what ``${VAR}`` falls back to
+    (default: the process environment without the launch loader's own output)."""
     from hermes_cli.env_loader import cleaned_credential, resolve_home_dotenv
-    resolved = resolve_home_dotenv(home, include_managed=False, process_home=True)
+    resolved = resolve_home_dotenv(home, include_managed=False, process_home=True, lookup_env=lookup_env)
     return {k: cleaned_credential(k, v) for k, v in resolved.items()}
 
 
@@ -773,20 +774,36 @@ class GatewayPlatformReconcileMixin:
         adapters read it there). A key leaves ``os.environ`` only when the ``.env`` held it and no longer
         does: a value the process was launched with (Docker ``-e``, a unit's ``Environment=``) and the
         ``.env`` never named is not the ``.env``'s to remove. Returns the undo for a reconcile that
-        cannot go on (its config is unreadable): the environment and the last read, as they were."""
+        cannot go on (its config is unreadable): the environment and the last read, as they were.
+        Launch-only and administrator-managed names are neither written nor removed: the profile's line
+        never owned their value."""
         import os
+        from hermes_cli.env_loader import environ_before_dotenv_all, managed_dotenv_keys
         from hermes_constants import is_launch_only_env_key
-        current = _read_dotenv(home)
+        # ``${VAR}`` must not read back what an earlier reconcile wrote: a source line since removed would live on.
+        lookup = environ_before_dotenv_all()
+        writes = getattr(self, "_primary_dotenv_writes", None) or {}  # name -> (value under it, value written)
+        for key, (under, value) in writes.items():
+            if os.environ.get(key) == value:
+                lookup.pop(key, None)
+                if under is not None:
+                    lookup[key] = under
+        current = _read_dotenv(home, lookup)
         previous = self._primary_dotenv
+        managed = managed_dotenv_keys()
         before = {}
+        self._primary_dotenv_writes = dict(writes)
         for key, value in current.items():
-            if not is_launch_only_env_key(key) and os.environ.get(key) != value:
+            if key not in managed and not is_launch_only_env_key(key) and os.environ.get(key) != value:
                 before.setdefault(key, os.environ.get(key))
                 os.environ[key] = value
+                self._primary_dotenv_writes[key] = (lookup.get(key), value)
         for key, value in (previous or {}).items():
-            if key not in current and not is_launch_only_env_key(key) and os.environ.get(key) == value:
+            if (key not in current and key not in managed and not is_launch_only_env_key(key)
+                    and os.environ.get(key) == value):
                 before.setdefault(key, value)
                 os.environ.pop(key, None)
+                self._primary_dotenv_writes.pop(key, None)
         self._primary_dotenv = current
 
         def _undo() -> None:
@@ -796,6 +813,7 @@ class GatewayPlatformReconcileMixin:
                 else:
                     os.environ[key] = value
             self._primary_dotenv = previous
+            self._primary_dotenv_writes = writes
         return _undo
 
     async def _refresh_explicit_plugins(self, reason: str) -> PlatformPlan:
