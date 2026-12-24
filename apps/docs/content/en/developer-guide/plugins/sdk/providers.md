@@ -31,6 +31,7 @@ class ContextEngine(ABC):
     protect_first_n: int = 3
     protect_last_n: int = 6
     emit_automatic_compaction_status: bool = True
+    emit_automatic_compaction_announce: bool | None = None
 ```
 
 ### ContextEngine.name [#context-engine-name]
@@ -113,12 +114,84 @@ Cheap rough check before the API call (no real token count yet); default skips.
 ContextEngine.should_compress_preflight(messages: list[dict[str, Any]]) -> bool
 ```
 
-### ContextEngine.should_defer_preflight_to_real_usage [#context-engine-should-defer-preflight-to-real-usage]
+### ContextEngine.reset_skew_calibration [#context-engine-reset-skew-calibration]
 
-True when preflight should trust recent real usage over the noisy rough estimate (avoids re-compacting after a compressed request already fit).
+Clear per-conversation skew state at a session boundary. The engine is a process-global singleton, so a skew learned in one conversation must not leak into the next session's first preflight (Greptile #111).
 
 ```python
-ContextEngine.should_defer_preflight_to_real_usage(rough_tokens: int) -> bool
+ContextEngine.reset_skew_calibration() -> None
+```
+
+### ContextEngine.seed_skew_calibration [#context-engine-seed-skew-calibration]
+
+Seed the skew history from persisted per-session state (restart resume).
+
+```python
+ContextEngine.seed_skew_calibration(ratios: list[float]) -> None
+```
+
+### ContextEngine.skew_calibration_key [#context-engine-skew-calibration-key]
+
+The `(provider, model)` this engine's skew readings belong to.
+
+```python
+ContextEngine.skew_calibration_key() -> tuple[str, str] | None
+```
+
+### ContextEngine.bind_session_state [#context-engine-bind-session-state]
+
+Hand the engine the session store its persistence layer needs.
+
+```python
+ContextEngine.bind_session_state(session_db: Any = None, session_id: str = '') -> None
+```
+
+### ContextEngine.seed_skew_calibration_for_model [#context-engine-seed-skew-calibration-for-model]
+
+Seed from this engine's `(provider, model)` learned calibration.
+
+```python
+ContextEngine.seed_skew_calibration_for_model(session_db: Any = None) -> bool
+```
+
+### ContextEngine.note_rough_sent [#context-engine-note-rough-sent]
+
+Stash the rough estimate of the request about to be sent so the next `record_skew_from_real`/`update_from_response` pairs it with the real prompt_tokens (the skew denominator). Same message set ⇒ correct ratio.
+
+```python
+ContextEngine.note_rough_sent(rough_tokens: int, messages: list | None = None) -> None
+```
+
+### ContextEngine.record_skew_from_real [#context-engine-record-skew-from-real]
+
+Pair a real provider `prompt_tokens` with the stashed rough (atomically, from the engine's `update_from_response`). Records ratio ≤ 1.0 (rough over-counts; never scale UP), keeps the last-k for median smoothing.
+
+```python
+ContextEngine.record_skew_from_real(real_prompt_tokens: int) -> None
+```
+
+### ContextEngine.calibrated_tokens [#context-engine-calibrated-tokens]
+
+`round(rough × skew)` — the rough estimate scaled to the provider's measured accounting. Safe default (skew 1.0) ⇒ identical to raw rough.
+
+```python
+ContextEngine.calibrated_tokens(rough_tokens: int, messages: list | None = None) -> int
+```
+
+### ContextEngine.trigger_compare_tokens [#context-engine-trigger-compare-tokens]
+
+The token figure `should_compress_calibrated` compares to threshold.
+
+```python
+ContextEngine.trigger_compare_tokens(rough_tokens: int, messages: list | None = None, *, anchored_tokens: int | None = None) -> int
+```
+
+### ContextEngine.should_compress_calibrated [#context-engine-should-compress-calibrated]
+
+P2 trigger: compact when CALIBRATED rough ≥ threshold, OR when RAW rough reaches the window ceiling (skew-independent 413 / dense-paste guard — a dense in-turn paste raises raw rough so the ceiling fires even if a stale skew would defer). Delegates the actual threshold + anti-thrash to the engine's `should_compress`.
+
+```python
+ContextEngine.should_compress_calibrated(rough_tokens: int, messages: list | None = None, *, anchored_tokens: int | None = None) -> bool
 ```
 
 ### ContextEngine.get_automatic_compaction_status_message [#context-engine-get-automatic-compaction-status-message]
@@ -203,7 +276,7 @@ ContextEngine.on_session_reset() -> None
 
 ### ContextEngine.get_tool_schemas [#context-engine-get-tool-schemas]
 
-Tool schemas this engine exposes to the agent (default: none).
+Return tool schemas this engine provides to the agent.
 
 ```python
 ContextEngine.get_tool_schemas() -> list[dict[str, Any]]
@@ -370,7 +443,7 @@ MemoryProvider.shutdown() -> None
 
 ### MemoryProvider.on_turn_start [#memory-provider-on-turn-start]
 
-Per-turn tick. kwargs may include remaining_tokens, model, platform, tool_count, author_id, author_name, author_is_bot, previous_message. `model` is the turn's primary model id at turn start ("" when unset; a preset name under mixture-of-agents). The author trio names who wrote THIS turn (None, None, False without one): a shared session carries several participants, so a provider keying durable state on identity must read it per turn. `previous_message` is the secret-scrubbed text of the person's last message before this turn ("" on a first turn or an image-only one), from the transcript Hermes holds, so a resumed process can redo what a live one queued at the end of that turn. Context Hermes appended to an image turn (recalled memory, plugin and gateway notes) is not part of it. Best-effort: known runtime user-role rows and /steer messages are skipped, but a notice a gateway replays after a restart (cron delivery, process heartbeat, watch-disabled notice) can come through, and so can the notes on an image turn an older Hermes stored or that repair or compaction later merged with another turn.
+Per-turn tick. kwargs may include session_id, remaining_tokens, model, platform, tool_count, author_id, author_name, author_is_bot, previous_message. `model` is the turn's primary model id at turn start ("" when unset; a preset name under mixture-of-agents). The author trio names who wrote THIS turn (None, None, False without one): a shared session carries several participants, so a provider keying durable state on identity must read it per turn. `previous_message` is the secret-scrubbed text of the person's last message before this turn ("" on a first turn or an image-only one), from the transcript Hermes holds, so a resumed process can redo what a live one queued at the end of that turn. Context Hermes appended to an image turn (recalled memory, plugin and gateway notes) is not part of it. Best-effort: known runtime user-role rows and /steer messages are skipped, but a notice a gateway replays after a restart (cron delivery, process heartbeat, watch-disabled notice) can come through, and so can the notes on an image turn an older Hermes stored or that repair or compaction later merged with another turn.
 
 ```python
 MemoryProvider.on_turn_start(turn_number: int, message: str, **kwargs) -> None

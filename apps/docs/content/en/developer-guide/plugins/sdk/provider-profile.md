@@ -54,15 +54,22 @@ ProviderProfile(
     model_capabilities: dict[str, dict[str, Any]] = dict(),
     *,
     supports_streaming: bool | None = None,
+    native_images_over_aux_vision: bool = False,
+    unsupported_request_shapes: frozenset = frozenset(),
+    owns_transcript: bool = False,
+    codex_subscription_backend: bool = False,
     prompt_cache_max_ttl: str | None = None,
     prompt_cache_markers_from_catalog: bool = False,
     prompt_cache_spec: str | None = None,
+    replays_reasoning_details: bool = False,
+    supports_reasoning_effort: bool = False,
     login_args: tuple = (),
     use_builtin_acp: bool = False,
     acp_options: AcpOptions | None = None,
     acp_keep_env: tuple[str, ...] = (),
     login_dir_env_var: str = '',
     serves_cli_logins: tuple = (),
+    max_request_body_bytes: int | None = None,
     forwards_max_tokens: bool = False,
     account_card: dict[str, Any] = dict(),
     account_status: Callable[[], Any] | None = None,
@@ -180,6 +187,14 @@ Provider-specific kwargs split between extra_body and top-level api_kwargs.
 ProviderProfile.build_api_kwargs_extras(*, reasoning_config: dict | None = None, **context: Any) -> tuple[dict[str, Any], dict[str, Any]]
 ```
 
+### ProviderProfile.build_anthropic_kwargs_extras [#provider-profile-build-anthropic-kwargs-extras]
+
+Per-request additions for an `anthropic_messages` request (the Anthropic-wire twin of `build_api_kwargs_extras`, which only the chat_completions transport consults). `context` carries `session_id` and `bridge_route_suffix`.
+
+```python
+ProviderProfile.build_anthropic_kwargs_extras(**context: Any) -> dict[str, Any]
+```
+
 ### ProviderProfile.build_client_kwargs_extras [#provider-profile-build-client-kwargs-extras]
 
 Provider-specific OpenAI client keyword arguments.
@@ -220,12 +235,28 @@ Return the default max_tokens cap for *model*.
 ProviderProfile.get_max_tokens(model: str | None) -> int | None
 ```
 
+### ProviderProfile.get_max_request_body_bytes [#provider-profile-get-max-request-body-bytes]
+
+Return the serialized request-body byte cap for *model*.
+
+```python
+ProviderProfile.get_max_request_body_bytes(model: str | None) -> int | None
+```
+
 ### ProviderProfile.supported_reasoning_efforts [#provider-profile-supported-reasoning-efforts]
 
 Declared reasoning-effort vocabulary for *model* on this provider.
 
 ```python
 ProviderProfile.supported_reasoning_efforts(model: str | None) -> tuple[str, ...] | None
+```
+
+### ProviderProfile.reasoning_effort_overrides [#provider-profile-reasoning-effort-overrides]
+
+Declared vendor mapping consulted before the nearest-weaker clamp for *model* (e.g. Kimi K3's `medium → high`: `high` is its positional middle AND server default, so rounding down to `low` would be the wrong neighbour). None = none. Only read for profiles with `supports_reasoning_effort`.
+
+```python
+ProviderProfile.reasoning_effort_overrides(model: str | None) -> dict[str, str] | None
 ```
 
 ### ProviderProfile.api_mode_for_model [#provider-profile-api-mode-for-model]
