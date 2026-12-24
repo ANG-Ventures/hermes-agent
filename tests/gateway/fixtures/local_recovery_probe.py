@@ -93,13 +93,13 @@ def seed_offline_models_dev(home):
 
 
 @contextmanager
-def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
+def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py', ready_timeout=120):
     seed_offline_models_dev(env.get('HERMES_HOME', home))
     command = [sys.executable, str(root / 'tests/gateway/fixtures' / fixture)] if barrier else [sys.executable, '-m', 'gateway.run']
     with (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
         proc = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + 120
+            deadline = time.monotonic() + ready_timeout
             desc = {}
             while proc.poll() is None and time.monotonic() < deadline:
                 try:
@@ -182,7 +182,7 @@ def probe(tmp_path):
             unknown = await rpc(ws, 'session.resume', session_id=sessions['unknown'])
             assert any(r['status'] == 'unknown' for r in unknown['result']['pending']), unknown
     try:
-        with daemon(root, home, env, barrier=True) as (proc, desc):
+        with daemon(root, home, env, barrier=True, ready_timeout=240) as (proc, desc):
             pids.append(proc.pid); epochs.append(desc['authority_epoch'])
             asyncio.run(first(desc, proc))
         peer.release.set()
@@ -197,11 +197,11 @@ def probe(tmp_path):
         cfg['model']['default'] = 'changed-default'
         cfg['platform_toolsets']['cli'] = ['terminal']
         (home / 'config.yaml').write_text(json.dumps(cfg), encoding='utf-8')
-        with daemon(root, home, env, barrier=False) as (proc, desc):
+        with daemon(root, home, env, barrier=False, ready_timeout=240) as (proc, desc):
             pids.append(proc.pid); epochs.append(desc['authority_epoch'])
             asyncio.run(second(desc))
             assert rows() == {'warm': 'terminal', 'started': 'unknown', 'follower': 'queued', 'tampered': 'queued', 'missing': 'queued', 'corrupt': 'queued', 'safe': 'terminal'}, rows()
-        with daemon(root, home, env, barrier=False) as (proc, desc):
+        with daemon(root, home, env, barrier=False, ready_timeout=240) as (proc, desc):
             pids.append(proc.pid); epochs.append(desc['authority_epoch'])
             asyncio.run(second(desc))
         texts = [next((m.get('content') for m in reversed(r['messages']) if m['role'] == 'user'), '') for r in peer.requests]

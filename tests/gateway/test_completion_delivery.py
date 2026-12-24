@@ -578,8 +578,11 @@ def _stop_after_sleeps(monkeypatch, runner, count, *, minutes_apart=False):
     monkeypatch.setattr(asyncio, "sleep", _bounded_sleep)
 
 
-async def _watch_through_retry(monkeypatch, runner):
-    """Wait for each batch to settle; advance only the failed attempt's backoff."""
+async def _watch_through_retry(monkeypatch, runner, refused=None):
+    """Wait for each batch to settle; advance only the failed attempt's backoff.
+
+    ``refused``: whether the first attempt has failed, when it fails before it reaches the handler.
+    """
     from tests.waiting import async_wait_until
 
     clock = install_module_clock(monkeypatch, run_notifications)
@@ -591,9 +594,10 @@ async def _watch_through_retry(monkeypatch, runner):
 
     watcher = asyncio.create_task(runner._async_delegation_watcher(interval=0.05))
     try:
-        await async_wait_until(lambda: settled(1), timeout=30, what="failed delivery settled")
+        await async_wait_until(lambda: refused() and settled(0) if refused else settled(1),
+                               timeout=30, what="failed delivery settled")
         clock.now += 60
-        await async_wait_until(lambda: settled(2), timeout=30, what="retry settled")
+        await async_wait_until(lambda: settled(1 if refused else 2), timeout=30, what="retry settled")
     finally:
         runner._running = False
         await watcher
@@ -1896,6 +1900,8 @@ def test_sibling_claim_lock_defers_claimed_rows_for_retry(
 
     from agent.subagents import background as async_delegation
 
+    # Every store open otherwise scans each process's fds: most of this test's time on a busy host.
+    monkeypatch.setenv("HERMES_STATE_DELETED_WAL_CHECK", "registry")
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_lock_{i}") for i in range(3)]
@@ -1916,9 +1922,8 @@ def test_sibling_claim_lock_defers_claimed_rows_for_retry(
 
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    _stop_after_sleeps(monkeypatch, runner, count=3, minutes_apart=True)
 
-    asyncio.run(runner._async_delegation_watcher(interval=0))
+    asyncio.run(_watch_through_retry(monkeypatch, runner, refused=lambda: calls["n"] >= 2))
 
     adapter.handle_message.assert_awaited_once()
     delivered = adapter.handle_message.await_args.args[0]
