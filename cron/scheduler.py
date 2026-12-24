@@ -125,8 +125,9 @@ def _is_transient_cron_failure(error: str | None) -> bool:
     # inflight ceiling). Both are momentary and clear on the next tick.
     if "no eligible sub" in lower or "all_capped" in lower or "pool at capacity" in lower:
         return True
-    # Provider rate/usage limits and 429s.
-    if "429" in text or "rate limit" in lower or "usage limit" in lower or "quota" in lower:
+    # Provider rate/usage limits and 429s. A bare status only: the "429" inside a UUID in a script's
+    # findings suppressed the orphan-guard page (t_e7505f16). Same pattern as cron/incidents.py.
+    if re.search(r"\b429\b", text) or "rate limit" in lower or "usage limit" in lower or "quota" in lower:
         return True
     # Provider timeouts (read/connect/inactivity).
     if "readtimeout" in lower or "timed out" in lower or "timeout" in lower:
