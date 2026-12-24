@@ -401,15 +401,17 @@ class TestRunsHandlerPrecedence:
 
 
 async def _await_run(adapter, run_id, timeout=10.0):
-    """Wait for a /v1/runs worker to finish, so settlement has happened."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while asyncio.get_running_loop().time() < deadline:
-        if run_id not in adapter._active_run_agents:
-            # One more tick so the executor thread's finally can retire.
-            await asyncio.sleep(0.05)
-            return True
-        await asyncio.sleep(0.02)
-    return False
+    """Wait for a /v1/runs background task to finish, so settlement has happened.
+
+    /v1/runs registers the task before it answers 202 and drops it once the run
+    has retired, so a missing task means the run is over. ``_active_run_agents``
+    cannot tell: it is also empty while the agent is still being built off-loop.
+    """
+    task = adapter._active_run_tasks.get(run_id)
+    if task is None:
+        return True
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    return bool(done)
 
 
 def _stub_agent(adapter, session_id, seen):
