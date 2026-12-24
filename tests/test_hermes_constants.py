@@ -1044,6 +1044,30 @@ def test_child_fleet_root_leaves_a_name_the_child_lacks_unexpanded(monkeypatch):
     assert env["HERMES_FLEET_HOME"] == "$DEPLOY_ROOT"
 
 
+@pytest.mark.platforms("posix")
+def test_child_fleet_root_of_a_tilde_home_ignores_the_rewritten_home(tmp_path, monkeypatch):
+    """``~`` in HERMES_HOME means the HOME the env came with, not the profile HOME the child is given."""
+    root, profile = _fleet_with_profile(tmp_path / ".hermes")
+    (Path(profile) / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
+    env = {"HOME": str(tmp_path), "HERMES_HOME": "~/.hermes/profiles/coder", "TERMINAL_HOME_MODE": "profile"}
+    hermes_constants.apply_subprocess_home_env(env)
+    assert env["HOME"] == str(Path(profile) / "home")
+    assert (env["HERMES_HOME"], env["HERMES_FLEET_HOME"]) == (profile, root)
+
+
+@pytest.mark.platforms("posix")
+def test_child_fleet_root_without_home_expands_from_the_account(monkeypatch):
+    """A child started with no HOME expands ``~`` from the password database, not from its parent's HOME."""
+    import pwd
+
+    monkeypatch.setenv("HOME", "/srv/parent")
+    env = {"HERMES_HOME": "~/profiles/coder"}
+    hermes_constants.apply_fleet_home_env(env)
+    assert env["HERMES_FLEET_HOME"] == str(Path(pwd.getpwuid(os.getuid()).pw_dir))
+
+
 def test_fleet_root_of_a_profile_spelled_with_pardir(tmp_path):
     root, profile = _fleet_with_profile(tmp_path / "opt")
     spelled = Path(root) / "profiles" / "old" / ".." / "coder"

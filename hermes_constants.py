@@ -392,6 +392,8 @@ def _expand_hermes_home_in(path: str, environ: Mapping[str, str]) -> Path:
 
     expanded = pattern.sub(value_of, path)
     user_home = names.get("USERPROFILE" if windows else "HOME", "")
+    if not windows and "HOME" not in names:  # the child's expanduser asks the password database then
+        user_home = str(_account_home())
     if user_home and (expanded == "~" or expanded.startswith(("~/", "~\\") if windows else "~/")):
         return Path(user_home + expanded[1:])
     return Path(os.path.expanduser(expanded))
@@ -1096,13 +1098,16 @@ def get_subprocess_home(env: dict[str, str] | None = None) -> str | None:
 def apply_subprocess_home_env(env: MutableMapping[str, str]) -> None:
     """Apply Hermes' subprocess HOME contract to *env* in-place: ``HOME``/``HERMES_REAL_HOME``
     per the home mode, ``HERMES_FLEET_HOME`` and the temp vars re-pointed from ``env["HERMES_HOME"]``."""
+    hermes_home = env.get("HERMES_HOME", "").strip()
+    if hermes_home:  # before HOME changes: ``~`` means the HOME this env came with
+        env["HERMES_HOME"] = str(_expand_hermes_home_in(hermes_home, env))
     real_home = get_real_home(env)
     if real_home:
         env["HERMES_REAL_HOME"] = real_home
     home = get_subprocess_home(env)
     if home:
         env["HOME"] = home
-    apply_fleet_home_env(env)  # after HOME: the child expands a ``~`` home against its own
+    apply_fleet_home_env(env)
     apply_scratch_tmp_env(env)
 
 
