@@ -21,7 +21,8 @@ from tools.registry import registry
 class _Runner:
     def __init__(self, user_text):
         self._gateway_loop = None
-        self._running_agents = {"k": SimpleNamespace(_turn_user_row={"content": user_text})}
+        self._running_agents = {"k": SimpleNamespace(_turn_user_row={"content": user_text},
+                                                       _turn_sender_words=(user_text,))}
         self.previewed, self.queued = [], []
 
     def _preview_agent_model_switch(self, key, model):

@@ -306,3 +306,66 @@ def test_lock_acquisition_logs_wait_hold_and_registry_bytes(caplog, monkeypatch)
     lines = [r.getMessage() for r in caplog.records if "async_delegation_registry_lock" in r.getMessage()]
     assert lines, "no lock timing line"
     assert all(k in lines[-1] for k in ("wait_ms=", "hold_ms=", "registry_bytes=", "acquired=True"))
+
+
+def test_admission_is_not_refused_while_a_finished_result_is_redacted(monkeypatch):
+    """append_terminal redacted the result while holding the registry lock (t_f27172df): in a busy gateway
+    that held it for 20 s, so delegate_task was refused with registry_error. An admission check made at
+    any point of the redaction, on a 9 MB registry, must get the lock."""
+    from agent.subagents import redaction
+
+    padding = {}
+    for i in range(200):
+        settled = _big_done_record(f"done{i}", size=3_000)
+        # Under OFFLOAD_RECORD_BYTES as compact JSON (never offloaded), 45 KB indented on disk.
+        settled["source"].update(shared_context="x" * 20_000, pad=[0] * 2_000)
+        padding[f"done{i}"] = settled
+    _seed(padding)
+    assert store.registry_path().stat().st_size > 8_500_000
+    record, why = store.persist_dispatch(
+        delegation_id="unit", durable_spec=_spec(), boot_id="100:1.0", dispatched_at=time.time())
+    assert why is None
+    monkeypatch.setattr(store, "LOCK_TIMEOUT_SECONDS", 0.2)
+    admissions = []
+    real = redaction.redact_for_egress
+
+    def redact_while_admitting(text, **kwargs):
+        if len(admissions) < 8:
+            admissions.append(store.admission_refusal())
+        return real(text, **kwargs)
+
+    monkeypatch.setattr(redaction, "redact_for_egress", redact_while_admitting)
+    payload = store.append_terminal(
+        "unit", record["attempt"]["attempt_id"], {"status": "completed", "summary": "answer"}, "completed")
+
+    assert payload["summary"] == "answer"
+    assert store.read_registry()["records"]["unit"]["terminal"]["result"]["summary"] == "answer"
+    assert admissions and set(admissions) == {None}
+
+
+def test_record_checksums_never_release_the_gil_under_the_lock(monkeypatch):
+    """hashlib releases the GIL from 2048 bytes up. One release per record, each waiting behind the
+    gateway's busy threads, held the registry lock for 10 s and more (t_f27172df)."""
+    record = _big_done_record("done", size=30_000)
+    expected = hashlib.sha256(store._canonical_record_bytes(record)).hexdigest()
+    real, sizes = hashlib.sha256, []
+
+    class Recording:
+        def __init__(self, data=b""):
+            self._digest = real()
+            self.update(data)
+
+        def update(self, data):
+            sizes.append(len(data))
+            self._digest.update(data)
+
+        def hexdigest(self):
+            return self._digest.hexdigest()
+
+    monkeypatch.setattr(store.hashlib, "sha256", Recording)
+    assert store._record_checksum(record) == expected
+    assert max(sizes) < 2048
+    # The write path hashes every record too; only the one whole-file content hash may be large.
+    sizes.clear()
+    _seed({f"done{i}": _big_done_record(f"done{i}", size=30_000) for i in range(20)})
+    assert sum(size >= 2048 for size in sizes) <= 2

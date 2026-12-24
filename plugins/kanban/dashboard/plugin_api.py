@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import gzip
 import importlib
 import json
 import logging
@@ -26,7 +27,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
     APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from hermes_cli import kanban_db, kanban_event_status, kanban_needs_you, kanban_workflow
@@ -38,6 +39,7 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
+from hermes_cli import kanban_board_read as kbr
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
 
 log = logging.getLogger(__name__)
@@ -439,73 +441,11 @@ def _attachment_dict(a: kanban_db.Attachment) -> dict[str, Any]:
         "size": a.size, "uploaded_by": a.uploaded_by, "stored_path": a.stored_path, "created_at": a.created_at}
 
 
-def _placeholders(ids: list) -> str:
-    return ",".join(["?"] * len(ids))
-
-
-def _compute_task_diagnostics(conn: sqlite3.Connection, task_ids: Optional[list[str]] = None) -> dict[str, list[dict]]:
-    """``{task_id: [diagnostic_dict, ...]}`` (tasks with none omitted) via three aggregate
-    queries (tasks, events, runs) — slurps the board; paginate if profiling shows a hotspot."""
-    from hermes_cli.config import load_config
-
-    if task_ids is not None and not task_ids:
-        return {}
-    diag_config = kd.config_from_runtime_config(load_config())
-    if task_ids is not None:
-        rows = conn.execute(f"SELECT * FROM tasks WHERE id IN ({_placeholders(task_ids)})", tuple(task_ids)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM tasks WHERE status != 'archived'").fetchall()
-    if not rows:
-        return {}
-    row_ids = [r["id"] for r in rows]
-
-    task_filter = f"task_id IN ({_placeholders(row_ids)})"
-
-    def _rows_by_task(query: str) -> dict[str, list]:
-        by_task: dict[str, list] = {tid: [] for tid in row_ids}
-        for row in conn.execute(query, row_ids):
-            by_task[row["task_id"]].append(row)
-        return by_task
-
-    # Liveness rules use tasks.last_heartbeat_at. The partial index skips the
-    # heartbeat log while preserving arrival order within each card's history.
-    events_by_task = _rows_by_task(
-        f"SELECT * FROM task_events WHERE {task_filter} AND kind != 'heartbeat' ORDER BY task_id, id")
-    runs_by_task = _rows_by_task(f"SELECT * FROM task_runs WHERE {task_filter} ORDER BY id")
-    graph_by_task = kanban_db.task_graph_contexts(conn, row_ids)
-    out: dict[str, list[dict]] = {}
-    for r in rows:
-        tid = r["id"]
-        diags = kd.compute_task_diagnostics(
-            r, events_by_task[tid], runs_by_task[tid], config=diag_config, graph=graph_by_task.get(tid))
-        if diags:
-            out[tid] = [d.to_dict() for d in diags]
-    return out
-
-
-def _warnings_summary_from_diagnostics(diagnostics: list[dict]) -> Optional[dict]:
-    """Compact card badge summary ``{count, kinds, latest_at, highest_severity}``; None when empty."""
-    if not diagnostics:
-        return None
-    kinds: dict[str, int] = {}
-    count = latest = 0
-    highest_idx, highest_sev = -1, None
-    for d in diagnostics:
-        n = d.get("count", 1)
-        kinds[d["kind"]] = kinds.get(d["kind"], 0) + n
-        count += n
-        latest = max(latest, d.get("last_seen_at") or 0)
-        sev = d.get("severity")
-        if sev in kd.SEVERITY_ORDER and kd.SEVERITY_ORDER.index(sev) > highest_idx:
-            highest_idx, highest_sev = kd.SEVERITY_ORDER.index(sev), sev
-    return {"count": count, "kinds": kinds, "latest_at": latest, "highest_severity": highest_sev}
-
-
 def _attach_diagnostics(task_d: dict, diags: Optional[list[dict]]) -> None:
     """Full list in the payload (drawer renders without a second round-trip); card badge gets the summary."""
     if diags:
         task_d["diagnostics"] = diags
-        task_d["warnings"] = _warnings_summary_from_diagnostics(diags)
+        task_d["warnings"] = kbr._warnings_summary_from_diagnostics(diags)
 
 
 def _links_for(conn: sqlite3.Connection, task_id: str) -> dict[str, list[str]]:
@@ -529,32 +469,44 @@ def _link_tasks(conn: sqlite3.Connection, links: dict[str, list[str]]) -> list[d
 
 # --- GET /board -------------------------------------------------------------
 
+#: Unbounded text a board card does not draw. GET /tasks/:id carries all of it.
+_DETAIL_ONLY_FIELDS = ("body", "result", "last_failure_error")
+
+
 def get_board(
-    tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
-    include_archived: bool = Query(False),
-    board: Optional[str] = _BOARD_Q,
-    workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
-    current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
-    session: Optional[str] = Query(None, description="Viewer session id; flags cards in its kanban home")):
-    """Full board grouped by status column; ``board`` resolves via :func:`_resolve_board`."""
+    tenant: Optional[str] = None, include_archived: bool = False, board: Optional[str] = None,
+    workflow_template_id: Optional[str] = None,
+    current_step_key: Optional[str] = None, session: Optional[str] = None, assignee: Optional[str] = None,
+    q: Optional[str] = None, home: Optional[str] = None, done_limit: int = kbr.DONE_LIMIT) -> dict[str, Any]:
+    """The board grouped by status column: open columns complete, ``done`` the newest ``done_limit`` cards plus
+    the column's ``total``. Cards leave out what only the drawer shows (:data:`_DETAIL_ONLY_FIELDS`, diagnostics)."""
+    q = (q or "").strip()
     with _board_conn(board) as (board, conn):
-        tasks = kanban_db.list_tasks(
-            conn, tenant=tenant, include_archived=include_archived,
-            workflow_template_id=workflow_template_id, current_step_key=current_step_key)
+        viewer_home = _viewer_home_ids(session)
+        worker_created = _worker_created_ids(conn)
+        tasks, done_total = kbr.board_tasks(
+            conn, equals={"tenant": tenant, "assignee": assignee, "workflow_template_id": workflow_template_id,
+                          "current_step_key": current_step_key},
+            include_archived=include_archived, q=q, home=home, viewer_home=viewer_home,
+            worker_created=worker_created, done_limit=done_limit)
+        card_ids = [t.id for t in tasks]
         # Link / comment / progress rollups are each one aggregate query rather than N per-task lookups.
         link_counts: dict[str, dict[str, int]] = {}
         for row in conn.execute("SELECT parent_id, child_id FROM task_links").fetchall():
             link_counts.setdefault(row["parent_id"], {"parents": 0, "children": 0})["children"] += 1
             link_counts.setdefault(row["child_id"], {"parents": 0, "children": 0})["parents"] += 1
         comment_counts: dict[str, int] = {
-            r["task_id"]: r["n"] for r in conn.execute("SELECT task_id, COUNT(*) AS n FROM task_comments GROUP BY task_id")}
+            r["task_id"]: r["n"] for r in conn.execute(
+                f"SELECT task_id, COUNT(*) AS n FROM task_comments WHERE task_id IN ({kbr._placeholders(card_ids)}) GROUP BY task_id",
+                card_ids)}
         progress: dict[str, dict[str, int]] = {}  # per parent: children done / total, rendered as "N/M"
         for row in conn.execute(
-            "SELECT l.parent_id AS pid, t.status AS cstatus FROM task_links l JOIN tasks t ON t.id = l.child_id").fetchall():
+            "SELECT l.parent_id AS pid, t.status AS cstatus FROM task_links l JOIN tasks t ON t.id = l.child_id "
+            f"WHERE l.parent_id IN ({kbr._placeholders(card_ids)})", card_ids).fetchall():
             p = progress.setdefault(row["pid"], {"done": 0, "total": 0})
             p["total"] += 1
             p["done"] += row["cstatus"] == "done"
-        diagnostics_per_task = _compute_task_diagnostics(conn, task_ids=None)
+        diagnostics_per_task = kbr._compute_task_diagnostics(conn, [t.id for t in tasks if t.status != "archived"])
         latest_event_id = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()["m"]
         columns: dict[str, list[dict]] = {c: [] for c in BOARD_COLUMNS}
         if include_archived:
@@ -567,12 +519,12 @@ def get_board(
         run_start_map = kanban_db.current_run_started_ats(conn, [t.id for t in tasks])
         origins = _session_channel_origins({t.session_id for t in tasks if t.session_id})
         channel_names = _channel_display_names() if origins else {}
-        viewer_home = _viewer_home_ids(session)
-        worker_created = _worker_created_ids(conn)
         for t in tasks:
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
                            current_run_started_at=run_start_map.get(t.id))
+            for field in _DETAIL_ONLY_FIELDS:
+                d.pop(field, None)
             origin = origins.get(t.session_id) if t.session_id else None
             d["home_channel"] = channel_names.get(origin, origin[1]) if origin else None
             d["in_viewer_home"] = bool(t.session_id) and t.session_id in viewer_home
@@ -580,7 +532,8 @@ def get_board(
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children
-            _attach_diagnostics(d, diagnostics_per_task.get(t.id))
+            if diagnostics_per_task.get(t.id):
+                d["warnings"] = kbr._warnings_summary_from_diagnostics(diagnostics_per_task[t.id])
             columns[t.status if t.status in columns else "todo"].append(d)
 
         # Queue lanes keep the list_tasks dispatch order; the done column is
@@ -599,32 +552,53 @@ def get_board(
         # which already uses this helper.
         assignees = [entry["name"] for entry in kanban_db.known_assignees(conn)]
         return {
-            "columns": [{"name": name, "tasks": columns[name]} for name in columns], "tenants": tenants,
+            "columns": [{"name": name, "tasks": columns[name], **({"total": done_total} if name == "done" else {})}
+                        for name in columns],
+            "q": q, "tenants": tenants,
             "assignees": assignees, "latest_event_id": int(latest_event_id), "now": int(time.time()),
             "viewer_home_ids": sorted(viewer_home)}
 
 
-_read_board = coalesced_read(get_board)
+def _board_body(compress: bool, **filters: Any) -> bytes:
+    """The serialized (gzipped) board, built on the worker thread so the event loop never encodes it."""
+    body = JSONResponse(get_board(**filters)).body
+    return gzip.compress(body, compresslevel=5) if compress else body
+
+
+_read_board = coalesced_read(_board_body)
 
 
 @router.get("/board")
 async def get_board_endpoint(
+    request: Request,
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
     workflow_template_id: Optional[str] = Query(None, description="Restrict to tasks using this workflow template id"),
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
     session: Optional[str] = Query(None, description="Viewer session id; flags cards in its kanban home"),
+    assignee: Optional[str] = Query(None, description="Restrict to one assignee"),
+    q: Optional[str] = Query(None, max_length=1000, description="Text search over id, title, body, result, run summaries, assignee, tenant"),
+    home: Optional[str] = Query(None, pattern="^(this|unstamped|worker)$", description="Home-session facet; 'this' needs session"),
+    done_limit: int = Query(kbr.DONE_LIMIT, ge=0, le=kbr.DONE_LIMIT_MAX, description="Newest done cards to include; the column's total is always sent"),
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
-    return await _read_board(
+    compress = "gzip" in request.headers.get("accept-encoding", "").lower()
+    body = await _read_board(
+        compress=compress,
         tenant=tenant,
         include_archived=include_archived,
         board=_resolve_board(board),
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
         session=session,
+        assignee=assignee,
+        q=q,
+        home=home,
+        done_limit=done_limit,
     )
+    return Response(body, media_type="application/json", headers={
+        "Vary": "Accept-Encoding", **({"Content-Encoding": "gzip"} if compress else {})})
 
 
 # --- GET /tasks/:id ---------------------------------------------------------
@@ -648,7 +622,7 @@ def get_task(
         links = _links_for(conn, task_id)
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
-        _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
+        _attach_diagnostics(task_d, kbr._compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
         linear = _linear_card_state(conn, task_id)
         if linear is not None:
             task_d["linear"] = linear
@@ -1285,7 +1259,7 @@ def list_diagnostics(
     """Tasks with an active diagnostic, highest severity first then most recent; also
     consumed by ``hermes kanban diagnostics`` when the dashboard runs."""
     with _board_conn(board) as (board, conn):
-        diags_by_task = _compute_task_diagnostics(conn, task_ids=None)
+        diags_by_task = kbr._compute_task_diagnostics(conn, task_ids=None)
         if severity and diags_by_task:
             diags_by_task = {
                 tid: keep
@@ -1295,7 +1269,7 @@ def list_diagnostics(
             return {"diagnostics": [], "count": 0}
         ids = list(diags_by_task.keys())
         rows = {r["id"]: r for r in conn.execute(
-            f"SELECT id, title, status, assignee FROM tasks WHERE id IN ({_placeholders(ids)})", tuple(ids)).fetchall()}
+            f"SELECT id, title, status, assignee FROM tasks WHERE id IN ({kbr._placeholders(ids)})", tuple(ids)).fetchall()}
         out = []
         for tid, dl in diags_by_task.items():
             r = rows.get(tid) or {"title": None, "status": None, "assignee": None}

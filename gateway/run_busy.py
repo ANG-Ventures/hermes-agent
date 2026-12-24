@@ -253,8 +253,8 @@ _STEER_ENTRIES_ATTR = "_gateway_steer_entries"
 _STEER_DRAINED_ATTR = "_gateway_steer_drained"
 _STEER_LOCK_ATTR = "_gateway_steer_lock"
 _STEER_ENTRIES_MAX = 64
-# ``(turn row, sender id, typed or spoken words)`` of each person's text or voice steer drained into the turn whose
-# user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
+# ``(turn row, sender id, typed or spoken words, one text per message)`` of each person's text or voice steer drained
+# into the turn whose user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
 _TURN_STEERS_ATTR = "_gateway_turn_steers"
 # The longest a mid-turn image's vision description may hold the session's steer order (t_086da8be).
 # Later follow-ups wait behind it, so this bounds how long a user's next message is held. On expiry
@@ -375,38 +375,27 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
-            consent = _steer_consent(event, internal, record)   # bound to the turn it arrived in
+            consent = _steer_consent(event, internal)   # bound to the turn it arrived in
             row = getattr(agent, "_turn_user_row", None)
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
                                 consent=(row, *consent) if consent else None)   # no row: for the leftover alone
     return accepted
 
 
-def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
-    """``(sender id, inbound_record.sender_words)`` of a message whose adapter recorded them ('' when none are his),
-    else ``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment or inlined file
-    text counts for session_model. A merged batch is refused: its text need not all be the sender's. With an
-    inbound record (Telegram) a forward is refused and the text is the raw one, not the expanded (hidden links)."""
+def _steer_consent(event: Any, internal: bool) -> Optional[tuple]:
+    """``(sender id, his words in each message)`` of a person's steer, from ``inbound_record.sender_words`` alone:
+    ``("",)`` when nobody recorded them, when none are his, or for a merged batch, whose text need not all be his."""
     try:
-        if not internal and (said := inbound_record.sender_words(event)) is not None:   # '' when none are his
-            words = "" if getattr(event, "inbound_merged", False) else "\n".join(said)
-            return (str(event.source.user_id), words) if event.source.user_id else None
-        if (internal or event is None or getattr(event, "internal", False)
-                or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
-                or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
+        if internal or event is None or getattr(event, "internal", False) or not event.source.user_id:
             return None
-        sender, text = getattr(event.source, "user_id", None), event.text
-        if isinstance(record, dict):
-            if record.get("forwarded") or record.get("merged"):
-                return None
-            text = record.get("text")
-        return (str(sender), text) if sender and isinstance(text, str) and text.strip() else None
+        merged = getattr(event, "inbound_merged", False)
+        return str(event.source.user_id), (() if merged else inbound_record.sender_words(event)) or ("",)
     except Exception:
         return None
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
-    """The sender's words (``_steer_consent``) in each steer from *sender_id* drained into *agent*'s running turn, oldest
+    """The sender's words (``_steer_consent``) in each message *sender_id* steered into *agent*'s running turn, oldest
     first. Raises on anything unexpected (no lock, malformed entry, over the cap): the caller reads the opener alone."""
     if not sender_id:
         return []
@@ -416,13 +405,13 @@ def turn_steer_texts(agent: Any, sender_id: Any) -> list[str]:
     if row is None:
         return []
     out = []
-    for turn_row, sender, text in items:
+    for turn_row, sender, texts in items:
         if turn_row is not row:
             continue
-        if not isinstance(sender, str) or not isinstance(text, str):
+        if not isinstance(sender, str) or not isinstance(texts, tuple):
             raise ValueError("malformed or over-cap steer entry")
         if sender == str(sender_id):
-            out.append(text)
+            out.extend(texts)
     return out
 
 
@@ -2908,7 +2897,7 @@ class GatewayBusySessionMixin:
             return await queue_mgmt.release(self, quick_key, source, adapter, busy=True)
         if op.is_management:
             await _busy_accepted()
-            return queue_mgmt.apply_management(self, op, quick_key, adapter)
+            return queue_mgmt.apply_management(self, op, quick_key, adapter, by=event)
         queued_text = op.text
         # A /queue carrying media or reply context is valid with no prompt text (image caption).
         has_media = bool(getattr(event, "media_urls", None))
@@ -3002,7 +2991,7 @@ class GatewayBusySessionMixin:
             internal=event.internal, timestamp=event.timestamp,
             edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=inbound_record.retyped(event, text),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said,
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):
