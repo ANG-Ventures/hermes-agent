@@ -11,11 +11,15 @@ refusal now) and gates the speed tier on the route it will run on, then queues
 Every part is validated before anything is queued, so a refused part queues nothing. The running turn never changes model;
 the handlers post their usual confirmation lines to the chat when they run.
 
+With ``target`` the same change lands in another chat of this gateway (``_switch_agent_route_target``): the
+consent is still read from the calling chat, and the sender must be able to type ``/model`` in the target.
+
 Gateway sessions only: cron jobs, kanban workers and delegate children have their own model
 routing and are refused.
 """
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -359,7 +363,51 @@ def _call_on_loop(runner, fn):
         raise
 
 
-def session_model_tool(action: str, model: str = "", effort: str = "", speed: str = "") -> str:
+def _target_status(runner, target_key: str) -> dict:
+    """``_agent_route_status`` of another chat, its saved pin loaded and its kept mid-turn settings shown."""
+    with contextlib.suppress(Exception):  # an unreadable pin: the status shows what is in memory
+        runner._rehydrate_session_model_override(target_key)
+    status = runner._agent_route_status(target_key)
+    state = runner._peek_session_state(target_key)
+    kept = [e.text for e in state.conversation.deferred_settings] if state is not None else []
+    if kept:
+        status["queued_for_next_turn"] = status.get("queued_for_next_turn", []) + kept
+    return status
+
+
+def _switch_target(runner, target_key: str, source, commands: list, out: dict) -> str:
+    """Run the validated ``commands`` in another chat and report what that chat now runs."""
+    import asyncio
+
+    async def _go():  # shielded: a slow switch finishes even when this call stops waiting for it
+        return await asyncio.shield(asyncio.ensure_future(
+            runner._switch_agent_route_target(target_key, source, commands)))
+
+    try:
+        done = _run_coro(runner, _go)
+    except concurrent.futures.TimeoutError:
+        out.update(status="running", applies="still being applied; read it back with action=get and this target")
+        return json.dumps(out, ensure_ascii=False)
+    except Exception as exc:
+        return tool_error(f"could not switch {target_key}: {type(exc).__name__}: {exc}")
+    if done.get("refused"):
+        return tool_error(f"{target_key}: {done['refused']}")
+    status = _target_status(runner, target_key)
+    out["now"] = status
+    if done.get("queued"):
+        out["applies"] = ("that chat is mid-turn: applied when it is next idle (after messages already waiting "
+                          "there), without a restart")
+        return json.dumps(out, ensure_ascii=False)
+    wanted = out.get("model")
+    if wanted and (status["model"]["provider"], status["model"]["model"]) != (wanted["provider"], wanted["model"]):
+        return tool_error(f"the model switch did not land in {target_key}: " + " ".join(done["replies"]))
+    out.update(status="applied", applies="from that chat's next turn, timer and wake turns included")
+    if status.get("queued_for_next_turn"):
+        out["status"] = "partly applied"  # a turn began there between two commands: the rest wait for its end
+    return json.dumps(out, ensure_ascii=False)
+
+
+def session_model_tool(action: str, model: str = "", effort: str = "", speed: str = "", target: str = "") -> str:
     refusal = _refusal()
     if refusal:
         return tool_error(refusal)
@@ -369,6 +417,21 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         return tool_error("No gateway session is bound to this turn.")
     runner = _runner()
     action = (action or "").strip().lower()
+    target_key = target_source = None
+    if target := (target or "").strip():
+        try:
+            target_key, target_source, refused = runner._agent_route_target(
+                session_key, target, platform=get_session_env("HERMES_SESSION_PLATFORM", ""),
+                user_id=get_session_env("HERMES_SESSION_ACTOR_ID", ""))
+        except Exception as exc:
+            return tool_error(f"could not look up target '{target}': {type(exc).__name__}: {exc}")
+        if refused:
+            return tool_error(refused)
+        if target_key == session_key:
+            target_key = None  # this chat, named explicitly
+    if action == "get" and target_key:
+        return json.dumps({"success": True, "target": target_key, **_target_status(runner, target_key)},
+                          ensure_ascii=False)
     if action == "get":
         return json.dumps({"success": True, **runner._agent_route_status(session_key)}, ensure_ascii=False)
     if action != "set":
@@ -381,6 +444,11 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
+    route_key = target_key or session_key  # consent above reads the CALLING chat, the route is the target's
+    if target_key:
+        out["target"] = target_key
+        with contextlib.suppress(Exception):
+            runner._rehydrate_session_model_override(target_key)
     if model:
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
@@ -395,7 +463,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             error = "give the effort once, in effort, not also as --reasoning in model."
         if error is not None:
             return tool_error(error)
-        result, error = runner._preview_agent_model_switch(session_key, model)
+        result, error = runner._preview_agent_model_switch(route_key, model)
         if error is not None:
             return tool_error(error)
         model_result = result
@@ -420,13 +488,15 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error(error)
         try:  # the route the tier will run on: the queued model's when one is, else the session's
             refused = _run_coro(runner, lambda: runner._preview_agent_speed_switch(
-                session_key, tier, model_result=model_result))
+                route_key, tier, model_result=model_result))
         except Exception as exc:
             return tool_error(f"could not check the speed tier on this route: {type(exc).__name__}: {exc}")
         if refused:
             return tool_error(refused)
         commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
         out["speed"] = {"requested": speed, "tier": tier}
+    if target_key:
+        return _switch_target(runner, target_key, target_source, commands, out)
     try:
         user_id = get_session_env("HERMES_SESSION_USER_ID", "")
         refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
@@ -454,7 +524,7 @@ SESSION_MODEL_SCHEMA = {
         "turn keeps its model. Report the resolved provider/model/effort/speed from the result, or "
         "its refusal text verbatim; a refused part changes nothing. 'get' returns the effective "
         "route and where each part comes from. Effort xhigh/max/ultra and any speed only when the "
-        "user asked for it in this message."
+        "user asked for it in this message. When the user asks for ANOTHER chat's model, pass target."
     ),
     "parameters": {
         "type": "object",
@@ -476,6 +546,12 @@ SESSION_MODEL_SCHEMA = {
                                "Refused when this session's route (or the model being switched to) "
                                "does not support the tier; never substitute another tier.",
             },
+            "target": {
+                "type": "string",
+                "description": "Another chat of this gateway to read or change instead of this one: "
+                               "'<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its "
+                               "session key. Omit for this chat. Only a chat where the user could type /model.",
+            },
         },
         "required": ["action"],
     },
@@ -486,6 +562,6 @@ registry.register(
     name="session_model", toolset="session_model", schema=SESSION_MODEL_SCHEMA,
     handler=lambda args, **kw: session_model_tool(
         action=args.get("action", ""), model=args.get("model", ""), effort=args.get("effort", ""),
-        speed=args.get("speed", "")),
+        speed=args.get("speed", ""), target=args.get("target", "")),
     check_fn=check_session_model_requirements, emoji="🔀",
 )

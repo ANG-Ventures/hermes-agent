@@ -1082,8 +1082,6 @@ class GatewayModelCommandsMixin:
         the same slash-command access policy as if they had typed them.
 
         One pending request per session: a later call in the same turn replaces the commands."""
-        from gateway.platforms.event import MessageEvent, MessageType
-
         source = self._agent_route_source(session_key)
         if source is None:
             return "this session has no routing origin; ask the user to type /model instead"
@@ -1117,29 +1115,7 @@ class GatewayModelCommandsMixin:
             request = pending.pop(session_key, None)
             if not request:
                 return
-            commands = list(request["commands"])
-            for i, text in enumerate(commands):
-                event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
-                before = self._session_model_overrides.get(session_key)
-                handler = (self._handle_model_command if text.startswith("/model")
-                           else self._handle_fast_command if text.startswith("/fast")
-                           else self._handle_reasoning_command)
-                try:
-                    reply = await handler(event)
-                except Exception as exc:
-                    logger.warning("agent-requested %s failed: %s", text.split()[0], exc, exc_info=True)
-                    reply = f"❌ {text.split()[0]} failed: {type(exc).__name__}"
-                if reply:
-                    await self._send_model_switch_followup(source, reply)
-                rest = commands[i + 1:]
-                # Every commit writes a fresh override dict. The same one means the switch did not
-                # land (a cost/guard confirmation is pending, or it failed): /reasoning and /fast
-                # would then change the OLD route and outlive a cancel, so they do not run.
-                if text.startswith("/model") and rest and self._session_model_overrides.get(session_key) is before:
-                    await self._send_model_switch_followup(source, (
-                        f"⏸ Not applied: {', '.join(c.split()[0] for c in rest)} (the model switch has not "
-                        "landed; ask again once it has)."))
-                    return
+            await self._run_agent_route_commands(session_key, source, list(request["commands"]))
 
         async def _after_delivery() -> None:
             # A fresh task: never the adapter's session task, so /model saves before it returns
@@ -1149,6 +1125,131 @@ class GatewayModelCommandsMixin:
         _after_delivery.post_delivery_timeout = 120.0  # a cold models.dev fetch can take 15 s
         adapter.register_post_delivery_callback(key, _after_delivery, generation=generation)
         return None
+
+    async def _run_agent_route_commands(self, session_key: str, source, commands: list, *, busy=None) -> list:
+        """Run typed ``/model``, ``/reasoning``, ``/fast`` texts through their handlers in order, posting each
+        reply to ``source``'s chat; returns the replies. ``busy`` (another chat's switch): once it is true the
+        rest wait for that chat's next idle moment, as a setting typed mid-turn does."""
+        from gateway.platforms.event import MessageEvent, MessageType
+
+        replies = []
+        for i, text in enumerate(commands):
+            if busy is not None and busy():
+                self._defer_agent_route_commands(session_key, source, commands[i:])
+                break
+            event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
+            before = self._session_model_overrides.get(session_key)
+            handler = (self._handle_model_command if text.startswith("/model")
+                       else self._handle_fast_command if text.startswith("/fast")
+                       else self._handle_reasoning_command)
+            try:
+                reply = await handler(event)
+            except Exception as exc:
+                logger.warning("agent-requested %s failed: %s", text.split()[0], exc, exc_info=True)
+                reply = f"❌ {text.split()[0]} failed: {type(exc).__name__}"
+            if reply:
+                replies.append(str(reply))
+                await self._send_model_switch_followup(source, reply)
+            rest = commands[i + 1:]
+            # Every commit writes a fresh override dict. The same one means the switch did not
+            # land (a cost/guard confirmation is pending, or it failed): /reasoning and /fast
+            # would then change the OLD route and outlive a cancel, so they do not run.
+            if text.startswith("/model") and rest and self._session_model_overrides.get(session_key) is before:
+                await self._send_model_switch_followup(source, (
+                    f"⏸ Not applied: {', '.join(c.split()[0] for c in rest)} (the model switch has not "
+                    "landed; ask again once it has)."))
+                break
+        return replies
+
+    # ------------------------------------- the same change, ordered from another chat (t_7f192f9d)
+
+    def _agent_route_target(self, caller_key: str, target: str, *, platform: str, user_id: str):
+        """``(session_key, source, None)`` of the chat ``target`` names (a session key, or
+        ``<platform>:<chat id>``) with the caller's sender as its user, or ``(None, None, refusal)``.
+
+        The sender must be one who could type ``/model`` there: same platform (ids do not carry across),
+        admitted by that chat's allowlist, his own DM, and the session his own message there would reach."""
+        from gateway.session_identity import replace_source
+
+        def refuse(why: str):
+            return None, None, f"target '{target}' refused: {why}"
+
+        is_key = target.startswith("agent:")
+        if is_key and target.split(":")[1:2] != caller_key.split(":")[1:2]:
+            return refuse("it belongs to another profile's gateway; ask in a chat of that gateway.")
+        name, _, chat_id = target.partition(":")
+        if not is_key and not (name and chat_id):
+            return refuse("name it as <platform>:<chat id> (discord:123...) or by its session key.")
+        namespace = caller_key.split(":")[:2]
+        entries = [e for e in self.session_store.snapshot_entries()
+                   if getattr(e, "origin", None) is not None and e.session_key.split(":")[:2] == namespace
+                   and (e.session_key == target if is_key else (
+                       e.origin.platform.value == name.lower()
+                       and chat_id in (str(e.origin.chat_id), str(e.origin.thread_id))))]
+        if not entries:
+            return refuse("this gateway has no session for it.")
+        if not user_id:
+            return refuse("this turn has no single sender to act for.")
+        if entries[0].origin.platform.value != platform:
+            return refuse(f"it is on {entries[0].origin.platform.value} and the request came from {platform}; "
+                          "ask in a chat on the same platform.")
+        reachable = []
+        for entry in entries:
+            source = replace_source(self._restored_source(entry))
+            if str(source.user_id or "") != user_id:
+                if source.chat_type == "dm":
+                    continue  # someone else's direct chat
+                # The stored sender's own grants never pass to another user.
+                source = replace_source(source, user_id=user_id, user_id_alt=None, user_name=None, is_bot=False,
+                                        role_authorized=False, delivered_via_upstream_relay=False)
+            if (self._session_key_for_source(source) == entry.session_key
+                    and self._is_user_authorized_for_source(source)):
+                reachable.append((entry.session_key, source))
+        if not reachable:
+            return refuse("the sender of this message could not type /model in that chat.")
+        if len(reachable) > 1:  # a chat with topics: its own top-level session, else ask which
+            top = [r for r in reachable if str(r[1].thread_id or chat_id) == chat_id]
+            if len(top) != 1:
+                return refuse("it has several sessions, name one: " + ", ".join(k for k, _s in reachable[:5]))
+            reachable = top
+        return (*reachable[0], None)
+
+    def _defer_agent_route_commands(self, session_key: str, source, commands: list) -> None:
+        from gateway.platforms.event import MessageEvent, MessageType
+
+        for text in commands:
+            self._defer_setting(session_key, text.split()[0].lstrip("/"), MessageEvent(
+                text=text, message_type=MessageType.COMMAND, source=source))
+
+    async def _switch_agent_route_target(self, session_key: str, source, commands: list) -> dict:
+        """Run ``commands`` in another chat of this gateway: now when it is idle, else kept as a setting typed
+        there mid-turn is (``_defer_setting``: its next idle moment). ``{"refused"}``, ``{"queued"}`` or
+        ``{"replies"}``."""
+        from gateway.session_context import reset_session_vars
+
+        reset_session_vars()  # this task's context is a copy of the CALLING chat's
+        for text in commands:
+            denied = self._check_slash_access(source, text.split()[0].lstrip("/"))
+            if denied:
+                return {"refused": denied}
+        adapter = None
+        with contextlib.suppress(Exception):
+            adapter = self._delivery_adapter_for(source)
+        if adapter is None or not hasattr(adapter, "_active_sessions"):
+            return {"refused": "that chat's platform is not connected here; nothing changed."}
+        key = adapter._source_session_key(source)
+
+        def busy() -> bool:
+            return key in adapter._active_sessions
+
+        adapter._heal_stale_session_lock(key)
+        if busy():
+            self._defer_agent_route_commands(session_key, source, commands)
+            return {"queued": True}
+        if self._is_session_running(session_key):  # a turn the adapter does not own never drains a kept setting
+            return {"refused": "that chat is in a turn with no boundary to wait for; nothing changed, try again later."}
+        replies = await self._run_agent_route_commands(session_key, source, commands, busy=busy)
+        return {"replies": replies}
 
     def _agent_route_status(self, session_key: str) -> dict:
         """What ``session_key`` runs and where each part comes from (session override, channel
