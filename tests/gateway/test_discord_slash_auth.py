@@ -595,12 +595,12 @@ async def test_skill_handler_known_and_unknown_produce_same_rejection(
 
 
 # ---------------------------------------------------------------------------
-# chat_refusal: the same gate asked for another chat (session_model target)
+# chat_refusal: the slash gate's channel lists, asked for another chat (session_model target)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_chat_refusal_is_the_slash_gate_for_that_channel(adapter, monkeypatch):
+async def test_chat_refusal_is_the_slash_gates_channel_lists(adapter, monkeypatch):
     import discord
 
     thread = discord.Thread()
@@ -611,13 +611,11 @@ async def test_chat_refusal_is_the_slash_gate_for_that_channel(adapter, monkeypa
         raise RuntimeError("404")
 
     adapter._client.get_channel, adapter._client.fetch_channel = channels.get, fetch
-    adapter._allowed_user_ids = {"100200300"}
 
-    async def ask(chat_id, user_id="100200300"):
-        return await adapter.chat_refusal(SimpleNamespace(chat_id=chat_id, user_id=user_id))
+    async def ask(chat_id):
+        return await adapter.chat_refusal(SimpleNamespace(chat_id=chat_id))
 
     assert await ask("888") is None and await ask("777") is None
-    assert "DISCORD_ALLOWED_USERS" in await ask("888", user_id="5")
     monkeypatch.setenv("DISCORD_IGNORED_CHANNELS", "555,#looper")  # by a thread's parent, and by name
     assert "IGNORED" in await ask("777") and "IGNORED" in await ask("888")
     monkeypatch.delenv("DISCORD_IGNORED_CHANNELS")

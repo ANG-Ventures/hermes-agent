@@ -1,7 +1,7 @@
 """session_model with ``target``: the owner, in one chat, switches ANOTHER chat of the same gateway (t_7f192f9d).
 
 Real tool, real adapter session tasks, real ``/model`` and ``/reasoning`` handlers, real SessionStore and
-chat-model-pins.sqlite3, real allowlist check; only ``switch_model`` (the catalogue lookup) is stubbed.
+chat-model-pins.sqlite3, real admin list check; only ``switch_model`` (the catalogue lookup) is stubbed.
 """
 
 import asyncio
@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from gateway.config import Platform
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from tests.gateway.test_model_switch_reply_first import _Harness, _drained, _switched
@@ -42,6 +42,7 @@ class _Rig(_Harness):
         monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", OWNER)
         self.db.release.set()
         runner = self.runner
+        self.admins([OWNER])
         self.args, self.outs, self.hold = SET, [], None
         self.pins = tmp_path / "sessions" / "chat-model-pins.sqlite3"
 
@@ -71,6 +72,11 @@ class _Rig(_Harness):
             return None
 
         self.adapter.chat_refusal = admitted
+
+    def admins(self, group, dm=(OWNER,)):
+        extra = {"group_allow_admin_from": group, "allow_admin_from": list(dm)}
+        self.runner.config = GatewayConfig(platforms={
+            p: PlatformConfig(enabled=True, extra=extra) for p in (Platform.TELEGRAM, Platform.DISCORD)})
 
     def _tool(self, key, user_id):
         from gateway.session_context import clear_session_vars, set_session_vars
@@ -161,15 +167,30 @@ async def test_an_unknown_or_foreign_target_is_refused_by_name(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_sender_who_could_not_type_it_there_is_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["get", "set"])
+async def test_only_a_listed_admin_reaches_another_chat(tmp_path, monkeypatch, action):
+    """Allowed users who share the chat are refused, and so is everyone while no admin list is set."""
+    h = _Rig(tmp_path, monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", f"{OWNER},u2")
+    looper = await h.chat(_src(LOOPER))
+    theirs = await h.chat(_src(LOOPER, user_id="u2"))
+    for admins, user in (([OWNER], "u2"), ([], OWNER), (["u2"], OWNER)):  # a DM admin is not a group admin
+        h.admins(admins)
+        out = await h.ask(target=theirs if user == "u2" else looper, user_id=user, action=action)
+        assert "only an admin listed in telegram group_allow_admin_from" in out["error"], (admins, user)
+        assert "now" not in out and "model" not in out and "\n" not in out["error"]
+    await _drained(h, 60.0)
+    h.assert_nothing_written(looper, theirs)
+
+
+@pytest.mark.asyncio
+async def test_another_users_session_is_refused_to_an_admin_too(tmp_path, monkeypatch):
     h = _Rig(tmp_path, monkeypatch)
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", f"{OWNER},u2")
     other_dm = await h.chat(_src("999", chat_type="dm", user_id="u2"))
-    looper = await h.chat(_src(LOOPER))
-    assert "could not type /model" in (await h.ask(target=other_dm))["error"]            # someone else's DM
-    assert "could not type /model" in (await h.ask(target=looper, user_id="u2"))["error"]  # someone else's session
-    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "u2")                                    # not admitted any more
-    assert "could not type /model" in (await h.ask(target=looper))["error"]
+    looper = await h.chat(_src(LOOPER, user_id="u2"))
+    for target in (other_dm, looper):
+        assert "another user's session" in (await h.ask(target=target))["error"]
     await _drained(h, 60.0)
     h.assert_nothing_written(looper, other_dm)
 
@@ -261,9 +282,13 @@ async def test_a_message_during_the_switch_waits_and_runs_on_the_new_model(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_each_setting_reports_whether_it_landed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("already", [False, True])
+async def test_each_setting_reports_whether_it_landed(tmp_path, monkeypatch, already):
+    """``already``: the level was the wanted one before the failed command, which is still not a landing."""
     h = _Rig(tmp_path, monkeypatch)
     looper = await h.chat(_src(LOOPER))
+    if already:
+        h.runner._set_session_reasoning_override(looper, {"enabled": True, "effort": "high"})
 
     async def broken(_event):
         raise RuntimeError("no")
@@ -287,12 +312,9 @@ async def test_speed_is_not_set_from_another_chat(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["get", "set"])
-async def test_get_and_set_share_the_targets_own_admission(tmp_path, monkeypatch, action):
+async def test_get_and_set_refuse_a_chat_the_adapter_does_not_serve(tmp_path, monkeypatch, action):
     h = _Rig(tmp_path, monkeypatch)
     looper = await h.chat(_src(LOOPER))
-    h.runner._check_slash_access = lambda source, cmd: "admin only" if source.chat_id == LOOPER else None
-    assert "admin only" in (await h.ask(target=looper, action=action))["error"]
-    h.runner._check_slash_access = lambda source, cmd: None
 
     async def ignored(source):
         return "channel in DISCORD_IGNORED_CHANNELS"
@@ -320,7 +342,6 @@ async def test_the_short_form_is_the_exact_chat_address(tmp_path, monkeypatch):
     def resolve(target):
         return h.runner._agent_route_target("agent:main:discord:group:1:u1", target, platform="discord", user_id=OWNER)
 
-    monkeypatch.setenv("DISCORD_ALLOWED_USERS", OWNER)
     thread = await h.chat(SessionSource(platform=Platform.DISCORD, chat_id="777", thread_id="777", chat_type="thread",
                                         parent_chat_id="555", user_id=OWNER))
     assert resolve("discord:777")[0] == thread

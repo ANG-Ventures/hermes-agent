@@ -12,7 +12,7 @@ Every part is validated before anything is queued, so a refused part queues noth
 the handlers post their usual confirmation lines to the chat when they run.
 
 With ``target`` the same change lands in another chat of this gateway (``_switch_agent_route_target``): the
-consent is still read from the calling chat, and the sender must be able to type ``/model`` in the target.
+consent is still read from the calling chat, and the sender must be a listed slash-command admin there.
 
 Gateway sessions only: cron jobs, kanban workers and delegate children have their own model
 routing and are refused.
@@ -363,13 +363,6 @@ def _call_on_loop(runner, fn):
         raise
 
 
-def _target_status(runner, target_key: str) -> dict:
-    """``_agent_route_status`` of another chat, its saved pin loaded first."""
-    with contextlib.suppress(Exception):  # an unreadable pin: the status shows what is in memory
-        runner._rehydrate_session_model_override(target_key)
-    return runner._agent_route_status(target_key)
-
-
 def _switch_target(runner, target_key: str, source, commands: list, out: dict) -> str:
     """Run the validated ``commands`` in another chat and report, per setting, what that chat now runs."""
     import asyncio
@@ -387,17 +380,17 @@ def _switch_target(runner, target_key: str, source, commands: list, out: dict) -
         return tool_error(f"could not switch {target_key}: {type(exc).__name__}: {exc}")
     if done.get("refused"):
         return tool_error(f"{target_key}: {done['refused']}")
-    status = out["now"] = _target_status(runner, target_key)
+    status = out["now"] = runner._agent_route_status(target_key)
     if done.get("queued"):
         out["applies"] = ("that chat is mid-turn: applied when that turn ends, without a restart; read it back "
                           "then with action=get and this target")
         return json.dumps(out, ensure_ascii=False)
     landed = {}
     if wanted := out.get("model"):
-        landed["model"] = (status["model"]["provider"], status["model"]["model"]) == (
+        landed["model"] = "/model" in done["landed"] and (status["model"]["provider"], status["model"]["model"]) == (
             wanted["provider"], wanted["model"])
     if wanted := out.get("effort"):
-        landed["effort"] = status["effort"]["effort"] == wanted["level"]
+        landed["effort"] = "/reasoning" in done["landed"] and status["effort"]["effort"] == wanted["level"]
     if not any(landed.values()):
         return tool_error(f"nothing landed in {target_key}: " + " ".join(done["replies"]))
     for name, ok in landed.items():
@@ -437,11 +430,12 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
                 return tool_error(f"could not check access to target '{target}': {type(exc).__name__}: {exc}")
             if refused:
                 return tool_error(f"target '{target}' refused: {refused}")
-    if action == "get" and target_key:
-        return json.dumps({"success": True, "target": target_key, **_target_status(runner, target_key)},
-                          ensure_ascii=False)
+            with contextlib.suppress(Exception):  # an unreadable pin: the status shows what is in memory
+                runner._rehydrate_session_model_override(target_key)
+    route_key = target_key or session_key  # consent reads the CALLING chat, the route is the target's
+    named = {"target": target_key} if target_key else {}
     if action == "get":
-        return json.dumps({"success": True, **runner._agent_route_status(session_key)}, ensure_ascii=False)
+        return json.dumps({"success": True, **named, **runner._agent_route_status(route_key)}, ensure_ascii=False)
     if action != "set":
         return tool_error("action must be 'get' or 'set'.")
     model, effort, speed = (model or "").strip(), (effort or "").strip(), (speed or "").strip()
@@ -452,13 +446,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     model_result = None
     texts = _turn_texts(runner, session_key)
 
-    commands, out = [], {"success": True, "status": "queued",
+    commands, out = [], {"success": True, **named, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
-    route_key = target_key or session_key  # consent above reads the CALLING chat, the route is the target's
-    if target_key:
-        out["target"] = target_key
-        with contextlib.suppress(Exception):
-            runner._rehydrate_session_model_override(target_key)
     if model:
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
@@ -560,8 +549,8 @@ SESSION_MODEL_SCHEMA = {
                 "type": "string",
                 "description": "Another chat of this gateway to read or change instead of this one: "
                                "'<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its "
-                               "session key (a Telegram topic: only its session key). Omit for this chat. Only a chat "
-                               "where the user could type /model; model and effort only, not speed.",
+                               "session key (a Telegram topic: only its session key). Omit for this chat. Only for a "
+                               "user on that platform's admin list; model and effort only, not speed.",
             },
         },
         "required": ["action"],

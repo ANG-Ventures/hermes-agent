@@ -1128,12 +1128,20 @@ class GatewayModelCommandsMixin:
         adapter.register_post_delivery_callback(key, _after_delivery, generation=generation)
         return None
 
-    async def _run_agent_route_commands(self, session_key: str, source, commands: list) -> list:
+    async def _run_agent_route_commands(self, session_key: str, source, commands: list) -> dict:
         """Run typed ``/model``, ``/reasoning``, ``/fast`` texts through their handlers in order, posting each
-        reply to ``source``'s chat; returns the replies."""
+        reply to ``source``'s chat. Returns ``{"replies", "landed"}``: ``landed`` names each ``/model`` and
+        ``/reasoning`` whose handler wrote its setting (not one that only reads the same already)."""
         from gateway.platforms.event import MessageEvent, MessageType
 
-        replies = []
+        replies, landed = [], []
+
+        def _stored(command: str):
+            """The override ``command`` replaces: every commit writes a fresh dict."""
+            if command == "/model":
+                return self._session_model_overrides.get(session_key)
+            return getattr(getattr(self._peek_session_state(session_key), "conversation", None),
+                           "reasoning_override", None)
 
         async def _post(text) -> None:
             replies.append(str(text))
@@ -1141,26 +1149,28 @@ class GatewayModelCommandsMixin:
 
         for i, text in enumerate(commands):
             event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
-            before = self._session_model_overrides.get(session_key)
-            handler = (self._handle_model_command if text.startswith("/model")
-                       else self._handle_fast_command if text.startswith("/fast")
+            command = text.split()[0]
+            before = _stored(command)
+            handler = (self._handle_model_command if command == "/model"
+                       else self._handle_fast_command if command == "/fast"
                        else self._handle_reasoning_command)
             try:
                 reply = await handler(event)
+                if _stored(command) is not before:
+                    landed.append(command)
             except Exception as exc:
-                logger.warning("agent-requested %s failed: %s", text.split()[0], exc, exc_info=True)
-                reply = f"❌ {text.split()[0]} failed: {type(exc).__name__}"
+                logger.warning("agent-requested %s failed: %s", command, exc, exc_info=True)
+                reply = f"❌ {command} failed: {type(exc).__name__}"
             if reply:
                 await _post(reply)
             rest = commands[i + 1:]
-            # Every commit writes a fresh override dict. The same one means the switch did not
-            # land (a cost/guard confirmation is pending, or it failed): /reasoning and /fast
-            # would then change the OLD route and outlive a cancel, so they do not run.
-            if text.startswith("/model") and rest and self._session_model_overrides.get(session_key) is before:
+            # The switch did not land (a cost/guard confirmation is pending, or it failed): /reasoning
+            # and /fast would then change the OLD route and outlive a cancel, so they do not run.
+            if command == "/model" and rest and _stored(command) is before:
                 await _post(f"⏸ Not applied: {', '.join(c.split()[0] for c in rest)} (the model switch has not "
                             "landed; ask again once it has).")
                 break
-        return replies
+        return {"replies": replies, "landed": landed}
 
     # ------------------------------------- the same change, ordered from another chat (t_7f192f9d)
 
@@ -1168,11 +1178,13 @@ class GatewayModelCommandsMixin:
         """``(session_key, source, None)`` of the chat ``target`` names (a session key, or
         ``<platform>:<chat id>``) with the caller's sender as its user, or ``(None, None, refusal)``.
 
-        The sender must be one who could type there: same platform (ids do not carry across), admitted by
-        the user allowlist, his own DM, and the session his own message there would reach. What that chat
-        itself admits is ``_agent_route_target_refusal``."""
+        Admins only: the sender must be LISTED as a slash-command admin of the target's scope
+        (``allow_admin_from`` / ``group_allow_admin_from``) on the same platform (ids do not carry across).
+        No list means nobody, unlike for a typed command. Whether the chat is served at all is
+        ``_agent_route_target_refusal``."""
         from gateway.config import Platform
         from gateway.session_identity import replace_source
+        from gateway.slash_access import policy_for_runner_source
 
         def refuse(why: str):
             return None, None, f"target '{target}' refused: {why}"
@@ -1202,6 +1214,10 @@ class GatewayModelCommandsMixin:
         if entries[0].origin.platform.value != platform:
             return refuse(f"it is on {entries[0].origin.platform.value} and the request came from {platform}; "
                           "ask in a chat on the same platform.")
+        for entry in entries:
+            policy = policy_for_runner_source(self, self._restored_source(entry))
+            if not (policy.enabled and policy.is_admin(user_id)):
+                return refuse(f"only an admin listed in {platform} {policy.admin_key} may read or change another chat.")
         reachable = []
         for entry in entries:
             source = replace_source(self._restored_source(entry))
@@ -1211,21 +1227,17 @@ class GatewayModelCommandsMixin:
                 # The stored sender's own grants never pass to another user.
                 source = replace_source(source, user_id=user_id, user_id_alt=None, user_name=None, is_bot=False,
                                         role_authorized=False, delivered_via_upstream_relay=False)
-            if (self._session_key_for_source(source) == entry.session_key
-                    and self._is_user_authorized_for_source(source)):
+            if self._session_key_for_source(source) == entry.session_key:  # else /model would pin another session
                 reachable.append((entry.session_key, source))
         if not reachable:
-            return refuse("the sender of this message could not type /model in that chat.")
+            return refuse("it is another user's session.")
         if len(reachable) > 1:
             return refuse("it has several sessions, name one: " + ", ".join(k for k, _s in reachable[:5]))
         return (*reachable[0], None)
 
     async def _agent_route_target_refusal(self, source) -> Optional[str]:
-        """Why ``source``'s user could not type ``/model`` in that chat now, or None: its slash-command policy,
-        then its adapter's own admission of the chat (``chat_refusal``). Asked before a target is read or
-        changed; an adapter that cannot answer refuses."""
-        if denied := self._check_slash_access(source, "model"):
-            return denied
+        """Why the adapter does not serve ``source``'s chat now (ignored or excluded: ``chat_refusal``), or None.
+        Asked before a target is read or changed; an adapter that cannot answer refuses."""
         check = getattr(self._delivery_adapter_for(source), "chat_refusal", None)
         if check is None:
             return "that chat's platform is not connected here or cannot be switched from another chat."
@@ -1234,16 +1246,11 @@ class GatewayModelCommandsMixin:
     async def _switch_agent_route_target(self, session_key: str, source, commands: list) -> dict:
         """Run ``commands`` as one batch in another chat of this gateway: now when it is idle, holding its
         session guard as a typed command does, else at the end of its running turn
-        (``_queue_agent_route_request``). ``{"refused"}``, ``{"queued"}`` or ``{"replies"}``."""
+        (``_queue_agent_route_request``). ``{"refused"}``, ``{"queued"}`` or the batch's result."""
         from gateway.session_context import reset_session_vars
 
         reset_session_vars()  # this task's context is a copy of the CALLING chat's
-        for text in commands:
-            if denied := self._check_slash_access(source, text.split()[0].lstrip("/")):
-                return {"refused": denied}
         adapter = self._delivery_adapter_for(source)
-        if adapter is None:
-            return {"refused": "that chat's platform is not connected here; nothing changed."}
         key = adapter._source_session_key(source)
         adapter._heal_stale_session_lock(key)
         active = adapter._active_sessions.get(key)
@@ -1256,7 +1263,7 @@ class GatewayModelCommandsMixin:
             adapter._session_tasks.pop(key, None)
         guard = adapter._active_sessions[key] = asyncio.Event()
         try:
-            return {"replies": await self._run_agent_route_commands(session_key, source, commands)}
+            return await self._run_agent_route_commands(session_key, source, commands)
         finally:
             if adapter._active_sessions.get(key) is guard:  # else a /stop or /new there took the session over
                 # A held message starts its turn here: in a clean context, as from the adapter, never the caller's.

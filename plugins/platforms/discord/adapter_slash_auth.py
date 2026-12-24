@@ -1,7 +1,6 @@
 """Slash-command authorization verdict for the Discord adapter: the on_message gates, side-effect free."""
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional, Tuple
 
 try:
@@ -24,6 +23,36 @@ class DiscordSlashAuthMixin:
     # ``_check_slash_authorization`` mirrors the on_message gates one-for-one. No allowlist =>
     # fail closed unless allow-all; DISCORD_ALLOWED_CHANNELS alone authorizes per validated channel.
 
+    def _slash_channel_gate(self, chan_obj: Any, chan_id_raw: Any) -> Tuple[Optional[str], set]:
+        """``(refusal, channel keys)`` of a server channel under the allowed / ignored channel lists."""
+        channel_ids: set = set()
+        if chan_id_raw is not None:
+            channel_ids.add(str(chan_id_raw))
+            # Threads: also test the parent channel, as on_message does.
+            if isinstance(chan_obj, discord.Thread):
+                parent_id = self._get_parent_channel_id(chan_obj)
+                if parent_id:
+                    channel_ids.add(str(parent_id))
+        # Name-form keys (ID, name, #name, parent) so name-based lists work for slash too.
+        channel_keys = self._discord_channel_keys_from_channel(
+            chan_obj,
+            self._get_parent_channel_id(chan_obj)
+            if isinstance(chan_obj, discord.Thread)
+            else None,
+        )
+        allowed = self._get_allowed_channels()
+        if allowed and "*" not in allowed:
+            if not channel_ids:
+                # Channel policy configured but no resolvable channel id: fail closed.
+                return "channel id missing with DISCORD_ALLOWED_CHANNELS configured", channel_keys
+            if not (channel_keys & allowed):
+                return "channel not in DISCORD_ALLOWED_CHANNELS", channel_keys
+        # Ignored beats allowed, including via a thread's parent.
+        ignored = self._get_ignored_channels()
+        if ignored and channel_ids and ("*" in ignored or (channel_keys & ignored)):
+            return "channel in DISCORD_IGNORED_CHANNELS", channel_keys
+        return None, channel_keys
+
     def _evaluate_slash_authorization(
         self, interaction: discord.Interaction,
     ) -> tuple[bool, Optional[str]]:
@@ -34,40 +63,13 @@ class DiscordSlashAuthMixin:
         self._refresh_live_gates()  # a config.yaml edit applies to the next invocation
         chan_obj = getattr(interaction, "channel", None)
         in_dm = isinstance(chan_obj, discord.DMChannel) if chan_obj is not None else False
-        channel_ids: set = set()
         channel_keys: set = set()
         # Channel scope mirrors on_message; DMs use on_message's DM lockdown path instead.
         if not in_dm:
-            chan_id_raw = getattr(interaction, "channel_id", None) or getattr(chan_obj, "id", None)
-            if chan_id_raw is not None:
-                channel_ids.add(str(chan_id_raw))
-                # Threads: also test the parent channel, as on_message does.
-                if isinstance(chan_obj, discord.Thread):
-                    parent_id = self._get_parent_channel_id(chan_obj)
-                    if parent_id:
-                        channel_ids.add(str(parent_id))
-            # Name-form keys (ID, name, #name, parent) so name-based lists work for slash too.
-            channel_keys = self._discord_channel_keys_from_channel(
-                chan_obj,
-                self._get_parent_channel_id(chan_obj)
-                if isinstance(chan_obj, discord.Thread)
-                else None,
-            )
-            allowed = self._get_allowed_channels()
-            if allowed:
-                if "*" not in allowed:
-                    if not channel_ids:
-                        # Channel policy configured but no resolvable channel id: fail closed.
-                        return (
-                            False, "channel id missing with DISCORD_ALLOWED_CHANNELS configured",
-                        )
-                    if not (channel_keys & allowed):
-                        return (False, "channel not in DISCORD_ALLOWED_CHANNELS")
-            # Ignored beats allowed, including via a thread's parent.
-            ignored = self._get_ignored_channels()
-            if ignored and channel_ids:
-                if "*" in ignored or (channel_keys & ignored):
-                    return (False, "channel in DISCORD_IGNORED_CHANNELS")
+            refusal, channel_keys = self._slash_channel_gate(
+                chan_obj, getattr(interaction, "channel_id", None) or getattr(chan_obj, "id", None))
+            if refusal:
+                return (False, refusal)
         # ── User / role allowlist (mirrors on_message line 681) ──
         user = getattr(interaction, "user", None)
         allowed_users = getattr(self, "_allowed_user_ids", set()) or set()
@@ -89,16 +91,14 @@ class DiscordSlashAuthMixin:
         return (True, None)
 
     async def chat_refusal(self, source) -> Optional[str]:
-        """Why a slash command from ``source``'s user in ``source``'s chat would be refused now, or None
-        (session_model ``target``): the slash gate itself, asked about the channel as Discord has it."""
+        """Why this adapter does not serve ``source``'s chat now, or None (session_model ``target``): the
+        slash gate's channel lists. Who may ask is the gateway's admin check, not this."""
+        self._refresh_live_gates()
         try:
             channel = await self._resolve_channel(source.chat_id)
         except Exception as exc:  # deleted, or no longer visible to the bot
             return f"Discord channel {source.chat_id} could not be read ({type(exc).__name__})"
-        allowed, reason = self._evaluate_slash_authorization(SimpleNamespace(  # type: ignore[arg-type]
-            channel=channel, channel_id=source.chat_id, guild=getattr(channel, "guild", None),
-            user=SimpleNamespace(id=source.user_id)))
-        return None if allowed else reason
+        return None if isinstance(channel, discord.DMChannel) else self._slash_channel_gate(channel, source.chat_id)[0]
 
     def _slash_role_grant(self, interaction: discord.Interaction) -> bool:
         """``role_authorized`` for an event built from ``interaction``, with the message path's
