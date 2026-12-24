@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any, Optional
@@ -63,6 +64,7 @@ class ChildStarter:
         self._registration = contextlib.ExitStack()
         self._submit: Optional[Callable[..., dict[str, Any]]] = None
         self._stop_requested = False
+        self._submit_lock = threading.Lock()  # a stop lands before a child's submission or after it, never within
         self._goals = [t["goal"] for t in task_list]
         self._left = False
         self.notices: FailureNotices  # early failure reports, set by the caller before the first build
@@ -135,7 +137,8 @@ class ChildStarter:
 
     def _interrupt(self) -> None:
         """A session stop reached the unit while its children were being built: stop them and start no more."""
-        self._stop_requested = True
+        with self._submit_lock:
+            self._stop_requested = True
         for _, _, child in list(self.children):
             _signal_child_stop(child, "Async delegation cancelled")
             self._reap(child, "async_cancelled")
@@ -179,7 +182,9 @@ class ChildStarter:
             child._delegate_join_late = True
         token = notify_lease._current.set(self._lease) if self._lease is not None else None
         try:
-            self.started[i] = self.future(i, task, child)
+            with self._submit_lock:
+                if not self._stop_requested:
+                    self.started[i] = self.future(i, task, child)
         finally:
             if token is not None:
                 notify_lease._current.reset(token)
@@ -210,6 +215,7 @@ class ChildStarter:
         self.notices.mute()  # the call's own reply reports the failure
         self._registration.close()  # so does it for the unit: withdrawn, recovery must not report it again
         if not self.started:
+            self.release_lease()  # a stop can land between the lease and the first submission
             return
         logger.warning("delegate_task: stopping %d child(ren) of %s started before the call failed",
                        len(self.started), self.unit_id)
