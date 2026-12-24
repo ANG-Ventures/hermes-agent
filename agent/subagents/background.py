@@ -2635,18 +2635,18 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
                      "result lost: %s", record.get("delegation_id"), exc)
 
 
-def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tasks: int) -> None:
+def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tasks: int, origin: Any = None) -> None:
     """Surface ONE failed child of a still-running detached batch to the parent now, instead of
     when the slowest sibling finishes. In a 1,393-agent run every wave-1 child died in a 401 storm
     at 08:29 and the parent learned of it at 09:36, when the batch's "unknown outcome" block finally
     arrived: 66 minutes of a dead wave with nothing running. The notice rides the same
     ``type="async_delegation"`` event shape as the batch result (so every drain/route/format path
     treats it identically) with ``task_failure_notice=True`` and a single-entry ``results`` list; the
-    batch record is NOT finalized and its consolidated result still arrives as before. In-process
-    queue only (never persisted), so the parent's copy honours ``security.redact_secrets: false``."""
+    batch record is NOT finalized and its consolidated result still arrives. In-process queue only, so the parent's copy
+    honours ``security.redact_secrets: false``. ``origin``: routing of a batch still being built, not registered yet."""
     entry = redact_child_result(entry, force=False)
     with _records_lock:
-        record = _records.get(delegation_id)
+        record = _records.get(delegation_id) or (origin and {**origin, "status": "running"})
         if record is None or record.get("status") not in _ACTIVE_STATES:
             return
         snapshot = dict(record)
