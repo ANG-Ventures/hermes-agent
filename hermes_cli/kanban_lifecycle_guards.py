@@ -19,7 +19,7 @@ def wait_trigger_changes(conn: sqlite3.Connection, enabled: bool) -> dict:
     have, tables = {}, set()
     for kind, name, sql in conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE (type = 'trigger' AND substr(name, 1, 11) = 'tasks_wait_') "
-            "OR (type = 'table' AND name IN ('tasks', 'task_waits'))"):
+            "OR (type = 'table' AND name IN ('tasks', 'task_waits'))") or ():
         if kind == "table":
             tables.add(name)
         else:
