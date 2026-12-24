@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # Error codes a viewer answers when it is not the one to act: "no window here shows this session"
 # (``NOT_SHOWN_CODE``) or JSON-RPC method-not-found (a client with no handler, the CLI's terminal for
 # a window request). Declines, not answers: see :func:`resolve`.
-_DECLINE_CODES = frozenset({NOT_SHOWN_CODE, -32601})
+DECLINE_CODES = frozenset({NOT_SHOWN_CODE, -32601})
 
 REQUEST_TIMEOUT_S = 120  # main: ``_ask("sudo", ..., timeout=120)``
 _POLL_S = 0.25
@@ -54,7 +54,7 @@ class _Pending:
         # that transport receives it and only that transport may settle it.
         self.target = target
         self.error = None
-        # The viewers the frame was written to, and those of them that declined (``_DECLINE_CODES``): it
+        # The viewers the frame was written to, and those of them that declined (``DECLINE_CODES``): it
         # settles unanswered once every recipient declined or disconnected. A viewer attaching later never
         # received it, so it is no recipient.
         self.recipients = frozenset()
@@ -90,7 +90,7 @@ def may_settle(authority, actor, session_id, events) -> bool:
 
 def _is_decline(frame) -> bool:
     error = frame.get("error")
-    return isinstance(error, dict) and error.get("code") in _DECLINE_CODES
+    return isinstance(error, dict) and error.get("code") in DECLINE_CODES
 
 
 def _all_declined(pending) -> bool:
@@ -118,7 +118,7 @@ def resolve(frame, *, session_ok=lambda session_id, events: True, answered=None,
     nothing about the settlement. A targeted request settles only from its own *transport*, which must
     be entitled the same way.
 
-    A decline (an error in ``_DECLINE_CODES`` from *transport*) settles nothing until every viewer the
+    A decline (an error in ``DECLINE_CODES`` from *transport*) settles nothing until every viewer the
     request was written to has declined or disconnected: a bystander window or a terminal must not beat
     the window that acts (#113348), and with none to act the agent hears so at once (#119333)."""
     with _lock:
@@ -185,6 +185,13 @@ def ask_transport(events, session_id, method, params, *, target, cancelled=lambd
     if pending is None:
         return None, None
     return pending.result, pending.error
+
+
+def open_method(request_id) -> str | None:
+    """What the open request *request_id* asks; None when it is not open here."""
+    with _lock:
+        pending = _open.get(request_id)
+    return pending.method if pending is not None else None
 
 
 def waiting(events, session_id, method) -> bool:

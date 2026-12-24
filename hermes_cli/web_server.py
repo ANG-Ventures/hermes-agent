@@ -450,6 +450,22 @@ async def _requested_profile_secrets(request: Request, call_next):
     return await call_next(request)
 
 
+def _saw_owner_request(request: Request) -> None:
+    """``gateway.owner_reach``: a request past every gate may be the owner's. A public path was not checked."""
+    from gateway.owner_reach import saw_http
+    from hermes_cli.dashboard_auth.middleware import path_is_public
+    path = request.url.path
+    if path.startswith("/api/") and not path_is_public(path):
+        saw_http(request.method, path)
+
+
+@app.middleware("http")
+async def _report_to_owner_reach(request: Request, call_next):
+    """Registered before the host check and the auth middlewares (runs after them): one they refused is not his."""
+    _saw_owner_request(request)
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def host_header_middleware(request: Request, call_next):
     """Reject requests whose Host header doesn't match the bound interface (DNS rebinding, GHSA-ppp5-vxwm-4cf7)."""
@@ -507,6 +523,7 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
                 return JSONResponse(status_code=404, content={"detail": "Plugin not found"})
             hosted = await forward_secondary_plugin_request(request, plugin_name)
         if hosted is not None:
+            _saw_owner_request(request)  # answered here, so it never reaches _report_to_owner_reach
             return hosted
     return await call_next(request)
 

@@ -5,7 +5,7 @@ from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from hermes_cli.dashboard_auth.middleware import _path_is_public
+from hermes_cli.dashboard_auth.middleware import path_is_public
 
 # Auth exchanges contain credentials and tokens, not files. Leave ample room for
 # those small JSON payloads without allowing anonymous, unbounded buffering.
@@ -24,7 +24,7 @@ class AuthBodyLimitMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (scope["type"] != "http" or scope["method"] != "POST"
                 or not scope["path"].startswith("/auth/")
-                or not _path_is_public(scope["path"])):
+                or not path_is_public(scope["path"])):
             await self.app(scope, receive, send)
             return
 

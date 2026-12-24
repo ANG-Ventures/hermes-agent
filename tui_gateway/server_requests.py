@@ -117,6 +117,14 @@ def can_replay_request(method: str, params: dict) -> bool:
     request (only the declaring socket may answer it, and its stdin can carry file content)."""
     return not ((method == "preview.act" and params.get("action") == "vault") or method.startswith("device."))
 
+
+def open_method(request_id: Any) -> str | None:
+    """What the open request *request_id* asks; None when it is not open here."""
+    with _lock:
+        request = _open.get(request_id)
+    return request.method if request is not None else None
+
+
 # Frame sinks, bound by ``bind_sinks`` from server.py at import time (like the method_ctx split
 # modules): importing server back from here would pick a different module object under the test
 # fixtures that patch ``sys.modules`` around the server import.

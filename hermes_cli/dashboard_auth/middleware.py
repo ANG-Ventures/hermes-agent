@@ -60,7 +60,7 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
 _GATE_PUBLIC_FILES: frozenset[str] = frozenset({"/apple-touch-icon.png", "/notification-worker.js"})
 
 
-def _path_is_public(path: str) -> bool:
+def path_is_public(path: str) -> bool:
     """:data:`PUBLIC_API_PATHS` (shared with the legacy middleware) and :data:`_GATE_PUBLIC_FILES`
     matched exactly so ``/api/status`` never exposes ``/api/status/extension``;
     :data:`_GATE_PUBLIC_PREFIXES` prefix-matched for ``/``-terminated entries, exact otherwise."""
@@ -340,7 +340,7 @@ async def gated_auth_middleware(
     own_origin = _own_origin_writes(request)
     other_page = not own_origin and _browser_says_other_page(request)
     cookie_logout = (own_origin or other_page) and request.url.path == "/auth/logout"
-    if _path_is_public(request.url.path) and not cookie_logout:
+    if path_is_public(request.url.path) and not cookie_logout:
         return await call_next(request)
     # RFC 8252 native-app bearer path: the same provider-minted access token the cookie flow
     # stores, verified with the same provider stack, no cookie read or set. A presented-but-

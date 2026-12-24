@@ -4,8 +4,9 @@ Silence is decided on inbound events as they arrive, never from the chat stores:
 all happen later and lose what he sent. Any event from the owner on any gateway cancels every open question for good.
 
 Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
-Telegram's ``process_update``, Matrix's raw /sync answer, the HTTP and WebSocket listener for desktop, web and CLI, one
-middleware for the API server. An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown".
+Telegram's ``process_update``, Matrix's raw /sync answer. Desktop, web, CLI and the API server name no person, so they
+report once the caller is authorized, and only what a client does not send by itself (``owner_reach_requests``).
+An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown".
 
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
@@ -38,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.owner_reach_requests import direct_path, is_automatic, is_automatic_message, is_automatic_path
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -52,18 +54,8 @@ TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered 
 MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
 DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
 NAMES_NOBODY = frozenset({"api_server", "webhook"})  # their requests carry no person to match with owner_ids
-# Requests a client or worker sends with nobody at the keyboard. Anything not listed here counts as him.
-_AUTOMATIC = frozenset({
-    "a2a.forward", "bot_delivery.list", "bot_relay.cancel", "bot_relay.deliver", "bot_relay.outbox.drain",
-    "bot_relay.reply", "bot_relay.roster.sync", "bot_relay.settle", "client.capabilities", "client.hello",
-    "commands.catalog", "config.get", "cron.cancel", "cron.recover", "cron.status", "cron.submit",
-    "delegation.status", "display.status", "gateway.ping", "kanban.run", "pet.gallery", "pet.info", "pet.info.meta",
-    "pet.thumb", "ping", "profiles.list", "prompt.receipt", "runtime.describe", "session.active_list",
-    "session.detach", "session.events.since", "session.info", "session.list", "setup.status",
-    "shared_metrics.desktop_connections", "shared_metrics.desktop_daily", "shared_metrics.status", "subagent.list",
-    "subagent.tail", "system.battery", "wake.feed", "worker.adopt", "worker.persist", "worker.register"})
-_AUTOMATIC_PATHS = frozenset({"/api/auth/ws-ticket", "/api/webapp/socket-ticket", "/api/pool/claim"})
-_QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events"})  # /api/ws reports per request, in tui_gateway/ws.py
+# /api/ws reports per request, in tui_gateway/ws.py. The other three carry no key he pressed.
+_QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
 _NOT_NOW = 3  # another session texted him just now, or is texting him
 
@@ -437,19 +429,36 @@ def saw_somebody(platform: str, kind: str, idle: float = 0.0) -> None:
 @_hook
 def saw_request(request: Any) -> None:
     """One frame from a desktop, web or CLI client, or from a worker, on the session socket."""
-    method = request.get("method") if isinstance(request, dict) else None
-    params = request.get("params") if isinstance(request, dict) else None
-    params = params if isinstance(params, dict) else {}
-    if method == "client.activity":
-        idle = params.get("idle_seconds")
-        if isinstance(idle, (int, float)) and idle >= 0 and params.get("away") is not True:
-            saw_somebody("local", "at the computer", idle)
+    if is_automatic(request):
+        if request.get("method") == "client.activity":
+            _saw_activity(request.get("params"))
         return
-    if method in _AUTOMATIC or (method == "prompt.submit" and params.get("finite")):  # finite: `chat -q`, run by scripts
-        return
-    if isinstance(method, str) and method.endswith(".manage") and params.get("action") == "list":
-        return
-    saw_somebody("local", str(method or "answer"))
+    saw_somebody("local", str((request.get("method") if isinstance(request, dict) else None) or "answer"))
+
+
+def _saw_activity(params: Any) -> None:
+    """The desktop app says how long ago he last touched the computer."""
+    idle = params.get("idle_seconds") if isinstance(params, dict) else None
+    if isinstance(idle, (int, float)) and idle >= 0 and params.get("away") is not True:
+        saw_somebody("local", "at the computer", idle)
+
+
+@_hook
+def saw_http(method: str, path: str) -> None:
+    """A request that a server has authorized. One that changes something may be his; it names nobody."""
+    if method not in ("GET", "HEAD", "OPTIONS") and not is_automatic_path(path):
+        saw_somebody("local", f"{method} {path}")
+
+
+def reports_admitted(check: Callable) -> Callable:
+    """For an adapter method that returns None when it lets a request in: such a request is reported."""
+    @functools.wraps(check)
+    def checked(self: Any, request: Any) -> Any:
+        refusal = check(self, request)
+        if refusal is None:
+            saw_http(request.method, request.path)
+        return refusal
+    return checked
 
 
 def watch_listener(scope: Any, receive: Any) -> Any:
@@ -458,19 +467,27 @@ def watch_listener(scope: Any, receive: Any) -> Any:
 
 @_hook
 def _watched(scope: Any, receive: Any) -> Any:
-    """Everything else on the gateway's HTTP listener: a request that changes something, a key typed into a terminal."""
-    path = scope.get("path", "")
-    if scope["type"] == "http" and scope.get("method") not in ("GET", "HEAD", "OPTIONS") and path not in _AUTOMATIC_PATHS:
-        saw_somebody("local", f"{scope.get('method')} {path}")
-    if scope["type"] != "websocket" or path in _QUIET_SOCKETS:
+    """The gateway listener's other sockets: a key typed into a terminal, a click on a remote screen. Each socket
+    checks the caller before it reads a first message, so what is read here was authorized."""
+    if scope["type"] != "websocket" or scope["path"] in _QUIET_SOCKETS:
         return None
+    path = direct_path(scope["path"])
 
     async def watched() -> Any:
         message = await receive()
-        if message.get("type") == "websocket.receive":
-            saw_somebody("local", path)
+        _saw_message(path, message)
         return message
     return watched
+
+
+@_hook
+def _saw_message(path: str, message: dict) -> None:
+    if message.get("type") != "websocket.receive":
+        return
+    if path == "/api/ws":  # another gateway's session socket, relayed
+        saw_request(json.loads(message.get("text") or message.get("bytes") or "null"))
+    elif path not in _QUIET_SOCKETS and not is_automatic_message(path, message):
+        saw_somebody("local", path)
 
 
 @_hook

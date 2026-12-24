@@ -69,6 +69,7 @@ class Fleet:
     async def settle(self):
         while tasks := [t for g in self.gateways.values() for t in g._tasks]:
             await asyncio.gather(*tasks)
+            await asyncio.sleep(0)  # gather of finished tasks does not yield, and their done callbacks must run
 
     async def run(self, seconds, *, skip=()):
         end = self.clock.now + seconds
@@ -515,11 +516,6 @@ def test_a_local_request_counts_unless_a_machine_sends_it(seen, request_, counts
     assert bool(seen) is counts
 
 
-def test_the_automatic_requests_exist():
-    from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS
-    assert owner_reach._AUTOMATIC - {"gateway.ping"} <= set(METHODS) | set(CANONICAL_METHODS)
-
-
 def test_a_client_that_reports_him_at_the_computer_counts_from_when_he_was(seen):
     owner_reach.saw_request({"method": "client.activity", "params": {"idle_seconds": 40}})
     assert seen == [("local", "at the computer", 40)]
@@ -536,48 +532,6 @@ async def test_activity_from_before_the_question_does_not_cancel_it(fleet):
     reach.saw("local", "at the computer", 5)
     assert not reach.questions
     await fleet.settle()
-
-
-@pytest.mark.asyncio
-async def test_the_listener_sees_changes_and_terminal_keys(seen):
-    async def receive():
-        return {"type": "websocket.receive", "text": "x"}
-
-    def http(method, path):
-        owner_reach.watch_listener({"type": "http", "method": method, "path": path}, receive)
-
-    http("GET", "/api/sessions")
-    http("POST", "/api/auth/ws-ticket")
-    assert seen == []
-    http("POST", "/api/sessions/1/chat")
-    await owner_reach.watch_listener({"type": "websocket", "path": "/api/pty"}, receive)()
-    assert [kind for _, kind, _ in seen] == ["POST /api/sessions/1/chat", "/api/pty"]
-    assert owner_reach.watch_listener({"type": "websocket", "path": "/api/ws"}, receive) is receive
-
-
-@pytest.mark.asyncio
-async def test_the_gateway_listener_is_watched(seen):
-    from gateway.run_api import GatewayRuntimeAPI
-
-    async def app(scope, receive, send):
-        pass
-
-    runner = SimpleNamespace(_draining=False, session_runtime_descriptor=None)
-    await GatewayRuntimeAPI(app, runner, SimpleNamespace())({"type": "http", "method": "POST", "path": "/api/x"}, None, None)
-    assert seen == [("local", "POST /api/x", 0.0)]
-
-
-@pytest.mark.asyncio
-async def test_the_api_server_reports_a_request_before_checking_it(seen):
-    from gateway.platforms.api_server_config_guard import owner_intake_middleware
-
-    async def refused(request):
-        raise PermissionError
-
-    for method in ("GET", "POST"):
-        with pytest.raises(PermissionError):
-            await owner_intake_middleware(SimpleNamespace(method=method), refused)
-    assert [kind for _, kind, _ in seen] == ["POST"]
 
 
 def test_matrix_reports_everyone_named_in_a_sync(monkeypatch):
