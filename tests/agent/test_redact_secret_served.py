@@ -528,6 +528,8 @@ _ORDINARY = [
     ("number", "482139"), ("number", "20261209"),
     ("money", "$1,234.56"), ("money", "1234567.89"), ("money", "12,500 USD"),
     ("date", "2026-12-10"), ("date", "12/10/2026"), ("date", "09/2031"), ("date", "December 2026"),
+    ("date", "2026-12-10T22:41:00Z"), ("date", "2026-12-10T22:41"), ("date", "2026-12-10T22:41:00.123456-08:00"),
+    ("date", "2026-12-10T224100+0000"),
     ("percent", "12.34567%"),
     ("phone", "(805) 555-0142"), ("phone", "+1 805-555-0142"), ("phone", "8055550142"), ("phone", "+18055550142"),
     ("email", "someone@example.com"),
@@ -577,6 +579,16 @@ def test_pieces_of_an_ordinary_line_are_never_masked(fleet, cls, value):
     _serve(fleet, "v.json", cls=cls)
     text = f"call {value.splitlines()[0]} now"
     assert set(_all_paths(fleet, text)) == {text}
+
+
+@pytest.mark.parametrize("cls", _FLOOR_CLASSES)
+@pytest.mark.parametrize("line", ["2026-12-10T22:41:00Z k7Qp2xRa", "2026-12-10T k7Qp2xRa", "2026-12-10Tk7Qp2xRa"])
+def test_secret_after_a_timestamp_is_still_masked(fleet, cls, line):
+    """Prism c0b2b8d71155: a date with other text after it is not a date, so what follows it is still a form."""
+    _record(fleet, "v.json", line)
+    _serve(fleet, "v.json", cls=cls)
+    secret = line.split()[-1]
+    assert set(_all_paths(fleet, f"use {secret} now")) == {f"use {_ss().MASK} now"}
 
 
 def test_secret_token_beside_an_ordinary_line_is_still_masked(fleet):

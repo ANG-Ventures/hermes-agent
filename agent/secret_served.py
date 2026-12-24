@@ -61,7 +61,9 @@ _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
 _DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
 # bcdef-83925, 4f2a-9c1e-77b0: equal-width hex groups of 4+ chars, a recovery code (needs a digit and a letter)
 _HEX_GROUPS = re.compile(r"[0-9A-Fa-f]{4,}(?:-[0-9A-Fa-f]{4,})+")
-_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt].*)?|(\d{1,2})-(\d{1,2})-(\d{4})")  # 2026-12-10[T22:41:00Z]
+# 2026-12-10[T22:41:00[.123]Z], nothing after it. The fraction's dot reads as "-" from _ordinary_shape.
+_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt]\d\d:?\d\d(?::?\d\d(?:[.-]\d{1,9})?)?(?:[Zz]|[+-]\d\d:?\d\d)?)?"
+                   r"|(\d{1,2})-(\d{1,2})-(\d{4})")
 
 
 def _is_date(t: str) -> bool:
