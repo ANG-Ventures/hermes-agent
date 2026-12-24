@@ -81,7 +81,7 @@ def test_every_preloaded_module_imports_with_annotations_evaluated(tmp_path):
     home.mkdir()
     proc = subprocess.run(
         [sys.executable, "-c", _PROBE, str(REPO_ROOT) + os.sep, str(tmp_path / "pycache")],
-        capture_output=True, text=True, timeout=300, cwd=tmp_path,
+        capture_output=True, text=True, timeout=300, cwd=tmp_path, check=False,
         env={**os.environ, "HOME": str(tmp_path), "HERMES_HOME": str(home)})
     assert proc.returncode == 0, proc.stderr[-3000:]
     result = json.loads(proc.stdout.strip().splitlines()[-1])

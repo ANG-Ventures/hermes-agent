@@ -5,7 +5,8 @@
 ``runtime_protocol``, so ensure wrote a planned-stop marker for it and sent SIGTERM. No restart was approved.
 
 The stand-in here is a real process that answers the control socket the way that gateway did. The clients are the
-real ones, in their own processes. A stopped stand-in or a marker in its home is RED.
+real ones, in their own processes. A signalled stand-in or a marker in its home is RED. The stand-in records SIGTERM
+and stays up, and the test then kills the client, so a RED run never gets as far as starting a real gateway.
 
 RED: default ``replace_existing`` to True in ``hermes_cli/gateway_runtime.py::ensure_gateway_runtime``.
 """
@@ -23,16 +24,20 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX control socket")
+pytestmark = [
+    pytest.mark.skipif(os.name == "nt", reason="POSIX control socket"),
+    pytest.mark.spawns_gateway_lookalike,  # the stand-in, reaped by its fixture
+]
 
 _OLD_GATEWAY = r'''
-import json, os, socket, sys
+import json, os, signal, socket, sys
 sys.path.insert(0, sys.argv[2])
 from gateway.status import get_process_start_time
 home = sys.argv[1]
 me = {"protocol": 1, "kind": "hermes-gateway", "pid": os.getpid(), "hermes_home": home,
       "start_time": get_process_start_time(os.getpid()), "supervisor": "launchd"}
 os.umask(0o177)
+signal.signal(signal.SIGTERM, lambda *_: open(os.path.join(home, "signalled"), "w").close())
 server = socket.socket(socket.AF_UNIX)
 server.bind(os.path.join(home, "gateway.sock"))
 server.listen(8)
@@ -59,19 +64,43 @@ def old_gateway():
     (dist / "index.html").write_text("<html><head></head><body></body></html>", encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "PYTEST_"))}
     env.update(HOME=str(root), HERMES_HOME=str(home), PYTHONPATH=str(REPO_ROOT), HERMES_WEB_DIST=str(dist))
-    proc = subprocess.Popen([sys.executable, "-c", _OLD_GATEWAY, str(home), str(REPO_ROOT)], env=env,
-                            stdout=subprocess.PIPE, text=True)
+    proc = None
     try:
+        proc = subprocess.Popen([sys.executable, "-c", _OLD_GATEWAY, str(home), str(REPO_ROOT)], env=env,
+                                stdout=subprocess.PIPE, text=True)
         assert proc.stdout.readline().strip() == "up"
         yield SimpleNamespace(proc=proc, home=home, root=root, env=env)
     finally:
-        proc.kill()
-        proc.wait()
+        if proc is not None:
+            proc.kill()
+            proc.wait()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def _signalled(gw):
+    return (gw.home / "signalled").exists()
+
+
+def _run_client(gw, argv, until=lambda: False, timeout=120):
+    """Run a real client until it exits, *until* holds or the gateway is signalled; (its exit code, its output)."""
+    out = gw.root / "client.out"
+    with open(out, "wb") as sink:
+        client = subprocess.Popen([sys.executable, *argv], env=gw.env, cwd=gw.root, stdin=subprocess.DEVNULL,
+                                  stdout=sink, stderr=sink)
+    try:
+        deadline = time.monotonic() + timeout
+        while client.poll() is None and not _signalled(gw) and not until():
+            assert time.monotonic() < deadline, out.read_text(errors="replace")[-3000:]
+            time.sleep(0.05)
+        return client.poll(), out.read_text(errors="replace")
+    finally:
+        client.kill()
+        client.wait()
 
 
 def _assert_untouched(gw):
     assert "identify" in (gw.home / "asked").read_text(), "the client never reached the running gateway"
+    assert not _signalled(gw), "the client sent the running gateway SIGTERM"
     assert gw.proc.poll() is None, f"the client stopped the running gateway (rc {gw.proc.returncode})"
     assert not list(gw.home.glob(".gateway-planned-stop*")), "a planned-stop marker was written for it"
 
@@ -99,36 +128,22 @@ _ensure(get_hermes_home())
     ["-c", _WEBAPP],
 ], ids=["ensure", "attach-start", "attach-recover", "connect", "webapp"])
 def test_a_client_command_leaves_the_running_gateway_alone(old_gateway, argv):
-    done = subprocess.run([sys.executable, *argv], env=old_gateway.env, cwd=old_gateway.root,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    code, output = _run_client(old_gateway, argv)
     _assert_untouched(old_gateway)
-    assert done.returncode != 0
-    assert "hermes gateway restart" in done.stdout + done.stderr  # says what to do instead
+    assert code
+    assert "hermes gateway restart" in output  # says what to do instead
 
 
 def test_starting_the_dashboard_leaves_the_running_gateway_alone(old_gateway):
     log = old_gateway.home / "logs" / "gui.log"
-    out = old_gateway.root / "dashboard.out"
-    with open(out, "wb") as sink:
-        dash = subprocess.Popen(
-            [sys.executable, "-m", "hermes_cli.main", "dashboard", "--no-open", "--skip-build",
-             "--host", "127.0.0.1", "--port", "0"],
-            env=old_gateway.env, cwd=old_gateway.root, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink)
-    try:
-        deadline = time.monotonic() + 120
-        # The relay's first verdict on the gateway: from here on it only discovers.
-        while "session relay: gateway unavailable" not in (log.read_text(errors="replace") if log.exists() else ""):
-            assert old_gateway.proc.poll() is None, "starting the dashboard stopped the running gateway"
-            assert dash.poll() is None and time.monotonic() < deadline, out.read_text(errors="replace")[-3000:]
-            time.sleep(0.2)
-        _assert_untouched(old_gateway)
-    finally:
-        dash.terminate()
-        try:
-            dash.wait(20)
-        except subprocess.TimeoutExpired:
-            dash.kill()
-            dash.wait()
+
+    def relay_gave_its_verdict():  # from here on the relay only discovers
+        return log.exists() and "session relay: gateway unavailable" in log.read_text(errors="replace")
+
+    code, output = _run_client(old_gateway, ["-m", "hermes_cli.main", "dashboard", "--no-open", "--skip-build",
+                                             "--host", "127.0.0.1", "--port", "0"], until=relay_gave_its_verdict)
+    _assert_untouched(old_gateway)
+    assert code is None and relay_gave_its_verdict(), output[-3000:]
 
 
 def test_a_full_client_attaches_to_a_sessions_only_gateway_and_does_not_stop_it(tmp_path, monkeypatch):
