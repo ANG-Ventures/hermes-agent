@@ -1,5 +1,6 @@
 """A Duet amount known only after its turn ended goes on that turn's row, once (t_249ff479)."""
 import json
+import logging
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,8 +37,9 @@ def ledger(tmp_path, monkeypatch):
 
         def do_POST(self):
             turn = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["turn"]
-            out = json.dumps({"pending": False, "rows": owed.get(turn, [])}).encode()
-            self.send_response(200 if self.path == "/v1/duet/late-spend" else 404)
+            told = owed.get(turn, [])
+            out = json.dumps(told if isinstance(told, dict) else {"pending": False, "rows": told}).encode()
+            self.send_response(owed.get("status", {}).get(turn, 200) if self.path == "/v1/duet/late-spend" else 404)
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             self.wfile.write(out)
@@ -114,3 +116,85 @@ def test_what_is_still_unknown_keeps_the_turn_partial(ledger):
     owed["t1"] = [_late(1, 2.0), {"seat": SEAT, "channel": "bad", "message": "x", "spentUsd": 9}]
     sweep()
     assert row("t1") == ("partial", pytest.approx(2.0))
+
+
+@pytest.fixture
+def no_watcher(ledger, monkeypatch):
+    """The ledger with sweeps made by the test alone."""
+    from plugins.blackbox import duet_late
+    monkeypatch.setattr(duet_late, "watch", lambda record: None)
+    return ledger
+
+
+def test_nothing_is_booked_while_the_shim_says_more_may_come(no_watcher):   # Prism af5e74ec1f04
+    end, row, sweep, owed = no_watcher
+    end("t1", _step(1), _step(2, room="chan_other"))
+    owed["t1"] = {"pending": True, "rows": [_late(1, 2.0)]}
+    assert sweep() is True and row("t1") == ("unknown", None)
+    owed["t1"] = {"pending": False, "rows": [_late(1, 2.0), _late(2, 0.5, "chan_other")]}
+    sweep()
+    sweep()
+    assert row("t1") == ("estimated", pytest.approx(2.5))
+
+
+def test_one_turn_that_fails_does_not_stop_the_others(no_watcher, caplog):   # Prism 7fe1eec2f4ee
+    from plugins.blackbox import store
+    end, row, sweep, owed = no_watcher
+    for i, t in enumerate(("bad-row", "bad-answer", "refused", "good"), 1):
+        end(t, _step(i))
+        owed[t] = [_late(i, 1.5)]
+    with store._connect() as conn:
+        conn.execute("UPDATE turns SET cost_receipts_json = '{torn' WHERE turn_id = 'bad-row'")
+    owed["bad-answer"] = [dict(_late(2, 1.5), seat=["x"], message=None), {"spentUsd": {}}]
+    owed["status"] = {"refused": 400}
+    with caplog.at_level(logging.WARNING, logger="plugins.blackbox.duet_late"):
+        assert sweep() is True
+    assert row("good") == ("estimated", pytest.approx(1.5)) and row("refused") == ("unknown", None)
+    assert "bad-row" in caplog.text
+
+
+@pytest.mark.parametrize("gone", ["verb", "shim"])
+def test_a_missing_verb_or_shim_ends_the_sweep(no_watcher, gone):
+    from plugins.blackbox import duet_late
+    end, row, sweep, owed = no_watcher
+    end("t1", _step(1))
+    end("t2", _step(2))
+    asked = []
+    real = duet_late._ask
+    url = dr.shim_url().replace("/v1", "/old") if gone == "verb" else "http://127.0.0.1:1/v1"
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(duet_late, "_ask", lambda u, t: asked.append(t) or real(u, t))
+        with pytest.raises(OSError):
+            duet_late.sweep(url)
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("exc, level", [(ConnectionRefusedError("down"), logging.DEBUG),
+                                        (ValueError("torn"), logging.WARNING)])
+def test_only_a_shim_that_is_away_is_a_quiet_failure(ledger, monkeypatch, caplog, exc, level):   # Prism 6f71c953e376
+    from plugins.blackbox import duet_late
+
+    def sweep(url):
+        raise exc
+    monkeypatch.setattr(duet_late, "sweep", sweep)
+    with caplog.at_level(logging.DEBUG, logger="plugins.blackbox.duet_late"):
+        ledger[0]("t1", _step(1))
+        _until(lambda: bool(caplog.records), True)
+    rec = next(r for r in caplog.records if r.name == "plugins.blackbox.duet_late")
+    assert rec.levelno == level and bool(rec.exc_info) == (level == logging.WARNING)
+
+
+def test_a_settled_turn_that_left_a_later_call_open_gets_that_amount_too(no_watcher):   # Prism 66089f919391
+    from plugins.blackbox import duet_late, store
+    end, row, sweep, owed = no_watcher
+    for t in ("t1", "old"):
+        end(t, _step(1), _step(2, "1.0"))
+        assert row(t) == ("estimated", pytest.approx(1.0))
+        owed[t] = [_late(3, 0.5)]
+    with store._connect() as conn:
+        conn.execute("UPDATE turns SET ts_end = ts_end - ? WHERE turn_id = 'old'", (duet_late.WATCH_S + 60,))
+        conn.execute("INSERT INTO turn_api_calls (turn_id, seq, provider) VALUES ('t1', 99, 'openrouter')")
+    sweep()
+    assert sweep() is False   # settled and nothing pending: the watcher may stop
+    assert row("t1") == ("estimated", pytest.approx(1.5))   # another provider's calls were priced already
+    assert row("old") == ("estimated", pytest.approx(1.0))
