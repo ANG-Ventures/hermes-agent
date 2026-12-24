@@ -227,6 +227,70 @@ class TestIgnoredMatchNote:
             hit, miss = self._warnings([home / "auth.json"], "NOTE_TOKEN = 1\n", pattern, f"t-ig-lnk-{pattern}-{path}", path)
             assert hit == miss and "match" not in hit
 
+    @pytest.fixture(params=["native", "shell"])
+    def transport(self, request, monkeypatch):
+        """Run rg directly (local POSIX), or through the backend's shell as remote backends do."""
+        if request.param == "shell":
+            monkeypatch.setattr("tools.file_operations.ShellFileOperations._native_read_enabled", lambda self: False)
+        return request.param
+
+    @pytest.mark.parametrize("sep", ["\u2028", "\n", "\r"], ids=["u2028", "newline", "cr"])
+    @pytest.mark.parametrize("pattern", ["NOTE_TOKEN", "note_token", "NOTE_TOKEN = [1]("])  # hidden, -i, -F probes
+    @pytest.mark.parametrize("roots", [("seen",), ("dark",), ("seen", "dark")])  # partial, zero-match, merged
+    def test_a_refused_file_with_a_line_break_in_its_name_is_not_named(
+            self, catch_all, monkeypatch, transport, sep, pattern, roots):
+        """Split at the break, the tail of the name was checked as a path of its own, and passed."""
+        text = "NOTE_TOKEN = 1 NOTE_TOKEN = [1](\n"
+        for i, root in enumerate(("seen", "dark")):
+            monkeypatch.setenv("HERMES_HOME", str(catch_all / root / ".hermes"))
+            path = ",".join(str(catch_all / x) for x in roots)
+            refused = [catch_all / root / ".hermes" / "vault" / f"draft{sep}report.txt",
+                       catch_all / root / ".hermes" / "vault" / f"x{sep}{catch_all.name}" / "tail.txt"]
+            for at in (path, f"{catch_all / root / '.hermes'}"):  # below a hidden folder, and searched as visible
+                hit, miss = self._warnings(refused, text, pattern, f"t-ig-sep-{transport}-{i}-{hash((sep, pattern, at))}", at)
+                assert hit == miss and "report.txt" not in hit and "tail.txt" not in hit
+
+    @pytest.mark.parametrize("sep", ["\u2028", "\n", "\r"], ids=["u2028", "newline", "cr"])
+    @pytest.mark.parametrize("root", ["seen", "dark"])
+    def test_an_allowed_file_with_a_line_break_in_its_name_is_named_whole(self, catch_all, transport, sep, root):
+        name = catch_all / root / f"draft{sep}5{sep}report.txt"
+        name.write_text("NOTE_TOKEN = 1\n")
+        w = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all / root),
+                                   task_id=f"t-ig-whole-{transport}-{root}-{ord(sep)}"))["warning"]
+        assert str(name) in w and w.count("draft") == 1
+
+    def test_the_file_bound_holds_when_names_are_nul_separated(self, catch_all, transport):
+        from tools.file_tools import _get_file_ops
+
+        for i in range(9):
+            (catch_all / "dark" / f"a\n{i}.txt").write_text("NOTE_TOKEN = 1\n")
+        ops = _get_file_ops(task_id=f"t-ig-bound-{transport}")
+        for mode in ("--files-with-matches", "--count-matches --with-filename"):
+            words = ["rg", *mode.split(), "--no-ignore", "NOTE_TOKEN", str(catch_all / "dark")]
+            for limit, kept in ((4, 4), (10, 10), (50, 10)):
+                paths, _code = ops._rg_hint_paths(words, limit, timeout=30)
+                assert len(paths) == kept and {str(p) for p in (catch_all / "dark").iterdir()} >= set(paths)
+
+    def test_what_the_backends_shell_prints_first_does_not_join_a_refused_path(self, catch_all, monkeypatch):
+        from tools.environments.local import LocalEnvironment
+        from tools.file_operations import ShellFileOperations
+
+        monkeypatch.setenv("HERMES_HOME", str(catch_all / ".hermes"))
+        (catch_all / ".hermes" / "vault").mkdir(parents=True)
+        (catch_all / ".hermes" / "vault" / "x.txt").write_text("NOTE_TOKEN = 1\n")
+        inner = LocalEnvironment(str(catch_all))
+
+        class Noisy:
+            cwd, is_local = str(catch_all), False
+
+            def execute(self, command, **kwargs):
+                return inner.execute(f"echo motd; {command}", **kwargs)
+
+        ops = ShellFileOperations(Noisy())
+        ops._rg_resolution_cache["rg"] = "rg"
+        for path in (catch_all / ".hermes", catch_all):
+            assert not ops._zero_match_probe("note_token", str(path / "vault" if path.name == ".hermes" else path / ".hermes"), None)
+
     @pytest.mark.parametrize("output_mode", ["content", "files_only", "count"])
     def test_visible_files_with_odd_names_or_bytes_are_not_called_hidden(self, tmp_path, monkeypatch, output_mode):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
@@ -257,6 +321,23 @@ class TestIgnoredMatchNote:
         r = json.loads(search_tool("NOTE_TOKEN", path=str(tmp_path / root), task_id=f"t-ig-home-{root}"))
         assert r["total_count"] == 1 and "warning" not in r
 
+    @pytest.mark.parametrize("mode", ["profile", "isolated", "auto", "real"])
+    @pytest.mark.parametrize("root, noted", [("vh/home", False), ("vh", False), ("link", False), ("vh/home/repo", True)])
+    def test_no_note_at_the_profile_home_in_any_home_mode(self, tmp_path, monkeypatch, mode, root, noted):
+        from tools.environments.local import _make_run_env
+
+        home = tmp_path / "vh" / "home"
+        (home / "repo").mkdir(parents=True)
+        for name in ("a.py", ".netrc", "repo/a.py", "repo/.hidden"):
+            (home / name).write_text("NOTE_TOKEN = 1\n")
+        (tmp_path / "link").symlink_to(home)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "vh"))
+        monkeypatch.setenv("TERMINAL_HOME_MODE", mode)
+        assert (_make_run_env({}).get("HOME") == str(home)) is (mode in ("profile", "isolated"))
+        r = json.loads(search_tool("NOTE_TOKEN", path=str(tmp_path / root), task_id=f"t-ig-ph-{mode}-{root}"))
+        assert r["total_count"] >= 1
+        assert ("Incomplete" in r.get("warning", "")) is noted and ".netrc" not in r.get("warning", "")
+
     @pytest.mark.parametrize("root, noted", [("home/u", False), ("home", False), ("home/u/repo", True)])
     def test_no_note_at_a_remote_users_home(self, tmp_path, root, noted):
         from tools.environments.local import LocalEnvironment
@@ -283,8 +364,8 @@ class TestIgnoredMatchNote:
 
         monkeypatch.setattr("tools.file_operations_search._IGNORED_NOTE_MAX_FILES", 1)
         ops = _get_file_ops(task_id="t-ig-cut")
-        runs, real = [], ops._run_rg_bounded
-        monkeypatch.setattr(ops, "_run_rg_bounded", lambda words, *a, **k: runs.append(words) or real(words, *a, **k))
+        runs, real = [], ops._rg_hint_paths
+        monkeypatch.setattr(ops, "_rg_hint_paths", lambda words, *a, **k: runs.append(words) or real(words, *a, **k))
         r = ops.search("NOTE_TOKEN", path=str(catch_all), target="content", limit=1)
         assert r.total_count >= 1 and not r.warning
         assert len([w for w in runs if "--files-with-matches" in w]) == 1

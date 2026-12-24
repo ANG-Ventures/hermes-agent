@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, List, Optional
 
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, get_read_block_error
+from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from tools import interrupt as tool_interrupt
 from tools.file_operations_common import ExecuteResult, SearchMatch, SearchResult
@@ -320,6 +320,14 @@ _IGNORED_NOTE_TIMEOUT_S = 2
 _IGNORED_NOTE_MAX_FILES = 5000
 
 
+def _nul_records(stream):
+    """NUL-terminated records of a binary pipe; an unterminated tail is dropped."""
+    tail = b""
+    while chunk := stream.read1(65536):
+        *records, tail = (tail + chunk).split(b"\0")
+        yield from (record + b"\0" for record in records)
+
+
 def _posix_roots(roots: List[str]) -> bool:
     """Darwin-only: every root is POSIX-shaped (no drive letter / backslash)."""
     return sys.platform == "darwin" and all(
@@ -396,7 +404,7 @@ class SearchMixin:
     # --- native rg transport (local POSIX) --------------------------------------
 
     def _run_rg_native(self, argv: List[str], fetch_limit: int, timeout: int,
-                       merge_stderr: bool = False) -> ExecuteResult:
+                       merge_stderr: bool = False, nul: bool = False) -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
         ``fetch_limit`` lines — the ``| head -n`` of the shell pipeline without the
         two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
@@ -425,7 +433,7 @@ class SearchMixin:
         bounded = threading.Event()
 
         def _drain() -> None:
-            for raw in proc.stdout:
+            for raw in _nul_records(proc.stdout) if nul else proc.stdout:
                 lines.append(raw)
                 if len(lines) >= fetch_limit:
                     bounded.set()
@@ -486,6 +494,27 @@ class SearchMixin:
         return self._exec(f"{shell_prefix}{{ {' '.join(words)} 2>&1 1>&3 3>&- | "
                           f"sed 's/^/rg: /; s/^rg: rg: /rg: /' >&2; }} 3>&1 | head -n {fetch_limit}",
                           timeout=timeout)
+
+    def _rg_hint_paths(self, words: List[str], limit: int, timeout: int) -> tuple[List[str], int]:
+        """``(paths, exit code)`` of an rg run that lists files, keeping the first ``limit`` files.
+        rg ends each name with a NUL and only a NUL splits them here: a name can hold a newline, a
+        carriage return or U+2028, and a piece of a refused path would pass the read check."""
+        rg, *args = words
+        words = [rg, "--null", *args]
+        if self._native_read_enabled():
+            result = self._run_rg_native(words, limit, timeout, nul=True)
+            names = (result.stdout or "").split("\0")
+        else:
+            # Portable ``head -z``: swap NUL and newline around it. The first NUL fences off what the
+            # backend's shell prints before rg starts, and a transport that drops NULs yields no path.
+            swap = "LC_ALL=C tr '\\000\\012' '\\012\\000'"
+            result = self._exec(f"printf '\\000'; {' '.join(words)} 2>/dev/null | {swap} | head -n {limit} | {swap}",
+                                timeout=timeout)
+            names = (result.stdout or "").split("\0")[1:]
+        names = names[:-1]  # what follows the last NUL is no name
+        if "--count-matches" in args:  # ``name NUL count newline``: each later piece starts with a count
+            names = names[:1] + [name.partition("\n")[2] for name in names[1:]]
+        return names, result.exit_code
 
     def _quote_executable(self, executable: str) -> str:
         """Quote an executable without leaking controller path semantics."""
@@ -706,12 +735,8 @@ class SearchMixin:
             # --with-filename: for a single file rg prints a bare count, with no path to check.
             probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe, _HINT_REFUSED_GLOBS, "--",
                            self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
-            probe = self._run_rg_bounded(probe_words, 50, timeout=30)
-            allowed = []
-            for line in (probe.stdout or "").strip().splitlines():
-                p, _sep, n = line.rpartition(":")
-                if n.isdigit() and not self._read_refused(p):
-                    allowed.append(p)
+            paths, _code = self._rg_hint_paths(probe_words, 50, timeout=30)
+            allowed = [p for p in paths if not self._read_refused(p)]
             if allowed:
                 return template.format(paths=self._hint_paths(sorted(allowed)))
         return None
@@ -728,11 +753,13 @@ class SearchMixin:
         return bool(get_read_block_error(os.path.join(getattr(self.env, "cwd", None) or self.cwd, path)))
 
     def _holds_user_home(self, path: str) -> bool:
-        """Whether ``path`` is, or holds, the home of the backend's user."""
-        from tools.environments.local import LocalEnvironment
+        """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal
+        command gets now, and every other one a home mode can give it (real or profile home)."""
+        from tools.environments.local import LocalEnvironment, _make_run_env
 
         if isinstance(self.env, LocalEnvironment):
-            return self._is_broad_local_search_root(path)
+            homes = {_make_run_env(self.env.env).get("HOME"), *_guard_homes()} - {None, ""}
+            return any(self._is_broad_local_search_root(path, home) for home in (None, *homes))
         home = getattr(self, "_remote_home", None)
         if home is None:
             home = self._remote_home = posixpath.normpath(self._expand_path("~"))
@@ -763,9 +790,9 @@ class SearchMixin:
             words = [self._quote_executable(rg_executable), "--files-with-matches", *flags, *extra,
                      *self._rg_exclusion_globs(path), "--",
                      self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
-            probe = self._run_rg_bounded(words, _IGNORED_NOTE_MAX_FILES, timeout=_IGNORED_NOTE_TIMEOUT_S)
+            paths, code = self._rg_hint_paths(words, _IGNORED_NOTE_MAX_FILES, timeout=_IGNORED_NOTE_TIMEOUT_S)
             # Out of time or interrupted: the list proves nothing.
-            return None if probe.exit_code in (124, 130) else set(filter(None, (probe.stdout or "").splitlines()))
+            return None if code in (124, 130) else set(paths)
 
         def visible_files() -> Optional[set[str]]:
             files = matching_files()
@@ -793,9 +820,10 @@ class SearchMixin:
         return ("Incomplete: more files match but are hidden or gitignored, so they are "
                 f"excluded by default: {self._hint_paths(allowed)}. Search such a file by its own path to see its matches.")
 
-    def _is_broad_local_search_root(self, path: str) -> bool:
+    def _is_broad_local_search_root(self, path: str, home: Optional[str] = None) -> bool:
         """Whether a no-rg LOCAL root (filesystem root, $HOME or an ancestor of it) is
-        unsafe for recursive find. Controller paths never classify remotes."""
+        unsafe for recursive find. ``home``: check that home instead of $HOME.
+        Controller paths never classify remotes."""
         from tools.environments.local import LocalEnvironment, _IS_WINDOWS, _msys_to_windows_path
 
         if not isinstance(self.env, LocalEnvironment):
@@ -814,7 +842,7 @@ class SearchMixin:
 
         from tools import file_operations as _fo  # lazy: _HOME is monkeypatched there
         root = normalized(path)
-        home = normalized(_fo._HOME)
+        home = normalized(home or _fo._HOME)
         drive = os.path.splitdrive(root)[0]
         anchor = drive + os.sep if drive else os.path.abspath(os.sep)
         if root == os.path.normcase(anchor):
