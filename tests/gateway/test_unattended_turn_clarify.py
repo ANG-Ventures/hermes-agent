@@ -155,8 +155,8 @@ async def test_who_can_answer_is_read_at_the_call_not_at_turn_start(run_clarify,
         _assert_nobody_asked(result, waits)
     elif wait:
         assert len(waits) == 1 and result["responses"][0]["user_response"] == "Yes"
-    else:
-        assert waits == [] and result["outcome"] == "posted"
+    else:  # the client could answer a prompt, but the API has no chat to post a later question to
+        assert waits == [] and "no chat to post the question to" in result["error"]
 
 
 @pytest.mark.asyncio

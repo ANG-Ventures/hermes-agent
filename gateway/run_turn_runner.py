@@ -930,10 +930,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     def _ask_callback(self, questions: list[dict]) -> bool:
         """``clarify(wait=false)``: post the questions right under this turn's final message. Returns
-        at once; False when there is no chat to post to."""
+        at once; False when there is no chat to post to (an API client only gets the response it asked for)."""
         ctx = self._ctx
         adapter = self._status_adapter_now()
-        if not adapter or not ctx.session_key:
+        if not adapter or not ctx.session_key or ctx.source.platform == Platform.API_SERVER:
             return False
 
         async def _post() -> None:
