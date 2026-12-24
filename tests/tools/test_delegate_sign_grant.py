@@ -408,6 +408,20 @@ def test_background_is_listed_in_the_model_facing_schema():
     assert "sign_grant" in desc and "holds your turn, and the chat, until every child ends" in desc
 
 
+def test_grant_text_says_a_granted_refutation_does_not_answer_a_serious_finding(board):
+    """t_8fc93648: the tool description and the child's signing brief both say it."""
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
+
+    sentence = ("A grant-signed not-a-bug or by-design verdict line never answers a P0, nor a P1 under prism_gate "
+                "serious-holds: only the operator's own line does.")
+    task_props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]
+    assert sentence in task_props["sign_grant"]["description"]
+    parent, child = _agents()
+    task = _task(board)
+    dsg.mint_for_child(task, child, parent)
+    assert sentence in task["goal"]
+
+
 def test_provider_spelling_of_the_same_model_is_not_drift(board):
     """Prism 9b929567c500: minted on the provider spelling, called on the wire spelling: no drift."""
     parent = SimpleNamespace(model="anthropic/claude-opus-4.6", session_id="parent-sid", _delegate_depth=0,
