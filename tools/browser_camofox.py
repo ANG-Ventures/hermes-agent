@@ -95,10 +95,11 @@ def is_camofox_mode() -> bool:
 
     Selection is ``browser.cloud_provider: camofox``; ``CAMOFOX_URL`` is only the address
     and never overrides a different stored selection (legacy: with no selection ever
-    written, a set ``CAMOFOX_URL`` still activates Camofox). A CDP override (``BROWSER_CDP_URL``
-    env or ``browser.cdp_url``, same precedence as ``browser_tool_cdp._get_cdp_override()``) wins.
+    written, a set ``CAMOFOX_URL`` still activates Camofox). A CDP override (a live
+    ``/browser connect``, the ``BROWSER_CDP_URL`` env or ``browser.cdp_url``, same precedence as ``browser_tool_cdp._get_cdp_override()``) wins.
     """
-    if os.getenv("BROWSER_CDP_URL", "").strip() or _config_cdp_url():
+    from browser.session_cdp import live_cdp_override  # /browser connect no longer writes the env
+    if live_cdp_override() or os.getenv("BROWSER_CDP_URL", "").strip() or _config_cdp_url():
         return False
     from tools import browser_lease
     if browser_lease.selected() is not None:   # a selected identity lease is a CDP override too (t_ce9bd5a3)
@@ -499,7 +500,8 @@ def camofox_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
             return blocked
         clean_ref = ref.lstrip("@")
         _post(_tab_path(session, "type"), {"userId": session["user_id"], "ref": clean_ref, "text": text})
-        from agent.display import redact_browser_typed_text_for_display, redact_tool_args_for_display
+        from agent.display import redact_tool_args_for_display
+        from tools.browser_tool import redact_browser_typed_text_for_display
         # Match browser_tool.browser_type: the raw text is typed into the page, but the
         # returned display value is run through the secret-pattern redactor so API keys /
         # tokens don't leak into tool progress or chat history.
@@ -507,7 +509,7 @@ def camofox_type(ref: str, text: str, task_id: Optional[str] = None) -> str:
         response = {"success": True, "typed": display_text, "element": clean_ref}
         return json.dumps(redact_browser_typed_text_for_display(response, text))
     except Exception as e:
-        from agent.display import redact_browser_typed_text_for_display
+        from tools.browser_tool import redact_browser_typed_text_for_display
         return tool_error(redact_browser_typed_text_for_display(str(e), text), success=False)
 
 

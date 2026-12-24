@@ -21,7 +21,7 @@ import pytest
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _build, _make_parent, _patches, _run
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _classify_child_outcome
+from agent.subagents.spawn import _classify_child_outcome
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
 

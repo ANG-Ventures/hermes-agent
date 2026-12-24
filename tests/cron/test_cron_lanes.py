@@ -288,7 +288,10 @@ def _golden_scenario(home, clock, control):
             return value
         if isinstance(value, dict):
             return {k: norm(v) for k, v in sorted(value.items())
-                    if k not in ("created_at", "by", "pid") and "execution" not in k}
+                    # canonical_completions: upstream v0.23.0's receipt ids (random), absent from the golden.
+                    # last_run_silent: upstream's per-run marker (7c2020a87cc), newer than the golden.
+                    if k not in ("created_at", "by", "pid", "canonical_completions", "last_run_silent")
+                    and "execution" not in k}
         if isinstance(value, list):
             return [norm(v) for v in value]
         return value
@@ -518,28 +521,27 @@ def test_missed_oneshot_notice_is_delivered_off_the_tick_and_its_lock(home, vclo
 def test_script_lane_skips_bot_chat_drain_and_dead_owner_reap(home, vclock, monkeypatch):
     """Prism P1 8b668b9ca91b: the bot-chat drain and the dead-owner reap were serialized by the
     single .tick.lock; they run only on ticks that took it (agent, all)."""
-    import cron.bot_chat_delivery as bcd
     import cron.scheduler as sched
 
     calls: list = []
-    monkeypatch.setattr(bcd, "drain", lambda *a, **k: calls.append("drain"))
-    monkeypatch.setattr(bcd, "drain_in_background", lambda *a, **k: calls.append("drain_bg"))
+    monkeypatch.setattr("cron.scheduler_authority.reconcile_pending", lambda *a, **k: calls.append("drain"))
+    monkeypatch.setattr("cron.bot_chat_legacy.drain_legacy_pending", lambda *a, **k: calls.append("legacy"))
     monkeypatch.setattr(sched, "_maybe_reap_dead_owners", lambda: calls.append("reap"))
     for lane, sync in (("script", True), ("script", False)):
         sched.tick(verbose=False, sync=sync, lane=lane)
     assert calls == []
     sched.tick(verbose=False, sync=True, lane="agent")
-    assert calls == ["drain", "reap"]
+    assert calls == ["drain", "legacy", "reap"]
     calls.clear()
     sched.tick(verbose=False, sync=False)
-    assert calls == ["drain_bg", "reap"]
+    assert calls == ["drain", "legacy", "reap"]
     calls.clear()
     held = _hold_lock(sched._get_lock_paths("script")[1])
     try:  # "all" narrowed to agent by a busy script lock still owns .tick.lock
         sched.tick(verbose=False, sync=True)
     finally:
         held.close()
-    assert calls == ["drain", "reap"]
+    assert calls == ["drain", "legacy", "reap"]
 
 
 def test_module_imports_without_fcntl():

@@ -8,7 +8,7 @@ hook that call will fire (it forks one child per hook, all at once). Each callba
 OWN hook's result only, as it streams back, so a hook's verdict arrives no later than it did when the
 hook was spawned on its own turn.
 
-The verdict path does not change: each result has the shape ``_spawn_once`` returns and goes through
+The verdict path does not change: each result has the shape ``spawn.spawn_hook`` returns and goes through
 the same self-heal wrapper and ``_evaluate_result``. Whatever the dispatcher cannot answer for (script
 absent, dispatcher crash, bad output) is spawned the old way, so the interpreter's own error text and
 the missing-hook self-heal stay as they were.
@@ -52,7 +52,8 @@ _lock = threading.Lock()
 
 def batch_argv(spec: Any) -> Optional[Tuple[str, str, List[str]]]:
     """``(interpreter, script, args)`` when the hook can run in the dispatcher, else ``None``."""
-    if IS_WINDOWS or not getattr(spec, "batch", False):
+    # An async_rewake hook runs in the background on its own (shell_hooks/rewake.py); in the call's batch it would run twice.
+    if IS_WINDOWS or not getattr(spec, "batch", False) or getattr(spec, "async_rewake", False):
         return None
     try:
         argv = split_command_line(os.path.expanduser(spec.command))
@@ -220,6 +221,7 @@ def _take_dispatcher(python: str, env: Dict[str, str]) -> _Dispatcher:
         proc = shell_hook_spawner.spawn(
             [python, DISPATCHER, "--serve", "--agent-pid=%d" % os.getpid()], env, errlog,
         ) or subprocess.Popen([python, DISPATCHER, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              # detached-spawn: ok — covered: --serve exits at stdin EOF, so its owner's death ends it
                               stderr=errlog, process_group=0, env=env)
     except BaseException:
         errlog.close()
@@ -254,7 +256,7 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
     """Send ``items`` to a warm dispatcher and start a daemon thread that fills ``slots`` as results stream
     in. A slot left empty when the run ends tells its callback to spawn the hook the old way."""
     from agent.secret_scope import is_multiplex_active
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
     request = (json.dumps({"hooks": [{"script": os.path.expanduser(script), "args": args, "timeout": spec.timeout}
                                      for spec, script, args in items], "stdin": stdin_json}) + "\n").encode("utf-8")
     budget = max(spec.timeout for spec, _, _ in items) + _DISPATCH_SLACK_S
@@ -348,7 +350,7 @@ def _start_batch(specs: List[Any], stdin_json: str) -> Dict[int, _Slot]:
 
 
 def batched_result(spec: Any, stdin_json: str, tool_name: Optional[str]) -> Optional[Dict[str, Any]]:
-    """This hook's ``_spawn_once``-shaped result from the call's dispatcher run, or ``None`` when the
+    """This hook's ``spawn_hook``-shaped result from the call's dispatcher run, or ``None`` when the
     caller must spawn it the old way (not eligible, not inside ``invoke_hook``, no result)."""
     if batch_argv(spec) is None:
         return None

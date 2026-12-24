@@ -24,15 +24,20 @@ import urllib.error
 import time
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, TYPE_CHECKING
+from typing import Any, Literal, NamedTuple, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from typing import TypeGuard
 
+from agent.proxy_bypass import is_loopback_host
+from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.urllib_security import open_credentialed_url
-from hermes_cli.version_info import get_version_info
+from hermes_cli.version_info import hermes_user_agent
 from hermes_cli.models_catalog_static import (
+    CuratedFallbackModels,
+    _CatalogAliases,
+    _CuratedCatalog,
     CANONICAL_PROVIDERS,
     OPENROUTER_MODELS,
     PREFERRED_SILENT_DEFAULT_MODEL,
@@ -40,7 +45,6 @@ from hermes_cli.models_catalog_static import (
     _AGGREGATOR_PROVIDERS,
     _AZURE_FOUNDRY_RESPONSES_PREFIXES,
     _BORROWED_MODEL_PROVIDERS,
-    _COPILOT_MODEL_ALIASES,
     _LIVE_FIRST_PICKER_PROVIDERS,
     _MODELS_DEV_PREFERRED,
     _OPENAI_FAST_MODE_PREFIXES,
@@ -49,14 +53,15 @@ from hermes_cli.models_catalog_static import (
     _PROVIDER_MODELS,
     _PROVIDER_RETIRED_ALIASES,
     _SILENT_DEFAULT_PROVIDERS,
-    _xai_finalize_catalog)
+    _xai_finalize_catalog,
+    static_catalog_providers)
 from hermes_cli.models_reasoning_caps import (
     _OPENROUTER_CATALOG_URL,
     _seed_reasoning_caps)
 # Fork facade re-export: ``validate_requested_model`` moved to ``models_validate`` upstream; fork
 # callers and tests import / patch it on ``hermes_cli.models`` too. ``model_switch`` resolves
 # through ``_validate_requested_model_seam`` so a patch on EITHER module intercepts.
-from hermes_cli.models_validate import validate_requested_model  # noqa: F401
+from hermes_cli.models_validate import validate_requested_model
 _VALIDATE_REQUESTED_MODEL_ORIGINAL = validate_requested_model
 
 
@@ -80,7 +85,7 @@ from hermes_cli.models_local import (
     _ollama_probe_cache_key,
     _root_for_ollama_native_api,
     fetch_ollama_cloud_models)
-from hermes_cli.models_catalog_static import ProviderEntry
+from hermes_cli.models_catalog_static import ProviderEntry, sync_plugin_provider_catalog
 from hermes_cli.fast_mode_contracts import (
     FAST_MODE_CAPABILITY_CATALOG,
     ULTRAFAST_CAPABILITY_CONTRACT,
@@ -102,8 +107,56 @@ logger = logging.getLogger(__name__)
 # (``provider_seam.publish``) and whose ``refresh()`` triggers run before
 # provider recognition (registry-pins v0.2 hot registration).
 # ---------------------------------------------------------------------------
-_PROVIDER_MODELS = GuardedDict(__name__, "_PROVIDER_MODELS", _PROVIDER_MODELS)
-_PROVIDER_ALIASES = GuardedDict(__name__, "_PROVIDER_ALIASES", _PROVIDER_ALIASES)
+class _SeamCuratedCatalog(_CuratedCatalog, GuardedDict):
+    """``_PROVIDER_MODELS``: upstream's lazy xAI rows over seam storage. Reading an xAI row or the whole
+    table fills them; asking which providers exist does not. Walks read the committed generation."""
+
+    def _data(self):
+        self._ensure_xai()
+        return GuardedDict._data(self)
+
+    def __contains__(self, key):
+        return key in GuardedDict._data(self)
+
+    def __iter__(self):
+        return iter(GuardedDict._data(self))
+
+    def __len__(self):
+        return len(GuardedDict._data(self))
+
+    keys = GuardedDict.keys
+    values = GuardedDict.values
+    items = GuardedDict.items
+    copy = GuardedDict.copy
+
+
+class _SeamCatalogAliases(_CatalogAliases, GuardedDict):
+    """``_PROVIDER_ALIASES``: upstream's per-home plugin aliases over seam storage."""
+
+    def _data(self):
+        return dict(self.items())
+
+
+# Seeded from the raw rows (``dict.items``): a read through the lazy tables would parse models.dev and
+# run plugin discovery during this import.
+_PROVIDER_MODELS = _SeamCuratedCatalog(__name__, "_PROVIDER_MODELS", dict.items(_PROVIDER_MODELS))
+_PROVIDER_ALIASES = _SeamCatalogAliases(__name__, "_PROVIDER_ALIASES", dict.items(_PROVIDER_ALIASES))
+
+
+def curated_models_in(g=None):
+    """The curated table of seam generation *g* (default: a fresh snapshot) with its xAI rows filled;
+    a generation read directly holds only their static fallback."""
+    if isinstance(_PROVIDER_MODELS, _CuratedCatalog):
+        _PROVIDER_MODELS._ensure_xai()
+    return (g or provider_seam.snapshot())._PROVIDER_MODELS
+
+
+def catalog_aliases_in(g=None) -> dict[str, str]:
+    """The alias table of seam generation *g* (default: a fresh snapshot) plus the bound home's plugin
+    aliases, which a generation never stores."""
+    plugin = _PROVIDER_ALIASES._plugin_aliases() if isinstance(_PROVIDER_ALIASES, _CatalogAliases) else {}
+    return {**plugin, **(g or provider_seam.snapshot())._PROVIDER_ALIASES}
+
 
 # Plugin auto-extend of CANONICAL_PROVIDERS runs on the FIRST READ of
 # CANONICAL_PROVIDERS (or of the dicts derived from it), never during this
@@ -119,19 +172,20 @@ _PROVIDER_ALIASES = GuardedDict(__name__, "_PROVIDER_ALIASES", _PROVIDER_ALIASES
 # always fully initialised before any plugin can import it.
 _canonical_extend_lock = threading.RLock()
 _canonical_extended = False
+_canonical_extended_at: object = None  # ``_registry_token()`` of the last completed pass
 _canonical_extend_active = False
 
 
 def _extend_canonical_from_plugins() -> None:
     """Idempotent, lazy auto-extend of :data:`CANONICAL_PROVIDERS`.
 
-    Safe to call from anywhere at any time after import; the first call does
-    the work and every later call is a no-op.  Never call this at this
+    Safe to call from anywhere at any time after import; a call does the work
+    when a profile was registered since the last pass and is a no-op otherwise.  Never call this at this
     module's import time — see the comment above.
     """
-    global _canonical_extended, _canonical_extend_active
+    global _canonical_extended, _canonical_extended_at, _canonical_extend_active
     with _canonical_extend_lock:
-        if _canonical_extended:
+        if _canonical_extended and _canonical_extended_at == _registry_token():
             return
         if _canonical_extend_active:
             # Re-entrant read: a plugin being imported by our own
@@ -151,14 +205,17 @@ def _extend_canonical_from_plugins() -> None:
         except Exception:
             pass
         _canonical_extend_active = True
+        _extending_at = _registry_token()
         added: list[ProviderEntry] = []
         plugin_labels: dict[str, str] = {}
+        plugin_aliases: set[str] = set()  # ``catalog_aliases`` profiles: ``<alias>:<model>`` parses too
         try:
             from providers import list_providers as _list_providers_for_canonical
             # Discovery FIRST, then read what is listed: plugins imported by this
             # call (and the post-discovery catalog sync) list their own rows, and
             # a ``known`` captured before them re-appended every plugin-only slug.
             _profiles = _list_providers_for_canonical()
+            _extending_at = _registry_token()
             known = {p.slug for p in provider_seam.current().CANONICAL_PROVIDERS}
             for _pp in _profiles:
                 # Admission is by slug, not auth_type (upstream #102421, parity 2026-10-01): an
@@ -169,12 +226,16 @@ def _extend_canonical_from_plugins() -> None:
                 # listed its own row during discovery: it never depends on whether
                 # this pass is the one that appends the row (t_169d0cee, Prism c26fac2582c4).
                 plugin_labels.setdefault(_pp.name, _label)
+                if getattr(_pp, "catalog_aliases", False):
+                    plugin_aliases.update(_pp.aliases)
                 if _pp.name in known:
                     continue
                 _desc = _pp.description or f"{_label} (direct API)"
                 entry = ProviderEntry(_pp.name, _label, _desc)
                 known.add(_pp.name)
                 added.append(entry)
+            # Static tables too: they own display groups, the aggregator set and ``picker_after`` order.
+            sync_plugin_provider_catalog()
         except Exception:
             pass
         finally:
@@ -191,7 +252,7 @@ def _extend_canonical_from_plugins() -> None:
             if new_labels:
                 delta["_PROVIDER_LABELS"] = new_labels
         if "_KNOWN_PROVIDER_NAMES" in globals():
-            new_names = set(plugin_labels) - set(cur._KNOWN_PROVIDER_NAMES)
+            new_names = (set(plugin_labels) | plugin_aliases) - set(cur._KNOWN_PROVIDER_NAMES)
             if new_names:
                 delta["_KNOWN_PROVIDER_NAMES"] = new_names
         if delta:
@@ -203,11 +264,35 @@ def _extend_canonical_from_plugins() -> None:
                 # instead of losing these providers for the process lifetime.
                 logger.warning("canonical provider auto-extend skipped: label collision", exc_info=True)
                 return
-        _canonical_extended = True
+        _order_canonical_like_static()
+        _canonical_extended, _canonical_extended_at = True, _extending_at
+
+
+def _order_canonical_like_static() -> None:
+    """Put admitted plugin rows where the static table has them (``ProviderProfile.picker_after``).
+    A publish only appends. Rows the static table does not know keep their place at the end."""
+    from hermes_cli.models_catalog_static import CANONICAL_PROVIDERS as static_rows
+    place = {row.slug: i for i, row in enumerate(static_rows)}
+
+    def ordered(rows):
+        return tuple(sorted(rows, key=lambda row: place.get(row.slug, len(place))))
+
+    rows = provider_seam.current().CANONICAL_PROVIDERS
+    if ordered(rows) != rows:
+        with provider_seam._lock:  # base storage mirrors the generation, order included
+            gen = provider_seam._write_one("CANONICAL_PROVIDERS", lambda cur: (ordered(cur), ()))
+            list.__setitem__(provider_seam.FACADES["CANONICAL_PROVIDERS"], slice(None), gen.CANONICAL_PROVIDERS)
+
+
+def _registry_token() -> object:
+    """Changes with every profile registration: a profile registered after the first pass (a plugin enabled
+    while the process runs) must reach the picker without a restart (#102123)."""
+    module = sys.modules.get("providers")
+    return getattr(module, "_REGISTRY_GENERATION", 0)
 
 
 def _ensure_canonical_extended() -> None:
-    if not _canonical_extended:
+    if not _canonical_extended or _canonical_extended_at != _registry_token():
         _extend_canonical_from_plugins()
 
 
@@ -263,15 +348,6 @@ class _LazyKnownProviderNames(GuardedSet):
 CANONICAL_PROVIDERS = _LazyCanonicalProviders(__name__, "CANONICAL_PROVIDERS", list(CANONICAL_PROVIDERS))
 _PROVIDER_LABELS = _LazyProviderLabels(__name__, "_PROVIDER_LABELS", dict(_PROVIDER_LABELS))
 
-# Identify ourselves so endpoints fronted by Cloudflare's Browser Integrity
-# Check (error 1010) don't reject the default ``Python-urllib/*`` signature.
-_HERMES_USER_AGENT = f"hermes-cli/{get_version_info().base_version}"
-
-COPILOT_BASE_URL = "https://api.githubcopilot.com"
-COPILOT_MODELS_URL = f"{COPILOT_BASE_URL}/models"
-COPILOT_EDITOR_VERSION = "vscode/1.104.1"
-COPILOT_REASONING_EFFORTS_GPT5 = ["minimal", "low", "medium", "high"]
-COPILOT_REASONING_EFFORTS_O_SERIES = ["low", "medium", "high"]
 
 def _urlopen_model_catalog_request(req: urllib.request.Request, *, timeout: float, ssl_context=None):
     """Open catalog requests without forwarding headers across origins."""
@@ -340,13 +416,9 @@ def _custom_provider_ssl_context(base_url: str):
     return verify
 
 
-# Process-lifetime picker lists refreshed from the live catalogs (see fetch_*_models).
-_openrouter_catalog_cache: list[tuple[str, str]] | None = None
-
-# The in-memory ``_openrouter_catalog_cache`` is per-process, so without a disk cache every cold
-# picker open re-downloads the full ~686KB /api/v1/models catalog. The *curated* result
-# (post-filter) is persisted under the same TTL the catalog manifest uses, so both layers go
-# stale together.
+# The curated OpenRouter list (the manifest's picks filtered by the live ~686KB /api/v1/models
+# catalog) is persisted so a picker open does not re-download that catalog. It records the manifest
+# it was filtered from: a replaced manifest makes it stale at once, whatever its age.
 
 
 def _openrouter_catalog_disk_ttl() -> float:
@@ -362,30 +434,34 @@ def _openrouter_catalog_disk_path() -> Path:
     return get_hermes_home() / "cache" / "openrouter_curated_catalog.json"
 
 
-def _read_openrouter_catalog_disk(*, allow_stale: bool = False) -> list[tuple[str, str]] | None:
-    """Fresh curated catalog from disk, or None (missing, corrupt, expired, or empty).
+class _OpenRouterSnapshot(NamedTuple):
+    curated: list[tuple[str, str]]
+    in_ttl: bool
+    matches_manifest: bool
 
-    ``allow_stale`` ignores the TTL — the cache-only read path prefers a stale copy over a live GET."""
+
+def _read_openrouter_catalog_disk() -> _OpenRouterSnapshot | None:
+    """The persisted curated list, or None (missing, corrupt or empty)."""
+    from hermes_cli.model_catalog import manifest_written_at
+
     obj = _read_json_cache(_openrouter_catalog_disk_path())
-    if obj is None:
+    if obj is None or not isinstance(items := obj.get("curated"), list):
+        return None
+    curated = [(str(it[0]), str(it[1])) for it in items if isinstance(it, (list, tuple)) and len(it) == 2]
+    if not curated:
         return None
     try:
-        if not allow_stale and time.time() - float(obj.get("fetched_at", 0)) > _openrouter_catalog_disk_ttl():
-            return None
+        in_ttl = time.time() - float(obj.get("fetched_at", 0)) <= _openrouter_catalog_disk_ttl()
     except (TypeError, ValueError):
-        return None
-    items = obj.get("curated")
-    if not isinstance(items, list):
-        return None
-    out = [(str(it[0]), str(it[1])) for it in items if isinstance(it, (list, tuple)) and len(it) == 2]
-    return out or None
+        in_ttl = False
+    return _OpenRouterSnapshot(curated, in_ttl, obj.get("manifest_at") == manifest_written_at())
 
 
-def _write_openrouter_catalog_disk(curated: list[tuple[str, str]]) -> None:
+def _write_openrouter_catalog_disk(curated: list[tuple[str, str]], manifest_at: float) -> None:
     try:
         _write_json_cache(
             _openrouter_catalog_disk_path(),
-            {"fetched_at": time.time(), "curated": [list(c) for c in curated]})
+            {"fetched_at": time.time(), "manifest_at": manifest_at, "curated": [list(c) for c in curated]})
     except Exception as exc:
         logger.debug("openrouter curated catalog disk write failed: %s", exc)
 _ai_gateway_catalog_cache: list[tuple[str, str]] | None = None
@@ -476,6 +552,33 @@ def union_with_portal_paid_recommendations(
         force_refresh=force_refresh, synthesize_free_pricing=False)
 
 
+def union_with_nous_on_sale_models(curated_ids: list[str], pricing: dict[str, dict[str, Any]]) -> list[str]:
+    """Curated list plus every paid Nous model the gateway is discounting right now, deepest
+    discount first. A sale lives only in ``/v1/models`` ``pricing.original``, so without this the
+    picker badges discounts on curated rows but never shows a discounted model the curated list and
+    Portal recommendations omit. Free rows stay with ``freeRecommendedModels``; rows the gateway
+    marks tool-less (``"tools": False``) are skipped because Hermes is tool-calling-first, and
+    image/video generation rows are skipped because they are not chat models."""
+    from math import isfinite
+
+    from hermes_cli.models_pricing import _price_float, compute_sale_discount
+
+    seen = set(curated_ids)
+    on_sale: list[tuple[int, str]] = []
+    for mid, entry in (pricing or {}).items():
+        if mid in seen or not isinstance(entry, dict) or entry.get("tools") is False or entry.get("generation"):
+            continue
+        sale = compute_sale_discount(entry.get("prompt", ""), entry.get("completion", ""), entry.get("original"))
+        # Badge percentages are rounded: a nearly-free paid row can display 100% off.
+        paid = any(
+            (rate := _price_float(entry.get(key), positive=True)) is not None and isfinite(rate)
+            for key in ("prompt", "completion")
+        )
+        if sale is not None and isinstance(entry.get("original"), dict) and paid:
+            on_sale.append((-sale[0], mid))
+    return list(curated_ids) + [mid for _, mid in sorted(on_sale)]
+
+
 # Free-tier detection cache, per profile — short so an account upgrade shows within minutes.
 _FREE_TIER_CACHE_TTL: int = 180  # seconds
 _free_tier_cache: dict[str, tuple[bool, float]] = {}  # profile key -> (result, timestamp)
@@ -524,13 +627,14 @@ def check_nous_free_tier(*, force_fresh: bool = False, cached_only: bool = False
 # [{modelName}], {paid,free}Recommended{Compaction,Vision}Model: {modelName} | null
 # ---------------------------------------------------------------------------
 
-NOUS_RECOMMENDED_MODELS_PATH = "/api/nous/recommended-models"
+NOUS_RECOMMENDED_MODELS_MIRROR = "https://web-assets.nousresearch.com/dynamic"
+_NOUS_MIRROR_TIMEOUT: float = 2.0  # seconds: a hanging mirror delays the Portal fallback by at most this
 _NOUS_RECOMMENDED_CACHE_TTL: int = 600  # seconds (10 minutes)
 # (result_dict, monotonic timestamp), scoped to the profile and portal.
 _nous_recommended_cache: dict[tuple[str, str], tuple[dict[str, Any], float]] = {}
 
 
-def _nous_recommended_disk_path() -> "Path":
+def _nous_recommended_disk_path() -> Path:
     from hermes_constants import get_hermes_home
     return get_hermes_home() / "cache" / "nous_recommended_cache.json"
 
@@ -566,12 +670,9 @@ def _write_nous_recommended_disk(base: str, data: dict[str, Any]) -> None:
 def fetch_nous_recommended_models(
     portal_base_url: str = "", timeout: float = 5.0, *, force_refresh: bool = False
 ) -> dict[str, Any]:
-    """Fetch the Portal's public ``/api/nous/recommended-models`` payload (no auth).
-
-    Reuse successful results for ``_NOUS_RECOMMENDED_CACHE_TTL`` seconds, including across
-    process restarts. ``force_refresh`` bypasses both caches. Stale disk data remains a fallback
-    on live failure; reading it never renews its freshness.
-    """
+    """Fetch the Portal's public recommended models (no auth): its R2 mirror, else the Portal itself.
+    Results are reused for ``_NOUS_RECOMMENDED_CACHE_TTL`` s across restarts unless ``force_refresh``;
+    stale disk data is the fallback on failure, and reading it never renews its freshness."""
     base = (portal_base_url or "https://portal.nousresearch.com").rstrip("/")
     now = time.monotonic()
     cache_key = (_pricing_profile_key(), base)
@@ -583,19 +684,20 @@ def fetch_nous_recommended_models(
         data, age = disk
         _nous_recommended_cache[cache_key] = (data, now - age)
         return data
-    try:
-        data = _get_json(
-            f"{base}{NOUS_RECOMMENDED_MODELS_PATH}", timeout=timeout,
-            headers={"Accept": "application/json", "Accept-Encoding": "gzip"}
-        )
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
-        data = {}
-    if data:
-        _write_nous_recommended_disk(base, data)
+    parts = urllib.parse.urlsplit(base)
+    mirror = [] if is_loopback_host(parts.hostname) else [
+        (f"{NOUS_RECOMMENDED_MODELS_MIRROR}/{parts.netloc}", min(timeout, _NOUS_MIRROR_TIMEOUT))]
+    for origin, origin_timeout in [*mirror, (base, timeout)]:  # the Portal itself when its mirror is missing (404) or failing
+        try:
+            data = _get_json(f"{origin}/api/nous/recommended-models", timeout=origin_timeout,
+                             headers={"Accept": "application/json", "Accept-Encoding": "gzip"})
+        except Exception:
+            continue
+        if isinstance(data, dict) and data:
+            _write_nous_recommended_disk(base, data)
+            break
     else:
-        data = disk[0] if disk is not None else data
+        data = disk[0] if disk is not None else {}
     _nous_recommended_cache[cache_key] = (data, now)
     return data
 
@@ -650,11 +752,63 @@ def get_preferred_silent_default_model(provider: str = "openrouter") -> str:
     return PREFERRED_SILENT_DEFAULT_MODEL
 
 
+def _is_anthropic_frontier_tier(model_id: Optional[str]) -> bool:
+    """Return True for Anthropic frontier-tier models (Opus + Fable).
+
+    Both tiers are the priciest Anthropic offerings and are unsafe defaults
+    for a freshly-authenticated provider picker or any other silent fallback:
+    paid users landing on a frontier tier have no opportunity to opt out
+    before the choice pins their main model and inherits into every cron job
+    that doesn't override ``model.provider``.
+
+    Anchored on the ``claude-`` family prefix, then the ``opus-`` / ``fable-``
+    tier token (after vendor-strip and lowercase normalization), so the
+    predicate survives future Anthropic releases (``claude-opus-5-0``,
+    ``claude-fable-6``, etc.) and rejects community / distill models whose
+    slug merely *contains* the substring ``opus`` (e.g. ``qwopus3.6-27b-coder``).
+    Sonnet and Haiku are deliberately NOT classified as frontier here — they
+    remain reasonable auto-default candidates.
+    """
+    raw = _strip_vendor_prefix(str(model_id or ""))
+    base = raw.split(":")[0].lower()
+    if not base.startswith("claude-"):
+        return False
+    return ("opus-" in base) or ("fable-" in base)
+
+
 def pick_silent_default_model(model_ids: list[str], provider: str = "openrouter") -> str:
-    """Catalog-labeled default when ``model_ids`` carries it, else the first entry, else "". Used by
-    every surface that must choose a model without an interactive picker."""
+    """Pick a cost-safe silent default from an available-models list.
+
+    Shared policy for every surface that must choose a model on the user's
+    behalf without an interactive confirmation (GUI onboarding
+    recommended-default, empty-model runtime fallback, provider-set-but-
+    model-missing resolution):
+
+    1. If the catalog-labeled preferred default (see
+       :func:`get_preferred_silent_default_model`) is present in
+       ``model_ids``, return it.
+    2. Else, return the first entry that is NOT an Anthropic frontier tier
+       (Opus / Fable — see :func:`_is_anthropic_frontier_tier`). Catalog
+       ordering is preserved, so a freshly-released cheaper model still
+       wins over a leftover Sonnet.
+    3. Else (every entry is a frontier tier), return ``model_ids[0]`` so the
+       picker is never empty — defensive last resort only.
+    4. Else (empty list), return ``\"\"``.
+
+    This hardened fallback closes the hole where a Portal-augmented list
+    that didn't carry the catalog label fell through to ``model_ids[0]``
+    (currently ``anthropic/claude-fable-5``) and billed the most expensive
+    Anthropic flagship for traffic the user never opted into.
+    """
+    if not model_ids:
+        return ""
     preferred = get_preferred_silent_default_model(provider)
-    return preferred if preferred in model_ids else (model_ids[0] if model_ids else "")
+    if preferred in model_ids:
+        return preferred
+    non_frontier = [mid for mid in model_ids if not _is_anthropic_frontier_tier(mid)]
+    if non_frontier:
+        return non_frontier[0]
+    return model_ids[0]
 
 
 def recommended_nous_default_model() -> dict[str, Any]:
@@ -667,9 +821,8 @@ def recommended_nous_default_model() -> dict[str, Any]:
     is selectable (callers degrade). Shared by ``GET /api/model/recommended-default`` and the
     sign-in completion in ``hermes_cli.anon_auth`` so both land on the same model.
     """
-    from hermes_cli import models_pricing as mp
+    from hermes_cli import model_picker_usage, models_pricing as mp
     from hermes_cli.auth import get_provider_auth_state
-
     model_ids = get_curated_nous_model_ids()
     pricing = mp.get_pricing_for_provider("nous") or {}
     free_tier = check_nous_free_tier(force_fresh=True)
@@ -686,21 +839,33 @@ def recommended_nous_default_model() -> dict[str, Any]:
         model_ids, _unavailable = partition_nous_models_by_tier(model_ids, pricing, free_tier=True)
         # Never default onto a subscription-billed row: spending that plan is the user's call.
         model_ids = [mid for mid in model_ids if not _is_subscription_billed(pricing.get(mid))] or model_ids
-    return {"provider": "nous", "model": pick_silent_default_model(model_ids, provider="nous"),
+    model = "" if free_tier else model_picker_usage.window_plan_default(model_ids)
+    return {"provider": "nous", "model": model or pick_silent_default_model(model_ids, provider="nous"),
             "free_tier": bool(free_tier)}
 
 
+def static_catalog(provider: str) -> list[str]:
+    """Curated ids for *provider*: its built-in row, else the bound home's profile ``static_models``.
+    Resolved per lookup, never copied into the shared table: two served homes may register the same
+    provider name with different models (or only one of them has the plugin)."""
+    if provider in _PROVIDER_MODELS:
+        return _PROVIDER_MODELS[provider]
+    from providers import get_provider_profile
+    profile = get_provider_profile(provider) if provider else None
+    return list(profile.static_models) if profile is not None else []
+
+
 def get_default_model_for_provider(provider: str) -> str:
-    """Cost-safe default model for a provider, or "" — the NON-INTERACTIVE fallback when a provider
-    is configured but no model was ever selected."""
-    models = _PROVIDER_MODELS.get(provider, [])
+    """Cost-safe default model for a provider, or "" when configured with no model selected."""
+    models = static_catalog(provider)
     if provider in _SILENT_DEFAULT_PROVIDERS:
         preferred = get_preferred_silent_default_model(provider)
-        # Trust the preferred default even without a static catalog (OpenRouter's picker list is
-        # fetched live; its curated snapshot carries the default).
         if preferred and (preferred in models or not models):
             return preferred
-    return models[0] if models else ""
+    if models:
+        return models[0]
+    from providers import get_provider_profile
+    return next(iter(p.fallback_models), "") if (p := (get_provider_profile(provider) if provider else None)) and p.auth_type == "oauth_external" and not p.supports_model_listing else ""
 
 
 def _openrouter_model_is_free(pricing: Any) -> bool:
@@ -718,8 +883,7 @@ def _openrouter_model_supports_tools(item: Any) -> bool:
     return "tools" in params if isinstance(params, list) else True
 
 
-# Reasoning-capability cache slots, one set per catalog (OpenRouter, Nous Portal). The logic
-# lives in models_reasoning_caps and reads/writes these by name so tests can reset them here.
+# Catalog cache slots are owned by models_reasoning_caps; tests reset them on this facade.
 # ``*_cache``: model id → parsed caps for the process lifetime; ``*_failed_at``: monotonic time
 # of the last failed fetch (60s re-fetch suppression); the flags are once-per-process guards.
 _openrouter_reasoning_caps_cache: dict[str, Optional[dict[str, Any]]] | None = None
@@ -730,6 +894,7 @@ _nous_reasoning_caps_cache: dict[str, Optional[dict[str, Any]]] | None = None
 _nous_reasoning_caps_failed_at: float | None = None
 _nous_caps_disk_checked = False
 _nous_caps_warm_started = False
+_nous_caps_vision_refreshed = False
 
 
 from agent.reasoning_effort import CODEX_ASTRA_EFFORTS, clamp_effort as _clamp_effort, is_astra_model
@@ -741,18 +906,6 @@ def clamp_reasoning_effort_to_supported(
     else the nearest WEAKER supported level (never silently escalate cost), else the weakest; unknown
     supported-sets and bespoke level names pass through unchanged."""
     return _clamp_effort(effort, supported_efforts)
-
-
-def clamp_github_reasoning_effort(effort: Any, supported: list[str]) -> str:
-    """Copilot/GitHub Models effort for a non-empty *supported* list: the level itself when listed,
-    else the nearest WEAKER listed level; bespoke names the ladder can't place fall to ``medium``
-    (or the first listed level)."""
-    effort = str(effort or "medium").strip().lower()
-    if effort not in supported:
-        effort = _clamp_effort(effort, supported)
-        if effort not in supported:
-            effort = "medium" if "medium" in supported else supported[0]
-    return effort
 
 
 def _fetch_live_catalog_index(url: str, timeout: float, opener) -> Optional[tuple[list, dict[str, dict[str, Any]]]]:
@@ -775,39 +928,31 @@ def fetch_openrouter_models(
     timeout: float = 8.0, *, force_refresh: bool = False, cache_only: bool = False) -> list[tuple[str, str]]:
     """Return the curated OpenRouter picker list, refreshed from the live catalog when possible.
 
-    ``cache_only`` never opens a socket: memory, then disk (stale accepted), then the in-repo snapshot."""
-    # The curated list is filtered from this profile's manifest (``model_catalog.*`` config, its
-    # ``<home>/cache`` copy), so a routed profile keeps its own slot instead of the module one.
-    from hermes_cli.models_profile_cache import profile_slot_get, profile_slot_set
-    _me = sys.modules[__name__]
-    cached = profile_slot_get(_me, "_openrouter_catalog_cache")
-
-    if cached is not None and not force_refresh:
-        return list(cached)
-
-    # Cold process: serve from the persisted disk cache when fresh so the
-    # picker doesn't re-download the full ~686KB catalog on every open.
-    if not force_refresh:
-        disk = _read_openrouter_catalog_disk(allow_stale=cache_only)
-        if disk:
-            if not cache_only:  # a stale copy is served, never memoized as fresh
-                profile_slot_set(_me, "_openrouter_catalog_cache", disk)
-            return list(disk)
+    A list from the current manifest refreshes in the background on expiry. ``cache_only``
+    also avoids waiting when the manifest changed or the list is missing."""
+    snapshot = _read_openrouter_catalog_disk()
+    if snapshot is not None and snapshot.matches_manifest and not force_refresh:
+        if not snapshot.in_ttl:
+            _spawn_swr_refresh("openrouter")
+        return list(snapshot.curated)
     if cache_only:
-        return list(OPENROUTER_MODELS)
+        _spawn_swr_refresh("openrouter")
+        return list(snapshot.curated if snapshot is not None else OPENROUTER_MODELS)
 
     # Remote catalog manifest first, in-repo snapshot when unreachable; the live /v1/models filter
     # (tool support, free pricing) is applied on top either way.
+    from hermes_cli.model_catalog import get_curated_openrouter_models, manifest_written_at
     try:
-        from hermes_cli.model_catalog import get_curated_openrouter_models
         remote = get_curated_openrouter_models()
     except Exception:
         remote = None
+    manifest_at = manifest_written_at()
     fallback = list(remote) if remote else list(OPENROUTER_MODELS)
+    previous = list(snapshot.curated) if snapshot is not None else None
 
     live = _fetch_live_catalog_index(_OPENROUTER_CATALOG_URL, timeout, _urlopen_model_catalog_request)
     if live is None:
-        return list(cached or fallback)
+        return previous or fallback
     live_items, live_by_id = live
 
     # Free warm-up for the reasoning-capability cache: same payload the caps fetch would pull.
@@ -820,12 +965,9 @@ def fetch_openrouter_models(
     silent_default = get_preferred_silent_default_model("openrouter")
     for preferred_id, _ in fallback:
         live_item = live_by_id.get(preferred_id)
-        # Hide models without tool-calling support — selecting one fails at the first tool call.
+        # Models without tool support fail on the first tool call (Kilo-Org/kilocode#9068).
         if live_item is None or not _openrouter_model_supports_tools(live_item):
             continue
-        # Hide models that don't advertise tool-calling support — hermes-agent requires it and surfacing
-        # them leads to immediate runtime failures when the user selects them. Ported from
-        # Kilo-Org/kilocode#9068.
         if preferred_id == silent_default:
             desc = "default"  # keep the silent-default badge through the live refresh
         else:
@@ -833,11 +975,10 @@ def fetch_openrouter_models(
         curated.append((preferred_id, desc))
 
     if not curated:
-        return list(cached or fallback)
+        return previous or fallback
     if not curated[0][1]:
         curated[0] = (curated[0][0], "recommended")
-    profile_slot_set(_me, "_openrouter_catalog_cache", curated)
-    _write_openrouter_catalog_disk(curated)
+    _write_openrouter_catalog_disk(curated, manifest_at)
     return list(curated)
 
 
@@ -947,21 +1088,21 @@ def _provider_has_credentials(pid: str) -> bool:
             return bool((_get_custom_base_url() or "").strip())
         if pid == "openrouter":
             from hermes_cli.model_switch import _scoped_key_env
-            return has_usable_secret(_scoped_key_env("OPENROUTER_API_KEY"))
+            return has_usable_secret(_scoped_key_env("OPENROUTER_API_KEY")) or bool(get_auth_status(pid).get("logged_in"))
         status = get_auth_status(pid)
         return bool(status.get("logged_in") or status.get("configured"))
     except Exception:
         return False
 
 
-def list_available_providers() -> list[dict[str, str]]:
-    """``{id, label, aliases, authenticated}`` for every provider usable with ``provider:model``,
-    derived from :data:`CANONICAL_PROVIDERS` (shared with ``hermes model`` and ``/model``)."""
+def list_available_providers() -> list[dict[str, Any]]:
+    """``{id, label, aliases, authenticated}`` per listed provider (shared with ``hermes model`` / ``/model``)."""
+    from hermes_cli.models_catalog_static import listed_canonical_providers
     g = provider_seam.snapshot()
     aliases_for: dict[str, list[str]] = {}
-    for alias, canonical in g._PROVIDER_ALIASES.items():
+    for alias, canonical in catalog_aliases_in(g).items():
         aliases_for.setdefault(canonical, []).append(alias)
-    slugs = [p.slug for p in g.CANONICAL_PROVIDERS]
+    slugs = [p.slug for p in listed_canonical_providers(g.CANONICAL_PROVIDERS)]
     if "custom" not in slugs:  # the bundled ``custom`` plugin may already list it
         slugs.append("custom")
     return [
@@ -1101,10 +1242,12 @@ def curated_models_for_provider(
     # Try live API first (Codex, Nous, etc. all support /models)
     live = provider_model_ids(normalized)
     if live:
+        # StepFun's Step Plan /models merge now lives in its provider fetcher
+        # (``_stepfun_catalog``) so every picker surface sees the same list.
         return [(m, "") for m in live]
 
     # Fallback to static catalog
-    models = _PROVIDER_MODELS.get(normalized, [])
+    models = static_catalog(normalized)
     return [(m, "") for m in models]
 
 
@@ -1116,7 +1259,7 @@ def _provider_keys(provider: str) -> set[str]:
 
 def _provider_catalog_names(provider: str) -> tuple[str, ...]:
     """Active picker models plus retired aliases recognized for detection."""
-    return tuple(_PROVIDER_MODELS.get(provider, [])) + _PROVIDER_RETIRED_ALIASES.get(provider, ())
+    return tuple(static_catalog(provider)) + _PROVIDER_RETIRED_ALIASES.get(provider, ())
 
 
 def _model_in_provider_catalog(name_lower: str, providers: set[str]) -> bool:
@@ -1139,15 +1282,15 @@ def _resolve_static_model_alias(
         return None
 
     def _match(provider: str) -> Optional[str]:
+        from hermes_cli.models_detect import owned_models  # family inference: owned ids only
         prefix = f"{identity.vendor}/{identity.family}" if provider in _AGGREGATOR_PROVIDERS else identity.family
-        prefix = prefix.lower()
-        return next((m for m in _PROVIDER_MODELS.get(provider, []) if m.lower().startswith(prefix)), None)
+        return next((m for m in owned_models(provider) if m.lower().startswith(prefix.lower())), None)
 
     # Current provider first, then native vendors, then aggregators / borrow-list providers the user
     # is already on — so `sonnet` resolves to anthropic before any re-exposing provider.
     skip = current_keys | _AGGREGATOR_PROVIDERS | _BORROWED_MODEL_PROVIDERS
     candidates = [
-        *current_keys, *(p for p in _PROVIDER_MODELS if p not in skip),
+        *current_keys, *(p for p in static_catalog_providers() if p not in skip),
         *(p for p in _AGGREGATOR_PROVIDERS if p in current_keys),
         *(p for p in _BORROWED_MODEL_PROVIDERS if p in current_keys)]
     for provider in candidates:
@@ -1176,9 +1319,9 @@ def detect_static_provider_for_model(
     # One seam generation for the whole lookup so a concurrent registry publish cannot
     # hand us an alias from one generation and a catalog from another.
     g = provider_seam.snapshot()
-    resolved_provider = g._PROVIDER_ALIASES.get(name_lower, name_lower)
+    resolved_provider = catalog_aliases_in(g).get(name_lower, name_lower)
     if resolved_provider not in {"custom", "openrouter"}:
-        default_models = g._PROVIDER_MODELS.get(resolved_provider, [])
+        default_models = static_catalog(resolved_provider)
         if resolved_provider in g._PROVIDER_LABELS and default_models and resolved_provider not in current_keys:
             # Cost-safe default, not ``default_models[0]``: metered aggregators list most-capable-first,
             # so [0] would silently escalate `/model nous` to the priciest flagship.
@@ -1196,18 +1339,17 @@ def _static_catalog_matches(name: str, current_provider: str):
 
     Several first-party providers list the same slug (``gpt-5.6-luna`` on ``openai-api`` AND
     ``openai-codex``); the first is only a guess, so callers that gate on credentials need the
-    siblings too (#102775)."""
+    siblings too (#102775). The model's first-party home leads (``native_first``)."""
+    from hermes_cli.models_detect import native_first
     name_lower = name.lower()
     current_keys = _provider_keys(current_provider)
     # Step 1: direct static-catalog match. Aggregators list other vendors' models — never
     # auto-switch TO them. A custom endpoint (custom / custom:*) is never auto-switched away
     # from: the user configured it deliberately and may serve the same model name there.
     if current_provider != "custom" and not current_provider.startswith("custom:"):
-        for pid in provider_seam.snapshot()._PROVIDER_MODELS:
-            if pid in current_keys or pid in _AGGREGATOR_PROVIDERS or pid in _BORROWED_MODEL_PROVIDERS:
-                continue
-            if _model_in_provider_catalog(name_lower, {pid}):
-                yield (pid, name)
+        skip = current_keys | _AGGREGATOR_PROVIDERS | _BORROWED_MODEL_PROVIDERS
+        hits = [p for p in static_catalog_providers() if p not in skip and _model_in_provider_catalog(name_lower, {p})]
+        yield from ((pid, name) for pid in native_first(hits, name))
 
     # Borrow-list providers (re-expose other vendors' models) only after every native-vendor
     # catalog, and only when one is the current provider.
@@ -1378,7 +1520,7 @@ class FastModeCapability:
 
     supported: bool
     family: Literal[
-        "openai_priority", "codex_fast", "anthropic_fast", "openai_ultrafast", "unsupported"
+        "openai_priority", "codex_fast", "anthropic_fast", "openai_ultrafast", "bedrock_ultrafast", "unsupported"
     ]
     request_overrides: dict[str, Any]
     reason: Optional[str] = None
@@ -1398,7 +1540,7 @@ def _resolve_ultrafast_capability(
     """
     native = (
         provider in {"openai", "openai-api"} and api_mode == "codex_responses"
-    ) or (provider == "openai-codex" and api_mode == "codex_responses") or cpa_codex
+    ) or (provider == "openai-codex" and api_mode in {"", "codex_responses"}) or cpa_codex  # unset: Codex has one mode
     supported = native and model_supports_ultrafast(model)
     if supported:
         reason = None
@@ -1462,13 +1604,24 @@ def resolve_fast_mode_capability(
             ),
         )
 
+    if normalized_provider == "bedrock":
+        # Own capability matrix (exact model + endpoint + tier), so it answers before the OpenAI host gate.
+        overrides = bedrock_fast_mode_overrides(model, base_url, str(tier or "").strip().lower())
+        return FastModeCapability(
+            supported=overrides is not None,
+            family="bedrock_ultrafast" if overrides else "unsupported",
+            request_overrides=overrides or {},
+            reason=None if overrides else f"Bedrock serves no `{tier or 'priority'}` fast tier for `{route}` on this endpoint.",
+        )
+
     # cpa is the local proxy in front of the Codex backend: its base_url is the proxy by design,
     # so a Codex-table id on the CONFIGURED cpa endpoint skips the first-party-host gate (any other
     # id, endpoint or transport keeps it).
     cpa_codex = _is_trusted_cpa_route(normalized_provider, normalized_mode, base_url) and bool(
         codex_service_tiers(model)
     )
-    if base_url and not cpa_codex and not _fast_mode_route_supported(model, provider, base_url):
+    if base_url and not cpa_codex and not _fast_mode_route_supported(
+            model, provider, base_url, str(tier or "").strip().lower()):
         return FastModeCapability(
             supported=False,
             family="unsupported",
@@ -1682,10 +1835,31 @@ def resolve_fast_mode_capability_for_configured_route(
     )
 
 
-def model_supports_fast_mode(model_id: Optional[str]) -> bool:
-    """Return whether Hermes should expose the /fast toggle for this model."""
-    from agent.model_metadata import is_grok_46_family
+def fast_route_overrides(
+    model: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
+    api_mode: Optional[str] = None, tier: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """The route contract's request overrides for a caller that knows its route by provider id and endpoint
+    (gateway sessions, managed workers, delegate children, ACP), or None when the route has no such tier.
 
+    The api_mode defaults to the provider's own. Same verdict as :func:`resolve_fast_mode_capability`, so
+    these surfaces offer and send a tier exactly where the CLI and the request builders do."""
+    from hermes_cli.providers import infer_api_mode_from_provider
+
+    if (str(provider or "").strip().lower() in _UNRESOLVED_PROVIDERS and base_url
+            and not _fast_mode_route_supported(model, None, base_url)):
+        return None  # unpinned provider on a proxy: the model's native route is not this one
+    capability = resolve_fast_mode_capability_for_configured_route(
+        model=model, provider=provider, api_mode=api_mode or infer_api_mode_from_provider(provider),
+        tier=tier, base_url=base_url)
+    return dict(capability.request_overrides) if capability.supported else None
+
+
+def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None) -> bool:
+    """Whether to expose /fast for this model; a Bedrock-only one only on the route its request builder tiers."""
+    from agent.model_metadata import is_grok_46_family
+    if model_id in BEDROCK_ULTRAFAST_ROUTES:
+        return normalize_provider(provider) == "bedrock" and bedrock_fast_mode_overrides(model_id, base_url, "ultrafast") is not None
     return (
         _is_anthropic_fast_model(model_id)
         or _is_openai_fast_model(model_id)
@@ -1701,7 +1875,7 @@ def _is_anthropic_fast_model(model_id: Optional[str]) -> bool:
 
 
 def _fast_mode_route_supported(
-    model_id: Optional[str], provider: Optional[str], base_url: Optional[str]) -> bool:
+    model_id: Optional[str], provider: Optional[str], base_url: Optional[str], tier: Optional[str] = None) -> bool:
     """Only the first-party endpoint that bills for fast mode may receive its params."""
     from urllib.parse import urlparse
 
@@ -1712,11 +1886,9 @@ def _fast_mode_route_supported(
     elif is_grok_46_family(str(model_id or "")):
         allowed = {"xai": "api.x.ai"}
     else:
-        allowed = {
-            "openai": "api.openai.com",
-            "openai-api": "api.openai.com",
-            "openai-codex": "chatgpt.com",
-        }
+        from hermes_cli.models_fast_regions import openai_tier_route
+        provider, base_url = openai_tier_route(model_id, provider, base_url, tier)
+        allowed = {"openai": "api.openai.com", "openai-api": "api.openai.com", "openai-codex": "chatgpt.com"}
     if provider and normalize_provider(provider) not in allowed:
         return False
     host = (urlparse(str(base_url or "")).hostname or "").lower()
@@ -1784,10 +1956,11 @@ def _cpa_effective_base_url(profile_base_url: str) -> str:
     if configured:
         return configured
     try:
-        from hermes_cli.auth import _provider_env_base_url, _registry_lookup
+        from hermes_cli.auth import _registry_lookup
+        from hermes_cli.auth_declared_providers import provider_env_base_url
 
         pconfig = _registry_lookup("cpa")
-        env_url = _provider_env_base_url(pconfig).rstrip("/") if pconfig else ""
+        env_url = provider_env_base_url(pconfig).rstrip("/") if pconfig else ""
     except Exception:
         return ""
     return env_url or profile_base_url
@@ -1795,8 +1968,9 @@ def _cpa_effective_base_url(profile_base_url: str) -> str:
 
 def fast_gate_base_url(provider: Optional[str], base_url: Optional[str]) -> Optional[str]:
     """The live endpoint a request-path Fast gate passes: cpa's verdict is bound to its configured
-    endpoint, so cpa passes it; every other provider keeps its existing endpoint-free verdict."""
-    return base_url if str(provider or "").strip().lower() == "cpa" else None
+    endpoint and Bedrock's to the endpoint's region, so those two pass it; every other provider keeps
+    its existing endpoint-free verdict."""
+    return base_url if str(provider or "").strip().lower() in {"cpa", "bedrock"} else None
 
 
 def pre_agent_rung_request_overrides(runtime: dict, entry: dict) -> Optional[dict]:
@@ -1821,84 +1995,24 @@ def resolve_fast_mode_overrides(
     model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
     tier: Optional[str] = None,
 ) -> dict[str, Any] | None:
-    """Fast/priority request_overrides — ``{"speed": "fast"}`` (Anthropic Fast Mode) or
-    ``{"service_tier": "priority"}`` (OpenAI / xAI Priority Processing) — or None if unsupported.
-    ``tier="ultrafast"`` asks for OpenAI Ultrafast instead: ``{"service_tier": "ultrafast"}`` on an
-    Ultrafast model, None elsewhere (never a silent downgrade to a different paid tier).
-    With ``provider``/``base_url`` the route is gated too (``_fast_mode_route_supported``) so proxies
-    never see the params. Single fast-mode gate for ``/fast`` and ``agent.fast_mode`` windows."""
+    """Route/model-gated fast overrides for /fast and bounded windows; None if unsupported.
+    Ultrafast never silently downgrades to Priority. Bedrock has its own capability matrix."""
     normalized_tier = str(tier or "").strip().lower()
     if normalized_tier not in {"", "priority", "fast", "ultrafast"}:
         # Fork (Prism t_62b562f6), same guard as resolve_fast_mode_capability: never substitute
         # a paid Priority/Fast override for some other requested tier (flex, default, scale, ...).
         return None
+    if normalize_provider(provider) == "bedrock":
+        return bedrock_fast_mode_overrides(model_id, base_url, normalized_tier)
     if not model_supports_fast_mode(model_id):
         return None
     # Route gate BEFORE the tier branch: ultrafast is still a first-party-only param and a proxy
     # must never see it (the merge once short-circuited ultrafast ahead of this check).
-    if (provider or base_url) and not _fast_mode_route_supported(model_id, provider, base_url):
+    if (provider or base_url) and not _fast_mode_route_supported(model_id, provider, base_url, normalized_tier):
         return None
     if normalized_tier == "ultrafast":
         return {"service_tier": "ultrafast"} if model_supports_ultrafast(model_id) else None
     return {"speed": "fast"} if _is_anthropic_fast_model(model_id) else {"service_tier": "priority"}
-
-
-def _first_exchangeable_copilot_token(raw_tokens) -> str:
-    """Exchange stored GitHub tokens in order; the first that validates AND exchanges wins (every
-    entry is tried so a later valid token survives an earlier malformed one)."""
-    from hermes_cli.copilot_auth import exchange_copilot_token, validate_copilot_token
-
-    for raw in raw_tokens:
-        raw = str(raw or "").strip()
-        if not raw or not validate_copilot_token(raw)[0]:
-            continue
-        try:
-            api_token = exchange_copilot_token(raw)[0]  # (api_token, expires_at, base_url)
-        except Exception:
-            continue
-        if api_token:
-            return api_token
-    return ""
-
-
-def _copilot_cli_config_tokens() -> list[str]:
-    """``copilotTokens`` from the GitHub Copilot CLI's own plaintext store (JSONC — strip
-    ``//``-comment lines), written by ``copilot login`` on hosts without an OS keychain."""
-    cli_config = os.path.expanduser("~/.copilot/config.json")
-    if not os.path.isfile(cli_config):
-        return []
-    with open(cli_config, "r", encoding="utf-8-sig", errors="ignore") as fh:
-        raw_text = "\n".join(
-            line for line in fh.read().splitlines() if not line.lstrip().startswith("//"))
-    data = json.loads(raw_text) if raw_text.strip() else {}
-    tokens = data.get("copilotTokens")
-    return list(tokens.values()) if isinstance(tokens, dict) else []
-
-
-def _resolve_copilot_catalog_api_key() -> str:
-    """Best-effort GitHub token for the Copilot catalog: env vars / ``gh auth token`` via
-    ``resolve_api_key_provider_credentials``, then ``auth.json`` ``credential_pool.copilot[]``, then
-    ``~/.copilot/config.json`` ``copilotTokens`` (the ACP CLI's own store). Without the latter two,
-    keyless users see the picker fall back to the stale curated list on a silent 401."""
-    def _pool_token() -> str:
-        from hermes_cli.auth import read_credential_pool
-
-        return _first_exchangeable_copilot_token(
-            entry.get("access_token") for entry in read_credential_pool("copilot") if isinstance(entry, dict))
-
-    sources = (
-        lambda: _api_key_credentials("copilot")[0],
-        _pool_token,
-        lambda: _first_exchangeable_copilot_token(_copilot_cli_config_tokens()),
-    )
-    for source in sources:
-        try:
-            token = source()
-        except Exception:
-            continue
-        if token:
-            return token
-    return ""
 
 
 def _model_dedup_key(model_id: str) -> str:
@@ -1933,8 +2047,7 @@ def _canonical_model_key(model_id: str, provider: str) -> str:
     """
     low = str(model_id).lower()
     own_prefix = str(provider).lower() + "/"
-    if low.startswith(own_prefix):
-        low = low[len(own_prefix):]
+    low = low.removeprefix(own_prefix)
     return _model_dedup_key(low)
 
 
@@ -1955,7 +2068,7 @@ def _openai_discovery_base_url(provider: str) -> str:
     """OpenAI endpoint for model discovery, mirroring runtime precedence so discovery probes the SAME
     endpoint inference uses: ``$OPENAI_BASE_URL`` → config ``model.base_url`` (when the configured
     provider matches) → the canonical default."""
-    env_raw = os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/")
+    env_raw = _provider_env("OPENAI_BASE_URL").rstrip("/")
     if env_raw:
         return env_raw
     try:
@@ -1981,76 +2094,30 @@ def _codex_catalog(normalized: str, force_refresh: bool) -> list[str]:
     # The token and the host it is routed to come from the same resolution (#121486): a pooled
     # gateway key is only ever sent to that gateway, never to the chatgpt.com default.
     base_url = None
-    try:
-        from hermes_cli.auth import _codex_access_token_is_expiring, resolve_codex_runtime_credentials
+    try:  # a usage-limit cooldown still lists models: resolve_codex_catalog_credentials
+        from hermes_cli.auth import _codex_access_token_is_expiring, resolve_codex_catalog_credentials
 
-        creds = resolve_codex_runtime_credentials(read_only=True)
-        access_token, base_url = creds.get("api_key"), creds.get("base_url")
-        if _codex_access_token_is_expiring(access_token, 0):
+        access_token, base_url = resolve_codex_catalog_credentials()
+        if not access_token or _codex_access_token_is_expiring(access_token, 0):
             access_token = None
     except Exception:
         access_token = None
-    return get_codex_model_ids(access_token=access_token, base_url=base_url)
-
-
-_COPILOT_ACP_SESSION_MEMO_TTL = 300.0  # 5 min; SWR disk cache handles the rest
-_COPILOT_ACP_SESSION_FAIL_TTL = 30.0  # failed probes re-probe quickly so a fresh CLI login is picked up
-_copilot_acp_session_memo: Optional[tuple[float, float, Optional[list[str]]]] = None  # (at, ttl, models)
-
-
-def _copilot_acp_session_models(force_refresh: bool) -> Optional[list[str]]:
-    """Enabled models from a signed-in ``copilot --acp`` session, memoized for a few minutes —
-    successes AND failures. Model-switch validation (``models_validate._static_catalog``) reads
-    this uncached on every ``/model`` switch, and each miss is a CLI spawn + handshake (up to the
-    probe timeout), so without the memo every switch paid a subprocess. A failed probe is
-    memoized much more briefly so a user who signs in to the CLI right after a miss is picked up
-    on the next switch (or immediately via ``/model --refresh``, which clears this memo)."""
-    global _copilot_acp_session_memo
-    now = time.monotonic()
-    memo = _copilot_acp_session_memo
-    if not force_refresh and memo is not None and now - memo[0] < memo[1]:
-        return memo[2]
-    from providers import get_provider_profile
-
-    try:
-        live = get_provider_profile("copilot-acp").fetch_models() or None
-    except Exception:
-        logger.debug("copilot-acp session model discovery failed", exc_info=True)
-        live = None
-    _copilot_acp_session_memo = (now, _COPILOT_ACP_SESSION_MEMO_TTL if live else _COPILOT_ACP_SESSION_FAIL_TTL, live)
-    return live
-
-
-class CuratedFallbackModels(list[str]):
-    """A curated list served because the provider's live catalog was unavailable. The disk cache
-    treats it as a placeholder, never as the account's real catalog (#107391)."""
-
-
-def _copilot_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
-    if normalized == "copilot-acp" and (live := _copilot_acp_session_models(force_refresh)):
-        return live
-    try:
-        live = _fetch_github_models(_resolve_copilot_catalog_api_key())
-        if live:
-            return live
-    except Exception:
-        pass
-    return CuratedFallbackModels(_PROVIDER_MODELS.get("copilot", []))
+    return get_codex_model_ids(access_token=access_token, base_url=base_url or None)
 
 
 def _nous_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
     try:
+        from hermes_cli.anon_challenge import background_caller
         from hermes_cli.auth import fetch_nous_models, resolve_nous_runtime_credentials
-
-        creds = resolve_nous_runtime_credentials()
+        with background_caller():  # never waits on or opens a challenge
+            creds = resolve_nous_runtime_credentials()
         if creds:
             live = fetch_nous_models(api_key=creds.get("api_key", ""), inference_base_url=creds.get("base_url", ""))
             if live:
                 return live
     except Exception:
         pass
-    # Live failed / no creds: the docs-hosted manifest — NOT the in-repo snapshot — so newly added
-    # Portal models still surface without a Hermes release.
+    # Live failed / no creds: the docs-hosted manifest, so new Portal models surface without a release.
     return get_curated_nous_model_ids() or None
 
 
@@ -2076,23 +2143,39 @@ def _api_key_provider_live(normalized: str, force_refresh: bool) -> Optional[lis
         return None
 
 
+def _stepfun_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
+    """Step Plan live list merged with the curated catalog (the ``_anthropic_catalog`` pattern).
+
+    The StepFun inference endpoint is the Step Plan API, whose ``/models`` returns a subset of
+    the full catalog: it omits models served by the Standard API (e.g. ``step-3.7-flash``),
+    so a healthy live response would shadow curated-only models from every picker surface
+    (#41147). Live rows first, then curated-only additions — and when the probe declines
+    (no credentials / failure) ``None`` falls through to the generic profile path, whose
+    ``merge_profile_catalog`` already serves the curated floor as a placeholder.
+    """
+    live = _api_key_provider_live(normalized, force_refresh)
+    if not live:
+        return live
+    curated = list(static_catalog(normalized))
+    return _merge_unique(live, curated, key=_model_dedup_key) if curated else live
+
+
 def _anthropic_catalog(normalized: str, force_refresh: bool) -> list[str]:
-    model_cfg = _get_model_config_dict()
-    cfg_base_url = cfg_api_key = ""
-    if normalize_provider(str(model_cfg.get("provider", "") or "")) == "anthropic":
-        cfg_base_url = str(model_cfg.get("base_url", "") or "").strip()
-        cfg_api_key = str(model_cfg.get("api_key", "") or "").strip()
-    live = _fetch_anthropic_models(base_url=cfg_base_url or None, api_key=cfg_api_key or None)
+    from hermes_cli.runtime_provider import anthropic_catalog_route
+    route = anthropic_catalog_route(_get_model_config_dict())
+    live = _fetch_anthropic_models(**route)
     curated = list(_PROVIDER_MODELS.get("anthropic", []))
     if not live:
-        return curated
+        # A placeholder for the outage, not this account/proxy's catalog: the disk cache must
+        # never pin it over a same-credentials live row (#107391).
+        return CuratedFallbackModels(curated)
     # The live /v1/models dump lags newly-routed curated aliases (reachable before enumerated):
     # curated first, then live-only extras, so a fresh curated model never disappears.
-    return live if cfg_base_url else _merge_unique(curated, live)
+    return live if route["base_url"] else _merge_unique(curated, live)
 
 
 def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]:
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    api_key = _provider_env("OPENAI_API_KEY")
     if not api_key:
         return None
     base = _openai_discovery_base_url(normalized)
@@ -2116,13 +2199,15 @@ def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     if not is_official_openai_host(base):
         return live
     live_lower = {m.lower() for m in live}
-    curated = list(_PROVIDER_MODELS.get(normalized, []))
+    curated = list(static_catalog(normalized))
     # Curated order, only models the account has access to; an account serving none of them (rare)
     # falls back to curated so the picker still offers sane defaults.
     discovered = [m for m in curated if m.lower() in live_lower]
     # Astra is intentionally absent from offline/static catalogs: the official API's
     # account-scoped /models response is the only source that may advertise it.
-    discovered.extend(m for m in live if is_astra_model(m))
+    # An Astra the curated list already names (gpt-6.2-astra) is not listed twice.
+    listed = {m.lower() for m in discovered}
+    discovered.extend(m for m in live if is_astra_model(m) and m.lower() not in listed)
     return discovered or curated or live
 
 
@@ -2131,12 +2216,8 @@ def _custom_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     if not base_url:
         return None
     model_cfg = _get_model_config_dict()
-    # Try common API key env vars for custom endpoints.
-    api_key = (
-        str(model_cfg.get("api_key", "") or "").strip()
-        or os.getenv("CUSTOM_API_KEY", "")
-        or os.getenv("OPENAI_API_KEY", "")
-        or os.getenv("OPENROUTER_API_KEY", ""))
+    from hermes_cli.auth_declared_providers import custom_catalog_probe_api_key
+    api_key = custom_catalog_probe_api_key(model_cfg, base_url)
     api_mode = "anthropic_messages" if _base_url_looks_like_anthropic_messages(base_url) else None
     return fetch_api_models(api_key, base_url, api_mode=api_mode) or None
 
@@ -2176,15 +2257,14 @@ def _azure_foundry_catalog(normalized: str, force_refresh: bool) -> Optional[lis
         return None
 
 
-# Per-provider catalog sources tried before the generic profile fetch. A fetcher returning None
-# falls through to the profile/curated path; a list is returned as-is (even empty).
+# Per-provider catalog sources tried before the generic profile fetch (a profile's ``picker_catalog``
+# hook fills the same slot, see ``_catalog_fetcher``). A fetcher returning None falls through to the
+# profile/curated path; a list is returned as-is (even empty).
 _PROVIDER_CATALOG_FETCHERS: dict[str, Any] = {
     "openrouter": lambda normalized, force_refresh: model_ids(force_refresh=force_refresh),
     "openai-codex": _codex_catalog,
-    "copilot": _copilot_catalog,
-    "copilot-acp": _copilot_catalog,
     "nous": _nous_catalog,
-    "stepfun": _api_key_provider_live,
+    "stepfun": _stepfun_catalog,
     "gmi": _api_key_provider_live,
     "anthropic": _anthropic_catalog,
     "ai-gateway": lambda normalized, force_refresh: _fetch_ai_gateway_models() or None,
@@ -2206,6 +2286,19 @@ _PROVIDER_CATALOG_FETCHERS: dict[str, Any] = {
 _OPENCODE_FREE_EXCLUDED_MODELS = frozenset(
     {"ox-alpha-free", "deepseek-v4-flash-free", "x-preview-f-free"}
 )
+
+
+def _catalog_fetcher(normalized: str):
+    """The built-in fetcher for *normalized*, else its profile's ``picker_catalog`` hook, else None."""
+    fetcher = _PROVIDER_CATALOG_FETCHERS.get(normalized)
+    if fetcher is not None:
+        return fetcher
+    from providers import get_provider_profile
+    from providers.base import ProviderProfile
+
+    profile = get_provider_profile(normalized)
+    hook = profile.picker_catalog if isinstance(profile, ProviderProfile) else None
+    return (lambda _normalized, force_refresh: hook(force_refresh)) if hook is not None else None
 
 
 def _profile_live_catalog(normalized: str) -> Optional[list[str]]:
@@ -2260,7 +2353,7 @@ def merge_profile_catalog(normalized: str, profile, live: Optional[list[str]]) -
     if not live:
         rows = CuratedFallbackModels(profile.fallback_models) if profile.fallback_models else None
     else:
-        curated = list(_PROVIDER_MODELS.get(normalized, [])) or list(profile.fallback_models or ())
+        curated = list(static_catalog(normalized)) or list(profile.fallback_models or ())
         if not curated:
             rows = live
         else:
@@ -2287,8 +2380,8 @@ def _chat_catalog_rows(models):
     return without_generation_models(models)
 
 
-def _configured_relay_base_url(provider: str) -> str:
-    """``model.base_url`` when it points the *configured* provider at a relay/proxy, else "".
+def _configured_relay_base_url(provider: str, *, respect_opt_in: bool = True) -> str:
+    """``model.base_url`` when it points the *configured* provider at a relay/proxy core probes, else "".
 
     Discovery must probe the same endpoint inference uses (#121387): when ``model.base_url``
     differs from the provider's own endpoint, the vendor's canonical host is NOT the catalog to list.
@@ -2311,19 +2404,25 @@ def _configured_relay_base_url(provider: str) -> str:
     base_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
     if not base_url:
         return ""
-    # A base_url equal to the provider's own endpoint is not a relay (setup persists canonical
-    # URLs too): keep native discovery, which OAuth providers such as Codex need because the
-    # generic relay probe only speaks api_key. Profiles cover providers PROVIDER_REGISTRY lacks
-    # (OpenRouter).
+    # A base_url equal to the provider's own endpoint (the profile's or the registry row's: TokenHub's
+    # profile leaves it empty; OpenRouter has no registry row) is not a relay: setup persists
+    # canonical URLs, and OAuth providers (Codex) need native discovery.
     try:
+        from hermes_cli.auth import PROVIDER_REGISTRY
         from providers import get_provider_profile
 
-        canonical = getattr(get_provider_profile(normalized), "base_url", "") or ""
+        profile = get_provider_profile(normalized)
+        # Its own catalog source handles model.base_url; own profile only (a providers: entry resolves to custom's).
+        if respect_opt_in and (normalized in _RELAY_AWARE_CATALOG_FETCHERS or (
+                normalized in (getattr(profile, "name", None), *(getattr(profile, "aliases", ()) or ()))
+                and getattr(profile, "relay_aware_catalog", False))):
+            return ""
+        profile_url = getattr(profile, "base_url", "")
+        registry_url = getattr(PROVIDER_REGISTRY.get(normalized), "inference_base_url", "")
+        canonical = {normalize_route_base_url(u) for u in (profile_url, registry_url) if u}
     except Exception:
         return base_url  # lookup failed: stay a relay, never widening where credentials go
-    if canonical and normalize_route_base_url(base_url) == normalize_route_base_url(canonical):
-        return ""
-    return base_url
+    return "" if normalize_route_base_url(base_url) in canonical else base_url
 
 
 def _relay_model_catalog(normalized: str, relay: str) -> Optional[list[str]]:
@@ -2338,23 +2437,17 @@ def _relay_model_catalog(normalized: str, relay: str) -> Optional[list[str]]:
         profile = get_provider_profile(normalized)
         if profile is None or getattr(profile, "auth_type", "") != "api_key":
             return None
-        api_key, _ = _api_key_credentials(normalized)
+        from hermes_cli.auth_declared_providers import relay_probe_api_key
+        api_key = relay_probe_api_key(normalized, relay, *_api_key_credentials(normalized))
         live = profile.fetch_models(api_key=api_key, base_url=relay)
         return [str(m) for m in (live or []) if m] or None
     except Exception:
         return None
 
 
-
-# Canonical fetchers that already resolve `model.base_url` themselves for the configured
-# provider AND degrade to their curated list when that relay fails — `_anthropic_catalog`,
-# `_custom_catalog`, `_openai_catalog` (via `_openai_discovery_base_url`) and the simple
-# api-key fetchers (via `resolve_api_key_provider_credentials`). They already satisfy the
-# "no vendor egress when a relay is configured" invariant, so intercepting them would only
-# override correct, better-merged behaviour. Everything else is vendor-pinned (#121387).
-_RELAY_AWARE_CATALOG_FETCHERS = frozenset(
-    {"anthropic", "custom", "openai", "openai-api", "stepfun", "gmi"}
-)
+# Registry ids with no profile whose fetcher resolves `model.base_url` itself (`_openai_catalog` via
+# `_openai_discovery_base_url`); profiles declare it with ``ProviderProfile.relay_aware_catalog``.
+_RELAY_AWARE_CATALOG_FETCHERS = frozenset({"openai", "openai-api"})
 
 
 def _static_catalog(normalized: str, fetcher: Any) -> list[str]:
@@ -2373,7 +2466,7 @@ def _static_catalog(normalized: str, fetcher: Any) -> list[str]:
     # model, flux-*, ahead of its chat models).
     # A provider with a live fetcher that declined is serving a placeholder; one without any live
     # source is serving its authoritative catalog.
-    curated_static = (CuratedFallbackModels if fetcher is not None else list)(_PROVIDER_MODELS.get(normalized, []))
+    curated_static = (CuratedFallbackModels if fetcher is not None else list)(static_catalog(normalized))
     if normalized not in _MODELS_DEV_PREFERRED:
         return _chat_catalog_rows(_drop_delisted_opencode_models(normalized, curated_static))
     # models.dev keeps listing retired Zen ids too: filter after the merge, not before.
@@ -2395,24 +2488,23 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
     # canonical fetchers would send the provider credential to exactly the host the user
     # deliberately routed away from, recreating the bug on the failure path.
     relay = _configured_relay_base_url(provider or "")
-    if relay and normalized not in _RELAY_AWARE_CATALOG_FETCHERS:
+    if relay:
         relayed = _relay_model_catalog(normalized, relay)
         if relayed:
             return _chat_catalog_rows(relayed)
-        return _static_catalog(normalized, _PROVIDER_CATALOG_FETCHERS.get(normalized))
-    fetcher = _PROVIDER_CATALOG_FETCHERS.get(normalized)
+        return _static_catalog(normalized, _catalog_fetcher(normalized))
+    fetcher = _catalog_fetcher(normalized)
     if fetcher is not None:
         models = fetcher(normalized, force_refresh)
         if models is not None:
             return _chat_catalog_rows(models)
+        if _configured_relay_base_url(provider or "", respect_opt_in=False):  # declined relay: no vendor egress
+            return _static_catalog(normalized, fetcher)
     try:
         models = _profile_live_catalog(normalized)
     except Exception:
         models = None
-    if models is not None:
-        return _chat_catalog_rows(models)
-
-    return _static_catalog(normalized, fetcher)
+    return _chat_catalog_rows(models) if models is not None else _static_catalog(normalized, fetcher)
 
 
 # ---------------------------------------------------------------------------
@@ -2488,10 +2580,9 @@ def _spawn_swr_refresh(cache_key: str, refresh_fn=None) -> None:
         try:
             entry = (refresh_fn or _default_refresh)()
             if entry:
-                # Under the write lock: the GUI read path spawns one of these per stale provider, so
-                # the plain load-modify-save would let concurrent warms drop each other's rows.
-                with _cache_write_lock:
-                    _store_cache_entry(cache_key, entry)
+                # _store_cache_entry re-reads under the write lock: the GUI read path spawns one of these
+                # per stale provider, so a plain load-modify-save would let concurrent warms drop rows.
+                _store_cache_entry(cache_key, entry)
         except Exception:
             logger.debug("SWR refresh failed for %s", cache_key, exc_info=True)
         finally:
@@ -2524,24 +2615,16 @@ def _credential_fingerprint(provider: str) -> str:
         pcfg = PROVIDER_REGISTRY.get(provider)
         if pcfg is not None:
             for ev in getattr(pcfg, "api_key_env_vars", ()) or ():
-                parts.append(f"{ev}={os.environ.get(ev, '')}")
+                parts.append(f"{ev}={_provider_env(ev)}")
             bev = getattr(pcfg, "base_url_env_var", "") or ""
             if bev:
-                parts.append(f"{bev}={os.environ.get(bev, '')}")
+                parts.append(f"{bev}={_provider_env(bev)}")
     except Exception:
         pass
 
-    # External-process providers discover models through the launched program, so the command /
-    # argv env overrides identify the catalog the way an API key identifies an HTTP catalog.
-    try:
-        from providers import get_provider_profile
-        profile = get_provider_profile(provider)
-        if profile is not None and profile.auth_type == "external_process":
-            for ev in (*profile.process_command_env_vars, profile.process_args_env_var):
-                if ev:
-                    parts.append(f"{ev}={os.environ.get(ev, '')}")
-    except Exception:
-        pass
+    from hermes_cli.models_process_fingerprint import process_catalog_identity
+    process_profile, process_parts = process_catalog_identity(provider)
+    parts += process_parts
 
     # config.yaml's model.base_url changes the endpoint discovery probes (data-residency hosts)
     # without touching any env var, so it must change the fingerprint too.
@@ -2560,19 +2643,22 @@ def _credential_fingerprint(provider: str) -> str:
         except Exception:
             pass
 
+    if provider == "anthropic":  # route extra_headers (anthropic-workspace-id) at every endpoint discovery may probe
+        from hermes_cli.runtime_provider import anthropic_catalog_headers_identity
+        parts.append(anthropic_catalog_headers_identity(_get_model_config_dict()))
     if provider == "ollama":
         provider_cfg = _get_provider_config_dict("ollama")
         key_env = provider_cfg.get("key_env") or provider_cfg.get("api_key_env") or ""
         model_cfg = _get_model_config_dict()
         parts += [
-            f"OLLAMA_HOST={os.environ.get('OLLAMA_HOST', '')}",
+            f"OLLAMA_HOST={_provider_env('OLLAMA_HOST')}",
             "providers.ollama.base_url="
             f"{provider_cfg.get('base_url', '') or provider_cfg.get('api', '') or provider_cfg.get('url', '')}",
             f"providers.ollama.api_key={provider_cfg.get('api_key', '')}",
             f"providers.ollama.key_env={key_env}",
         ]
         if key_env:
-            parts.append(f"{key_env}={os.environ.get(str(key_env), '')}")
+            parts.append(f"{key_env}={_provider_env(str(key_env))}")
         parts += [
             f"model.provider={model_cfg.get('provider', '')}|model.base_url={model_cfg.get('base_url', '')}",
             "providers.ollama.extra_headers="
@@ -2580,8 +2666,9 @@ def _credential_fingerprint(provider: str) -> str:
         ]
 
     def _mtime_part(label: str, path) -> None:
+        from utils import file_cache_version  # hashed every time: keys a disk cache later processes read
         try:
-            parts.append(f"{label}@{os.stat(path).st_mtime_ns}")
+            parts.append(f"{label}@{file_cache_version(path, always_digest=True)}")
         except FileNotFoundError:
             parts.append(f"{label}@missing")
         except Exception:
@@ -2590,8 +2677,12 @@ def _credential_fingerprint(provider: str) -> str:
     profile_credential = _profile_probe_credential(provider)
     if provider == "openai-codex":
         from hermes_cli.codex_models import codex_catalog_credential_identity
-
         parts.append(f"codex_identity={codex_catalog_credential_identity()}")
+    elif process_profile is not None:
+        # Only the profile's own files: the vendor CLI rewrites its token file on every refresh (#129094).
+        for rel in process_profile.catalog_credential_files:
+            path = os.path.expanduser(rel)
+            _mtime_part(path, path)
     elif profile_credential is not None:
         # The generic profile probe reads exactly this key + base URL; a write to an unrelated
         # shared credential file (auth.json pool state) must not orphan its live row (t_9523d203).
@@ -2603,8 +2694,9 @@ def _credential_fingerprint(provider: str) -> str:
                 _mtime_part(rel, get_hermes_home() / rel)
         except Exception:
             pass
-        for rel in ("~/.codex/auth.json", "~/.claude/.credentials.json",
-                    "~/.config/github-copilot/hosts.json", "~/.minimax/credentials.json"):
+        from providers import list_providers
+        profile_files = [rel for profile in list_providers() for rel in profile.catalog_credential_files]
+        for rel in ("~/.codex/auth.json", "~/.claude/.credentials.json", *profile_files, "~/.minimax/credentials.json"):
             path = os.path.expanduser(rel)
             _mtime_part(path, path)
 
@@ -2617,7 +2709,7 @@ def _credential_fingerprint(provider: str) -> str:
 def _profile_probe_credential(provider: str) -> Optional[str]:
     """``api_key|base_url`` that :func:`_profile_live_catalog` probes *provider* with, or ``None``
     when its catalog comes from somewhere else (a dedicated fetcher, a relay, a non-api-key auth)."""
-    if provider in _PROVIDER_CATALOG_FETCHERS:
+    if _catalog_fetcher(provider) is not None:
         return None
     try:
         from providers import get_provider_profile
@@ -2625,7 +2717,7 @@ def _profile_probe_credential(provider: str) -> Optional[str]:
         profile = get_provider_profile(provider)
         if profile is None or profile.auth_type != "api_key" or not profile.base_url:
             return None
-        if _configured_relay_base_url(provider):
+        if _configured_relay_base_url(provider, respect_opt_in=False):
             return None
         api_key, base_url = _api_key_credentials(provider)
         return f"{api_key}|{base_url or profile.base_url}"
@@ -2641,9 +2733,6 @@ def _load_provider_models_cache() -> dict:
         return {}
 
 
-_cache_write_lock = threading.Lock()
-
-
 def _save_provider_models_cache(data: dict) -> None:
     """Persist the cache dict. Best-effort — silent on any error."""
     try:
@@ -2652,30 +2741,21 @@ def _save_provider_models_cache(data: dict) -> None:
         pass
 
 
-def _store_cache_entry(cache_key: str, entry: dict, cache: Optional[dict] = None) -> None:
-    """Write one row into the disk cache (reloading the latest state unless ``cache`` is given)."""
-    if cache is None:
+def _store_cache_entry(cache_key: str, entry: dict) -> None:
+    """Write one row into the disk cache, re-reading it under the thread + cross-process locks: a slow
+    fetch worker or another process must never write back the snapshot it loaded before fetching.
+    A curated ``fallback`` row never replaces a live row for the same credentials that landed meanwhile."""
+    from hermes_cli.models_cache_lock import write_under_cache_lock
+
+    def write_row() -> None:
         cache = _load_provider_models_cache()
-    cache[cache_key] = entry
-    _save_provider_models_cache(cache)
-
-
-def update_provider_cache_entry(provider: str, models: list[str]) -> None:
-    """Thread-safe single-entry update for parallel prefetch workers: load-modify-save under a lock
-    so concurrent fetches don't clobber each other's rows. Best-effort, silent on any error.
-    A :class:`CuratedFallbackModels` result keeps its ``fallback`` flag and never replaces a live row."""
-    try:
-        normalized = normalize_provider(provider) or (provider or "")
-        if not normalized or not models:
+        current = cache.get(cache_key)
+        if entry.get("fallback") and _cache_entry_valid(current, entry["fp"]) and not current.get("fallback"):
             return
-        fp = _credential_fingerprint(normalized)
-        with _cache_write_lock:
-            cache = _load_provider_models_cache()
-            entry = _live_result_entry(fp, models, cache.get(normalized))
-            if entry is not None:
-                _store_cache_entry(normalized, entry, cache)
-    except Exception:
-        pass
+        cache[cache_key] = entry
+        _save_provider_models_cache(cache)
+
+    write_under_cache_lock(_provider_models_cache_path(), write_row)
 
 
 def _normalized_cache_slug(provider: Optional[str]) -> str:
@@ -2685,8 +2765,10 @@ def _normalized_cache_slug(provider: Optional[str]) -> str:
 
 
 def _model_requires_account_discovery(provider: Optional[str], model: str) -> bool:
-    """Astra names cannot confer API/OAuth entitlement through picker state."""
-    return _normalized_cache_slug(provider) in {"openai", "openai-api", "openai-codex"} and is_astra_model(model)
+    from hermes_cli.codex_models import codex_model_requires_account_discovery
+    slug = _normalized_cache_slug(provider)
+    return codex_model_requires_account_discovery(model) if slug == "openai-codex" else (
+        slug in {"openai", "openai-api"} and is_astra_model(model))
 
 
 def cached_provider_model_ids(
@@ -2695,10 +2777,8 @@ def cached_provider_model_ids(
     """Disk-cached :func:`provider_model_ids`: fresh cache hit, else live fetch persisting a non-empty
     result. Always returns a list.
 
-    ``non_blocking`` marks the GUI read path (``model.options``): it NEVER waits on a provider probe.
-    A same-credentials row of any age is served as-is and a daemon thread warms the next open; a
-    cold/mismatched row returns ``[]`` so the caller keeps its curated list. One degraded provider
-    (hanging or timing-out ``/v1/models``) therefore delays nothing but itself (#114215)."""
+    ``non_blocking`` never waits for a provider probe (#114215). A non-fallback row keeps
+    advertising account-discovered models while stale: the SWR refresh revalidates it."""
     normalized = _normalized_cache_slug(provider)
     if not normalized:
         return []
@@ -2711,15 +2791,16 @@ def cached_provider_model_ids(
 
     if not force_refresh:
         tier = _disk_serve_tier(entry, fp, now, is_ollama=is_ollama, ttl_seconds=ttl_seconds)
-        if tier is not None:
+        if tier is not None and entry is not None:
             if tier == "stale":
                 _spawn_swr_refresh(normalized)
-            return _chat_catalog_rows(_cached_rows(entry))
+            verified = not entry.get("fallback")  # same-fp real catalog: verified, SWR revalidates it
+            rows = _cached_rows(entry)
+            return _chat_catalog_rows(type(rows)(
+                m for m in rows if verified or not _model_requires_account_discovery(normalized, m)))
 
     if non_blocking and not force_refresh:
-        # Read path: never touch the network in the caller's thread. A same-credentials row past the
-        # SWR window is still served (hour-old catalog beats an empty picker) while a daemon thread
-        # warms the next open; a cold row returns [] and the caller falls back to its curated list.
+        # Serve same-credential hints past the SWR window while the daemon warms the next open.
         _spawn_swr_refresh(normalized)
         if _cache_entry_valid(entry, fp, allow_empty=is_ollama):
             return _chat_catalog_rows([
@@ -2732,14 +2813,14 @@ def cached_provider_model_ids(
         fresh = _live_result_entry(fp, live, entry, now)
         if fresh is None:
             # The live fetch degraded to the curated list; the account's real catalog is on disk.
-            return _chat_catalog_rows([model for model in entry["models"] if not _model_requires_account_discovery(normalized, model)])
-        _store_cache_entry(normalized, fresh, cache)
+            return _chat_catalog_rows([model for model in (entry["models"] if entry is not None else []) if not _model_requires_account_discovery(normalized, model)])
+        _store_cache_entry(normalized, fresh)
         return _chat_catalog_rows(type(live)(live))
 
     if is_ollama:
         if _ollama_native_probe_reachable():
             # A reachable empty native catalog is authoritative; do not resurrect a stale disk catalog.
-            _store_cache_entry(normalized, _cache_entry(fp, [], now), cache)
+            _store_cache_entry(normalized, _cache_entry(fp, [], now))
             return []
         # A failed/non-native probe is not authoritative: keep a stale catalog rather than blanking
         # the picker during a transient outage.
@@ -2766,26 +2847,36 @@ def clear_provider_models_cache(provider: Optional[str] = None) -> None:
     """Drop one provider's cache entry, or wipe the whole cache (``provider=None``). Used by
     ``/model --refresh`` and ``hermes model --refresh``."""
     try:
-        # Native Ollama tags are keyed by root URL, not provider slug — a targeted refresh can't
-        # identify the root from the name alone, so clear this small in-process cache every time.
+        from hermes_cli.model_catalog import clear_fetch_backoff
+        clear_fetch_backoff()  # a recovered catalog is fetched now, not after the offline backoff
+        # Native Ollama tags are keyed by root URL, not provider slug: clear them on every refresh.
         _OLLAMA_LOCAL_MODELS_CACHE.clear()
         _OLLAMA_LOCAL_PROBE_FAILURE_CACHE.clear()
         _OLLAMA_LOCAL_PROBE_REACHABLE.clear()
-        # A fresh copilot-acp CLI login must be visible to the next /model switch (this helper is
-        # what ``--refresh`` runs): don't let the 5-min session memo (or its failure memo) serve
-        # a stale signed-out probe past an explicit refresh.
-        global _copilot_acp_session_memo
-        _copilot_acp_session_memo = None
-        if provider is None:
-            path = _provider_models_cache_path()
-            if path.exists():
-                path.unlink()
-            return
-        cache = _load_provider_models_cache()
-        normalized = _normalized_cache_slug(provider)
-        if normalized in cache:
-            del cache[normalized]
-            _save_provider_models_cache(cache)
+        # Provider-owned in-process memos (e.g. an external CLI's session catalog) must re-probe so a
+        # fresh login shows on the next switch.
+        from providers import list_providers
+        for profile in list_providers():
+            profile.invalidate_catalog_cache()
+        from hermes_cli.models_cache_lock import write_under_cache_lock
+        path = _provider_models_cache_path()
+
+        # Under the cache lock like every other writer: a locked writer that loaded the cache
+        # before this clear would otherwise save its snapshot after it, bringing the row back.
+        def clear_file() -> None:
+            if provider is None:
+                if path.exists():
+                    path.unlink()
+                return
+            cache = _load_provider_models_cache()
+            normalized = _normalized_cache_slug(provider)
+            if normalized in cache:
+                del cache[normalized]
+                _save_provider_models_cache(cache)
+
+        write_under_cache_lock(path, clear_file)
+        if provider is None or _normalized_cache_slug(provider) == "openrouter":
+            _openrouter_catalog_disk_path().unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -2812,16 +2903,13 @@ def _fetch_anthropic_models(
     timeout: float = 5.0, *, base_url: Optional[str] = None, api_key: Optional[str] = None
 ) -> Optional[list[str]]:
     """Sorted model ids from the Anthropic /v1/models endpoint, or None. Credentials: explicit
-    ``api_key``, else ``resolve_anthropic_token()`` (env / OAuth / Claude Code), else a read-only
-    API-key credential_pool entry."""
-    try:
-        from agent.anthropic_credentials import resolve_anthropic_token, _is_oauth_token
-    except ImportError:
-        return None
-
-    resolved_base_url = base_url
-    token = (api_key or "").strip() or resolve_anthropic_token()
-    if not token:
+    ``api_key``, else ``anthropic_discovery_token`` (the Foundry key at azure.com, else env / OAuth /
+    Claude Code), else (off Foundry) a read-only API-key credential_pool entry."""
+    from agent.anthropic_credentials import _is_oauth_token
+    from hermes_cli.config import get_custom_provider_extra_headers
+    from hermes_cli.runtime_provider import anthropic_discovery_token  # Foundry: never the OAuth token (#154242)
+    resolved_base_url, token = base_url, anthropic_discovery_token(api_key, base_url)
+    if token == "":
         # A pool credential and its endpoint are one security boundary — never pair the pool key
         # with a caller-provided endpoint.
         token, resolved_base_url = _resolve_anthropic_pool_catalog_credentials()
@@ -2839,6 +2927,10 @@ def _fetch_anthropic_models(
 
     url = _anthropic_models_url(resolved_base_url)
     try:
+        # Inference's route-scoped extra_headers (anthropic-workspace-id, ...) ride every page and
+        # retry; "anthropic-beta" is canonicalized so the retry below edits the configured value.
+        for key, value in get_custom_provider_extra_headers(resolved_base_url or "https://api.anthropic.com").items():
+            headers["anthropic-beta" if key.lower() == "anthropic-beta" else key] = value
         try:
             data = _get_json(url, timeout=timeout, headers=headers)
         except urllib.error.HTTPError as http_err:
@@ -2852,9 +2944,8 @@ def _fetch_anthropic_models(
                 body_text = ""
             if not ("long context beta" in body_text and "not yet available" in body_text):
                 raise
-            headers["anthropic-beta"] = ",".join(
-                [b for b in _common_betas() if b != _CONTEXT_1M_BETA] + list(_OAUTH_ONLY_BETAS)
-            )
+            kept = (beta.strip() for beta in headers.get("anthropic-beta", "").split(","))
+            headers["anthropic-beta"] = ",".join(beta for beta in kept if beta and beta != _CONTEXT_1M_BETA)
             data = _get_json(url, timeout=timeout, headers=headers)
         models = [m["id"] for m in data.get("data", []) if m.get("id")]
         seen_cursors: set[str] = set()
@@ -2868,236 +2959,8 @@ def _fetch_anthropic_models(
         # opus, then sonnet, then haiku; alphabetical within tier.
         return sorted(models, key=lambda m: ("opus" not in m, "sonnet" not in m, "haiku" not in m, m))
     except Exception as e:
-        logger.debug("Failed to fetch Anthropic models: %s", e)
+        logger.debug("Failed to fetch Anthropic models (%s)", type(e).__name__)
         return None
-
-
-def _payload_items(payload: Any) -> list[dict[str, Any]]:
-    data = payload.get("data", []) if isinstance(payload, dict) else payload
-    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
-
-
-def copilot_default_headers(*, is_agent_turn: bool = True) -> dict[str, str]:
-    """Standard headers for Copilot API requests."""
-    try:
-        from hermes_cli.copilot_auth import copilot_request_headers
-        return copilot_request_headers(is_agent_turn=is_agent_turn)
-    except ImportError:
-        return {
-            "Editor-Version": COPILOT_EDITOR_VERSION,
-            "User-Agent": "HermesAgent/1.0",
-            "Openai-Intent": "conversation-edits",
-            "x-initiator": "agent" if is_agent_turn else "user"}
-
-
-_COPILOT_CHAT_ENDPOINTS = {"/chat/completions", "/responses", "/v1/messages"}
-
-
-def _copilot_catalog_item_is_text_model(
-    item: dict[str, Any], *, ignore_picker_flag: bool = False) -> bool:
-    if not str(item.get("id") or "").strip():
-        return False
-    if not ignore_picker_flag and item.get("model_picker_enabled") is False:
-        return False
-    capabilities = item.get("capabilities")
-    if isinstance(capabilities, dict):
-        model_type = str(capabilities.get("type") or "").strip().lower()
-        if model_type and model_type != "chat":
-            return False
-    supported_endpoints = item.get("supported_endpoints")
-    if isinstance(supported_endpoints, list):
-        endpoints = {e for endpoint in supported_endpoints if (e := str(endpoint).strip())}
-        if endpoints and not endpoints & _COPILOT_CHAT_ENDPOINTS:
-            return False
-    return True
-
-
-def _copilot_text_models(items: list[dict[str, Any]], *, ignore_picker_flag: bool = False) -> list[dict[str, Any]]:
-    """Chat-capable catalog rows, deduped by id, in catalog order."""
-    models: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for item in items:
-        model_id = str(item.get("id") or "").strip()
-        if model_id in seen_ids:
-            continue
-        if not _copilot_catalog_item_is_text_model(item, ignore_picker_flag=ignore_picker_flag):
-            continue
-        seen_ids.add(model_id)
-        models.append(item)
-    return models
-
-
-# Short-TTL cache of the filtered GitHub Copilot /models catalog (picker + context/normalize helpers
-# share it). Keyed by the api_key of the successful fetch so a credential swap never serves the
-# previous account's catalog; monotonic clock; lock-free (a race at worst duplicates one fetch).
-_github_model_catalog_cache: Optional[list[dict[str, Any]]] = None
-_github_model_catalog_cache_key: Optional[str] = None
-_github_model_catalog_cache_time: float = float("-inf")
-_GITHUB_MODEL_CATALOG_CACHE_TTL = 300  # 5 minutes
-
-
-def fetch_github_model_catalog(
-    api_key: Optional[str] = None, timeout: float = 5.0) -> Optional[list[dict[str, Any]]]:
-    """Fetch the live GitHub Copilot model catalog for this account."""
-    global _github_model_catalog_cache, _github_model_catalog_cache_key
-    global _github_model_catalog_cache_time
-
-    if (
-        _github_model_catalog_cache is not None
-        and _github_model_catalog_cache_key == api_key
-        and (time.monotonic() - _github_model_catalog_cache_time) < _GITHUB_MODEL_CATALOG_CACHE_TTL
-    ):
-        return copy.deepcopy(_github_model_catalog_cache)  # deep: callers must not mutate cached dicts
-
-    attempts: list[dict[str, str]] = []
-    if api_key:
-        attempts.append({**copilot_default_headers(), "Authorization": f"Bearer {api_key}"})
-    attempts.append(copilot_default_headers())
-
-    for headers in attempts:
-        try:
-            items = _payload_items(_get_json(COPILOT_MODELS_URL, timeout=timeout, headers=headers))
-        except Exception:
-            continue
-        models = _copilot_text_models(items)
-        if not models and items:
-            # GitHub has been observed returning ``model_picker_enabled: false`` for EVERY model on
-            # some accounts, which would strand the picker on the stale curated fallback. The flag
-            # is a display hint, not an availability contract — retry without it (chat/endpoint
-            # checks still apply).
-            models = _copilot_text_models(items, ignore_picker_flag=True)
-        if models:
-            _github_model_catalog_cache = copy.deepcopy(models)
-            _github_model_catalog_cache_key = api_key
-            _github_model_catalog_cache_time = time.monotonic()
-            return models
-    return None
-
-
-# ─── Copilot catalog context-window helpers ───
-
-# Module-level cache: {model_id: max_prompt_tokens}
-_copilot_context_cache: dict[str, int] = {}
-_copilot_context_cache_time: float = 0.0
-_copilot_context_cache_key: Optional[str] = None  # fingerprint of the api_key the entry was fetched with
-_COPILOT_CONTEXT_CACHE_TTL = 3600  # 1 hour
-
-
-def get_copilot_model_context(model_id: str, api_key: Optional[str] = None) -> Optional[int]:
-    """``max_prompt_tokens`` for a Copilot model from the live /models API (cached in-process 1h; a
-    miss on a fresh cache does not re-fetch), or None."""
-    global _copilot_context_cache, _copilot_context_cache_time, _copilot_context_cache_key
-
-    # Keyed on the credential like fetch_github_model_catalog: the catalog (and its limits) is
-    # per-account, so another profile's token must not be served this entry.
-    from agent.credential_persistence import fingerprint_secret_value
-    key_fp = fingerprint_secret_value(api_key)
-    if (_copilot_context_cache and _copilot_context_cache_key == key_fp
-            and (time.time() - _copilot_context_cache_time < _COPILOT_CONTEXT_CACHE_TTL)):
-        return _copilot_context_cache.get(model_id)
-
-    catalog = fetch_github_model_catalog(api_key=api_key)
-    if not catalog:
-        return None
-    cache: dict[str, int] = {}
-    for item in catalog:
-        mid = str(item.get("id") or "").strip()
-        max_prompt = ((item.get("capabilities") or {}).get("limits") or {}).get("max_prompt_tokens")
-        if mid and isinstance(max_prompt, int) and max_prompt > 0:
-            cache[mid] = max_prompt
-    _copilot_context_cache = cache
-    _copilot_context_cache_time = time.time()
-    _copilot_context_cache_key = key_fp
-    return cache.get(model_id)
-
-
-def _is_github_models_base_url(base_url: Optional[str]) -> bool:
-    return (base_url or "").strip().rstrip("/").lower().startswith(
-        (COPILOT_BASE_URL, "https://models.github.ai/inference", "https://models.inference.ai.azure.com")
-    )
-
-
-def _fetch_github_models(api_key: Optional[str] = None, timeout: float = 5.0) -> Optional[list[str]]:
-    catalog = fetch_github_model_catalog(api_key=api_key, timeout=timeout)
-    return [item.get("id", "") for item in catalog if item.get("id")] if catalog else None
-
-
-def _copilot_catalog_ids(
-    catalog: Optional[list[dict[str, Any]]] = None, api_key: Optional[str] = None) -> set[str]:
-    if catalog is None and api_key:
-        catalog = fetch_github_model_catalog(api_key=api_key)
-    return {mid for item in (catalog or []) if (mid := str(item.get("id") or "").strip())}
-
-
-def normalize_copilot_model_id(
-    model_id: Optional[str], *, catalog: Optional[list[dict[str, Any]]] = None,
-    api_key: Optional[str] = None) -> str:
-    raw = str(model_id or "").strip()
-    if not raw:
-        return ""
-
-    catalog_ids = _copilot_catalog_ids(catalog=catalog, api_key=api_key)
-    alias = _COPILOT_MODEL_ALIASES.get(raw)
-    if alias:
-        return alias
-
-    candidates = [raw]
-    if "/" in raw:
-        candidates.append(raw.split("/", 1)[1].strip())
-    if raw.endswith(("-mini", "-nano", "-chat")):
-        candidates.append(raw[:-5])
-
-    seen: set[str] = set()
-    for candidate in candidates:
-        if not candidate or candidate in seen:
-            continue
-        seen.add(candidate)
-        if candidate in _COPILOT_MODEL_ALIASES:
-            return _COPILOT_MODEL_ALIASES[candidate]
-        if candidate in catalog_ids:
-            return candidate
-
-    if "/" in raw:
-        stripped = raw.split("/", 1)[1].strip()
-        # Enterprise BYOK custom models expose ``owner/sub/model`` ids (two
-        # slashes). A strip guess that still contains "/" cannot be a Copilot
-        # id, so pass the input through untouched instead of corrupting it.
-        if stripped and "/" not in stripped:
-            return stripped
-    return raw
-
-
-def _github_reasoning_efforts_for_model_id(model_id: str) -> list[str]:
-    raw = (model_id or "").strip().lower()
-    if raw.startswith(("openai/o1", "openai/o3", "openai/o4", "o1", "o3", "o4")):
-        return list(COPILOT_REASONING_EFFORTS_O_SERIES)
-    normalized = normalize_copilot_model_id(model_id).lower()
-    if is_astra_model(normalized):
-        return list(CODEX_ASTRA_EFFORTS)
-    if normalized.startswith("gpt-5"):
-        return list(COPILOT_REASONING_EFFORTS_GPT5)
-    return []
-
-
-def _should_use_copilot_responses_api(model_id: str) -> bool:
-    """opencode's ``shouldUseCopilotResponsesApi``: GPT-5+ uses the Responses API except
-    ``gpt-5-mini``; non-GPT models (Claude, Gemini, ...) use Chat Completions."""
-    match = re.match(r"^gpt-(\d+)", model_id)
-    return bool(match) and int(match.group(1)) >= 5 and not model_id.startswith("gpt-5-mini")
-
-
-def copilot_model_api_mode(
-    model_id: Optional[str], *, catalog: Optional[list[dict[str, Any]]] = None,
-    api_key: Optional[str] = None) -> str:
-    """API mode for a Copilot model from the id pattern (opencode's approach). Copilot's Claude models
-    go through its OpenAI-compatible chat endpoint, not the native Anthropic adapter: the catalog may
-    advertise /v1/messages but the Copilot token/header scheme lives in the OpenAI client path."""
-    if catalog is None and api_key:  # fetch once so normalize + endpoint check share it
-        catalog = fetch_github_model_catalog(api_key=api_key)
-    normalized = normalize_copilot_model_id(model_id, catalog=catalog, api_key=api_key)
-    if normalized and _should_use_copilot_responses_api(normalized):
-        return "codex_responses"
-    return "chat_completions"
 
 
 def azure_foundry_model_api_mode(model_name: Optional[str]) -> Optional[str]:
@@ -3142,12 +3005,12 @@ def normalize_opencode_model_id(provider_id: Optional[str], model_id: Optional[s
 
 # Per-family (model-id prefix → api_mode) routing from OpenCode's published Zen/Go endpoint
 # tables, checked in order. GPT/Codex/Grok and Muse Spark use /v1/responses (Muse Spark 503s on
-# chat/completions); Claude (Zen), MiniMax (Go), Union Alpha, and Qwen use /v1/messages;
+# chat/completions); Claude, MiniMax (Go), Union Alpha, and Qwen use /v1/messages;
 # everything else falls through to /v1/chat/completions.
 _OPENCODE_API_MODE_PREFIXES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
     "opencode-go": (
         (("gpt-", "grok-", "muse-spark"), "codex_responses"),
-        (("minimax-", "qwen", "union-alpha"), "anthropic_messages")),
+        (("claude-", "minimax-", "qwen", "union-alpha"), "anthropic_messages")),
     "opencode-zen": (
         (("claude-", "union-alpha"), "anthropic_messages"), (("gpt-", "grok-", "muse-spark"), "codex_responses"),
         (("qwen",), "anthropic_messages"))}
@@ -3194,32 +3057,6 @@ def normalize_opencode_base_url(
     elif official and not path.endswith("/v1"):
         path += "/v1"
     return urllib.parse.urlunparse(parsed._replace(path=path))
-
-
-def github_model_reasoning_efforts(
-    model_id: Optional[str], *, catalog: Optional[list[dict[str, Any]]] = None,
-    api_key: Optional[str] = None) -> list[str]:
-    """Return supported reasoning-effort levels for a Copilot-visible model."""
-    normalized = normalize_copilot_model_id(model_id, catalog=catalog, api_key=api_key)
-    if not normalized:
-        return []
-
-    if catalog is None and api_key:
-        catalog = fetch_github_model_catalog(api_key=api_key)
-    catalog_entry = next((item for item in catalog if item.get("id") == normalized), None) if catalog else None
-    if catalog_entry is not None:
-        capabilities = catalog_entry.get("capabilities")
-        if isinstance(capabilities, dict):
-            # Structured catalog: the advertised list is authoritative (empty when absent).
-            supports = capabilities.get("supports")
-            efforts = supports.get("reasoning_effort") if isinstance(supports, dict) else None
-            if not isinstance(efforts, list):
-                return []
-            return list(dict.fromkeys(e for effort in efforts if (e := str(effort).strip().lower())))
-        # Legacy list-shaped capabilities: only a "reasoning" tag unlocks the pattern defaults.
-        if "reasoning" not in {str(c).strip().lower() for c in catalog_entry.get("capabilities", [])}:
-            return []
-    return _github_reasoning_efforts_for_model_id(str(model_id or normalized))
 
 
 # Negative cache: monotonic timestamp of the last timed-out probe, keyed
@@ -3303,9 +3140,12 @@ def probe_api_models(
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
         return _probe_result(None, None, "")
-    if _is_github_models_base_url(normalized):
-        models = _fetch_github_models(api_key=api_key, timeout=timeout)
-        return _probe_result(models, COPILOT_MODELS_URL, COPILOT_BASE_URL)
+    from providers import profile_for_host
+
+    owner = profile_for_host(normalized, metadata=True)
+    owned = owner.probe_models(base_url=normalized, api_key=api_key, timeout=timeout) if owner else None
+    if owned is not None:
+        return _probe_result(*owned)
 
     alternate_base = normalized[:-3].rstrip("/") if normalized.endswith("/v1") else normalized + "/v1"
     candidates: list[tuple[str, bool]] = [(normalized, False)]
@@ -3324,16 +3164,14 @@ def probe_api_models(
                 None, normalized.rstrip("/") + "/models", normalized,
                 alternate_base if alternate_base != normalized else None, failure="timeout",
                 tried_urls=[c.rstrip("/") + "/models" for c, _fb in candidates])
-    headers: dict[str, str] = {"User-Agent": _HERMES_USER_AGENT}
+    headers: dict[str, str] = {"User-Agent": hermes_user_agent()}
     if urllib.parse.urlparse(normalized).hostname == "generativelanguage.googleapis.com":
-        headers["X-Goog-Api-Client"] = f"hermes-agent/{get_version_info().base_version}"
+        headers["X-Goog-Api-Client"] = hermes_user_agent("hermes-agent")
     if api_key and api_mode == "anthropic_messages":
         headers["x-api-key"] = api_key
         headers["anthropic-version"] = "2023-06-01"
     elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    if normalized.startswith(COPILOT_BASE_URL):
-        headers.update(copilot_default_headers())
     if isinstance(request_headers, dict):
         # Per-provider custom headers can contain secrets: merge last so endpoint config wins; never log.
         from hermes_cli.config import normalize_extra_headers
@@ -3437,19 +3275,19 @@ _deepinfra_catalog_neg_cache: dict[str, float] = {}
 _DEEPINFRA_CATALOG_NEG_TTL = 60.0  # seconds
 
 
-def _deepinfra_env(key: str) -> str:
-    """Profile-scoped ``.env``/environ read: under a multiplexed turn the launch env is not this profile's."""
-    from hermes_cli.config import get_env_value_prefer_dotenv
-    return (get_env_value_prefer_dotenv(key) or "").strip()
+def _provider_env(key: str) -> str:
+    """Provider key/base-URL read through the profile secret scope: the launch env is not this profile's."""
+    from hermes_cli.model_switch import _scoped_key_env
+    return _scoped_key_env(key)
 
 
 def _deepinfra_catalog_url() -> tuple[str, str]:
     """Return ``(cache_key, full_url)`` for the DeepInfra catalog endpoint. The key carries the
     api-key fingerprint: the catalog is user-scoped (private fine-tunes), so two profiles with
     different keys must not share an entry."""
-    base = (_deepinfra_env("DEEPINFRA_BASE_URL") or _DEEPINFRA_DEFAULT_BASE_URL).rstrip("/")
+    base = (_provider_env("DEEPINFRA_BASE_URL") or _DEEPINFRA_DEFAULT_BASE_URL).rstrip("/")
     from agent.credential_persistence import fingerprint_secret_value
-    fp = fingerprint_secret_value(_deepinfra_env("DEEPINFRA_API_KEY")) or "anon"
+    fp = fingerprint_secret_value(_provider_env("DEEPINFRA_API_KEY")) or "anon"
     return f"{base}#{fp}", f"{base}/models?{_DEEPINFRA_MODELS_QUERY}"
 
 
@@ -3465,8 +3303,8 @@ def _fetch_deepinfra_catalog(
         if last_fail is not None and (time.monotonic() - last_fail) < _DEEPINFRA_CATALOG_NEG_TTL:
             return None
 
-    headers: dict[str, str] = {"User-Agent": _HERMES_USER_AGENT}
-    api_key = _deepinfra_env("DEEPINFRA_API_KEY")
+    headers: dict[str, str] = {"User-Agent": hermes_user_agent()}
+    api_key = _provider_env("DEEPINFRA_API_KEY")
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
@@ -3526,21 +3364,21 @@ def deepinfra_model_ids(tag: str, *, force_refresh: bool = False) -> list[str]:
 def deepinfra_base_url(section: Optional[dict] = None) -> str:
     """DeepInfra base URL: config-section ``base_url`` → ``DEEPINFRA_BASE_URL`` env → default; stripped."""
     candidate = section.get("base_url") if isinstance(section, dict) else None
-    value = candidate or _deepinfra_env("DEEPINFRA_BASE_URL") or _DEEPINFRA_DEFAULT_BASE_URL
+    value = candidate or _provider_env("DEEPINFRA_BASE_URL") or _DEEPINFRA_DEFAULT_BASE_URL
     return str(value).strip().rstrip("/")
 
 
 def _fetch_ai_gateway_models(timeout: float = 5.0) -> Optional[list[str]]:
     """Fetch available language models with tool-use from AI Gateway."""
-    api_key = os.getenv("AI_GATEWAY_API_KEY", "").strip()
+    api_key = _provider_env("AI_GATEWAY_API_KEY")
     if not api_key:
         return None
-    base_url = os.getenv("AI_GATEWAY_BASE_URL", "").strip()
+    base_url = _provider_env("AI_GATEWAY_BASE_URL")
     if not base_url:
         from hermes_constants import AI_GATEWAY_BASE_URL
         base_url = AI_GATEWAY_BASE_URL
 
-    headers = {"Authorization": f"Bearer {api_key}", "User-Agent": _HERMES_USER_AGENT}
+    headers = {"Authorization": f"Bearer {api_key}", "User-Agent": hermes_user_agent()}
     try:
         url = base_url.rstrip("/") + "/models"
         data = _get_json(url, timeout=timeout, headers=headers)
@@ -3574,7 +3412,7 @@ def _custom_endpoint_fingerprint(
 
 
 def _cache_entry_valid(
-    entry: Any, fp: str, *, allow_empty: bool = False) -> "TypeGuard[dict[str, Any]]":
+    entry: Any, fp: str, *, allow_empty: bool = False) -> TypeGuard[dict[str, Any]]:
     """Well-formed cache row for fingerprint *fp*. Requires a numeric ``at`` so corrupt disk state
     degrades to a cache miss instead of raising; empty model lists are valid only when the caller
     opts into an authoritative empty catalog."""
@@ -3674,7 +3512,7 @@ def cached_fetch_api_models(
     live = _live()
     if live or isinstance(live, _NativePickerModelList):
         stored = _entry(live, now)
-        _store_cache_entry(cache_key, stored, cache)
+        _store_cache_entry(cache_key, stored)
         return _catalog(stored)
     # Live returned nothing (offline, timeout, auth hiccup): a stale same-fingerprint entry beats it
     # (non-empty only: an empty native row is not worth resurrecting over the generic fallback).

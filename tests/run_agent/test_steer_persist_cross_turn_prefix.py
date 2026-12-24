@@ -21,25 +21,28 @@ turn N with the first request of turn N+1 using the blackbox comparator.
 
 import copy
 import json
+import sqlite3
 
 from agent.agent_runtime_helpers import _prepend_corruption_marker
-from agent.context_compressor import ContextCompressor, _estimate_msg_budget_tokens, salvage_grown_transcript
-from agent.model_metadata import estimate_messages_tokens_rough
+from agent.context_compressor import ContextCompressor, salvage_grown_transcript
 from agent.prompt_builder import STEER_MARKER_OPEN
+from agent.session_persistence import sync_rewritten_tool_rows
 from agent.replay_cleanup import _INTERRUPTED_NOTICES
 from agent.tool_dispatch_helpers import make_tool_result_message
 from agent.tool_executor import _finalize_tool_batch
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
+from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
-    SessionDB,
     _attach_real_session_db,
     _make_agent,
     _mock_response,
     _mock_tool_call,
     _no_swallowed_tool_repersist_failure,  # noqa: F401 - autouse here too
 )
-from tools.budget_config import BudgetConfig
-from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
+from tools.results import BudgetConfig
+from session_rules.tool_outcomes import is_interrupted_tool_result
+from tests.fixtures.storage_read import transcript_rows
+from tools.results import PERSISTED_OUTPUT_TAG
 from unittest.mock import patch
 
 BIG_OUTPUT = "BIG-OUTPUT-LINE\n" * 400
@@ -50,9 +53,7 @@ def _reload(db_path, session_id):
     # Same call as gateway/session.py's live-replay transcript load.
     db = SessionDB(db_path=db_path)
     try:
-        return db.get_messages_as_conversation(
-            session_id, include_timestamp=True, repair_alternation=True
-        )
+        return db.get_messages_as_conversation(session_id, repair_alternation=True)
     finally:
         db.close()
 
@@ -152,24 +153,21 @@ def test_steered_turn_reload_keeps_steer_and_prefix(tmp_path):
 
 def test_budget_replaced_tool_result_reload_replays_what_was_sent(tmp_path):
     """The per-turn output budget swaps an already-flushed result for a spill reference. The reload must
-    replay the reference the model saw, not the full output (t_b659ba64)."""
+    replay the reference the model saw, not the full output (t_b659ba64): the row is rewritten to it and the
+    full output stays in the archived twin and the spill file."""
     sent_n, sent_n1, history = _two_turns(tmp_path, output=BIG_OUTPUT, turn_budget=1000)
 
     tool_sent = [m for m in sent_n[-1]["messages"] if m.get("role") == "tool"][-1]["content"]
     assert PERSISTED_OUTPUT_TAG in tool_sent and BIG_OUTPUT not in tool_sent
     tool_row = [m for m in history if m.get("role") == "tool"][-1]
-    assert BIG_OUTPUT in tool_row["content"]  # the output as first written stays
-    assert tool_row["api_content"] == tool_sent
-    # The compaction estimators charge the reference that ships, not the stored output.
-    as_sent = {k: v for k, v in {**tool_row, "content": tool_sent}.items() if k != "api_content"}
-    assert estimate_messages_tokens_rough([tool_row]) == estimate_messages_tokens_rough([as_sent])
-    assert _estimate_msg_budget_tokens(tool_row) == _estimate_msg_budget_tokens(as_sent)
+    assert tool_row["content"] == tool_sent and not tool_row.get("api_content")
     assert _turn_boundary_violations(sent_n[-1], sent_n1[0]) == []
 
 
-def test_interrupted_command_notice_is_not_hidden_by_the_spill_sidecar(tmp_path):
-    """Default budget, five ~42,000 character results, the last one interrupted: the budget spills it, and the
-    marker is its last line, so the preview never shows it. The reload must send the UNKNOWN-effect notice."""
+def test_interrupted_command_notice_survives_the_spill(tmp_path):
+    """Default budget, five ~42,000 character results, the last one interrupted: the budget spills it. The row then
+    holds the reference only, so its preview must keep the marker (the last line): the reload reads it there
+    and sends the UNKNOWN-effect notice."""
     outputs = [json.dumps({"output": "x" * 42_000, "exit_code": 0})] * 4
     outputs.append(json.dumps({"output": "y" * 42_500 + "\n[Command interrupted]", "exit_code": 130}))
     sent_n, sent_n1, history = _two_turns(
@@ -180,38 +178,9 @@ def test_interrupted_command_notice_is_not_hidden_by_the_spill_sidecar(tmp_path)
         return [m for m in messages if m.get("role") == "tool"][-1]
 
     spilled = last_tool(sent_n[-1]["messages"])["content"]
-    assert PERSISTED_OUTPUT_TAG in spilled and "[Command interrupted]" not in spilled
-    assert last_tool(history)["api_content"] == spilled
+    assert PERSISTED_OUTPUT_TAG in spilled and "[Command interrupted]" in spilled
+    assert last_tool(history)["content"] == spilled
     assert last_tool(sent_n1[0]["messages"])["content"] == _INTERRUPTED_NOTICES[0]
-
-
-def test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only(tmp_path):
-    agent = _make_agent()
-    db = _attach_real_session_db(agent, tmp_path / "state.db", "repersist")
-    try:
-        rows = [
-            {"role": "user", "content": "same"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": c, "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
-                for c in ("c1", "c2")]},
-            make_tool_result_message("web_search", "same", "c1"),
-            make_tool_result_message("web_search", "same", "c2"),
-        ]
-        agent._flush_messages_to_session_db(rows)
-        for replacement in ("first", "second"):
-            rows[3]["content"] = replacement
-            agent._flush_messages_to_session_db(rows)
-            stored = db.get_messages("repersist")
-            assert [r["api_content"] for r in stored] == [None, None, None, replacement]
-            assert [r["content"] for r in stored][2:] == ["same", "same"]
-
-        user_id, _, _, tool_id = [r["id"] for r in stored]
-        assert db.set_tool_row_api_content("repersist", user_id, "x") == 0  # not a tool row
-        assert db.set_tool_row_api_content("other", tool_id, "x") == 0  # foreign session
-        assert db.deactivate_message("repersist", tool_id) == 1
-        assert db.set_tool_row_api_content("repersist", tool_id, "x") == 0  # archived
-    finally:
-        db.close()
 
 
 def test_a_replacement_that_reaches_no_row_is_logged_once(tmp_path, caplog):
@@ -225,12 +194,13 @@ def test_a_replacement_that_reaches_no_row_is_logged_once(tmp_path, caplog):
             make_tool_result_message("web_search", "full output", "c1"),
         ]
         agent._flush_messages_to_session_db(rows)
-        assert db.deactivate_message("norow", db.get_messages("norow")[-1]["id"]) == 1
-        rows[2]["content"] = "spill reference"
+        with sqlite3.connect(tmp_path / "state.db") as conn:
+            assert conn.execute("UPDATE messages SET active = 0 WHERE role = 'tool'").rowcount == 1
+        rows[2]["content"] = "full output\n\nrun-budget notice"
         for _ in range(3):
             agent._flush_messages_to_session_db(rows)
-        warned = [r for r in caplog.records if "matched no active row" in r.getMessage()]
-        assert len(warned) == 1, "a lost sidecar must be visible, and only once"
+        lost = [r.levelname for r in caplog.records if "no live row holds the replaced body" in r.getMessage()]
+        assert lost == ["WARNING"], "a lost rewrite must be visible, and only once"
     finally:
         db.close()
         caplog.clear()  # the autouse guard fails any other test that logs this
@@ -277,15 +247,16 @@ def test_persisted_corruption_marker_clears_the_stored_sidecar(tmp_path):
             make_tool_result_message("web_search", BIG_OUTPUT, "c1"),
         ]
         agent._flush_messages_to_session_db(rows)
-        rows[2]["content"] = "reference"
-        agent._flush_messages_to_session_db(rows)
-        assert db.get_messages("marker")[2]["api_content"] == "reference"
+        before, rows[2]["content"] = rows[2]["content"], "reference"
+        assert sync_rewritten_tool_rows(agent, [rows[2]], [before]) == 1
+        with sqlite3.connect(tmp_path / "state.db") as conn:  # the sidecar an earlier release stamped
+            conn.execute("UPDATE messages SET api_content = 'reference' WHERE role = 'tool'")
 
         assert agent._sanitize_tool_call_arguments(rows) == 1
         marked = rows[2]["content"]
         assert marked != "reference" and marked.endswith("reference")
         agent._flush_messages_to_session_db(rows)
-        stored = db.get_messages("marker")
+        stored = transcript_rows(db, "marker")
         assert len(stored) == 3
         assert stored[2]["content"] == marked and stored[2]["api_content"] is None
     finally:
@@ -296,3 +267,12 @@ def test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar():
     row = {"role": "tool", "tool_call_id": "c1", "content": "full", "api_content": "reference"}
     _prepend_corruption_marker(row, "[marker]")
     assert row["content"].startswith("[marker]") and "api_content" not in row
+
+
+def test_a_spilled_success_quoting_the_marker_is_ordinary_output():
+    """Only a failed command's reference counts: a log that ends with the marker text is data."""
+    stub = ('<persisted-output>\nPreview (first 90 chars):\n<tool-result-metadata>\n{{"exit_code": {code}}}\n'
+            '</tool-result-metadata>\n\nx\n[Command interrupted]\n</persisted-output>')
+    assert is_interrupted_tool_result(stub.format(code=130))
+    assert not is_interrupted_tool_result(stub.format(code=0))
+    assert not is_interrupted_tool_result(stub.format(code=130).replace("[Command interrupted]\n", "[Command interrupted]\ny\n"))

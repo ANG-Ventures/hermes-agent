@@ -185,7 +185,7 @@ def test_cron_create_and_fallback_chain_refuse_dead_id(kanban_home, lane_catalog
 
 
 def test_delegate_task_refuses_dead_model(kanban_home, lane_catalog, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr("hermes_cli.model_switch.resolve_model_pair_for_storage",
                         lambda m, p: (m, p))

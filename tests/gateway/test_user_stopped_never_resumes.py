@@ -26,7 +26,7 @@ from gateway.auto_resume import user_stop_blocks_resume
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import MessageEvent
 from gateway.session import SessionSource, SessionStore
-from hermes_state import AsyncSessionDB, SessionDB
+from hermes_state import SessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
@@ -105,9 +105,8 @@ def _runner(tmp_path: Path, monkeypatch):
         sessions_dir=tmp_path / "sessions",
         config=GatewayConfig(),
     )
-    db = runner.session_store._db
-    assert isinstance(db, SessionDB)
-    runner._session_db = AsyncSessionDB(db)
+    db = SessionDB(db_path=tmp_path / "state.db")  # the file the store opens
+    runner._session_db = runner.session_store.persistence
     runner.adapters = {Platform.TELEGRAM: adapter}
 
     async def _scheduled_resume_stub(_adapter, _event, _session_key, *_rest):
@@ -386,12 +385,10 @@ async def test_real_stop_command_handler_marks_then_boot_refuses(tmp_path, monke
     assert revived.user_stopped_at is not None
     assert revived.user_stopped_message_id == last_id
 
-    reloaded_db = reloaded._db
-    assert isinstance(reloaded_db, SessionDB)
     runner2, adapter2 = make_restart_runner()
     runner2.config = runner.config
     runner2.session_store = reloaded
-    runner2._session_db = AsyncSessionDB(reloaded_db)
+    runner2._session_db = runner2.session_store.persistence  # the file the reloaded store reads
     runner2.adapters = {Platform.TELEGRAM: adapter2}
     monkeypatch.setattr(runner2, "_run_startup_resume_event", _noop_resume_event)
     # Force the hedge back on, as the boot-time wholesale re-mark would.

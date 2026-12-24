@@ -29,6 +29,7 @@ from gateway.response_filters import (
     is_intentional_silence_response,
     is_partial_silence_marker,
 )
+from gateway.session_state import TurnState
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
 
@@ -86,7 +87,7 @@ async def test_human_fold_releases_internal_commentary_before_final():
     from gateway.turn_context import TurnContext
 
     runner = GatewayBusySessionMixin()
-    turn = SimpleNamespace(agent=None, event=None, ctx=None)
+    turn = TurnState()
     runner._session_state = lambda key: SimpleNamespace(turn=turn)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="test")
     agent = object()
@@ -260,7 +261,7 @@ def test_fold_promotion_guards(case):
     if case != "display_off":
         ctx.stream_consumer_holder[0] = consumer
     opening = MessageEvent(text="wake", source=source, internal=True)
-    turn = SimpleNamespace(agent=agent, ctx=ctx, event=opening)
+    turn = TurnState(agent=agent, ctx=ctx, event=opening)
     runner._session_state = lambda key: SimpleNamespace(turn=turn)
     event = MessageEvent(text="request", source=source, internal=case == "internal", reply_expected=True)
     if case == "heartbeat":
@@ -274,15 +275,19 @@ def test_fold_promotion_guards(case):
 
 @pytest.mark.asyncio
 async def test_promoted_reply_cannot_silently_disappear():
+    from gateway.run_config_loaders import GatewayConfigLoadersMixin
     from gateway.run_turn import GatewayTurnMixin
     from gateway.config import Platform
 
-    runner = GatewayTurnMixin()
+    class Runner(GatewayTurnMixin, GatewayConfigLoadersMixin):  # the silence rule lives in the config mixin
+        pass
+
+    runner = Runner()
     runner.async_session_store = SimpleNamespace(clear_resume_pending=AsyncMock())
     runner._clear_restart_failure_count = AsyncMock()
     result = {"final_response": "NO_REPLY", "effective_display_kind": None, "messages": []}
     response, silent, _ = await runner._hmwa_shape_agent_response(
-        result, SimpleNamespace(chat_id="test", platform=Platform.TELEGRAM), [],
+        result, SimpleNamespace(chat_id="test", platform=Platform.TELEGRAM, profile=None), [],
         SimpleNamespace(session_id="test"), None, None, 0, "test", "telegram", 0,
         persist_user_display_kind="internal_notification", reply_expected=True)
     assert not silent
@@ -375,8 +380,6 @@ class TestStreamedSilenceSuppression:
         adapter.delete_message.assert_awaited_once_with("chat_1", "preview_1")
         assert consumer.final_content_delivered is False
         assert consumer.already_sent is False
-
-
 
 
 class TestInternalEventStreamSilence:
@@ -848,3 +851,114 @@ class TestOverflowSplitKeepsNonterminalMarker:
         for text in texts:
             assert "NO_REPLY" not in text, f"marker leaked: {text!r}"
         assert consumer.delivered_final_matches(reply) is True
+
+
+# --------------------------------------------------------------------------
+# Reply written beside a housekeeping tool, then a bare marker follow-up
+# --------------------------------------------------------------------------
+
+ANSWER = "Your meeting is at 3pm."
+
+
+def _numbered_adapter():
+    """Edit-transport adapter whose sends get fresh ids, so segments are distinct messages."""
+    adapter = _make_adapter()
+    counter = iter(range(1, 100))
+
+    async def _send(**kwargs):
+        return SimpleNamespace(success=True, message_id=f"m{next(counter)}")
+
+    adapter.send = AsyncMock(side_effect=_send)
+    return adapter
+
+
+def _visible(adapter) -> list:
+    shown = {}
+    for call in adapter.send.call_args_list:
+        shown[f"m{len(shown) + 1}"] = call.kwargs.get("content", "")
+    for call in adapter.edit_message.call_args_list:
+        shown[call.kwargs.get("message_id")] = call.kwargs.get("content", "")
+    for call in adapter.delete_message.call_args_list:
+        shown.pop(call.args[1], None)
+    return list(shown.values())
+
+
+async def _stream_answer_then_marker(final_text):
+    adapter = _numbered_adapter()
+    consumer = GatewayStreamConsumer(
+        adapter, "chat_1", StreamConsumerConfig(edit_interval=0.01, buffer_threshold=1),
+    )
+    consumer.on_delta(ANSWER)
+    consumer.on_delta(None)  # housekeeping tool boundary
+    consumer.on_delta("NO_REPLY")
+    consumer.finish(final_text)
+    await consumer.run()
+    return adapter, consumer
+
+
+class TestMarkerAfterStreamedReply:
+    @pytest.mark.asyncio
+    async def test_reply_final_after_marker_shows_the_answer_once(self):
+        """The gateway hands back the already-streamed reply line as the final: it stays
+        visible exactly once, and the held-back marker segment does not repeat it."""
+        adapter, consumer = await _stream_answer_then_marker(ANSWER)
+
+        assert _visible(adapter) == [ANSWER]
+        adapter.delete_message.assert_not_awaited()
+        assert not any("NO_REPLY" in text for text in _sent_and_edited(adapter))
+        # The gateway's dedupe sees the reply as delivered and sends nothing more.
+        assert consumer.has_durably_delivered_text(ANSWER) is True
+
+    @pytest.mark.asyncio
+    async def test_marker_final_still_retracts_the_turn(self):
+        """A turn that stays silent (final is the marker) still retracts its streamed
+        preamble; the gateway's whole-response filter owns what goes out next."""
+        adapter, consumer = await _stream_answer_then_marker("NO_REPLY")
+
+        assert _visible(adapter) == []
+        assert consumer.final_content_delivered is False
+
+
+def _draft_adapter():
+    from tests.gateway.test_stream_consumer_draft import _make_draft_capable_adapter
+
+    adapter = _make_draft_capable_adapter()
+    adapter.answer_copies = lambda: [c.kwargs.get("content") for c in adapter.send.call_args_list].count(ANSWER)
+    adapter.marker_shown = lambda: any(
+        "NO_REPLY" in (text or "") for text in
+        [c.kwargs.get("content") for c in adapter.send.call_args_list] + [d["content"] for d in adapter.draft_calls])
+    return adapter
+
+
+def _native_adapter():
+    from tests.gateway.test_stream_consumer_wecom_native import _make_native_streaming_adapter
+
+    adapter = _make_native_streaming_adapter()
+    adapter.answer_copies = lambda: sum(1 for f in adapter.frames if f["finalize"] and f["text"] == ANSWER)
+    adapter.marker_shown = lambda: any("NO_REPLY" in f["text"] for f in adapter.frames)
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_adapter", [_draft_adapter, _native_adapter], ids=["draft", "native"])
+@pytest.mark.parametrize("final_text", [ANSWER, "NO_REPLY"], ids=["reply-final", "marker-final"])
+async def test_marker_after_reply_on_draft_and_native_transports(make_adapter, final_text):
+    """Draft and native transports: a reply final after the held-back marker is
+    delivered once; a marker final keeps today's silent-turn handling."""
+    adapter = make_adapter()
+    consumer = GatewayStreamConsumer(
+        adapter, "chat_1", StreamConsumerConfig(transport="auto", chat_type="dm", cursor="",
+                                                edit_interval=0.01, buffer_threshold=1),
+    )
+    consumer.on_delta(ANSWER)
+    consumer.on_delta(None)  # housekeeping tool boundary
+    consumer.on_delta("NO_REPLY")
+    consumer.finish(final_text)
+    await consumer.run()
+
+    assert not adapter.marker_shown()
+    if final_text == ANSWER:
+        assert adapter.answer_copies() == 1
+        assert consumer.has_durably_delivered_text(ANSWER) is True
+    else:
+        assert consumer.final_content_delivered is False

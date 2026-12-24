@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from agent import auxiliary_client as aux
+from agent import auxiliary_error_policy as aux_errors
 from plugins.context_engine.lcm import escalation
 
 
@@ -222,11 +223,12 @@ def test_non_context_failure_does_not_fall_back_as_a_window_miss():
                          (200, "Prompt is too long")):
         exc = PromptTooLong(text)
         exc.status_code = status
-        assert not aux._is_context_length_error(exc)
+        assert not aux_errors.is_context_length_error(exc)
 
 
 @pytest.mark.parametrize("message", ["Prompt is too long", "context_length_exceeded"])
 def test_context_rejection_is_not_retried_as_transient(message):
     exc = PromptTooLong(message)
-    assert aux._is_context_length_error(exc)
-    assert not aux._is_transient_transport_error(exc)
+    assert aux_errors.is_context_length_error(exc)
+    failure = aux_errors.Failure(exc, aux_errors.classify_attempt(exc, "primary"))
+    assert not aux._should_retry_same_provider("compression", failure, "")

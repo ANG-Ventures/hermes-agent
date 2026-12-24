@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tools import web_tools
+from tools import web_tools, web_tools_extract
 from tools.web_result_cache import search_memo
 
 
@@ -73,7 +73,7 @@ async def test_extract_partial_failure_does_not_fallback(setup, monkeypatch):
         {"url": urls[0], "content": "ok", "error": None},
         {"url": urls[1], "content": "", "error": "404"},
     ])
-    monkeypatch.setattr(web_tools, "_rescue_extract", lambda *args: pytest.fail("ring called"))
+    monkeypatch.setattr(web_tools_extract, "_rescue_extract", lambda *args: pytest.fail("ring called"))
     out = json.loads(await web_tools.web_extract_tool(urls))
     assert calls == ["firecrawl"]
     assert out["results"][1]["error"] == "404"
@@ -88,7 +88,7 @@ async def test_extract_402_to_keyed_tavily_real_dispatch(setup, monkeypatch):
         {"url": urls[0], "content": "", "error": "HTTP 402 credits exhausted"}]),
         tavily=Provider("tavily", calls, extract=[
             {"url": urls[0], "content": "tavily content", "error": None}]))
-    monkeypatch.setattr(web_tools, "_rescue_extract", lambda *args: pytest.fail("ring before keyed"))
+    monkeypatch.setattr(web_tools_extract, "_rescue_extract", lambda *args: pytest.fail("ring before keyed"))
     out = json.loads(await web_tools.web_extract_tool(urls))
     assert calls == ["firecrawl", "tavily"]
     assert out["results"][0]["content"] == "tavily content"
@@ -115,7 +115,7 @@ async def test_policy_refusal_never_sent_to_keyed_fallback(setup, monkeypatch):
     providers.update(firecrawl=Provider("firecrawl", calls, extract=[
         {"url": url, "error": "blocked by website policy", "blocked_by_policy": True}]),
         tavily=Provider("tavily", calls, extract=[{"url": url, "content": "bypass"}]))
-    monkeypatch.setattr(web_tools, "_rescue_eligible", lambda provider: False)
+    monkeypatch.setattr(web_tools_extract, "_rescue_eligible", lambda provider: False)
     out = json.loads(await web_tools.web_extract_tool([url]))
     assert calls == ["firecrawl"]
     assert out["results"][0]["blocked_by_policy"] is True
@@ -128,9 +128,9 @@ async def test_exhausted_chain_reaches_ring(setup, monkeypatch):
     bad = [{"url": urls[0], "error": "HTTP 402"}]
     for name in ("firecrawl", "tavily", "exa"):
         providers[name] = Provider(name, calls, extract=bad)
-    monkeypatch.setattr(web_tools, "_rescue_extract", lambda name, urls, results: [
+    monkeypatch.setattr(web_tools_extract, "_rescue_extract", lambda name, urls, results: [
         {"url": urls[0], "content": "ring", "metadata": {"rescued_from": name}}])
-    monkeypatch.setattr(web_tools, "_rescue_eligible", lambda provider: True)
+    monkeypatch.setattr(web_tools_extract, "_rescue_eligible", lambda provider: True)
     out = json.loads(await web_tools.web_extract_tool(urls))
     assert calls == ["firecrawl", "tavily", "exa"]
     assert out["results"][0]["content"] == "ring"

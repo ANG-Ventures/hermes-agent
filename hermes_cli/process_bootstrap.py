@@ -15,7 +15,6 @@ Import cost: this module is imported at the top of ``gateway/run.py``; keep modu
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
@@ -23,6 +22,8 @@ from typing import Any, Dict, MutableMapping, Optional
 
 from gateway.fork_ext.restart_policy import _AGENT_CONFIG_ENV_BRIDGE
 from gateway.media_policy import _ALLOW_DIRS_ENV, _FLAG_ENVS, _TRUST_RECENT_SECONDS_ENV
+from hermes_cli._startup_fast import project_root_str
+from hermes_cli.terminal_env import TERMINAL_CONFIG_ENV_MAP
 
 GATEWAY_MARKER_ENV = "_HERMES_GATEWAY"
 
@@ -40,46 +41,11 @@ _AGENT_ENV_BRIDGE = {
     "gateway_startup_restore_drain_timeout": "HERMES_STARTUP_RESTORE_DRAIN_TIMEOUT",
     "gateway_startup_warmup_timeout": "HERMES_STARTUP_WARMUP_TIMEOUT"}
 # config-authoritative knobs for the session-search index (env stays the cross-process carrier).
-_SESSIONS_ENV_BRIDGE = {"cjk_fts": "HERMES_CJK_FTS", "search_slow_ms": "HERMES_SEARCH_SLOW_MS"}
+_SESSIONS_ENV_BRIDGE = {"search_slow_ms": "HERMES_SEARCH_SLOW_MS"}
 _DISPLAY_ENV_BRIDGE = {
     "busy_input_mode": "HERMES_GATEWAY_BUSY_INPUT_MODE",
     "busy_text_mode": "HERMES_GATEWAY_BUSY_TEXT_MODE",
     "busy_ack_enabled": "HERMES_GATEWAY_BUSY_ACK_ENABLED"}
-_TERMINAL_ENV_MAP = {
-    "backend": "TERMINAL_ENV",
-    "degraded_mode": "TERMINAL_DEGRADED_MODE",
-    "cwd": "TERMINAL_CWD",
-    "timeout": "TERMINAL_TIMEOUT",
-    "home_mode": "TERMINAL_HOME_MODE",
-    "lifetime_seconds": "TERMINAL_LIFETIME_SECONDS",
-    "docker_image": "TERMINAL_DOCKER_IMAGE",
-    "docker_forward_env": "TERMINAL_DOCKER_FORWARD_ENV",
-    "singularity_image": "TERMINAL_SINGULARITY_IMAGE",
-    "modal_image": "TERMINAL_MODAL_IMAGE",
-    "daytona_image": "TERMINAL_DAYTONA_IMAGE",
-    "vercel_runtime": "TERMINAL_VERCEL_RUNTIME",
-    "vercel_image": "TERMINAL_VERCEL_IMAGE",
-    "ssh_host": "TERMINAL_SSH_HOST",
-    "ssh_user": "TERMINAL_SSH_USER",
-    "ssh_port": "TERMINAL_SSH_PORT",
-    "ssh_key": "TERMINAL_SSH_KEY",
-    "container_cpu": "TERMINAL_CONTAINER_CPU",
-    "container_memory": "TERMINAL_CONTAINER_MEMORY",
-    "container_disk": "TERMINAL_CONTAINER_DISK",
-    "container_persistent": "TERMINAL_CONTAINER_PERSISTENT",
-    "docker_volumes": "TERMINAL_DOCKER_VOLUMES",
-    "docker_env": "TERMINAL_DOCKER_ENV",
-    "docker_extra_args": "TERMINAL_DOCKER_EXTRA_ARGS",
-    "docker_shm_size": "TERMINAL_DOCKER_SHM_SIZE",
-    "docker_mount_cwd_to_workspace": "TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE",
-    "docker_network": "TERMINAL_DOCKER_NETWORK",
-    "docker_run_as_host_user": "TERMINAL_DOCKER_RUN_AS_HOST_USER",
-    "docker_snap_compat": "TERMINAL_DOCKER_SNAP_COMPAT",
-    "docker_persist_across_processes": "TERMINAL_DOCKER_PERSIST_ACROSS_PROCESSES",
-    "docker_shared_container_key": "TERMINAL_DOCKER_SHARED_CONTAINER_KEY",
-    "docker_orphan_reaper": "TERMINAL_DOCKER_ORPHAN_REAPER",
-    "sandbox_dir": "TERMINAL_SANDBOX_DIR",
-    "persistent_shell": "TERMINAL_PERSISTENT_SHELL"}
 
 # Every NAMED key the start path can put in os.environ (frozen). Three families have no fixed names and
 # are not listed: every key of ``<home>/.env`` + the project ``.env``; the top-level config.yaml scalars
@@ -91,13 +57,13 @@ GATEWAY_CHILD_VISIBLE_ENV = frozenset({
     "HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT", _TRUST_RECENT_SECONDS_ENV, _ALLOW_DIRS_ENV,
     *(env for _key, env in _FLAG_ENVS),
     *_AGENT_ENV_BRIDGE.values(), *_AGENT_CONFIG_ENV_BRIDGE.values(), *_SESSIONS_ENV_BRIDGE.values(),
-    *_DISPLAY_ENV_BRIDGE.values(), *_TERMINAL_ENV_MAP.values(),
+    *_DISPLAY_ENV_BRIDGE.values(), *TERMINAL_CONFIG_ENV_MAP.values(), "TERMINAL_DOCKER_IMAGE_PINNED",
     # gateway.config_loader.bridge_core_env_settings (inside load_gateway_config()).
     "GATEWAY_ALLOW_ALL_USERS", "TELEGRAM_REQUIRE_MENTION", "SIGNAL_REQUIRE_MENTION",
 })
 
 _ROLE: Optional[str] = None  # set by mark_gateway_process / bootstrap_cron_parent_env
-_PROJECT_ENV = Path(__file__).resolve().parents[1] / ".env"
+_PROJECT_ENV = Path(project_root_str()) / ".env"
 
 
 def mark_gateway_process() -> None:
@@ -168,27 +134,6 @@ def _bridge_max_turns_to_env(agent_cfg: Any) -> None:
         del os.environ["HERMES_MAX_ITERATIONS"]
 
 
-def _bridge_terminal_config_to_env(_terminal_cfg: dict) -> None:
-    """Bridge nested ``terminal.*`` config to TERMINAL_* env vars (config.yaml overrides .env here)."""
-    from hermes_cli.config import _is_ssh_remote_tilde_cwd
-
-    _terminal_backend = str(
-        _terminal_cfg.get("backend") or os.environ.get("TERMINAL_ENV") or "").strip().lower()
-    for _cfg_key, _env_var in _TERMINAL_ENV_MAP.items():
-        if _cfg_key not in _terminal_cfg:
-            continue
-        _val = _terminal_cfg[_cfg_key]
-        if _cfg_key == "cwd":
-            # Placeholders (".", "auto", "cwd") resolve to Path.home() later; only explicit paths bridge.
-            if str(_val) in {".", "auto", "cwd"}:
-                continue
-            # Expand "~" for local/container cwd so Popen never gets a literal "~/" (kernel rejects it);
-            # SSH cwd is interpreted by the remote shell: keep "~". Predicate shared w/ terminal_tool.
-            if isinstance(_val, str) and not _is_ssh_remote_tilde_cwd(_terminal_backend, _val.strip()):
-                _val = os.path.expanduser(_val)
-        os.environ[_env_var] = json.dumps(_val) if isinstance(_val, (list, dict)) else str(_val)
-
-
 def _bridge_auxiliary_config_to_env(_auxiliary_cfg: dict) -> None:
     """Bridge auxiliary model/endpoint overrides (vision, approval, plugins); compression reads yaml."""
     _aux_bridged_keys = {"vision", "approval"}
@@ -214,12 +159,14 @@ def _bridge_auxiliary_config_to_env(_auxiliary_cfg: dict) -> None:
 
 def _bridge_config_to_env(_cfg: dict) -> None:
     """Export config.yaml settings to the env vars os.getenv() consumers read."""
-    for _key, _val in _cfg.items():  # top-level scalars: fallback only, never override .env
-        if isinstance(_val, (str, int, float, bool)) and _key not in os.environ:
-            os.environ[_key] = str(_val)
+    from hermes_cli.env_loader import bridge_config_scalars
+    bridge_config_scalars(_cfg, os.environ)  # top-level scalars: fallback only, never override .env
     _terminal_cfg = _cfg.get("terminal", {})
     if _terminal_cfg and isinstance(_terminal_cfg, dict):
-        _bridge_terminal_config_to_env(_terminal_cfg)
+        from hermes_cli.terminal_env import apply_terminal_env
+        apply_terminal_env(
+            target=os.environ, raw_terminal=_terminal_cfg, default_terminal={}, should_override=True,
+        )
     _auxiliary_cfg = _cfg.get("auxiliary", {})
     if _auxiliary_cfg and isinstance(_auxiliary_cfg, dict):
         _bridge_auxiliary_config_to_env(_auxiliary_cfg)
@@ -264,14 +211,20 @@ def _bridge_config_to_env(_cfg: dict) -> None:
 
 def _load_bridge_config(config_path: Path) -> dict:
     """Effective USER config (no defaults) for the presence-sensitive env bridge: only keys the user
-    or the managed layer wrote get bridged, else all of DEFAULT_CONFIG would be exported."""
+    or the managed layer wrote get bridged, else all of DEFAULT_CONFIG would be exported. A bypass
+    worker bridges its frozen explicit snapshot instead: the profile file is exactly what it must not read."""
+    from agent.safe_worker_policy import worker_config_snapshot
+    snapshot = worker_config_snapshot()
+    if snapshot is not None:
+        return snapshot
     from hermes_cli.config_effective import load_user_config_effective
     return load_user_config_effective(config_path)
 
 
 def load_and_bridge_config(config_path: Path) -> dict:
     """Read ``config_path`` and bridge it into os.environ. Returns the config ({} when absent/broken)."""
-    if not config_path.exists():
+    from hermes_cli.config_backend import config_exists
+    if not config_exists(config_path):  # the config can live outside a file (config backend)
         return {}
     try:
         cfg = _load_bridge_config(config_path)
@@ -289,11 +242,11 @@ def load_and_bridge_config(config_path: Path) -> dict:
         return {}
 
 
-def load_dotenv_files(hermes_home: Path, project_env: Optional[Path] = None) -> None:
+def load_dotenv_files(hermes_home: Path, project_env: Optional[Path] = None) -> bool:
     """Load ``<home>/.env`` (then the project ``.env``): user-managed env files must override stale shell
-    exports on restart."""
-    from hermes_cli.env_loader import load_hermes_dotenv
-    load_hermes_dotenv(hermes_home=hermes_home, project_env=project_env or _PROJECT_ENV)
+    exports on restart. Returns whether a plugin runs this home's profile elsewhere."""
+    from hermes_cli.env_loader import load_launch_home_dotenv
+    return load_launch_home_dotenv(hermes_home, project_env or _PROJECT_ENV)
 
 
 def bootstrap_cron_parent_env(config_path: Path, *, role: str,
@@ -313,9 +266,10 @@ def bootstrap_cron_parent_env(config_path: Path, *, role: str,
     else:
         _ROLE = "runner"
     config_path = Path(config_path)
-    load_dotenv_files(config_path.parent, project_env)
+    home_elsewhere = load_dotenv_files(config_path.parent, project_env)
     seed_turn_lease_timeout()
-    cfg = load_and_bridge_config(config_path)
+    # elsewhere: that backend writes this file; nothing of it is exported
+    cfg = {} if home_elsewhere else load_and_bridge_config(config_path)
     if role == "runner":
         try:
             from gateway.config import load_gateway_config

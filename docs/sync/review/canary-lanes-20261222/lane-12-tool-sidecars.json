@@ -14,8 +14,7 @@
     "nodeids": [
       {"id": "tests/agent/test_tool_row_sidecar_hygiene.py::test_every_rewrite_of_a_message_handles_its_sidecar", "existing": false},
       {"id": "tests/agent/test_tool_row_sidecar_hygiene.py::test_the_scan_goes_red_on_a_planted_rewrite", "existing": false},
-      {"id": "tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped", "existing": false},
-      {"id": "tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar", "existing": false}
+      {"id": "tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped", "existing": false}
     ],
     "consumers": [
       {
@@ -41,16 +40,9 @@
         "red": true,
         "red_by": ["tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped"],
         "failure": "AssertionError: assert 1000046 < 1100"
-      },
-      {
-        "consumer": "gateway/platforms/yuanbao.py::RecallGuardMiddleware._redact",
-        "removed": "drop_stale_api_content(entry)",
-        "red": true,
-        "red_by": ["tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar"],
-        "failure": "AssertionError: the recalled text is replayed"
       }
     ],
-    "not_covered": ["User and assistant rows under a role check: the scan reads only rewrites that can touch a tool row."]
+    "not_covered": ["User and assistant rows under a role check: the scan reads only rewrites that can touch a tool row.", "Yuanbao's recall redaction: the platform left core in slice 3 (ruling R3-4)."]
   },
   {
     "id": "LCMSIDECAR",
@@ -122,8 +114,8 @@
     ],
     "consumers": [
       {
-        "consumer": "agent/session_persistence.py::_db_flush_repersist_in_place",
-        "removed": "the 'matched no active row' warning",
+        "consumer": "agent/session_persistence.py::sync_rewritten_tool_rows",
+        "removed": "the 'no live row holds the replaced body' warning",
         "red": true,
         "red_by": ["tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_a_replacement_that_reaches_no_row_is_logged_once"],
         "failure": "AssertionError: a lost sidecar must be visible, and only once"

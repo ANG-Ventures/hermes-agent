@@ -1,0 +1,46 @@
+{
+ "lane": "25",
+ "card": "t_b7fbdd48",
+ "resolved": [
+  "apps/docs/content/en/reference/slash-commands.md",
+  "apps/docs/content/en/user-guide/configuration.mdx",
+  "apps/docs/content/en/user-guide/features/delegation.md",
+  "apps/docs/content/en/user-guide/features/goals.md",
+  "apps/docs/content/en/user-guide/features/kanban.md",
+  "apps/docs/content/en/developer-guide/context-compression-and-caching.md",
+  "apps/docs/content/en/developer-guide/gateway-session-lifecycle.md",
+  "apps/docs/content/en/developer-guide/relay-fallback-attribution.md",
+  "apps/docs/content/en/reference/cli-commands.md",
+  "apps/docs/content/en/reference/environment-variables.md",
+  "apps/docs/content/en/reference/tools-reference.md",
+  "apps/docs/content/en/reference/toolsets-reference.md",
+  "apps/docs/content/en/user-guide/features/built-in-plugins.md",
+  "apps/docs/content/en/user-guide/features/hooks.md",
+  "apps/docs/content/en/user-guide/messaging/telegram.md",
+  "apps/docs/content/en/user-guide/skills/optional/security/security-1password.md",
+  "apps/docs/content/zh-Hans/reference/cli-commands.md",
+  "apps/docs/content/zh-Hans/reference/environment-variables.md",
+  "apps/docs/content/zh-Hans/user-guide/features/kanban.md",
+  "optional-skills/security/1password/SKILL.md",
+  "cli-config.yaml.example"
+ ],
+ "deleted": [
+  "website/i18n/zh-Hans/docusaurus-plugin-content-docs/current/reference/slash-commands.md",
+  "website/package.json"
+ ],
+ "extra_edits": [
+  "apps/docs/content/zh-Hans/reference/slash-commands.md"
+ ],
+ "followups": [
+  "hermes_cli/config_schema.py (lane 03): FallbackSection must keep the fork defaults no_first_byte_budget_seconds 600 and still_waiting_notice_seconds 120, and RuntimeSection.malloc_arena_max must be 0. Lane 03's wip already has all three; only confirm that its final branch keeps them.",
+  "hermes_cli/config_defaults.py (lane 03): keep process_wait_auto_notify False, codex_responses_native False, prefetch_spill_enabled True, delegation.max_iterations 250, per_model_builtins None, codex_tier_notice True. The lane 03 wip has the values the template needs.",
+  "apps/docs/content/en/user-guide/features/lsp.md and the zh-Hans page (no lane, merge clean): they say language servers are off by default, enabled false, install_strategy manual. Lane 03's wip keeps the fork defaults enabled True, install_strategy auto. Change en lines 9-12, 51, 335, 382-386 and 570, zh lines 35, 185 and 260; or change the default. See OPERATOR-DECISION 1.",
+  "apps/docs/content/en/user-guide/messaging/discord.md line 805, zh-Hans discord.md line 701, zh-Hans telegram.md line 1202 (no lane): agent.clarify_timeout default is `3600` seconds, not `90`.",
+  "apps/docs/content/zh-Hans/user-guide/features/goals.md lines 32-155 (no lane): the goal budget default is 20, not 250 (max_turns: 20, 1/20, N/20).",
+  "apps/docs/content/zh-Hans/user-guide/features/delegation.md line 337 (no lane): max_iterations default is 250; null means unlimited.",
+  "apps/docs/content/zh-Hans/reference/tools-reference.md line 95 (no lane): a kanban_schedule call with no wake time is refused unless the card body names `unblock_when: event:<name>`.",
+  "apps/docs/content/en/guides/delegation-patterns.md line 224 (no lane): a messaging `/stop` ends only the turn and does not cancel background delegation (R3-5); the CLI and TUI `/stop` does.",
+  "apps/docs/content/en/user-guide/features/kanban.md (this lane): if lanes 21 or 26 change `until`, `--until` or `schedule_elapsed` after their wip, correct the section 'Scheduled parks wake on their deadline'.",
+  "scripts/ci/docs_drift_baseline.json: after assembly run `python scripts/ci/check_docs_drift.py --update`, then read the diff. The check is red on the base too."
+ ]
+}

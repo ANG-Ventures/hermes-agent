@@ -3543,7 +3543,7 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     if status == "stopped" or (status == "completed" and str(final or "").strip()):
         return status, final
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
-    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
+    from agent.subagents.registry import EXPLICIT_STOP_PREFIX
 
     if status == "interrupted" and final == _INTERRUPT_REASON_GATEWAY_RESTART:
         return status, final   # the restart's: the claim stays open for the next boot, no second child
@@ -3574,8 +3574,8 @@ def _ran_on(parent: Any) -> str:
 
 def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) -> tuple:
     from gateway.kanban_wake_child_route import delegate_kwargs
-    from tools.delegate_tool import delegate_task
-    from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+    from agent.subagents.spawn import delegate_task
+    from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
     # t_cc0f520a: the child runs detached from the home session's turn. Anything that interrupts the home
     # agent (/stop, /queue, a lease loss, a watchdog) fanned out over its ``_active_children`` to every wake
@@ -3646,7 +3646,7 @@ def _gateway_stopping(runner: Any) -> bool:
 
 def find_live_child(delegation_id: str) -> Optional[dict]:
     """The live-registry record of this claim's child (its goal carries the delegation id)."""
-    from tools import delegate_tool_registry as _reg
+    from agent.subagents import registry as _reg
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
@@ -3660,7 +3660,7 @@ def is_wake_child(agent: Any) -> bool:
     """True when *agent* is a live child this module dispatched: its registry record is this agent and
     its goal is :func:`build_goal`'s. Such a child has a fixed goal and returns one verdict, so an
     owner message steered into the home session is not its to act on (t_6efc32d0)."""
-    from tools import delegate_tool_registry as _reg
+    from agent.subagents import registry as _reg
 
     sid = getattr(agent, "_subagent_id", None)
     if not isinstance(sid, str) or not sid:
@@ -3672,7 +3672,7 @@ def is_wake_child(agent: Any) -> bool:
 
 def _cancel_child_default(entry: dict) -> bool:
     """The stop primitive P0.5 named: ``interrupt_subagent`` → ``request_hard_interrupt``."""
-    from tools.delegate_tool_registry import interrupt_subagent
+    from agent.subagents.registry import interrupt_subagent
 
     rec = find_live_child(entry["delegation_id"])
     return bool(rec and rec.get("subagent_id") and interrupt_subagent(rec["subagent_id"]))
@@ -3725,7 +3725,7 @@ def _rerun_interrupted(runner: Any, route: Optional[dict], status: str, final: A
     (``interrupt_subagent``: delegate_task action=stop, the budget cancel), and not when an overridden
     route already ran a second child on the parent (t_54bbaca0)."""
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
-    from tools.delegate_tool_registry import EXPLICIT_STOP_PREFIX
+    from agent.subagents.registry import EXPLICIT_STOP_PREFIX
 
     text = str(final or "")
     return (status == "interrupted" and text != _INTERRUPT_REASON_GATEWAY_RESTART
@@ -3759,7 +3759,7 @@ def interrupt_wake_children(runner: Any, reason: str) -> int:
     """Hard-interrupt every live boomerang-wake child with ``reason``; the count interrupted. A wake child is
     detached from its home session's turn (t_cc0f520a), so the shutdown's interrupt of running agents no
     longer reaches it through a parent: the gateway calls this on its way down instead."""
-    from tools import delegate_tool_registry as _reg
+    from agent.subagents import registry as _reg
 
     try:
         setattr(runner, _SHUTDOWN_REASON_ATTR, reason)   # before the snapshot: a later registrant's watcher reads it

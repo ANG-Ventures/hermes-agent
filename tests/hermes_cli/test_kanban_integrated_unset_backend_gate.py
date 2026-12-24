@@ -182,9 +182,16 @@ def _cut(tmp_path: Path, name: str, scenario: Path, last_step: str | None) -> Pa
     return Path(_write(tmp_path / "scenarios", f"{name}.json", json.dumps(data)))
 
 
-def first_divergence(a: dict, b: dict):
+# Steps for verbs written after the slice, straight onto the store: there is no pre-slice code to freeze, so the
+# frozen arm can only answer "no store". Their own output is not compared; every later step still is.
+BORN_ON_THE_STORE = frozenset({"tool_schedule_refused_nothing_wakes_it"})   # kanban_schedule, upstream v0.21.6
+
+
+def first_divergence(a: dict, b: dict, skip: frozenset = frozenset()):
     for sa, sb in zip(a["steps"], b["steps"]):
         assert sa["id"] == sb["id"], (sa["id"], sb["id"])
+        if sa["id"] in skip:
+            continue
         for comp in COMPONENTS:
             if sa[comp] != sb[comp]:
                 return sa["id"], comp, oracle._diff_detail(sa[comp], sb[comp])
@@ -193,7 +200,7 @@ def first_divergence(a: dict, b: dict):
     return None
 
 
-def _assert_parity(before: dict, after: dict, label: str, overrides: dict) -> None:
+def _assert_parity(before: dict, after: dict, label: str, overrides: dict, skip: frozenset = frozenset()) -> None:
     """``before`` (pre-slice routing, loaded from ``overrides``) vs ``after`` (the checkout)."""
     for scen, path in SCENARIOS.items():
         # the override really took effect: every seam module came from where the arm says
@@ -212,7 +219,7 @@ def _assert_parity(before: dict, after: dict, label: str, overrides: dict) -> No
             assert trace["backend_setting_calls"] == [], trace["backend_setting_calls"]
             states = {c for s in trace["steps"] for c in s["conns"]}
             assert states <= {"closed"}, f"{arm_name}/{scen}: a board connection outlived its step: {states}"
-        div = first_divergence(before[scen], after[scen])
+        div = first_divergence(before[scen], after[scen], skip)
         assert div is None, f"{scen}: post differs from {label}: {div}"
         new_modules = sorted(set(after[scen]["modules"]) - set(before[scen]["modules"]))
         assert not new_modules, f"{scen}: runtime modules loaded only after the slice: {new_modules}"
@@ -292,6 +299,14 @@ def _blob(rev: str, rel: str) -> str | None:
     return proc.stdout.decode("utf-8") if proc.returncode == 0 else None
 
 
+# Later edits OF a line a slice commit wrote, reviewed one by one: (file, text now, text the commit wrote). The revert
+# runs on the commit's text and the later edit is put back, so both arms carry it.
+LATER_LINE_EDITS = (
+    # upstream e51a2ebe5cd + 1ef24e4c870 redact a new card's title and body; which store call receives them is unchanged
+    ("tools/kanban_tools.py", 'title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),',
+     'title=str(title).strip(), body=args.get("body"),'),
+)
+
 _MARK = 37  # conflict-marker width; no source line starts with 37 '<', '|', '=' or '>'
 
 
@@ -359,7 +374,16 @@ def _frozen_overrides(root: Path) -> dict:
             if pre is None:  # added by the slice: not in the frozen tree
                 (root / rel).unlink()
                 continue
-            _write(root, rel, revert_onto((root / rel).read_text(encoding="utf-8"), post, pre, f"{c[:12]} {rel}"))
+            current = (root / rel).read_text(encoding="utf-8")
+            edits = [(now, wrote) for path, now, wrote in LATER_LINE_EDITS if path == rel and wrote in post]
+            for now, wrote in edits:
+                assert (current.count(now), current.count(wrote)) == (1, 0), f"stale LATER_LINE_EDITS row: {now!r}"
+                current = current.replace(now, wrote)
+            reverted = revert_onto(current, post, pre, f"{c[:12]} {rel}")
+            for now, wrote in edits:
+                assert reverted.count(wrote) == 1, f"{c[:12]} {rel}: the revert lost {wrote!r}"
+                reverted = reverted.replace(wrote, now)
+            _write(root, rel, reverted)
     out = {}
     # load order matters: a module loaded first imports the CHECKOUT's copy of any module not yet
     # overridden, leaving two copies of it in the process. Leaves first (MODULE_OF order).
@@ -389,7 +413,7 @@ def test_frozen_pre_slice_runtime_differential(tmp_path):
     jobs = {f"frozen-{scen}": (path, frozen) for scen, path in SCENARIOS.items()}
     traces = _run_arms_with_post(tmp_path, jobs)
     _assert_parity({s: traces[f"frozen-{s}"] for s in SCENARIOS},
-                   {s: traces[f"post-{s}"] for s in SCENARIOS}, "frozen", frozen)
+                   {s: traces[f"post-{s}"] for s in SCENARIOS}, "frozen", frozen, BORN_ON_THE_STORE)
     assert set(frozen) == set(MODULE_OF.values()), sorted(frozen)
 
 

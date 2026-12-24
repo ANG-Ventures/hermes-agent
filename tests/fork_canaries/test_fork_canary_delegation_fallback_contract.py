@@ -37,7 +37,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.tools.test_delegate import _make_mock_parent
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 from hermes_cli.config import validate_config_structure
 from hermes_cli.fallback_config import remodel_chain_for_child
 
@@ -69,7 +69,7 @@ def _parent(chain):
 def _child_chain(declared=ABSENT, *, pinned, parent_chain=ROOT_PARENT_CHAIN):
     cfg = {} if declared is ABSENT else {"fallback_providers": copy.deepcopy(declared)}
     parent = _parent(parent_chain)
-    with patch("tools.delegate_tool._load_config", return_value=cfg), patch("run_agent.AIAgent") as agent:
+    with patch("agent.subagents.config._load_config", return_value=cfg), patch("run_agent.AIAgent") as agent:
         agent.return_value = MagicMock()
         _build_child_agent(task_index=0, goal="fallback canary", context=None, toolsets=None,
                            model=CHILD_MODEL if pinned else None, max_iterations=5,

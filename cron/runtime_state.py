@@ -77,7 +77,7 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #   heartbeat_run_claim / clear_run_claim / due scan             run_claim
 #   claim_job_for_fire / due scan / _restore_unclaimed_slot      pending_slot, last_dispatch
 #   mark_job_run (_record_run_outcome + _advance_after_run)      last_run_at, next_run_at,
-#       last_status, last_error, last_delivery_error, failure_streak, error_repeat_streak,
+#       last_status, last_error, last_failure, last_delivery_error, failure_streak, error_repeat_streak,
 #       manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
@@ -95,13 +95,15 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 # operator-controlled and change only on pause/resume/terminal completion.
 RUNTIME_FIELDS = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
-    "last_run_at", "next_run_at", "last_status", "last_error", "last_delivery_error",
+    "last_run_at", "next_run_at", "last_status", "last_error", "last_failure", "last_delivery_error",
     "last_delivery_unverified", "last_delivery_queued", "last_fire_error",
     "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt",
     "preflight_alerted", "restart_requeue", "restart_requeue_count", "interval_fire_at",
     "interval_fire_tick",
     "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
     "replay_pending", "next_run_expr",
+    # per-run fields of the merged upstream scheduler (hermes-home 19632)
+    "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
 })
 REPEAT_COMPLETED = "repeat.completed"
 

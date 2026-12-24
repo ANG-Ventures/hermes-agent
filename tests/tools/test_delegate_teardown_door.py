@@ -9,7 +9,7 @@ closes a child outside the door, which no runtime test of today's paths can
 see. Sites are discovered from the source, never listed:
 
 1. ``_close_child_persistence`` is referenced only inside the door.
-2. In tools/delegate_tool.py every ``.close()`` / ``.release_clients()`` call
+2. In agent/subagents/spawn.py every ``.close()`` / ``.release_clients()`` call
    is inside ``_close_child_persistence``, except on a DB/connection handle
    (receiver name ending in ``_db``, or ``conn``).
 3. In every scanned module, a loop over an agent's ``_active_children``
@@ -71,6 +71,8 @@ def delegate_close_offenders(src: str):
         recv = n.func.value
         recv_name = recv.id if isinstance(recv, ast.Name) else ast.unparse(recv)
         if recv_name.endswith("_db") or recv_name == "conn":
+            continue
+        if recv_name == "_lease_scope":  # the contextlib.ExitStack holding a run's scopes, not an agent
             continue
         sites.append(n)
         if owner.get(id(n)) != "_close_child_persistence":
@@ -143,7 +145,7 @@ def _scanned_files():
 
 
 def _delegate_src():
-    return (REPO / "tools" / "delegate_tool.py").read_text(encoding="utf-8")
+    return (REPO / "agent" / "subagents" / "spawn.py").read_text(encoding="utf-8")
 
 
 def test_close_child_persistence_is_only_reached_through_the_door():

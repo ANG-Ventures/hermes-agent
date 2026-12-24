@@ -9,8 +9,9 @@ import pytest
 
 from ruamel.yaml import YAML
 
-from tests.ci.desktop_release_roles import DOWNLOADABLE_DISPATCHES, gate, needs_of
+from tests.ci.desktop_release_roles import CANARY_TAG, DOWNLOADABLE_DISPATCHES, DRY_DISPATCH, gate, needs_of
 from tests.ci.public_workflow_allowlist import assert_dispatch_only, self_start_allowed
+from tests.ci.workflow_steps import is_checkout
 
 ROOT = Path(__file__).resolve().parents[2]
 R2_ENV = {"CLOUDFLARE_R2_ACCOUNT_ID", "CLOUDFLARE_R2_ACCESS_KEY_ID", "CLOUDFLARE_R2_SECRET_ACCESS_KEY", "CLOUDFLARE_R2_BUCKET"}
@@ -70,11 +71,10 @@ def test_archive_gate_uses_bootstrap_python_and_trusted_exact_revision():
         assert gate(archive["if"], inputs, {}, job_if=False), dispatch
     for skipped in ({"disposable_run": "98765"}, {"disposable_channel": "native-preview"},
                     {"release-phase": "publish"}, {"release-phase": "promote"}):
-        assert not gate(archive["if"], {**DOWNLOADABLE_DISPATCHES["tag"], **skipped}, {}, job_if=False), skipped
+        assert not gate(archive["if"], {**DOWNLOADABLE_DISPATCHES["candidate"], **skipped}, {}, job_if=False), skipped
     assert R2_ENV <= archive["env"].keys()
     assert validate["environment"] == "release-signing"
-    checkout = validate["steps"][0]
-    assert "actions/checkout" in checkout["uses"]
+    assert is_checkout(validate["steps"][0])
     assert not [name for name, job in release.items() if "archive-inputs" in needs_of(job)]
 
     action = YAML(typ="base").load((ROOT / ".github/actions/setup-pm/action.yml").read_text(encoding="utf-8"))
@@ -136,7 +136,7 @@ def test_canary_build_skips_green_when_r2_is_not_provisioned(tmp_path):
     output, _ = _run_r2_probe(probe, tmp_path, {"CLOUDFLARE_R2_ACCOUNT_ID": "account"})
     assert "skip=false" in output
 
-    canary = DOWNLOADABLE_DISPATCHES["tag"]
+    canary = {**DRY_DISPATCH, "tag": CANARY_TAG}
     assert gate(probe["if"], canary, {}, job_if=False)
     # Only the canary tag build may skip; stable, commit and channel builds always need R2.
     for dispatch in ("candidate", "commit", "channel"):
@@ -160,3 +160,20 @@ def test_canary_build_skips_green_when_r2_is_not_provisioned(tmp_path):
             continue
         needs = {n: (unadmitted if n == "validate" else {"result": "skipped", "outputs": {}}) for n in needs_of(job)}
         assert not gate(job["if"], canary, needs), name
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_canary_release_tags_nothing_when_r2_is_not_provisioned(tmp_path):
+    """The canary tag starts a Stable Release run that needs R2, so the fork does not cut it without a bucket."""
+    jobs = load("canary-release.yml")["jobs"]
+    (probe,) = jobs["r2"]["steps"]
+    assert jobs["r2"]["environment"] == "release-signing"
+    assert R2_ENV | {"CLOUDFLARE_R2_PUBLIC_URL"} <= probe["env"].keys()
+    assert "skip=true" in _run_r2_probe(probe, tmp_path, {})[0]
+    assert "skip=false" in _run_r2_probe(probe, tmp_path, {"CLOUDFLARE_R2_ACCOUNT_ID": "account"})[0]
+
+    assert needs_of(jobs["tag"]) == ["r2"]
+    (tag,) = [s for s in jobs["tag"]["steps"] if "scripts/release.py --canary" in s.get("run", "")]
+    for skip, runs in (("true", False), ("false", True)):
+        needs = {"r2": {"result": "success", "outputs": {"skip": skip}}}
+        assert gate(tag["if"], {}, needs, job_if=False) is runs, skip

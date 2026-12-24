@@ -10,6 +10,7 @@ import pytest
 
 import hermes_undo
 from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture()
@@ -51,11 +52,12 @@ def server(hermes_home):
 @pytest.fixture()
 def db(server, hermes_home):
     session_db = SessionDB(db_path=hermes_home / "state.db")
-    server._db = session_db
+    server._db = handle = open_persistence(profile_scope(home=hermes_home))
     hermes_undo._session_db = session_db
     hermes_undo.clear_state()
     yield session_db
     session_db.close()
+    handle.close()
     hermes_undo.clear_state()
 
 

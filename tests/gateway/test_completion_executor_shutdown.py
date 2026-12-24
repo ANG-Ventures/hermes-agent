@@ -9,7 +9,7 @@ import pytest
 from hermes_constants import get_hermes_home
 from tests.gateway.test_completion_claim_cancellation import _events, _assert_reclaimable
 from tests.gateway.test_completion_delivery import _runner, isolated_registry  # noqa: F401
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 
 
 def test_loop_shutdown_recovers_claim_and_preserves_producer_scope(tmp_path, monkeypatch):

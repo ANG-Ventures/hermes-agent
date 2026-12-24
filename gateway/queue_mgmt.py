@@ -727,7 +727,8 @@ def stop_reply_suffix(runner: Any, key: str, adapter: Any) -> str:
 
 
 # Session boundaries (spec D21): automatic resets carry held items; user resets drop and report them.
-AUTO_RESET_REASONS = frozenset({"auto_reset", "compression_exhausted_reset"})
+# ``handoff_moved``: the session left this topic for another one; what waits here is kept, not dropped.
+AUTO_RESET_REASONS = frozenset({"auto_reset", "compression_exhausted_reset", "handoff_moved"})
 USER_RESET_REASONS = frozenset({"session_reset", "resume"})
 
 

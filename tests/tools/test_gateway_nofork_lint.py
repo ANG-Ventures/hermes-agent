@@ -38,7 +38,9 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCANNED_DIRS = ("agent", "cron", "gateway", "hermes_cli", "plugins", "tools", "tui_gateway",
-                "acp_adapter", "providers", "hermes_platform")
+                "acp_adapter", "providers", "hermes_platform",
+                "approval", "bots", "browser", "persistence", "session_rules", "speech", "terminal_backends",
+                "utils", "hermes_agent")
 SKIP_PARTS = {"tests", "node_modules", "__pycache__"}
 
 _FORK_KWARGS_ANY_CALL = {"preexec_fn"}
@@ -56,13 +58,16 @@ ALLOWED: dict[tuple[str, str, str], str] = {
         "runs inside the warm shell-hook dispatcher CHILD process (agent/shell_hooks_batch.py starts it "
         "with plain Popen, which the hook covers); forking that small interpreter is the design "
         "(one compiled hook per fork), never the gateway.",
-    ("tools/process_registry.py", "ProcessRegistry._spawn_local_pty", "import:ptyprocess"):
+    ("terminal_backends/process_registry.py", "ProcessRegistry._spawn_local_pty", "import:ptyprocess"):
         "terminal(pty=True): ptyprocess.PtyProcess.spawn forks to make the pty the child's "
         "controlling terminal (setsid + TIOCSCTTY between fork and exec). Follow-up card: posix_spawn "
         "with SETSID + addopen of the slave (macOS acquires the ctty on open).",
     ("hermes_cli/pty_bridge.py", "<module>", "import:ptyprocess"):
         "dashboard PTY bridge: runs in `hermes dashboard` (web_server_chat), not in the gateway; "
         "needs a controlling terminal like the pty terminal tool.",
+    ("hermes_cli/main_platform_setup.py", "cmd_whatsapp", "kwarg:umask"):
+        "interactive `hermes whatsapp` pairing: runs in the CLI process, never in the gateway; the umask "
+        "keeps the pairing store's files private.",
     ("batch_runner.py", "<module>", "import:multiprocessing"):
         "batch_runner CLI only (`python batch_runner.py`); never imported by the gateway.",
 }

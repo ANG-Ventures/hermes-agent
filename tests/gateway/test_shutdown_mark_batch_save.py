@@ -1,6 +1,6 @@
 """A shutdown mark pass writes sessions.json ONCE, not once per running session (t_edfc146c).
 
-Each per-session ``_save()`` rewrites the whole routing index; on the Studio (1.5 MB, 10 running
+Each per-session save rewrites the whole routing index; on the Studio (1.5 MB, 10 running
 sessions) the two passes cost ~17 s of the 50 s stop budget and the shutdown watchdog fired.
 """
 import asyncio
@@ -30,8 +30,8 @@ def _runner_with_sessions(tmp_path, monkeypatch, n=N_SESSIONS):
         keys.append(entry.session_key)
         runner._running_agents[entry.session_key] = object()
     saves = []
-    real_save = store._save
-    monkeypatch.setattr(store, "_save", lambda *a, **k: (saves.append(1), real_save(*a, **k))[1])
+    real_save = store._save_index
+    monkeypatch.setattr(store, "_save_index", lambda *a, **k: (saves.append(1), real_save(*a, **k))[1])
     return runner, store, keys, saves
 
 
@@ -67,7 +67,7 @@ def test_both_batched_saves_failing_is_logged_and_the_pass_continues(tmp_path, m
         attempts.append(1)
         raise OSError("disk full")
 
-    monkeypatch.setattr(store, "_save", _boom)
+    monkeypatch.setattr(store, "_save_index", _boom)
     with caplog.at_level(logging.WARNING):
         marked = asyncio.run(GatewayRunner._mark_running_sessions_resume_pending(runner, "mark"))
     assert sorted(marked) == sorted(keys)
@@ -82,7 +82,7 @@ def test_first_batched_save_failing_is_retried_in_the_same_close(tmp_path, monke
     from gateway.run import GatewayRunner
 
     runner, store, keys, saves = _runner_with_sessions(tmp_path, monkeypatch, n=N_SESSIONS)
-    counted = store._save
+    counted = store._save_index
     fail = [True]
 
     def _flaky(*a, **k):
@@ -92,7 +92,7 @@ def test_first_batched_save_failing_is_retried_in_the_same_close(tmp_path, monke
             raise OSError("transient")
         return counted(*a, **k)
 
-    monkeypatch.setattr(store, "_save", _flaky)
+    monkeypatch.setattr(store, "_save_index", _flaky)
     marked = asyncio.run(GatewayRunner._mark_running_sessions_resume_pending(runner, "mark"))
     assert sorted(marked) == sorted(keys)
     assert len(saves) == 2
@@ -102,8 +102,7 @@ def test_first_batched_save_failing_is_retried_in_the_same_close(tmp_path, monke
 
 
 def test_deferred_write_failure_is_retried_in_the_same_close(tmp_path, monkeypatch):
-    """With the real ``_StoreLock`` the disk write runs on lock release; a failure there is retried
-    by the same close too."""
+    """A failure of the disk write itself is retried by the same close too."""
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
     store._db = None
     key = store.get_or_create_session(
@@ -133,8 +132,8 @@ def test_mark_outside_a_batch_still_saves_immediately(tmp_path):
     entry = store.get_or_create_session(
         SessionSource(platform=Platform.TELEGRAM, chat_id="1", user_id="u1"))
     calls = []
-    real = store._save
-    store._save = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    real = store._save_index
+    store._save_index = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
     assert store.mark_resume_pending(entry.session_key, "restart_timeout") is True
     assert len(calls) == 1
 
@@ -174,8 +173,8 @@ def test_cancel_while_opening_the_batch_leaves_no_open_batch(tmp_path, monkeypat
     asyncio.run(_scenario())
     assert getattr(store, "_resume_mark_batch_depth", 0) == 0
     calls = []
-    real = store._save
-    store._save = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    real = store._save_index
+    store._save_index = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
     assert store.mark_resume_pending(keys[0], "restart_timeout") is True
     assert len(calls) == 1, "a mark after the cancelled pass must still save immediately"
 

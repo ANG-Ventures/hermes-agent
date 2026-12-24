@@ -15,11 +15,17 @@ from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
+from agent.display import redact_tool_args_for_display
+from agent.interrupt_control import interrupt_result_fields
+from agent.reasoning_summaries import redact_reasoning_fields
+from agent.redact import redact_sensitive_text
+from agent.redact_phone_policy import redact_assistant_reply
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
-from agent.stream_diag import buffer_connect_exhausted_notice
+from agent.stream_diag import api_timed_open, api_timing_mark, buffer_connect_exhausted_notice, note_first_output
 from agent.usage_anchor import set_usage_anchor
+from persistence.workers.vocabulary import CODEX_THREAD_ID_MODEL_CONFIG_KEY
 
 logger = logging.getLogger(__name__)
 _codex_watchdog_state_var: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
@@ -88,8 +94,8 @@ def _prune_zero_event_retry_payload(api_kwargs: dict, attempt: int, attempts: in
     policy -- bounded preview + recoverable ``<persisted-output>`` reference -- and ONE log line
     records the size delta. When nothing is prunable the resend is logged as unchanged. The
     caller's kwargs are never mutated; only the retried wire payload changes."""
-    from tools.budget_config import DEFAULT_BUDGET
-    from tools.tool_result_storage import maybe_persist_tool_result
+    from tools.results import DEFAULT_BUDGET
+    from tools.results import maybe_persist_tool_result
 
     items = api_kwargs.get("input")
     if not isinstance(items, list):
@@ -97,10 +103,13 @@ def _prune_zero_event_retry_payload(api_kwargs: dict, attempt: int, attempts: in
     before = len(json.dumps(items, default=str).encode("utf-8"))
     if before <= DEFAULT_BUDGET.turn_budget:
         return api_kwargs
+    # A skill_view output loads whole (tools/results.py PINNED_THRESHOLDS), on a retry too.
+    skill_calls = {item.get("call_id") for item in items
+                   if isinstance(item, dict) and item.get("type") == "function_call" and item.get("name") == "skill_view"}
     pruned_items, pruned = [], 0
     for item in items:
         output = item.get("output") if isinstance(item, dict) and item.get("type") == "function_call_output" else None
-        if isinstance(output, str):
+        if isinstance(output, str) and item.get("call_id") not in skill_calls:
             replaced = maybe_persist_tool_result(content=output, tool_name="codex_zero_event_retry",
                                                  tool_use_id=str(item.get("call_id") or "call"),
                                                  config=DEFAULT_BUDGET, threshold=DEFAULT_BUDGET.default_result_size)
@@ -132,54 +141,62 @@ def _coerce_usage_int(value: Any) -> int:
     return 0
 
 
-def _queue_token_counts(agent, fail_msg: str, *fail_extra: Any, counts: Callable[[], dict]) -> None:
-    """Enqueue per-call accounting for the SessionDB background writer. ``counts`` is built
+def _queue_token_counts(
+    agent, fail_msg: str, *fail_extra: Any, counts: Callable[[], dict], session_id: Any = None,
+) -> None:
+    """Enqueue per-call accounting for the session store's usage writer. ``counts`` is built
     lazily inside the guarded try so a stub agent without a session DB is never touched."""
-    if not (agent._session_db and agent.session_id):
+    if not (agent._session_db and (session_id or agent.session_id)):
         return
+    target_session_id = agent.session_id if session_id is None else session_id
     try:
         if not agent._session_db_created:
             agent._ensure_db_session()
-        from agent.turn_usage import _agent_session_source
-        agent._session_db.queue_token_counts(agent.session_id, source=_agent_session_source(agent), **counts())
+        from agent.turn_usage import queue_usage
+        queue_usage(agent, session_id=target_session_id, **counts())
     except Exception as exc:
-        logger.debug(fail_msg, agent.session_id, *fail_extra, exc)
+        logger.debug(fail_msg, target_session_id, *fail_extra, exc)
 
 
 def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]:
     """Translate Codex app-server token usage into Hermes accounting. Prompt bucket = uncached + cached
-    input (the protocol exposes no cache-write tokens); a turn with no usage still counts as one API call.
+    + cache-write input; a turn with no usage still counts as one API call.
     ``messages`` (the transcript mirror) lets real usage anchor the next preflight: this runtime bypasses
     the main loop's capture, and the mirror is never compacted natively, so without an anchor the rough
     estimate grows monotonically and hermes-mode fires thread compaction on tiny threads (#100381)."""
-    # Taken BEFORE the increment: `merge_session_cost_status` (below) needs "had any call been
-    # accounted before this one?" to tell an UNSTARTED session from a genuinely INCOMPLETE one.
-    # Same contract as the chat-completions lane in agent/conversation_loop.py.
-    _prior_api_calls = agent.session_api_calls
-    agent.session_api_calls += 1
+    from agent.prompt_cache_lifecycle import session_totals_lock
+    from agent.turn_usage import (
+        add_session_usage, cache_clock_column, unlatch_compressor_on_usage_less_response, usage_cost_or_unknown,
+    )
+
     usage = getattr(turn, "token_usage_last", None)
     compressor = getattr(agent, "context_compressor", None)
 
     def billing(**extra):
         return dict(model=agent.model, billing_provider=agent.provider, billing_base_url=agent.base_url, api_call_count=1, **extra)
     if not isinstance(usage, dict) or not usage:
-        if compressor is not None and getattr(compressor, "awaiting_real_usage_after_compression", False):
-            # No usage cannot adjudicate the pending compaction; unlatch preflight deferral.
-            compressor.update_from_response({})
-        if compressor is not None and callable(getattr(compressor, "note_usage_less_response", None)):
-            compressor.note_usage_less_response()
-        _queue_token_counts(agent, "Codex app-server api-call persistence failed (session=%s): %s",
-                            counts=lambda: billing(billing_mode="subscription_included"))
+        with session_totals_lock(agent):
+            agent.session_api_calls += 1
+            commit_session_id = agent.session_id if agent._session_db else None
+        unlatch_compressor_on_usage_less_response(compressor)
+        _queue_token_counts(
+            agent, "Codex app-server api-call persistence failed (session=%s): %s",
+            counts=lambda: billing(billing_mode="subscription_included"),
+            session_id=commit_session_id,
+        )
         return {}
-    from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
+    from agent.usage_pricing import CanonicalUsage
     # ``inputTokens`` is INCLUSIVE of ``cachedInputTokens`` (same contract as the Responses API, see
     # normalize_usage's codex_responses branch); CanonicalUsage.prompt_tokens re-adds cache_read on top of
     # input_tokens, so the canonical input bucket must be the UNCACHED remainder or cached tokens count twice.
+    # ``cacheWriteInputTokens`` (codex-rs TokenUsageBreakdown, from Responses
+    # ``input_tokens_details.cache_write_tokens``) is inside ``inputTokens`` too; older servers omit it (0).
     cache_read_tokens = _coerce_usage_int(usage.get("cachedInputTokens"))
+    cache_write_tokens = _coerce_usage_int(usage.get("cacheWriteInputTokens"))
     canonical_usage = CanonicalUsage(
-        input_tokens=max(0, _coerce_usage_int(usage.get("inputTokens")) - cache_read_tokens),
+        input_tokens=max(0, _coerce_usage_int(usage.get("inputTokens")) - cache_read_tokens - cache_write_tokens),
         output_tokens=_coerce_usage_int(usage.get("outputTokens")),
-        cache_read_tokens=cache_read_tokens, cache_write_tokens=0,
+        cache_read_tokens=cache_read_tokens, cache_write_tokens=cache_write_tokens,
         reasoning_tokens=_coerce_usage_int(usage.get("reasoningOutputTokens")), raw_usage=usage,
     )
     prompt_tokens = canonical_usage.prompt_tokens
@@ -194,6 +211,9 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
             context_window = getattr(turn, "model_context_window", None)
             if isinstance(context_window, int) and context_window > 0:
                 compressor.context_length = context_window
+                from agent.context_default_record import confirm_context_length
+                # The app-server reported this window for the turn's route: an idle read may keep it.
+                confirm_context_length(context_window, getattr(compressor, "model", ""), getattr(compressor, "base_url", ""))
         except Exception:
             logger.debug("codex app-server usage update failed", exc_info=True)
     if isinstance(messages, list):
@@ -202,34 +222,50 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
         anchor = capture_usage_anchor(prompt_tokens, canonical_usage.output_tokens, messages)
         if anchor is not None:
             set_usage_anchor(agent, anchor)
-    for key, value in usage_dict.items():
-        setattr(agent, f"session_{key}", getattr(agent, f"session_{key}") + value)
-    # Same absorbing session-level unknown latch the chat-completions lane maintains
-    # (agent/conversation_loop.py): this lane increments the same cumulative counters, so it owes
-    # the same discriminator. The app-server usage shape carries no unknown discriminators today.
-    from agent.usage_pricing import USAGE_UNKNOWN_FIELDS as _USAGE_UNKNOWN_FIELDS
-    for _usage_flag in _USAGE_UNKNOWN_FIELDS:
-        if getattr(canonical_usage, _usage_flag, False):
-            setattr(agent, f"session_{_usage_flag}", True)
-    cost_result = estimate_usage_cost(
+    cost_result = usage_cost_or_unknown(
         agent.model, canonical_usage, provider=agent.provider, base_url=agent.base_url, api_key=getattr(agent, "api_key", ""),
     )
     cost_usd = float(cost_result.amount_usd) if cost_result.amount_usd is not None else None
-    if cost_usd is not None:
-        agent.session_estimated_cost_usd += cost_usd
-    # Worst-of merge, same rule as the chat-completions lane: a session's cost label can never get
-    # MORE complete over time. `_prior_api_calls` was taken before this lane's own increment, so a
-    # fresh agent's initial "unknown" placeholder does not poison its first priced call.
     from agent.conversation_loop import merge_session_cost_status
-    agent.session_cost_status = merge_session_cost_status(
-        getattr(agent, "session_cost_status", None), cost_result.status, prior_api_calls=_prior_api_calls,
-    )
-    agent.session_cost_source = cost_result.source
+    from agent.usage_pricing import USAGE_UNKNOWN_FIELDS as _USAGE_UNKNOWN_FIELDS
+    with session_totals_lock(agent):
+        commit_session_id = agent.session_id if agent._session_db else None
+        # Taken BEFORE the increment: `merge_session_cost_status` (below) needs "had any call been
+        # accounted before this one?" to tell an UNSTARTED session from a genuinely INCOMPLETE one.
+        # Same contract as the chat-completions lane (agent/turn_usage.py).
+        _prior_api_calls = agent.session_api_calls
+        agent.session_api_calls += 1
+        add_session_usage(
+            agent, canonical_usage,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=canonical_usage.output_tokens,
+            total_tokens=total_tokens,
+        )
+        # Same absorbing session-level unknown latch the chat-completions lane maintains: this lane
+        # increments the same cumulative counters, so it owes the same discriminator. The app-server
+        # usage shape carries no unknown discriminators today.
+        for _usage_flag in _USAGE_UNKNOWN_FIELDS:
+            if getattr(canonical_usage, _usage_flag, False):
+                setattr(agent, f"session_{_usage_flag}", True)
+        if cost_usd is not None:
+            agent.session_estimated_cost_usd += cost_usd
+        # Worst-of merge, same rule as the chat-completions lane: a session's cost label can never get
+        # MORE complete over time. `_prior_api_calls` was taken before this lane's own increment, so a
+        # fresh agent's initial "unknown" placeholder does not poison its first priced call.
+        agent.session_cost_status = merge_session_cost_status(
+            getattr(agent, "session_cost_status", None), cost_result.status, prior_api_calls=_prior_api_calls,
+        )
+        agent.session_cost_source = cost_result.source
     cost_fields = {"estimated_cost_usd": cost_usd, "cost_status": cost_result.status, "cost_source": cost_result.source}
+    # The app-server builds its own requests (cache options included), so Hermes cannot know the
+    # window: an explicit unknown keeps an older window from outliving this cache activity.
+    from agent.prompt_cache_clock import record_unobserved_cache_response
+    clock = cache_clock_column(record_unobserved_cache_response(agent, canonical_usage, reason="codex_app_server"))
     _queue_token_counts(
         agent, "Codex app-server token persistence failed (session=%s, tokens=%d): %s", total_tokens,
-        counts=lambda: billing(**token_counts, **cost_fields,
+        counts=lambda: billing(**token_counts, **cost_fields, **clock,
                                billing_mode="subscription_included" if cost_result.status == "included" else None),
+        session_id=commit_session_id,
     )
     return {**usage_dict, "last_prompt_tokens": prompt_tokens, **cost_fields}
 
@@ -256,12 +292,12 @@ def _record_codex_app_server_compaction(agent, turn, *, approx_tokens: int | Non
             record_boundary(compressor, used_fallback=False)
         elif hasattr(compressor, "_verify_compaction_cleared_threshold"):
             compressor._verify_compaction_cleared_threshold = True
-    with suppress(Exception):
-        from agent.fallback_wiring import note_compaction as _fb_note_compaction
-        _fb_note_compaction(agent)
         if not getattr(turn, "token_usage_last", None):
             compressor.last_prompt_tokens, compressor.last_completion_tokens = -1, 0
             compressor.awaiting_real_usage_after_compression = True
+    with suppress(Exception):
+        from agent.fallback_wiring import note_compaction as _fb_note_compaction
+        _fb_note_compaction(agent)
     # Provider-side context was rewritten; the usage anchor's transcript snapshot no longer matches.
     set_usage_anchor(agent, None)
     agent._last_compaction_in_place = False
@@ -272,6 +308,10 @@ def _record_codex_app_server_compaction(agent, turn, *, approx_tokens: int | Non
                       "compression_count": getattr(compressor, "compression_count", 0) if compressor is not None else 0,
                       "runtime": "codex_app_server", "thread_id": thread_id, "turn_id": turn_id,
                   }))
+    if not force:
+        # Hermes-forced compactions are recorded by their compress_context attempt; this one Codex ran alone.
+        from agent.compaction_events import publish_provider_native
+        publish_provider_native(agent)
     return True
 
 
@@ -340,20 +380,33 @@ def _codex_item_to_args(item: dict) -> dict:
     return {"query": item.get("query") or ""} if item_type == "webSearch" else {}
 
 
-def _codex_item_to_preview(item: dict) -> Any:
-    """Short preview for the tool.started bubble; None when nothing useful (UI tolerates None)."""
+def _codex_item_to_preview(item: dict, args: dict | None = None) -> Any:
+    """Short preview for the tool.started bubble; None when nothing useful (UI tolerates None).
+
+    ``args`` overrides the item's raw arguments (the display-redacted copy)."""
     item_type = item.get("type") or ""
     if item_type in _PREVIEW_FIELDS:
-        return (item.get(_PREVIEW_FIELDS[item_type]) or "")[:120] or None
+        source = args if args is not None else item
+        return (source.get(_PREVIEW_FIELDS[item_type]) or "")[:120] or None
     if item_type == "fileChange":
         paths = [c.get("path") for c in _item_changes(item) if c.get("path")]
         return (", ".join(paths[:3]) + (f", +{len(paths) - 3} more" if len(paths) > 3 else "")) if paths else None
     if item_type in _MCP_LIKE_ITEM_TYPES:
-        args = item.get("arguments") or {}
+        args = args if args is not None else item.get("arguments") or {}
         if isinstance(args, dict) and args:
             with suppress(TypeError, ValueError):
                 return json.dumps(args, ensure_ascii=False)[:120]
     return None
+
+
+def _codex_display_args(name: str, args: dict) -> dict:
+    """Display-safe copy of a codex item's args for progress previews and tool cards.
+
+    Native ``exec_command`` text gets the same forced secret redaction as the terminal tool's display
+    path; Hermes-tools MCP items carry the bare Hermes tool name, so the shared display redactor applies."""
+    if name == "exec_command" and isinstance(args.get("command"), str):
+        return {**args, "command": redact_sensitive_text(args["command"], force=True)}
+    return redact_tool_args_for_display(name, args) or args
 
 
 def _codex_item_completion_payload(item: dict) -> tuple[str, bool]:
@@ -408,11 +461,12 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
         args = _codex_item_to_args(item)
         if item_id:
             started[item_id] = (name, args, time.monotonic())
+        shown = _codex_display_args(name, args)
         agent_cb("tool_progress_callback", "tool_progress_callback raised on tool.started for %s", name,
-                 args=("tool.started", name, _codex_item_to_preview(item), args))
+                 args=("tool.started", name, _codex_item_to_preview(item, shown), shown))
         # Stable-ID tool card (TUI/desktop) fires alongside the progress bubble.
         agent_cb("tool_start_callback", "tool_start_callback raised for %s", name,
-                 args=(_stable_call_id(item, name), name, args))
+                 args=(_stable_call_id(item, name), name, shown))
 
     def _fire_tool_completed(item: dict) -> None:
         name = _codex_item_to_tool_name(item)
@@ -428,7 +482,7 @@ def make_codex_app_server_event_bridge(agent) -> Callable[[dict], None]:
                  kwargs={"duration": duration, "is_error": is_error, "result": result})
         args = prior[1] if prior is not None else _codex_item_to_args(item)
         agent_cb("tool_complete_callback", "tool_complete_callback raised for %s", name,
-                 args=(_stable_call_id(item, name), name, args, result))
+                 args=(_stable_call_id(item, name), name, _codex_display_args(name, args), result))
 
     def _fire_delta(params: dict, attr: str) -> None:
         text = _delta_text(params)
@@ -498,14 +552,14 @@ def _close_codex_session(agent) -> None:
     agent._codex_session = None
 
 
-def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, Any]:
-    """(user_interrupted, interrupt_message); clears the agent-level interrupt so a hard
+def _consume_user_interrupt(agent, active: bool = True) -> tuple[bool, Optional[dict[str, Any]]]:
+    """(user_interrupted, ``interrupt_result_fields``); clears the agent-level interrupt so a hard
     stop cannot poison the next turn (mirrors the conversation-loop finalizer)."""
     interrupted = bool(active and getattr(agent, "_interrupt_requested", False))
-    message = getattr(agent, "_interrupt_message", None) if interrupted else None
+    fields = interrupt_result_fields(agent) if interrupted else None
     if interrupted:
         agent.clear_interrupt()
-    return interrupted, message
+    return interrupted, fields
 
 
 def _codex_developer_instructions(agent) -> str:
@@ -520,7 +574,6 @@ def _codex_developer_instructions(agent) -> str:
 # turn's projected rows were committed, read by the next AIAgent built for the same Hermes session so an
 # API-server restart (or the per-request agents of /api/sessions/{id}/chat) resumes the model-side thread
 # instead of starting an empty one while Hermes' own transcript continues (#100531).
-_CODEX_THREAD_ID_KEY = "codex_thread_id"
 _CODEX_THREAD_RESUME_NOTICE = "Codex thread could not be resumed; starting a new one."
 
 
@@ -528,7 +581,10 @@ def _stored_codex_thread_id(agent) -> str | None:
     db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
     if db is None or not session_id:
         return None
-    thread_id = db.get_session_model_config_value(session_id, _CODEX_THREAD_ID_KEY)
+    from agent.agent_init_session import agent_interface
+    store = agent_interface(agent)
+    getter = store.sessions.get_model_config_value if store is not None else db.get_session_model_config_value
+    thread_id = getter(session_id, CODEX_THREAD_ID_MODEL_CONFIG_KEY)
     return thread_id if isinstance(thread_id, str) and thread_id else None
 
 
@@ -537,8 +593,11 @@ def _store_codex_thread_id(agent, thread_id: str | None) -> None:
     db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
     if db is None or not session_id:
         return
-    _call_guarded(db.patch_session_model_config, "codex thread id could not be stored on the session row",
-                  args=(session_id, {_CODEX_THREAD_ID_KEY: thread_id}))
+    from agent.agent_init_session import agent_interface
+    store = agent_interface(agent)
+    patcher = store.sessions.patch_model_config if store is not None else db.patch_session_model_config
+    _call_guarded(patcher, "codex thread id could not be stored on the session row",
+                  args=(session_id, {CODEX_THREAD_ID_MODEL_CONFIG_KEY: thread_id}))
 
 
 def _start_codex_thread(agent) -> str:
@@ -555,7 +614,70 @@ def _start_codex_thread(agent) -> str:
         return agent._codex_session.ensure_started()
 
 
-def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -> None:
+def _codex_model_provider(agent) -> str | None:
+    """codex's ``[model_providers.<id>]`` for a named custom provider (``providers.<name>``); None means codex's
+    own provider. Only the stable id is sent and codex resolves base_url/env_key itself, so Hermes' credential
+    never enters the JSON-RPC payload (#75186)."""
+    if str(getattr(agent, "provider", "") or "").strip().lower() != "custom":
+        return None
+    from hermes_cli.runtime_provider_custom import codex_model_provider_id
+    return codex_model_provider_id(str(getattr(agent, "requested_provider", "") or ""))
+
+
+def _codex_wire_model(agent, model_provider: str | None) -> str | None:
+    """The slug codex should run. ``-900k`` picker variants are Hermes-side aliases the backend rejects
+    ("not supported when using Codex with a ChatGPT account"); codex applies the catalog's extended window
+    to the base slug itself. On codex's own provider the slug is bare (``openai/gpt-5.5`` -> ``gpt-5.5``),
+    as for openai-codex; a named custom provider's model ids are its own and pass through."""
+    from agent.model_metadata import strip_codex_context_variant_suffix
+    model = strip_codex_context_variant_suffix(getattr(agent, "model", None)) or None
+    if model and model_provider is None:
+        from hermes_cli.model_normalize import normalize_model_for_provider
+        model = normalize_model_for_provider(model, "openai-codex")
+    return model
+
+
+def _codex_turn_effort(agent, model: str | None) -> str | None:
+    """``turn/start.effort``: only an explicit Hermes reasoning setting overrides codex's own default, clamped
+    to the route's vocabulary like the Responses path (a level the model lacks fails the turn with 400
+    "Unsupported value"). ``ultra`` stays ``ultra`` where the model reaches ``max``: codex runs it as its
+    harness mode. Disabled reasoning goes out as ``none`` where the route accepts it."""
+    reasoning_config = getattr(agent, "reasoning_config", None)
+    # Guard first: _resolve_reasoning fills an unset config with "medium", which would override codex's default.
+    if not isinstance(reasoning_config, dict) or not (
+            reasoning_config.get("enabled") is False or reasoning_config.get("effort")):
+        return None
+    from agent.codex_responses_adapter import classify_responses_route
+    from agent.reasoning_effort import route_supported_efforts
+    from agent.transports.codex import _resolve_reasoning
+    route = classify_responses_route(agent)
+    effort, _enabled = _resolve_reasoning(model or "", {
+        "reasoning_config": reasoning_config, "provider": getattr(agent, "provider", None),
+        "base_url": getattr(agent, "base_url", None), "is_codex_backend": route.is_codex_backend,
+        "is_xai_responses": route.is_xai_responses,
+    })
+    # ``ultra`` and ``persistent`` are codex harness modes, not fixed inference levels: pass them
+    # verbatim to ``codex app-server`` where the route accepts them instead of the Responses wire map.
+    requested = str(reasoning_config.get("effort") or "").strip().lower()
+    app_server_efforts = route_supported_efforts(
+        getattr(agent, "provider", None), model, "codex_app_server", getattr(agent, "base_url", None),
+    )
+    if _enabled and requested == "persistent" and "persistent" in app_server_efforts:
+        return "persistent"
+    if _enabled and effort == "max" and requested == "ultra" and "ultra" in app_server_efforts:
+        return "ultra"
+    return effort
+
+
+def _codex_turn_service_tier(agent) -> str | None:
+    """``turn/start.serviceTier``: the tier Hermes' own Responses path would request this turn (a static
+    ``/fast`` tier pinned in request_overrides, or an open ``auto``/``cold`` window), in codex's words: the
+    OpenAI ``priority`` tier is codex's ``fast``. A tier codex has no word for (``ultrafast``) is not sent."""
+    from agent.fast_mode import CODEX_TIER_WORDS, effective_request_overrides
+    return CODEX_TIER_WORDS.get(effective_request_overrides(agent).get("service_tier"))
+
+
+def _ensure_codex_session(agent, messages: list[dict[str, Any]] | None = None) -> None:
     """Lazily spawn one CodexAppServerSession per AIAgent (reused across turns, closed by the _cleanup hook).
     A live session whose thread was started with a different prompt composition (TUI/Desktop ``/personality``
     or a prompt mirror mutate the agent in place) is retired first so the new thread carries the current one.
@@ -563,10 +685,14 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     today's fresh-thread behaviour and overwrites the binding once its turn is committed. ``messages`` is the
     turn's transcript (current user row last); a thread started from scratch is seeded with the prior turns."""
     developer_instructions = _codex_developer_instructions(agent)
+    model_provider = _codex_model_provider(agent)
     if getattr(agent, "_codex_session", None) is not None:
         # Only a session whose recorded composition differs is stale; one attached without a record is kept.
+        # The provider is fixed per thread (turn/start can switch the model, not the provider), so an
+        # in-place switch to or from a named custom provider retires the thread too.
         recorded = getattr(agent, "_codex_session_prompt", None)
-        if recorded is None or recorded == developer_instructions:
+        if recorded is None or (recorded == developer_instructions
+                                and getattr(agent, "_codex_session_model_provider", None) == model_provider):
             return
         _close_codex_session(agent)
     resume_thread_id = None if getattr(agent, "_codex_session_prompt", None) is not None else _stored_codex_thread_id(agent)
@@ -579,17 +705,20 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     from agent.transports.codex_app_server_session import CodexAppServerSession, _ServerRequestRouting
     from hermes_cli.codex_runtime_switch import get_configured_codex_binary
     from hermes_cli.config import load_config
-    # Approval callback: Hermes' standard prompt flow when a CLI thread installed one.
+    # Approval callback: Hermes' standard prompt flow when a CLI thread installed one. `hermes chat -q`, cron and
+    # unattended platforms can have one registered with nobody to answer it, so they get none and fail closed at once.
     approval_callback = None
     with suppress(Exception):
+        from approval.context import _no_user_can_answer
         from tools.terminal_tool import _get_approval_callback
-        approval_callback = _get_approval_callback()
+        if not _no_user_can_answer():
+            approval_callback = _get_approval_callback()
     # A persistent turn declines every exec / file-change request inside the session (no prompt, no bypass).
     # Gateway/cron have no UI for codex approval requests, so exec/apply_patch fail closed by default. Only an
     # explicit approval bypass (approvals.mode: off, /yolo, --yolo, HERMES_YOLO_MODE) hands policy to codex's sandbox.
     auto_approve_requests = False
     try:
-        from tools.approval import is_approval_bypass_active
+        from approval.gate import is_approval_bypass_active
         auto_approve_requests = is_approval_bypass_active()
     except Exception:
         logger.debug("codex app-server: approval-bypass lookup failed; keeping fail-closed default", exc_info=True)
@@ -605,6 +734,7 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     # once, so a /model switch into codex or a retired thread does not start blind (#74712, #26035).
     # The recorded composition stays the bare prompt: the seed must not make the next turn retire the thread.
     agent._codex_session_prompt = developer_instructions
+    agent._codex_session_model_provider = model_provider
     from agent.codex_runtime_history_seed import render_history_seed
     # The seed is a request: resumed high-risk confirmations are aged and stale ones expired here too.
     from agent.replay_cleanup import strip_stale_dangerous_confirmations
@@ -617,13 +747,6 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     seed_rows = neutralize_failed_turn_notice_rows(strip_stale_dangerous_confirmations(
         age_resumed_confirmations(agent, list(messages or []), now=seed_now), now=seed_now))
     history_seed = render_history_seed(seed_rows) or None
-    # A named custom provider (``providers.<name>``) maps onto codex's own ``[model_providers.<name>]``
-    # table: send the stable id plus the active model and let codex resolve base_url/env_key itself, so
-    # Hermes' credential never enters the JSON-RPC payload (#75186). openai/openai-codex keep codex's defaults.
-    model_provider = None
-    if str(getattr(agent, "provider", "") or "").strip().lower() == "custom":
-        from hermes_cli.runtime_provider_custom import codex_model_provider_id
-        model_provider = codex_model_provider_id(str(getattr(agent, "requested_provider", "") or ""))
     # CLI correlation (ccusage ↔ Hermes): a unique invocation id + env vars the Codex CLI subprocess
     # logs, so tokens.ace can deduplicate. Stored on the agent for blackbox recording.
     import uuid
@@ -634,6 +757,8 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
         "HERMES_INVOCATION_ID": invocation_id,
     }
     agent._cli_invocation_id = invocation_id
+    # The model always rides along: codex's home is shared, while the Hermes model is per profile/session,
+    # so omitting it ran codex's own default instead of the selection.
     agent._codex_session = CodexAppServerSession(
         cwd=getattr(agent, "session_cwd", None) or str(resolve_agent_cwd()), approval_callback=approval_callback,
         env=correlation_env,
@@ -641,12 +766,25 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
         request_routing=_ServerRequestRouting(auto_approve_exec=auto_approve_requests, auto_approve_apply_patch=auto_approve_requests),
         on_event=make_codex_app_server_event_bridge(agent),
         developer_instructions=developer_instructions or None,
-        model=getattr(agent, "model", None) if model_provider else None, model_provider=model_provider,
+        model=_codex_wire_model(agent, model_provider), model_provider=model_provider,
         resume_thread_id=resume_thread_id, history_seed=history_seed,
     )
 
 
-def _persist_projected_messages(agent, turn, messages: List[Dict[str, Any]]) -> bool:
+def _redact_projected_assistant_row(message: dict[str, Any]) -> None:
+    """Storage-boundary scrub of one projected assistant row, as ``build_assistant_message`` does on the
+    chat path (#43666): ``content`` and the unsigned ``reasoning`` copy are masked in place (no-op with
+    ``security.redact_secrets`` off). Runs after ``_transform_codex_reply``, which finds the final row by
+    its raw text. Tool-call arguments stay verbatim (#43083)."""
+    if message.get("role") != "assistant":
+        return
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        message["content"] = redact_assistant_reply(content)
+    redact_reasoning_fields(message)
+
+
+def _persist_projected_messages(agent, turn, messages: list[dict[str, Any]]) -> bool:
     """Splice the projected messages into ``messages`` and flush them to the session DB; True when the
     rows are durable in the session DB (the codex thread binding may then be published).
 
@@ -665,6 +803,7 @@ def _persist_projected_messages(agent, turn, messages: List[Dict[str, Any]]) -> 
             and first.get("content") == submitted_user_text):
         projected_messages = projected_messages[1:]
     for projected_message in projected_messages:
+        _redact_projected_assistant_row(projected_message)
         append_message(messages, projected_message)
     if getattr(agent, "_session_db", None) is None:
         return False
@@ -680,9 +819,10 @@ def _persist_projected_messages(agent, turn, messages: List[Dict[str, Any]]) -> 
     return flush_ok is True
 
 
-def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_user_message: Any,
-                       should_review_memory: bool, persistent: bool = False) -> dict[str, Any]:
+def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_user_message: Any,
+                       should_review_memory: bool, final_response: Any, persistent: bool = False) -> dict[str, Any]:
     """Post-turn bookkeeping mirroring the chat_completions loop; returns usage fields.
+    ``final_response`` is the reply after ``transform_llm_output``: memory keeps what the user got.
     ``persistent``: no background review fork ever, and external memory sync only for a turn that ended
     ``completed`` (no auxiliary inference on a failed, silent or interrupted persistent turn, t_470c9456)."""
     # run_conversation() already bumped _turns_since_memory / _user_turn_count; only _iters_since_skill is ours.
@@ -697,7 +837,7 @@ def _finish_codex_turn(agent, turn, messages: List[Dict[str, Any]], *, original_
     # External memory sync skipped on interrupt/error (no partial transcripts).
     if not turn.interrupted and turn.error is None and (not persistent or turn.terminal_status == "completed"):
         _call_guarded(getattr(agent, "_sync_external_memory_for_turn", None), "external memory sync raised", kwargs=dict(
-            original_user_message=original_user_message, final_response=turn.final_text, interrupted=False, messages=messages,
+            original_user_message=original_user_message, final_response=final_response, interrupted=False, messages=messages,
         ))
     # Background review fork: only when a trigger tripped AND a real final response exists.
     if turn.final_text and not turn.interrupted and not persistent and (should_review_memory or should_review_skills):
@@ -728,8 +868,8 @@ def _persistent_turn_succeeded(turn) -> bool:
             and not getattr(turn, "should_retire", False))
 
 
-def _persistent_failure_result(agent, turn, messages: List[Dict[str, Any]], *, original_user_message: Any,
-                               should_review_memory: bool) -> Dict[str, Any]:
+def _persistent_failure_result(agent, turn, messages: list[dict[str, Any]], *, original_user_message: Any,
+                               should_review_memory: bool) -> dict[str, Any]:
     """A persistent turn that did not end ``completed``: nothing it produced is published or persisted (the
     projected rows are dropped, not spliced into ``messages``), the thread is abandoned (session closed, binding
     not stored) and no auxiliary call runs. Token usage is still recorded. Fixed text only (t_470c9456)."""
@@ -744,7 +884,8 @@ def _persistent_failure_result(agent, turn, messages: List[Dict[str, Any]], *, o
     _close_codex_session(agent)
     turn.projected_messages = []
     usage_result = _finish_codex_turn(agent, turn, messages, original_user_message=original_user_message,
-                                      should_review_memory=should_review_memory, persistent=True)
+                                      should_review_memory=should_review_memory, final_response=turn.final_text,
+                                      persistent=True)
     return _turn_result(interrupt, messages, api_calls=1, completed=False, error=text, final_response=text,
                         agent_persisted=True, codex_thread_id=None, codex_turn_id=turn.turn_id, **usage_result)
 
@@ -768,18 +909,41 @@ def _persistent_wait_ticker(agent, *, interval: Optional[float] = None, clock=ti
     return tick
 
 
-def run_codex_app_server_turn(agent, *, user_message: str, original_user_message: Any, messages: List[Dict[str, Any]],
-                              effective_task_id: str, should_review_memory: bool = False) -> Dict[str, Any]:
+def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
+    """Run ``transform_llm_output`` on a codex reply before its rows are persisted, as
+    ``finish_text_response`` does on the generic loop: the user and the stored row get the rewrite.
+    A turn that failed after an agentMessage completed still delivers that text, so it is rewritten
+    too; a held turn rewrites even an interrupted one, and its earlier agentMessages (commentary the
+    user never saw) are typed hidden for every history load."""
+    held = getattr(agent, "_hold_stream", False)
+    if not turn.final_text or (turn.interrupted and not held):
+        return {"final_response": turn.final_text}
+    from agent.turn_finalizer import apply_llm_output_transform, public_pre_transform
+    final, transformed, pre_transform = apply_llm_output_transform(agent, turn.final_text, turn_id=turn_id)
+    rows = [m for m in turn.projected_messages or [] if m.get("role") == "assistant" and m.get("content")]
+    final_row = next((m for m in reversed(rows) if m.get("content") == turn.final_text), None)
+    if transformed and final_row is not None:
+        final_row["content"] = final  # sidecar-exempt: freshly projected assistant row
+    for message in rows if held else ():
+        if message is not final_row and not message.get("display_kind"):
+            message["display_kind"] = "hidden"
+    return {"final_response": final, "response_transformed": transformed,
+            "pre_transform_response": public_pre_transform(agent, pre_transform)}
+
+
+def run_codex_app_server_turn(agent, *, user_message: str, original_user_message: Any, messages: list[dict[str, Any]],
+                              effective_task_id: str, should_review_memory: bool = False,
+                              turn_id: Any = None) -> dict[str, Any]:
     """Hand the turn to a ``codex app-server`` subprocess and project its events into ``messages``.
     Returns the chat_completions result shape. The user message is ALREADY in ``messages`` — never append it again."""
     # Defense in depth for compression.checkpoint_required: agent init refuses the combination, but
     # api_mode is mutable. Explicit-True check matches compress_context().
     if getattr(agent, "compression_checkpoint_required", False) is True:
-        from agent.conversation_compression import _checkpoint_blocked
+        from agent.conversation_compression_checkpoint import _checkpoint_blocked
         raise _checkpoint_blocked("codex_app_server owns the authoritative thread and compacts it "
                                   "without a truthful pre-compaction transcript boundary")
     from agent import persistent_reasoning as _persistent
-    turn_kwargs: Dict[str, Any] = {}
+    turn_kwargs: dict[str, Any] = {}
     if _persistent.is_persistent_config(getattr(agent, "reasoning_config", None)):
         # Session-only persistent trial (t_470c9456): refuse before any spawn on an unproven route.
         try:
@@ -805,6 +969,11 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
     _ensure_codex_session(agent, messages)
     try:
         _start_codex_thread(agent)
+        if not persistent:
+            # A persistent turn names its own model/effort above and never selects a tier.
+            wire_model = _codex_wire_model(agent, getattr(agent, "_codex_session_model_provider", None))
+            turn_kwargs.update(model=wire_model, reasoning_effort=_codex_turn_effort(agent, wire_model),
+                               service_tier=_codex_turn_service_tier(agent))
         turn = agent._codex_session.run_turn(user_input=user_message, **turn_kwargs)
     except Exception as exc:
         if persistent:
@@ -819,7 +988,7 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
                                 error=_PERSISTENT_FAILED, final_response=_PERSISTENT_FAILED)
         return _turn_result(
             _consume_user_interrupt(agent), messages, api_calls=0, completed=False, error=str(exc),
-            final_response=f"Codex app-server turn failed: {exc}. Fall back to default runtime with `/codex-runtime auto`.",
+            final_response=f"Codex app-server turn failed: {exc}. Fall back to default runtime with `/model --runtime auto`.",
         )
     if getattr(turn, "refused", False):
         if persistent:
@@ -835,30 +1004,30 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
     if getattr(turn, "should_retire", False):
         logger.warning("codex app-server session retired (turn error: %s)", turn.error)
         _close_codex_session(agent)
+    reply = _transform_codex_reply(agent, turn, turn_id)
     # The binding is published only once the transcript it belongs to is durable, and never for a
     # retired thread (the next agent would only resume into the same wedge).
     if _persist_projected_messages(agent, turn, messages) and not getattr(turn, "should_retire", False):
         _store_codex_thread_id(agent, turn.thread_id)
     usage_result = _finish_codex_turn(
         agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
-        persistent=persistent,
+        final_response=reply["final_response"], persistent=persistent,
     )
     return _turn_result(
         interrupt, messages, api_calls=1, completed=not turn.interrupted and turn.error is None, error=turn.error,
         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
-        final_response=turn.final_text, agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
-        **usage_result,
+        agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id, **reply, **usage_result,
     )
 
 
-def _turn_result(interrupt: tuple[bool, Any], messages: List[Dict[str, Any]], *, api_calls: int, completed: bool,
-                 error: Any, final_response: Any, **extra: Any) -> Dict[str, Any]:
+def _turn_result(interrupt: tuple[bool, Optional[dict[str, Any]]], messages: list[dict[str, Any]], *, api_calls: int, completed: bool,
+                 error: Any, final_response: Any, **extra: Any) -> dict[str, Any]:
     """Result shape shared with the chat_completions path (``partial`` == ``not completed``)."""
-    user_interrupted, interrupt_message = interrupt
+    user_interrupted, interrupt_fields = interrupt
     return {
         "final_response": final_response, "messages": messages, "api_calls": api_calls,
         "completed": completed, "partial": not completed, "interrupted": user_interrupted,
-        **({"interrupt_message": interrupt_message} if interrupt_message else {}),
+        **(interrupt_fields or {}),
         "error": error, **extra,
     }
 
@@ -898,6 +1067,22 @@ def _codex_event_has_content(event: Any) -> bool:
         return "function_call" in str(_event_field(item, "type") or "") and any(
             bool(_event_field(item, field)) for field in ("id", "call_id", "name", "arguments"))
     return False
+
+
+def _codex_wire_output_kind(event: Any) -> str | None:
+    """First-output kind of an event no delivery seam surfaces: a function call starting (``tool``), or
+    a refusal (``refusal``: a non-empty refusal delta, or a done message item carrying a refusal part,
+    collected as answer text and never streamed). Text/reasoning/commentary stamp where delivered."""
+    event_type = str(_event_field(event, "type") or "")
+    if event_type == "response.refusal.delta":
+        return "refusal" if _event_field(event, "delta") else None
+    if event_type == "response.output_item.done":
+        parts = _event_field(_event_field(event, "item"), "content") or ()
+        return "refusal" if any(_event_field(p, "type") == "refusal" and _event_field(p, "refusal")
+                                for p in parts if p is not None) else None
+    if ("function_call" in event_type or event_type == "response.output_item.added") and _codex_event_has_content(event):
+        return "tool"
+    return None
 
 
 def _raise_stream_error(event: Any) -> None:
@@ -945,19 +1130,25 @@ class _CodexResponseAssembler:
     terminal_service_tier = None  # the tier the backend SERVED (may differ from the one requested)
     # terminal_status defaults to "completed", so settlement needs an explicitly observed response.completed frame.
     saw_response_completed = False
+    # An assistant answer message item was announced (output_item.added, not commentary/analysis): its text deltas
+    # are real answer text even when its done event never arrives. Bare output_text deltas carry no such proof.
+    saw_answer_item_added = False
 
     def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta):
         self.model, self.on_text_delta, self.on_reasoning_delta = model, on_text_delta, on_reasoning_delta
         self.on_commentary_message, self.on_first_delta = on_commentary_message, on_first_delta
-        self.output_items: List[Any] = []
+        self.output_items: list[Any] = []
         # output_index / first-observed sequence per output item, in lockstep, so settled pending calls merge
         # back in stream order.
         self.output_indexes, self.output_sequences = [], []
         self.text_deltas, self.commentary_text_deltas = [], []
         # pending_function_calls: announced-but-unconfirmed function calls keyed by item id. announced_output_order:
         # first-observed (sequence, output_index) per announced item id so a later .done keeps its announced position.
-        self.pending_function_calls: Dict[str, Dict[str, Any]] = {}
-        self.announced_output_order: Dict[str, tuple] = {}
+        self.pending_function_calls: dict[str, dict[str, Any]] = {}
+        self.announced_output_order: dict[str, tuple] = {}
+        # Phase per announced message item id: a delta that names its item keeps that item's phase even after a
+        # later item (a function call) was announced, so commentary is never fused into the answer text.
+        self.message_phases: dict[str, str | None] = {}
 
     def _safe(self, cb: Callable | None, label: str, *args: Any) -> None:
         _call_guarded(cb, f"Codex stream {label} raised", args=args)
@@ -966,11 +1157,15 @@ class _CodexResponseAssembler:
         item = _event_field(event, "item")
         item_type = _event_field(item, "type", "")
         self.active_message_phase = _message_phase(item) if item_type == "message" else None
+        if item_type == "message" and self.active_message_phase not in ("commentary", "analysis"):
+            self.saw_answer_item_added = True
         if self.active_message_phase == "commentary":
             self.commentary_text_deltas = []
         # Record first-observed ordering for EVERY announced item; .done must reuse it or a mixed
         # announced/pending stream without output_index values reorders the calls.
         item_id = str(_event_field(item, "id", ""))
+        if item_id and item_type == "message":
+            self.message_phases[item_id] = self.active_message_phase
         if item_id and item_id not in self.announced_output_order:
             self.announced_output_order[item_id] = (self.next_output_sequence, _event_field(event, "output_index"))
             self.next_output_sequence += 1
@@ -989,12 +1184,13 @@ class _CodexResponseAssembler:
             return
         # Harmony commentary/analysis text is mid-turn narration, never the final answer: route to the
         # reasoning callback, keep only the item for replay.
-        if self.active_message_phase == "commentary":
+        phase = self.message_phases.get(str(_event_field(event, "item_id", "") or ""), self.active_message_phase)
+        if phase == "commentary":
             self.commentary_text_deltas.append(delta_text)
             # Legacy fallback when no first-class commentary consumer is installed.
             if self.on_commentary_message is None:
                 self._safe(self.on_reasoning_delta, "on_reasoning_delta", delta_text)
-        elif self.active_message_phase == "analysis":
+        elif phase == "analysis":
             self._safe(self.on_reasoning_delta, "on_reasoning_delta", delta_text)
         else:
             self.text_deltas.append(delta_text)
@@ -1014,9 +1210,21 @@ class _CodexResponseAssembler:
         if isinstance(refusal_text, str) and refusal_text:
             self.text_deltas.append(refusal_text)
 
+    def _pending_function_key(self, item_id: str, output_index: Any) -> str | None:
+        if item_id in self.pending_function_calls:
+            return item_id
+        # Some Responses backends rotate opaque item IDs between SSE events. The response-local
+        # output_index still identifies the call, including index zero.
+        if output_index is not None:
+            return next((key for key, pending in self.pending_function_calls.items()
+                         if pending["output_index"] == output_index), None)
+        return None
+
     def _on_function_call(self, event: Any, event_type: str) -> None:
         self.has_tool_calls = True
-        pending = self.pending_function_calls.get(str(_event_field(event, "item_id", "")))
+        key = self._pending_function_key(str(_event_field(event, "item_id", "")),
+                                         _event_field(event, "output_index"))
+        pending = self.pending_function_calls.get(key)
         if pending is None:
             return  # the item itself lands on output_item.done
         if "delta" in event_type:
@@ -1047,12 +1255,39 @@ class _CodexResponseAssembler:
         # event's own output_index wins over the announced one.
         done_id = str(_event_field(done_item, "id", ""))
         announced_sequence, announced_index = self.announced_output_order.get(done_id, (None, None))
+        pending_keys = []
+        if "function_call" in str(_event_field(done_item, "type", "")):
+            done_call_id = _event_field(done_item, "call_id", "")
+            if isinstance(done_call_id, str) and done_call_id.strip():
+                # A stable call_id is exclusive: conflicting item/index identities
+                # must not evict unrelated calls, even when no alias matches.
+                pending_keys = [key for key, pending in self.pending_function_calls.items()
+                                if _event_field(pending["item"], "call_id") == done_call_id]
+                # An announcement that carried no call_id cannot contradict this one, so the
+                # positional match argument events use is the only evidence left for it.
+                if not pending_keys:
+                    pending_key = self._pending_function_key(done_id, _event_field(event, "output_index"))
+                    if pending_key is not None and not _event_field(
+                            self.pending_function_calls[pending_key]["item"], "call_id"):
+                        pending_keys = [pending_key]
+                announced_sequence, announced_index = None, None
+            else:
+                # Without a stable call_id, retain item-id then index association,
+                # as used by argument events (which never carry a call_id).
+                pending_key = self._pending_function_key(done_id, _event_field(event, "output_index"))
+                if pending_key is not None:
+                    pending_keys = [pending_key]
+            if pending_keys:
+                announced_alias = min((self.pending_function_calls[key] for key in pending_keys),
+                                      key=lambda pending: pending["sequence"])
+                announced_sequence, announced_index = announced_alias["sequence"], announced_alias["output_index"]
         if announced_sequence is None:
             announced_sequence, self.next_output_sequence = self.next_output_sequence, self.next_output_sequence + 1
         self.output_indexes.append(_event_field(event, "output_index", announced_index))
         self.output_sequences.append(announced_sequence)
-        # Confirmed by the authoritative done event; never settle it twice.
-        self.pending_function_calls.pop(done_id, None)
+        # The done payload is authoritative for every pending alias of this call.
+        for pending_key in pending_keys:
+            self.pending_function_calls.pop(pending_key, None)
         if _message_phase(done_item) == "commentary" and self.on_commentary_message is not None:
             commentary_text = "".join(self.commentary_text_deltas).strip() or _output_text_of(done_item)
             if commentary_text:
@@ -1096,7 +1331,7 @@ class _CodexResponseAssembler:
         handler = self._EXACT_HANDLERS.get(event_type) or next((h for m, h in self._FUZZY_HANDLERS if m(event_type)), None)
         return bool(handler(self, event, event_type)) if handler is not None else False
 
-    def _settled_output(self) -> List[Any]:
+    def _settled_output(self) -> list[Any]:
         """Merge .done items with settled pending calls, keeping stream order."""
         indexed = list(zip(self.output_indexes, self.output_sequences, self.output_items))
         for pending in self.pending_function_calls.values():
@@ -1117,15 +1352,24 @@ class _CodexResponseAssembler:
         return [entry[2] for entry in indexed]
 
     def result(self) -> SimpleNamespace:
-        # With only plain text deltas (no tool calls), synthesize one message item.
-        output: List[Any] = list(self.output_items)
-        if not output and self.text_deltas and not self.has_tool_calls:
+        # Successful completion orders all output, even when no calls remain pending.
+        # Done items stay authoritative; only successful streams settle missing done events.
+        output: list[Any] = self._settled_output() if self.saw_response_completed else list(self.output_items)
+        # Plain text deltas with no output at all: synthesize one message item. Beside tool calls and commentary
+        # items, only an ANNOUNCED answer message whose done event never came is recovered, or the text said around
+        # a call is dropped from the turn (#143893); bare output_text beside commentary stays narration (length).
+        # The recovery needs a terminal frame: a stream cut mid-turn (no terminal, a call still pending) must raise
+        # below and retry, never end the turn on the cut-off sentence with the call silently lost.
+        if self.text_deltas and (
+                (not output and not self.has_tool_calls)
+                or (self.saw_terminal and self.saw_answer_item_added and not any(
+                    _event_field(item, "type", "") == "message"
+                    and _message_phase(item) not in ("commentary", "analysis") for item in output))):
             content = [SimpleNamespace(type="output_text", text="".join(self.text_deltas))]
-            output = [SimpleNamespace(type="message", role="assistant", status="completed", content=content)]
-        # Done items stay authoritative; settlement only fills the gap left by backends that omit
-        # per-item done events on a successful completion.
-        if self.pending_function_calls and self.saw_response_completed:
-            output = self._settled_output()
+            message = SimpleNamespace(type="message", role="assistant", status="completed", content=content)
+            first_call = next((i for i, item in enumerate(output)
+                               if "function_call" in str(_event_field(item, "type", ""))), len(output))
+            output.insert(first_call, message)
         # No terminal frame AND no usable content = truncated / rejected stream.
         if not self.saw_terminal and not output:
             raise RuntimeError("Codex Responses stream did not emit a terminal response")
@@ -1210,7 +1454,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # Delta-sink claim for the CURRENT physical attempt (None until the stream opens). A newer attempt that
     # claims the sink supersedes this token; that only silences OUR live callbacks — consumption continues,
     # because stopping here handed the gateway a "completed" response missing its tail (#69486).
-    writer_token = {"value": None, "raw_stream": None, "superseded_logged": False}
+    writer_token: dict[str, Any] = {"value": None, "raw_stream": None, "superseded_logged": False}
     # t_9cf2cc83: the receipt headers of the CURRENT physical attempt (reset per attempt).
     receipt: dict = {"headers": {}}
 
@@ -1248,7 +1492,10 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # wrapper around this callback already keeps a retired worker from overwriting a newer request.
         if getattr(agent, "_last_api_first_chunk_at", None) is None:
             agent._last_api_first_chunk_at = now
+        api_timing_mark(agent, "first_chunk")
         has_progress = _codex_event_has_content(event)
+        if kind := _codex_wire_output_kind(event):  # text/reasoning/commentary stamp at delivery
+            note_first_output(agent, kind)
         first_event = first_progress = False
         if watchdog_state is not None:
             with watchdog_state.lock:
@@ -1286,7 +1533,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             )
         stream_kwargs = _sanitize_consumer_codex_request(agent, next_api_kwargs)
         stream_kwargs["stream"] = True
-        return active_client.responses.create(**bypass_sdk_request_transform(stream_kwargs))
+        return api_timed_open(agent, active_client.responses.create, **bypass_sdk_request_transform(stream_kwargs))
 
     def _log_failure(exc: BaseException) -> None:
         request_body_bytes, exception_chain = _codex_request_failure_details(exc)
@@ -1310,42 +1557,70 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
             attempt + 1, max_stream_retries + 1, model)
 
     def _drain_for_finalizer(event_stream: Any) -> None:
-        # ``final`` is already assembled; draining only lets Relay run its finalizer. A transport error
-        # here must NOT discard the completed, already-billed response.
+        # The final response is already assembled. Keep the finalizer drain on THIS owner thread:
+        # moving the reader to a daemon thread and later closing from here releases the FD under that
+        # thread's SSL BIO (#127390, same class as #29507). A tiny watchdog may only shutdown() the
+        # socket; shutdown wakes this owner-thread read without releasing the descriptor.
         budget = _stream_drain_timeout()
         if budget <= 0:
-            return  # the ``finally`` below closes the stream
-        drained = threading.Event()
+            return
+        from agent.agent_runtime_helpers import _socket_from_response
 
-        def _drain() -> None:
-            try:
-                for _ignored in event_stream:
-                    pass
-            except (*transport_errors, _APIConnectionError) as exc:
+        # Only the raw SDK stream carries ``.response``; any lookup failure means "not interruptible".
+        try:
+            sock = _socket_from_response(getattr(writer_token.get("raw_stream"), "response", None))
+        except Exception:
+            sock = None
+        if sock is None:
+            # Without a shutdown-capable socket a synchronous drain could become unbounded. The drain
+            # is only for Relay's finalizer, so skip it and let the owner-thread finally close below.
+            logger.debug("Codex post-terminal drain skipped: no interruptible stream socket found. %s",
+                         agent._client_log_context())
+            return
+
+        timed_out = threading.Event()
+
+        def _wake_owner() -> None:
+            timed_out.set()
+            # FD-safe from a stranger thread: never close here. The owner continues the iteration,
+            # observes EOF/error, and performs the real close from the same thread that was reading.
+            from agent.agent_runtime_helpers import _shutdown_socket
+            _shutdown_socket(sock)
+
+        watchdog = threading.Timer(budget, _wake_owner)
+        watchdog.name = "codex-post-terminal-watchdog"
+        watchdog.daemon = True
+        try:
+            watchdog.start()
+            for _ignored in event_stream:
+                pass
+        except (*transport_errors, _APIConnectionError) as exc:
+            # A timeout-triggered shutdown is the expected wakeup, not another provider failure. Other
+            # transport failures still get the old diagnostic, but none may discard the completed response.
+            if not timed_out.is_set():
                 if not isinstance(exc, transport_errors):
                     _log_failure(exc)
-                logger.warning("Codex Responses stream transport finalization failed after a terminal response was already "
-                               "received; returning the completed response instead of retrying. %s error=%s",
-                               agent._client_log_context(), exc)
-            except Exception:
-                logger.debug("Codex Responses stream finalization failed after a terminal response", exc_info=True)
-            finally:
-                drained.set()
+                logger.warning(
+                    "Codex Responses stream transport finalization failed after a terminal response was already "
+                    "received; returning the completed response instead of retrying. %s error=%s",
+                    agent._client_log_context(), exc,
+                )
+        except Exception:
+            logger.debug("Codex Responses stream finalization failed after a terminal response", exc_info=True)
+        finally:
+            # cancel() wins if the budget has not fired; join() also waits for an already-running shutdown
+            # callback, preserving shutdown-before-close ordering at the exact timeout boundary. A failed
+            # or interrupted start() leaves no thread (ident None) to join.
+            watchdog.cancel()
+            if watchdog.ident is not None:
+                watchdog.join()
 
-        threading.Thread(target=_drain, name="codex-post-terminal-drain", daemon=True).start()
-        if drained.wait(budget):
-            return
-        logger.warning(
-            "Codex Responses stream remained open %.1fs after a terminal response (agent.stream_drain_timeout); "
-            "closing it and returning the completed response instead of retrying. %s",
-            budget, agent._client_log_context(),
-        )
-        # Under a live Relay loop the managed wrapper's close() cannot reach the provider response
-        # (the loop is still running the drain); close the raw stream captured at stream creation too.
-        raw_stream = writer_token.get("raw_stream")
-        if raw_stream is not None and raw_stream is not event_stream:
-            _close_event_stream(raw_stream)
-        _close_event_stream(event_stream)
+        if timed_out.is_set():
+            logger.warning(
+                "Codex Responses stream remained open %.1fs after a terminal response "
+                "(agent.stream_drain_timeout); shut down its socket and completed cleanup on the owner thread. %s",
+                budget, agent._client_log_context(),
+            )
 
     def _close_event_stream(event_stream: Any) -> None:
         close_fn = getattr(event_stream, "close", None)  # None while connect never succeeded
@@ -1361,8 +1636,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     show_commentary = getattr(agent, "show_commentary", True)
     wants_commentary = getattr(agent, "interim_assistant_callback", None) is not None and show_commentary
     on_commentary_message = _live(agent._fire_streamed_codex_commentary) if wants_commentary else None
-    call_role = ("delegated" if getattr(agent, "is_subagent", False)
-                 else "fallback" if int(getattr(agent, "_fallback_index", 0) or 0) > 0 else "primary")
+    call_role = relay_llm.model_call_role(agent)
     try:
         for attempt in range(max_stream_retries + 1):
             if not _request_is_current():
@@ -1444,7 +1718,12 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                                    sum(len(p) for p in agent._codex_streamed_text_parts), agent._client_log_context())
                 return _stamp_codex_receipt(final, receipt["headers"])
             finally:
-                _close_event_stream(event_stream)
+                # relay_llm.stream is ManagedLlmStream, whose close() always owns the provider stream; only
+                # when construction itself failed (event_stream None) may a raw stream be left to close here.
+                if event_stream is None:
+                    _close_event_stream(writer_token.get("raw_stream"))
+                else:
+                    _close_event_stream(event_stream)
 
     except BaseException as exc:
         _tag_codex_attempt_receipt(exc, receipt["headers"])
@@ -1498,6 +1777,8 @@ def _tag_codex_attempt_receipt(exc: BaseException, headers: dict) -> None:
 
 
 __all__ = [
-    "run_codex_app_server_turn", "run_codex_stream",
-    "_consume_codex_event_stream", "make_codex_app_server_event_bridge",
+    "_consume_codex_event_stream",
+    "make_codex_app_server_event_bridge",
+    "run_codex_app_server_turn",
+    "run_codex_stream",
 ]

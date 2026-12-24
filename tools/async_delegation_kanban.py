@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
 
-logger = logging.getLogger("tools.async_delegation")
+logger = logging.getLogger("agent.subagents.background")
 
 #: Card event that marks a unit's record drained (delivered, settled); the card status alone is not
 #: the marker, so a ``/stop`` that archives a card whose runner already wrote ``done`` still drains.
@@ -153,7 +153,7 @@ def ineligible_reason(*, durable_spec: Optional[Dict[str, Any]], children: List[
     if durable_spec is None:
         return "no_durable_record"
     try:
-        from tools.delegate_tool_config import _get_background_runtime
+        from agent.subagents.config import _get_background_runtime
 
         if _get_background_runtime() != "kanban":
             return "knob_in_process"
@@ -177,7 +177,7 @@ def ineligible_reason(*, durable_spec: Optional[Dict[str, Any]], children: List[
     if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         return "no_session_cwd"
     try:
-        from tools.file_state import cross_process_locks_available
+        from tools.builtin.files.state import cross_process_locks_available
 
         if not cross_process_locks_available():
             return "no_file_locks"
@@ -214,7 +214,7 @@ def parent_route(parent_agent: Any, cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _anonymous_custom(parent_agent: Any, requested: Optional[str]) -> bool:
-    from tools.delegate_tool_config import _RUNTIME_PROVIDER_CUSTOM
+    from agent.subagents.config import _RUNTIME_PROVIDER_CUSTOM
 
     if getattr(parent_agent, "provider", None) != _RUNTIME_PROVIDER_CUSTOM:
         return False
@@ -512,7 +512,7 @@ def cancel_unit(delegation_id: str, profile_home: Optional[Path]) -> None:
 
 
 def _mark_cancel(delegation_id: str) -> None:
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
 
     with ad._records_lock:
         rec = ad._records.get(delegation_id)
@@ -523,7 +523,7 @@ def _mark_cancel(delegation_id: str) -> None:
 def _replay_cancels(conn, live: Dict[str, str]) -> None:
     """Archive the card of every cancel-marked live unit whose card has not ended (durable cancel
     replay). Steady state (no marked unit) reads nothing."""
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
 
     with ad._records_lock:
         marked = [d for d in live if (ad._records.get(d) or {}).get("kanban_cancel")]
@@ -560,7 +560,7 @@ def cancel_fn(delegation_id: str, profile_home: Optional[Path]) -> Callable[[], 
 def _put(payloads: List[Dict[str, Any]], profile_home: Path) -> None:
     if not payloads:
         return
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     for payload in payloads:
         payload["_registry_profile_home"] = str(profile_home)
@@ -627,7 +627,7 @@ def _ended_cards(conn) -> List[Any]:
 def _live_kanban_units(profile_home: Path) -> Dict[str, str]:
     """``{delegation_id: task_id}`` of this profile's live kanban records in memory (dispatched here
     or observed at boot): the set the lost-card check re-reads every tick."""
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
 
     home = str(Path(profile_home).resolve())
     with ad._records_lock:
@@ -790,7 +790,7 @@ def _drain_lost(profile_home: Path, boot_id: str, lost: List[Any], out: Dict[str
 def _refresh_cardless(profile_home: Path, boot_id: str, live: Dict[str, str]) -> None:
     """A live unit observed before its card was recorded: adopt the card id once the record has one;
     fail the unit when its launching gateway died without recording one (the boot rule, every tick)."""
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
 
     try:
         records = _records_of(profile_home)
@@ -936,7 +936,7 @@ def _kill_leftovers(procs: List[Any], grace: float = 5.0) -> None:
 
 def settle(delegation_id: str, state: Optional[str]) -> bool:
     """§5.4 step 3 (``async_delegation._settle_kanban_record``)."""
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
 
     return ad._settle_kanban_record(delegation_id, state)
 
@@ -962,7 +962,7 @@ def observe_running(profile_home: Path, boot_id: str, *, cancelled_only: bool = 
     ``active_count``, ``has_live_for_session`` and ``/stop`` see the unit; and archive this
     profile's delegations cards older than 48 h whose record is terminal or missing.
     ``cancelled_only``: the drain's retry of an inconclusive boot read (cancelled records only)."""
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
 
     profile_home = Path(profile_home)
     try:

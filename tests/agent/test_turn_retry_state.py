@@ -1,71 +1,39 @@
-"""Copilot provider detection used by the turn-retry recovery gates."""
+"""Provider detection used by the turn-retry credential-refresh gates."""
 
 from __future__ import annotations
 
-from dataclasses import fields
+from types import SimpleNamespace
+from tests.provider_generation import keep_generation
 
-from agent.turn_retry_state import TurnRetryState
-
-
-EXPECTED_FIELDS = {
-    "codex_auth_retry_attempted",
-    "anthropic_auth_retry_attempted",
-    "nous_auth_retry_attempted",
-    "nous_paid_entitlement_refresh_attempted",
-    "copilot_auth_retry_attempted",
-    "copilot_stale_cred_retry_attempted",
-    "vertex_auth_retry_attempted",
-    "thinking_sig_retry_attempted",
-    "invalid_encrypted_content_retry_attempted",
-    "body_byte_retry_attempted",
-    "native_compaction_reject_retry_attempted",
-    "image_shrink_retry_attempted",
-    "multimodal_tool_content_retry_attempted",
-    "oauth_1m_beta_retry_attempted",
-    "llama_cpp_grammar_retry_attempted",
-    "primary_recovery_attempted",
-    "has_retried_429",
-    "auth_failover_attempted",
-    "capacity_waited_s",
-    "capacity_started_at",
-    "local_relay_waited_s",
-    "local_relay_recoveries",
-    "relay_wait_clock",
-    "invalid_response_retry_floor",
-    "invalid_response_retry_done",
-    "restart_with_compressed_messages",
-    "restart_with_length_continuation",
-    "restart_with_rebuilt_messages",
-    "restart_with_redirected_messages",
-}
+from providers.base import ProviderProfile
 
 
-def test_copilot_provider_check_accepts_alias_spellings():
-    """`/model` and profile configs can leave `github-copilot` / `github` as
-    the provider spelling; the recovery gates must not silently skip them."""
-    from agent.conversation_loop import _is_copilot_provider
-    from run_agent import AIAgent
+class _RefreshingProfile(ProviderProfile):
+    def refresh_runtime_credentials(self, *, reason: str):
+        return None
 
-    class _Agent:
-        # Reuse the real single-owner check unbound; only provider/_base_url
-        # state is faked.
-        _is_copilot_provider = AIAgent._is_copilot_provider
-        _is_copilot_url = AIAgent._is_copilot_url
 
-        def __init__(self, provider, base_url=""):
-            self.provider = provider
-            self._base_url_lower = base_url.lower()
+def test_refresh_provider_check_accepts_alias_spellings(monkeypatch):
+    """`/model` and profile configs can leave an alias (any case) as the
+    provider spelling; the recovery gates must not silently skip them."""
+    import providers
+    from agent.conversation_loop import _credential_refresh_profile
 
-    assert _is_copilot_provider(_Agent("copilot"))
-    assert _is_copilot_provider(_Agent("github-copilot"))
-    assert _is_copilot_provider(_Agent("GitHub-Copilot"))
-    assert _is_copilot_provider(_Agent("github"))
-    # URL fallback: unnormalized provider but a Copilot base URL.
-    assert _is_copilot_provider(_Agent("custom", "https://api.githubcopilot.com"))
-    assert not _is_copilot_provider(_Agent("openrouter", "https://openrouter.ai/api/v1"))
+    keep_generation(monkeypatch)
+    acme = _RefreshingProfile(name="acme-refresh", aliases=("acme-cloud-refresh", "acme"),
+                              base_url="https://api.acme-refresh.test", hostnames=("acme-refresh.test",))
 
-    class _NoMethod:
-        provider = "github-copilot"
+    def _owner(provider, base_url=""):
+        profile = _credential_refresh_profile(SimpleNamespace(provider=provider, base_url=base_url))
+        return profile.name if profile else None
 
-    # Fallback path when the agent object lacks the method entirely.
-    assert _is_copilot_provider(_NoMethod())
+    providers._REGISTRY[acme.name] = acme
+    providers._ALIASES.update({alias: acme.name for alias in acme.aliases})
+    assert _owner("acme-refresh") == "acme-refresh"
+    assert _owner("acme-cloud-refresh") == "acme-refresh"
+    assert _owner("ACME-Cloud-Refresh") == "acme-refresh"
+    assert _owner("acme") == "acme-refresh"
+    # URL fallback: unnormalized provider but the profile's base URL.
+    assert _owner("custom", "https://api.acme-refresh.test") == "acme-refresh"
+    assert _owner("openrouter", "https://openrouter.ai/api/v1") is None
+

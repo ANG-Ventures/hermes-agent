@@ -18,7 +18,7 @@ def test_same_commit_on_another_ref_is_not_skew(monkeypatch):  # backfill #36
 def test_self_repo_block_message_quotes_the_clone_destination(monkeypatch):  # backfill #48
     import shlex
     from pathlib import Path
-    from tools import self_repo_guard as g
+    from approval.detection import self_repo_guard as g
     monkeypatch.setattr(g, "_scratch_dir_hint", lambda: "/tmp/has space/scratch")
     msg = g._block_message("git checkout", Path("/src/repo"))
     cmd = msg.split("`git clone", 1)[1].split("`", 1)[0]

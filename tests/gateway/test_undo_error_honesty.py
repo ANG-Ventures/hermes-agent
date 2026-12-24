@@ -10,6 +10,9 @@ from pathlib import Path
 import pytest
 
 import hermes_undo
+from persistence.core.errors import PersistenceError
+from persistence.sqlite.conversation._store import fork_undo
+from tests.fixtures.storage_holder import raw_holder
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore, _is_transient_db_busy
 from hermes_state import SessionDB
@@ -20,7 +23,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = SessionDB(db_path=tmp_path / "state.db")
     session_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    session_store._db = db
+    session_store.test_db = db  # the same state.db the store opens; rows are seeded and read through it
     hermes_undo._session_db = db
     hermes_undo.clear_state()
     yield session_store
@@ -105,7 +108,7 @@ def test_healthy_rewind_returns_real_result(store):
     (never a status sentinel)."""
     entry = store.get_or_create_session(_source("live"))
     sid = entry.session_id
-    _seed(store._db, sid)
+    _seed(store.test_db, sid)
     out = store.rewind_session(sid, 1)
     assert isinstance(out, dict) and out.get("rewound_ids"), out
     assert "status" not in out
@@ -142,7 +145,7 @@ def test_in_txn_head_read_failure_rolls_back_whole_rewind(store, monkeypatch):
     Do NOT restore the post-commit read: it re-opens the durable-rewind-
     reported-as-nothing-changed split this structure eliminates.
     """
-    db = store._db
+    db = store.test_db
     entry = store.get_or_create_session(_source("b1"))
     sid = entry.session_id
     _seed(db, sid)
@@ -155,7 +158,8 @@ def test_in_txn_head_read_failure_rolls_back_whole_rewind(store, monkeypatch):
     # used deliberately: a "database is locked" from inside the txn is retried
     # by _execute_write's patience loop, while a hard error must surface
     # immediately — and either way the transaction rolls back.
-    real_conn = db._conn
+    holder = raw_holder(store.persistence)
+    real_conn = holder._conn
     state = {"armed": False}
 
     class _FlakyConn:
@@ -170,14 +174,14 @@ def test_in_txn_head_read_failure_rolls_back_whole_rewind(store, monkeypatch):
         def __getattr__(self, name):
             return getattr(self._inner, name)
 
-    db._conn = _FlakyConn(real_conn)
+    holder._conn = _FlakyConn(real_conn)
     state["armed"] = True
     try:
-        with pytest.raises(sqlite3.OperationalError):
-            db.rewind_to_message(sid, target, require_user_role=False)
+        with pytest.raises(PersistenceError):
+            store.persistence.fork.rewind_to_message(sid, target, require_user_role=False)
     finally:
         state["armed"] = False
-        db._conn = real_conn
+        holder._conn = real_conn
 
     # The rewind rolled back: the active transcript is IDENTICAL — no row was
     # deactivated, no counter moved. "Error" and "nothing changed" agree, so a
@@ -194,7 +198,7 @@ def test_redo_second_op_failure_returns_partial_not_nothing_changed(store):
     DB — restore_session must NOT report 'nothing changed' (that would let a
     retry double-redo the earlier ops). The partial result is returned honestly.
     """
-    db = store._db
+    db = store.test_db
     entry = store.get_or_create_session(_source("redo-partial"))
     sid = entry.session_id
     # Two separate undo ops on the stack → redo m=2 will do two restore_ids writes.
@@ -208,19 +212,19 @@ def test_redo_second_op_failure_returns_partial_not_nothing_changed(store):
 
     # Make the SECOND restore_ids write raise; the first must commit.
     calls = {"n": 0}
-    real_restore = db.restore_ids
+    real_restore = fork_undo.restore_ids
 
-    def flaky_restore(session_id, ids):
+    def flaky_restore(holder, session_id, ids):
         calls["n"] += 1
         if calls["n"] == 2:
             raise sqlite3.OperationalError("database is locked")
-        return real_restore(session_id, ids)
+        return real_restore(holder, session_id, ids)
 
-    db.restore_ids = flaky_restore
+    fork_undo.restore_ids = flaky_restore
     try:
         out = store.restore_session(sid, 2)
     finally:
-        db.restore_ids = real_restore
+        fork_undo.restore_ids = real_restore
 
     # NOT a busy/error sentinel: the first op committed, so we report the partial
     # honestly (reactivated_count > 0), never "nothing changed".
@@ -243,7 +247,7 @@ def test_redo_nontransient_op2_failure_not_labeled_retryable(store):
     report the partial as NOT retryable (retrying re-fails identically). The
     redo loop must classify inside itself, not blanket-label every mid-loop
     failure transient."""
-    db = store._db
+    db = store.test_db
     entry = store.get_or_create_session(_source("redo-hard"))
     sid = entry.session_id
     db.append_message(sid, "user", "q1")
@@ -254,19 +258,19 @@ def test_redo_nontransient_op2_failure_not_labeled_retryable(store):
     assert store.rewind_session(sid, 1)
 
     calls = {"n": 0}
-    real_restore = db.restore_ids
+    real_restore = fork_undo.restore_ids
 
-    def flaky_restore(session_id, ids):
+    def flaky_restore(holder, session_id, ids):
         calls["n"] += 1
         if calls["n"] == 2:
             raise sqlite3.OperationalError("no such column: bogus")  # NON-transient
-        return real_restore(session_id, ids)
+        return real_restore(holder, session_id, ids)
 
-    db.restore_ids = flaky_restore
+    fork_undo.restore_ids = flaky_restore
     try:
         out = store.restore_session(sid, 2)
     finally:
-        db.restore_ids = real_restore
+        fork_undo.restore_ids = real_restore
 
     assert isinstance(out, dict), out
     assert (out.get("reactivated_count") or 0) > 0, "op1 committed, must be reported"
@@ -315,13 +319,16 @@ def test_true_healthy_empty_stays_debug(store, monkeypatch, caplog):
 def test_concurrent_undo_of_two_stores_stays_on_its_own_store(store, tmp_path, monkeypatch):
     """/undo runs on worker threads: profile B's call landing between A's store lookup and A's
     rewind must not redirect A onto B's state.db."""
-    other = SessionDB(db_path=tmp_path / "other.db")
+    from persistence_assembly import open_persistence, profile_scope
+    other = SessionDB(db_path=tmp_path / "other" / "state.db")
+    stores = {"sid-a": open_persistence(profile_scope(home=tmp_path)),
+              "sid-b": open_persistence(profile_scope(home=tmp_path / "other"))}
     try:
-        dbs = {"sid-a": store._db, "sid-b": other}
+        dbs = {"sid-a": store.test_db, "sid-b": other}
         for sid, db in dbs.items():
             db.create_session(sid, source="telegram")
             _seed(db, sid)
-        monkeypatch.setattr(store, "_db_for_session_id", dbs.__getitem__)
+        monkeypatch.setattr(store, "_persistence_for_session_id", stores.__getitem__)
         real_undo, nested = hermes_undo.undo, []
 
         def interleaved(session_id, *args, **kwargs):
@@ -337,4 +344,6 @@ def test_concurrent_undo_of_two_stores_stays_on_its_own_store(store, tmp_path, m
         assert store.restore_session("sid-b", 1)["reactivated_count"] == 1
         assert len(other.get_messages("sid-b", include_inactive=False)) == 4
     finally:
+        for opened in stores.values():
+            opened.close()
         other.close()

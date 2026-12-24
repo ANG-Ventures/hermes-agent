@@ -18,10 +18,10 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from gateway.restart import DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, resolve_systemd_timeout_stop_sec
+from gateway.restart import DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, launchd_job_label, resolve_systemd_timeout_stop_sec
 import contextlib
 
-_SIGNAL_NAME_BY_NUM: Dict[int, str] = {
+_SIGNAL_NAME_BY_NUM: dict[int, str] = {
     int(getattr(signal, _name)): _name
     for _name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGUSR2")
     if getattr(signal, _name, None) is not None
@@ -48,10 +48,10 @@ def _read_proc_field(pid: int, key: str) -> Optional[str]:
     return None
 
 
-def _proc_summary(pid: int) -> Dict[str, Any]:
+def _proc_summary(pid: int) -> dict[str, Any]:
     """Compact /proc/<pid> identity (pid, name, state, ppid, uid). Never reads cmdline/argv —
     those bytes are not safe to persist (tokens, URIs, ``-e KEY=`` overlays)."""
-    summary: Dict[str, Any] = {"pid": pid}
+    summary: dict[str, Any] = {"pid": pid}
     if pid <= 0:
         return summary
     for out_key, proc_key in (("name", "Name"), ("state", "State")):
@@ -108,7 +108,7 @@ def _read_marker(path: Path) -> Optional[str]:
         return None
 
 
-def snapshot_shutdown_context(received_signal: Any = None) -> Dict[str, Any]:
+def snapshot_shutdown_context(received_signal: Any = None) -> dict[str, Any]:
     """Fast (<10ms) snapshot of who/what is asking us to shut down: signal name/number, own + parent
     /proc summaries, systemd parentage, takeover/planned-stop markers, TracerPid, 1-min load,
     timestamps. Pure stdlib, never raises, never blocks."""
@@ -122,18 +122,22 @@ def snapshot_shutdown_context(received_signal: Any = None) -> Dict[str, Any]:
     global _SHUTDOWN_SIGNAL_AT
     if received_signal is not None:
         _SHUTDOWN_SIGNAL_AT = monotonic
-    ctx: Dict[str, Any] = {
+    ctx: dict[str, Any] = {
         "ts": time.time(), "ts_monotonic": monotonic,
         "signal": _signal_name(received_signal),
         "signal_num": int(received_signal) if received_signal is not None else None,
         "pid": pid, "ppid": ppid, "parent": _proc_summary(ppid), "self": _proc_summary(pid),
     }
-    # INVOCATION_ID is set by systemd units; ppid==1 also suggests systemd forwarded the SIGTERM.
     for ctx_key, env_key in (("systemd_invocation_id", "INVOCATION_ID"),
                              ("systemd_journal_stream", "JOURNAL_STREAM")):
         if os.environ.get(env_key):
             ctx[ctx_key] = os.environ[env_key]
-    ctx["under_systemd"] = bool(os.environ.get("INVOCATION_ID")) or ppid == 1
+    # Supervision is read from what the supervisor stamps (systemd: INVOCATION_ID; our launchd
+    # plist: the ai.hermes job label), never from ppid==1: on macOS every orphan (a Desktop- or
+    # terminal-started gateway whose parent quit) is reparented to launchd, pid 1, so ppid==1 read
+    # "under_systemd=yes" on a gateway nothing would revive (#103236).
+    ctx["under_systemd"] = bool(os.environ.get("INVOCATION_ID"))
+    ctx["supervisor"] = "systemd" if ctx["under_systemd"] else ("launchd" if launchd_job_label() else "none")
     # High load points at "something crushing the box" rather than an external killer.
     with contextlib.suppress(OSError, AttributeError):
         ctx["loadavg_1m"] = os.getloadavg()[0]  # admission-lint: not-a-decider shutdown forensics record
@@ -145,7 +149,7 @@ def snapshot_shutdown_context(received_signal: Any = None) -> Dict[str, Any]:
     # Race hint: a takeover marker on disk that does NOT name us is a smoking gun for "another
     # --replace instance is killing us". Filenames mirror gateway.status; literals keep the signal-
     # handler path import-light.
-    with contextlib.suppress(Exception):  # noqa: BLE001 — never raise from a signal handler
+    with contextlib.suppress(Exception):
         hermes_home_str = os.path.expanduser(os.environ.get("HERMES_HOME", ""))
         if hermes_home_str:
             raw = _read_marker(Path(hermes_home_str) / ".gateway-takeover.json")
@@ -204,6 +208,7 @@ def spawn_async_diagnostic(log_path: Path, signal_name: str, *,
     try:  # start_new_session: outlive systemd killing our cgroup (KillMode=control-group) to flush
         return subprocess.Popen(
             [*bound, "bash", "-c", script], stdout=fd,
+            # detached-spawn: ok — forensics dump runs while the gateway dies; bounded by timeout(1)
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
             close_fds=True).pid
     except OSError:
@@ -258,7 +263,7 @@ def console_session_lost(baseline_uid: Optional[int], current_uid: Optional[int]
 def _process_rows(deadline: float) -> tuple:
     """(rows, total_seen, truncated): the process table read in-process (psutil = sysctl/libproc on macOS,
     /proc on Linux), no fork. Stops at ``deadline`` (monotonic). Identity columns only, never argv."""
-    rows: List[str] = []
+    rows: list[str] = []
     truncated = False
     try:
         import psutil
@@ -267,7 +272,7 @@ def _process_rows(deadline: float) -> tuple:
     if psutil is not None:
         attrs = ["pid", "ppid", "username", "status", "name"]
 
-        def _row(i: Dict[str, Any]) -> str:
+        def _row(i: dict[str, Any]) -> str:
             return f"{i.get('pid')} {i.get('ppid')} {i.get('username')} {i.get('status')} {i.get('name')}"
         with contextlib.suppress(Exception):  # self first: a budget cut must not drop the gateway's own row
             rows.append(_row(psutil.Process().as_dict(attrs, ad_value="?")))
@@ -310,7 +315,7 @@ def write_inprocess_diagnostic(log_path: Path, signal_name: str, *, console_uid:
     ]
     try:
         rows, seen, truncated = _process_rows(deadline)
-    except Exception as exc:  # noqa: BLE001 — a diagnostic never raises into the signal handler
+    except Exception as exc:
         rows, seen, truncated = [f"process table unreadable: {type(exc).__name__}: {exc}"], 0, False
     lines.append(f"--- processes (in-process, no ps; {seen} listed{', TRUNCATED at budget' if truncated else ''}) ---")
     lines.append("PID PPID USER STAT COMM")
@@ -354,17 +359,18 @@ def page_console_session_lost(text: str) -> bool:
             [sys.executable, str(script), "page", "--producer", SESSION_LOST_PRODUCER, "--key", key,
              "--via", "fleet-alert", "--severity", "critical", "--text", text],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # detached-spawn: ok — the page is sent while the gateway dies and must outlive it
             start_new_session=True, close_fds=True)
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
-def format_context_for_log(ctx: Dict[str, Any]) -> str:
+def format_context_for_log(ctx: dict[str, Any]) -> str:
     """Render a shutdown context dict as one scannable log line (parent identity, never argv)."""
     parent = ctx.get("parent") or {}
     load_str = f"{load:.2f}" if isinstance(load := ctx.get("loadavg_1m"), (int, float)) else "?"
-    extras: List[str] = []
+    extras: list[str] = []
     if ctx.get("takeover_marker") is not None:
         who = 'self' if ctx.get('takeover_marker_for_self') else 'other'
         extras.append(f"takeover_marker_present={who}")
@@ -375,12 +381,13 @@ def format_context_for_log(ctx: Dict[str, Any]) -> str:
     extras_str = (" " + " ".join(extras)) if extras else ""
     return (
         f"signal={ctx.get('signal', '?')} under_systemd={'yes' if ctx.get('under_systemd') else 'no'} "
+        f"supervisor={ctx.get('supervisor') or '?'} "
         f"parent_pid={parent.get('pid') or '?'} parent_name={parent.get('name') or '?'} "
         f"loadavg_1m={load_str}{extras_str}"
     )
 
 
-def context_as_json(ctx: Dict[str, Any]) -> str:
+def context_as_json(ctx: dict[str, Any]) -> str:
     """JSON-serialise a context dict for structured ingestion.  Never raises."""
     try:
         return json.dumps(ctx, default=str, sort_keys=True)
@@ -390,7 +397,7 @@ def context_as_json(ctx: Dict[str, Any]) -> str:
 
 def check_systemd_timing_alignment(
     drain_timeout: float, cron_drain_timeout: float = DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT
-) -> Optional[Dict[str, Any]]:
+) -> Optional[dict[str, Any]]:
     """At startup, sanity-check that systemd's TimeoutStopSec covers stop. A stale unit file
     (upgraded without re-running ``hermes setup``) can have ``TimeoutStopSec`` below the stop
     budget, so systemd SIGKILLs the cgroup mid-drain (a phantom ``code=killed status=9`` in the
@@ -423,6 +430,7 @@ def _systemd_timeout_stop_us(unit_name: str) -> Optional[int]:
             result = subprocess.run(
                 ["systemctl", *flag, "show", unit_name, "--property=TimeoutStopUSec"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2.0,
+                check=False,
             )
         except (subprocess.TimeoutExpired, OSError):
             continue

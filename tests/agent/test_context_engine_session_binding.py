@@ -207,7 +207,7 @@ def test_agent_init_binds_through_getattr() -> None:
         "agent_init no longer resolves bind_session_state via getattr on the "
         "engine -- re-check that plugin engines still get their session store"
     )
-    assert "_bind_session_state(session_db=session_db" in src, (
+    assert "_bind_session_state(session_db=context_engine_session_db(agent, session_db)" in src, (
         "agent_init no longer passes session_db into the bind"
     )
 

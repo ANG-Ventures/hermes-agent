@@ -23,6 +23,7 @@ def unbound_unit_subject(monkeypatch):
     for name in ("browser_vault_fill", "browser_vault_save_login", "browser_vault_enter_code"):
         monkeypatch.setattr(vault, name, getattr(vault, name).__wrapped__)
 
+from agent.vault_backends.base import LoginBackend
 from agent.vault_store import VaultItemMeta
 
 PAN, CVV = "4111111111111111", "8642"
@@ -44,14 +45,18 @@ def _meta(kind="payment", origin=None, allowed=(), fill_supported=True, last4: "
                          allowed_origins=allowed, category=category, last4=last4, fill_supported=fill_supported)
 
 
-class _Backend:
-    name, display_name, needs_unlock = "onepassword", "1Password", False
+class _Backend(LoginBackend):
+    name, display_name, prefix, needs_unlock = "onepassword", "1Password", "op:", False
+    fill_context = LoginBackend.fill_context
 
     def __init__(self, meta, secret=None, error=None):
         self.meta, self.secret, self.error, self.resolved = meta, secret or dict(CARD), error, 0
 
     def is_unlocked(self):
         return True
+
+    def list_items(self):
+        return [self.meta]
 
     def get_meta(self, handle):
         return self.meta if handle == self.meta.id else None
@@ -65,6 +70,13 @@ class _Backend:
         if self.error:
             raise self.error
         return dict(self.secret)
+
+
+def _page_answer(expr, fill_result=None):
+    """What the page answers a secret-bearing script: the fill's count, or a read-back that kept every field."""
+    if "reverted" in expr:
+        return {"landed": 5, "reverted": 0, "missing": []}
+    return fill_result or {"filled": 5}
 
 
 def _run(backend, *, origins, consent="accept", controls=LINKTECH_CONTROLS, fill_result=None):
@@ -82,7 +94,7 @@ def _run(backend, *, origins, consent="accept", controls=LINKTECH_CONTROLS, fill
     def eval_secret(task_id, expr):
         seen["order"].append("eval_secret")
         seen["secret_exprs"].append(expr)
-        return {"success": True, "result": json.dumps(fill_result or {"filled": 5})}
+        return {"success": True, "result": json.dumps(_page_answer(expr, fill_result))}
 
     def register(value):
         seen["order"].append("register")
@@ -93,7 +105,7 @@ def _run(backend, *, origins, consent="accept", controls=LINKTECH_CONTROLS, fill
          patch.object(t, "_eval_js", return_value={"success": True, "result": json.dumps(controls)}), \
          patch.object(t, "_eval_js_secret", side_effect=eval_secret), \
          patch("agent.redact.register_vault_redaction_value", side_effect=register), \
-         patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent_fn):
+         patch("approval.prompt.request_elicitation_consent", side_effect=consent_fn):
         raw = t.browser_vault_fill("op:card1", task_id="t")
     return json.loads(raw), raw, seen
 
@@ -136,7 +148,7 @@ def _raise(*a, **k):
 @pytest.mark.parametrize("prompt", [lambda *a, **k: "deny", lambda *a, **k: "timeout", _raise])
 def test_real_consent_router_deny_timeout_or_exception_never_resolves(monkeypatch, prompt):
     """The real consent router (CLI path): deny, no answer and a crashing prompt all fail closed."""
-    from tools import approval_prompt
+    from approval import prompt as approval_prompt
     from tools import browser_vault_tool as t
 
     backend = _Backend(_meta())
@@ -252,8 +264,9 @@ def test_formatted_card_number_readback_is_redacted(number, shown):
         with patch("agent.vault_backends.backend_for_handle", return_value=backend), \
              patch.object(t, "_current_page_origin", return_value="https://c.example"), \
              patch.object(t, "_eval_js", return_value={"success": True, "result": json.dumps(controls)}), \
-             patch.object(t, "_eval_js_secret", return_value={"success": True, "result": json.dumps({"filled": 5})}), \
-             patch("tools.approval_prompt.request_elicitation_consent", return_value="accept"):
+             patch.object(t, "_eval_js_secret", side_effect=lambda _task, expr: {
+                 "success": True, "result": json.dumps(_page_answer(expr))}), \
+             patch("approval.prompt.request_elicitation_consent", return_value="accept"):
             assert json.loads(t.browser_vault_fill("op:card1", task_id="t"))["success"] is True
         echoed = _redact_cdp_output({"result": {"type": "string", "value": shown}})
         assert shown not in json.dumps(echoed)

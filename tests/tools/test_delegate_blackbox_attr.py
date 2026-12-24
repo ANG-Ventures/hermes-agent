@@ -1,7 +1,7 @@
 """T1b: subagent attribution is set on the child agent at the factory site,
 so it survives the ThreadPoolExecutor boundary (contextvars do not)."""
 import inspect
-import tools.delegate_tool as dt
+import agent.subagents.spawn as dt
 
 
 def test_attribution_set_in_build_child_agent():

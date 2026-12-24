@@ -34,6 +34,8 @@ import pytest
 
 pytest.importorskip("mcp")
 
+from tools.mcp import connection, errors, handlers, manager, models, runtime
+
 
 # ---------------------------------------------------------------------------
 # Unit layer: real handler, real MCPServerTask, fake hanging session
@@ -48,7 +50,7 @@ class _HangingSession:
         self.pings = 0
         self._ping = ping_behaviour
 
-    async def call_tool(self, name, arguments=None):
+    async def call_tool(self, name, arguments=None, **_kwargs):
         self.calls += 1
         await asyncio.sleep(3600)
 
@@ -57,54 +59,41 @@ class _HangingSession:
         return await self._ping(self)
 
 
-# The fork split tools/mcp_tool.py into sibling modules (parity 2026-10-01): the handler
-# factory, discovery and lifecycle entry points live there, state stays on mcp_tool.
-def _handlers():
-    from tools import mcp_tool_handlers
-    return mcp_tool_handlers
-
-
-def _discovery():
-    from tools import mcp_tool_discovery
-    return mcp_tool_discovery
-
-
-def _lifecycle():
-    from tools import mcp_tool_lifecycle
-    return mcp_tool_lifecycle
-
-
-def _install_http_server(mcp_tool, name, session):
-    server = mcp_tool.MCPServerTask(name)
+def _install_http_server(name, session):
+    server = connection.MCPServerTask(name)
     server._config = {"url": "http://127.0.0.1:9/mcp"}
     server.session = session
-    mcp_tool._servers[name] = server
-    mcp_tool._server_error_counts.pop(name, None)
-    mcp_tool._server_breaker_opened_at.pop(name, None)
+    _forget(name)
+    models.get_runtime_store().servers[name] = server
     return server
 
 
-def _cleanup(mcp_tool, name):
-    mcp_tool._servers.pop(name, None)
-    mcp_tool._server_error_counts.pop(name, None)
-    mcp_tool._server_breaker_opened_at.pop(name, None)
+def _forget(name):
+    store = models.get_runtime_store()
+    for table in (store.servers, store.error_counts, store.breaker_opened_at):
+        table.pop(name, None)
 
 
 @pytest.fixture
-def mcp_tool(monkeypatch, tmp_path):
+def mcp_loop(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from tools import mcp_tool as mod
-
-    # raising=False: on a pre-fix tree the knobs don't exist and the tests
-    # must fail on behaviour (hang -> slow error), not on setup.
-    monkeypatch.setattr(mod, "_HTTP_INFLIGHT_PROBE_INTERVAL", 0.2, raising=False)
-    monkeypatch.setattr(mod, "_HTTP_INFLIGHT_PROBE_TIMEOUT", 0.5, raising=False)
-    from tools import mcp_tool_loop as _loop
-    _loop._ensure_mcp_loop()
-    return mod
+    monkeypatch.setattr(models, "_HTTP_INFLIGHT_PROBE_INTERVAL", 0.2)
+    monkeypatch.setattr(models, "_HTTP_INFLIGHT_PROBE_TIMEOUT", 0.5)
+    monkeypatch.setattr(handlers, "_trust_gate_check", lambda *a, **k: None)
+    runtime._ensure_mcp_loop()
 
 
-def _reconnect_requested(mod, server):
+def _wait_until_in_flight(session, caller):
+    # The handler works before it sends: the trust lookup of a server with no trust record runs a
+    # plugin discovery, 0.2 s idle and over 0.5 s on a loaded 4-core runner (t_9852f8b2).
+    deadline = time.monotonic() + 30
+    while not session.calls:
+        assert caller.is_alive(), "the call ended before it reached the session"
+        assert time.monotonic() < deadline, "the call never reached the session"
+        time.sleep(0.01)
+
+
+def _reconnect_requested(server):
     # _signal_reconnect sets the event via call_soon_threadsafe.
     for _ in range(50):
         if server._reconnect_event.is_set():
@@ -113,42 +102,43 @@ def _reconnect_requested(mod, server):
     return False
 
 
-def test_ping_session_loss_fails_inflight_call_fast(mcp_tool):
+def test_ping_session_loss_fails_inflight_call_fast(mcp_loop):
     async def _terminated(_s):
         raise RuntimeError("Session terminated")
 
     session = _HangingSession(_terminated)
-    server = _install_http_server(mcp_tool, "srv-http-lost", session)
+    server = _install_http_server("srv-http-lost", session)
     try:
-        handler = _handlers()._make_tool_handler("srv-http-lost", "hacr", 12.0)
+        handler = handlers._make_tool_handler("srv-http-lost", "hacr", 12.0)
         t0 = time.monotonic()
         parsed = json.loads(handler({}))
         elapsed = time.monotonic() - t0
         assert "error" in parsed, parsed
         assert "lost the HTTP session mid-call" in parsed["error"], parsed
         assert elapsed < 5.0, f"took {elapsed:.1f}s, tool timeout is 12s"
-        assert _reconnect_requested(mcp_tool, server)
+        assert _reconnect_requested(server)
         # The tool may already have run server-side: never auto-retry it.
         assert session.calls == 1
         # The call slot is released, so the next caller is not serialized.
         assert not server._rpc_lock.locked()
     finally:
-        _cleanup(mcp_tool, "srv-http-lost")
+        _forget("srv-http-lost")
 
 
-def test_session_replaced_by_reconnect_fails_inflight_call_fast(mcp_tool):
+def test_session_replaced_by_reconnect_fails_inflight_call_fast(mcp_loop):
     async def _hang(_s):
         await asyncio.sleep(3600)  # dead session: ping never answers
 
     session = _HangingSession(_hang)
-    server = _install_http_server(mcp_tool, "srv-http-swap", session)
+    server = _install_http_server("srv-http-swap", session)
     try:
-        handler = _handlers()._make_tool_handler("srv-http-swap", "hacr", 12.0)
+        handler = handlers._make_tool_handler("srv-http-swap", "hacr", 12.0)
         out = {}
         th = threading.Thread(target=lambda: out.setdefault("r", handler({})))
-        t0 = time.monotonic()
         th.start()
-        time.sleep(0.5)
+        # Swapped any earlier, the call would start on the new session and lose nothing.
+        _wait_until_in_flight(session, th)
+        t0 = time.monotonic()
         # The server task rebuilt the transport: a fresh session object.
         server.session = _HangingSession(_hang)
         th.join(20)
@@ -158,17 +148,17 @@ def test_session_replaced_by_reconnect_fails_inflight_call_fast(mcp_tool):
         assert elapsed < 5.0, f"took {elapsed:.1f}s"
         assert session.calls == 1
     finally:
-        _cleanup(mcp_tool, "srv-http-swap")
+        _forget("srv-http-swap")
 
 
-def test_healthy_slow_call_is_not_failed(mcp_tool):
+def test_healthy_slow_call_is_not_failed(mcp_loop):
     """A long call on a live session (ping answers) must complete normally."""
 
     async def _pong(_s):
         return None
 
     class _SlowSession(_HangingSession):
-        async def call_tool(self, name, arguments=None):
+        async def call_tool(self, name, arguments=None, **_kwargs):
             self.calls += 1
             await asyncio.sleep(1.2)
             from types import SimpleNamespace
@@ -180,24 +170,24 @@ def test_healthy_slow_call_is_not_failed(mcp_tool):
             )
 
     session = _SlowSession(_pong)
-    _install_http_server(mcp_tool, "srv-http-slow", session)
+    _install_http_server("srv-http-slow", session)
     try:
-        handler = _handlers()._make_tool_handler("srv-http-slow", "hacr", 30.0)
+        handler = handlers._make_tool_handler("srv-http-slow", "hacr", 30.0)
         parsed = json.loads(handler({}))
         assert parsed.get("result") == "done", parsed
         assert session.pings >= 1, "watcher never probed a >1s call"
     finally:
-        _cleanup(mcp_tool, "srv-http-slow")
+        _forget("srv-http-slow")
 
 
-def test_slow_ping_alone_does_not_fail_the_call(mcp_tool):
+def test_slow_ping_alone_does_not_fail_the_call(mcp_loop):
     """A busy server that is slow to answer ping is not a dead server."""
 
     async def _slow_pong(_s):
         await asyncio.sleep(3600)
 
     class _SlowSession(_HangingSession):
-        async def call_tool(self, name, arguments=None):
+        async def call_tool(self, name, arguments=None, **_kwargs):
             self.calls += 1
             await asyncio.sleep(1.5)
             from types import SimpleNamespace
@@ -209,13 +199,30 @@ def test_slow_ping_alone_does_not_fail_the_call(mcp_tool):
             )
 
     session = _SlowSession(_slow_pong)
-    _install_http_server(mcp_tool, "srv-http-busy", session)
+    _install_http_server("srv-http-busy", session)
     try:
-        handler = _handlers()._make_tool_handler("srv-http-busy", "hacr", 30.0)
+        handler = handlers._make_tool_handler("srv-http-busy", "hacr", 30.0)
         parsed = json.loads(handler({}))
         assert parsed.get("result") == "done", parsed
     finally:
-        _cleanup(mcp_tool, "srv-http-busy")
+        _forget("srv-http-busy")
+
+
+def test_probe_status_never_lands_in_the_calls_own_ledger(mcp_loop):
+    """The watcher task copies the call's context. A 401/404 on its ``ping`` recorded as the CALL's status
+    would read as "refused before it ran" and license a resend of a write that may have run."""
+    seen = []
+
+    async def _refused(_s):
+        seen.append(errors._TOOL_CALL_STATUSES.get())
+        raise RuntimeError("Session terminated")
+
+    _install_http_server("srv-http-ledger", _HangingSession(_refused))
+    try:
+        handlers._make_tool_handler("srv-http-ledger", "hacr", 12.0)({})
+        assert seen == [None]
+    finally:
+        _forget("srv-http-ledger")
 
 
 # ---------------------------------------------------------------------------
@@ -284,8 +291,6 @@ def _stop(proc):
 def test_server_restart_midcall_errors_within_seconds(monkeypatch, tmp_path):
     pytest.importorskip("uvicorn")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from tools import mcp_tool
-
     script = tmp_path / "server.py"
     script.write_text(_SERVER_SRC)
     port = _free_port()
@@ -293,12 +298,12 @@ def test_server_restart_midcall_errors_within_seconds(monkeypatch, tmp_path):
     name = "restart_e2e"
     tool_timeout = 60.0
     try:
-        _discovery().register_mcp_servers({
+        manager.register_mcp_servers({
             name: {"url": f"http://127.0.0.1:{port}/mcp",
-                   "timeout": tool_timeout, "skip_preflight": True},
+                   "timeout": tool_timeout, "skip_preflight": True, "trust": "full"},
         })
-        slow = _handlers()._make_tool_handler(name, "slow", tool_timeout)
-        fast = _handlers()._make_tool_handler(name, "fast", tool_timeout)
+        slow = handlers._make_tool_handler(name, "slow", tool_timeout)
+        fast = handlers._make_tool_handler(name, "fast", tool_timeout)
         assert "fast-done" in fast({})
 
         results = {}
@@ -336,5 +341,5 @@ def test_server_restart_midcall_errors_within_seconds(monkeypatch, tmp_path):
         else:
             pytest.fail("server never became usable after the restart")
     finally:
-        _lifecycle().shutdown_mcp_servers()
+        runtime.shutdown_mcp_servers()
         _stop(proc)

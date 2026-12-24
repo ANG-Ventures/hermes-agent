@@ -104,6 +104,9 @@ class _FakeStore:
     def get_or_create_session(self, source):
         return _StoreEntry(self._key)
 
+    def snapshot_stop_targets(self, *args, **kwargs):
+        return []
+
 
 @pytest.mark.asyncio
 async def test_stop_does_not_interrupt_sibling_when_unauthorized(monkeypatch):
@@ -140,7 +143,7 @@ async def test_idle_stop_leaves_detached_delegation_running(monkeypatch):
     runner.__dict__["session_store"] = _FakeStore(key)
     cancelled = []
     monkeypatch.setattr(
-        "tools.async_delegation.interrupt_for_session",
+        "agent.subagents.background.interrupt_for_session",
         lambda **kwargs: cancelled.append(kwargs) or 1,
     )
 
@@ -155,14 +158,6 @@ async def test_idle_stop_leaves_detached_delegation_running(monkeypatch):
 # ---------------------------------------------------------------------------
 # /stop with no active agent still clears a stuck platform status (#32295)
 # ---------------------------------------------------------------------------
-
-
-class _FakeStatusAdapter:
-    def __init__(self):
-        self.cleared = []
-
-    async def _stop_typing_with_metadata(self, chat_id, metadata=None):
-        self.cleared.append((chat_id, metadata))
 
 
 @pytest.mark.asyncio

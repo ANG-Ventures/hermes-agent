@@ -91,7 +91,7 @@ async def test_a_steered_typed_place_it_row_carries_the_record_the_gate_accepts(
 async def test_a_steered_voice_place_it_row_carries_the_gateway_transcript():
     runner, agent = _runner(), _agent()
     ev = _voice_event()
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                lambda *a, **k: {"success": True, "transcript": "Place it.", "provider": "parakeet"}):
         await _steer(runner, agent, ev)
     row = _steer_row(agent)

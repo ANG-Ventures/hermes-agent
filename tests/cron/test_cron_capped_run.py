@@ -19,8 +19,10 @@ def _patch(monkeypatch, *, capped_reason="max_iterations_reached(300/300)", fina
 
     monkeypatch.setattr(s, "run_job", fake_run_job)
     monkeypatch.setattr(s, "save_job_output", lambda jid, out: f"/tmp/{jid}.txt")
-    monkeypatch.setattr(s, "_deliver_result",
-                        lambda job, content, success=True, **kw: seen["deliver"].append((content, success)))
+    # An agent job's notice is queued for the gateway (upstream v0.23.0), not sent from the worker.
+    monkeypatch.setattr("cron.delivery_queue.enqueue",
+                        lambda execution_id, job, content, *, for_failure=False:
+                        seen["deliver"].append((content, not for_failure)) or {"status": "pending"})
     monkeypatch.setattr(s, "_upsert_incident_for_failure",
                         lambda job, err, **kw: seen.setdefault("incident", []).append(err) or (False, None))
     monkeypatch.setattr(s, "mark_job_run",
@@ -43,7 +45,7 @@ def test_capped_run_is_marked_failed_with_capped_error_and_delivered_as_failure(
 def test_uncapped_run_still_succeeds(monkeypatch):
     seen = _patch(monkeypatch, capped_reason=None)
     s.run_one_job({"id": "okjob", "name": "nightly", "deliver": "telegram"})
-    assert seen["mark"] == [(True, None, None)]
+    assert seen["mark"] == [(True, None, "delivery_queued")]  # the notice waits in the delivery queue
     assert seen["deliver"] == [("partial report", True)]
 
 
@@ -86,11 +88,12 @@ def test_capped_delivery_is_the_failure_delivery(monkeypatch):
     """Same route and classification as a failed run: for_failure + success=False, no capped marker."""
     calls = []
     _patch(monkeypatch)
-    monkeypatch.setattr(s, "_deliver_result",
-                        lambda job, content, **kw: calls.append((dict(job), kw)))
+    monkeypatch.setattr("cron.delivery_queue.enqueue",
+                        lambda execution_id, job, content, *, for_failure=False:
+                        calls.append((dict(job), for_failure)) or {"status": "pending"})
     s.run_one_job({"id": "capjob", "name": "nightly", "deliver": "telegram"})
-    [(job, kw)] = calls
-    assert kw["for_failure"] is True and kw["success"] is False
+    [(job, for_failure)] = calls
+    assert for_failure is True
     assert not [k for k in job if "capped" in k]
 
 

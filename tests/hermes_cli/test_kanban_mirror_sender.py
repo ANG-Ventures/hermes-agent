@@ -174,6 +174,7 @@ class Ctx:
             monkeypatch.delenv(var, raising=False)
         assert kb.kanban_home().resolve() == self.root.resolve()
         self.kb, self.cap = kb, cap
+        kb.create_board(BOARD)  # connect() no longer creates a named board (v0.21.6)
         self.conn = kbc.connect(board=BOARD)
         cap.enroll(self.conn, NAMESPACE)
         self._mtime = 1_700_000_000_000_000_000

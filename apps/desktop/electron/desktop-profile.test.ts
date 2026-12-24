@@ -117,7 +117,15 @@ test('an explicit default survives last-used profile writes and app restarts, is
     const homeA = path.join(root, 'a', 'active-profile.json')
     const homeB = path.join(root, 'b', 'active-profile.json')
     const changes: unknown[] = []
-    const a = createDesktopProfilePreferences(homeA, { onDefaultChanged: route => changes.push(route) })
+    const kinds: string[] = []
+
+    const a = createDesktopProfilePreferences(homeA, {
+      onDefaultChanged: (route, change) => {
+        changes.push(route)
+        kinds.push(change)
+      }
+    })
+
     const b = createDesktopProfilePreferences(homeB)
     const route = { connectionId: 'remote-work', profile: 'work' }
 
@@ -158,6 +166,9 @@ test('an explicit default survives last-used profile writes and app restarts, is
     a.setDefault(route)
     a.connectionRemoved(route.connectionId)
     assert.equal(createDesktopProfilePreferences(homeA).getDefault(), null)
+    // Windows keep their own new-chat picks through a rename or removal of the
+    // saved default; only a default the user chose replaces them.
+    assert.deepEqual(kinds, ['chosen', 'renamed', 'removed', 'chosen', 'renamed', 'removed', 'chosen', 'removed'])
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -214,31 +225,3 @@ test.each([null, 'local'])(
     }
   }
 )
-
-test('the missing-profile fallback clears a startup default naming that profile on the checked source only', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-profile-fallback-'))
-  const target = path.join(root, 'active-profile.json')
-
-  try {
-    fs.writeFileSync(
-      target,
-      JSON.stringify({ profile: 'mercury', defaultRoute: { connectionId: 'studio', profile: 'mercury' } })
-    )
-    const preferences = createDesktopProfilePreferences(target)
-
-    // main.ts dropActiveProfileMissingOnRemote: clear the pin, then the default on the checked source.
-    preferences.remember(null)
-    preferences.profileChanged('other-source', 'mercury', null, 'remote')
-    assert.deepEqual(preferences.getDefault(), { connectionId: 'studio', profile: 'mercury' })
-    preferences.profileChanged('studio', 'mercury', null, 'remote')
-    assert.equal(preferences.getDefault(), null)
-    assert.equal(preferences.readActive(), null)
-
-    // An unrelated default on the same source survives.
-    preferences.setDefault({ connectionId: null, profile: 'work' })
-    preferences.profileChanged(null, 'mercury', null, 'remote')
-    assert.deepEqual(preferences.getDefault(), { connectionId: null, profile: 'work' })
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})

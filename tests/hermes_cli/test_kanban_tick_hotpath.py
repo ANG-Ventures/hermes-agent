@@ -238,16 +238,17 @@ def board_home(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def yaml_parses(monkeypatch: pytest.MonkeyPatch) -> list:
-    from hermes_cli import config as cfgmod
+    # Config files are parsed in hermes_cli.config_backend, which takes the parser from utils per call.
+    import utils
 
     calls: list = []
-    real = cfgmod.fast_safe_load
+    real = utils.fast_safe_load
 
-    def counting(stream, *a, **k):
-        calls.append(getattr(stream, "name", stream))
-        return real(stream, *a, **k)
+    def counting(path, *a, **k):
+        calls.append(path)
+        return real(path, *a, **k)
 
-    monkeypatch.setattr(cfgmod, "fast_safe_load", counting)
+    monkeypatch.setattr(utils, "fast_safe_load", counting)
     return calls
 
 

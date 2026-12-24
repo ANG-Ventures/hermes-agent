@@ -85,7 +85,7 @@ def _report(result):
 
 def test_four_concurrent_calls_overlap_and_each_caller_gets_its_own_result():
     tool = _SlowTool(1.0)
-    with _config(max_parallel_tool_calls=4), patch("model_tools.handle_function_call", new=tool):
+    with _config(max_parallel_tool_calls=4), patch("tools.calls.handle_function_call", new=tool):
         result = _run(_FOUR_THREADS)
     report = _report(result)
     assert report["out"] == {"0": "q0", "1": "q1", "2": "q2", "3": "q3"}
@@ -96,14 +96,14 @@ def test_four_concurrent_calls_overlap_and_each_caller_gets_its_own_result():
 
 def test_default_cap_is_parallel():
     tool = _SlowTool(1.0)
-    with _config(), patch("model_tools.handle_function_call", new=tool):
+    with _config(), patch("tools.calls.handle_function_call", new=tool):
         report = _report(_run(_FOUR_THREADS))
     assert report["wall"] < 2.0, report
 
 
 def test_cap_one_runs_calls_strictly_one_at_a_time():
     tool = _SlowTool(0.3)
-    with _config(max_parallel_tool_calls=1), patch("model_tools.handle_function_call", new=tool):
+    with _config(max_parallel_tool_calls=1), patch("tools.calls.handle_function_call", new=tool):
         result = _run(_FOUR_THREADS)
     report = _report(result)
     assert report["out"] == {"0": "q0", "1": "q1", "2": "q2", "3": "q3"}
@@ -114,7 +114,7 @@ def test_cap_one_runs_calls_strictly_one_at_a_time():
 
 def test_cap_bounds_in_flight_calls():
     tool = _SlowTool(0.5)
-    with _config(max_parallel_tool_calls=2), patch("model_tools.handle_function_call", new=tool):
+    with _config(max_parallel_tool_calls=2), patch("tools.calls.handle_function_call", new=tool):
         report = _report(_run(_FOUR_THREADS))
     assert tool.peak == 2
     assert report["out"] == {"0": "q0", "1": "q1", "2": "q2", "3": "q3"}
@@ -138,7 +138,7 @@ threads = [threading.Thread(target=go, args=(i,)) for i in range(8)]
 print(json.dumps(res))
 """
     with _config(max_parallel_tool_calls=8, max_tool_calls=3), \
-            patch("model_tools.handle_function_call", new=tool):
+            patch("tools.calls.handle_function_call", new=tool):
         result = _run(code)
     assert result["status"] == "success", result
     res = json.loads(result["output"].strip().splitlines()[-1])
@@ -160,7 +160,7 @@ for i in range(3):
     threading.Thread(target=lambda i=i: web_search(query="late%d" % i), daemon=True).start()
 import time; time.sleep(0.3)
 """
-    with _config(max_parallel_tool_calls=2), patch("model_tools.handle_function_call", new=tool):
+    with _config(max_parallel_tool_calls=2), patch("tools.calls.handle_function_call", new=tool):
         first = _run(leave_behind)
         second = _run("import time; time.sleep(2.0)\nprint('ok')")
     assert first["status"] == "success", first
@@ -185,8 +185,8 @@ time.sleep(30)
 """
     def interrupted_once_two_run():
         return tool.calls >= 2 and time.monotonic() - tool.first_start > 0.3
-    with _config(max_parallel_tool_calls=2), patch("model_tools.handle_function_call", new=tool):
-        with patch("tools.interrupt.is_interrupted", new=interrupted_once_two_run):
+    with _config(max_parallel_tool_calls=2), patch("tools.calls.handle_function_call", new=tool):
+        with patch("tools.context.is_interrupted", new=interrupted_once_two_run):
             interrupted = _run(code)
         second = _run("import time; time.sleep(1.5)\nprint('ok')")
     assert interrupted["status"] == "interrupted", interrupted
@@ -205,7 +205,7 @@ t0 = time.monotonic()
 out = parallel(lambda: web_search(query="a"), lambda: web_search(query="b"), lambda: web_search(query="c"))
 print(json.dumps({"wall": time.monotonic() - t0, "out": [o["echo"] for o in out]}))
 """
-    with _config(max_parallel_tool_calls=4), patch("model_tools.handle_function_call", new=tool):
+    with _config(max_parallel_tool_calls=4), patch("tools.calls.handle_function_call", new=tool):
         report = _report(_run(code))
     assert report["out"] == ["a", "b", "c"]
     assert report["wall"] < 2.0, report
@@ -387,7 +387,7 @@ threads = [threading.Thread(target=go, args=(i,)) for i in range(3)]
 [t.join() for t in threads]
 print(json.dumps(out))
 """
-    with _config(max_parallel_tool_calls=2), patch("model_tools.handle_function_call", new=tool):
+    with _config(max_parallel_tool_calls=2), patch("tools.calls.handle_function_call", new=tool):
         result = _run(code)
     out = json.loads(_report_raw(result))
     timed_out = {k for k, v in out.items() if v.startswith("ERR")}

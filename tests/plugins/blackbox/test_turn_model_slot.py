@@ -254,8 +254,8 @@ def _fb_agent(primary, chain):
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(model=primary, api_key="test-key", base_url="https://openrouter.ai/api/v1",
@@ -386,8 +386,8 @@ def test_first_turn_after_a_startup_fallback_keeps_the_rungs_slot(bb, monkeypatc
         return (client, model) if provider == "custom" else (None, None)
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.auxiliary_client.resolve_provider_client", side_effect=_resolve),
         patch("hermes_cli.fallback_config.resolve_entry_api_key", lambda entry: None),
@@ -500,8 +500,8 @@ def test_cron_adopt_slot_on_a_startup_literal_rung_leaves_the_rungs_slot(bb, mon
         return (client, model) if provider == "custom" else (None, None)
 
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.auxiliary_client.resolve_provider_client", side_effect=_resolve),
         patch("hermes_cli.fallback_config.resolve_entry_api_key", lambda entry: None),

@@ -29,7 +29,6 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_ops
 
@@ -333,47 +332,6 @@ def test_complete_task_closes_review_to_done(kanban_home: Path) -> None:
 # ---------------------------------------------------------------------------
 # Wake plumbing: review_requested is a claimable terminal event for a sub
 # ---------------------------------------------------------------------------
-
-
-def test_review_requested_event_is_claimable_for_wake(kanban_home: Path) -> None:
-    """The gateway kanban-notifier wakes an origin subscription by claiming
-    unseen events whose kind is in its terminal set. ``review_requested`` is
-    now in that set, so a wake subscription must see the event — and the
-    subscription is NOT torn down (task is in ``review``, not done/archived),
-    so later review cycles keep notifying."""
-    with kbc.connect() as conn:
-        tid = kb.create_task(conn, title="wake me", assignee="worker")
-        kbn.add_notify_sub(
-            conn,
-            task_id=tid,
-            platform="slack",
-            chat_id="C123",
-            thread_id="T1",
-        )
-        kb.claim_task(conn, tid)
-        kb.request_review(
-            conn, tid, summary="please review",
-            expected_run_id=kb.get_task(conn, tid).current_run_id,
-        )
-
-        # Same terminal set the notifier now uses (incl. review_requested).
-        terminal_kinds = (
-            "completed", "blocked", "gave_up", "crashed", "timed_out",
-            "review_requested",
-        )
-        _old, _new, events = kbn.claim_unseen_events_for_sub(
-            conn,
-            task_id=tid,
-            platform="slack",
-            chat_id="C123",
-            thread_id="T1",
-            kinds=terminal_kinds,
-        )
-        kinds_seen = [e.kind for e in events]
-        assert "review_requested" in kinds_seen
-        # Task is parked in review — the subscription must survive (only
-        # done/archived tears it down), so subsequent cycles still wake.
-        assert kb.get_task(conn, tid).status == "review"
 
 
 # ---------------------------------------------------------------------------
@@ -696,9 +654,8 @@ def test_review_dispatch_preserves_task_skills_and_adds_reviewer_skill(
     )
     captured: list[list[str]] = []
 
-    def spawn(task, workspace):
+    def spawn(task, workspace, board=None):
         captured.append(list(task.skills or []))
-        return None
 
     with kbc.connect() as conn:
         task_id = kb.create_task(

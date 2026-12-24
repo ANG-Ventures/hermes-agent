@@ -281,40 +281,19 @@ def _dispatch_limit_notes(res, gate, max_spawn_source):
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
-    # Honour kanban.default_assignee, kanban.max_in_progress,
-    # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
-    # semantics as the gateway dispatch path.
+    # Same kanban.* caps as the gateway ticker (kbd.resolve_dispatch_caps).
+    # --max-running N (else kanban.max_spawn) is the board's live
+    # running-count CEILING. --max N is ADDITIVE ("spawn up to N more this
+    # call") and never a ceiling: on 2026-09-29 `--max 6` was read as
+    # "stop at 6 running" and spawned nothing with 13 running (t_689b81b7).
+    cli_max_running = getattr(args, "max_running", None)
+    caps = kbd.resolve_dispatch_caps(cli_max_running)
+    max_spawn_source = "--max-running" if cli_max_running is not None else "kanban.max_spawn"
     try:
         from hermes_cli.config import load_config
         _cfg = load_config()
-        _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
-        _raw_per_profile = _kanban_cfg.get("max_in_progress_per_profile")
-        if isinstance(_raw_per_profile, dict):
-            # {default: N, <profile>: M} — resolved per assignee in the
-            # dispatcher (kanban_db.resolve_per_profile_cap).
-            max_in_progress_per_profile = _raw_per_profile
-        else:
-            max_in_progress_per_profile = kbd._positive_int(_raw_per_profile, None)
-        # Memory-derived default when unset — same fallback the gateway applies.
-        max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
-        )
-        # --max-running N (else kanban.max_spawn) is the board's live
-        # running-count CEILING. --max N is ADDITIVE ("spawn up to N more this
-        # call") and never a ceiling: on 2026-09-29 `--max 6` was read as
-        # "stop at 6 running" and spawned nothing with 13 running (t_689b81b7).
-        cli_max_running = getattr(args, "max_running", None)
-        max_spawn = (
-            cli_max_running if cli_max_running is not None
-            else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
-        )
-        max_spawn_source = "--max-running" if cli_max_running is not None else "kanban.max_spawn"
     except Exception:
         _cfg = None
-        default_assignee = max_in_progress_per_profile = max_in_progress = None
-        max_spawn = getattr(args, "max_running", None)
-        max_spawn_source = "--max-running"
     additive = getattr(args, "max", None)
     with kbc.connect_closing() as conn:
         # Host load gate (kanban.dispatch_load_gate): the SAME gate the
@@ -333,11 +312,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             res = kbd.dispatch_once(
                 conn,
                 dry_run=args.dry_run,
-                max_spawn=max_spawn,
-                max_in_progress=max_in_progress,
                 failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
-                default_assignee=default_assignee,
-                max_in_progress_per_profile=max_in_progress_per_profile,
+                **caps,
                 spawn_paused=gate["spawn_paused"],
                 spawn_limit=gate["spawn_limit"],
                 spillover=plan,
@@ -580,7 +556,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         )
     if res.auto_assigned_default:
         print(
-            f"Auto-assigned to kanban.default_assignee={default_assignee!r}: "
+            f"Auto-assigned to kanban.default_assignee={caps['default_assignee']!r}: "
             f"{', '.join(res.auto_assigned_default)}"
         )
     if res.skipped_unassigned:
@@ -797,7 +773,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 payload = None
             pl = f" {payload}" if payload else ""
             print(
-                f"[{_fmt_ts(r['created_at'])}] {r['task_id']:10s} "
+                f"[{_fmt_ts(kb._to_epoch(r['created_at']))}] {r['task_id']:10s} "
                 f"{r['kind']:18s} (@{r['assignee'] or '-'}){pl}",
                 flush=True,
             )

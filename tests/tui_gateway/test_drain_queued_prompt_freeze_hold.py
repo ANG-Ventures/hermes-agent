@@ -46,5 +46,6 @@ def test_open_gate_still_dispatches(monkeypatch):
     monkeypatch.setattr(srv, "_session_uses_compute_host", lambda s: False)
     session = _session()
     srv._drain_queued_prompt("r", "sid", session)
-    assert submitted == ["follow-up the user typed"]
-    assert session["queued_prompt"] == {"text": "second"}
+    # One drained turn answers the whole backlog of one author (upstream's _ac_claim_batch).
+    assert submitted == ["follow-up the user typed\n\nsecond"]
+    assert not session.get("queued_prompt")

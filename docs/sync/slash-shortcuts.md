@@ -8,7 +8,6 @@ Rows marked `fork` are Ace's 2026-10-18 rulings; upstream binds `/s` to `/steer`
 |---|---|---|
 | `/bp` | `/blueprint` | upstream |
 | `/ctx` | `/context` | upstream |
-| `/hb` | `/heartbeat` | upstream |
 | `/m` | `/model` | fork |
 | `/q` | `/queue` | upstream |
 | `/r` | `/reasoning` | fork |

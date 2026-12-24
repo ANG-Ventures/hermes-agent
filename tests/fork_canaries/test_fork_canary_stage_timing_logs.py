@@ -33,14 +33,14 @@ def _lines(caplog, prefix):
 def test_agent_build_line_names_each_stage_and_the_tool_sub_stages(monkeypatch, caplog):
     """RED-PROVABLE: in agent/agent_init.py drop ``_clk.finish(...)`` or stub ``BuildStageClock`` (no line), or drop
     any ``_clk.lap(...)`` (its time is booked on the next stage and its name leaves the line); in
-    model_tools.py turn ``with substage("tools.checks")`` or ``with substage("tools.tool_search")`` into
+    tools/schemas.py turn ``with substage("tools.checks")`` or ``with substage("tools.tool_search")`` into
     ``if True`` (that name leaves the line)."""
-    import model_tools
+    from tools import schemas
     from run_agent import AIAgent
 
     monkeypatch.setattr(build_stage_clock, "SLOW_BUILD_S", 0.0)
     monkeypatch.setattr(build_stage_clock, "SUB_FLOOR_MS", 0.0)
-    model_tools._tool_defs_cache.clear()  # a cached tool list skips the stages under test
+    schemas._clear_tool_defs_cache()  # a cached tool list skips the stages under test
     caplog.set_level(logging.INFO, logger=build_stage_clock.__name__)
     with patch("agent.process_bootstrap.OpenAI"):
         AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", model="test/model",

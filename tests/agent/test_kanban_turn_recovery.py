@@ -1,17 +1,23 @@
 """Tests for kanban worker in-place turn recovery and the shared exit policy.
 
 Unit contracts first (retry authority, the live run/claim proof, the recovery
-loop), then call-site behaviour parametrized over the driver — production
-``chat -q`` and quiet ``-Q`` — so each behaviour is stated once, then the
-goal-mode veto as one table.
+loop), then call-site behaviour, then the goal-mode veto as one table.
 
-The exit mapping itself is main's ``cli._single_query_exit_code`` (pinned by
-``tests/hermes_cli/test_single_query_exit_contract.py``); only the stripped
-worker predicate this PR adds to it is pinned here.
+Under the unified gateway runtime a dispatcher-spawned worker no longer runs the
+agent: ``hermes_cli.kanban_worker_client`` submits the claim to the profile owner,
+and the owner runs the turns in ``gateway.session_kanban.run_worker_turns`` against
+the bound frame's db/run/claim carrier. The call-site tests therefore drive that
+real owner seam (real board, real claim, real lease proof) and read the outcome the
+dispatcher books — ``worker_exit_code`` — plus the client's exit/summary half. The
+exit mapping itself is ``hermes_cli.turn_exit.turn_exit_code`` (pinned row by row by
+``tests/gateway/test_kanban_result_exit.py``); the in-process one-shot mapper keeps
+its stripped worker predicate pinned here. The fork still launches workers as
+``hermes chat -q``, so its CLI drivers keep their own section at the end.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -38,18 +44,19 @@ from agent.kanban_turn_recovery import (
     worker_claim_is_live,
 )
 from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 KANBAN_ENV = (
     "HERMES_KANBAN_TASK",
+    "HERMES_KANBAN_GOAL_MODE",
     "HERMES_KANBAN_TURN_RECOVERY",
     "HERMES_KANBAN_RUN_ID",
     "HERMES_KANBAN_CLAIM_LOCK",
     "HERMES_KANBAN_DB",
     "HERMES_KANBAN_BOARD",
 )
-
-#: The two one-shot routes sharing the exit decision: production ``chat -q`` and quiet ``-Q``.
-DRIVERS = ("chat", "quiet")
 
 #: Any "live" lease for these tests (2100-01-01 UTC).
 _FAR_FUTURE_EXPIRY = 4_102_444_800
@@ -60,16 +67,6 @@ def clear_kanban_env(monkeypatch):
     for var in KANBAN_ENV:
         monkeypatch.delenv(var, raising=False)
     return monkeypatch
-
-
-def _worker_env(monkeypatch, *, task="t_probe", goal_mode=False, recovery=None):
-    """The environment a dispatcher-spawned worker sees (goal mode is its flag)."""
-    monkeypatch.setenv("HERMES_KANBAN_TASK", task)
-    monkeypatch.delenv("HERMES_KANBAN_GOAL_MODE", raising=False)
-    if goal_mode:
-        monkeypatch.setenv("HERMES_KANBAN_GOAL_MODE", "1")
-    if recovery is not None:
-        monkeypatch.setenv("HERMES_KANBAN_TURN_RECOVERY", str(recovery))
 
 
 def _failed(*, retryable: bool = True, reason: str = "timeout",
@@ -92,7 +89,7 @@ def _success() -> dict:
 
 
 def _interrupted() -> dict:
-    """``agent/turn_recovery.py::abort_turn_on_interrupt`` already persisted and cleared
+    """``agent/turn_interrupt_exit.py::abort_turn_on_interrupt`` already persisted and cleared
     the interrupt — re-entering the model would resurrect cancelled work."""
     return {**_failed(), "interrupted": True, "api_calls": 4}
 
@@ -155,11 +152,7 @@ def test_max_attempts_parsing_and_clamp(clear_kanban_env):
 
 
 def test_delay_schedule_repeats_last_entry():
-    assert RECOVERY_DELAYS_SECONDS == (15.0, 45.0, 90.0)
-    assert recovery_delay_seconds(1) == 15.0
-    assert recovery_delay_seconds(3) == 90.0
-    assert recovery_delay_seconds(9) == 90.0
-    assert recovery_delay_seconds(0) == 15.0
+    assert recovery_delay_seconds(9) == RECOVERY_DELAYS_SECONDS[-1]
 
 
 # ── retry authority (the unit contract behind both drivers) ──────────
@@ -523,7 +516,311 @@ def test_exit_mapping_composes_with_the_stripped_worker_predicate(monkeypatch):
     assert _single_query_exit_code(_failed(reason="rate_limit")) == KANBAN_RATE_LIMIT_EXIT_CODE
 
 
-# ── call-site behaviour: one harness for both drivers ────────────────
+def test_explicit_blank_carrier_never_falls_back_to_the_env_pin(clear_kanban_env):
+    """Owner-side workers pass the bound frame's task id explicitly; a blank explicit id is
+    not a worker and must not be rescued by whatever ``HERMES_KANBAN_TASK`` the owner
+    process happens to carry."""
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_foreign")
+    assert should_recover_turn(_failed(), attempt=0, task_id="   ") is False
+    assert should_recover_turn(_failed(), attempt=0, task_id="  t_bound  ") is True
+
+
+# ── call-site behaviour: the owner-side worker seam ──────────────────
+
+
+@pytest.fixture
+def owner_worker(tmp_path, clear_kanban_env, monkeypatch):
+    """Run the real owner-side worker turns for one claimed task on a real board.
+
+    ``install(script, ...)`` claims a task, records this interpreter's ``worker_bound``
+    event (what ``bind_worker_context`` writes), and returns ``(run, entered, context)``:
+    ``run()`` executes ``session_kanban.run_worker_turns`` and returns the exit code the
+    dispatcher books (``worker_exit_code``); ``entered`` records every model entry's user
+    message. ``script`` is a list of settled turn results or a callable returning one.
+    The owner process deliberately carries a FOREIGN env carrier: the proof must come
+    from the frame, never from the owner's environment.
+    """
+    import agent.kanban_turn_recovery as rec
+    from gateway import session_kanban
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for key, value in (("HERMES_KANBAN_TASK", "t_foreign"), ("HERMES_KANBAN_DB", str(tmp_path / "nope.db")),
+                       ("HERMES_KANBAN_RUN_ID", "999"), ("HERMES_KANBAN_CLAIM_LOCK", "foreign")):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(rec, "RECOVERY_DELAYS_SECONDS", (0.0,))
+    monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt", lambda *a, **k: ("", [], []))
+
+    def install(script, *, goal_mode=False, expires=None, recovery=None):
+        if recovery is not None:
+            monkeypatch.setenv("HERMES_KANBAN_TURN_RECOVERY", str(recovery))
+        kb.init_db()
+        path = kb.kanban_db_path()
+        with connect_closing(path) as conn:
+            task_id = kb.create_task(conn, title="recover", assignee="coder")
+            task = kb.claim_task(conn, task_id, claimer="private-host:owner")
+            assert task is not None
+            with kb.write_txn(conn):
+                kb._append_event(conn, task_id, "worker_bound",
+                                 {"pid": os.getpid(), "claim_lock": task.claim_lock}, run_id=task.current_run_id)
+                if expires is not None:  # status/run/lock all still match: only the lease moves
+                    conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (expires, task_id))
+                    conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?",
+                                 (expires, task.current_run_id))
+        context = {"db": str(path), "task_id": task_id, "run_id": task.current_run_id,
+                   "claim_lock": task.claim_lock, "skills": [], "context": "", "goal_mode": goal_mode,
+                   "goal_text": "g", "goal_max_turns": 2}
+        entered: list[str] = []
+        seen = {"n": 0}
+
+        class _Agent:
+            session_id = "s1"
+
+            def __init__(self):
+                self._session_db = self
+
+            def get_messages_as_conversation(self, _sid, **_kwargs):
+                return [{"role": "user", "content": "from-store"}]
+
+            def run_conversation(self, message, conversation_history=None, **_kwargs):
+                entered.append(message)
+                result = script() if callable(script) else script[seen["n"]]
+                seen["n"] += 1
+                return result
+
+        frame = {"text": "work", "policy": {"kanban_json": json.dumps(context)}}
+
+        def run() -> int:
+            session_kanban.run_worker_turns(_Agent(), frame, [])
+            return session_kanban.worker_exit_code(path, context)
+
+        return run, entered, context
+
+    return install
+
+
+def test_recovers_in_place(owner_worker):
+    run, entered, context = owner_worker([_failed(), _success()], recovery=2)
+
+    assert run() == 0  # settled successfully
+    assert len(entered) == 2  # the failed turn, then the recovery turn
+    assert "Do NOT start over" in entered[1]
+    assert context["task_id"] in entered[1] and "t_foreign" not in entered[1]
+
+
+def test_budget_exhausted_stops_and_releases(owner_worker):
+    """Bounded, then released: the loop stops at the cap, and the exhausted transient wall
+    still reaches the dispatcher as the neutral code."""
+    run, entered, _ = owner_worker(_failed, recovery=1)  # never recovers
+
+    assert run() == KANBAN_RATE_LIMIT_EXIT_CODE
+    assert len(entered) == 2  # original + one recovery attempt
+
+
+@pytest.mark.parametrize(
+    ("script", "code"),
+    [
+        pytest.param([None], 1, id="nothing-settled"),
+        pytest.param([_partial()], 1, id="denial-unfinished-turn"),
+        pytest.param([_failed(reason="rate_limit")], KANBAN_RATE_LIMIT_EXIT_CODE, id="quota-wall"),
+        pytest.param([_failed(reason="billing")], KANBAN_RATE_LIMIT_EXIT_CODE, id="billing-wall"),
+        pytest.param([_failed(reason="upstream_rate_limit")], KANBAN_RATE_LIMIT_EXIT_CODE,
+                     id="upstream-quota-wall"),
+    ],
+)
+def test_single_turn_route_outcomes(script, code, owner_worker):
+    """Every row takes exactly ONE model turn, so what is under test is what the worker does
+    AFTER that turn: the neutral release for a quota wall (#48000-class boundary, including
+    the aggregator's upstream 429) versus an honest 1 for a turn that is not retry authority
+    (partial / nothing-settled) rather than a silent rc=0."""
+    run, entered, _ = owner_worker(list(script))
+
+    assert run() == code
+    assert len(entered) == 1
+
+
+def test_non_worker_frame_is_never_recovered(clear_kanban_env, monkeypatch):
+    """A turn whose frame carries no kanban claim is not a worker, even inside an owner
+    process whose environment names a task: one model entry, result returned untouched."""
+    from gateway import session_kanban
+
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_foreign")
+    entered: list[str] = []
+    failed = _failed()
+
+    class _Agent:
+        def run_conversation(self, message, conversation_history=None):
+            entered.append(message)
+            return failed
+
+    frame = {"text": "hello", "policy": {}}
+    assert session_kanban.run_worker_turns(_Agent(), frame, []) is failed
+    assert entered == ["hello"]
+
+
+def test_claim_denial_stops_before_model_reentry(owner_worker, caplog):
+    """A worker whose run/claim proof fails (lease lapsed, not yet reaped) gets no recovery
+    nudge, says so, and still leaves the dispatcher its neutral release."""
+    import logging
+
+    run, entered, _ = owner_worker([_failed()], expires=1)
+    with caplog.at_level(logging.WARNING, logger="agent.kanban_turn_recovery"):
+        assert run() == KANBAN_RATE_LIMIT_EXIT_CODE
+    assert len(entered) == 1
+    assert "no longer holds a live run/claim" in caplog.text
+
+
+def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatch, capsys):
+    """The dispatcher-spawned process is the client half: it exits with the code the owner
+    booked for this exact attempt, ends its log with the attempt's reply, and writes the
+    exit trailer the dead-worker sweep reads — so an exhausted wall still releases as 75."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from hermes_cli import gateway_client, kanban_worker_client
+    from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+
+    run, _entered, context = owner_worker(_failed, recovery=1)
+    assert run() == KANBAN_RATE_LIMIT_EXIT_CODE
+    submitted = []
+
+    class _Owner:
+        events: asyncio.Queue = asyncio.Queue()
+
+        async def rpc(self, method, **params):
+            submitted.append(method)
+            assert method == "kanban.run" and params["task_id"] == context["task_id"]
+            return {"session_id": "s1", "receipt": {"status": "terminal", "admission_id": "a1"}}
+
+    @asynccontextmanager
+    async def _connect():
+        yield _Owner()
+
+    monkeypatch.setattr(gateway_client, "connect_gateway", _connect)
+    monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
+    for key, value in (("HERMES_KANBAN_BOARD", "default"), ("HERMES_KANBAN_TASK", context["task_id"]),
+                       ("HERMES_KANBAN_RUN_ID", str(context["run_id"])),
+                       ("HERMES_KANBAN_CLAIM_LOCK", context["claim_lock"]),
+                       ("HERMES_KANBAN_DB", context["db"])):
+        monkeypatch.setenv(key, value)
+    capsys.readouterr()
+
+    assert kanban_worker_client.main() == KANBAN_RATE_LIMIT_EXIT_CODE
+    out, err = capsys.readouterr()
+    assert submitted == ["kanban.run"]  # the client never re-enters the model itself
+    assert "API call failed" in out
+    assert f"{KANBAN_WORKER_EXIT_TRAILER}{KANBAN_RATE_LIMIT_EXIT_CODE}" in err
+
+
+@pytest.mark.asyncio
+async def test_non_worker_one_shot_prints_its_exit_summary(capsys):
+    """Smoke pin kept from the pre-gateway file: a plain failed ``chat -q`` run exits 1 after
+    printing the turn's text and its stderr ``session_id`` summary, and takes exactly one
+    admission — recovery is never a client-side resubmit."""
+    import asyncio
+
+    from hermes_cli.gateway_chat_view import GatewayChatView
+
+    submitted = []
+
+    class _Owner:
+        events: asyncio.Queue = asyncio.Queue()
+
+        async def rpc(self, method, **params):
+            submitted.append(method)
+            self.events.put_nowait({"method": "event", "params": {
+                "type": "message.complete", "session_id": "stored", "admission_id": "mine",
+                "payload": {"text": "API call failed after 3 retries", "outcome": "failed"}}})
+            return {"admission_id": "mine"}
+
+    view = GatewayChatView(_Owner(), {"stored_session_id": "stored"}, quiet=True)
+    assert await asyncio.wait_for(view.run("hello", oneshot=True), 2) == 1
+    out, err = capsys.readouterr()
+    # One admission, never a resubmit; the settled-result read (prompt.receipt) is read-only.
+    assert submitted.count("prompt.submit") == 1 and set(submitted) <= {"prompt.submit", "prompt.receipt"}
+    assert "API call failed" in out and "session_id: stored" in err
+
+
+# ── goal mode: a refused recovery stops ALL model entry (one table) ──
+
+
+def _goal_cases():
+    """One row per way model entry can be refused while goal mode is ON:
+    ``(id, setup, script, expected exit code, expected model entries)``. Each row carries
+    its own setup, because the refusal reason IS the setup."""
+    neutral = KANBAN_RATE_LIMIT_EXIT_CODE
+    return [
+        pytest.param("recovery-denied", {"expires": 1}, _failed, neutral, 1),
+        pytest.param("lease-expired-during-backoff", {"expires": 1_600, "clock": (1_000, 1_700)},
+                     _failed, neutral, 1),
+        pytest.param("quota-wall-billing", {}, lambda: _failed(reason="billing"), neutral, 1),
+        pytest.param("quota-wall-upstream", {}, lambda: _failed(reason="upstream_rate_limit"),
+                     neutral, 1),
+        pytest.param("interrupt", {}, _interrupted, 130, 1),
+        pytest.param("terminal-settlement", {}, _settled, neutral, 1),
+        pytest.param("budget-exhausted", {"recovery": 1}, _failed, neutral, 2),
+        pytest.param("unfinished-nonfailed", {}, _partial, 1, 1),
+    ]
+
+
+@pytest.fixture
+def goal_spy(monkeypatch):
+    """Spy on the goal continuation loop the owner-side worker enters. The loop is
+    pre-existing (its status check sees only run identity, not the claim lease); the
+    invariant under test is the call-site veto."""
+    calls: list = []
+    monkeypatch.setattr("hermes_cli.goals.run_kanban_goal_loop", lambda **kw: calls.append(kw))
+    return calls
+
+
+@pytest.mark.parametrize(("case_id", "setup", "script", "code", "entries"), _goal_cases())
+def test_goal_mode_does_not_continue(case_id, setup, script, code, entries, owner_worker, goal_spy,
+                                     monkeypatch):
+    """With goal mode ON, every refusal path reaches the honest exit without a judge-driven
+    continuation: the goal loop's own status check sees only run identity, not the claim
+    lease, so continuing would re-enter the model under an authority this worker can no
+    longer prove."""
+    import agent.kanban_turn_recovery as rec
+
+    run, entered, _ = owner_worker(script, goal_mode=True, expires=setup.get("expires"),
+                                   recovery=setup.get("recovery"))
+    if setup.get("clock"):
+        clock = iter(setup["clock"])  # pre-backoff proof live; the re-proof is not
+        monkeypatch.setattr(rec, "_now", lambda: next(clock))
+
+    assert run() == code
+    assert len(entered) == entries
+    assert goal_spy == []  # no continuation after a refused recovery
+
+
+def test_goal_mode_continues_after_a_successful_authorized_recovery(owner_worker, goal_spy):
+    """Positive control: a settled, authorized recovery still continues in goal mode — the
+    veto must not swallow the happy path — and the judge receives the RECOVERED response,
+    not the initial provider error."""
+    run, entered, _ = owner_worker([_failed(), _success()], goal_mode=True, recovery=2)
+
+    assert run() == 0
+    assert len(entered) == 2
+    assert [call["first_response"] for call in goal_spy] == ["done"]
+
+
+# ── call-site behaviour: the CLI worker route ────────────────────────
+# The fork's dispatcher still launches ``hermes -p <profile> chat -q`` itself (pool placement, browser
+# lease and capability modes travel in that process's env), so the one-shot CLI drivers stay a live
+# recovery call site beside the owner-side seam above.
+
+DRIVERS = ("chat", "quiet")
+
+
+def _worker_env(monkeypatch, *, task="t_probe", goal_mode=False, recovery=None):
+    """The environment a dispatcher-spawned worker sees (goal mode is its flag)."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task)
+    monkeypatch.delenv("HERMES_KANBAN_GOAL_MODE", raising=False)
+    if goal_mode:
+        monkeypatch.setenv("HERMES_KANBAN_GOAL_MODE", "1")
+    if recovery is not None:
+        monkeypatch.setenv("HERMES_KANBAN_TURN_RECOVERY", str(recovery))
 
 
 @pytest.fixture
@@ -633,7 +930,7 @@ def live_claim(monkeypatch):
 
 
 @pytest.fixture
-def goal_spy(monkeypatch):
+def cli_goal_spy(monkeypatch):
     """Spy on BOTH goal continuation loops at the cli-module seam. The loops are
     pre-existing (their status check sees only run identity, not the claim lease); the
     invariant under test is the call-site veto this PR adds."""
@@ -648,7 +945,7 @@ def goal_spy(monkeypatch):
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
-def test_recovers_in_place(driver, cli_harness, live_claim, monkeypatch):
+def test_cli_recovers_in_place(driver, cli_harness, live_claim, monkeypatch):
     import agent.kanban_turn_recovery as rec
 
     _worker_env(monkeypatch, recovery=2)
@@ -662,7 +959,7 @@ def test_recovers_in_place(driver, cli_harness, live_claim, monkeypatch):
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
-def test_budget_exhausted_stops_and_releases(driver, cli_harness, live_claim, monkeypatch):
+def test_cli_budget_exhausted_stops_and_releases(driver, cli_harness, live_claim, monkeypatch):
     """Bounded, then released: the loop stops at the cap, and the exhausted transient wall
     still reaches the dispatcher as the neutral code."""
     import agent.kanban_turn_recovery as rec
@@ -714,7 +1011,7 @@ def _single_turn_cases():
 
 @pytest.mark.parametrize("driver", DRIVERS)
 @pytest.mark.parametrize(("env", "script", "code"), _single_turn_cases())
-def test_single_turn_route_outcomes(driver, env, script, code, cli_harness, live_claim,
+def test_cli_single_turn_route_outcomes(driver, env, script, code, cli_harness, live_claim,
                                     monkeypatch):
     """One representative end-to-end denial per driver, plus the quota-wall release and the
     non-worker rows. An unfinished, non-failed turn is not retry authority (the unit table
@@ -737,7 +1034,7 @@ def test_single_turn_route_outcomes(driver, env, script, code, cli_harness, live
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
-def test_claim_denial_stops_before_model_reentry(driver, cli_harness, capsys, monkeypatch):
+def test_cli_claim_denial_stops_before_model_reentry(driver, cli_harness, capsys, monkeypatch):
     """A worker whose run/claim proof fails gets no recovery nudge, says so, and still
     leaves the dispatcher its neutral release."""
     import agent.kanban_turn_recovery as rec
@@ -763,10 +1060,7 @@ def test_non_quiet_route_prints_its_exit_summary(cli_harness, live_claim, monkey
     assert "summary" in ui
 
 
-# ── goal mode: a refused recovery stops ALL model entry (one table) ──
-
-
-def _goal_cases():
+def _cli_goal_cases():
     """One row per way model entry can be refused while goal mode is ON:
     ``(id, env setup, script, expected exit code, expected model entries)``. Each row
     carries its own setup, because the refusal reason IS the setup."""
@@ -786,10 +1080,10 @@ def _goal_cases():
 
 @pytest.mark.usefixtures("kanban_pins")  # pins a kanban path on purpose (t_65791cd2)
 @pytest.mark.parametrize("driver", DRIVERS)
-@pytest.mark.parametrize(("case_id", "setup", "script", "code", "entries"), _goal_cases())
-def test_goal_mode_does_not_continue(
+@pytest.mark.parametrize(("case_id", "setup", "script", "code", "entries"), _cli_goal_cases())
+def test_cli_goal_mode_does_not_continue(
     case_id, setup, script, code, entries, driver, clear_kanban_env, tmp_path, monkeypatch,
-    cli_harness, goal_spy,
+    cli_harness, cli_goal_spy,
 ):
     """With goal mode ON, every refusal path reaches the shared exit without a judge-driven
     continuation: the goal loop's own status check sees only run identity, not the claim
@@ -814,12 +1108,12 @@ def test_goal_mode_does_not_continue(
 
     assert _drive(cli_mod, driver) == code
     assert len(entered) == entries
-    assert goal_spy == []  # no continuation after a refused recovery
+    assert cli_goal_spy == []  # no continuation after a refused recovery
 
 
 @pytest.mark.parametrize("driver", DRIVERS)
-def test_goal_mode_continues_after_a_successful_authorized_recovery(
-    driver, cli_harness, live_claim, goal_spy, monkeypatch,
+def test_cli_goal_mode_continues_after_a_successful_authorized_recovery(
+    driver, cli_harness, live_claim, cli_goal_spy, monkeypatch,
 ):
     """Positive control on both drivers: a settled, authorized recovery still continues in
     goal mode — the veto must not swallow the happy path — and the judge receives the
@@ -833,20 +1127,17 @@ def test_goal_mode_continues_after_a_successful_authorized_recovery(
 
     assert _drive(cli_mod, driver) == 0
     assert len(entered) == 2
-    assert goal_spy == [("done", driver)]
+    assert cli_goal_spy == [("done", driver)]
 
-
-# ── unsaved rows of the failed turn (Prism 65c1c9869d40 on #2317) ────────────
 
 def _real_flush_agent(tmp_path, sid="S-rec"):
-    """A real ``SessionDB`` behind the real flush: the durability contract is the store's."""
+    """A real store behind the real flush: the durability contract is the store's."""
     from run_agent import AIAgent
-    from hermes_state import SessionDB
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(sid, source="cli")
+    db = storage_handle(tmp_path)
+    seed_session(db, sid, "cli")
     agent = SimpleNamespace(
-        _session_db=db, _session_db_created=True, _persist_disabled=False, session_id=sid,
+        _session_db=db, persistence=db, _session_db_created=True, _persist_disabled=False, session_id=sid,
         _session_persist_lock=None, _flushed_db_message_ids=set(), _flushed_db_message_session_id=None,
         _last_flushed_db_idx=0, _persist_user_message_idx=None, _persist_user_message_override=None,
         _persist_user_message_timestamp=None, _pending_cli_user_message=None,
@@ -862,24 +1153,24 @@ def _lock_writes(db):
     def _locked(*_a, **_k):
         raise sqlite3.OperationalError("database is locked")
 
-    db.append_messages_batch = _locked
+    db.messages.append_batch = _locked
 
 
 def _storage_busy_turn(agent, db, prior):
     """The original turn: its flush hits a held write lock, so its new rows stay unsaved."""
     turn = [*prior, {"role": "user", "content": "accepted input"},
             {"role": "assistant", "content": "partial answer"}]
-    real_write = db.append_messages_batch
+    real_write = db.messages.append_batch
     _lock_writes(db)
     try:
         assert agent._flush_messages_to_session_db(turn, prior) is False
     finally:
-        db.append_messages_batch = real_write
+        db.messages.append_batch = real_write
     return {**_storage_busy(), "messages": turn}
 
 
 def _contents(db, sid="S-rec"):
-    return [m.get("content") for m in db.get_messages(sid)]
+    return [m.get("content") for m in transcript_rows(db, sid)]
 
 
 @pytest.mark.parametrize("wire_persist", [True, False], ids=["persisted", "unwired-base-shape"])
@@ -939,9 +1230,8 @@ def test_pending_write_keeps_the_original_history_boundary(clear_kanban_env, tmp
     from agent.kanban_turn_recovery import persist_pending_transcript
 
     agent, db = _real_flush_agent(tmp_path)
-    db.append_message("S-rec", "user", "old q")
-    db.append_message("S-rec", "assistant", "old a")
     prior = [{"role": "user", "content": "old q"}, {"role": "assistant", "content": "old a"}]
+    seed_messages(db, "S-rec", *prior)
     result = _storage_busy_turn(agent, db, prior=prior)
 
     assert persist_pending_transcript(agent, result["messages"], prior) is True

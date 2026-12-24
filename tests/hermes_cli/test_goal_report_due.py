@@ -1,7 +1,7 @@
 """Recurring owner report on a goal (t_10c90cbc): when it is due, what the prompt says, what stops it."""
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 @pytest.fixture

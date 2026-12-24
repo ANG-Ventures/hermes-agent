@@ -22,7 +22,7 @@ import pytest
 import agent.fork_ext.relay_headers as rh
 from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
@@ -61,8 +61,8 @@ def live_relays(monkeypatch):
 
 
 def _patches(stack):
-    stack.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-    stack.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+    stack.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+    stack.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
     stack.enter_context(patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()))
     stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
 
@@ -85,7 +85,7 @@ def _parent(provider, url, *, sid=_PARENT_SID, seat="sub-vps-5", idle_s=60.0):
 def _build(parent):
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         return _build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
                                   max_iterations=3, task_count=1, parent_agent=parent, inherit_mode="fork")
 

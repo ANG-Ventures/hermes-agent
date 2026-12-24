@@ -6,7 +6,8 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore, build_session_key
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.parametrize("kind", ["dm", "group", "thread"])
@@ -26,10 +27,10 @@ def test_legacy_aliases_converge_to_live_key(tmp_path, kind, backend, origin_pre
                          origin=SessionSource(platform=Platform.DISCORD, chat_id="123", chat_type="channel", user_id="456") if origin_present else None)
     data = {canonical: older.to_dict(), legacy: newer.to_dict()}
     (tmp_path / "sessions.json").write_text(json.dumps(data))
-    db = SessionDB(tmp_path / "state.db") if backend == "sqlite" else None
+    db = open_persistence(profile_scope(home=tmp_path)) if backend == "sqlite" else None
     if db:
         # Simulate an old release's pre-guard durable rows, not a new legal write.
-        db._execute_write(lambda conn: conn.executemany(
+        raw_holder(db)._execute_write(lambda conn: conn.executemany(
             "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?, ?, ?, ?)",
             [(str(tmp_path.resolve()), key, json.dumps(value), now.timestamp()) for key, value in data.items()],
         ))

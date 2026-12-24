@@ -1,0 +1,48 @@
+{
+ "lane": "40",
+ "card": "t_3c94376a",
+ "branch": "parity/s3/lane-40",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "plugins/platforms/telegram/adapter.py",
+  "plugins/platforms/discord/adapter.py",
+  "tests/gateway/test_discord_split_cap.py",
+  "plugins/platforms/telegram/telegram_network.py",
+  "tests/gateway/test_discord_sync_limit.py",
+  "tests/gateway/test_telegram_cold_boot_queue.py",
+  "tests/gateway/test_telegram_conflict.py",
+  "tests/gateway/test_telegram_topic_mode.py",
+  "tests/gateway/test_discord_connect.py",
+  "tests/gateway/test_discord_slash_commands.py",
+  "tests/gateway/test_dm_topics.py",
+  "tests/gateway/test_telegram_network.py",
+  "tests/gateway/test_telegram_noise_filter.py",
+  "tests/gateway/test_telegram_reply_quote.py",
+  "tests/gateway/test_telegram_rich_messages.py"
+ ],
+ "deleted": [
+  "plugins/platforms/discord/standalone_rate_limit.py"
+ ],
+ "extra_edits": [
+  "plugins/platforms/discord/adapter_command_sync.py",
+  "plugins/platforms/discord/adapter_live_gates.py",
+  "plugins/platforms/discord/standalone_rest.py",
+  "plugins/platforms/telegram/telegram_media_fetch.py",
+  "tests/plugins/platforms/test_discord_standalone_rate_limit.py",
+  "tests/gateway/test_telegram_documents.py",
+  "tests/gateway/test_spoken_wake_word_gate.py",
+  "tests/gateway/test_discord_command_sync_recovery.py",
+  "tests/gateway/test_discord_slash_scope.py",
+  "tests/cron/test_cron_channel_sends_record.py",
+  "tests/gateway/test_gateway_platform_event_hook.py",
+  "tests/gateway/test_session_key_producer_contract.py",
+  "tests/gateway/test_telegram_intake_sentinel.py",
+  "tests/gateway/test_telegram_restart_parity.py",
+  "tests/plugins/test_telegram_offline_backlog_ptb.py"
+ ],
+ "followups": [
+  "cron/fork_ext/channel_sends_record.py, function live_posted_text (no lane owns it): delete the two `_cap_split_chunks` lines and return \"\\n\".join(chunks); in the docstring drop \"and caps the chunk count (eliding the middle)\". Behaviour is already right (getattr falls back to all chunks), so this is dead code only.",
+  "gateway/slash_commands_session.py (lane 05): the /new handler must call reset_session(key, preserve_route_preferences=True) and keep _preserve_route_preferences_on_manual_reset. At 317442d1b5f the lane 05 WIP has it only in gateway/slash_commands.py. Guard: tests/gateway/test_telegram_topic_mode.py::test_group_new_keeps_existing_reset_semantics_when_dm_topic_mode_enabled.",
+  "tests/gateway/test_no_atomic_write_on_loop_platform_plugins.py (no lane owns it): nine chains in plugins/platforms/telegram are new to PLUGIN_REACHABLE_BASELINE. adapter.py: _flush_text_batch and _handle_update_prompt_callback (first hash_for_log creates the log salt file), _handle_location_message, _handle_media_message, _handle_text_message (observed group message, get_or_create_session). telegram_dice.py handle_dice_message, telegram_ingress.py _handle_contact_message (same session path), telegram_status_indicator.py _capture_original and _restore_original (_write_captures). Re-run on the assembled tree first: the session path depends on lane 34's gateway/session.py. Then either move the write off the loop or add the rows. Email, matrix and whatsapp rows in the same red are not this lane's."
+ ]
+}
