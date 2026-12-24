@@ -851,6 +851,9 @@ def _backup_before_first_compaction(path: Path) -> bool:
 OFFLOAD_RECORD_BYTES = 32 * 1024
 #: Characters kept of each offloaded free-text field (summary, error, context).
 OFFLOAD_PREVIEW_CHARS = 2000
+#: Records offloaded per locked write; the rest wait for the next one. Each costs two fsyncs under the
+#: registry lock, and in a busy gateway 44 at once held it for 9 s against a 5 s lock wait (t_ea364620).
+MAX_OFFLOADS_PER_WRITE = 4
 _SIDECAR_ID_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 
@@ -935,11 +938,12 @@ def _preview_source(source: Any) -> Any:
     return out
 
 
-def _offload_oversized(registry: dict[str, Any], path: Path) -> int:
-    """Bound every settled terminal record to roughly ``OFFLOAD_RECORD_BYTES``; returns how many
-    were offloaded. Idempotent (an offloaded record is skipped) and doubles as the migration for
-    records written before the bound existed. Nothing is offloaded until the one-time
-    pre-compaction backup exists; a sidecar write failure leaves that record untouched."""
+def _offload_oversized(registry: dict[str, Any], path: Path, deferred: set[str] | None = None) -> int:
+    """Bound settled terminal records to roughly ``OFFLOAD_RECORD_BYTES``, at most
+    ``MAX_OFFLOADS_PER_WRITE`` per call; returns how many were offloaded. Idempotent (an offloaded
+    record is skipped) and doubles as the migration for records written before the bound existed.
+    Nothing is offloaded until the one-time pre-compaction backup exists; a sidecar write failure
+    leaves that record untouched. Ids of oversized records past the cap are added to ``deferred``."""
     invalid_record_ids = set(registry.get("_invalid_record_ids", []))
     big: list[tuple[str, dict[str, Any], bytes]] = []
     for delegation_id, record in registry["records"].items():
@@ -955,7 +959,10 @@ def _offload_oversized(registry: dict[str, Any], path: Path) -> int:
         except (TypeError, ValueError):
             continue
         if len(body) > OFFLOAD_RECORD_BYTES:
-            big.append((str(delegation_id), record, body))
+            if len(big) < MAX_OFFLOADS_PER_WRITE:
+                big.append((str(delegation_id), record, body))
+            elif deferred is not None:
+                deferred.add(str(delegation_id))
     if not big or not _backup_before_first_compaction(path):
         return 0
     # The sidecar directory's own entry in the registry's parent must be durable before any stub
@@ -1026,12 +1033,15 @@ def _remove_sidecar(registry: dict[str, Any], path: Path, record: Any) -> None:
 def _compact(registry: dict[str, Any], now: float, path: Path) -> int:
     """D5 compaction of every valid record; returns how many records changed.
 
-    Nothing is compacted until a complete pre-compaction backup exists on disk."""
-    _offload_oversized(registry, path)
+    Nothing is compacted until a complete pre-compaction backup exists on disk. A record still
+    waiting for its sidecar is skipped: the sidecar must get the full body (Prism 9504be3aaf04)."""
+    deferred: set[str] = set()
+    _offload_oversized(registry, path, deferred)
     invalid_record_ids = set(registry.get("_invalid_record_ids", []))
     candidates: list[dict[str, Any]] = []
     for delegation_id, record in registry["records"].items():
-        if str(delegation_id) in invalid_record_ids or not isinstance(record, dict):
+        if (str(delegation_id) in invalid_record_ids or str(delegation_id) in deferred
+                or not isinstance(record, dict)):
             continue
         outbox = record.get("outbox")
         if ((isinstance(outbox, list)
