@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.agent_init_session import agent_interface
+from agent.interrupt_control import interrupt_result_fields
 from persistence.core.errors import STORE_FAILURES
 from process_identity import holder_namespace_token
 
@@ -705,8 +706,7 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, 
         }
         if hard_interrupted:
             result["_hard_interrupted"] = True
-        if getattr(agent, "_interrupt_message", None):
-            result["interrupt_message"] = agent._interrupt_message
+        result.update(interrupt_result_fields(agent))
         # The finalizer never runs on this early return; clear so a cached agent doesn't
         # fail-close the next turn.
         try:

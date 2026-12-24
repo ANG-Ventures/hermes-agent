@@ -1901,6 +1901,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         Keyed by session_key (not source.chat_id) to match the adapter's storage keys. *channel_prompt*
         is the ending turn's, carried by a leftover steer that has to be queued (R6). *run_generation*
         is the ending turn's: nothing is popped or handed out once a /stop, /new or newer turn owns the queue."""
+        from agent.interrupt_control import is_control_interrupt
         from gateway.run import _build_media_placeholder, _is_control_interrupt_message
         from gateway import queue_mgmt
         from gateway.session_ingress import executing_admission
@@ -1933,7 +1934,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 return None, None
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
-                if _is_control_interrupt_message(interrupt_message):
+                if is_control_interrupt(result) or _is_control_interrupt_message(interrupt_message):
                     logger.info(
                         "Ignoring control interrupt message for session %s: %s",
                         session_key or "?", interrupt_message,

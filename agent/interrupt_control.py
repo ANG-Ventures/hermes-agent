@@ -96,6 +96,24 @@ def settle_turn_end_steer(agent) -> TurnEndSettlement:
     return TurnEndSettlement(leftover, user_stop)
 
 
+def interrupt_result_fields(agent) -> dict[str, Any]:
+    """The pending interrupt's text and category for a turn result, ``{}`` without text. ``interrupt_reason``
+    travels with the text because the text alone cannot say who wrote it: a person's next message and a
+    stop's own wording ("Profile runtime is stopping") both arrive as ``interrupt_message``."""
+    message = getattr(agent, "_interrupt_message", None)
+    if not message:
+        return {}
+    return {"interrupt_message": message, "interrupt_reason": _interrupt_reason(agent)}
+
+
+def is_control_interrupt(result: dict[str, Any]) -> bool:
+    """True when a result's ``interrupt_message`` was written by a stop, watchdog or lease loss: only a
+    person's new message has the ``_REASON_NEW_MESSAGE`` category. False without a category (a worker's
+    or a third-party agent's result)."""
+    reason = result.get("interrupt_reason")
+    return isinstance(reason, str) and bool(reason) and reason != _REASON_NEW_MESSAGE
+
+
 def interrupt_skip_wording(agent) -> str:
     """Reason a tool call was skipped/cancelled, in words safe for tool output.
 
@@ -526,8 +544,11 @@ class InterruptControlMixin:
             # A shutdown stop never relabels a user Stop already pending (the user's Stop wins): the turn
             # records the first cause, so it is not announced as interrupted by the restart. A pending
             # redirect (a mid-request correction) is not a Stop: the restart drops it and is the cause.
+            # Nor does it relabel an earlier shutdown stop: the stop join repeats its own wording every 50 ms,
+            # and readers of the result match the first one ("Gateway restarting") to name the restart.
             if not (tool_reason == _REASON_GATEWAY_SHUTDOWN and getattr(self, "_interrupt_requested", False)
-                    and getattr(self, "_tool_interrupt_reason", None) in USER_INTERRUPT_REASONS):
+                    and getattr(self, "_tool_interrupt_reason", None)
+                    in (*USER_INTERRUPT_REASONS, _REASON_GATEWAY_SHUTDOWN)):
                 self._interrupt_message = message
                 self._tool_interrupt_reason = tool_interrupt_reason
             self._interrupt_requested = True
