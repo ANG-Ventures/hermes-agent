@@ -41,10 +41,11 @@ import os
 import sys
 import time
 from collections import Counter
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 import psutil
+
+from hermes_cli._startup_fast import project_root_str
 
 _log = logging.getLogger(__name__)
 
@@ -196,7 +197,7 @@ def chain_preexec(*fns: Optional[Callable[[], None]]) -> Optional[Callable[[], N
 # best-effort, as in the preexec it replaces. argv: <nproc|-> <nice> -- <cmd...>
 # Before it lowers itself it starts agent/shell_hook_spawner.py, still at the dispatcher's
 # priority, so the worker's hook servers do not inherit the nice (t_132b3fdd).
-_HOOK_SPAWNER = str(Path(__file__).resolve().parents[1] / "agent" / "shell_hook_spawner.py")
+_HOOK_SPAWNER = os.path.join(project_root_str(), "agent", "shell_hook_spawner.py")
 _WORKER_LIMITS_LAUNCHER = (
     "import os,sys\n"
     "n,nice=sys.argv[1],int(sys.argv[2]);cmd=sys.argv[4:]\n"

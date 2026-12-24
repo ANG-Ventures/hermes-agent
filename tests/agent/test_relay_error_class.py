@@ -13,12 +13,12 @@ Phase 1b).
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+import hermes_time
 from agent import fallback_events as fbe
 from agent.chat_completion_helpers import try_activate_fallback
 from agent.error_classifier import FailoverReason, classify_api_error
@@ -253,7 +253,7 @@ def test_quota_seat_on_relay_neither_benches_nor_runs_quota_gate(provider, bench
     # the gate ran (marked the turn) only for the direct pin
     assert bool(getattr(agent, "_quota_gate_applied", False)) is benched
     snap.assert_not_called()                           # empty tail either way
-    armed = (agent._rate_limited_until or 0) > time.monotonic()
+    armed = (agent._rate_limited_until or 0) > hermes_time.deadline_clock()
     assert armed is benched
     assert agent._rate_limit_backoff_count == (1 if benched else 0)
 
@@ -269,7 +269,7 @@ def test_quota_seat_through_the_classifier_path_on_the_loop():
     assert activate.called
     prune.assert_not_called()                     # neither gate caller pruned
     assert not getattr(agent, "_quota_gate_applied", False)
-    assert not ((getattr(agent, "_rate_limited_until", 0) or 0) > time.monotonic())
+    assert not ((getattr(agent, "_rate_limited_until", 0) or 0) > hermes_time.deadline_clock())
 
 
 # --------------------------------------------------------------------------- #

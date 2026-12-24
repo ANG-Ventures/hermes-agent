@@ -43,8 +43,14 @@ RELAY_GUARD_RE = re.compile(r"\b(relay_lanes|relay_lane_quota_is_relays|is_relay
 
 # (module, name) -> (verdict, who writes / reads / clears it). Keep one line each.
 LEDGER: dict[tuple[str, str], tuple[str, str]] = {
+    # ── arrived with parity slice 3 ──
+    ("agent/account_usage_cache.py", "_rate_limited_until"): (
+        "display", "back-off of the account usage-page fetch; never refuses or skips a model route"),
+    ("gateway/bot_loop_guard.py", "_cooldown_until"): ("unrelated", "bot-to-bot reply loop breaker, per conversation"),
+    ("gateway/run_turn_persistence.py", "exhaustion_replayed"): (
+        "unrelated", "one-replay marker for a turn that exhausted its compression, not provider quota"),
     # ── the per-lane quota stores this card fixed ──
-    ("agent/credential_pool.py", "~auth.json credential_pool.last_status"): (
+    ("agent/credential_pool/pool.py", "~auth.json credential_pool.last_status"): (
         "relay-guarded", "row status; not an AST store, listed so its module guard is checked"),
     ("agent/fallback_policy.py", "~arm_sticky quota until"): (
         "relay-guarded", "sticky quota cache lifetime: relay reset or RELAY_QUOTA_CACHE_S"),
@@ -71,8 +77,10 @@ LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("hermes_cli/kanban_db_dispatch.py", "_last_rate_limited"): ("display", "dispatcher log de-dup"),
     ("hermes_cli/auth_codex.py", "_codex_quota_probe_cache"): ("relay-excluded", "openai-codex only"),
     ("hermes_cli/auth_codex.py", "_codex_quota_probe_lock"): ("relay-excluded", "openai-codex only"),
-    ("agent/agent_runtime_helpers.py", "_rate_limit_backoff_count"): (
-        "relay-guarded", "escalation counter of _rate_limited_until; reset on restore"),
+    ("agent/agent_runtime_helpers.py", "_rate_limited_until"): (
+        "relay-guarded", "cleared to 0 once the restore predicate lets the primary back; never armed here"),
+    ("agent/route_binding.py", "_rate_limit_backoff_count"): (
+        "relay-excluded", "escalation counter of _rate_limited_until; reset to 0 on restore only"),
     ("agent/chat_completion_helpers.py", "_pool_exhausted_models"): (
         "relay-guarded", "per-turn model set from the relay's own quota_model answer this turn; skips "
         "relay faces (is_relay_backed) for that model only; reset at turn start (t_5188f4ed)"),
@@ -91,9 +99,10 @@ LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("agent/context_compressor.py", "_last_cooldown_refresh_was_authoritative"): ("unrelated", "compression"),
     ("agent/context_compressor.py", "_summary_failure_cooldown_until"): ("unrelated", "compression"),
     ("agent/turn_preflight.py", "_compression_timeout_exhausted"): ("unrelated", "compression"),
-    ("gateway/run.py", "_scale_to_zero_cooldown_until"): ("unrelated", "gateway idle scale"),
     ("gateway/run_shutdown.py", "_scale_to_zero_cooldown_until"): ("unrelated", "gateway idle scale"),
-    ("gateway/run_turn.py", "failure_cooldown_seconds"): ("unrelated", "session hygiene"),
+    ("hermes_cli/gateway_agent.py", "_rate_limit_state"): ("unrelated", "display copy of the gateway's figure"),
+    ("hermes_cli/gateway_agent.py", "_rate_limited_until"): ("unrelated", "always None in the viewer"),
+    ("gateway/run_turn_hygiene.py", "failure_cooldown_seconds"): ("unrelated", "session hygiene"),
     ("hermes_cli/kanban_db.py", "budget_exhausted"): ("unrelated", "card budget"),
     ("hermes_cli/kanban_pr_gate.py", "budget_exhausted"): ("unrelated", "PR budget"),
     ("plugins/memory/mem0/capture_router.py", "_primary_cooldown_until"): ("unrelated", "mem0 endpoint"),
@@ -104,6 +113,7 @@ LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("plugins/platforms/telegram/adapter.py", "_telegram_typing_cooldown_until"): ("unrelated", "typing"),
     ("plugins/platforms/telegram/adapter.py", "_telegram_typing_cooldown_seconds"): ("unrelated", "typing"),
     ("tools/skills_hub_github.py", "_rate_limited"): ("unrelated", "GitHub API"),
+    ("gateway/platforms/webhook.py", "_rate_limit"): ("unrelated", "inbound webhook requests per minute"),
 }
 VERDICTS = {"relay-guarded", "relay-excluded", "display", "unrelated"}
 
@@ -221,9 +231,9 @@ def _func(path: str, name: str) -> ast.FunctionDef:
 
 
 @pytest.mark.parametrize("path,func", [
-    ("agent/credential_pool.py", "_mark_exhausted"),        # the one writer of last_status=exhausted
-    ("agent/credential_pool.py", "_exhausted_until"),       # the one reader every bench goes through
-    ("agent/credential_pool.py", "mark_exhausted_and_rotate"),
+    ("agent/credential_pool/pool.py", "_mark_exhausted"),        # the one writer of last_status=exhausted
+    ("agent/credential_pool/entries.py", "_exhausted_until"),       # the one reader every bench goes through
+    ("agent/credential_pool/pool.py", "_mark_failed_entry"),      # mark_exhausted_and_rotate's verdict half
     ("agent/fallback_policy.py", "arm_sticky"),             # the one quota writer of fallback_sticky
     ("agent/agent_runtime_helpers.py", "_recover_rate_limit"),
 ])

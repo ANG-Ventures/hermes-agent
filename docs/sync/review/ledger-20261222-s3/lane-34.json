@@ -1,0 +1,120 @@
+{
+ "lane": "34",
+ "card": "t_0b4af8c7",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "gateway/session_persistence.py",
+  "gateway/session.py",
+  "gateway/session_lifecycle.py",
+  "gateway/session_transcript.py",
+  "gateway/session_context.py",
+  "gateway/session_recovery.py",
+  "tests/gateway/test_compression_failure_session_sync.py",
+  "tests/gateway/test_session_info.py",
+  "tests/gateway/test_session_model_reset.py",
+  "gateway/hosted_room_links.py",
+  "gateway/memory_status.py",
+  "gateway/session_automation.py",
+  "gateway/session_cron.py",
+  "gateway/session_mutations.py",
+  "tests/gateway/test_canonical_resume_display_projection.py",
+  "tests/gateway/test_hosted_rooms.py",
+  "tests/gateway/test_session_context_inheritance.py",
+  "tests/gateway/test_session_continuity.py",
+  "tests/gateway/test_session_model_override_persistence.py",
+  "tests/gateway/test_session_split_brain.py"
+ ],
+ "deleted": [
+  "tests/gateway/test_session_store_lock_never_spans_io.py"
+ ],
+ "extra_edits": [
+  "gateway/session_room_shape.py",
+  "hermes_undo.py",
+  "persistence/sqlite/gateway/hosted_room_peers.py",
+  "tests/gateway/restart_test_helpers.py",
+  "tests/gateway/test_boot_resume_attempt_cap.py",
+  "tests/gateway/test_boot_resume_skips_finished_sessions.py",
+  "tests/gateway/test_c5_session_races.py",
+  "tests/gateway/test_has_platform_message_id_answerable.py",
+  "tests/gateway/test_hosted_room_links.py",
+  "tests/gateway/test_legacy_alias_redirect.py",
+  "tests/gateway/test_matrix_room_shape_routes.py",
+  "tests/gateway/test_sessions_json_write_off_loop.py",
+  "tests/gateway/test_session_store_never_persisted_stub.py",
+  "tests/gateway/test_shutdown_mark_batch_save.py",
+  "tests/gateway/test_stop_marker_single_row_write.py",
+  "tests/gateway/test_telegram_redelivery_live.py",
+  "tests/gateway/test_undo_drain_guard.py",
+  "tests/gateway/test_undo_error_honesty.py",
+  "tests/gateway/test_undo_redo_half_turn.py",
+  "tests/gateway/test_user_stopped_never_resumes.py"
+ ],
+ "followups": [
+  {
+   "lane": "08",
+   "file": "hermes_state.py",
+   "function": "SessionDB.get_messages",
+   "change": "add `preserve_unparseable_tool_calls: bool = False` and pass it into TranscriptRead (diff in lane-34.md). Without it gateway/run.py (three calls: boot resume check, supersession check, /stop marker) gets a TypeError that is caught and logged, so user_stopped_message_id stays None and the boot gate cannot judge the transcript. Proven: 8 reds in test_user_stopped_never_resumes.py became 3, and those 3 were stale tests, fixed here."
+  },
+  {
+   "lane": "32",
+   "file": "gateway/run.py",
+   "function": "_persist_telegram_aggregate_constituents",
+   "change": "it reads `session_store._db`, which is now None unless pinned, so the companion rows (INV-6) are silently never written and a redelivered part of an aggregated Telegram message is answered twice. Use `_persistence_for_session_id(session_id).messages` (diff in lane-34.md). Proven: test_telegram_redelivery_live.py is 1 red with lane 32's file, 8 passed with the diff."
+  },
+  {
+   "lane": "32",
+   "file": "gateway/run.py",
+   "function": "_describe_state_db_write_lock_holders",
+   "change": "`store._routing_db.db_path` is gone, so every slow /stop logs 'holder unknown'. Use `persistence_assembly.store_location(store._routing_persistence.scope)` (diff in lane-34.md). Proven by test_stop_marker_slow_write_attribution.py."
+  },
+  {
+   "lane": "12",
+   "file": "gateway/kanban_watchers.py",
+   "function": "the routing lookup that builds `_WakeRoutingIdentity` (near line 1725)",
+   "change": "call `store._ensure_loaded()` BEFORE `with store._lock:` and remove `store._ensure_loaded_locked()` inside it: a first load under the lock is storage I/O under a MemoryLock. Not covered by a test I ran."
+  },
+  {
+   "lane": "50",
+   "file": "tests/gateway/test_active_turn_recovery.py",
+   "function": "4 tests",
+   "change": "stale on `store._db.append_message`, `_lock.held_by_current_thread()` and the `_save_entry` call shape (`revision=`). Apply the diff in lane-34.md. Proven: 4 failed became 32 passed."
+  },
+  {
+   "lane": "08",
+   "file": "tests/gateway/test_stop_marker_slow_write_attribution.py",
+   "function": "test_stop_stages_carry_store_substages_and_invoke_lag",
+   "change": "the SimpleNamespace store needs `snapshot_stop_targets=lambda *_a, **_k: []` (diff in lane-34.md). Proven: 7 passed."
+  },
+  {
+   "lane": "42",
+   "file": "gateway/outbound/send.py",
+   "function": "_has_messaging_origin, _warn_unexpected_home_fallback",
+   "change": "both import `_get_session_platform` (and `get_current_session_key`) from tools.approval; under tests that raises 'tools.approval has moved', the except returns False, and a chat turn's bare send goes to the home channel. Import both from approval.context. Seen in test_cron_session_contextvar.py::test_resolve_send_target_origin_after_cron_cycle."
+  },
+  {
+   "lane": "none",
+   "file": "tests that use `store._db` or `session_store._db`",
+   "function": "",
+   "change": "`SessionStore._db` is None unless a test pins it. Recipe: `SessionDB(db_path=store_location(store.persistence.scope))` for writing test rows, never `store._db = SessionDB(...)`. Known red and not fixed here: tests/discord/test_restart_backfill_steered_message.py (3)."
+  },
+  {
+   "lane": "none",
+   "file": "tests/gateway/test_routing_save_contention.py",
+   "function": "whole file (46 reds)",
+   "change": "it calls SessionDB.replace_gateway_routing_entries, save_gateway_routing_entry and _gateway_route_snapshot_pairs, which moved to persistence/sqlite/gateway/routing.py (lane 44) and _route_validation.py (lane 08). Port to `store.routing.*`."
+  },
+  {
+   "lane": "none",
+   "file": "tests/gateway/test_stop_durable_recovery.py",
+   "function": "4 upstream tests",
+   "change": "stale against the fork: three expect /stop to discard a queued message (the fork keeps the queue on stop_command*), one expects /stop to interrupt background units (refused by R3-5). Adapt or drop these four cases."
+  },
+  {
+   "lane": "none",
+   "file": "tests/gateway/test_plugin_injected_turn.py, tests/gateway/test_plugin_injected_turn_person_controls.py",
+   "function": "all (27 reds)",
+   "change": "lane 32 lists them as blocked by this lane; they are still red with the store loading. authority.sessions has no row for the chat. Inferred, not proven: gateway/run_inbound.py bypasses the session authority when chat_queue_in_process() is true (registry feature 78), and these upstream tests need that switch off."
+  }
+ ]
+}

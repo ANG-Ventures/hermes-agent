@@ -14,6 +14,7 @@ finish, and test 2 never stops (the old loop had no failure cap).
 """
 
 import asyncio
+import importlib.util
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -25,7 +26,11 @@ from gateway.config import PlatformConfig
 
 def _ensure_discord_mock():
     """Minimal mock ``discord`` module exposing ``http.Route`` for the loop."""
+    if "discord" not in sys.modules and importlib.util.find_spec("discord") is not None:
+        return  # the real library is installed: the adapter imports it
     existing = sys.modules.get("discord")
+    if existing is not None and hasattr(existing, "__file__"):
+        return
     if existing is not None and getattr(existing, "_typing_test_ready", False):
         return
     discord_mod = existing if existing is not None else MagicMock()

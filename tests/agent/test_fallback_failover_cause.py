@@ -317,6 +317,7 @@ def test_turn_loop_15_45_sequence_renders_the_true_banner(monkeypatch, tmp_path)
             patch("hermes_cli.config.read_raw_config",
                   return_value={"model": {"announce_route_change": True}}),
             patch("agent.turn_recovery.time", clock),
+            patch("agent.turn_interrupt_exit.time", clock),
         ):
             result = agent.run_conversation("hello")
     finally:
@@ -429,6 +430,7 @@ def test_turn_loop_2112_sleep_posts_the_waiting_notice(monkeypatch, tmp_path):
             patch("hermes_cli.config.read_raw_config",
                   return_value={"model": {"announce_route_change": True}}),
             patch("agent.turn_recovery.time", clock),
+            patch("agent.turn_interrupt_exit.time", clock),
         ):
             result = agent.run_conversation("hello")
     finally:

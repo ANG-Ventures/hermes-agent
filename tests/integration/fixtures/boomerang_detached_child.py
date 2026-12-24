@@ -19,17 +19,25 @@ socket.socket.connect = loopback_only
 
 import agent.model_metadata as metadata
 import agent.relay_runtime as relay
-import agent.turn_recovery as recovery
+import agent.turn_api_error as api_error
+import agent.turn_interrupt_exit as interrupt_exit
 from tools.delegate_detached import _child_main
 
-sleep = recovery.interruptible_backoff_sleep
+sleep = interrupt_exit.interruptible_backoff_sleep
+
+
+def short_sleep(agent, wait, *a, **kw):
+    return sleep(agent, min(wait, 0.001), *a, **kw)
+
+
 with (patch("hermes_cli.plugins.discover_plugins", lambda *a, **kw: None),
       patch.object(metadata, "get_model_context_length", lambda *a, **kw: 256000),
       patch.object(metadata, "_resolve_custom_endpoint_context_length", lambda *a, **kw: 256000),
       patch.object(relay._ProcessRelayPluginConfiguration, "_activate", lambda *a, **kw: relay._RelayPluginConfigurationState.DISABLED),
       patch("hermes_cli.mcp_startup._discover_mcp_tools_without_interactive_oauth", lambda: None),
       patch("gateway.run_startup.GatewayStartupMixin._register_config_hooks", lambda *a, **kw: None),
-      patch("model_tools.get_tool_definitions", lambda **kw: []),
-      patch("model_tools.check_toolset_requirements", lambda **kw: {}),
-      patch.object(recovery, "interruptible_backoff_sleep", lambda agent, wait, *a, **kw: sleep(agent, min(wait, 0.001), *a, **kw))):
+      patch("tools.schemas.get_tool_definitions", lambda **kw: []),
+      patch("tools.schemas.check_toolset_requirements", lambda **kw: {}),
+      patch.object(interrupt_exit, "interruptible_backoff_sleep", short_sleep),
+      patch.object(api_error, "interruptible_backoff_sleep", short_sleep)):
     raise SystemExit(_child_main(Path(sys.argv[1])))

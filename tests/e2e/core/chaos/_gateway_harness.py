@@ -70,6 +70,7 @@ class GatewayProc:
     tag: str
     cfg: dict[str, Any] = field(default_factory=dict)
     extra_config: str = ""
+    extra_env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.home, self.hermes_home = write_chaos_home(
@@ -111,6 +112,7 @@ class GatewayProc:
             # its tmp state.db for "production"; the documented child opt-out is safe here.
             "HERMES_STATE_DB_GUARD_BYPASS": "1",
         })
+        env.update(self.extra_env)
         log = open(self.log_path, "wb")
         # Same process group as pytest (no start_new_session): when the runner kills a timed-out
         # file's group, the gateway goes with it instead of outliving the run.
@@ -123,7 +125,7 @@ class GatewayProc:
             try:
                 conn, _ = listener.accept()
                 break
-            except socket.timeout:
+            except TimeoutError:
                 if self.proc.poll() is not None:
                     raise AssertionError(f"gateway exited during boot rc={self.proc.returncode}\n{self.log_tail()}")
                 if time.monotonic() >= deadline:
@@ -133,6 +135,12 @@ class GatewayProc:
         self._conn = conn
         threading.Thread(target=self._pump, name=f"chaos-gw-{self.tag}", daemon=True).start()
         self.wait_for(lambda e: e.ev == "ready", BOOT_DEADLINE_S, "adapter ready")
+        # Fork: until the startup restore ends, a message is queued and answered with "Still starting up" first.
+        gate = self.hermes_home / "logs" / "gateway.log"
+        while not (gate.exists() and "PHASE=startup_restore_gate_flip state=released" in gate.read_text(errors="replace")):
+            if self.proc.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(f"the gateway did not open its startup gate\n{self.log_tail()}")
+            time.sleep(0.05)
 
     def _pump(self) -> None:
         assert self._conn is not None
@@ -189,6 +197,11 @@ class GatewayProc:
         msg_id = f"in-{self._msg_seq}"
         self._conn.sendall((json.dumps({"op": "msg", "text": text, "chat": chat, "id": msg_id}) + "\n").encode())
         return msg_id
+
+    def send_op(self, op: str, **fields: Any) -> None:
+        """A control command for the fake adapter (``audit`` / ``audit_reset`` / ``hold_send`` / ``release_send``)."""
+        assert self._conn is not None
+        self._conn.sendall((json.dumps({"op": op, **fields}) + "\n").encode())
 
     def mark(self) -> int:
         with self._cond:

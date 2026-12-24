@@ -17,6 +17,7 @@ import pytest
 from agent.lsp import eventlog
 from agent.lsp.manager import CRASH_BACKOFF_SECONDS, LSPService
 from agent.lsp.servers import SERVERS, ServerDef, SpawnSpec
+from tests.agent.lsp.test_service import check_edit
 
 MOCK_SERVER = str(Path(__file__).parent / "_mock_lsp_server.py")
 
@@ -50,8 +51,11 @@ def repo(monkeypatch, tmp_path):
 
 
 def _service(**kw) -> LSPService:
+    # "auto": no command probe before the spawn, so ``spawns`` counts process starts; "ty" off: .py files route to
+    # the mock "pyright" on a box that has ty installed too.
     kw.setdefault("idle_timeout", 0)  # no background reaper: tests drive _reap_idle_once themselves
-    return LSPService(enabled=True, wait_mode="document", wait_timeout=3.0, install_strategy="manual", **kw)
+    return LSPService(enabled=True, wait_mode="document", wait_timeout=3.0, install_strategy="auto",
+                      disabled_servers=["ty"], **kw)
 
 
 def _wait_until(predicate, timeout: float = 10.0) -> bool:
@@ -93,14 +97,14 @@ def test_crashed_server_is_not_respawned_until_its_backoff_passes(repo, caplog):
     svc = _service(crash_backoff_seconds=(1.0, 2.0))
     try:
         with caplog.at_level(logging.INFO, logger="hermes.lint.lsp"):
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 1
             _abort_server(svc)
 
             # The next edits inside the backoff spawn nothing.
-            assert not svc.enabled_for(repo.file)
-            svc.snapshot_baseline(repo.file)
-            assert svc.get_diagnostics_sync(repo.file) == []
+            assert not svc.resolve_server(repo.file).runnable
+            check_edit(svc, repo.file)
+            assert check_edit(svc, repo.file) is None
             assert len(repo.spawns) == 1
             assert ("pyright", str(repo.path)) in svc.get_status()["broken"]
             lines = _crash_lines(caplog, expect=1)
@@ -108,13 +112,13 @@ def test_crashed_server_is_not_respawned_until_its_backoff_passes(repo, caplog):
             assert "signal 6" in lines[0] and "crash 1 in a row" in lines[0] and "respawn in 1s" in lines[0]
 
             # After the backoff the pair gets a fresh server.
-            assert _wait_until(lambda: svc.enabled_for(repo.file), timeout=5.0)
-            svc.snapshot_baseline(repo.file)
+            assert _wait_until(lambda: svc.resolve_server(repo.file).runnable, timeout=5.0)
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 2
 
             # A second crash in a row waits the next, longer step.
             _abort_server(svc)
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 2
             lines = _crash_lines(caplog, expect=2)
             assert len(lines) == 2 and "crash 2 in a row" in lines[1] and "respawn in 2s" in lines[1]
@@ -127,15 +131,15 @@ def test_reaper_logs_and_backs_off_a_crash_with_no_edit_in_between(repo, caplog)
     svc = _service(crash_backoff_seconds=(60.0,))
     try:
         with caplog.at_level(logging.INFO, logger="hermes.lint.lsp"):
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             _abort_server(svc)
             svc._loop.run(svc._reap_idle_once(), timeout=5.0)  # last use is recent: not idle, but dead
 
             assert svc.get_status()["clients"] == []
             assert not any("reaped" in r.getMessage() for r in caplog.records)
             assert len(_crash_lines(caplog, expect=1)) == 1
-            assert not svc.enabled_for(repo.file)
-            svc.snapshot_baseline(repo.file)
+            assert not svc.resolve_server(repo.file).runnable
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 1
             assert len(_crash_lines(caplog, expect=1)) == 1
     finally:
@@ -146,22 +150,22 @@ def test_healthy_idle_reap_resets_the_crash_count(repo, caplog):
     svc = _service(crash_backoff_seconds=(0.2, 60.0))
     try:
         with caplog.at_level(logging.INFO, logger="hermes.lint.lsp"):
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             _abort_server(svc)
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 1
-            assert _wait_until(lambda: svc.enabled_for(repo.file), timeout=5.0)
-            svc.snapshot_baseline(repo.file)
+            assert _wait_until(lambda: svc.resolve_server(repo.file).runnable, timeout=5.0)
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 2
 
             svc._idle_timeout = -1.0  # every client is idle now
             svc._loop.run(svc._reap_idle_once(), timeout=5.0)
             assert svc.get_status()["clients"] == []
 
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 3
             _abort_server(svc)
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             lines = _crash_lines(caplog, expect=2)
             assert len(lines) == 2 and "crash 1 in a row" in lines[1], lines
     finally:
@@ -172,10 +176,10 @@ def test_server_stopped_by_the_service_is_not_a_crash(repo, caplog):
     svc = _service(crash_backoff_seconds=(60.0,))
     try:
         with caplog.at_level(logging.INFO, logger="hermes.lint.lsp"):
-            svc.snapshot_baseline(repo.file)
+            check_edit(svc, repo.file)
             assert svc.release_workspace(str(repo.path)) == 1
-            assert svc.enabled_for(repo.file)
-            svc.snapshot_baseline(repo.file)
+            assert svc.resolve_server(repo.file).runnable
+            check_edit(svc, repo.file)
             assert len(repo.spawns) == 2
             assert _crash_lines(caplog, expect=0) == []
     finally:

@@ -30,7 +30,7 @@ REAL = f'{{approved_ref: "{APPROVED}"}}'
 def _process(monkeypatch, *, knows: bool) -> None:
     """A fresh process: Viewer/Team memo empty; ``knows``: the credential is registered in it."""
     monkeypatch.setattr(lt, "_MEMO", {})
-    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    monkeypatch.setattr("agent.redact_vault_values._CREDENTIAL_REDACTION_VALUES", {})
     if knows:
         redact.register_credential_redaction_value("mcp:demo.token", KNOWN)
     assert (redact.redact_for_egress(f"x {KNOWN} y") != f"x {KNOWN} y") is knows

@@ -5,6 +5,9 @@ import pytest
 
 import hermes_undo
 from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture()
@@ -22,6 +25,11 @@ def _make_session(db, sid="s1"):
     return sid
 
 
+def _redo_count(tmp_path, sid):
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        return raw_holder(store)._read_one("SELECT redo_count FROM sessions WHERE id = ?", (sid,))[0]
+
+
 def _active_ids(db, sid):
     return [m["id"] for m in db.get_messages(sid)]
 
@@ -34,7 +42,7 @@ def _seed_three_half_turns(db, sid):
     return u1, a1, u2, a2
 
 
-def test_undo_redo_transition_table_identity_and_redo_count(db):
+def test_undo_redo_transition_table_identity_and_redo_count(db, tmp_path):
     sid = _make_session(db)
     ids = _seed_three_half_turns(db, sid)
     before = _active_ids(db, sid)
@@ -57,7 +65,7 @@ def test_undo_redo_transition_table_identity_and_redo_count(db):
     assert _active_ids(db, sid) == before
     assert state.undo_stack == []
     assert [op.rewound_ids for op in state.redo_stack] == [[ids[-1]]]
-    assert db.get_session(sid)["redo_count"] == 1
+    assert _redo_count(tmp_path, sid) == 1
 
 
 def test_stacked_ops_have_disjoint_ids_and_redo_lifo_pop_order(db):
@@ -81,22 +89,22 @@ def test_stacked_ops_have_disjoint_ids_and_redo_lifo_pop_order(db):
     assert [op.rewound_ids for op in state.undo_stack] == [[ids[3]]]
 
 
-def test_redo_m_non_positive_and_empty_stack_do_not_bump(db):
+def test_redo_m_non_positive_and_empty_stack_do_not_bump(db, tmp_path):
     sid = _make_session(db)
     db.append_message(sid, "user", "u")
 
     assert hermes_undo.redo(sid, 0)["message"] == "nothing to redo"
     assert hermes_undo.redo(sid, -1)["message"] == "nothing to redo"
-    assert db.get_session(sid)["redo_count"] is None
+    assert _redo_count(tmp_path, sid) is None
 
     assert hermes_undo.redo(sid, 10)["message"] == "nothing to redo"
-    assert db.get_session(sid)["redo_count"] is None
+    assert _redo_count(tmp_path, sid) is None
 
     hermes_undo.undo(sid, 1)
     hermes_undo.clear_state(sid)
     cold = hermes_undo.redo(sid, 1)
     assert "doesn't survive a restart" in cold["message"]
-    assert db.get_session(sid)["redo_count"] is None
+    assert _redo_count(tmp_path, sid) is None
 
 
 def test_redo_degrades_gracefully_when_no_rows_restorable(monkeypatch, db):
@@ -165,7 +173,7 @@ def test_undo_then_type_then_redo_does_not_resurrect(db):
     assert _active_ids(db, sid) == [u1, a1, u2, new]
 
 
-def test_redo_after_transcript_rewrite_does_not_raise(db):
+def test_redo_after_transcript_rewrite_does_not_raise(db, tmp_path):
     """A /compress (replace_messages) after /undo must not crash a later /redo.
 
     replace_messages hard-deletes and renumbers rows, so the in-memory
@@ -181,9 +189,10 @@ def test_redo_after_transcript_rewrite_does_not_raise(db):
 
     # Simulate /compress: replace the transcript with the active-only rows.
     active = db.get_messages(sid, include_inactive=False)
-    db.replace_messages(
-        sid, [{"role": m["role"], "content": m.get("content", "")} for m in active]
-    )
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.messages.replace_transcript(
+            sid, [NewMessage.from_live({"role": m["role"], "content": m.get("content", "")}) for m in active],
+            ReplaceMode.DESTRUCTIVE)
 
     r = hermes_undo.redo(sid, 1)
     assert r["reactivated_count"] == 0
@@ -355,7 +364,7 @@ def test_redo_fail_loud_requires_each_op_restore_all_rewound_ids(monkeypatch, db
     assert calls == [[ids[2], ids[3]]]
 
 
-def test_multi_redo_preserves_earlier_progress_when_later_op_hits_rewrite(monkeypatch, db):
+def test_multi_redo_preserves_earlier_progress_when_later_op_hits_rewrite(monkeypatch, db, tmp_path):
     """A /redo N must not throw away rows an EARLIER op already reactivated.
 
     Bug (Greptile, merged PR #49): in a multi-op /redo, the first op pops and
@@ -397,7 +406,7 @@ def test_multi_redo_preserves_earlier_progress_when_later_op_hits_rewrite(monkey
     assert len(state.redo_stack) == 1
     assert state.undo_stack == []
     # redo_count WAS bumped because real work committed (not left at None).
-    assert db.get_session(sid)["redo_count"] == 1
+    assert _redo_count(tmp_path, sid) == 1
 
 
 def test_redo_uses_public_bump_redo_count_not_private_execute_write():

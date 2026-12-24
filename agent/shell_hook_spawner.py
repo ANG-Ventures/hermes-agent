@@ -256,6 +256,7 @@ def popen(argv, stderr, env=None, cwd=None, timeout=None):
         if timeout is not None and time.monotonic() - start >= timeout:
             raise subprocess.TimeoutExpired(argv, timeout)
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env,
+                                # detached-spawn: ok — awaited; its caller kills the group at the timeout
                                 cwd=cwd, start_new_session=os.name == "posix")
     return proc
 
@@ -307,6 +308,7 @@ def _serve(sock):
         proc = None
         try:
             proc = subprocess.Popen(req["argv"], env=req["env"], cwd=req["cwd"], stdin=stdin, stdout=stdout,
+                                    # detached-spawn: ok — awaited hook server; the worker kills it over SpawnedProcess.kill, and _serve ends with its socket
                                     stderr=stderr, process_group=0)
             threading.Thread(target=_report_exit, args=(proc, status_w), daemon=True).start()
         except Exception:

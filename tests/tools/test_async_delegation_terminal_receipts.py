@@ -14,8 +14,9 @@ from typing import Any
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
+from tests._delegation_ledger import ledger_path, ledger_transaction
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +29,7 @@ def isolated(tmp_path, monkeypatch):
 
 
 def row(delegation_id):
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.row_factory = sqlite3.Row
         return dict(conn.execute(
             "SELECT * FROM async_delegations WHERE delegation_id=?", (delegation_id,)
@@ -113,7 +114,8 @@ def test_store_generated_recovery_failures(monkeypatch, case, batch):
     assert failed["completed_at"] == rec["terminal"]["completed_at"]
     if not deliverable:
         assert failed["event_json"] is None
-        assert failed["delivery_state"] == "pending"
+        # Nothing will ever be delivered: a pending row would hold one of upstream's report slots for good.
+        assert failed["delivery_state"] == "dropped"
         assert json.loads(failed["result_json"])["error"] == rec["terminal"]["error"]
     for event in canonical_events:
         claim = ad.claim_event_delivery(event, "failure-consumer")
@@ -129,7 +131,7 @@ def test_store_generated_recovery_failures(monkeypatch, case, batch):
 def test_non_deliverable_failure_preserves_receipt_and_result(monkeypatch, disposition):
     identifier, _, _ = dispatch(monkeypatch)
     original = {"summary": "previously recorded", "structured_output": [1, 2]}
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("""UPDATE async_delegations SET delivery_state=?, result_json=?,
                         delivered_at=123, delivery_attempts=4 WHERE delegation_id=?""",
                      (disposition, json.dumps(original), identifier))
@@ -150,7 +152,7 @@ def test_non_deliverable_failure_preserves_receipt_and_result(monkeypatch, dispo
 @pytest.mark.parametrize("bound", ["event", "claim"])
 def test_non_deliverable_failure_does_not_replace_bound_mirror(monkeypatch, bound):
     identifier, _, _ = dispatch(monkeypatch)
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         if bound == "event":
             conn.execute("UPDATE async_delegations SET event_json=? WHERE delegation_id=?",
                          (json.dumps({"event_id": "other-attempt"}), identifier))
@@ -206,7 +208,7 @@ from pytest import MonkeyPatch
 spec = importlib.util.spec_from_file_location("receipt_tests", Path.cwd() / "tests/tools/test_async_delegation_terminal_receipts.py")
 t = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(t)
-assert Path(t.ad.__file__).resolve() == Path.cwd() / "tools/async_delegation.py"
+assert Path(t.ad.__file__).resolve() == Path.cwd() / "agent/subagents/background.py"
 '''
     producer = bootstrap + f'''
 m = MonkeyPatch()
@@ -345,7 +347,7 @@ def test_shared_events_use_producer_scope(monkeypatch, tmp_path, disposition):
     producer = ad._registry_path().parent.parent
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "foreign"))
     legacy(identifier)
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET delivery_state=?, event_json=? WHERE delegation_id=?",
                      (disposition, json.dumps(event), identifier))
     claim = ad.claim_event_delivery(event, "consumer")
@@ -392,7 +394,7 @@ def test_optional_archive_failure_keeps_real_completion(monkeypatch, batch, extr
 def test_mixed_corruption_both_replay_rails(monkeypatch, rail, caplog):
     import asyncio
     from unittest.mock import AsyncMock
-    from tests.gateway.test_completion_delivery import AdmittingHandler, _runner
+    from tests.gateway.test_completion_delivery import AdmittingHandler, _owner_lookup, _owner_row, _runner
 
     route = "agent:main:telegram:dm:12345:678"
     good, _ = failed_mirror(monkeypatch, session_key=route)
@@ -418,7 +420,7 @@ def test_mixed_corruption_both_replay_rails(monkeypatch, rail, caplog):
     # AsyncMock is "not accepted" and the group requeues.
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"ended_at": None}))
+    runner.session_store.persistence = _owner_lookup(return_value=_owner_row())
     # merged bool/None delivery vocabulary (699b314dac): True is adapter acceptance.
     assert asyncio.run(runner._deliver_async_delegation_group(events)) is True
     adapter.handle_message.assert_awaited_once()
@@ -519,7 +521,7 @@ def failed_mirror(monkeypatch, *, batch=False, session_key="receipt-session"):
             raise sqlite3.OperationalError("injected mirror exhaustion")
         m.setattr(ad, "_persist_completion", fail)
         worker()
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET owner_pid=NULL WHERE delegation_id=?", (identifier,))
     return identifier, process_registry.completion_queue.get_nowait()
 
@@ -532,7 +534,7 @@ def test_canonical_claim_survives_owner_recovery(monkeypatch, lifecycle):
     if lifecycle == "released":
         ad.release_event_delivery(event, claim)
     elif lifecycle == "expired":
-        with ad._transaction() as conn:
+        with ledger_transaction() as conn:
             conn.execute("UPDATE async_delegations SET delivery_claimed_at=?", (time.time() - 301,))
     elif lifecycle == "accepted":
         ad.complete_event_delivery(event, claim)
@@ -560,7 +562,7 @@ def test_canonical_terminal_repairs_old_receipt_identity(monkeypatch, dispositio
     claim = ad.claim_completion_delivery(identifier, "old", event=old)
     # Claim is refused against authoritative terminal identity, even before sync.
     assert not claim
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET delivery_state=?", (disposition,))
     assert ad.recover_abandoned_delegations() == 0
     assert row(identifier)["delivery_state"] == "pending"
@@ -574,7 +576,7 @@ def test_canonical_sync_preserves_same_event_receipt(monkeypatch, disposition):
     identifier, event = failed_mirror(monkeypatch)
     claim = ad.claim_event_delivery(event, "consumer")
     assert claim
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET state='running', delivery_state=?", (disposition,))
     assert ad.restore_undelivered_completions(queue.Queue()) == 0
     assert row(identifier)["state"] == "completed"
@@ -614,7 +616,7 @@ def test_fresh_legacy_claim_winning_after_select_is_preserved(monkeypatch):
     def claim_then_die(pid):
         # Race the SQLite UPDATE directly, without waiting on the JSON lock.
         proc = subprocess.run(
-            [sys.executable, "-c", "from tools import async_delegation as ad; "
+            [sys.executable, "-c", "from agent.subagents import background as ad; "
              "assert ad._claim_completion_delivery('late-claim', 'new-consumer')"],
             cwd=Path(__file__).resolve().parents[2], env=os.environ.copy(),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
@@ -696,14 +698,14 @@ def test_restartable_completion_synchronizes_before_receipt(monkeypatch, batch, 
     assert registry_record(delegation_id)["state"] == "done"
     assert registry_record(delegation_id)["outbox"][0]["state"] == "delivered"
     assert process_registry.completion_queue.empty()
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET owner_pid=NULL")
     assert ad.restore_undelivered_completions(queue.Queue()) == 0
 
 
 def legacy(delegation_id, disposition="pending", *, pid=None):
     ad._persist_dispatch({"delegation_id": delegation_id, "dispatched_at": time.time()})
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute(
             "UPDATE async_delegations SET owner_pid=?, delivery_state=? WHERE delegation_id=?",
             (pid, disposition, delegation_id),
@@ -729,7 +731,7 @@ def test_mixed_owner_loss_preserves_receipts(monkeypatch, disposition):
 def test_owner_alive_not_recovered(monkeypatch):
     legacy("alive", pid=123)
     monkeypatch.setattr("gateway.status._pid_exists", lambda pid: True)
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET owner_started_at=NULL")
     assert ad.restore_undelivered_completions(queue.Queue()) == 0
     assert row("alive")["state"] == "running"
@@ -743,10 +745,10 @@ def test_ack_winning_after_recovery_select_is_preserved(monkeypatch):
         # Run the real claimed receipt writer in another process;
         # the reaper's Python lock cannot protect against this writer.
         completed = subprocess.run(
-            [sys.executable, "-c", "from tools import async_delegation as ad; "
+            [sys.executable, "-c", "from agent.subagents import background as ad; "
              "assert ad.complete_completion_delivery('late', 'consumer')"],
             cwd=Path(__file__).resolve().parents[2],
-            env={**os.environ, "HERMES_HOME": str(ad._db_path().parent)},
+            env={**os.environ, "HERMES_HOME": str(ledger_path().parent)},
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
         )
         assert completed.returncode == 0, completed.stderr
@@ -814,7 +816,7 @@ def test_mirror_failure_bounded_without_losing_canonical_result(monkeypatch, cap
     claim = ad.claim_event_delivery(event, "test")
     assert claim
     ad.complete_event_delivery(event, claim)
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET owner_pid=NULL")
     assert ad.restore_undelivered_completions(queue.Queue()) == 0
 
@@ -857,7 +859,7 @@ def test_explicit_finalization_home_does_not_touch_root(monkeypatch, tmp_path):
         claim = ad.claim_event_delivery(event, "test")
         assert claim
         ad.complete_event_delivery(event, claim)
-        with ad._transaction() as conn:
+        with ledger_transaction() as conn:
             conn.execute("UPDATE async_delegations SET owner_pid=NULL")
         assert ad.restore_undelivered_completions(queue.Queue()) == 0
         assert registry_record(delegation_id)["outbox"][0]["state"] == "delivered"
@@ -868,14 +870,14 @@ def test_explicit_finalization_home_does_not_touch_root(monkeypatch, tmp_path):
 
 def test_import_provenance():
     root = Path(__file__).resolve().parents[2]
-    assert Path(ad.__file__).resolve() == root / "tools" / "async_delegation.py"
+    assert Path(ad.__file__).resolve() == root / "agent" / "subagents" / "background.py"
     assert Path(ad._store.__file__).resolve() == root / "tools" / "async_delegation_store.py"
 
 
 @pytest.mark.parametrize("disposition", ["delivered", "dropped", "parked", "claimed"])
 @pytest.mark.parametrize("secondary", [False, True])
 def test_recovered_result_does_not_inherit_owner_loss_receipt(monkeypatch, tmp_path, disposition, secondary):
-    root_home = ad._db_path().parent
+    root_home = ledger_path().parent
     if secondary:
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "secondary"))
     delegation_id, _, result = dispatch(monkeypatch)
@@ -897,14 +899,14 @@ def test_recovered_result_does_not_inherit_owner_loss_receipt(monkeypatch, tmp_p
     elif disposition == "dropped":
         assert ad.drop_completion_delivery(delegation_id, old_claim)
     elif disposition == "parked":
-        with ad._transaction() as conn:
+        with ledger_transaction() as conn:
             conn.execute("UPDATE async_delegations SET delivery_state='parked'")
     workers = []
     monkeypatch.setattr(ad, "_get_executor", lambda *args: SimpleNamespace(
         submit=lambda fn: workers.append(fn)))
     monkeypatch.setattr(ad, "is_boot_id_alive", lambda boot: False)
     stats = ad.recover_async_delegations(
-        current_boot_id="200:2.0", profile_home=ad._db_path().parent,
+        current_boot_id="200:2.0", profile_home=ledger_path().parent,
         runner_factory=lambda record, note: lambda: result,
     )
     assert stats["failed_validation"] == 0
@@ -950,7 +952,7 @@ def test_acceptance_before_mirror_sync_binds_current_identity(monkeypatch, gener
             submit=lambda fn: workers.append(fn)))
         monkeypatch.setattr(ad, "is_boot_id_alive", lambda boot: False)
         stats = ad.recover_async_delegations(
-            current_boot_id="200:2.0", profile_home=ad._db_path().parent,
+            current_boot_id="200:2.0", profile_home=ledger_path().parent,
             runner_factory=lambda record, note: lambda: {"summary": "recovered"},
         )
         assert stats["failed_validation"] == 0
@@ -978,7 +980,7 @@ def test_event_replacement_invalidates_only_old_receipt(generation, disposition)
     elif disposition == "dropped":
         assert ad.drop_completion_delivery("replace", old_claim)
     elif disposition == "parked":
-        with ad._transaction() as conn:
+        with ledger_transaction() as conn:
             conn.execute("UPDATE async_delegations SET delivery_state='parked'")
     ad._persist_completion(old, {})
     assert row("replace")["delivery_state"] == (
@@ -1055,13 +1057,13 @@ def test_late_old_claim_in_other_process_cannot_accept_replacement():
     ad._persist_completion(new, {})
     completed = subprocess.run(
         [sys.executable, "-c",
-         "import json,sys; from tools import async_delegation as ad; "
+         "import json,sys; from agent.subagents import background as ad; "
          "evt=json.loads(sys.argv[1]); "
          "assert not ad.complete_completion_delivery(evt['delegation_id'],sys.argv[2]); "
          "assert ad.claim_event_delivery(evt,'late') is None",
          json.dumps(old), claim],
         cwd=Path(__file__).resolve().parents[2],
-        env={**os.environ, "HERMES_HOME": str(ad._db_path().parent)},
+        env={**os.environ, "HERMES_HOME": str(ledger_path().parent)},
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
     )
     assert completed.returncode == 0, completed.stderr
@@ -1075,7 +1077,7 @@ def test_owner_loss_replacement_invalidates_expired_legacy_claim():
              "event_id": "terminal", "attempt_generation": 0}
     claim = ad.claim_event_delivery(early, "before-mirror")
     assert claim
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET delivery_claimed_at=?", (time.time() - 301,))
     restored = queue.Queue()
     assert ad.restore_undelivered_completions(restored) == 1

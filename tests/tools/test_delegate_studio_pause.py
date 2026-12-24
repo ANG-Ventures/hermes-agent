@@ -96,7 +96,7 @@ def test_unreadable_file_starts_the_child_here(paused, pool):
 
 def test_run_single_child_keeps_the_waiting_child_alive_and_runs_it_on_the_pool(fleet_home, paused, monkeypatch):
     """The real run path: the child touches its own activity while it waits, so no stale monitor ends it."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     marker = sap.marker_path()      # fleet_home may have moved the root
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"reason": "hot", "by": "ace", "at": 0, "until": None}))

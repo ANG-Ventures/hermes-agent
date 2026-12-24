@@ -116,7 +116,7 @@ def test_stub_still_loads_by_name_and_names_its_target(local_stub):
 
 def test_skill_search_still_matches_the_stub_and_returns_its_target(local_stub):
     """"zebrafish" is only in the stub: a hit proves the stub is still indexed, and the row is its target."""
-    entries = {e["name"]: e for e in st._find_all_skills()}
+    entries = {e["name"]: e for e in st.find_all_skills()}
     assert entries["gateway-fd-leak"]["description"] == STUB_DESC
     found = json.loads(ss.skill_search("zebrafish"))
     assert [r["name"] for r in found["results"]] == ["fd-leaks"]

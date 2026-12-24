@@ -151,7 +151,8 @@ def test_queue_merge_of_user_items_marks_the_head_and_leaves_the_items():
 def test_every_persisted_user_row_spreads_the_record():
     """Both ``_run_agent`` calls in run_turn.py and the transient-failure transcript entry put
     ``inbound_record.display_metadata(...)`` into the user row's display_metadata."""
-    tree = ast.parse((REPO / "gateway" / "run_turn.py").read_text(encoding="utf-8"))
+    trees = [ast.parse((REPO / "gateway" / name).read_text(encoding="utf-8"))
+             for name in ("run_turn.py", "run_turn_persistence.py")]
 
     def spreads_record(d):
         return isinstance(d, ast.Dict) and any(
@@ -160,7 +161,7 @@ def test_every_persisted_user_row_spreads_the_record():
             for k, v in zip(d.keys, d.values))
 
     sites = []
-    for node in ast.walk(tree):
+    for node in (n for tree in trees for n in ast.walk(tree)):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_run_agent":
             meta = next((k.value for k in node.keywords if k.arg == "persist_user_display_metadata"), None)
             if meta is not None:
@@ -213,7 +214,7 @@ def _runner(tmp_path):
 async def test_inbound_voice_stt_writes_transcript_and_source_into_the_record(tmp_path):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event()
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                _stt({"success": True, "transcript": "Place it.", "provider": "parakeet"})):
         text = await runner._enrich_inbound_voice(ev, ev.source, "COMPOSED place it", ev.media_urls)
     assert "Place it." in text
@@ -227,8 +228,8 @@ async def test_inbound_voice_stt_writes_transcript_and_source_into_the_record(tm
 async def test_failed_or_empty_stt_leaves_no_transcript(tmp_path, result):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event()
-    with patch("tools.transcription_tools.transcribe_audio", _stt(result)), \
-            patch("tools.transcription_tools.transcribe_audio_local_fallback", _stt({"success": False})):
+    with patch("speech.transcription.transcriber.transcribe_audio", _stt(result)), \
+            patch("speech.transcription.transcriber.transcribe_audio_local_fallback", _stt({"success": False})):
         await runner._enrich_inbound_voice(ev, ev.source, "place it", ev.media_urls)
     assert inbound_record.display_metadata(ev)[inbound_record.KEY]["transcript"] is None
 
@@ -237,7 +238,7 @@ async def test_failed_or_empty_stt_leaves_no_transcript(tmp_path, result):
 async def test_two_clips_carry_no_transcript(tmp_path):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event(n_clips=2)
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                _stt({"success": True, "transcript": "place it", "provider": "local"})):
         await runner._enrich_inbound_voice(ev, ev.source, "", ev.media_urls)
     assert inbound_record.display_metadata(ev)[inbound_record.KEY]["transcript"] is None
@@ -248,7 +249,7 @@ async def test_pending_voice_path_also_records_the_transcript(tmp_path):
     from unittest.mock import patch
     runner, ev = _runner(tmp_path), _voice_event()
     runner._pending_event_audio_paths = lambda e: list(e.media_urls)
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                _stt({"success": True, "transcript": "Place it.", "provider": "local"})):
         await runner._transcribe_pending_audio_event_once(ev, "")
     rec = inbound_record.display_metadata(ev)[inbound_record.KEY]

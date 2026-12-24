@@ -30,6 +30,31 @@ from gateway import boot_preload, code_skew
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+# Function-scoped import targets the preload deliberately does NOT cover.
+# Adding an exclusion that some runtime code imports lazily must land here,
+# with the reason it can never be reached inside a gateway process.
+KNOWN_UNCOVERED_LAZY: dict[str, str] = {
+    "tui_gateway.server": (
+        "importing it rebinds sys.stdout and installs signal handlers, so it cannot be "
+        "preloaded into a messaging gateway; its lazy sites are dashboard/serve code and "
+        "tools.delegate_tool's steer-authority probe, which is try/except-guarded and "
+        "only meaningful inside a TUI backend that already imported it at boot"
+    ),
+    "tui_gateway.entry": (
+        "the TUI process entry point; lazily imported only by tui_gateway.session_registry's agent build, "
+        "which runs in the TUI backend that entry itself started, never in a messaging gateway"
+    ),
+    "tui_gateway.ws": (
+        "imports tui_gateway.server at module level; lazily imported only by the "
+        "dashboard/serve web server, never by gateway code"
+    ),
+    "tui_gateway.entry": (
+        "TUI process entry point (signal handlers at import); lazily imported only by "
+        "tui_gateway.session_registry inside a TUI backend that already imported it at boot"
+    ),
+}
+
+
 def _module_index() -> dict[str, Path]:
     """Every first-party module name that exists on disk -> its file."""
     index: dict[str, Path] = {}
@@ -243,7 +268,7 @@ def test_absent_optional_dependency_is_a_reasoned_skip_not_a_failure(tmp_path, m
 _SIDE_EFFECT_PROBE = r"""
 import json, os, signal, sys, threading
 sys.path.insert(0, sys.argv[1])
-import hermes_cli.main, gateway.run, run_agent  # the gateway's own boot imports
+import hermes_cli.main, hermes_cli.gateway, gateway.run, run_agent  # the gateway's own boot imports
 import tui_gateway.server  # and this one: every gateway starts the Group Chat worker (it rebinds sys.stdout)
 def snap():
     sigs = {}

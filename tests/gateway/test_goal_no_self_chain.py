@@ -36,7 +36,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     goals._DB_CACHE.clear()
     goals._get_session_db()  # warm from a sync context (see test_goal_verdict_send.py)
@@ -109,7 +109,7 @@ def _set_goal(sid, **kw):
 
 async def _turn(runner, adapter, entry, src, event):
     """One post-turn judge with verdict `continue`; returns the events it queued (and drains them)."""
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more to do", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "more to do", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="did a step", event=event)
     queued = list(adapter._pending_messages.values())
     adapter._pending_messages.clear()
@@ -193,7 +193,7 @@ async def test_check_in_budget_spent_the_goal_turn_is_still_held(hermes_home):
 
 def _fire_check_in(sid, checkin_minutes=30, max_checkins=3):
     """The idle poller's wake once the backed-off interval has passed: returns its prompt or None."""
-    from hermes_cli.goals import _CHECKIN_BACKOFF_CAP, GoalManager
+    from hermes_cli.goals.manager import _CHECKIN_BACKOFF_CAP, GoalManager
 
     mgr = GoalManager(sid)
     s = mgr.state

@@ -237,11 +237,7 @@ async def test_c3c_edit_after_go_live_before_injection_is_not_committed(rig):
 
 
 # --- case 4: WAV + MP4 ----------------------------------------------------------------------
-@pytest.mark.parametrize("mtype", [
-    MessageType.VIDEO, MessageType.AUDIO,
-    pytest.param(MessageType.VOICE, marks=pytest.mark.xfail(
-        strict=True, reason="documented (4'): a VOICE-typed event's attachments are all STT input")),
-])
+@pytest.mark.parametrize("mtype", [MessageType.VIDEO, MessageType.AUDIO, MessageType.VOICE])
 @pytest.mark.asyncio
 async def test_c4_wav_plus_mp4_keeps_video(rig, mtype):
     runner, adapter, *_ = rig

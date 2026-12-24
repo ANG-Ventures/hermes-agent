@@ -78,19 +78,11 @@ async def test_replace_waits_past_ten_seconds_before_sigkill(monkeypatch, tmp_pa
     monkeypatch.setattr(run_mod.asyncio, "sleep", _fake_sleep)
     monkeypatch.setattr(run_mod.time, "monotonic", lambda: clock["t"])
 
-    class _Runner:
-        def __init__(self, config):
-            self.config = config
-            self.should_exit_cleanly = True
-            self.exit_reason = None
-            self.exit_code = None
-            self.adapters = {}
+    class _ReplaceDone(Exception):
+        """The replace loop let the new gateway construct its runner; the boot after it is not this test."""
 
-        async def start(self):
-            return True
-
-        async def stop(self):
-            return None
+    def _runner(cls, *a, **k):
+        raise _ReplaceDone
 
     monkeypatch.setattr("gateway.status.get_running_pid", lambda: 42 if old_alive["v"] else None)
     monkeypatch.setattr("gateway.status.remove_pid_file", lambda: None)
@@ -103,7 +95,7 @@ async def test_replace_waits_past_ten_seconds_before_sigkill(monkeypatch, tmp_pa
         },
     )
     monkeypatch.setattr("gateway.status._get_process_start_time", lambda pid: 0 if pid == 42 else None)
-    monkeypatch.setattr("gateway.status.release_all_scoped_locks", lambda **kwargs: 0)
+    monkeypatch.setattr("gateway.status_scoped_locks.release_all_scoped_locks", lambda **kwargs: 0)
     monkeypatch.setattr("gateway.status._snapshot_gateway_children", lambda pid: [])
     monkeypatch.setattr("gateway.status.reap_gateway_children", lambda children, *, parent_pid, timeout=5.0: 0)
 
@@ -120,10 +112,10 @@ async def test_replace_waits_past_ten_seconds_before_sigkill(monkeypatch, tmp_pa
     monkeypatch.setattr("tools.skills_sync.sync_skills", lambda quiet=True: None)
     monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
     monkeypatch.setattr("hermes_logging._add_rotating_handler", lambda *a, **k: None)
-    monkeypatch.setattr("gateway.run.GatewayRunner.__new__", lambda cls, *a, **k: _Runner(a[0] if a else None))
+    monkeypatch.setattr("gateway.run.GatewayRunner.__new__", _runner)
 
-    ok = await run_mod.start_gateway(config=GatewayConfig(), replace=True, verbosity=None)
-    assert ok is True
+    with pytest.raises(_ReplaceDone):
+        await run_mod.start_gateway(config=GatewayConfig(), replace=True, verbosity=None)
     forced = [e for e in events if e[2] is True]
     assert not forced, f"SIGKILL fired at t={forced[0][3]}s while old gateway was still inside its 40s drain"
     assert events and events[0][:3] == ("terminate", 42, False)

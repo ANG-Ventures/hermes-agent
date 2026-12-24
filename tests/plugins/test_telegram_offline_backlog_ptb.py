@@ -156,6 +156,7 @@ async def _connect(standin: _QueueStandin, monkeypatch, *, is_reconnect: bool = 
 
 
 def _texts(events) -> List[str]:
+    """A text and the voice right after it are ONE voice turn that carries the text (telegram_text_photo_pairing)."""
     return [e.text or "" for e in events]
 
 
@@ -183,7 +184,7 @@ async def test_cold_boot_delivers_offline_text_and_voice_and_skips_stale(standin
 
     adapter, events = await _connect(standin, monkeypatch)
     try:
-        await _wait(lambda: len(events) >= 2, "offline text + voice delivered")
+        await _wait(lambda: len(events) >= 1, "offline text + voice delivered")
         await _drained(standin, 2)
         await _past_cutoff_second(adapter)
         standin.dm_at(USER, 0, "/status")  # live command after boot: runs normally
@@ -197,7 +198,7 @@ async def test_cold_boot_delivers_offline_text_and_voice_and_skips_stale(standin
         assert "offline from a stranger" not in texts
         assert "group chatter without mention" not in texts
         assert "too old to answer" not in texts
-        assert len(events) == 3, texts
+        assert len(events) == 2, texts
         assert [c.params.get("drop_pending_updates") for c in standin.calls_of("deleteWebhook")
                 ] and not any(c.params.get("drop_pending_updates") in (True, "true")
                               for c in standin.calls_of("deleteWebhook"))
@@ -301,7 +302,7 @@ async def test_native_plugin_handlers_and_strangers_see_only_live_commands(stand
 
     adapter, events = await _connect(standin, monkeypatch)
     try:
-        await _wait(lambda: len(events) >= 2, "offline text + voice")
+        await _wait(lambda: len(events) >= 1, "offline text + voice")
         assert type(adapter._app.handlers[-1][0]).__name__ == "CommandHandler"  # hoisted ahead of the core observer
         await _drained(standin, 1)
         await _past_cutoff_second(adapter)
@@ -351,7 +352,7 @@ async def test_startup_conflict_then_fresh_watcher_adapter_keeps_offline_policy(
     standin.conflicts = 0
     fresh, events = await _connect(standin, monkeypatch, is_reconnect=True)
     try:
-        await _wait(lambda: len(events) >= 2, "offline text + voice on the watcher adapter")
+        await _wait(lambda: len(events) >= 1, "offline text + voice on the watcher adapter")
         await _drained(standin, 1)
         await _past_cutoff_second(fresh)
         standin.dm_at(USER, 0, "/status")
@@ -360,6 +361,6 @@ async def test_startup_conflict_then_fresh_watcher_adapter_keeps_offline_policy(
         texts = _texts(events)
         assert "offline text" in texts and [e.message_type for e in events].count(MessageType.VOICE) == 1
         assert not any(t.startswith("/restart") or t == "restart gateway" for t in texts), texts
-        assert len(events) == 3, texts
+        assert len(events) == 2, texts
     finally:
         await fresh.disconnect()

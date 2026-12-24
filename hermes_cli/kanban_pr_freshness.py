@@ -264,6 +264,7 @@ def spawn_evaluate(repo: str, number: int, sha: str, task_id: str) -> Optional[s
         log_dir.mkdir(parents=True, exist_ok=True)
         with open(log_path, "ab") as fh:
             subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT,
+                             # detached-spawn: ok — one-shot land evaluation, must outlive the handoff command that starts it
                              stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
         _log.warning("handoff freshness: land_evaluator spawn failed: %s", exc)

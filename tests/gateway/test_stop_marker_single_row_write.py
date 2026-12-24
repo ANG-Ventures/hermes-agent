@@ -23,8 +23,7 @@ def _full_rewrites(store, calls):
 
 
 def _durable_entry(store, key):
-    loader = store._routing_db_method("load_gateway_routing_entries")
-    rows = loader(scope=store._routing_scope())
+    rows = store._routing_persistence.routing.load_routing_entries(routing_scope=store._routing_scope())
     raw = rows[key]
     return json.loads(raw) if isinstance(raw, str) else raw
 

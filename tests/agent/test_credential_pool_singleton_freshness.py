@@ -386,7 +386,7 @@ def test_nous_forced_refresh_does_not_spend_stale_refresh_token(
 
         shared = dict(json.loads(path.read_text())["providers"]["nous"])
         shared["obtained_at"] = shared_time
-        _write_shared_nous_state(shared)
+        _write_shared_nous_state(shared, renewal=True)
         persisted_shared = _read_shared_nous_state()
         assert persisted_shared is not None
         assert persisted_shared["obtained_at"] == shared_time

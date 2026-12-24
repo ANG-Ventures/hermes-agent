@@ -1,0 +1,28 @@
+{
+  "description": "Navigate to a URL in the browser. Initializes the session and loads the page. Must be called before other browser tools. For simple information retrieval, prefer a lightweight retrieval tool when one is available (faster, cheaper). For plain-text endpoints — URLs ending in .md, .txt, .json, .yaml, .yml, .csv, .xml, raw.githubusercontent.com, or any documented API endpoint — prefer an available text-extraction or terminal-fetch tool; the browser stack is overkill and much slower for these. Use browser tools when you need to interact with a page (click, fill forms, dynamic content). Returns a compact page snapshot with interactive elements and ref IDs — no need to call browser_snapshot separately after navigating. Available lightweight retrieval tools: web_search and web_extract.",
+  "name": "browser_navigate",
+  "parameters": {
+    "properties": {
+      "lease_class": {
+        "description": "Lease class for lease_identity: 'read' (default) or 'act'.",
+        "enum": [
+          "read",
+          "act"
+        ],
+        "type": "string"
+      },
+      "lease_identity": {
+        "description": "Kanban workers only: a Studio browser identity to lease (e.g. 'id-github-kyzcreig'). The tool acquires the lease itself and points every browser_* tool at that signed-in browser until the run ends or another identity is leased.",
+        "type": "string"
+      },
+      "url": {
+        "description": "The URL to navigate to (e.g., 'https://example.com')",
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "type": "object"
+  }
+}

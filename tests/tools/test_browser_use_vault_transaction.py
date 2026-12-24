@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from tests.tools._browser_use_daemon_fake import FakeDaemon, install
-from tools import browser_supervisor as s, browser_use_cli as cli
+from browser import supervisor as s
+from tools import browser_use_cli as cli
 from tools import browser_use_target as t, browser_vault_tool as v
 
 
@@ -42,7 +43,7 @@ def test_daemon_selection_follows_backend_browser_across_tasks(monkeypatch, sess
     monkeypatch.setattr(cli, '_attach_vault_supervisor', lambda *a: None)
     monkeypatch.setattr('tools.browser_tool_cdp._resolve_cdp_override', lambda url: url)
     browsers, daemons = {}, {}
-    def route(env, name, task, local):
+    def route(env, name, task, local, **_routing):
         key = cli._backend_cache_key(task, name)
         env['BU_CDP_WS'] = browsers.setdefault(key, 'ws://synthetic/' + key)
         env[cli._PRIVATE_BROWSER_SENTINEL] = '1'
@@ -150,7 +151,7 @@ def test_route_replaced_in_final_probe_cannot_dispatch(monkeypatch):
 def test_supervisor_dispatch_rechecks_transaction_after_setup(monkeypatch, change):
     import time
     from dataclasses import replace
-    from tools.bot_desktop import lease
+    from bots.desktop import lease
     monkeypatch.setattr(t, '_routes', {})
     monkeypatch.setattr('tools.browser_tool_cdp._resolve_cdp_override', lambda url: url)
     epoch = [7]
@@ -166,7 +167,7 @@ def test_supervisor_dispatch_rechecks_transaction_after_setup(monkeypatch, chang
         monkeypatch.setattr(cli, '_read_browser_cfg', lambda: {})
         monkeypatch.setattr(cli, '_workspace_dir', lambda _: None)
         monkeypatch.setattr(cli, '_attach_vault_supervisor', lambda *a: None)
-        def route_backend(child_env, *args):
+        def route_backend(child_env, *args, **_routing):
             child_env['BU_CDP_WS'] = env['BU_CDP_WS']
             child_env[cli._PRIVATE_BROWSER_SENTINEL] = '1'
         monkeypatch.setattr(cli, '_route_backend', route_backend)
@@ -250,7 +251,7 @@ def test_isolated_probe_real_installed_harness_ipc(monkeypatch, tmp_path, layout
     private_runtime = tempfile.TemporaryDirectory(prefix='bu-')
     runtime = Path(private_runtime.name)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(runtime / 'bu.sock'))
+    server.bind(str(runtime / 'bu-scoped.sock'))
     server.listen()
     server.settimeout(5)
     requests = []
@@ -276,7 +277,7 @@ def test_isolated_probe_real_installed_harness_ipc(monkeypatch, tmp_path, layout
         monkeypatch.setattr('sysconfig.get_path', lambda _: str(tmp_path / 'empty-store-site'))
     else:
         monkeypatch.setattr('sysconfig.get_path', lambda _: str(site))
-    route = t.BrowserUseRoute({'BU_NAME': 'scoped', 'BH_RUNTIME_DIR': str(runtime),
+    route = t.BrowserUseRoute({'BU_NAME': 'scoped', 'BH_RUNTIME_DIR': str(runtime), 'BH_RUNTIME_DIR_SHARED': '1',
         'BH_TMP_DIR': str(runtime), 'PYTHONPATH': str(tmp_path / 'untrusted')}, 'ws://synthetic', False)
     try:
         assert t._daemon_request(route, {'meta': 'current_tab'}) == (123, {'targetId': 'login'})
@@ -402,7 +403,7 @@ def test_queued_exec_rechecks_desktop_lease_after_selection_wait(monkeypatch):
     """P1 6b3e4e4d1085: a local exec admitted by run_fenced then queued behind another exec's
     selection lock must not launch if a human took the screen while it waited."""
     import subprocess
-    from tools.bot_desktop import lease
+    from bots.desktop import lease
     monkeypatch.setattr(t, '_routes', {})
     monkeypatch.setattr('tools.browser_tool_cdp._resolve_cdp_override', lambda url: url)
     monkeypatch.setattr(cli, '_find_cli', lambda: ['synthetic-cli'])
@@ -410,7 +411,7 @@ def test_queued_exec_rechecks_desktop_lease_after_selection_wait(monkeypatch):
     monkeypatch.setattr(cli, '_read_browser_cfg', lambda: {})
     monkeypatch.setattr(cli, '_workspace_dir', lambda _: None)
     monkeypatch.setattr(cli, '_attach_vault_supervisor', lambda *a: None)
-    def route_backend(env, *args):
+    def route_backend(env, *args, **_routing):
         env['BU_CDP_WS'] = 'ws://bot-desktop'
         env[cli._BOT_DESKTOP_BROWSER_SENTINEL] = '1'
         env[cli._PRIVATE_BROWSER_SENTINEL] = '1'
@@ -421,8 +422,9 @@ def test_queued_exec_rechecks_desktop_lease_after_selection_wait(monkeypatch):
             raise lease.HumanHasControl('human has control')
         return SimpleNamespace(epoch=state['epoch'])
     monkeypatch.setattr(lease, 'assert_agent_may_act', may_act)
-    monkeypatch.setattr(lease, 'get', lambda profile=None: SimpleNamespace(epoch=state['epoch']))
-    monkeypatch.setattr('tools.browser_tool_session._shares_bot_desktop_browser', lambda info: True)
+    monkeypatch.setattr(lease, 'get', lambda profile=None: SimpleNamespace(
+        epoch=state['epoch'], holder=lease.HUMAN if state['human'] else lease.AGENT))
+    monkeypatch.setattr('browser.session.shares_bot_desktop_browser', lambda info: True)
     real_lock = t._lock
     class TakeoverWhileQueued:
         # Execution A held the selection lock; the human took over before B acquired it.

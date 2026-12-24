@@ -245,7 +245,7 @@ def test_c_cron_job_is_stored_as_the_slot_and_fires_as_the_id(aliased, monkeypat
 # ── (d) delegate_task(model='sol') ─────────────────────────────────────────────
 
 def test_d_delegate_runs_the_id_on_the_alias_lane(aliased, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     from hermes_cli import model_registry
 
     seen = []
@@ -448,8 +448,8 @@ def _real_agent(model, provider, base_url):
     with (
         patch("hermes_cli.config.load_config", return_value=cfg),
         patch("hermes_cli.config.load_config_readonly", return_value=cfg),
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         return AIAgent(model=model, provider=provider, api_key="fake-test-token", base_url=base_url,
@@ -542,9 +542,10 @@ def test_gateway_does_not_evict_an_aggregator_slot_default_every_turn(vhome):
     _write_view(vhome, {"kimi": "kimi-k3.1-pro"})
     evicted = []
     gw = SimpleNamespace(_is_intentional_model_switch=lambda *a: False,
+                         _fallback_baseline_model=lambda *a, **k: "kimi",
                          _evict_cached_agent=evicted.append)
     agent = SimpleNamespace(model="moonshotai/kimi-k3.1-pro", provider="openrouter")
-    ctx = SimpleNamespace(session_key="s1", agent_holder=[agent], result_holder=[{}])
+    ctx = SimpleNamespace(session_key="s1", source=None, agent_holder=[agent], result_holder=[{}])
     with patch("gateway.run._resolve_gateway_model", return_value="kimi"):
         GatewayTurnMixin._run_agent_evict_on_fallback(gw, ctx)
     assert evicted == []

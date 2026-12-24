@@ -2,7 +2,7 @@
 """skill_search: local BM25 full-text search over the skills this session can already load.
 
 Additive to ``skills_list`` / ``skill_view`` (both unchanged). The corpus is exactly the
-``skills_list`` visible set (``_find_all_skills``: disabled, platform/environment/app gates and
+``skills_list`` visible set (``find_all_skills``: disabled, platform/environment/app gates and
 project quarantine already applied) over the same authorized roots ``skill_view`` searches. Each
 skill contributes its name, description, SKILL.md body and ``references/*.md``; bodies are read
 only when the resolved file lies inside an authorized root (symlinks that escape are indexed by
@@ -383,7 +383,7 @@ def _scope_key(all_dirs: List[Path]) -> tuple:
 
 def _build_index(scope: tuple, validity: tuple, all_dirs: List[Path]) -> "_Index":
     from tools import skills_tool as st
-    entries = [e for e in st._find_all_skills(with_paths=True)
+    entries = [e for e in st.find_all_skills(with_paths=True)
                if _SAFE_NAME_RE.match(str(e.get("name") or "")) and isinstance(e.get("_skill_md"), Path)]
     roots = []
     for d in all_dirs:
@@ -475,7 +475,8 @@ def _current_scope() -> Tuple[tuple, tuple, List[Path]]:
     """``(scope, validity, all_dirs)`` for the active profile. O(#dirs + #categories) stats and
     one config read; never walks the corpus."""
     from tools import skills_tool as st
-    _project_dirs, all_dirs, _active = st._skill_search_dirs()
+    roots, _active = st.skill_search_dirs()
+    all_dirs = [d for _tier, d in roots]
     disabled = st._get_disabled_skill_names()
     return (_scope_key(all_dirs),
             (st._skills_scan_signature(all_dirs, disabled), frozenset(disabled)), all_dirs)
@@ -720,8 +721,8 @@ def check_skill_search_requirements() -> bool:
 SKILL_SEARCH_SCHEMA = {
     "name": "skill_search",
     "description": (
-        "Search the skills you can load by keywords (local full-text search over names, "
-        "descriptions and skill content). Returns skill names with a short description; "
+        "Search the skills you can load by keywords. Local full-text search over names, "
+        "descriptions and skill content. Returns skill names with a short description; "
         "load one with skill_view(name)."),
     "parameters": {
         "type": "object",

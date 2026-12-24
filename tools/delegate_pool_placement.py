@@ -108,8 +108,8 @@ def bound_env_key() -> Optional[str]:
 def mode() -> str:
     """``delegation.pool_placement``; anything but ``opt_in`` or ``default`` is ``off``."""
     try:
-        from tools.delegate_tool_config import _cfg
-        value = str((_cfg() or {}).get("pool_placement") or MODE_OFF).strip().lower()
+        from agent.subagents.config import _load_config
+        value = str((_load_config() or {}).get("pool_placement") or MODE_OFF).strip().lower()
     except Exception:
         return MODE_OFF
     return value if value in (MODE_OPT_IN, MODE_DEFAULT) else MODE_OFF
@@ -117,8 +117,8 @@ def mode() -> str:
 
 def _pool_wait_s() -> float:
     """``delegation.pool_wait_seconds``: how long a ``default`` mode child waits for a lease before it fails."""
-    from tools.delegate_tool_config import _knob
-    return _knob("pool_wait_seconds", None, lambda v: max(1.0, float(v)), 600.0,
+    from agent.subagents.config import _knob
+    return _knob("pool_wait_seconds", lambda v: max(1.0, float(v)), 600.0,
                  "delegation.pool_wait_seconds=%r is not a valid number; using default 600")
 
 
@@ -237,7 +237,7 @@ def _shown(host: str) -> str:
 
 def _unplaced_host() -> str:
     """The host an unplaced child's commands run on: the active ssh terminal target, else this machine."""
-    from tools.terminal_scope import terminal_env
+    from terminal_backends.terminal_scope import terminal_env
     try:
         if terminal_env("TERMINAL_ENV") == "ssh":
             target = str(terminal_env("TERMINAL_SSH_HOST") or "")
@@ -488,9 +488,10 @@ def _pager(verb: str, *args: str) -> None:
 
 def _run_pager(argv: List[str]) -> None:
     try:
-        # Its own session: a unit that exits right after its children still gets its page out.
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=_PAGER_TIMEOUT_S, start_new_session=True)
+                           errors="replace", timeout=_PAGER_TIMEOUT_S,
+                           # detached-spawn: ok — a unit that exits right after its children still gets its page out
+                           start_new_session=True)
         logger.log(logging.WARNING if r.returncode else logging.INFO, "delegate pool placement: pager %s rc=%s %s",
                    argv[2], r.returncode, (r.stderr if r.returncode else r.stdout).strip()[:300])
     except Exception as exc:
@@ -705,7 +706,7 @@ def _renew_loop(lease: PoolLease) -> None:
 
 def _scope_with(values: Dict[str, str]) -> Optional[Dict[str, str]]:
     """The active terminal policy overlaid with ``values``; None under a refusal scope (it stays refused)."""
-    from tools.terminal_scope import TerminalPolicyRefusal, get_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal, get_terminal_scope
     current = get_terminal_scope()
     if isinstance(current, TerminalPolicyRefusal):
         return None
@@ -723,7 +724,7 @@ def bound(lease: Optional[PoolLease]) -> Iterator[None]:
     if not isinstance(lease, PoolLease) or lease._released:
         yield
         return
-    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+    from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
     scope = _scope_with(lease.values)
     if scope is None:
         yield
@@ -745,7 +746,7 @@ def release(lease: Optional[PoolLease]) -> None:
     lease._released = True
     lease._stop.set()
     try:
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         cleanup_vm(lease.env_key)
     except Exception as exc:
         logger.debug("delegate pool placement: env cleanup of %s failed: %s", lease.env_key, exc)
@@ -780,7 +781,7 @@ def _remove_workspace(lease: PoolLease) -> None:
     import shlex
     try:
         from hermes_cli.kanban_worker_pool import _ssh_argv
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
         env["ALLOC_RESERVATION"] = lease.reservation_id
         subprocess.run(_ssh_argv(lease.pool_host, f"rm -rf -- {shlex.quote(lease.workspace)}"),

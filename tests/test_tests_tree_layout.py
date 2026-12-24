@@ -28,12 +28,17 @@ TESTS_ROOT = REPO_ROOT / "tests"
 # "installation": python driver for the tests/install shell e2e assets.
 # "_fixtures": topic modules tests/conftest.py is split into — suite-wide
 # plumbing (env filtering, live-system guard, platform gating), not tests.
+# "contracts": the storage contract suites, run against every backend of the
+# contracts in persistence/ through one fixture registry.
+# "neutral": the backend-neutral helper modules (session_rules and the modules
+# beside it that import no application package).
+# "persistence_sqlite": the SQLite backend, persistence/sqlite/.
 _NON_MIRROR_DIRS = {
-    "compat", "installation", "_fixtures",
+    "compat", "installation", "_fixtures", "contracts", "neutral", "persistence_sqlite",
     "ci", "conformance", "dashboard", "desktop", "docker", "e2e", "evals",
-    "fakes", "fixtures", "honcho_plugin", "install", "integration", "manual",
-    "monitoring", "openviking_plugin", "perf_guards", "scripts", "secret_sources",
-    "security", "skills", "verify", "website", "computer_use", "hermes_state",
+    "fakes", "fixtures", "install", "integration", "manual",
+    "monitoring", "perf_guards", "scripts", "secret_sources",
+    "security", "skills", "verify", "docs_site", "computer_use",
     # Fork-only homes (ANG-Ventures/hermes-agent). The fork keeps these as
     # cross-cutting suites rather than mirrors of one package:
     # "blackbox"/"context_engine"/"kanban": plugin-family suites for
@@ -47,10 +52,11 @@ _NON_MIRROR_DIRS = {
     #   extracted fork modules; data-driven, no single source mirror.
     # "run_agent": the run_agent.py root-module suite (sibling helpers +
     #   conftest; too large to live loose at tests/ root).
-    # "state": SessionDB cross-thread / archive-compaction invariants that sit
-    #   beside tests/hermes_state (also declared above) by fork convention.
+    # "hermes_state", "state": fork-only SessionDB suites (isolation guard, rewind surfaces,
+    #   cross-thread / archive-compaction invariants). Upstream moved its own
+    #   hermes_state tests to tests/persistence_sqlite/.
     "blackbox", "cli", "context_engine", "discord", "fork_canaries", "golden",
-    "kanban", "run_agent", "state",
+    "hermes_state", "kanban", "run_agent", "state",
     # "live": operator-run provider-contract harnesses (tests/live/linear_contract.py)
     #   with their loopback fakes; they probe an external API, not a source package.
     "live",

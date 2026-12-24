@@ -180,6 +180,7 @@ async def test_new_polling_generation_resets_the_sentinel(caplog):
     adapter._polling_progress_event = asyncio.Event()
     adapter._polling_progress_accepting = False
     adapter._send_path_degraded = False
+    adapter._polling_conflict_quiet_since, adapter._polling_conflict_quiet_banked = None, 0.0
 
     await adapter._observe_intake_update(_FakeUpdate(9000))
     assert adapter._intake_last_update_id == 9000

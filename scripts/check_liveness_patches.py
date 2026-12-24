@@ -399,8 +399,12 @@ def check_source(src: str, filename: str = "<src>") -> list[str]:
 # forward ``sig == 0`` to the real primitive (``_recording_kill`` in test_kanban_pr_owner.py
 # is the shape) and drop the entry.
 _BASELINE: dict[str, int] = {
+    # Upstream tests that arrived with parity slice 3 (single-shot kill assertions, same class).
+    "tests/hermes_cli/gateway_migrate_backends_apply/test_idle_gateway.py": 1,
+    "tests/hermes_cli/test_update_checkout_scope.py": 1,
+    "tests/terminal_backends/test_file_sync_sigint.py": 1,
     "tests/gateway/test_runner_startup_failures.py": 1,
-    "tests/gateway/test_whatsapp_connect.py": 2,
+    "tests/gateway/test_whatsapp_connect.py": 1,
     "tests/hermes_cli/test_gateway.py": 8,
     "tests/hermes_cli/test_local_runtime_legacy_state.py": 1,
     "tests/hermes_cli/test_local_runtime_recovery.py": 1,
@@ -410,10 +414,6 @@ _BASELINE: dict[str, int] = {
     "tests/hermes_cli/test_update_serve_generation_recovery.py": 1,
     "tests/hermes_cli/test_update_stale_dashboard.py": 2,
     "tests/plugins/platforms/photon/test_sidecar_lifecycle.py": 1,
-    "tests/plugins/test_google_meet_plugin.py": 1,
-    "tests/tools/test_file_sync_sigint.py": 1,
-    "tests/tools/test_mcp_stability.py": 4,
-    "tests/tools/test_mcp_stdio_children_dead.py": 2,
     "tests/tools/test_process_registry.py": 1,
     "tests/tools/test_windows_native_support.py": 2,
 }

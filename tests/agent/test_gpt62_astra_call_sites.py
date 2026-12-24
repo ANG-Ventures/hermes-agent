@@ -53,7 +53,8 @@ def test_native_compaction_on_official_codex_oauth(model):
 @pytest.mark.parametrize("model,provider,base_url", [
     ("gpt-6.2-astra", "cpa", "http://127.0.0.1:18812/v1"),
     ("gpt-6.2-astra", "openai", OPENAI_URL),  # Astra compaction is Codex-OAuth only, same as gpt-6-astra
-    (SOL_62, "openai-codex", CODEX_URL),
+    (SOL_62, "openai", OPENAI_URL),
+    (SOL_62, "openai-codex", "https://relay.example/v1"),
 ])
 def test_native_compaction_negatives(model, provider, base_url):
     from agent.native_compaction import is_native_compaction_model
@@ -85,10 +86,13 @@ def test_official_api_sanitizer_applies(model):
 def test_official_api_sanitizer_negatives():
     from agent.transports.codex import _is_official_openai_responses_route, _sanitize_astra_request_kwargs
 
-    assert not _is_official_openai_responses_route(SOL_62, OPENAI_URL)
-    assert not _is_official_openai_responses_route("gpt-6.2-astra", CODEX_URL)
+    # Upstream's GPT-6.2 contract covers Sol and the official Codex host too; a relay or an older id is left alone.
+    assert _is_official_openai_responses_route(SOL_62, OPENAI_URL)
+    assert _is_official_openai_responses_route("gpt-6.2-astra", CODEX_URL)
+    assert not _is_official_openai_responses_route(SOL_62, "https://relay.example/v1")
+    assert not _is_official_openai_responses_route("gpt-6.1-sol", OPENAI_URL)
     kwargs = {"reasoning": {"effort": "high"}, "temperature": 0.5}
-    _sanitize_astra_request_kwargs(kwargs, SOL_62, OPENAI_URL)
+    _sanitize_astra_request_kwargs(kwargs, "gpt-6.1-sol", OPENAI_URL)
     assert kwargs == {"reasoning": {"effort": "high"}, "temperature": 0.5}
 
 
@@ -205,20 +209,5 @@ def test_requires_account_discovery(provider, model):
 def test_requires_account_discovery_negatives():
     from hermes_cli.models import _model_requires_account_discovery
 
-    assert not _model_requires_account_discovery("openai-codex", SOL_62)
+    assert not _model_requires_account_discovery("openai-codex", "gpt-6.1-sol")
     assert not _model_requires_account_discovery("cpa", "gpt-6.2-astra")
-
-
-# hermes_cli/models.py:2931
-@pytest.mark.parametrize("model", ("gpt-6.2-astra", "openai/gpt-6.2-astra", "gpt-6.2-astra-900k"))
-def test_copilot_effort_ladder(model):
-    from agent.reasoning_effort import CODEX_ASTRA_EFFORTS
-    from hermes_cli.models import _github_reasoning_efforts_for_model_id
-
-    assert _github_reasoning_efforts_for_model_id(model) == list(CODEX_ASTRA_EFFORTS)
-
-
-def test_copilot_effort_ladder_negative_sol():
-    from hermes_cli.models import _github_reasoning_efforts_for_model_id
-
-    assert _github_reasoning_efforts_for_model_id(SOL_62) == []

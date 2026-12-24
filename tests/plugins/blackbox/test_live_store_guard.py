@@ -9,7 +9,7 @@ reusing the state.db / kanban.db production-root list and test-context
 predicate.
 
 The "live" root is always a FAKE root injected into
-``hermes_state._STATE_DB_GUARD_EXTRA_DENY_ROOTS``; nothing here touches the
+``state_holder._STATE_DB_GUARD_EXTRA_DENY_ROOTS``; nothing here touches the
 machine's real ``~/.hermes``.
 """
 
@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state
+from persistence.sqlite import _holder as state_holder
 import hermes_test_context
 from agent.usage_pricing import CanonicalUsage
 from plugins.blackbox import store
@@ -29,9 +29,9 @@ from plugins.blackbox import store
 def live_root(tmp_path, monkeypatch):
     root = (tmp_path / "prodhome" / ".hermes").resolve()
     root.mkdir(parents=True)
-    monkeypatch.setattr(hermes_state, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (root,))
-    monkeypatch.setattr(hermes_state, "_STATE_DB_GUARD_BYPASS", False)
-    monkeypatch.delenv(hermes_state._STATE_DB_GUARD_BYPASS_ENV, raising=False)
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (root,))
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_BYPASS", False)
+    monkeypatch.delenv(state_holder._STATE_DB_GUARD_BYPASS_ENV, raising=False)
     return root
 
 
@@ -76,7 +76,7 @@ def test_scratch_dirs_under_live_root_are_not_live(live_root, monkeypatch):
 
 def test_bypass_knobs_are_honoured(live_root, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(live_root))
-    monkeypatch.setattr(hermes_state, "_STATE_DB_GUARD_BYPASS", True)
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_BYPASS", True)
     _write_mock_call()
     assert (live_root / "blackbox" / "turns.db").exists()
 

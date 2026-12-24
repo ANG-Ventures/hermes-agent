@@ -78,7 +78,7 @@ def test_predicate_delegates_and_is_not_a_second_private_copy(monkeypatch):
     the single definition and observing managed_scope's answer change proves the delegation
     is live — a private copy would be unaffected by the patch.
     """
-    import hermes_state
+    from persistence.sqlite._state import guard
     import hermes_test_context
 
     monkeypatch.setattr(managed_scope, "_in_test_context", lambda: False)
@@ -86,11 +86,11 @@ def test_predicate_delegates_and_is_not_a_second_private_copy(monkeypatch):
     monkeypatch.setattr(managed_scope, "_in_test_context", lambda: True)
     assert managed_scope._under_pytest() is True
 
-    # ...and it binds the leaf module's definition, which hermes_state re-exports —
+    # ...and it binds the leaf module's definition, which the state.db guard re-exports —
     # one definition reached by two names, not two implementations.
     monkeypatch.undo()
     assert managed_scope._in_test_context is hermes_test_context._in_test_context
-    assert hermes_state._in_test_context is hermes_test_context._in_test_context
+    assert guard._in_test_context is hermes_test_context._in_test_context
 
 
 def test_test_context_module_is_a_leaf(tmp_path):

@@ -11,22 +11,34 @@
 // command and every project it references is listed with -p and the counts are
 // summed.
 //
+// Most scripts go through scripts/build/run-tsrs.mjs, which takes tsc's flags;
+// its commands are listed with tsc too.
+//
 // Runs on a laptop too: `node .github/scripts/check-typecheck-files.mjs`.
 // `--table` prints a markdown table of workspace, command, files.
 
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 
-const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+const PNPM = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
 
 function workspaces() {
-  const raw = execFileSync(NPM, ['query', '.workspace'], {
+  const raw = execFileSync(PNPM, ['list', '--recursive', '--depth=-1', '--json'], {
     encoding: 'utf-8',
     shell: process.platform === 'win32'
   })
-  return JSON.parse(raw)
+  return JSON.parse(raw).map(({ path }) => ({
+    location: relative(process.cwd(), path) || '.',
+    scripts: JSON.parse(readFileSync(join(path, 'package.json'), 'utf-8')).scripts
+  }))
+}
+
+/** Arguments of a `tsc ...` or `node .../run-tsrs.mjs ...` command (same flags), else null. */
+function checkerArgs(argv) {
+  if (argv[0] === 'tsc') return argv.slice(1)
+  return argv[0] === 'node' && argv[1]?.endsWith('/run-tsrs.mjs') ? argv.slice(2) : null
 }
 
 function tscFor(pkgDir) {
@@ -98,9 +110,9 @@ function main() {
     if (!script) continue
     const cwd = resolve(pkg.location)
     for (const segment of script.split('&&').map(s => s.trim())) {
-      const argv = segment.split(/\s+/)
-      if (argv[0] !== 'tsc') continue
-      const files = countCommand(tscFor(cwd), cwd, argv.slice(1))
+      const args = checkerArgs(segment.split(/\s+/))
+      if (!args) continue
+      const files = countCommand(tscFor(cwd), cwd, args)
       rows.push({ pkg: pkg.location, cmd: segment, files })
       if (files === 0) failures.push(`${pkg.location}: \`${segment}\` checks 0 files`)
     }

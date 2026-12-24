@@ -1,7 +1,7 @@
 """Tests for gateway /fast support and Priority Processing routing."""
 
-import sys
 import json
+import sys
 import threading
 import types
 from itertools import product
@@ -16,6 +16,7 @@ from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformCon
 from gateway.platforms.event import MessageEvent
 from gateway.run_turn import RouteOrigin
 from gateway.session import AsyncSessionStore, SessionSource, SessionStore
+from gateway.session_state import SERVICE_TIER_UNSET
 
 
 class _CapturingAgent:
@@ -55,6 +56,12 @@ def _install_fake_agent(monkeypatch):
     monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
 
 
+def _tier_overrides(runner):
+    """Sessions holding a /fast override (an explicit None counts), keyed by session key."""
+    return {k: st.conversation.service_tier_override for k, st in runner._sessions_map().items()
+            if st.conversation.service_tier_override is not SERVICE_TIER_UNSET}
+
+
 def _make_runner():
     runner = object.__new__(gateway_run.GatewayRunner)
     runner.adapters = {}
@@ -76,7 +83,6 @@ def _make_runner():
         get_or_create_session=lambda source, **_kw: SimpleNamespace(session_id="session-1"),
         load_transcript=lambda session_id: [],
     )
-    runner._get_or_create_gateway_honcho = lambda session_key: (None, None)
     runner._enrich_message_with_vision = AsyncMock(return_value="ENRICHED")
     return runner
 
@@ -105,19 +111,6 @@ def _make_source() -> SessionSource:
         chat_id="12345",
         chat_type="dm",
         user_id="user-1",
-    )
-
-
-def _make_discord_auto_thread_source() -> SessionSource:
-    return SessionSource(
-        platform=Platform.DISCORD,
-        chat_id="999",
-        chat_type="thread",
-        user_id="user-1",
-        thread_id="999",
-        parent_chat_id="100",
-        auto_thread_created=True,
-        auto_thread_initial_name="raw user prompt",
     )
 
 
@@ -251,8 +244,11 @@ async def test_handle_fast_command_global_flag_persists_config(monkeypatch, tmp_
     runner = _make_runner()
 
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
     monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "gpt-5.4")
+    # /fast now resolves eligibility through the session runtime resolver; with
+    # no session override that path calls the real provider resolver, so stub it.
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", dict)
 
     response = await runner._handle_fast_command(_make_event("/fast fast --global"))
 
@@ -262,7 +258,7 @@ async def test_handle_fast_command_global_flag_persists_config(monkeypatch, tmp_
     saved = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
     assert saved["agent"]["service_tier"] == "fast"
     # Global write supersedes the session override.
-    assert not runner._session_service_tier_overrides
+    assert not _tier_overrides(runner)
 
 
 @pytest.mark.asyncio
@@ -277,6 +273,9 @@ async def test_session_fast_override_beats_config_default(monkeypatch, tmp_path)
         lambda: {"agent": {"service_tier": "fast"}},
     )
     monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "gpt-5.4")
+    # Eligibility routes through the session runtime resolver; stub the real
+    # provider resolution the no-override path would otherwise trigger.
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", dict)
 
     event = _make_event("/fast normal")
     session_key = runner._session_key_for_source(event.source)
@@ -285,7 +284,7 @@ async def test_session_fast_override_beats_config_default(monkeypatch, tmp_path)
 
     assert "NORMAL" in response
     # Override stores explicit None (normal) and wins over config "fast".
-    assert session_key in runner._session_service_tier_overrides
+    assert session_key in _tier_overrides(runner)
     assert runner._resolve_session_service_tier(session_key=session_key) is None
     # A different session still gets the config default.
     assert runner._resolve_session_service_tier(session_key="other-session") == "priority"
@@ -793,7 +792,7 @@ def test_pure_route_identity_matches_runtime_exhaustive_precedence_matrix(
     monkeypatch.setattr(
         gateway_run,
         "_resolve_runtime_agent_kwargs",
-        lambda: {
+        lambda _primary_model=None: {
             "provider": "openai-api",
             "api_mode": "codex_responses",
             "api_key": "global-secret",
@@ -924,7 +923,6 @@ async def test_run_agent_fails_closed_when_persisted_route_credentials_unavailab
     monkeypatch.setattr(runner, "_reresolve_model_override_credentials", resolver)
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_env_path", tmp_path / ".env")
-    monkeypatch.setattr(gateway_run, "load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
     monkeypatch.setattr(
         gateway_run, "_resolve_gateway_model", lambda config=None: "global-fallback"
@@ -1049,21 +1047,17 @@ def test_non_persistent_fixture_stores_have_no_persisted_route_authority(store):
 async def test_malformed_persisted_identity_roundtrip_fails_closed_before_enrichment(
     monkeypatch, tmp_path, malformed_identity
 ):
-    """Exercise SessionEntry.from_dict via the real sessions.json load path."""
-    import hermes_state
-
-    monkeypatch.setattr(
-        hermes_state,
-        "SessionDB",
-        MagicMock(side_effect=RuntimeError("JSON-only persistence fixture")),
-    )
+    """Exercise SessionEntry.from_dict via the real routing-index load path."""
     source = _make_source()
     sessions_dir = tmp_path / "sessions"
     seed = SessionStore(sessions_dir, GatewayConfig())
     entry = seed.get_or_create_session(source)
-    payload = json.loads((sessions_dir / "sessions.json").read_text())
-    payload[entry.session_key]["model_override_identity"] = malformed_identity
-    (sessions_dir / "sessions.json").write_text(json.dumps(payload), encoding="utf-8")
+    # The routing table is the primary copy; sessions.json is only its mirror.
+    seed.persistence.routing.upsert_routing_entry(
+        entry.session_key,
+        json.dumps({**entry.to_dict(), "model_override_identity": malformed_identity}),
+        routing_scope=seed._routing_scope(),
+    )
 
     loaded = SessionStore(sessions_dir, GatewayConfig())
     loaded._ensure_loaded()
@@ -1187,3 +1181,63 @@ async def test_fast_on_cpa_with_foreign_model_base_url_is_refused_like_the_turn(
         "hi", "sol", {"provider": "cpa", "api_mode": "chat_completions", "base_url": foreign}, service_tier=runner._service_tier,
     )
     assert "service_tier" not in route["request_overrides"]
+
+
+_ASTRA_ON_CODEX = {"model": "gpt-6-astra", "provider": "openai-codex",
+                   "base_url": "https://chatgpt.com/backend-api/codex", "api_key": "***"}
+_GPT_ON_OPENROUTER = {"model": "openai/gpt-5.4", "provider": "openrouter",
+                      "base_url": "https://openrouter.ai/api/v1", "api_key": "***"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_model, override, command, accepted", [
+    # #118761: Astra picked with session /model over a default /fast can't serve.
+    ("claude-sonnet-4-6", _ASTRA_ON_CODEX, "/fast ultrafast", True),
+    # Converse: a fast-capable default must not admit a session route whose turns never carry the tier.
+    ("claude-opus-5-5", _GPT_ON_OPENROUTER, "/fast fast", False),
+])
+async def test_fast_gate_follows_the_session_route(monkeypatch, tmp_path, default_model, override, command, accepted):
+    """Real fast-mode tables: /fast accepts exactly the tiers the session's next turn would send."""
+    runner = _make_runner()
+    event = _make_event(command)
+    session_key = runner._session_key_for_source(event.source)
+    runner._session_model_overrides[session_key] = dict(override)
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
+    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: default_model)
+
+    response = await runner._handle_fast_command(event)
+
+    tier = runner._resolve_session_service_tier(session_key=session_key)
+    model, runtime = runner._resolve_session_agent_runtime(source=event.source)
+    route = runner._resolve_turn_agent_config("hi", model, runtime, service_tier=tier)
+    if accepted:
+        assert tier == "ultrafast" and "Fast unavailable" not in response
+        assert route["request_overrides"] == {"service_tier": "ultrafast"}
+    else:
+        assert "Fast unavailable" in response
+        assert session_key not in _tier_overrides(runner)
+
+
+@pytest.mark.asyncio
+async def test_fast_override_lands_under_the_recovered_telegram_topic_key(monkeypatch, tmp_path):
+    """/fast keys its eligibility check AND its tier override by the topic-recovered source the next
+    turn uses (#30479), not the raw lobby-shaped event source."""
+    import dataclasses
+
+    runner = _make_runner()
+    source = _make_source()
+    monkeypatch.setattr(runner, "_recover_telegram_topic_thread_id", lambda src: "77")
+    raw_key = runner._session_key_for_source(source)
+    turn_key = runner._session_key_for_source(dataclasses.replace(source, thread_id="77"))
+    assert turn_key != raw_key
+    runner._session_model_overrides[turn_key] = dict(_ASTRA_ON_CODEX)
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", dict)
+    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "claude-sonnet-4-6")
+
+    response = await runner._handle_fast_command(MessageEvent(text="/fast fast", source=source, message_id="m1"))
+
+    assert "FAST" in response
+    assert runner._resolve_session_service_tier(session_key=turn_key) == "priority"
+    assert raw_key not in _tier_overrides(runner)

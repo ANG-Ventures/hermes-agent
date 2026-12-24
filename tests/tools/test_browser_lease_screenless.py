@@ -13,8 +13,8 @@ import pytest
 
 from tools import browser_lease
 from tools import browser_tool_session as bts
-from tools.bot_desktop import placement, runtime, sandbox_host
-from tools.environments import streams
+from bots.desktop import placement, runtime, sandbox_host
+from terminal_backends import streams
 
 LEASE = "http://127.0.0.1:36753"
 NO_SCREEN = "Bot Desktop needs Xvnc, xfwm4, xfce4-panel inside the terminal backend's sandbox"
@@ -52,7 +52,7 @@ def test_lease_preflight_needs_no_screen_and_the_command_uses_the_lease_cdp(monk
     assert bts._browser_command_preflight() == {"browser_cmd": "agent-browser"}
     assert placed_no_screen == []  # the screen was neither started nor required
 
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     env = SSHEnvironment.__new__(SSHEnvironment)
     env.user, env.host = "alexgierczyk", "mbp-2026"
     monkeypatch.setattr(runtime, "_sandbox_env", lambda *, create: env)
@@ -77,7 +77,8 @@ def test_lease_preflight_needs_no_screen_and_the_command_uses_the_lease_cdp(monk
     _engine, result = bts._dispatch_browser_command("t", session, "agent-browser", "open",
                                                     ["https://github.com/settings/profile"], 30, None)
     assert result == {"success": False, "error": "spawn captured"}
-    assert built["argv"][:3] == ["agent-browser", "--cdp", LEASE]
+    # v0.21.6: every CDP task also names its own daemon.
+    assert built["argv"][:5] == ["agent-browser", "--session", "cdp_t_ba46cfe3", "--cdp", LEASE]
     assert "DISPLAY" not in built["env"]  # the Studio's DISPLAY never reaches the pool host
     assert any("command -v agent-browser" in " ".join(p) for p in probes)
     assert placed_no_screen == []  # headed mode still did not bring a screen up for the lease
@@ -97,7 +98,7 @@ def test_no_lease_and_no_screen_keeps_the_refusal(monkeypatch, placed_no_screen,
 
 def test_lease_on_a_host_without_agent_browser_names_what_is_missing(monkeypatch, placed_no_screen):
     _lease(monkeypatch, LEASE)
-    from tools.environments.ssh import SSHEnvironment
+    from terminal_backends.ssh import SSHEnvironment
     env = SSHEnvironment.__new__(SSHEnvironment)
     env.user, env.host = "alexgierczyk", "mbp-2026"
     monkeypatch.setattr(runtime, "_sandbox_env", lambda *, create: env)

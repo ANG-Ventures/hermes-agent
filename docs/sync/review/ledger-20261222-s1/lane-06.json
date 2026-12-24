@@ -1,0 +1,38 @@
+{
+  "lane": "06",
+  "resolved": [
+    "plugins/platforms/photon/cli.py",
+    "gateway/display_config.py",
+    "gateway/platforms/webhook.py",
+    "tests/gateway/test_choice_picker.py",
+    "tests/gateway/test_status.py",
+    "gateway/run.py",
+    "tests/gateway/test_internal_event_pin_wiring.py",
+    "gateway/slash_commands_model.py",
+    "tests/gateway/test_fast_command.py",
+    "tests/gateway/test_compress_command.py",
+    "evals/gateway_failure_ownership/probe.py",
+    "gateway/run_adapters.py",
+    "gateway/run_voice.py",
+    "gateway/run_turn_runner.py",
+    "gateway/run_turn.py",
+    "plugins/platforms/matrix/adapter.py",
+    "tests/gateway/test_voice_command.py",
+    "gateway/run_inbound.py",
+    "plugins/platforms/discord/adapter.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "gateway/run_plugin_injection.py",
+    "plugins/platforms/discord/adapter_component_auth.py"
+  ],
+  "followups": [
+    "gateway/slash_commands.py needs the third `_route` element, `get_current_runtime({\"model\": _model_cfg})`, in its own copy of `_handle_reasoning_command`. That copy overrides the one in slash_commands_model.py, so upstream's label fix has no effect without it.",
+    "tests/gateway/test_webhook_deliver_only.py needs identity keys: use `webhook_mod._WebhookDeliveryIdentity.from_parts(None, \"r\", \"<id>\")` wherever a bare id indexes `_seen_deliveries` or `_deliver_only_in_flight`, or is passed to `_deliver_only_settle`. A test that two routes can share an id is worth adding.",
+    "tests/gateway/test_pending_steer_drain.py (new from upstream) needs the fork's queue contract in the `internal` and `queued` cases: the steer arrives as an event, and with people already queued it runs behind them. By reading, `alone`, `interrupt` and test_interrupt_then_steer_preserves_channel_inputs should hold as written.",
+    "tests/agent/test_model_slot_alias_contract.py and tests/agent/test_model_slot_resolution.py need `_fallback_baseline_model` on their runner stubs and `source=None` on the turn context stub; `_run_agent_evict_on_fallback` calls both now.",
+    "tests/gateway/test_fast_off_command_during_fallback.py needs `voice_turn=False` on the turn context fake in `_wired_turn`; the callback wiring reads it now.",
+    "tests/gateway/test_voice_mode_platform_isolation.py needs its `get_chat_info` stub and comment removed; voice input no longer calls it. Cosmetic.",
+    "docs/sync/fork-features.json needs `gateway/run_plugin_injection.py` added to the paths of row 1; the plugin wake header is produced there now."
+  ]
+}

@@ -1,0 +1,60 @@
+{
+ "lane": "13",
+ "card": "t_e194a722",
+ "branch": "parity/s3/lane-13",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+ "resolved": [
+  "agent/redact.py",
+  "tools/approval.py",
+  "tools/write_approval.py",
+  "tests/approval/test_execution_flag_detection.py",
+  "tests/tools/test_kanban_redaction.py",
+  "tools/url_safety.py",
+  "agent/secret_scope.py",
+  "tools/self_repo_guard.py",
+  "agent/command_token_source.py",
+  "approval/detection/patterns.py",
+  "tests/approval/test_approval_config_readonly.py",
+  "tests/approval/test_hardline_blocklist.py"
+ ],
+ "deleted": [
+  "tools/shell_heredoc.py",
+  "tools/threat_patterns.py"
+ ],
+ "extra_edits": [
+  "agent/persistent_reasoning.py",
+  "agent/redact_vault_values.py",
+  "approval/detection/self_repo_guard.py",
+  "approval/detection/shell_heredoc.py",
+  "approval/gate.py",
+  "approval/threat_patterns.py",
+  "approval/write_approval.py",
+  "hermes_cli/profile_env.py",
+  "tests/agent/test_credential_redaction_rotation.py",
+  "tests/agent/test_redact_json_leaf.py",
+  "tests/agent/test_redact_structured.py",
+  "tests/approval/test_heredoc_command_floors.py",
+  "tests/approval/test_heredoc_floor_union.py",
+  "tests/cron/test_lifecycle_guard_heredoc_data.py",
+  "tests/hermes_cli/test_kanban_linear_comment_attribution.py",
+  "tests/hermes_cli/test_kanban_linear_egress_process_independent.py",
+  "tests/plugins/memory/test_mem0_selfhost.py",
+  "tests/test_p2_backfill_small.py",
+  "tests/tools/test_approval_mode_off_bypass.py",
+  "tests/tools/test_browser_vault_cards.py",
+  "tests/tools/test_guard_judges_target.py",
+  "tests/tools/test_read_secrets_cat_word_boundary.py",
+  "tests/tools/test_web_extract_local_pdf.py",
+  "tools/web_pdf_local.py",
+  "utils/url_safety.py"
+ ],
+ "followups": [
+  "agent/home_deletion_guard.py line 801: the import of `strip_inert_heredoc_bodies` must come from approval.detection.shell_heredoc. DONE on lane 50's branch (f0b673ad89d); without it the import fails, because tools/shell_heredoc.py is deleted.",
+  "cron/lifecycle_guard.py (lane 19) must keep `_mask_python_data_strings` and `_writes_then_runs`; approval/detection/patterns.py imports both. Present in lane 19's wip branch (de643dcb6f0); its final branch did not exist yet.",
+  "cron/lifecycle_guard.py `contains_gateway_lifecycle_command` (lane 19) returns True for a harmless substitution nested 32 deep, and for a 40-deep one inside a quoted heredoc. Two cases of tests/approval/test_approval_detection_backtracking.py fail on it, also with lane 19's wip file in place.",
+  "plugins/memory/mem0/__init__.py line 38: `from tools.daemon_pool import DaemonThreadPoolExecutor` becomes `from agent.daemon_pool import DaemonThreadPoolExecutor`. tests/plugins/memory/test_mem0_selfhost.py cannot be collected without it.",
+  "tools/file_operations_lint_shell.py line 19: `from tools.file_operations_common import LintResult` becomes `from tools.builtin.files.models import LintResult`.",
+  "fork-only tests that no lane owns still do `from tools import process_registry`; the module is now terminal_backends.process_registry: tests/cron/test_lifecycle_guard_budget_refusal_text.py line 30, tests/cron/test_lifecycle_guard_command_position.py line 312, tests/tools/test_terminal_guard_local_script_read.py line 73, tests/tools/test_terminal_guard_spillover_json_read.py line 29."
+ ]
+}

@@ -31,9 +31,10 @@ def test_secret_in_omitted_middle_is_redacted_in_spill():
 
 def test_inline_preview_and_byte_counts_unchanged():
     inline, meta = _clean_output(_TEXT)
-    raw_inline, _ = code_execution_tool._truncate_stdout_text(_TEXT)
+    clean = code_execution_tool._sanitize_output_text(_TEXT)  # upstream redacts before the cap: counts are the clean text's
+    raw_inline, _ = code_execution_tool._truncate_stdout_text(clean)
     assert inline == raw_inline  # the secret sits in the omitted middle; head/tail are all "x"
-    total = len(_TEXT.encode("utf-8"))
+    total = len(clean.encode("utf-8"))
     assert meta["stdout_bytes_total"] == total
     assert meta["stdout_bytes_omitted"] == total - code_execution_tool.MAX_STDOUT_BYTES
     assert f"{total:,} total" in inline
@@ -106,7 +107,7 @@ def test_capped_spill_ends_at_a_full_line(monkeypatch):
 
 def test_cell_spill_ignores_a_path_that_is_not_this_cells_spill(tmp_path):
     """Prism d895d9b0ce4a: a reply naming another file must not read, rewrite or remove it."""
-    from tools.code_kernel import _redact_cell_spill
+    from tools.code_kernel import _sanitize_cell_spill
     kdir = tmp_path / "kernel"
     kdir.mkdir()
     other = tmp_path / "unrelated.bin"
@@ -116,17 +117,19 @@ def test_cell_spill_ignores_a_path_that_is_not_this_cells_spill(tmp_path):
         tmpdir = str(kdir)
         execution_count = 3
 
-    assert _redact_cell_spill(str(other), _K()) == ""
+    assert _sanitize_cell_spill(_K(), str(other)) == ""
     assert other.read_bytes() == b"\xff"
     # A symlink at the expected name is not followed, and its target is left alone.
     link = kdir / "cell_000003_stdout.txt"
     link.symlink_to(other)
-    assert _redact_cell_spill(str(link), _K()) == ""
+    assert _sanitize_cell_spill(_K(), str(link)) == ""
     assert other.read_bytes() == b"\xff"
     link.unlink()
     link.write_text("API_KEY=" + _SECRET + "\n", encoding="utf-8")
-    assert _redact_cell_spill(str(link), _K()) == str(link)
-    assert "sk-aaaa" not in link.read_text(encoding="utf-8-sig")
+    published = _sanitize_cell_spill(_K(), str(link))
+    assert published and published != str(link) and not link.exists()  # republished; the raw copy is gone
+    with open(published, encoding="utf-8-sig") as f:
+        assert "sk-aaaa" not in f.read()
 
 
 def test_capped_single_line_spill_keeps_the_capped_head(monkeypatch):
@@ -139,8 +142,8 @@ def test_capped_single_line_spill_keeps_the_capped_head(monkeypatch):
 
 def test_cell_spill_keeps_line_endings_byte_for_byte(tmp_path, monkeypatch):
     """Prism 5cec4fe075de: no newline translation at the runner-to-host boundary. The redactor sees
-    the cell's CRLF as printed (so a registered CRLF value matches) and the rewrite keeps it."""
-    from tools.code_kernel import _redact_cell_spill
+    the cell's CRLF as printed (so a registered CRLF value matches) and the published copy keeps it."""
+    from tools.code_kernel import _sanitize_cell_spill
     seen = []
     real = code_execution_tool._redact_spill_text
     monkeypatch.setattr(code_execution_tool, "_redact_spill_text", lambda t: seen.append(t) or real(t))
@@ -151,9 +154,10 @@ def test_cell_spill_keeps_line_endings_byte_for_byte(tmp_path, monkeypatch):
 
     spill = tmp_path / "cell_000001_stdout.txt"
     spill.write_bytes(b"first\r\nsecond\nthird\r\n")
-    assert _redact_cell_spill(str(spill), _K()) == str(spill)
+    published = _sanitize_cell_spill(_K(), str(spill))
     assert seen == ["first\r\nsecond\nthird\r\n"]
-    assert spill.read_bytes() == b"first\r\nsecond\nthird\r\n"
+    with open(published, "rb") as f:
+        assert f.read() == b"first\r\nsecond\nthird\r\n"
 
 
 def test_session_kernel_spill_masks_a_registered_crlf_vault_value(_local_kernel):

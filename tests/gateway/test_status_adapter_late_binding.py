@@ -26,6 +26,8 @@ import textwrap
 import types
 import weakref
 
+import pytest
+
 
 # ── 1. Behavioral: stale transport ref falls through to the live registry ──
 
@@ -93,7 +95,7 @@ def test_adapter_for_source_still_prefers_registered_transport():
 #
 # Parity 2026-10-01: upstream extracted the turn body into ``TurnRunner``
 # (gateway/run_turn_runner.py); the fork's side-channel closures became methods
-# there. ``_current_status_adapter`` is bound onto the TurnContext in
+# there. The resolver is bound onto the TurnContext (``bind_status_adapter``) in
 # ``GatewayRunner._run_agent_bind_turn_callbacks`` (gateway/run_turn.py) and
 # every send site reads it through ``TurnRunner._status_adapter_now``.
 _SIDE_CHANNEL_METHODS = {
@@ -124,25 +126,37 @@ def _attr_refs(node, attr):
 
 
 def test_turn_binding_publishes_the_late_bind_resolver():  # noqa: source-proxy structural AST census of the late-bind resolver
+    """The turn binds a resolver (upstream's ``bind_status_adapter``), so ``ctx._status_adapter`` is live."""
     import gateway.run_turn as bind_mod
+    from gateway.turn_context import TurnContext
 
-    tree = ast.parse(inspect.getsource(bind_mod))
-    defs = _find_defs(tree, {"_current_status_adapter"})
-    assert "_current_status_adapter" in defs, (
-        "_current_status_adapter (the per-send late-bind helper) is missing "
-        "from gateway/run_turn.py — the stale-adapter fix was reverted"
-    )
-    stores = [n for n in ast.walk(tree)
-              if isinstance(n, ast.Attribute) and n.attr == "_current_status_adapter"
-              and isinstance(n.ctx, ast.Store)]
-    assert stores, "turn_ctx._current_status_adapter is never bound onto the TurnContext"
+    calls = [n for n in ast.walk(ast.parse(inspect.getsource(bind_mod)))
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "bind_status_adapter"]
+    assert calls and all(isinstance(c.args[0], ast.Lambda) for c in calls), (
+        "gateway/run_turn.py no longer binds a per-send adapter resolver — the stale-adapter fix was reverted")
+
+    registry = {"live": "turn-start"}
+    ctx = object.__new__(TurnContext)
+    ctx.bind_status_adapter(lambda: registry["live"])
+    registry["live"] = "reconnected"
+    assert ctx._status_adapter == "reconnected"
+    registry["live"] = None  # the reconnect gap
+    assert ctx._status_adapter == "turn-start"
+    del registry["live"]  # a lookup that raises never drops the send
+    assert ctx._status_adapter == "turn-start"
 
 
 def test_side_channel_closures_late_bind_the_adapter():
+    import gateway.run_turn_progress as progress_mod
     import gateway.run_turn_runner as runner_mod
 
-    tree = ast.parse(inspect.getsource(runner_mod))
-    defs = _find_defs(tree, _SIDE_CHANNEL_METHODS | {"_status_adapter_now"})
+    # v0.23.0 split the status half of TurnRunner into run_turn_progress; scan both halves.
+    defs, sources = {}, {}
+    for mod in (progress_mod, runner_mod):
+        source = inspect.getsource(mod)
+        found = _find_defs(ast.parse(source), _SIDE_CHANNEL_METHODS | {"_status_adapter_now"})
+        defs.update(found)
+        sources.update(dict.fromkeys(found, source))
 
     assert "_status_adapter_now" in defs, (
         "TurnRunner._status_adapter_now (the per-send resolver) is missing — "
@@ -169,7 +183,7 @@ def test_side_channel_closures_late_bind_the_adapter():
             # (hook registry is per adapter object); its sends go through _send_status_text.
             stale_refs = [ln for ln in stale_refs
                           if "register_post_delivery_callback" not in ast.get_source_segment(
-                              inspect.getsource(runner_mod), node) .splitlines()[ln - node.lineno]]
+                              sources[name], node) .splitlines()[ln - node.lineno]]
         if stale_refs:
             offenders[name] = stale_refs
 
@@ -181,19 +195,47 @@ def test_side_channel_closures_late_bind_the_adapter():
     )
 
 
-def test_extracted_status_callback_late_binds_the_adapter():
-    """The TurnRunner extraction must not reopen the stale snapshot path."""
+def test_status_callback_sends_through_the_adapter_a_reconnect_installed():
+    """``ctx._status_adapter`` re-asks the runner at every read, so the status callback, which reads it
+    directly, never sends a failover announcement through a replaced adapter."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gateway.config import Platform
     from gateway.run import TurnRunner
+    from gateway.session import SessionSource
+    from gateway.turn_context import TurnContext
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(TurnRunner._status_callback_sync)))
-    attrs = {
-        node.attr
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute)
-    }
+    registered = {"adapter": "stale"}
+    ctx = TurnContext(source=SessionSource(platform=Platform.TELEGRAM, chat_id="42"), user_config={},
+                      _run_still_current=lambda: True)
+    ctx.bind_status_adapter(lambda: registered["adapter"])
+    holder = SimpleNamespace(_ctx=ctx, _runner=SimpleNamespace(), _schedule=lambda coro, *args: None)
+    holder._status_adapter_now = lambda: TurnRunner._status_adapter_now(holder)
+    used = []
+    with patch("gateway.run._prepare_gateway_status_message", lambda *args: "prepared"), \
+         patch("gateway.run._send_or_update_status_coro", lambda adapter, *args, **kw: used.append(adapter)), \
+         patch("gateway.run.safe_schedule_threadsafe", lambda coro, *args, **kw: None):
+        TurnRunner._status_callback_sync(holder, "lifecycle", "before")
+        registered["adapter"] = "live"      # the reconnect
+        TurnRunner._status_callback_sync(holder, "lifecycle", "after")
+        registered["adapter"] = None        # the gap: the pinned adapter's own send() waits
+        TurnRunner._status_callback_sync(holder, "lifecycle", "gap")
+    assert used == ["stale", "live", "stale"]
 
-    assert "_current_status_adapter" in attrs
-    assert "_status_adapter" not in attrs, (
-        "TurnRunner._status_callback_sync bypasses the per-send adapter resolver "
-        "and can send failover announcements through a replaced adapter"
-    )
+
+@pytest.mark.asyncio
+async def test_the_approval_timeout_notice_goes_through_the_reconnected_adapter(monkeypatch):
+    """Upstream's settle hook (v0.23.0) read the turn-start snapshot after the whole approval wait."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gateway.run_turn_runner_approval_settle import _post_timeout_notice
+
+    monkeypatch.setattr("gateway.bot_peer_notices.automatic_notices_allowed", lambda source: True)
+    stale, live = SimpleNamespace(send=AsyncMock()), SimpleNamespace(send=AsyncMock())
+    ctx = SimpleNamespace(source=None, _status_adapter=stale, _current_status_adapter=lambda: live,
+                          _status_chat_id="42", _status_thread_metadata=None)
+    await _post_timeout_notice(ctx, "rm x", None, 60)
+    live.send.assert_awaited_once()
+    stale.send.assert_not_awaited()

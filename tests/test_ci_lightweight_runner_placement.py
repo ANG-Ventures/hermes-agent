@@ -13,7 +13,7 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
         ("fleet-sast.yml", "sast"),
         ("fleet-secret-scan.yml", "secret_scan"),
         ("review-labels.yml", "check"),
-        ("supply-chain-audit.yml", "scan"),
+        ("repo-guards.yml", "guards"),
         ("skills-index-freshness.yml", "check-freshness"),
     ],
 )

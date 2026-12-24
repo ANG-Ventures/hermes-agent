@@ -304,8 +304,8 @@ def build_parent(record: Dict[str, Any]):
 def _isolate_process_checkpoint(task_id: str) -> None:
     """This process has its own ProcessRegistry: its checkpoint must not replace the gateway's. Its
     file edits are cross-process siblings of the gateway's and other units' (tools/file_state.py)."""
-    import tools.file_state as file_state
-    import tools.process_registry as process_registry_module
+    import tools.builtin.files.state as file_state
+    import terminal_backends.process_registry as process_registry_module
 
     file_state.FORCE_CROSS_PROCESS = True
     root = _kb().worker_logs_dir(board=_board())
@@ -316,7 +316,7 @@ def _isolate_process_checkpoint(task_id: str) -> None:
 
 
 def _envelope_status(result: Dict[str, Any]) -> str:
-    from tools.async_delegation import _envelope_status as classify
+    from agent.subagents.background import _envelope_status as classify
 
     return classify(result)
 
@@ -371,24 +371,24 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         if runner_factory is not None:
             runner = runner_factory(record, parent)
         else:
-            from tools.delegate_tool import build_recovered_delegation_runner
+            from agent.subagents.spawn import build_recovered_delegation_runner
 
             runner = build_recovered_delegation_runner(
                 {**record, "live_delegation_id": delegation_id}, None, parent, source="gateway_kanban")
         session_db = None
         if runner_factory is None:
-            from tools.delegate_detached import _acquire_session_db
+            from tools.delegate_detached import _acquire_session_db, bind_parent_store
 
             session_db = _acquire_session_db()
-            setattr(parent, "_session_db", session_db)
+            bind_parent_store(parent, session_db)
             setattr(parent, "_end_session_on_close", False)
         try:
             raw = runner()
         finally:
             if session_db is not None:
-                from tools.delegate_detached import _release_session_db
+                from tools.delegate_detached import _release_session_db, bind_parent_store
 
-                setattr(parent, "_session_db", None)
+                bind_parent_store(parent, None)
                 _release_session_db(session_db)
         result = raw if isinstance(raw, dict) else {
             "status": "error", "summary": None, "error": "runner returned a non-object result"}
@@ -419,7 +419,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
 
 def _mirror(payload: Dict[str, Any], result: Dict[str, Any], home: Path) -> None:
     """Legacy SQLite mirror (``_persist_completion``) under the profile's home; never fatal."""
-    from tools.async_delegation import _persist_completion
+    from agent.subagents.background import _persist_completion
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     token = set_hermes_home_override(home)

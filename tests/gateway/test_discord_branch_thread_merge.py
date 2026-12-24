@@ -13,7 +13,6 @@ Covers:
   and summary-unavailable.
 """
 
-import os
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,7 +21,9 @@ import pytest
 from gateway.config import Platform
 from gateway.platforms.base import MessageEvent
 from gateway.session import SessionEntry, SessionSource, build_session_key
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation, session_row
+from tests.fixtures.storage_seed import seed_session
 
 
 # --------------------------------------------------------------------------- #
@@ -30,12 +31,12 @@ from hermes_state import AsyncSessionDB, SessionDB
 # --------------------------------------------------------------------------- #
 
 @pytest.fixture
-def session_db(tmp_path):
-    os.environ["HERMES_HOME"] = str(tmp_path / ".hermes")
-    os.makedirs(tmp_path / ".hermes", exist_ok=True)
-    db = SessionDB(db_path=tmp_path / ".hermes" / "test_sessions.db")
-    yield db
-    db.close()
+def session_db(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with open_persistence(profile_scope(home=home)) as store:
+        yield store
 
 
 def _entry(session_key, session_id, source):
@@ -67,12 +68,12 @@ def _make_runner(session_db, adapter=None):
     runner._pending_approvals = {}
     runner._update_prompt_pending = {}
     runner._agent_cache_lock = None
-    runner._session_db = AsyncSessionDB(session_db)
 
     # Real-ish session store backed by a MagicMock we control per-test. The /merge delta is sliced
     # on the unrepaired rows (``load_transcript_rows``); tests seed only ``load_transcript`` and the
     # row read mirrors it, which is exact for histories with no same-role runs.
     runner.session_store = MagicMock()
+    runner.session_store.persistence = session_db
     runner.session_store.load_transcript_rows.side_effect = (
         lambda sid: runner.session_store.load_transcript.return_value)
 
@@ -106,15 +107,8 @@ def _event(text, source):
 
 
 def _seed_session(db, session_id, title="Work", parent=None, model_config=None):
-    db.create_session(
-        session_id=session_id,
-        source="discord",
-        model="anthropic/claude-sonnet-4.6",
-        model_config=model_config,
-        parent_session_id=parent,
-    )
-    if title:
-        db.set_session_title(session_id, title)
+    seed_session(db, session_id, "discord", title=title or None, model="anthropic/claude-sonnet-4.6",
+                 model_config=model_config, parent_session_id=parent)
 
 
 # --------------------------------------------------------------------------- #
@@ -198,16 +192,12 @@ class TestBranchDiscordThread:
         await runner._handle_branch_command(_event("/branch idea", source))
 
         # The new branch session row carries _branch_point_len == 3.
-        import json as _json, sqlite3
-        conn = sqlite3.connect(str(session_db.db_path))
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT model_config FROM sessions WHERE parent_session_id = ?",
-            ("parent_sess",),
-        ).fetchall()
-        conn.close()
-        assert rows, "no branch child session row found"
-        mc = _json.loads(rows[0]["model_config"] or "{}")
+        import json as _json
+        child_id = runner.session_store.switch_session.call_args.args[1]
+        row = session_row(session_db, child_id)
+        assert row and row["parent_session_id"] == "parent_sess", "no branch child session row found"
+        mc = row["model_config"]
+        mc = _json.loads(mc) if isinstance(mc, str) else (mc or {})
         assert mc.get("_branched_from") == "parent_sess"
         assert mc.get("_branch_point_len") == 3
 
@@ -219,14 +209,14 @@ class TestBranchDiscordThread:
         classic in-place branch. This is the exact path that regressed (#230):
         the native-slash source-builder dropped parent_chat_id.
         """
-        import sys
-        discord_mod = sys.modules.get("discord")
         # Build the REAL adapter source-builder path.
         from types import SimpleNamespace
         from plugins.platforms.discord import adapter as adapter_mod
 
         Adapter = getattr(adapter_mod, "DiscordPlatformAdapter", None) or getattr(adapter_mod, "DiscordAdapter")
         a = object.__new__(Adapter)
+        a.config = SimpleNamespace(extra={})
+        a._semantic_thread_renames = adapter_mod.SemanticThreadRenames()
         a._get_effective_topic = lambda ch, is_thread=False: None
         a._resolve_channel_prompt = lambda cid, pid=None: None
         # capture what build_source produces, but return a real SessionSource
@@ -247,6 +237,7 @@ class TestBranchDiscordThread:
         # A thread interaction: patch discord.Thread/DMChannel so isinstance works.
         class StubThread: pass
         class StubDM: pass
+        discord_mod = adapter_mod.discord
         orig_t, orig_dm = discord_mod.Thread, discord_mod.DMChannel
         discord_mod.Thread, discord_mod.DMChannel = StubThread, StubDM
         adapter_mod.discord.Thread, adapter_mod.discord.DMChannel = StubThread, StubDM
@@ -413,7 +404,7 @@ class TestMergeCommand:
         result = await runner._handle_merge_command(_event("/merge", source))
 
         # Exactly one labeled thread-fold into the PARENT transcript.
-        parent_msgs = session_db.get_messages_as_conversation("parent_sess")
+        parent_msgs = conversation(session_db, "parent_sess")
         folds = [m for m in parent_msgs
                  if m.get("role") == "user"
                  and "BRANCHED THREAD MERGED" in str(m.get("content", ""))]
@@ -504,7 +495,7 @@ class TestMergeCommand:
         result = await runner._handle_merge_command(_event("/merge", source))
 
         assert "nothing new" in result.lower() or "no turns" in result.lower()
-        parent_msgs = session_db.get_messages_as_conversation("parent_sess")
+        parent_msgs = conversation(session_db, "parent_sess")
         assert not any("BRANCHED THREAD MERGED" in str(m.get("content", ""))
                        for m in parent_msgs)
         adapter.archive_thread.assert_not_awaited()
@@ -530,7 +521,7 @@ class TestMergeCommand:
         runner.session_store.lookup_by_session_id.return_value = None
 
         await runner._handle_merge_command(_event("/merge", source))
-        parent_msgs = session_db.get_messages_as_conversation("parent_sess")
+        parent_msgs = conversation(session_db, "parent_sess")
         assert any("BRANCHED THREAD MERGED" in str(m.get("content", ""))
                    for m in parent_msgs)
 
@@ -558,7 +549,7 @@ class TestMergeCommand:
 
         result = await runner._handle_merge_command(_event("/merge Target Convo", source))
 
-        target_msgs = session_db.get_messages_as_conversation("target_sess")
+        target_msgs = conversation(session_db, "target_sess")
         folds = [m for m in target_msgs
                  if m.get("role") == "user"
                  and "MERGED SESSION" in str(m.get("content", ""))]
@@ -568,7 +559,7 @@ class TestMergeCommand:
         # The SOURCE session is summarized (read-only) but gets a small marker
         # appended so a resumed branch knows it was already merged — it must NOT
         # receive the full fold, only the [MERGED — …] breadcrumb.
-        cur_msgs = session_db.get_messages_as_conversation("current_sess")
+        cur_msgs = conversation(session_db, "current_sess")
         assert not any("MERGED SESSION" in str(m.get("content", "")) for m in cur_msgs)
         markers = [m for m in cur_msgs if "[MERGED —" in str(m.get("content", ""))]
         assert len(markers) == 1
@@ -698,7 +689,7 @@ class TestMergeCommand:
 
         result = await runner._handle_merge_command(_event("/merge Someone Elses", source))
         # Nothing folded; blocked message returned.
-        target_msgs = session_db.get_messages_as_conversation("target_sess")
+        target_msgs = conversation(session_db, "target_sess")
         assert not any("MERGED SESSION" in str(m.get("content", "")) for m in target_msgs)
         assert "own" in result.lower()
 
@@ -755,7 +746,7 @@ class TestMergeCommand:
         runner.session_store.load_transcript.return_value = [{"role": "user", "content": "x"}]
 
         result = await runner._handle_merge_command(_event("/merge Target", source))
-        target_msgs = session_db.get_messages_as_conversation("target_sess")
+        target_msgs = conversation(session_db, "target_sess")
         assert not any("MERGED SESSION" in str(m.get("content", "")) for m in target_msgs)
         assert "summary" in result.lower() or "nothing" in result.lower()
 
@@ -805,7 +796,7 @@ class TestMergeCommand:
         second = await runner._handle_merge_command(_event("/merge Target", source))
         # Second is refused; only ONE fold in the target.
         assert "already" in second.lower()
-        target_msgs = session_db.get_messages_as_conversation("target_sess")
+        target_msgs = conversation(session_db, "target_sess")
         folds = [m for m in target_msgs
                  if m.get("role") == "user"
                  and "MERGED SESSION" in str(m.get("content", ""))]
@@ -829,9 +820,9 @@ class TestMergeCommand:
         r2 = await runner._handle_merge_command(_event("/merge Beta", source))
         assert "merged into" in r1.lower() and "merged into" in r2.lower()
         assert any("MERGED SESSION" in str(m.get("content", ""))
-                   for m in session_db.get_messages_as_conversation("target_a"))
+                   for m in conversation(session_db, "target_a"))
         assert any("MERGED SESSION" in str(m.get("content", ""))
-                   for m in session_db.get_messages_as_conversation("target_b"))
+                   for m in conversation(session_db, "target_b"))
 
 
     @pytest.mark.asyncio
@@ -858,12 +849,12 @@ class TestMergeCommand:
         # Exactly one "merged into" and one "already".
         assert any("merged into" in o for o in outcomes)
         assert any("already" in o for o in outcomes)
-        folds = [m for m in session_db.get_messages_as_conversation("target_sess")
+        folds = [m for m in conversation(session_db, "target_sess")
                  if "MERGED SESSION" in str(m.get("content", ""))]
         assert len(folds) == 1
 
     @pytest.mark.asyncio
-    async def test_merge_refuses_when_ledger_cannot_record(self, session_db):
+    async def test_merge_refuses_when_ledger_cannot_record(self, session_db, monkeypatch):
         """If the idempotency marker can't be durably recorded, no fold is written."""
         runner = self._runner_with_summary(session_db, adapter=None)
         _seed_session(session_db, "target_sess", title="Target")
@@ -875,20 +866,20 @@ class TestMergeCommand:
         runner.session_store.load_transcript.return_value = [{"role": "user", "content": "x"}]
         runner.session_store.lookup_by_session_id.return_value = None
 
-        # Make the ledger write fail (update_session_meta raises).
+        # Make the ledger write fail (patch_model_config raises).
         def boom(*a, **k):
             raise RuntimeError("db locked")
-        session_db.update_session_meta = boom
+        monkeypatch.setattr(type(session_db.sessions), "patch_model_config", boom)
 
         result = await runner._handle_merge_command(_event("/merge Target", source))
         # Fold refused; nothing written to the target.
         assert "record" in result.lower() or "busy" in result.lower()
-        folds = [m for m in session_db.get_messages_as_conversation("target_sess")
+        folds = [m for m in conversation(session_db, "target_sess")
                  if "MERGED SESSION" in str(m.get("content", ""))]
         assert len(folds) == 0
 
     @pytest.mark.asyncio
-    async def test_merge_ledger_rolls_back_on_append_failure(self, session_db):
+    async def test_merge_ledger_rolls_back_on_append_failure(self, session_db, monkeypatch):
         """If the fold append fails, the ledger entry is rolled back so a retry works."""
         runner = self._runner_with_summary(session_db, adapter=None)
         _seed_session(session_db, "target_sess", title="Target")
@@ -901,14 +892,14 @@ class TestMergeCommand:
         runner.session_store.lookup_by_session_id.return_value = None
 
         # Make the first append raise, then subsequent ones succeed.
-        real_append = session_db.append_message
+        real_append = type(session_db.messages).append
         calls = {"n": 0}
         def flaky_append(*a, **k):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise RuntimeError("boom")
             return real_append(*a, **k)
-        session_db.append_message = flaky_append
+        monkeypatch.setattr(type(session_db.messages), "append", flaky_append)
 
         first = await runner._handle_merge_command(_event("/merge Target", source))
         assert "failed" in first.lower()
@@ -916,7 +907,7 @@ class TestMergeCommand:
         assert not await runner._merge_already_done("current_sess", "target_sess")
         second = await runner._handle_merge_command(_event("/merge Target", source))
         assert "merged into" in second.lower()
-        folds = [m for m in session_db.get_messages_as_conversation("target_sess")
+        folds = [m for m in conversation(session_db, "target_sess")
                  if "MERGED SESSION" in str(m.get("content", ""))]
         assert len(folds) == 1
 

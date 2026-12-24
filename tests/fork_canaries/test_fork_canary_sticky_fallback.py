@@ -26,8 +26,10 @@ from agent import fallback_sticky_store as fss
 from agent import fallback_wiring as fw
 from agent.conversation_compression import compress_context
 from agent.transports.codex_app_server_session import TurnResult
+from persistence_assembly import open_persistence, profile_scope
 from tests.agent.test_codex_app_server_compaction import DummyAgent
 from tests.agent.test_compaction_failed_summary_donepath import _build_real_agent
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.test_model_switch_reply_first import _drained, _ev, _Harness, _switched, _wait_for
 from tests.run_agent.test_same_pool_fallback import (  # noqa: F401  (the two underscore names are autouse fixtures)
     FakeClock, StubPool, _fresh_ceilings, _make_agent, _relay_listener_down, _run,
@@ -62,12 +64,11 @@ def chat(tmp_path, monkeypatch):
     h = _Harness(tmp_path, monkeypatch)
     h.db.release.set()
     entry = h.runner.session_store.get_or_create_session(_ev("x").source)
-    db = SessionDB(db_path=tmp_path / "lineage.db")
-    db.create_session("root-sid", source="telegram")
-    db.end_session("root-sid", "compression")
-    db.create_session(entry.session_id, source="telegram", parent_session_id="root-sid")
+    db = open_persistence(profile_scope(home=tmp_path / "lineage"))
+    seed_session(db, "root-sid", "telegram", end_reason="compression")
+    seed_session(db, entry.session_id, "telegram", parent_session_id="root-sid")
     agent = SimpleNamespace(
-        provider=FALLBACK[0], model=FALLBACK[1], session_id=entry.session_id, _session_db=db,
+        provider=FALLBACK[0], model=FALLBACK[1], session_id=entry.session_id, _session_db=db, persistence=db,
         _primary_runtime={"provider": "openrouter", "model": "old-model"},
         _provider_fallback_active=False, _fallback_activated=False,
         switch_model=lambda **kw: None, context_compressor=None, reasoning_config=None,

@@ -20,11 +20,11 @@ import re
 
 import pytest
 
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 # parity merge: upstream renamed this constant
 # (_SNAPSHOT_EXCLUDE_PATTERN -> _SNAPSHOT_EXCLUDED_ENV_REGEX) while keeping the
 # same contract — the regex the dump path excludes session vars by.
-from tools.environments.base import (
+from terminal_backends.environment_session_env import (
     _SNAPSHOT_EXCLUDED_ENV_REGEX as _SNAPSHOT_EXCLUDE_PATTERN,
 )
 

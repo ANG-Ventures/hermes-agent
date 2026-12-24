@@ -80,7 +80,7 @@ def _deliver(job, content, success=True):
     cfg = MagicMock()
     cfg.platforms = {Platform.DISCORD: pconfig}
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
-         patch("tools.send_message_tool._send_to_platform",
+         patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send:
         err = _deliver_result(job, content, success=success)
     assert err is None

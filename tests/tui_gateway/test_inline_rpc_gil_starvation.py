@@ -76,11 +76,22 @@ def test_dispatch_inline_rpc_does_not_block_under_gil_pressure(server, monkeypat
         finally:
             slow_returned.set()
 
+    def slow_catalog(rid, params):
+        released.wait(timeout=30)
+        return server._ok(rid, {
+            "pairs": [], "sub": {}, "canon": {}, "commands": {}, "categories": [],
+            "skills": {}, "skill_count": 0, "warning": "", "plugin_discovery_error": "",
+            "plugin_commands": {}, "plugin_busy_commands": [], "retired": {},
+        })
+
     monkeypatch.setitem(server._methods, "session.list", slow_session_list)
+    monkeypatch.setitem(server._methods, "session.save", slow_session_list)
+    monkeypatch.setitem(server._methods, "commands.catalog", slow_catalog)
     monkeypatch.setitem(server._methods, "fast.check", lambda rid, params: server._ok(rid, {"ok": True}))
 
-    # session.list is in _LONG_HANDLERS → dispatch returns None immediately
-    assert server.dispatch({"id": "slow", "method": "session.list", "params": {}}) is None
+    # session.list / session.save / commands.catalog are in _LONG_HANDLERS → dispatch returns None immediately
+    assert [server.dispatch({"id": m, "method": m, "params": p})
+            for m, p in (("session.list", {}), ("session.save", {"session_id": "s"}), ("commands.catalog", {}))] == [None] * 3
 
     # fast.check is inline → dispatch runs it synchronously and returns the result
     fast_resp = server.dispatch({"id": "fast", "method": "fast.check", "params": {}})

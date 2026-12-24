@@ -6,7 +6,7 @@ Covers three layers:
    and a legacy DB (without the columns) migrates cleanly.
 2. Spawn: _default_spawn sets the HERMES_KANBAN_GOAL_MODE env vars only
    when the card opts in.
-3. Loop: goals.run_kanban_goal_loop continuation / completion / budget
+3. Loop: goals.kanban_loop.run_kanban_goal_loop continuation / completion / budget
    behaviour, driven entirely through injected callbacks (no live model).
 """
 
@@ -17,11 +17,11 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli import goals
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli import goals
-
-
+from hermes_cli.goals import kanban_loop as kanban_goal_loop
+from hermes_cli.goals import manager as goal_manager
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -109,7 +109,7 @@ def _patch_judge(monkeypatch, verdicts):
         # 5-tuple contract: verdict, reason, parse failure, wait, transport failure.
         return v, f"scripted:{v}", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", _fake_judge)
+    monkeypatch.setattr(kanban_goal_loop, "judge_goal", _fake_judge)
 
 
 def test_loop_stops_when_worker_already_completed(monkeypatch):
@@ -117,7 +117,7 @@ def test_loop_stops_when_worker_already_completed(monkeypatch):
     _patch_judge(monkeypatch, ["continue"])  # should never be consulted
     turns = []
 
-    res = goals.run_kanban_goal_loop(
+    res = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t1",
         goal_text="do the thing",
         run_turn=lambda p: turns.append(p) or "x",
@@ -145,9 +145,9 @@ def test_loop_pauses_when_judge_transport_stays_unreachable(monkeypatch):
             True,
         )
 
-    monkeypatch.setattr(goals, "judge_goal", _unreachable_judge)
+    monkeypatch.setattr(kanban_goal_loop, "judge_goal", _unreachable_judge)
 
-    res = goals.run_kanban_goal_loop(
+    res = kanban_goal_loop.run_kanban_goal_loop(
         task_id="t1",
         goal_text="do the thing",
         run_turn=lambda p: turns.append(p) or "still working",
@@ -158,9 +158,9 @@ def test_loop_pauses_when_judge_transport_stays_unreachable(monkeypatch):
     )
 
     assert res["outcome"] == "paused_judge_unreachable"
-    assert res["turns_used"] == goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
-    assert len(judge_calls) == goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
-    assert len(turns) == goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES - 1
+    assert res["turns_used"] == kanban_goal_loop.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
+    assert len(judge_calls) == kanban_goal_loop.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
+    assert len(turns) == kanban_goal_loop.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES - 1
     assert len(blocked) == 1
     assert "judge" in blocked[0].lower()
     assert "unreachable" in blocked[0].lower()
@@ -186,7 +186,7 @@ def test_judge_transport_failure_streak_resets_after_a_usable_reply(monkeypatch)
             transport_failed,
         )
 
-    monkeypatch.setattr(goals, "judge_goal", _scripted_judge)
+    monkeypatch.setattr(kanban_goal_loop, "judge_goal", _scripted_judge)
 
     res = goals.run_kanban_goal_loop(
         task_id="t1",
@@ -272,7 +272,7 @@ def test_cli_goal_loop_stops_when_task_ownership_moves(monkeypatch):
         judge_calls.append(response)
         return "continue", "not done", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", _continue_judge)
+    monkeypatch.setattr(kanban_goal_loop, "judge_goal", _continue_judge)
 
     _cli._run_kanban_goal_loop_q(fake_cli, "first response")
 
@@ -281,8 +281,25 @@ def test_cli_goal_loop_stops_when_task_ownership_moves(monkeypatch):
     assert block_calls == []
 
 
+def test_loop_stops_on_worker_failed_flag(monkeypatch):
+    """Regression #91264: worker returning {'failed': True} stops the loop
+    immediately with the failure reason."""
+    _patch_judge(monkeypatch, ["continue", "continue"])
 
-
+    res = kanban_goal_loop.run_kanban_goal_loop(
+        task_id="t1",
+        goal_text="do the thing",
+        run_turn=lambda p: {
+            "response": "crashed mid-execution",
+            "failed": True,
+            "failure_reason": "context_window_exceeded",
+        },
+        task_status_fn=lambda: "running",
+        block_fn=lambda r: pytest.fail("should not block"),
+        first_response="first attempt",
+    )
+    assert res["outcome"] == "stopped"
+    assert res["reason"] == "worker failed: context_window_exceeded"
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +465,7 @@ def test_handoff_judge_passes_fit_under_the_tool_deadline(kanban_home, monkeypat
             return getattr(real_time, name)
 
     clock = Clock()
-    monkeypatch.setattr(goals, "time", clock)
+    monkeypatch.setattr(goal_manager, "time", clock)
     monkeypatch.setattr(chain, "time", clock)
     routes = [{"provider": f"p{i}", "model": "m", "timeout": t} for i, t in enumerate((75, 45, 45, 45))]
     monkeypatch.setattr(chain, "chain_config", lambda timeout: (routes, 240))
@@ -505,7 +522,7 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
     surface wrapper delegates to it instead of re-implementing it."""
     import ast
 
-    root = Path(goals.__file__).resolve().parents[1]
+    root = Path(goals.__file__).resolve().parents[2]
     definers = []
     delegating = {}
     for pkg in ("hermes_cli", "tools", "gateway", "agent", "plugins"):
@@ -529,7 +546,7 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
                         for c in calls
                     }
                     delegating[path.relative_to(root).as_posix()] = "kanban_handoff_rejection" in names
-    assert definers == [("hermes_cli/goals.py", "kanban_handoff_rejection")], definers
+    assert definers == [("hermes_cli/goals/manager.py", "kanban_handoff_rejection")], definers
     assert delegating == {"tools/kanban_tools.py": True, "hermes_cli/kanban.py": True}, delegating
 
 
