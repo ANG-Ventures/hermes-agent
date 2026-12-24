@@ -98,30 +98,32 @@ def memo(fn, *args):
     return budget.memo[key]
 
 
-# Whether the last hardline scan of a command finished, so the dangerous scan and the approval
-# gate that follow it in the same guard pass need not repeat that (up to ~1.5 s) scan.
+# Whether the last hardline scan and the last sudo stdin check of a command finished, so the dangerous
+# scan and the approval gate that follow in the same guard pass need not repeat them. Kept per check:
+# one that finished must not overwrite that the other did not.
 _scans: dict[bytes, bool] = {}
 _scans_lock = threading.Lock()
 _MAX_RECORDED_SCANS = 256
 
 
-def _scan_key(command: str) -> bytes:
-    return hashlib.sha256(command.encode("utf-8", "surrogatepass")).digest()
+def _scan_key(command: str, check: str) -> bytes:
+    return hashlib.sha256(f"{check}\0{command}".encode("utf-8", "surrogatepass")).digest()
 
 
-def record_scan(command: str, complete: bool) -> None:
-    """Remember whether the hardline scan of *command* read all of it."""
+def record_scan(command: str, complete: bool, check: str = "hardline") -> None:
+    """Remember whether *check* (``hardline`` or ``sudo``) read all of *command*."""
+    key = _scan_key(command, check)
     with _scans_lock:
-        _scans.pop(_scan_key(command), None)
-        _scans[_scan_key(command)] = complete
+        _scans.pop(key, None)
+        _scans[key] = complete
         while len(_scans) > _MAX_RECORDED_SCANS:
             del _scans[next(iter(_scans))]
 
 
-def recorded_scan(command: str) -> bool | None:
-    """What :func:`record_scan` last stored for *command*, or None."""
+def recorded_scan(command: str, check: str = "hardline") -> bool | None:
+    """What :func:`record_scan` last stored for *command* and *check*, or None."""
     with _scans_lock:
-        return _scans.get(_scan_key(command))
+        return _scans.get(_scan_key(command, check))
 
 
 _HEREDOC_RE = re.compile(r"""<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|<>()'"\\])+)""")

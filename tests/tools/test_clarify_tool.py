@@ -339,6 +339,17 @@ class TestAskWithoutWaiting:
         result = self._ask({"question": "Pay?", "choices": ["Yes", "No"]})
         assert "irreversible" in result["error"]
 
+    def test_a_malformed_question_is_an_error_even_when_nobody_can_answer(self, monkeypatch):
+        """The agent learns the form is wrong on this call, not on a later one that has a reader."""
+        posted, hooks = [], []
+        monkeypatch.setattr("tools.clarify_tool.human_input_request", lambda *a, **k: hooks.append(a))
+        nobody = {"answers": {}, "outcome": "undelivered", "notice": "nobody"}
+        question = {"question": "Pay?", "choices": ["Yes", "No"]}
+        kw = {"ask_callback": posted.append, "headless_callback": lambda: nobody}
+        assert "irreversible" in self._ask(question, **kw).get("error", "")
+        assert self._ask({**question, "irreversible": True}, **kw)["outcome"] == "undelivered"
+        assert posted == [] and hooks == []
+
     def test_unusable_questions_are_rejected_instead_of_cut(self):
         base = {"question": "Q?", "choices": ["a", "b"], "irreversible": False}
         for bad in ({"choices": ["a"]}, {"choices": list("abcde")}, {"choices": None}, {"multi_select": True},

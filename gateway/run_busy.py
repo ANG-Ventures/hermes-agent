@@ -2648,12 +2648,15 @@ class GatewayBusySessionMixin:
         # messages sent while the agent was busy (interrupt mode, or a steer that fell back to queue)
         # arrived as one mashed-together turn (#43066 sub-bug 2). The FIFO path gives each text its own turn
         # in arrival order while still preserving photo-burst / album merge semantics for media.
-        await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer)
+        await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer,
+                                           refused=not event._gateway_accepted)
         return True
 
-    async def _busy_interrupt_and_ack(self, event, session_key, adapter, _busy_state, running_agent, _steer) -> None:
+    async def _busy_interrupt_and_ack(self, event, session_key, adapter, _busy_state, running_agent, _steer,
+                                      *, refused: bool = False) -> None:
         """Interrupt-mode abort (voice transcribed) and the busy ack, after the steer/redirect resolution.
-        Shared by the in-process busy handler and the session authority's busy preempt."""
+        Shared by the in-process busy handler and the session authority's busy preempt. *refused*: a full
+        in-process queue turned the event away. The preempt runs before its admission, so it has no answer yet."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         is_queue_mode = effective_mode == "queue"
@@ -2661,7 +2664,7 @@ class GatewayBusySessionMixin:
         is_redirect_mode = effective_mode == "interrupt" and redirected
         if (
             effective_mode == "interrupt" and not redirected
-            and event._gateway_accepted  # refused by a full queue: nothing to interrupt the turn for
+            and not refused  # nothing to interrupt the turn for
             and running_agent and running_agent is not _AGENT_PENDING_SENTINEL
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)

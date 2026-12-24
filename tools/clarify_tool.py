@@ -186,8 +186,6 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
-    if headless_callback is not None and (reply := headless_callback()) is not None:
-        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
     posting = not wait and ask_callback is not None
     if callback is None and not posting:
         return tool_error(_UNAVAILABLE)
@@ -220,6 +218,9 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
             if error:
                 return tool_error(error)
             asks = [{**ask, **extra} for ask, extra in zip(asks, fields)]
+    if headless_callback is not None and (reply := headless_callback()) is not None:
+        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
+    if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
         if listed:

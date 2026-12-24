@@ -447,13 +447,13 @@ def _hardline_fallback(command: str) -> str | None:
 
 
 def hardline_scan_incomplete(command: str) -> bool:
-    """True when the hardline scan of *command* ran out of budget before reading all of it, or when
-    the command may expand text as a prompt string (:func:`_may_expand_prompt_string`)."""
-    complete = _parser_budget.recorded_scan(command)
-    if complete is None:
+    """True when the hardline scan or the sudo stdin check of *command* stopped before reading all of
+    it, or when the command may expand text as a prompt string (:func:`_may_expand_prompt_string`)."""
+    from approval.detection.sudo_stdin import sudo_scan_incomplete  # health: allow PLC0415 -- the guard module builds on this module's shell parser
+    if (complete := _parser_budget.recorded_scan(command)) is None:
         detect_hardline_command(command)
         complete = _parser_budget.recorded_scan(command)
-    return complete is False or _may_expand_prompt_string(command)
+    return complete is False or _may_expand_prompt_string(command) or sudo_scan_incomplete(command)
 
 
 # Bash expands `${name@P}` and, under `set -x`, PS4 as prompt strings: prompt escapes are decoded
