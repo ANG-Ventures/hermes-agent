@@ -4998,7 +4998,7 @@ def _delegate_task_impl(
         model=creds.get("model"), task_transcripts=_task_transcripts,
         context=context, role=top_role, origin_session_id=_wake_sid)
     failures = starter.notices = FailureNotices(
-        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths)
+        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths, refused=refused)
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:

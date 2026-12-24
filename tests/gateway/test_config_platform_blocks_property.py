@@ -23,7 +23,7 @@ _DM = ("pair", "ignore", "bogus")
 
 def _aliases(name: str) -> list[str]:
     from gateway.config import Platform
-    return [alias for alias, target in Platform._scan_bundled_plugin_platforms()[1].items() if target == name]
+    return [alias for alias, target in Platform._bundled_plugin_platforms()[1].items() if target == name]
 
 
 def _variants(name: str) -> list[str]:
@@ -104,12 +104,13 @@ def test_the_saved_block_view_reads_what_the_gateway_loads(tmp_path, monkeypatch
         {"unauthorized_dm_behavior": "ignore", "platforms": {name: {**home_block, "unauthorized_dm_behavior": "bogus"}}},
         {"gateway": {"unauthorized_dm_behavior": "ignore"}, name: {"unauthorized_dm_behavior": "bogus"}},
     ]
+    # One home, rewritten per case: a new home per case re-runs plugin discovery 80 times (past the 60 s wall on CI).
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
     for i in range(_CASES):
-        home = tmp_path / f"case{i}"
-        home.mkdir()
         config = known[i] if i < len(known) else _config(rng, name, i)
         (home / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-        monkeypatch.setenv("HERMES_HOME", str(home))
         gateway, saved = _gateway_view(name), _saved_view(home, name)
         # No block and an empty block read alike; anything saved must agree.
         if gateway != saved and {gateway, saved} - {None, (None, None)}:

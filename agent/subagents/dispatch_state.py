@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextvars
 import threading
+from collections.abc import Sequence
 from functools import partial
 from typing import Any
 
@@ -56,8 +57,9 @@ class FailureNotices:
     record its unit got before the first child started (``child_starter``). From then on the join does."""
 
     def __init__(self, enabled: bool, unit_id: str, task_list: list[dict[str, Any]], *, live_paths: list,
-                 show_paths: bool) -> None:
+                 show_paths: bool, refused: Sequence[dict[str, Any]] = ()) -> None:
         self.unit_id, self.n_tasks, self.live_paths = unit_id, len(task_list), live_paths if show_paths else []
+        self._refused = refused  # the caller's live list: these tasks get no child
         self._lock, self._reported, self._watched = threading.Lock(), set(), set()
         self._joining = threading.Event()
         self._enabled = enabled and self.n_tasks > 1
@@ -77,7 +79,7 @@ class FailureNotices:
         exc = future.exception()
         entry = future.result() if exc is None else _fabricated_entry(i, "error", str(exc), None)
         siblings = [f for k, f in list(started.items()) if k != i]
-        if len(siblings) + 1 < self.n_tasks or any(not f.done() for f in siblings):
+        if len(siblings) + 1 + len(self._refused) < self.n_tasks or any(not f.done() for f in siblings):
             self.report(entry)
 
     def join_started(self) -> None:

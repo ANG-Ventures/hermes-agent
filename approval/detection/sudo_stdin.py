@@ -174,13 +174,28 @@ def _sudo_password_configured() -> bool:
 
 
 def check_sudo_stdin_guard(command: str) -> tuple:
-    """``(is_blocked, description)`` for a command that makes sudo read a password from stdin."""
+    """``(is_blocked, description)`` for a command that makes sudo read a password from stdin. A scan
+    that could not finish refuses only on a fallback match; its ``(False, None)`` is not a pass:
+    :func:`sudo_scan_incomplete` reports it, and only a person may approve the command."""
     if not _may_request_sudo_stdin(command) or _sudo_password_configured():
         return (False, None)
+    complete = True
     try:
         with _parser_budget.parser_budget(command):
-            return _scan(command)
+            verdict = _scan(command)
     except (RecursionError, _parser_budget.ParserBudgetExceeded):
-        if _SUDO_STDIN_FALLBACK_RE.search(command):
-            return (True, SUDO_STDIN_DESCRIPTION)
-        return (False, None)
+        complete = False
+        verdict = (True, SUDO_STDIN_DESCRIPTION) if _SUDO_STDIN_FALLBACK_RE.search(command) else (False, None)
+    _parser_budget.record_scan(command, complete, "sudo")
+    return verdict
+
+
+def sudo_scan_incomplete(command: str) -> bool:
+    """True when the guard applies to *command* and its scan stopped before reading all of it."""
+    if not _may_request_sudo_stdin(command) or _sudo_password_configured():
+        return False
+    complete = _parser_budget.recorded_scan(command, "sudo")
+    if complete is None:
+        check_sudo_stdin_guard(command)
+        complete = _parser_budget.recorded_scan(command, "sudo")
+    return complete is False
