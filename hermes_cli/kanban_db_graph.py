@@ -282,7 +282,8 @@ def decompose_triage_task(
     return child_ids
 
 
-#: ``scheduled`` is parked until later and ``triage`` is not agreed work: neither needs its assignee now.
+#: ``scheduled`` is parked until later and ``triage`` is not agreed work: neither needs its assignee now. A
+#: ``needs_input`` card that blocked repeatedly also lands in ``triage``; that one still does (``lane_cards``).
 _LANE_STATUSES = ("todo", "ready", "running", "review", "blocked")
 
 
@@ -294,7 +295,8 @@ def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
     marks = ",".join("?" * len(_LANE_STATUSES))
     with connect_closing(board=board, readonly=True) as conn:
         cards = conn.execute(
-            f"SELECT id, title, body, session_id, created_at FROM tasks WHERE assignee = ? AND status IN ({marks})",
+            "SELECT id, title, body, session_id, created_at FROM tasks WHERE assignee = ? "
+            f"AND (status IN ({marks}) OR (status = 'triage' AND block_kind = 'needs_input'))",
             (assignee, *_LANE_STATUSES)).fetchall()
         return [{**dict(card), "waiting": [row["title"] for row in conn.execute(
             "SELECT c.title FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ? "

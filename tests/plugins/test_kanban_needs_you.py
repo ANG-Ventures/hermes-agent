@@ -111,6 +111,16 @@ def test_only_owner_cards_that_wait_on_the_owner(client, home):
     assert not any(o["recommended"] for o in rows[0]["options"])
 
 
+def test_triage_shows_only_the_card_that_kept_blocking_on_the_owner(client, home):
+    _on(home)
+    with kbc.connect(board="default") as conn:
+        kb.create_task(conn, title="Loose idea", assignee="human:alex", triage=True)
+        stuck = kb.create_task(conn, title="Pick a vendor", assignee="human:alex", triage=True)
+        conn.execute("UPDATE tasks SET block_kind = 'needs_input' WHERE id = ?", (stuck,))
+        conn.commit()
+    assert [r["question"] for r in client.get(URL).json()["rows"]] == ["Pick a vendor"]
+
+
 def test_chat_link_comes_from_the_asking_session(client, home):
     from persistence.conversation.sessions import NewSession
     from persistence_assembly import open_persistence, profile_scope

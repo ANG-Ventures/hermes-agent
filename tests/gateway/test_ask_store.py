@@ -70,6 +70,24 @@ async def test_typed_question_is_saved_then_closed_by_the_chat_that_asked(listed
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_bot, asked", [(False, "999"), (True, "")])
+async def test_a_bot_that_started_the_turn_is_not_saved_as_the_person_asked(listed, is_bot, asked):
+    adapter, _ = _chat()
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id="999", is_bot=is_bot)
+    await adapter.send_ask("c", [{**QUESTION, "prefix": "", "ref": "r1"}], source=source, session_key="s")
+    assert ask_store.load(_files()[0])["user_id"] == asked
+
+
+@pytest.mark.asyncio
+async def test_switching_the_list_off_also_stops_closing(listed):
+    adapter, call = _chat()
+    ids = (await _ask(adapter, call, QUESTION))["ids"]
+    (get_hermes_home() / "config.yaml").write_text("dashboard:\n  kanban:\n    needs_you: ''\n")
+    assert "switched off" in call({"close": ids})["error"]
+    assert len(_files()) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_question_that_could_not_be_sent_is_not_listed(listed):
     adapter, call = _chat()
     adapter.send.return_value = SendResult(success=False, error="down")

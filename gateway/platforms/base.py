@@ -3582,7 +3582,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         result = await self.send(chat_id=chat_id, content=ask_store.typed_text(questions), metadata=metadata)
         if result.success:
             await asyncio.to_thread(
-                ask_store.save_typed, self._asks_dir, questions, user_id=source.user_id, session_key=session_key)
+                ask_store.save_typed, self._asks_dir, questions, session_key=session_key,
+                user_id="" if source.is_bot else source.user_id)  # a bot that started the turn is not who is asked
         return result
 
     async def send_private_notice(

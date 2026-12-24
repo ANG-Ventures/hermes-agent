@@ -172,6 +172,8 @@ def _list_fields(questions: list[dict], prose: Callable) -> tuple:
 
 
 def _close(refs, questions, close_callback: Optional[Callable]) -> str:
+    if not ask_store.owner_lane():  # a conversation keeps the schema it started with, also after the switch goes off
+        return tool_error("The list of open questions is switched off.")
     if questions:
         return tool_error("Send close on its own, without questions.")
     if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
