@@ -1613,6 +1613,13 @@
     return safe.find(function (e) { return !e.card; }) || safe[0] || null;
   }
 
+  // The address of the board itself: ``view`` would open the list again.
+  function boardUrl(href) {
+    const url = new URL(href);
+    url.searchParams.delete("view");
+    return url.href;
+  }
+
   function NeedsYouRow(props) {
     const { t } = useI18n();
     const row = props.row;
@@ -1644,7 +1651,7 @@
         h("div", { className: "hermes-kanban-needs-links" },
           chat && chat.url ? h("a", Object.assign({ href: chat.url }, ext), tx(t, "needsYou.openChat", "Open the chat")) : null,
           row.card ? h("a", {
-            href: taskLinkUrl(window.location.href, row.card.id, row.card.board) || window.location.href,
+            href: taskLinkUrl(boardUrl(window.location.href), row.card.id, row.card.board),
           }, tx(t, "needsYou.openCard", "Open the card")) : null,
           row.link && !row.link.image ? h("a", Object.assign({ href: row.link.url }, ext),
             tx(t, "needsYou.openPage", "See the page")) : null)),
@@ -1700,7 +1707,11 @@
       SDK.fetchJSON(`${API}/config`).then(function (c) { setOn(c.needs_you === true); }).catch(function () {});
     }, []);
     if (!on) return h(KanbanPage, null);
-    if (open) return h(ErrorBoundary, null, h(NeedsYouView, { onClose: function () { setOpen(false); } }));
+    if (open) return h(ErrorBoundary, null, h(NeedsYouView, { onClose: function () {
+      window.history.replaceState(window.history.state, "", boardUrl(window.location.href));
+      window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));  // as writeTaskLink
+      setOpen(false);
+    } }));
     return h("div", { className: "flex flex-col gap-4" },
       h("div", null, h(Button, { size: "sm", onClick: function () { setOpen(true); } },
         tx(t, "needsYou.tab", "Needs you"))),

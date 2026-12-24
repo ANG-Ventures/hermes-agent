@@ -88,7 +88,8 @@ def test_somebody_elses_question_is_left_out(client, home):
     _save(home, 1, {"question": "Mine?"})
     _save(home, 2, {"question": "Theirs?"}, user_id="77")
     _save(home, 3, {"question": "From cron?"}, user_id="system:cron")
-    assert [r["question"] for r in client.get(URL).json()["rows"]] == ["From cron?", "Mine?"]
+    _save(home, 4, {"question": "Telegram?"}, user_id="77", key="agent:main:telegram:dm:77")  # another id space
+    assert [r["question"] for r in client.get(URL).json()["rows"]] == ["Telegram?", "From cron?", "Mine?"]
 
 
 def test_only_owner_cards_that_wait_on_the_owner(client, home):
@@ -97,6 +98,9 @@ def test_only_owner_cards_that_wait_on_the_owner(client, home):
         mine = kb.create_task(conn, title="Plug the board in", assignee="human:alex",
                               body="See https://discord.com/channels/1/2 and https://x.test/page.")
         kb.create_task(conn, title="Flash the board", assignee="coder", parents=[mine])
+        found_by = kb.create_task(conn, title="Survey", assignee="coder")
+        kb.link_tasks(conn, found_by, mine, kind="derived-from")  # provenance: neither holds it back nor waits
+        kb.link_tasks(conn, mine, kb.create_task(conn, title="Side note", assignee="coder"), kind="derived-from")
         other = kb.create_task(conn, title="Order parts", assignee="coder")
         kb.create_task(conn, title="Not yet", assignee="human:alex", parents=[other])
         kb.create_task(conn, title="Somebody else", assignee="human:sam")
@@ -121,7 +125,7 @@ def test_chat_link_comes_from_the_asking_session(client, home):
         "name": "Lab / #bench", "url": "https://discord.com/channels/9/5"}
 
 
-@pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///etc/passwd", "https://", None])
+@pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///etc/passwd", "https://", "https://[::1", None])
 def test_only_web_addresses_reach_the_page(client, home, url):
     _on(home)
     _save(home, 1, {"question": "Q?", "link": url})

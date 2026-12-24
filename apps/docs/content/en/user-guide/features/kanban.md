@@ -1341,7 +1341,7 @@ Each key is optional and falls back to the shown default.
 
 You answer in the linked chat. A question that spends money or cannot be undone says so. With `discord.ask_owner_id` set, questions put to other people are left out.
 
-While the list is on, agents must say what waits on each question, and they close a question they settled another way. Running conversations pick up the changed `clarify` tool in their next session. Set the key back to `""` to turn all of it off.
+While the list is on, agents are told to say what waits on each question, and to close a question they settled another way. Running conversations can still ask, and pick up the changed `clarify` tool in their next session. Set the key back to `""` to turn all of it off.
 
 ### Security model
 

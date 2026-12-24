@@ -11,7 +11,7 @@ function fn(name) {
 }
 const h = (tag, props, ...kids) => ({ tag, props: props || {}, kids: kids.flat(9) });
 const make = new Function("h", "cn", "useI18n", "window", "URL",
-  ["tx", "taskLinkUrl", "needsYouExample", "NeedsYouRow"].map(fn).join("\n") + "\nreturn { needsYouExample, NeedsYouRow };");
+  ["tx", "taskLinkUrl", "boardUrl", "needsYouExample", "NeedsYouRow"].map(fn).join("\n") + "\nreturn { needsYouExample, NeedsYouRow };");
 const P = make(h, (...c) => c.filter(Boolean).join(" "), () => ({ t: null }),
   { location: { href: "https://k.test/kanban?view=needs-you" } }, URL);
 
@@ -37,5 +37,5 @@ assert(text(spend).includes("cannot be undone") && text(spend).includes("say “
 assert(flat(spend).some((n) => n.tag === "img" && n.props.src === "https://x.test/a.png"));
 assert(flat(spend).some((n) => n.props.href === "https://discord.com/channels/9/5"));
 const card = P.NeedsYouRow({ number: 2, row: row({ card: { id: "t_1", board: "ops" } }) });
-assert(flat(card).some((n) => (n.props.href || "").includes("task=t_1&board=ops")));
+assert(flat(card).some((n) => n.props.href === "/kanban?task=t_1&board=ops"));  // no ``view``: it would reopen the list
 console.log("PASS");

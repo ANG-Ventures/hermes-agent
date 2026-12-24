@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -17,18 +16,17 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 
 from gateway import ask_store
+from gateway.session import parse_session_key
 from persistence.core.errors import STORE_FAILURES
 from persistence_assembly import open_persistence_reader
 from hermes_cli import kanban_db
-from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.config import cfg_get
 from hermes_cli.config_effective import load_root_config
+from hermes_cli.kanban_db_graph import lane_cards
 from hermes_constants import get_default_hermes_root
 
 logger = logging.getLogger(__name__)
 
-#: ``scheduled`` is parked until later and ``triage`` is not agreed work: neither needs the owner now.
-_CARD_STATUSES = ("todo", "ready", "running", "review", "blocked")
 _URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
 _CHAT_HOSTS = ("discord.com", "discord.gg", "t.me")
 _IMAGE = (".png", ".jpg", ".jpeg", ".webp", ".gif")
@@ -37,7 +35,10 @@ _SAY_WORDS = 5
 
 def _link(url: Any) -> Optional[dict]:
     """``{"url", "image"}`` for an http(s) address, else None (the page puts it in ``href`` / ``src``)."""
-    parts = urlsplit(str(url or "").strip())
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:  # e.g. an unclosed ``[``
+        return None
     if parts.scheme not in {"http", "https"} or not parts.netloc:
         return None
     return {"url": parts.geturl(), "image": parts.path.lower().endswith(_IMAGE)}
@@ -73,7 +74,8 @@ def _questions(homes: list[Path], unread: list[str]) -> list[dict]:
                 unread.append(f"saved question {path.stem[:8]}")
                 continue
             asked_of = str(record.get("user_id") or "")
-            if owner and asked_of.isdigit() and asked_of != owner:
+            on_discord = (parse_session_key(record["session_key"]) or {}).get("platform") == "discord"
+            if owner and on_discord and asked_of.isdigit() and asked_of != owner:
                 continue  # somebody else's question
             rows += [{
                 "id": f"{record['id']}:{i}", "question": q["question"],
@@ -86,28 +88,17 @@ def _questions(homes: list[Path], unread: list[str]) -> list[dict]:
 
 
 def _board_cards(slug: str, lane: str) -> list[dict]:
-    marks = ",".join("?" * len(_CARD_STATUSES))
-    with closing(kbc.connect(board=slug, readonly=True)) as conn:
-        cards = conn.execute(
-            f"SELECT id, title, body, session_id, created_at FROM tasks WHERE lower(assignee) = ? AND status IN ({marks})",
-            (lane, *_CARD_STATUSES)).fetchall()
-        rows = []
-        for card in cards:
-            if not kanban_db._parents_satisfied(conn, card["id"]):
-                continue  # waits on another card, not on the owner
-            waiting = [r["title"] for r in conn.execute(
-                "SELECT c.title FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ? "
-                "AND l.kind IN (?, ?) AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
-                (card["id"], *kanban_db.GATING_LINK_KINDS))]
-            links = [link for url in _URL.findall(card["body"] or "") if (link := _link(url.rstrip(".,;:")))
-                     and urlsplit(link["url"]).hostname not in _CHAT_HOSTS]
-            rows.append({
-                "id": f"{slug}:{card['id']}", "question": card["title"],
-                "options": _options(["Done", "Not today"], recommend=False), "irreversible": False,
-                "blocks": "; ".join(waiting) or None, "link": links[0] if links else None,
-                "asked_at": card["created_at"], "card": {"id": card["id"], "board": slug},
-                "session": {"id": card["session_id"]},
-            })
+    rows = []
+    for card in lane_cards(slug, lane):
+        links = [link for url in _URL.findall(card["body"] or "") if (link := _link(url.rstrip(".,;:")))
+                 and urlsplit(link["url"]).hostname not in _CHAT_HOSTS]
+        rows.append({
+            "id": f"{slug}:{card['id']}", "question": card["title"],
+            "options": _options(["Done", "Not today"], recommend=False), "irreversible": False,
+            "blocks": "; ".join(card["waiting"]) or None, "link": links[0] if links else None,
+            "asked_at": card["created_at"], "card": {"id": card["id"], "board": slug},
+            "session": {"id": card["session_id"]},
+        })
     return rows
 
 

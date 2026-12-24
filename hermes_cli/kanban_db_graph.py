@@ -280,3 +280,24 @@ def decompose_triage_task(
     if auto_promote:
         recompute_ready(conn)
     return child_ids
+
+
+#: ``scheduled`` is parked until later and ``triage`` is not agreed work: neither needs its assignee now.
+_LANE_STATUSES = ("todo", "ready", "running", "review", "blocked")
+
+
+def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
+    """``assignee``'s open cards on ``board`` that wait on no other card, each with ``waiting``: the titles of
+    the open cards it holds back. Read-only."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    marks = ",".join("?" * len(_LANE_STATUSES))
+    with connect_closing(board=board, readonly=True) as conn:
+        cards = conn.execute(
+            f"SELECT id, title, body, session_id, created_at FROM tasks WHERE assignee = ? AND status IN ({marks})",
+            (assignee, *_LANE_STATUSES)).fetchall()
+        return [{**dict(card), "waiting": [row["title"] for row in conn.execute(
+            "SELECT c.title FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ? "
+            "AND l.kind IN (?, ?) AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
+            (card["id"], *_kb.GATING_LINK_KINDS))]}
+            for card in cards if _kb._parents_satisfied(conn, card["id"])]

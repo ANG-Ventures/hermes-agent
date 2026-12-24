@@ -6,6 +6,7 @@ import copy
 import json
 import uuid
 from typing import Any, Callable, Dict, Optional
+from urllib.parse import urlsplit
 
 from approval.human_input_hooks import ClarifyQuestion, human_input_request
 from gateway import ask_store
@@ -147,17 +148,25 @@ def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
     return asks, None
 
 
+def _is_web_address(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme in {"http", "https"} and bool(parts.netloc)
+
+
 def _list_fields(questions: list[dict], prose: Callable) -> tuple:
-    """What the "Needs you" list shows beside each question -> ``(fields, error)``."""
+    """What the "Needs you" list shows beside each question -> ``(fields, error)``. ``blocks`` may be missing:
+    a conversation keeps the schema it started with, which has no such field if the list was off then."""
     fields = []
     for index, item in enumerate(questions):
         blocks, link = str(item.get("blocks") or "").strip(), str(item.get("link") or "").strip()
-        if not blocks or len(blocks) > ASK_QUESTION_CHARS:
-            return None, (f"questions[{index}].blocks is required with wait=false: say in up to {ASK_QUESTION_CHARS} "
-                          "characters what waits on the answer, or that nothing does.")
-        if link and not link.startswith(("https://", "http://")):
+        if len(blocks) > ASK_QUESTION_CHARS:
+            return None, f"questions[{index}].blocks allows {ASK_QUESTION_CHARS} characters."
+        if link and not _is_web_address(link):
             return None, f"questions[{index}].link must be an http(s) address the user can open."
-        fields.append({"ref": uuid.uuid4().hex[:8], "blocks": prose([blocks])[0], "link": link or None,
+        fields.append({"ref": uuid.uuid4().hex[:8], "blocks": prose([blocks])[0] if blocks else None, "link": link or None,
                        "hands_on": bool(item.get("hands_on"))})
     return fields, None
 

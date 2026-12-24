@@ -351,9 +351,15 @@ def post_ask(runner, questions: list[dict]) -> bool:
     if not adapter:
         return False
 
+    queued = list(questions)  # ``close_asks`` takes a question out again until it is posted
+    runner._queued_asks = [*getattr(runner, "_queued_asks", ()), queued]
+
     async def _post() -> None:
+        runner._queued_asks.remove(queued)
+        if not queued:
+            return
         result = await (runner._status_adapter_now() or adapter).send_ask(
-            ctx._status_chat_id, questions, source=ctx.source, session_key=ctx.session_key,
+            ctx._status_chat_id, queued, source=ctx.source, session_key=ctx.session_key,
             metadata=ctx._status_thread_metadata)
         if not result.success:
             logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
@@ -365,4 +371,11 @@ def post_ask(runner, questions: list[dict]) -> bool:
 def close_asks(runner, refs: list[str]) -> Optional[dict]:
     """``clarify(close=[...])``: the asking agent settled or dropped these. None when this turn has no chat."""
     adapter = _ask_adapter(runner)
-    return ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key) if adapter else None
+    if not adapter:
+        return None
+    result = ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key)
+    for queued in getattr(runner, "_queued_asks", ()):  # asked this turn, not posted yet
+        result["closed"] += [q["ref"] for q in queued if q.get("ref") in refs]
+        queued[:] = [q for q in queued if q.get("ref") not in refs]
+        result["open"] += [{"id": q["ref"], "question": q["question"]} for q in queued if q.get("ref")]
+    return result

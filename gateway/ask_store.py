@@ -32,12 +32,12 @@ LOCK = threading.Lock()  # read-modify-write of a record; taps and closes can ra
 
 
 def owner_lane() -> str:
-    """The owner's card lane when the "Needs you" list is on, else ``""``. ``true`` means ``human``."""
+    """The owner's card lane when the "Needs you" list is on, else ``""``."""
     try:
         value = cfg_get(load_root_config(), "dashboard", "kanban", "needs_you")
     except RootConfigUnavailable:
         return ""
-    lane = "human" if value is True else str(value or "").strip().lower()
+    lane = str(value or "").strip().lower()
     return lane if lane == "human" or (lane.startswith("human:") and lane != "human:") else ""
 
 
@@ -115,14 +115,16 @@ def close(directory: Path, refs: list[str], *, session_key: str) -> dict:
         for path, record in records(directory):
             if record is None or record["session_key"] != session_key:
                 continue
-            mine = [q for q in record["questions"] if q.get("ref") and is_open(q)]
-            hit = [q for q in mine if q["ref"] in refs]
-            for question in hit:
+            # A question saved while the list was off has no ``ref``: its place in the record names it.
+            mine = [(q.get("ref") or f"{record['id'][:8]}-{i}", q)
+                    for i, q in enumerate(record["questions"]) if is_open(q)]
+            hit = [(ref, q) for ref, q in mine if ref in refs]
+            for ref, question in hit:
                 question["closed_at"] = time.time()
-                closed.append(question["ref"])
+                closed.append(ref)
             if hit:
                 write_or_drop(path, record)
-            still_open += [{"id": q["ref"], "question": q["question"]} for q in mine if is_open(q)]
+            still_open += [{"id": ref, "question": q["question"]} for ref, q in mine if is_open(q)]
     if closed:
         logger.info("questions closed by the asking agent: %s session=%s", ", ".join(closed), session_key)
     return {"closed": closed, "open": still_open}

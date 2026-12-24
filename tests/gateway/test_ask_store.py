@@ -77,7 +77,46 @@ async def test_a_question_that_could_not_be_sent_is_not_listed(listed):
     assert _files() == []
 
 
-@pytest.mark.parametrize("bad, names", [({"blocks": ""}, "blocks"), ({"link": "javascript:x"}, "link")])
+@pytest.mark.asyncio
+async def test_question_closed_before_the_turn_ends_is_never_posted(listed):
+    adapter, call = _chat()
+    first, second = call({"wait": False, "questions": [QUESTION, {**QUESTION, "question": "Q2?"}]})["ids"]
+    assert call({"close": [first]}) == {"closed": [first], "open": [{"id": second, "question": "Q2?"}]}
+    await adapter.pop_post_delivery_callback("s", generation=3)()
+    assert "Q2?" in adapter.send.await_args.kwargs["content"]
+    assert QUESTION["question"] not in adapter.send.await_args.kwargs["content"]
+    assert [q["question"] for q in ask_store.load(_files()[0])["questions"]] == ["Q2?"]
+    assert call({"close": []})["open"] == [{"id": second, "question": "Q2?"}]
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_posted_when_every_question_was_closed_first(listed):
+    adapter, call = _chat()
+    call({"close": call({"wait": False, "questions": [QUESTION]})["ids"]})
+    await adapter.pop_post_delivery_callback("s", generation=3)()
+    adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_conversation_with_the_stock_schema_can_still_ask(listed):
+    adapter, call = _chat()
+    result = await _ask(adapter, call, {k: v for k, v in QUESTION.items() if k != "blocks"})
+    assert result["outcome"] == "posted" and len(result["ids"]) == 1
+    assert len(_files()) == 1
+
+
+def test_question_saved_before_the_list_was_on_can_be_closed(listed):
+    adapter, call = _chat()
+    record = ask_store.new_record([{"question": "Old?", "choices": ["A", "B"], "irreversible": False, "prefix": ""}],
+                                  user_id="1", session_key="s")
+    ask_store.write(adapter._asks_dir / f"{record['id']}.json", record)
+    [found] = call({"close": []})["open"]
+    assert found["question"] == "Old?"
+    assert call({"close": [found["id"]]}) == {"closed": [found["id"]], "open": []}
+    assert _files() == []
+
+
+@pytest.mark.parametrize("bad, names", [({"blocks": "x" * 281}, "blocks"), ({"link": "javascript:x"}, "link"), ({"link": "https://[::1"}, "link")])
 def test_unusable_list_fields_are_rejected(listed, bad, names):
     _, call = _chat()
     assert names in call({"wait": False, "questions": [{**QUESTION, **bad}]})["error"]
