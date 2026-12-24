@@ -96,7 +96,8 @@ def _keeps(value: Any) -> bool:
 
 def derive_config(cfg: dict) -> dict:
     """The loop's config: the profile's without cron, gateway and platform blocks, on the local terminal, behind the
-    host's gate. Board calls are left out of the host gate's matcher: the Studio's gate judges them here."""
+    host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the Studio's
+    gate judges the board calls here."""
     from gateway.config import Platform, platform_value
     platforms = {p.value for p in Platform} | Platform._bundled_plugin_platforms()[0]
     out = {k: v for k, v in cfg.items()
@@ -105,10 +106,8 @@ def derive_config(cfg: dict) -> dict:
     if isinstance(out.get("platform_toolsets"), dict):
         out["platform_toolsets"] = {k: v for k, v in out["platform_toolsets"].items() if k == "cli"}
     out["terminal"] = {**(out.get("terminal") or {}), "backend": "local"}
-    gates = [e for e in ((cfg.get("hooks") or {}).get("pre_tool_call") or []) if isinstance(e, dict)] or [{}]
-    out["hooks"] = {"pre_tool_call": [
-        {"command": f"/usr/bin/python3 -I {HOST_GATE}", "matcher": f"(?!kanban_)(?:{e.get('matcher') or '.*'})",
-         "timeout": e.get("timeout", 10), "fail_closed": True} for e in gates]}
+    out["hooks"] = {"pre_tool_call": [{"command": f"/usr/bin/python3 -I {HOST_GATE}", "matcher": "(?!kanban_).*",
+                                       "timeout": 10, "fail_closed": True}]}
     return out
 
 
@@ -128,6 +127,26 @@ def _plugin_file(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
     return None if skip or name.startswith("test_") else info
 
 
+def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
+    """Add ``home/rel``, following links only inside it: a link that resolves anywhere else, and ``auth.json`` under
+    any name, is skipped and logged. The profile's ``plugins`` directory itself may be a link (it is, fleet-wide)."""
+    top, _, rest = rel.partition("/")
+    root = (home / top).resolve() / rest if rest else home.resolve() / rel
+    auth = home / "auth.json"
+
+    def own(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+        path = root / info.name[len(rel):].lstrip("/")
+        real = path.resolve()
+        if (root.resolve() != root or not real.is_relative_to(root) or "auth.json" in (path.name, real.name)
+                or (auth.exists() and real.samefile(auth))):
+            _log(f"not sent: {info.name} (resolves to {real})")
+            return None
+        return _plugin_file(info)
+
+    if root.exists():
+        tar.add(root, arcname=rel, filter=own)
+
+
 def home_tar(home: Path) -> bytes:
     """The per-run home: derived config, soul, and the provider and enabled plugins (the model lane is one of them)."""
     import hermes_yaml as yaml
@@ -141,18 +160,20 @@ def home_tar(home: Path) -> bytes:
         tar.addfile(info, io.BytesIO(text))
         plugins = (cfg.get("plugins") or {}).get("enabled") or []
         for rel in ("SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)):
-            if ".." not in rel and (home / rel).exists():
-                tar.add(home / rel, arcname=rel, filter=_plugin_file)
+            if ".." not in rel:
+                _add_own_files(tar, home, rel)
     return out.getvalue()
 
 
 def ssh_argv(commit: str, task_id: str) -> list[str]:
     """The one connection. The host starts only the named commit's generation, with its environment and the gate;
     anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
-    from hermes_cli.kanban_worker_pool import _ssh_argv
-    env = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])["env"]
-    host = SimpleNamespace(ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
-                           target=f"{env['TERMINAL_SSH_USER']}@{env['TERMINAL_SSH_HOST']}")
+    from hermes_cli.kanban_worker_pool import PoolHost, _ssh_argv
+    placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
+    env = placed["env"]
+    host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
+                    ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
+                    slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
     boot = ("import sys; sys.path.insert(0, sys.argv.pop()); "
             "from hermes_cli.kanban_loop_remote import main; main()")
     # The task assignment is spelled out: fleet-worker-shell picks the session's TMPDIR from it.
@@ -260,22 +281,25 @@ class Stub:
 
 def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
     """Send ``start``, answer requests until the pipe ends, and return this process's exit code."""
+    to_loop, from_loop = proc.stdin, proc.stdout
+    assert to_loop is not None and from_loop is not None, "the loop's connection is two pipes"
+
     def send(value: Any) -> None:
-        proc.stdin.write(json.dumps(value).encode() + b"\n")
-        proc.stdin.flush()
+        to_loop.write(json.dumps(value).encode() + b"\n")
+        to_loop.flush()
 
     try:
         send(start)
         # After the receipt the wait is bounded: a process the loop left behind can hold the channel open.
-        while stub.code is None or select.select([proc.stdout], [], [], EXIT_WAIT_SECONDS)[0]:
-            line = proc.stdout.readline()
+        while stub.code is None or select.select([from_loop], [], [], EXIT_WAIT_SECONDS)[0]:
+            line = from_loop.readline()
             if not line:
                 break
             send({"answer": stub.answer(json.loads(line))})
     except (BrokenPipeError, ConnectionResetError, json.JSONDecodeError) as exc:
         _log(f"connection broke: {type(exc).__name__}")
     try:
-        proc.stdin.close()
+        to_loop.close()
     except OSError:
         pass
     try:

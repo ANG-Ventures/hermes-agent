@@ -128,6 +128,7 @@ NAMED = {
         "hermes_cli/goal_judge_chain.py": "_stop",
         "hermes_cli/kanban_db.py": "_reap_run_env_escapees _reap_worker_session",
         "hermes_cli/kanban_db_dispatch.py": "_stop_own_spawn",
+        "hermes_cli/kanban_loop_remote.py": "end_process_group",
         "hermes_cli/kanban_survivor.py": "_kill_group",
         "hermes_cli/kanban_worktree_add.py": "_kill_group",
         "hermes_cli/main_dashboard.py": "_restart_launchd_job",

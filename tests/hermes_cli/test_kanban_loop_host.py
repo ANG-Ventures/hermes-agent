@@ -178,6 +178,27 @@ def test_one_tick_beats_and_brings_the_operators_note(card, tmp_path, monkeypatc
         assert kb.get_task(conn, card).last_heartbeat_at
 
 
+def test_an_exit_receipt_the_stub_did_not_answer_is_reported_again(card, tmp_path, monkeypatch):
+    receipt = tmp_path / "exit.json"
+    monkeypatch.setenv("HERMES_KANBAN_EXIT_FILE", str(receipt))
+    code, seen = _serve(tmp_path, """
+        r.forward_board(link)
+        from hermes_cli import kanban_worker_exit
+        send = link.request
+        def busy(op, **kw):
+            raise r.LinkClosed(op)              # another request held the connection past the wait
+        link.request = busy
+        kanban_worker_exit.write_exit_status(5)
+        seen["unanswered"] = link.receipt
+        link.request = send
+        kanban_worker_exit.report_exit(SystemExit(5))       # what main() does while there is no receipt
+        seen["answered"] = link.receipt
+        save()
+    """)
+    assert (seen["unanswered"], seen["answered"], code) == (False, True, 5)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["exit_code"] == 5
+
+
 def test_end_of_file_is_an_infrastructure_exit_until_the_fourth_loss(card, tmp_path):
     script = """
         r.forward_board(link)
@@ -262,8 +283,17 @@ def test_derived_config_has_no_cron_gateway_or_platform_block_and_no_mac_path():
                                               "${HOME}/.hermes-worker/skills-shared/coding"]
     hook, = out["hooks"]["pre_tool_call"]
     assert hook["command"] == f"/usr/bin/python3 -I {stub_mod.HOST_GATE}" and hook["fail_closed"] is True
-    assert re.fullmatch(hook["matcher"], "terminal") and not re.fullmatch(hook["matcher"], "kanban_block")
     assert cfg["terminal"]["backend"] == "ssh"          # the live config is not edited
+
+
+@pytest.mark.parametrize("hooks", [None, {}, {"pre_tool_call": [{"command": "g", "matcher": "^kanban_"}]},
+                                   {"pre_tool_call": [{"command": "g", "matcher": "terminal"}, {"command": "h"}]}])
+def test_the_host_gate_judges_every_call_but_the_boards_whatever_the_profile_matches(hooks):
+    from agent.shell_hooks.spec import _parse_hooks_block
+    spec, = _parse_hooks_block(stub_mod.derive_config({"hooks": hooks})["hooks"])
+    assert stub_mod.HOST_GATE in spec.command and spec.fail_closed
+    assert all(spec.matches_tool(n) for n in ("terminal", "execute_code", "read_file", "web_search", "mcp__x__y"))
+    assert not spec.matches_tool("kanban_block")
 
 
 def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monkeypatch):
@@ -280,6 +310,41 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
         assert set(tar.getnames()) == {"config.yaml", "SOUL.md"}      # neither .env nor auth.json
+
+
+def test_a_link_out_of_the_sent_files_is_skipped_and_named(card, home, tmp_path, capsys):
+    """The live layout (``plugins`` is one link for every profile) is sent; a link inside it that leaves is not."""
+    import io
+    import tarfile
+    profile, shared = home / "profiles" / "alpha", tmp_path / "shared-plugins"
+    lane = shared / "model-providers"
+    (lane / "claude-x").mkdir(parents=True)
+    (lane / "claude-x" / "lane.py").write_text("LANE", encoding="utf-8")
+    (lane / "inside.py").symlink_to("claude-x/lane.py")
+    secret = profile / "auth.json"
+    secret.write_text("TOKEN", encoding="utf-8")
+    (profile / ".env").write_text("K=TOKEN", encoding="utf-8")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "other.txt").write_text("TOKEN", encoding="utf-8")
+    (lane / "a.json").symlink_to(secret)
+    (lane / "b").symlink_to(outside)
+    os.link(secret, lane / "c.json")
+    (lane / "auth.json").write_text("TOKEN", encoding="utf-8")
+    (shared / "whole-home").symlink_to(profile)
+    (profile / "plugins").symlink_to(shared)
+    (profile / "SOUL.md").unlink(missing_ok=True)
+    (profile / "SOUL.md").symlink_to(secret)
+    (profile / ".no-bundled-skills").symlink_to(profile / ".env")
+    (profile / "config.yaml").write_text("plugins:\n  enabled: [whole-home, absent]\n", encoding="utf-8")
+    with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
+        sent = {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}
+    assert set(sent) == {"config.yaml", "plugins/model-providers/claude-x/lane.py", "plugins/model-providers/inside.py"}
+    assert sent["plugins/model-providers/inside.py"] == b"LANE" and not any(b"TOKEN" in v for v in sent.values())
+    log = capsys.readouterr().out
+    for name in ("SOUL.md", ".no-bundled-skills", "plugins/whole-home", *(
+            f"plugins/model-providers/{n}" for n in ("a.json", "b", "c.json", "auth.json"))):
+        assert f"not sent: {name} " in log
 
 
 def test_one_connection_names_the_commit(monkeypatch, tmp_path):

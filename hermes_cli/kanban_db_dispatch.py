@@ -8649,10 +8649,9 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
-        _host_loop = _loops_on_host(conn, row["id"], row["body"], placed_host)
-        if not _host_loop:
-            _start_held = _sap.load_hold(book=True)  # counts this start: a burst stops inside one tick
-        if _start_held is not None and force_host is None and not _host_loop:
+        # Booking counts this start: a burst stops inside one tick. A host loop is not a start here.
+        _start_held = None if _loops_on_host(conn, row["id"], row["body"], placed_host) else _sap.load_hold(book=True)
+        if _start_held is not None and force_host is None:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
             result.placement_waits[row["id"]] = _start_held
@@ -9253,10 +9252,9 @@ def _dispatch_once_locked(
             if _review_origin_host is None:
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
-        _host_loop = _loops_on_host(conn, row["id"], row["body"], _review_origin_host)
-        if not _host_loop:
-            _start_held = _start_held or _sap.load_hold(book=not dry_run)
-        if _start_held is not None and not _host_loop:
+        _start_held = None if _loops_on_host(conn, row["id"], row["body"], _review_origin_host) else (
+            _start_held or _sap.load_hold(book=not dry_run))
+        if _start_held is not None:
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)
             result.placement_waits[row['id']] = _review_deny_waits[row['id']] = _start_held

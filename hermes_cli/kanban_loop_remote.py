@@ -36,6 +36,7 @@ class Link:
         self._in, self._out = os.fdopen(rfd, "rb"), os.fdopen(wfd, "wb")
         self._lock, self._answers = threading.Lock(), queue.SimpleQueue()
         self.closed = False
+        self.receipt = False        # the stub has answered this run's exit receipt
 
     def read_start(self) -> dict:
         return json.loads(self._in.readline())
@@ -70,9 +71,9 @@ class Link:
 
 
 def end_process_group() -> None:
-    os.killpg(0, signal.SIGTERM)
+    os.killpg(0, signal.SIGTERM)  # windows-footgun: ok — pool hosts are POSIX; this process leads the group
     time.sleep(END_GRACE_SECONDS)
-    os.killpg(0, signal.SIGKILL)
+    os.killpg(0, signal.SIGKILL)  # windows-footgun: ok — as above
 
 
 def forward_board(link: Link) -> None:
@@ -119,27 +120,28 @@ def forward_board(link: Link) -> None:
         notes.clear()
         return True
 
-    kt.heartbeat_current_worker_from_env, kt.inject_new_comments_from_env = heartbeat, tick
+    vars(kt).update(heartbeat_current_worker_from_env=heartbeat, inject_new_comments_from_env=tick)
 
     def quiet(op: str, **fields: Any) -> Any:
         with contextlib.suppress(LinkClosed):
             return link.request(op, wait=3, **fields)    # may run in a signal handler that interrupted a request
 
     def exit_status(code, failure_reason=None, exit_class=None, model_turn_completed=False) -> None:
-        link.receipt = True
-        quiet("exit", code=code, failure_reason=failure_reason, exit_class=exit_class,
-              model_turn_completed=model_turn_completed)
+        with contextlib.suppress(LinkClosed):            # not answered: main() reports again on its way out
+            link.request("exit", wait=3, code=code, failure_reason=failure_reason, exit_class=exit_class,
+                         model_turn_completed=model_turn_completed)
+            link.receipt = True
 
     def refusal(result: Any) -> bool:
         if not (isinstance(result, dict) and result.get("failed")):
             return False
         return bool(quiet("refusal", result={k: result.get(k) for k in ("failed", "error_code", "error")}))
 
-    kanban_worker_exit.write_exit_status = exit_status
-    kanban_worker_exit.block_on_safeguard_refusal = refusal
-    kanban_worker_exit.block_on_rail_absent = lambda message: bool(quiet("absent", message=str(message or "")))
-    turn_finalizer._record_kanban_budget_exhausted = (
-        lambda _task, used, limit, _logger: quiet("budget", used=used, max=limit))
+    vars(kanban_worker_exit).update(
+        write_exit_status=exit_status, block_on_safeguard_refusal=refusal,
+        block_on_rail_absent=lambda message: bool(quiet("absent", message=str(message or ""))))
+    vars(turn_finalizer).update(
+        _record_kanban_budget_exhausted=lambda _task, used, limit, _logger: quiet("budget", used=used, max=limit))
 
 
 def send_transcript_home(link: Link, home: Path) -> None:
@@ -173,7 +175,7 @@ def main() -> None:
     os.dup2(2, 1)
     with contextlib.suppress(PermissionError):
         # detached-spawn: ok — no child: this process leads the group it ends itself when its connection closes
-        os.setsid()
+        os.setsid()  # windows-footgun: ok — pool hosts are POSIX
     start = link.read_start()
     check_ready(start)
     home = make_home(start, Path.home() / ".hermes-worker" / "runs")
@@ -183,7 +185,6 @@ def main() -> None:
                       HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub")
     os.chdir(os.environ["HERMES_KANBAN_WORKSPACE"])
     link.watch()
-    link.receipt = False
     link.request("hello", home=str(home), transcript=str(home / "state.db"))
     sys.argv = ["hermes", *start["argv"]]
     ended: Optional[BaseException] = None
