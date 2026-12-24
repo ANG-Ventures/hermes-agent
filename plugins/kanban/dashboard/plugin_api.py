@@ -30,9 +30,7 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from hermes_cli import kanban_db
-from hermes_cli import kanban_event_status
-from hermes_cli import kanban_workflow
+from hermes_cli import kanban_db, kanban_event_status, kanban_needs_you, kanban_workflow
 from hermes_cli.kanban_identity import safe_comment_provenance
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
@@ -1573,7 +1571,9 @@ def get_config():
         "default_tenant": k_cfg.get("default_tenant") or "",
         "lane_by_profile": bool(k_cfg.get("lane_by_profile", True)),
         "include_archived_by_default": bool(k_cfg.get("include_archived_by_default", False)),
-        "render_markdown": bool(k_cfg.get("render_markdown", True))}
+        "render_markdown": bool(k_cfg.get("render_markdown", True)), "needs_you": kanban_needs_you.enabled()}
+
+router.add_api_route("/needs-you", kanban_needs_you.endpoint)
 
 
 # --- Home-channel subscriptions (per-task, per-platform toggles) -------------
