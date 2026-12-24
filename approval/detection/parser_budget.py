@@ -36,7 +36,7 @@ from approval.detection.ansi_c import _is_shell_comment_start
 MAX_SCAN_UNITS, SCAN_UNITS_PER_CHAR = 4_000_000, 16
 # CPU seconds one detection call may use. Rule searches are not steps, so the budget above does not see them. CPU and
 # not wall clock: a busy host must not change a verdict. Checked between searches, before a command word's arguments are
-# lexed and whenever steps are charged, so a call can overrun by one such piece of work.
+# lexed and every few thousand charged steps, so a call can overrun by one such piece of work.
 SCAN_CPU_SECONDS = 10.0
 
 _active: contextvars.ContextVar[_Budget | None] = contextvars.ContextVar("approval_parser_budget", default=None)
@@ -61,10 +61,12 @@ class _Budget:
         self.memo: dict[tuple, object] = {}
 
     def spend(self, units: int) -> None:
+        before = self.remaining
         self.remaining -= units
         if self.remaining < 0:
             raise ParserBudgetExceeded
-        self.check_time()
+        if before >> 12 != self.remaining >> 12:  # every 4,096 steps: reading the clock costs more than a step
+            self.check_time()
 
     def check_time(self) -> None:
         if time.thread_time() > self.deadline:

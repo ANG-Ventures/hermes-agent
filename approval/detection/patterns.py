@@ -227,7 +227,6 @@ HARDLINE_PATTERNS = [
 
 # Pre-compiled at module load so the hot-path matcher never pays the cold re.compile fan-out
 # (re._cache can be evicted by unrelated regex work).
-
 # Positionless hardline rules matched against quote-masked variants (see above).
 _QUOTE_MASKED_HARDLINE_DESCRIPTIONS = frozenset({"redirect to raw block device", "fork bomb"})
 HARDLINE_PATTERNS_COMPILED = [

@@ -134,6 +134,7 @@ def _scan(command: str) -> tuple:
     capped: list[str] = []
     variants = itertools.chain((command,), hardline_detection_variants(command, capped=capped))
     for variant in itertools.chain.from_iterable(dict.fromkeys((v, _case_bodies_marked(v))) for v in variants):
+        _parser_budget.check_time()
         for start, _, word in _iter_shell_command_word_spans(variant):
             name = re.split(r"[\\/]", _deobfuscate_shell_word_for_detection(word))[-1].lower()
             if name in _SUDO_WORDS and _sudo_requests_stdin(_shell_command_segment(variant, start)):
