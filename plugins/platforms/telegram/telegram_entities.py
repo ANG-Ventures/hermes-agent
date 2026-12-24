@@ -148,7 +148,10 @@ def _code_point_index(text: str, utf16_offset: int) -> int | None:
 
 
 def typed_text(message: Any) -> str:
-    """What the sender typed in *message* (text or caption, as sent), without the blocks he formatted as a quote."""
+    """What the sender typed in *message* (text or caption, as sent), without the blocks he formatted as a quote.
+    "" for a message an inline bot wrote for him (``via_bot``)."""
+    if getattr(message, "via_bot", None):
+        return ""
     text = getattr(message, "text", None)
     entities = getattr(message, "entities", None) if text else getattr(message, "caption_entities", None)
     text = text or getattr(message, "caption", None)
