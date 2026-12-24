@@ -1235,6 +1235,7 @@ platform:
       negate: "لا"
       other: "✏️ أخرى (اكتب الإجابة)"
       clarify_already_answered: "تمت الإجابة على هذه المطالبة مسبقًا~"
+      clarify_not_delivered: "لم يتم تسليم إجابتك. اضغط مرة أخرى بعد لحظات."
       answered_by: "أجاب {user}: {choice}"
       awaiting_typed: "في انتظار ردّ مكتوب من {user}…"
     picker:

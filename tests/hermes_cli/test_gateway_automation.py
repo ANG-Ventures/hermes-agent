@@ -82,6 +82,36 @@ def test_a_real_event_reaches_the_gateways_goal(cli, monkeypatch):
     assert not goals.load_goal(cli.cli.session_id).report_quiet
 
 
+def test_quiet_reports_survives_the_cli_turn_that_called_it(cli, monkeypatch):
+    """Prism ae20b454afb9 on the gateway-backed CLI: the proxy carries when the turn began."""
+    import queue
+    from hermes_cli.gateway_agent import GatewayAgent
+    from hermes_cli.goals import manager as goals
+    monkeypatch.setattr(goals, 'judge_goal', lambda *a, **k: ('continue', 'more to do', False, None, False))
+    viewer = cli.cli
+    viewer._last_assistant_response_text = lambda: 'ok'
+    viewer.conversation_history = [{'role': 'user', 'content': 'anything out?'}]
+    viewer._get_goal_manager().set('ship it')
+    goals.GoalManager(viewer.session_id).set_report_minutes(60)
+    agent = viewer.agent = GatewayAgent.__new__(GatewayAgent)
+    agent.session_id, agent.session_api_calls = viewer.session_id, 0
+    calls_quiet = [True, False]
+
+    def submitted(self, turn):  # the turn is running: stands in for the gateway's agent
+        if calls_quiet.pop(0):
+            goals.GoalManager(viewer.session_id).quiet_reports()
+        return 'refused'
+    monkeypatch.setattr(GatewayAgent, '_prepare_submit', submitted)
+    monkeypatch.setattr(GatewayAgent, '_drain_stale', lambda self: None)
+    monkeypatch.setattr(GatewayAgent, '_unadmitted', lambda self, *a, **k: {})
+    monkeypatch.setattr('hermes_cli.gateway_tools_notify.take_admitted_turn', lambda *a: None)
+    for quiet in (True, False):  # its own turn keeps the quiet; the next real one ends it
+        viewer._pending_input = queue.Queue()
+        agent.run_conversation('anything out?')
+        viewer._maybe_continue_goal_after_turn()
+        assert goals.load_goal(viewer.session_id).report_quiet is quiet
+
+
 def test_cli_queue_answers_only_the_question_that_was_already_pending(cli, monkeypatch):
     import queue
     from hermes_cli.goals import manager as goals

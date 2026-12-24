@@ -1235,6 +1235,7 @@ platform:
       negate: "Nein"
       other: "✏️ Sonstiges (Antwort eingeben)"
       clarify_already_answered: "Diese Abfrage wurde bereits beantwortet~"
+      clarify_not_delivered: "Deine Antwort wurde nicht zugestellt. Tippe gleich noch einmal."
       answered_by: "Beantwortet von {user}: {choice}"
       awaiting_typed: "Warte auf eingegebene Antwort von {user}…"
     picker:

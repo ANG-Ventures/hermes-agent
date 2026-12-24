@@ -165,6 +165,23 @@ async def _tell(interaction, text: str) -> None:
         logger.info("ask notice not shown: %s", exc)
 
 
+def _paused_notice(source) -> Optional[str]:
+    """The notice the runner would refuse this turn with, read in the home it checks the pause in: the
+    routed profile's, for the primary bot and for a secondary bot (``_routed_runtime_home``)."""
+    from agent.estop import paused_reply
+    from gateway.session_identity import identity_of
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    identity = identity_of(source)
+    if identity is None:
+        return paused_reply()
+    token = set_hermes_home_override(identity.runtime_home)
+    try:
+        return paused_reply()
+    finally:
+        reset_hermes_home_override(token)
+
+
 async def handle_interaction(adapter, interaction) -> None:
     """``on_interaction`` listener: every interaction arrives here, only ``ask:`` buttons are ours."""
     from plugins.platforms.discord.adapter import _unauthorized
@@ -199,12 +216,21 @@ async def handle_interaction(adapter, interaction) -> None:
     event.allow_gateway_control = False
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
-    try:
-        await adapter.handle_message(event)
-    except Exception:
-        logger.exception("[%s] ask %s: tap could not be delivered", adapter.name, ask_id)
+    # While paused the runner refuses a new turn only after the adapter accepted it: ask first.
+    undelivered = _paused_notice(event.source)  # the key above pinned its identity
+    if undelivered is None:
+        try:
+            await adapter.handle_message(event)
+            delivered = event._gateway_accepted  # False when refused without raising, e.g. a full queue
+        except Exception:
+            logger.exception("[%s] ask %s: tap could not be delivered", adapter.name, ask_id)
+            delivered = False
+        if not delivered:
+            undelivered = t("platform.discord.prompt.clarify_not_delivered")
+    if undelivered is not None:
+        logger.info("[%s] ask %s: question %d reopened, answer not delivered", adapter.name, ask_id, q + 1)
         _IN_FLIGHT.discard((ask_id, q))
-        await _tell(interaction, t("gateway.errors.generic_failed"))
+        await _tell(interaction, undelivered)
         return
     record = await asyncio.to_thread(_answer, _path(adapter, ask_id), q, c)
     if record is None:

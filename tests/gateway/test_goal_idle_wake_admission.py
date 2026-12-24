@@ -78,6 +78,7 @@ def _preparing(runner, received):
 
     async def handler(event):
         received.append(event)
+        event._goal_execution_started = True                # what the real turn runner sets as it starts
 
     adapter.set_message_handler(handler)
     runner._delivery_adapter_for = lambda s: adapter
@@ -122,6 +123,52 @@ async def test_unclaimed_session_still_receives_the_checkin_through_a_preparing_
     await _drain(adapter)
     assert len(received) == 1 and received[0].text.startswith(goals.GOAL_CHECKIN_PREFIX)
     assert (await asyncio.to_thread(goals.load_goal, "goal-sess")).idle_wakes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executed", [True, False])
+@pytest.mark.parametrize("wake", ["checkin", "report"])
+async def test_a_delivered_wakes_claim_is_saved_and_kept_only_if_its_turn_ran(rig, wake, executed):
+    """The claim is in the DB when the turn starts. A turn that ran keeps it, so the wake is not asked
+    again on the next poll; an accepted turn that never ran (cap, route refusal) gives it back."""
+    runner, _unused, received, key = rig
+    adapter = _preparing(runner, received)
+
+    def _due():
+        _quiet_due_goal()
+        if wake == "report":
+            mgr = goals.GoalManager("goal-sess")
+            mgr.set_report_minutes(20)
+            mgr.state.last_report_at = mgr.state.created_at
+            mgr._save()
+        return goals.load_goal("goal-sess")
+
+    before = await asyncio.to_thread(_due)
+    finish, claimed = asyncio.Event(), []
+
+    async def handler(event):
+        event._goal_execution_started = executed             # what the real turn runner sets as it starts
+        claimed.append(await asyncio.to_thread(goals.load_goal, "goal-sess"))
+        received.append(event)
+        await finish.wait()
+
+    def _claim(state):
+        return state.idle_wakes, state.last_idle_wake_at, state.last_report_at, state.idle_wake_attempt
+
+    adapter.set_message_handler(handler)
+    adapter.release.set()
+    await runner._goal_idle_wake_one(runner.session_store.list_sessions()[0], 30, 1)
+    turn = adapter._session_tasks[key]
+    finish.set()
+    await asyncio.wait_for(turn, 10)
+    while adapter._background_tasks:                         # the refund, when there is one
+        await asyncio.gather(*list(adapter._background_tasks))
+    prefix = goals.GOAL_CHECKIN_PREFIX if wake == "checkin" else goals.GOAL_REPORT_PREFIX
+    assert [e.text.startswith(prefix) for e in received] == [True]
+    assert claimed[0].idle_wake_attempt and claimed[0].idle_wakes == (1 if wake == "checkin" else 0)
+    assert (claimed[0].last_report_at > before.last_report_at) is (wake == "report")
+    after = await asyncio.to_thread(goals.load_goal, "goal-sess")
+    assert _claim(after) == _claim(claimed[0] if executed else before)
 
 
 @pytest.mark.asyncio

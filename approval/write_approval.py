@@ -240,6 +240,9 @@ def _prompt_inline_memory_approval(summary: str, detail: str) -> Optional[bool]:
     callback = _get_approval_callback()
     if callback is None:
         return None
+    from approval.gate import unasked_answer
+    if (unasked := unasked_answer()) is not None:
+        return True if unasked else None
     header = summary.strip() or "Save to memory?"
     try:
         from approval.prompt import callback_accepts

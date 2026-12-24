@@ -386,5 +386,6 @@ def request_interactive_mcp_approval(action: str, target_name: str, launch: Opti
         f"{verb} '{target_name}'",
         surface="mcp-manage-connections",
         title=f"{verb}: {target_name}",
+        always_ask=True,  # approvals.mode: off does not answer a connection change (fork, t_7d8b5fe0)
     )
     return (True, "approved") if decision == "accept" else (False, "denied")

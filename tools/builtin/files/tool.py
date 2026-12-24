@@ -1373,7 +1373,7 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
         shown = f"{result.total_count} result rows in "  # context rows count as rows
     note = f"Complete: {shown}{len(visible)} files in the requested search scope under {path}"
     try:
-        everywhere = file_ops.hidden_match_counts(pattern, path, file_glob)
+        everywhere = file_ops.hidden_match_counts(pattern, path, file_glob, shown=visible)
     except (OSError, RuntimeError):  # optional check: the primary result still stands
         everywhere = None
     if everywhere is None:
@@ -1383,7 +1383,8 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)
         note += (" (hidden and gitignored files checked too, except dependency/build trees such as "
-                 ".git, node_modules, .venv, build, dist, vendor): "
+                 ".git, node_modules, .venv, build, dist, vendor, and files the read rules refuse "
+                 "or whose path is not valid UTF-8): "
                  + ("none match among the additional files checked." if not skipped else
                     f"{len(skipped)} more file(s) match there, not shown: "
                     + ", ".join(skipped[:5]) + (" (+more)" if len(skipped) > 5 else "")))

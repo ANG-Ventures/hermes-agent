@@ -400,6 +400,14 @@ def test_whole_call_admission_failed_releases_claim_but_partial_dispatch_replays
     assert len(partial_calls) == 1
 
 
+def test_a_refusal_after_children_started_is_not_a_whole_call_rejection():
+    refusal = {"status": "rejected", "reason": "admission_failed", "error": "ledger unavailable"}
+    whole_call = dispatch_receipts._is_whole_call_admission_rejected
+    assert whole_call(json.dumps(refusal))
+    assert whole_call(json.dumps({**refusal, "started": False}))
+    assert not whole_call(json.dumps({**refusal, "started": True}))
+
+
 def test_crashed_before_submission_with_ledger_row_refuses_unconfirmed(spawns, monkeypatch):
     """A ledger row persisted before runner submission (submitted=False, state='running') or
     owned by a still-live process is not proof of dispatch and must refuse unconfirmed."""

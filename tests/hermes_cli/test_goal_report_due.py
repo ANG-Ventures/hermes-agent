@@ -118,3 +118,94 @@ def test_a_paused_goal_and_an_abandoned_goal_are_not_woken(mgr):
     mgr.clock["t"] -= goals._IDLE_WAKE_HORIZON_S - 3600
     mgr.pause()
     assert mgr.idle_wake_prompt() is None
+
+
+def _race(mgr, monkeypatch, write):
+    """Run ``write`` (another process) between the scan's read of the row and its claim."""
+    orig = goals.uuid4
+    monkeypatch.setattr(goals, "uuid4", lambda: (write(goals.GoalManager("sess")), orig())[1])
+
+
+@pytest.mark.parametrize("wake", ["report", "check-in", "expired park", "long park"])
+def test_a_wake_never_overwrites_a_goal_replaced_since_the_scan_read_it(mgr, monkeypatch, wake):
+    """Prism c86eb7ab6577: every idle wake claims compare-and-set against the row it was decided on."""
+    if wake != "report":
+        mgr.set_report_minutes(0)
+    if wake == "expired park":
+        mgr.wait_for_seconds(60, reason="CI")
+    if wake == "long park":
+        mgr.state.waiting_on_session, mgr.state.waiting_since = "proc_x", mgr.clock["t"]
+        mgr._save()
+    mgr.clock["t"] += 3600
+    scan = goals.GoalManager("sess")
+    _race(mgr, monkeypatch, lambda other: other.set("a newer goal"))
+    assert scan.idle_wake_prompt() is None
+    assert goals.load_goal("sess").goal == "a newer goal"
+    assert scan.state.goal == "a newer goal"
+
+
+def test_a_report_lost_to_an_edit_of_the_same_goal_is_asked_on_the_next_poll(mgr, monkeypatch):
+    mgr.clock["t"] += 3600
+    scan = goals.GoalManager("sess")
+    with monkeypatch.context() as m:
+        _race(mgr, m, lambda other: other.add_subgoal("docs too"))
+        assert scan.idle_wake_prompt() is None
+    assert goals.load_goal("sess").subgoals == ["docs too"]
+    assert goals.GoalManager("sess").idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
+
+
+def test_quiet_called_in_a_real_turn_outlives_that_turn_only(mgr):
+    """Prism ae20b454afb9: the hook runs after the tools, so the event that opened the turn is older than the quiet."""
+    started = mgr.clock["t"]
+    mgr.clock["t"] += 30
+    goals.GoalManager("sess").quiet_reports()           # selfgoal.py, another process
+    mgr.evaluate_after_turn("ok, quiet", user_spoke=True, real_event=True, turn_started_at=started)
+    assert goals.load_goal("sess").report_quiet
+    mgr.clock["t"] += 30
+    mgr.evaluate_after_turn("new work", user_spoke=True, real_event=True, turn_started_at=mgr.clock["t"])
+    assert not goals.load_goal("sess").report_quiet
+
+
+def _surface_turn(surface, mgr, monkeypatch, text, started):
+    """One finished turn through the surface's real post-turn hook."""
+    import queue
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(session_id="sess", _current_turn_timestamp=started)
+    history = [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}]
+    if surface == "cli":
+        from hermes_cli import cli_loops_mixin
+        monkeypatch.setattr(cli_loops_mixin, "_print_decision_message", lambda d: True)
+        cli_loops_mixin.CLILoopsMixin._maybe_continue_goal_after_turn(SimpleNamespace(
+            _get_goal_manager=lambda: mgr, _pending_input=queue.Queue(), session_id="sess", agent=agent,
+            conversation_history=history, _last_assistant_response_text=lambda: "ok"))
+    else:
+        from tui_gateway import server             # runs prompt_turn.py's hook in its own namespace
+        monkeypatch.setattr(server, "_active_goal_manager", lambda s, **_: mgr)
+        monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
+        server._goal_followup_after_turn(
+            "ui", {"session_key": "sess", "agent": agent},
+            {"final_response": "ok", "messages": history, "completed": True}, "complete", "ok")
+    return goals.load_goal("sess")
+
+
+@pytest.mark.parametrize("surface", ["cli", "tui"])
+def test_cli_and_tui_keep_a_quiet_made_in_the_turn_they_just_ran(mgr, monkeypatch, surface):
+    started = mgr.clock["t"]
+    mgr.clock["t"] += 30
+    mgr.quiet_reports()
+    state = _surface_turn(surface, mgr, monkeypatch, "stop the reports until there is new work", started)
+    assert state.turns_used == 1 and state.report_quiet
+    assert not _surface_turn(surface, mgr, monkeypatch, "here is new work", mgr.clock["t"] + 1).report_quiet
+
+
+@pytest.mark.parametrize("surface", ["cli", "tui"])
+def test_a_quality_gate_retry_is_the_loops_own_turn(mgr, monkeypatch, surface):
+    """Prism 44332e22d7bb: the retry prompt has its own header; as a real event it ended the quiet."""
+    monkeypatch.setattr(goals, "_gate_workspace", lambda: (None, None))
+    monkeypatch.setattr(goals, "run_gate", lambda gate, cwd=None: (False, 1, "red"))
+    mgr.add_gate("make test")
+    mgr.quiet_reports()
+    retry = mgr.evaluate_after_turn("did a step")["continuation_prompt"]
+    assert "a quality gate failed" in retry and goals.is_goal_synthetic_text(retry)
+    assert _surface_turn(surface, mgr, monkeypatch, retry, mgr.clock["t"] + 1).report_quiet

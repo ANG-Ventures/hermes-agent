@@ -165,13 +165,13 @@ class TestValidBatchStillRuns(unittest.TestCase):
 class TestOwnerRefusalMidBatch(unittest.TestCase):
     def test_siblings_built_before_a_refusal_release_their_reservations(self):
         """A managed worker's owner can refuse the Nth child (capacity, depth, draining) after
-        earlier siblings already hold reserved executions: those are closed, not leaked."""
+        earlier siblings already hold reserved executions: those are closed, not leaked, even though a
+        sibling starts as soon as it is built (t_0cfa34c0)."""
         built = MagicMock()
         parent = _make_mock_parent()
         refusal = ValueError("the gateway owner refused another subagent")
         with patch("agent.subagents.spawn._build_child_preserving_parent_tools", side_effect=[built, refusal]), \
-                patch("agent.subagents.spawn._run_single_child") as mock_run:
+                patch("agent.subagents.spawn._run_single_child"):
             result = json.loads(delegate_task(tasks=[{"goal": GOOD_A}, {"goal": GOOD_B}], parent_agent=parent))
         self.assertIn("refused another subagent", result["error"])
-        mock_run.assert_not_called()
         built.close.assert_called_once_with()

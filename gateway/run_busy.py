@@ -1073,8 +1073,8 @@ class GatewayBusySessionMixin:
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
         if getattr(event_or_text, "_goal_round", None):
             return True
-        from hermes_cli.goals import is_goal_synthetic_text
-        return is_goal_synthetic_text(getattr(event_or_text, "text", event_or_text))
+        from hermes_cli.goals import is_goal_synthetic_event
+        return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session; real /queue items are kept."""
@@ -2637,6 +2637,8 @@ class GatewayBusySessionMixin:
             self._queue_or_replace_pending_event(session_key, event)
             if _steer_later:
                 await self._ref_followup_behind_refs(session_key, running_agent, event.source)
+        else:
+            event._gateway_accepted = True  # the running turn has the text
         # Store the message so it's processed as the next turn after the current run finishes (or is
         # interrupted). Skip this for a successful steer — the text already landed inside the run and must
         # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event
@@ -2659,6 +2661,7 @@ class GatewayBusySessionMixin:
         is_redirect_mode = effective_mode == "interrupt" and redirected
         if (
             effective_mode == "interrupt" and not redirected
+            and event._gateway_accepted  # refused by a full queue: nothing to interrupt the turn for
             and running_agent and running_agent is not _AGENT_PENDING_SENTINEL
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)
