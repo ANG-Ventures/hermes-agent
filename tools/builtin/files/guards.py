@@ -307,7 +307,9 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     session_key = get_current_session_key()
     if refusal := preapproved.refuse(session_key, kind="write", target=display):
         return refusal
-    notify_cb = _approval._gateway_notify_cb(session_key)
+    # A webhook turn has a notifier too, but nobody there can answer: refuse below instead of waiting.
+    notify_cb = (None if _approval._unattended_platform_without_approver()
+                 else _approval._gateway_notify_cb(session_key))
 
     if notify_cb is not None:
         approval_data = {
