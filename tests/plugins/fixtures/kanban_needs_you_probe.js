@@ -18,9 +18,11 @@ const P = make(h, (...c) => c.filter(Boolean).join(" "), () => ({ t: null }),
 const opt = (say, recommended) => ({ text: say, say, recommended: !!recommended });
 const row = (o) => ({ question: "Q?", asked_at: 1, options: [opt("yes"), opt("later", true)], irreversible: false,
   blocks: null, link: null, card: null, chat: null, ...o });
-assert.strictEqual(P.needsYouExample([
-  row(), row({ irreversible: true }), row({ options: [opt("A"), opt("B")] }),
-  row({ card: { id: "t_1", board: "ops" }, options: [opt("Done"), opt("Not today")] })]), "1 later, 4 Done");
+const card1 = row({ card: { id: "t_1", board: "ops" }, options: [opt("Done"), opt("Not today")] });
+const spendRow = row({ irreversible: true }), open = row({ options: [opt("A"), opt("B")] });
+assert.deepStrictEqual(P.needsYouExample([card1, spendRow, open, row()]), { n: 4, say: "later", card: false });
+assert.strictEqual(P.needsYouExample([spendRow, card1]).say, "Done");
+assert.strictEqual(P.needsYouExample([spendRow, open]), null);
 
 function flat(n, out = []) {
   if (Array.isArray(n)) n.forEach((k) => flat(k, out));
@@ -28,10 +30,10 @@ function flat(n, out = []) {
   return out;
 }
 const text = (n) => (n == null ? "" : Array.isArray(n) ? n.map(text).join("") : n.tag ? text(n.kids) : String(n));
-const spend = P.NeedsYouRow({ number: 1, row: row({ irreversible: true, link: { url: "https://x.test/a.png", image: true },
+const spend = P.NeedsYouRow({ number: 1, row: row({ irreversible: true, options: [{ text: "Yes, pay it", say: "Yes", recommended: false }], link: { url: "https://x.test/a.png", image: true },
   chat: { name: "Lab", url: "https://discord.com/channels/9/5" } }) });
 assert(!flat(spend).some((n) => n.tag === "button"));
-assert(text(spend).includes("cannot be undone") && !text(spend).includes("say “"));
+assert(text(spend).includes("cannot be undone") && text(spend).includes("say “Yes”"));
 assert(flat(spend).some((n) => n.tag === "img" && n.props.src === "https://x.test/a.png"));
 assert(flat(spend).some((n) => n.props.href === "https://discord.com/channels/9/5"));
 const card = P.NeedsYouRow({ number: 2, row: row({ card: { id: "t_1", board: "ops" } }) });

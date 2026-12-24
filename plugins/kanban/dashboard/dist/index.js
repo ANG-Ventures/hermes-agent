@@ -1601,18 +1601,16 @@
   // text, not buttons; the answer is given in the linked chat.
   // -------------------------------------------------------------------------
 
-  // The example reply never models an answer against a recommendation: a row
-  // with a recommended option uses it, a card uses "done", and a question
-  // without a recommendation or one that cannot be undone is left out.
+  // One example answer for the hint. It never goes against a recommendation:
+  // it is the first recommended option, else "Done" for a card. A question
+  // that cannot be undone, or that recommends nothing, is never the example.
   function needsYouExample(rows) {
-    const parts = [];
-    rows.forEach(function (row, i) {
-      if (row.irreversible || parts.length === 3) return;
-      const pick = row.options.find(function (o) { return o.recommended; })
-        || (row.card ? row.options[0] : null);
-      if (pick) parts.push(`${i + 1} ${pick.say}`);
-    });
-    return parts.join(", ");
+    const safe = rows.map(function (row, i) {
+      const pick = row.irreversible ? null
+        : row.card ? row.options[0] : row.options.find(function (o) { return o.recommended; });
+      return pick ? { n: i + 1, say: pick.say, card: !!row.card } : null;
+    }).filter(Boolean);
+    return safe.find(function (e) { return !e.card; }) || safe[0] || null;
   }
 
   function NeedsYouRow(props) {
@@ -1640,7 +1638,7 @@
           },
             h("span", null, o.text),
             o.recommended ? h("strong", null, ` (${tx(t, "needsYou.recommended", "recommended")})`) : null,
-            row.irreversible || o.say === o.text ? null : h("span", { className: "hermes-kanban-needs-say" },
+            o.say === o.text ? null : h("span", { className: "hermes-kanban-needs-say" },
               tx(t, "needsYou.say", "say “{say}”", { say: o.say })));
         })),
         h("div", { className: "hermes-kanban-needs-links" },
@@ -1683,8 +1681,8 @@
       !data && !error ? h("p", null, tx(t, "needsYou.loading", "Loading…")) : null,
       data && !rows.length ? h("p", null, tx(t, "needsYou.empty", "Nothing is waiting on you.")) : null,
       rows.length ? h("p", { className: "hermes-kanban-needs-meta" },
-        tx(t, "needsYou.hint", "Newest first. Answer each one in its own chat."),
-        example ? " " + tx(t, "needsYou.example", "Short answers, for example: {example}.", { example: example }) : "") : null,
+        tx(t, "needsYou.hint", "Newest first. Answer each one in its own chat; the short answer is enough."),
+        example ? " " + tx(t, "needsYou.example", "For number {n}: “{say}”.", example) : "") : null,
       h("ol", null, rows.map(function (row, i) {
         return h(NeedsYouRow, { key: row.id, row: row, number: i + 1 });
       })));
