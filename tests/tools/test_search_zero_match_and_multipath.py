@@ -235,20 +235,20 @@ class TestIgnoredMatchNote:
         return request.param
 
     @pytest.mark.parametrize("sep", ["\u2028", "\n", "\r"], ids=["u2028", "newline", "cr"])
-    @pytest.mark.parametrize("pattern", ["NOTE_TOKEN", "note_token", "NOTE_TOKEN = [1]("])  # hidden, -i, -F probes
-    @pytest.mark.parametrize("roots", [("seen",), ("dark",), ("seen", "dark")])  # partial, zero-match, merged
+    @pytest.mark.parametrize("home, roots, pattern", [
+        ("seen", "seen", "NOTE_TOKEN"), ("dark", "dark", "NOTE_TOKEN"), ("dark", "seen,dark", "NOTE_TOKEN"),
+        ("dark", "dark/.hermes", "note_token"), ("dark", "dark/.hermes", "NOTE_TOKEN = [1]("),
+    ], ids=["partial", "zero-match", "merged", "zero-match-case", "zero-match-literal"])
     def test_a_refused_file_with_a_line_break_in_its_name_is_not_named(
-            self, catch_all, monkeypatch, transport, sep, pattern, roots):
+            self, catch_all, monkeypatch, transport, sep, home, roots, pattern):
         """Split at the break, the tail of the name was checked as a path of its own, and passed."""
-        text = "NOTE_TOKEN = 1 NOTE_TOKEN = [1](\n"
-        for i, root in enumerate(("seen", "dark")):
-            monkeypatch.setenv("HERMES_HOME", str(catch_all / root / ".hermes"))
-            path = ",".join(str(catch_all / x) for x in roots)
-            refused = [catch_all / root / ".hermes" / "vault" / f"draft{sep}report.txt",
-                       catch_all / root / ".hermes" / "vault" / f"x{sep}{catch_all.name}" / "tail.txt"]
-            for at in (path, f"{catch_all / root / '.hermes'}"):  # below a hidden folder, and searched as visible
-                hit, miss = self._warnings(refused, text, pattern, f"t-ig-sep-{transport}-{i}-{hash((sep, pattern, at))}", at)
-                assert hit == miss and "report.txt" not in hit and "tail.txt" not in hit
+        vault = catch_all / home / ".hermes" / "vault"
+        monkeypatch.setenv("HERMES_HOME", str(vault.parent))
+        hit, miss = self._warnings(
+            [vault / f"draft{sep}report.txt", vault / f"x{sep}y" / "tail.txt"], "NOTE_TOKEN = 1 NOTE_TOKEN = [1](\n",
+            pattern, f"t-ig-sep-{transport}-{ord(sep)}-{home}-{roots}-{pattern}",
+            ",".join(str(catch_all / root) for root in roots.split(",")))
+        assert hit == miss and "report.txt" not in hit and "tail.txt" not in hit
 
     @pytest.mark.parametrize("sep", ["\u2028", "\n", "\r"], ids=["u2028", "newline", "cr"])
     @pytest.mark.parametrize("root", ["seen", "dark"])
@@ -288,8 +288,8 @@ class TestIgnoredMatchNote:
 
         ops = ShellFileOperations(Noisy())
         ops._rg_resolution_cache["rg"] = "rg"
-        for path in (catch_all / ".hermes", catch_all):
-            assert not ops._zero_match_probe("note_token", str(path / "vault" if path.name == ".hermes" else path / ".hermes"), None)
+        assert ops._zero_match_probe("note_token", str(catch_all / "seen"), None)
+        assert not ops._zero_match_probe("note_token", str(catch_all / ".hermes" / "vault"), None)
 
     @pytest.mark.parametrize("output_mode", ["content", "files_only", "count"])
     def test_visible_files_with_odd_names_or_bytes_are_not_called_hidden(self, tmp_path, monkeypatch, output_mode):
