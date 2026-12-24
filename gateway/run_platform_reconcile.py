@@ -253,6 +253,22 @@ def load_platform_config_strict():
         raise PlatformConfigUnreadable(f"{type(exc).__name__}: {' '.join(str(exc).split())}") from exc
 
 
+@contextlib.contextmanager
+def _process_env_secrets():
+    """A standalone gateway's config read: unscoped secret reads resolve from the live ``os.environ``, also
+    once this process hosts a second profile home and they fail closed (a hosted room, #112878). Without it a
+    plugin's ``is_connected`` raised, which reads as "not configured", and the reconcile stopped a live
+    platform only ``.env`` enables (Home Assistant). Live, not the frozen launch env: that one still holds a
+    token since removed from ``.env``."""
+    import os
+    from agent.secret_scope import reset_launch_body_scope, set_launch_body_scope
+    token = set_launch_body_scope(lambda: os.environ)
+    try:
+        yield
+    finally:
+        reset_launch_body_scope(token)
+
+
 def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -> None:
     """Copy the settings the runner (not the adapter) reads, e.g. ``home_channel``, from a fresh load
     into the live platform configs in place: no rebuild is owed, and every holder of the live object
@@ -736,13 +752,15 @@ class GatewayPlatformReconcileMixin:
                 prints = {p: (c, platform_build_print(p, c, home)) for p, c in wanted}
         else:
             undo = self._apply_dotenv_changes(home)
-            try:
-                fresh = load_platform_config_strict()
-            except PlatformConfigUnreadable:
-                undo()  # the running adapters keep reading the environment they were built from
-                raise
-            wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
-            prints = {p: (c, self._primary_build_print(p, c)) for p, c in wanted}
+            with _process_env_secrets():
+                try:
+                    fresh = load_platform_config_strict()
+                except PlatformConfigUnreadable:
+                    undo()  # the running adapters keep reading the environment they were built from
+                    raise
+                wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
+                prints = {p: (c, self._primary_build_print(p, c)) for p, c in wanted}
+                return fresh, prints, _dependency_blocked(fresh), installed
         return fresh, prints, _dependency_blocked(fresh), installed
 
     def _apply_dotenv_changes(self, home: Path):
