@@ -95,37 +95,30 @@ def book(turn_id: str, rows: list[dict[str, Any]]) -> float:
     return added
 
 
-def sweep(url: str) -> bool:
+def sweep(url: str) -> None:
     """Ask for every Duet turn of the ledger that is unsettled or ended just now (a settled one can have left a later call
-    open). -> whether to ask again soon. Raises OSError when the shim is away or has no such verb."""
+    open). Raises OSError when the shim is away or has no such verb."""
     from plugins.blackbox import store
 
     now = time.time()
     with store._connect() as conn:
         turns = conn.execute(
-            "SELECT turn_id, ts_end, cost_status FROM turns WHERE ts_start >= ? "
+            "SELECT turn_id FROM turns WHERE ts_start >= ? "
             "AND (provider = ? OR cost_receipts_json IS NOT NULL) AND (cost_status IN (?, ?, ?) OR ts_end >= ?)",
             (now - LOOKBACK_S, duet_receipt.PROVIDER, *_UNSETTLED, now - WATCH_S)).fetchall()
-    again = False
     for t in turns:
-        young = now - (t["ts_end"] or 0) < WATCH_S
         try:
             pending, rows = _ask(url, t["turn_id"])
             if pending:   # book all of it at once: a row that looks settled is not asked about for long
-                again = True
                 continue
             added = book(t["turn_id"], rows)
         except Exception as exc:   # this turn's own fault: the others are still asked about
             if isinstance(exc, OSError) and (not isinstance(exc, urllib.error.HTTPError) or exc.code == 404):
                 raise   # no shim, or one without the verb
             _log_failure("turn %s" % t["turn_id"], exc)
-            again = again or young
             continue
         if added:
             logger.info("blackbox: turn %s cost %.4f USD more after it ended (Duet, estimated)", t["turn_id"], added)
-        elif t["cost_status"] in _UNSETTLED:
-            again = again or young
-    return again
 
 
 def _log_failure(what: str, exc: Exception) -> None:
@@ -136,21 +129,16 @@ def _log_failure(what: str, exc: Exception) -> None:
 
 
 def _watch(url: str, key: str) -> None:
-    again = True
     while True:
         with _lock:   # with watch(): a turn that ends now either moves the end on or starts the next watcher
-            if not again or time.monotonic() >= _watching[key]:
+            if time.monotonic() >= _watching[key]:
                 del _watching[key]
                 return
         time.sleep(EVERY_S)
-        with _lock:
-            end = _watching[key]
         try:
-            again = sweep(url)
+            sweep(url)
         except Exception as exc:
             _log_failure("sweep", exc)
-        with _lock:
-            again = again or _watching[key] != end   # a turn ended during the sweep
 
 
 def watch(record: Any) -> None:

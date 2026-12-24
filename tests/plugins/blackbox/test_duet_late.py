@@ -62,6 +62,9 @@ def ledger(tmp_path, monkeypatch):
     try:
         yield end, row, lambda: duet_late.sweep(url), owed
     finally:
+        with duet_late._lock:   # no watcher outlives its test
+            duet_late._watching.update(dict.fromkeys(duet_late._watching, 0.0))
+        _until(lambda: duet_late._watching, {})
         srv.shutdown()
         srv.server_close()
 
@@ -83,6 +86,36 @@ def test_a_late_amount_is_booked_once_on_the_turn_that_opened_the_call(ledger):
     from plugins.blackbox import duet_late
     assert duet_late.book("t1", owed["t1"]) == 0.0   # the shim's answer again, as after a lost one
     assert row("t1") == ("estimated", pytest.approx(4.2372))
+
+
+def test_a_turn_that_ends_right_after_a_sweep_is_still_asked_about(ledger, monkeypatch):   # Prism 5c4cfd78b712
+    """t2 ends as the watcher first lets go of the lock after a sweep that found t1 settled and nothing pending."""
+    from plugins.blackbox import duet_late
+    end, row, sweep, owed = ledger
+    owed["t2"] = [_late(2, 4.2372)]
+    swept, ended = threading.Event(), threading.Event()
+    real, lock = duet_late.sweep, threading.Lock()
+
+    def once(url):
+        try:
+            return real(url)
+        finally:
+            swept.set()
+
+    class Lock:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+            if swept.is_set() and not ended.is_set() and threading.current_thread().name == "blackbox-duet-late":
+                ended.set()
+                end("t2", _step(2))
+    monkeypatch.setattr(duet_late, "sweep", once)
+    monkeypatch.setattr(duet_late, "_lock", Lock())
+    end("t1", _step(1, "1.0"))
+    _until(ended.is_set, True)
+    _until(lambda: row("t2"), ("estimated", pytest.approx(4.2372)))
 
 
 def test_the_next_turns_final_in_the_same_room_is_not_counted_twice(ledger):
@@ -130,7 +163,8 @@ def test_nothing_is_booked_while_the_shim_says_more_may_come(no_watcher):   # Pr
     end, row, sweep, owed = no_watcher
     end("t1", _step(1), _step(2, room="chan_other"))
     owed["t1"] = {"pending": True, "rows": [_late(1, 2.0)]}
-    assert sweep() is True and row("t1") == ("unknown", None)
+    sweep()
+    assert row("t1") == ("unknown", None)
     owed["t1"] = {"pending": False, "rows": [_late(1, 2.0), _late(2, 0.5, "chan_other")]}
     sweep()
     sweep()
@@ -148,7 +182,7 @@ def test_one_turn_that_fails_does_not_stop_the_others(no_watcher, caplog):   # P
     owed["bad-answer"] = [dict(_late(2, 1.5), seat=["x"], message=None), {"spentUsd": {}}]
     owed["status"] = {"refused": 400}
     with caplog.at_level(logging.WARNING, logger="plugins.blackbox.duet_late"):
-        assert sweep() is True
+        sweep()
     assert row("good") == ("estimated", pytest.approx(1.5)) and row("refused") == ("unknown", None)
     assert "bad-row" in caplog.text
 
@@ -195,6 +229,6 @@ def test_a_settled_turn_that_left_a_later_call_open_gets_that_amount_too(no_watc
         conn.execute("UPDATE turns SET ts_end = ts_end - ? WHERE turn_id = 'old'", (duet_late.WATCH_S + 60,))
         conn.execute("INSERT INTO turn_api_calls (turn_id, seq, provider) VALUES ('t1', 99, 'openrouter')")
     sweep()
-    assert sweep() is False   # settled and nothing pending: the watcher may stop
+    sweep()
     assert row("t1") == ("estimated", pytest.approx(1.5))   # another provider's calls were priced already
     assert row("old") == ("estimated", pytest.approx(1.0))
