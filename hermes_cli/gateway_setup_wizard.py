@@ -417,7 +417,7 @@ def _wizard_offer_service_action(action: str, question: str, failed_label: str, 
     """Wizard start/restart prompt; prints remediation instead when system scope would need root."""
     if _gw().supports_systemd_services() and _gw()._system_scope_wizard_would_need_root():
         _gw()._print_system_scope_remediation(action)
-    elif _gw().prompt_yes_no(question, True):
+    elif _gw().prompt_yes_no(question, action != "restart"):  # unanswered, a running gateway stays up
         _gw()._setup_service_action(action, failed_label=failed_label, **kwargs)
 
 

@@ -205,6 +205,10 @@ export default function WebhooksPage() {
         showToast("Webhooks enabled; gateway restarting…", "success");
         setTimeout(() => void loadWebhooks(), 4000);
         void watchRestartOutcome();
+      } else if (!result.restart_error) {
+        // Saved; the gateway keeps running until the user restarts it from the notice.
+        setRestartMessage(null);
+        setRestartNeeded(true);
       } else {
         const detail = result.restart_error ? `: ${result.restart_error}` : ".";
         setRestartMessage(null);

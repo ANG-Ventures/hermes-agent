@@ -216,33 +216,10 @@ test('ensure consumes structured readiness without acquiring a child owner', asy
 
 test('a restart-wait owner is attached to answer a parked prompt; a plain drain stays refused (#139041)', async () => {
   const endpoint = { profile_id: '/private/profile', instance_id: 'owner', authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none', code_sha: 'old' }
-  const restartStale = vi.fn(async () => ({ done: Promise.resolve() }))
   const wait = { code: 6, stdout: JSON.stringify({ state: 'draining', reason_code: 'restart_wait', endpoint, client_code_sha: 'new' }) }
-  const connection = await ensureLocalGateway(async () => wait, undefined, restartStale)
+  const connection = await ensureLocalGateway(async () => wait)
   expect(connection.gatewayEndpoint).toEqual(endpoint)
-  expect(restartStale).not.toHaveBeenCalled() // already restarting: never a second restart
   await expect(ensureLocalGateway(async () => ({ code: 6, stdout: JSON.stringify({ state: 'draining', reason_code: 'update_paused', endpoint: null }) }))).rejects.toThrow('Gateway draining (update_paused)')
-})
-
-test('a stale owner this window restarts is attached in its restart wait before the restart finishes (#139041)', async () => {
-  // `hermes gateway restart` waits for the old owner to exit; a turn parked on approval/clarify
-  // there waits for an answer only this window can give. Awaiting the restart first deadlocked both.
-  const { createStaleGatewayRestarter } = await import('./local-gateway')
-  const endpoint = { profile_id: '/h', instance_id: 'old', authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none', code_sha: 'old' }
-  let finishRestart = () => {}
-  const restarted: string[] = []
-  const restartStale = createStaleGatewayRestarter(owner => { restarted.push(owner)
-
- return new Promise<void>(resolve => { finishRestart = resolve }) }, () => undefined)
-  const answers = [
-    { code: 0, stdout: JSON.stringify({ state: 'ready', endpoint, client_code_sha: 'new' }) },
-    { code: 6, stdout: JSON.stringify({ state: 'draining', reason_code: 'restart_wait', endpoint, client_code_sha: 'new' }) }
-  ]
-  const attached = ensureLocalGateway(async () => answers.shift()!, undefined, restartStale)
-  const outcome = await Promise.race([attached, new Promise(resolve => setTimeout(() => resolve('blocked on the restart'), 500))])
-  finishRestart()
-  expect(outcome).toMatchObject({ gatewayEndpoint: { instance_id: 'old' } })
-  expect(restarted).toEqual(['default'])
 })
 
 test('an ensure child that never reached the protocol boundary is diagnosed from stderr, not as a JSON parse error', async () => {
@@ -321,22 +298,17 @@ test('a redial whose re-ensure comes back without a gateway endpoint names that,
   expect(mint).toHaveBeenCalledTimes(1)
 })
 
-test('a ready owner running other code than this Hermes is restarted once, then re-ensured', async () => {
-  // After `hermes update` the live gateway still serves the old code and answers model calls
-  // 503 "Restart required"; attaching to it on every dial pinned the user to it forever.
-  const { createStaleGatewayRestarter } = await import('./local-gateway')
+test('a ready owner running other code is attached as it is and never restarted (t_2f060952)', async () => {
+  // Fork: opening Desktop must not stop a running gateway. The log names the restart that updates it.
   const endpoint = { profile_id: '/h/profiles/w', control_home: '/h', instance_id: 'old', authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none', code_sha: 'OLD' }
-  const answers = [{ ...endpoint, code_sha: 'old' }, { ...endpoint, instance_id: 'new', code_sha: 'new' }, endpoint, endpoint]
-  const restarted: string[] = []
-  const restartStale = createStaleGatewayRestarter(async owner => { restarted.push(owner) }, () => undefined)
-  const ensure = () => ensureLocalGateway(async () => ({ code: 0, stdout: JSON.stringify({ state: 'ready', endpoint: answers.shift(), client_code_sha: 'new' }) }), undefined, restartStale)
+  const logs: string[] = []
+  const run = vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ state: 'ready', endpoint, client_code_sha: 'new' }) }))
 
-  expect((await ensure()).gatewayEndpoint.instance_id).toBe('new')
-  // A served secondary is replaced through the multiplexer that owns its process, not `-p w`.
-  expect(restarted).toEqual(['default'])
-  // A restart that cannot move the owner (a unit pinned to another checkout) is not repeated per dial.
-  expect((await ensure()).gatewayEndpoint.instance_id).toBe('old')
-  expect(restarted).toEqual(['default'])
+  expect((await ensureLocalGateway(run, undefined, message => logs.push(message))).gatewayEndpoint.instance_id).toBe('old')
+  expect(run).toHaveBeenCalledTimes(1)
+  // A served secondary is updated through the multiplexer that owns its process, not `-p w`.
+  expect(logs).toHaveLength(1)
+  expect(logs[0]).toContain('hermes --profile default gateway restart')
 })
 
 test('a dial that keeps failing after one re-ensure surfaces the error instead of looping', async () => {
