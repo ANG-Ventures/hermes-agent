@@ -92,11 +92,11 @@ function commitFiles(repo, files, message) {
   return git(repo, 'rev-parse', 'HEAD')
 }
 
-function runCheck(cwd, { base = '', targets = ['.'] } = {}) {
+function runCheck(cwd, { base = '', targets = ['.'], upstream = '' } = {}) {
   return spawnSync(process.execPath, [CHECK_SCRIPT, ...targets], {
     cwd,
     encoding: 'utf8',
-    env: { ...process.env, OXLINT_WARN_BASE: base }
+    env: { ...process.env, OXLINT_WARN_BASE: base, OXLINT_WARN_UPSTREAM: upstream }
   })
 }
 
@@ -124,6 +124,38 @@ describe('base/head warning comparison', () => {
     expect(res.stdout).toContain('0 new warning(s)')
     expect(res.stdout).toContain('1 pre-existing')
     expect(res.status).toBe(0)
+  }, SPAWN_TIMEOUT_MS)
+})
+
+describe('merged upstream commit', () => {
+  test('a sync merge passes on upstream warnings and fails on the fork line beside them', () => {
+    const repo = fixtureRepo({ 'sample.js': 'export const a = 1\n' })
+    const fork = git(repo, 'rev-parse', 'HEAD')
+    const upstreamText = 'console.log("up")\nexport const a = 1\n'
+    const upstream = commitFiles(repo, { 'sample.js': upstreamText, 'new.js': 'console.log("up")\n' }, 'upstream')
+
+    expect(runCheck(repo, { base: fork }).stdout).toContain('2 new warning(s)')
+    const synced = runCheck(repo, { base: fork, upstream })
+    expect(synced.stdout).toContain('0 new warning(s)')
+    expect(synced.stdout).toContain('2 pre-existing')
+    expect(synced.status).toBe(0)
+
+    commitFiles(repo, { 'sample.js': `${upstreamText}console.log("fork")\n` }, 'fork line')
+    const forked = runCheck(repo, { base: fork, upstream })
+    expect(forked.stdout).toContain('1 new warning(s)')
+    expect(forked.stderr).toContain('sample.js:3:1')
+    expect(forked.status).toBe(1)
+  }, SPAWN_TIMEOUT_MS)
+
+  test('an upstream commit missing from the checkout keeps the ratchet strict', () => {
+    const repo = fixtureRepo({ 'sample.js': 'export const a = 1\n' })
+    const fork = git(repo, 'rev-parse', 'HEAD')
+    commitFiles(repo, { 'sample.js': 'console.log("x")\nexport const a = 1\n' }, 'head')
+
+    const res = runCheck(repo, { base: fork, upstream: 'a'.repeat(40) })
+    expect(res.stderr).toContain('is not in this checkout')
+    expect(res.stdout).toContain('1 new warning(s)')
+    expect(res.status).toBe(1)
   }, SPAWN_TIMEOUT_MS)
 })
 

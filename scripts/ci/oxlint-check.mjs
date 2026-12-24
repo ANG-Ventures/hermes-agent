@@ -10,6 +10,9 @@
  *   removes an effect dependency or disable comment), detected by comparing
  *   base vs head diagnostics.
  * - Pre-existing warnings on untouched lines are summarized without failing.
+ * - Fork: a warning that upstream's own tree already has (OXLINT_WARN_UPSTREAM, the
+ *   upstream commit the last parity sync merged) is not new either: a sync merge is new
+ *   only where it differs from BOTH parents. An unset or absent commit changes nothing.
  *
  * Known limits:
  * - The base comparison overlay reuses the checkout's current `node_modules` and
@@ -669,6 +672,26 @@ function parseArgs(argv) {
   return { base, targets }
 }
 
+/** Drop the warnings the merged upstream commit already carries (see the header). */
+function withoutUpstreamWarnings({ newWarnings, cwd, scope, oxlintBin, targets }) {
+  const upstream = normalizeBaseRef(process.env.OXLINT_WARN_UPSTREAM)
+  if (!upstream || newWarnings.length === 0 || !scope.available) {
+    return newWarnings
+  }
+  if (tryGit(scope.repoRoot, ['cat-file', '-e', `${upstream}^{commit}`]) === null) {
+    process.stderr.write(`oxlint-check: upstream commit ${upstream} is not in this checkout; not consulted\n`)
+    return newWarnings
+  }
+  const upstreamScope = collectChangedScope({ cwd, base: upstream })
+  return evaluateDiagnostics({
+    diagnostics: newWarnings,
+    cwd,
+    scope: upstreamScope,
+    resolveBaseWarningCounts: candidateFiles =>
+      collectBaseWarningCounts({ oxlintBin, scope: upstreamScope, candidateFiles, targets })
+  }).newWarnings
+}
+
 export function runOxlintCheck(argv, { cwd = process.cwd() } = {}) {
   const { base, targets } = parseArgs(argv)
   const oxlintBin = findOxlintBin(cwd)
@@ -700,13 +723,17 @@ export function runOxlintCheck(argv, { cwd = process.cwd() } = {}) {
 
   const diagnostics = Array.isArray(parsed?.diagnostics) ? parsed.diagnostics : []
   const scope = collectChangedScope({ cwd, base })
-  const { errors, newWarnings, preExistingWarnings } = evaluateDiagnostics({
+  const evaluated = evaluateDiagnostics({
     diagnostics,
     cwd,
     scope,
     resolveBaseWarningCounts: candidateFiles =>
       collectBaseWarningCounts({ oxlintBin, scope, candidateFiles, targets })
   })
+  const { errors } = evaluated
+  const newWarnings = withoutUpstreamWarnings({ newWarnings: evaluated.newWarnings, cwd, scope, oxlintBin, targets })
+  const upstreamWarnings = evaluated.newWarnings.length - newWarnings.length
+  const preExistingWarnings = evaluated.preExistingWarnings + upstreamWarnings
 
   for (const diag of errors) {
     process.stderr.write(`${formatDiagnostic(diag, 'error')}\n`)

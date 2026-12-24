@@ -172,7 +172,7 @@ const runReasoningCommand: SlashCommand['run'] = (arg, ctx) => {
     return
   }
 
-  ctx.gateway.rpc<ConfigSetResponse>('config.set', payload).then(
+  void ctx.gateway.rpc<ConfigSetResponse>('config.set', payload).then(
     ctx.guarded<ConfigSetResponse>(r => {
       if (!r.value) {
         return
