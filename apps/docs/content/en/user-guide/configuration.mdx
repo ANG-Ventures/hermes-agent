@@ -3341,6 +3341,8 @@ browser:
   auto_local_for_private_urls: true  # With a cloud provider, open LAN/localhost URLs in a local Chromium
                                      # (ignores allow_private_urls; false = refuse them instead)
   allow_private_urls: false      # Legacy alias of security.allow_private_urls (guards cloud/CDP browsers, not the local Chromium)
+  refuse_identity_sites: true    # browser_navigate refuses sites that scripts/browsers/browser_route.py (if installed) maps
+                                 # to a signed-in identity browser, and prints the lease command; false = open them
   # Optional CDP override — when set, the browser tools attach to your own
   # Chromium-family browser (as /browser connect does) instead of launching one.
   cdp_url: ""

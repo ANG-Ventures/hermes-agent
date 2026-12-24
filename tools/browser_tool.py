@@ -21,7 +21,7 @@ from typing import Dict, Any, Optional, Union
 from pathlib import Path
 from agent.redaction.cdp_path import redact_cdp_url
 from hermes_constants import get_hermes_home, hermes_home_key
-from utils import env_int
+from utils import env_int, is_truthy_value
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.observability.shared_metrics_loop import record_browser_call
 
@@ -136,6 +136,7 @@ _SANE_PATH_DIRS = (
 _SANE_PATH = os.pathsep.join(_SANE_PATH_DIRS)
 
 from tools import browser_tool_install as _install
+from tools.browser_identity_route import identity_route_error
 
 _last_screenshot_cleanup_by_dir: dict[str, float] = {}  # throttles full directory scans
 
@@ -757,6 +758,16 @@ def _attach_auto_snapshot(response: Dict[str, Any], nav_session_key: str) -> Non
         logger.debug("Auto-snapshot after navigate failed: %s", e)
 
 
+def _identity_route_error(url: str) -> Optional[str]:
+    """Refusal for a site with an identity browser. Never on an attached browser (identity lease,
+    ``/browser connect``, ``browser.cdp_url``): that may be the identity browser itself."""
+    if _cdp._get_cdp_override_raw() or not _browser_cfg(
+            "refuse_identity_sites", True, lambda v: is_truthy_value(v, default=True),
+            "browser.refuse_identity_sites from config"):
+        return None
+    return identity_route_error(url)
+
+
 def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     """Navigate to ``url``; JSON with title, compact snapshot and, on first nav, stealth features.
     Hybrid routing decides BEFORE the safety checks whether this URL goes to a local sidecar
@@ -772,6 +783,10 @@ def browser_navigate(url: str, task_id: Optional[str] = None) -> str:
     safety_error = _url_policy_error(url, auto_local=auto_local_this_nav)
     if safety_error is not None:
         return json.dumps(safety_error)
+
+    route_error = _identity_route_error(url)
+    if route_error is not None:
+        return _dumps(_err(route_error))
 
     if _is_camofox_mode():
         return _camofox("camofox_navigate", url, task_id)
