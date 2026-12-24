@@ -95,9 +95,10 @@ _ORDINARY = tuple((name, re.compile(rx, re.I)) for name, rx in (
              r"|(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/\d\d"
              rf"|(?:\d{{1,2}}\s)?{_MONTH}\s(?:\d{{1,2}},?\s)?(?:19|20|21)\d\d"),
     # Bare digits need a possible US area code and exchange: another 10-11 digit string (an account number)
-    # stays masked. 555-0142 is what is left of "(805) 555-0142" once it is split into tokens.
+    # stays masked. 555-0142 and (805)555 are what is left of a phone number once it is split into tokens.
     ("phone", r"(?:\+?1[\s.-]*)?(?:\(\d{3}\)[\s.-]*|\d{3}[\s.-]+)\d{3}[\s.-]*\d{4}"
-              r"|(?:\+?1)?[2-9]\d\d[2-9]\d{6}|\d{3}[-.]\d{4}"),
+              r"|(?:\+?1)?[2-9]\d\d[2-9]\d{6}|\d{3}[-.]\d{4}"
+              r"|(?:\+?1[.-]?)?(?:\(\d{3}\)[.-]?|\d{3}[.-])\d{3}"),
     ("email", r"[\w.%+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,24}"),
 ))
 _URL = re.compile(r"https?://[^/\s?#@]+((?:[/#][^\s?]*)?)", re.I)  # no login: the host ends at / or #
@@ -270,7 +271,7 @@ def _forms(value: str, tokens: bool = True, notes: bool = False, skipped=None):
     ``notes``: only code-shaped tokens (``_code_token``). Each also as it reads inside JSON text when
     that differs (Prism 9e534fc8d623: ``"`` -> ``\\"``)."""
     seen = set()
-    # An ordinary line is not split: "(805)555 0142" would leave "(805)555", which has no shape of its own.
+    # An ordinary line is not split: "12.34567 %" would leave "12.34567", which has no shape of its own.
     toks = [t for ln in value.splitlines() if not _ordinary_shape(ln) for t in ln.split()] if tokens else ()
     if notes:
         toks = [t for t in toks if _code_token(t)]

@@ -394,9 +394,9 @@ def test_multimodal_envelope_is_masked_for_tool_complete(fleet):
 
 def test_shape_floor_and_token_boundary_hold_for_the_whole_vault_mask(fleet):
     """t_93a33a06: an ordinary-shaped vault value is never masked, a short one only as its own token."""
-    for value in ("Hunterhunter", "8055550142", "someone@example.com", "k7Qp2xRa", PW):
+    for value in ("Hunterhunter", "8055550142", "(805)555 0142", "+1-805-555 0142", "someone@example.com", "k7Qp2xRa", PW):
         _record(fleet, value)
-    plain = "Hunterhunter, 8055550142, someone@example.com, /tmp/k7Qp2xRa/log"
+    plain = "Hunterhunter, 8055550142, (805)555 0142, +1-805-555 0142, someone@example.com, /tmp/k7Qp2xRa/log"
     assert redact_registered_vault_values(plain) == plain
     mask = _ss().VAULT_MASK
     assert redact_registered_vault_values(f"pw=k7Qp2xRa x{PW}y") == f"pw={mask} x{mask}y"

@@ -570,9 +570,9 @@ def test_secret_shaped_value_is_still_masked(fleet, cls, value):
 
 
 @pytest.mark.parametrize("cls", _FLOOR_CLASSES)
-@pytest.mark.parametrize("value", ["(805)555 0142", "+1(805)555 0142", "(805)555 0142\n$1,234.56 USD"])
+@pytest.mark.parametrize("value", ["(805)555 0142", "+1(805)555 0142", "(805)555 0142\n$1,234.56 USD", "12.34567 %"])
 def test_pieces_of_an_ordinary_line_are_never_masked(fleet, cls, value):
-    """``(805)555`` has no ordinary shape of its own; it is no mask form when its whole line is a phone number."""
+    """``12.34567`` has no ordinary shape of its own; it is no mask form when its whole line is a percentage."""
     _record(fleet, "v.json", value)
     _serve(fleet, "v.json", cls=cls)
     text = f"call {value.splitlines()[0]} now"
