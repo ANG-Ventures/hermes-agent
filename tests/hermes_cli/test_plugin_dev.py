@@ -528,3 +528,24 @@ def test_doctor_ends_a_cycle_between_two_distributions_extras(tmp_path: Path, mo
 
     assert not report.ok, report.format_text()
     assert "hermes-cycle-alpha[x]<2" in report.format_text()
+
+
+def test_doctor_does_not_hand_a_plugin_the_live_fleet_root(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from hermes_cli.plugin_dev import doctor_plugin
+
+    live = str(tmp_path / "live")
+    monkeypatch.setenv("HERMES_FLEET_HOME", live)
+    plugin = tmp_path / "root-reader"
+    plugin.mkdir()
+    (plugin / "plugin.yaml").write_text(
+        "name: root-reader\nversion: 0.1.0\ndescription: reads the roots\n", encoding="utf-8")
+    (plugin / "__init__.py").write_text(
+        "import os\n\ndef register(ctx):\n"
+        "    assert os.environ['HERMES_FLEET_HOME'] == os.environ['HERMES_HOME']\n", encoding="utf-8")
+
+    report = doctor_plugin(plugin)
+
+    assert report.ok, report.format_text()
+    assert os.environ["HERMES_FLEET_HOME"] == live

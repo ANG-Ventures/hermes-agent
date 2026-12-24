@@ -50,6 +50,20 @@ def test_job_env_reaches_monitor_and_cron_run_paths(hermes_env, sched):
     assert ok is True and "x=2" in out, out
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("own_root", [False, True], ids=["derived", "job-names-it"])
+def test_job_home_override_keeps_the_fleet_root_paired(hermes_env, sched, tmp_path, own_root):
+    """A job pointed at a drill home must not read shared files from the scheduler's live fleet root."""
+    env = {"HERMES_HOME": str(tmp_path / "drill" / "profiles" / "coder")}
+    if own_root:
+        env["HERMES_FLEET_HOME"] = str(tmp_path / "named")
+    job = _job(hermes_env, 'echo "roots=$HERMES_HOME|$HERMES_FLEET_HOME"\n', env=env)
+    ok, _doc, final, error = sched.run_job(job)
+    assert ok is True, error
+    root = tmp_path / ("named" if own_root else "drill")
+    assert f"roots={env['HERMES_HOME']}|{root}" in (final or ""), final
+
+
 @pytest.mark.parametrize("key", ["HERMES_CRON_JOB_ID", "_HERMES_CRON_SCRIPT_RUN"])
 def test_colliding_key_is_a_job_error(hermes_env, sched, key):
     from cron.scheduler_script import _run_job_script

@@ -113,6 +113,7 @@ def _doctor_runtime(plugin_path: Path):
             _stage_copy(members[0], staged)
         stack.enter_context(patch.dict(os.environ, {
             "HERMES_HOME": str(home),
+            "HERMES_FLEET_HOME": str(home),
             "HERMES_BUNDLED_PLUGINS": str(bundled),
             "HERMES_ENABLE_PROJECT_PLUGINS": "0",
         }, clear=False))

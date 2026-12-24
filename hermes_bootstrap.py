@@ -672,11 +672,17 @@ def _pin_launcher_home() -> None:
     """A minted launcher (``hermes_cli._launchers``) pins ``HERMES_HOME`` to the install's default
     root. That needs ``hermes_constants`` from the checkout, so the launcher asks for it here, after
     the repair above: a merge killed while writing ``hermes_constants.py`` must not keep the repair
-    from ever running. The flag name is ``_launchers.PIN_DEFAULT_HOME_FLAG``."""
-    if getattr(sys, "_hermes_pin_default_home", False) and not os.environ.get("HERMES_HOME"):
-        from hermes_constants import get_default_hermes_root
+    from ever running. The flag name is ``_launchers.PIN_DEFAULT_HOME_FLAG``.
 
+    The fleet root is exported here too, for the launcher's own ``--run-module``: its text must keep
+    matching the launchers already installed (``bundle_migration.git_safety._generated_launcher``)."""
+    if not getattr(sys, "_hermes_pin_default_home", False):
+        return
+    from hermes_constants import export_fleet_home_env, get_default_hermes_root
+
+    if not os.environ.get("HERMES_HOME"):
         os.environ["HERMES_HOME"] = str(get_default_hermes_root())
+    export_fleet_home_env()
 
 
 _pin_launcher_home()
