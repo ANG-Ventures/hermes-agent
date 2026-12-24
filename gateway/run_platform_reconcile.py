@@ -784,7 +784,7 @@ class GatewayPlatformReconcileMixin:
                 before.setdefault(key, os.environ.get(key))
                 os.environ[key] = value
         for key, value in (previous or {}).items():
-            if key not in current and os.environ.get(key) == value:
+            if key not in current and not is_launch_only_env_key(key) and os.environ.get(key) == value:
                 before.setdefault(key, value)
                 os.environ.pop(key, None)
         self._primary_dotenv = current

@@ -138,3 +138,19 @@ def test_reconcile_keeps_the_expanded_value_of_an_interpolated_token(interpolate
     _edit_and_reconcile(home, runner, "watcher")
     assert os.environ[_TOKEN] == "tok"
     assert runner.adapters.get(platform) is adapter
+
+
+def test_removing_an_ignored_launch_only_line_keeps_the_launch_value(gateway, monkeypatch, tmp_path):
+    """The loader never publishes a launch-only name, so its ``.env`` line is not the reconcile's to remove."""
+    from gateway.run_platform_reconcile import boot_platform_baseline
+
+    home, runner, _platform = gateway
+    managed = str(tmp_path / "managed")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", managed)
+    kept = (home / ".env").read_text(encoding="utf-8")
+    (home / ".env").write_text(kept + "HERMES_MANAGED_DIR=${HERMES_MANAGED_DIR}\n", encoding="utf-8")
+    runner._boot_platform_baseline = boot_platform_baseline(home)
+    asyncio.run(runner._note_boot_platform_signature())
+    (home / ".env").write_text(kept, encoding="utf-8")
+    _edit_and_reconcile(home, runner, "watcher")
+    assert os.environ.get("HERMES_MANAGED_DIR") == managed
