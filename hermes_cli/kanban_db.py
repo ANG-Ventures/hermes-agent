@@ -12785,22 +12785,17 @@ def complete_task(
             ])
             # The card's OWN PRs (metadata + --survivor-pr), persisted so a later approval/archive is
             # gated on them; prose mentions in auto_routed_open_prs are not (FleetReview #1352).
-            own = _open_pr.split_fleet(_open_pr.extract_pr_refs(
-                metadata=metadata, survivor_pr=survivor_pr))[0]
             # Plus a still-open prose ref whose head branch names THIS card (t_3a606d89): it gates
             # the route, so a later done/archive must be gated on it too.
-            own_keys = {(r.repo.lower(), r.number) for r in own}
             routed_keys = {(r.repo.lower(), r.number) for r in still_open}
             # And a still-open draft the freshness read proved this card's by head branch, when the first
             # lookup could not (Prism 3fe1617ce03d): it routes, so archive/closed-unmerged guards gate on it.
             draft_owned = {k.lower() for k in (freshness.get("draft_owned") or ())}
-            for r in [*branch_owned_prs, *(r for r in still_open if f"{r.repo}#{r.number}".lower() in draft_owned)]:
-                key = (r.repo.lower(), r.number)
-                if key in routed_keys and key not in own_keys:
-                    own_keys.add(key)
-                    own.append(r)
+            proven = [r for r in [*branch_owned_prs,
+                                  *(r for r in still_open if f"{r.repo}#{r.number}".lower() in draft_owned)]
+                      if (r.repo.lower(), r.number) in routed_keys]
             # Always written (even []): its presence marks the run as post-#1352 (no legacy fallback).
-            routed_meta["own_prs"] = [f"{r.repo}#{r.number}" for r in own]
+            routed_meta["own_prs"] = _open_pr.own_pr_slugs(metadata, survivor_pr=survivor_pr, proven=proven)
             if freshness.get("prs"):
                 routed_meta["handoff_freshness"] = freshness
             from hermes_cli import kanban_negative_handoff as _neg
@@ -15813,6 +15808,12 @@ def request_review(
         metadata = _merge_completion_prose_artifacts(
             conn, task_id, metadata, summary=summary, result=None,
         )
+    # t_5076c217: a direct hand-back records its declared PRs as the open-PR route does; the code lane
+    # finds a card's PR only by own_prs. A routed handoff already carries them (same list again).
+    from hermes_cli.kanban_open_pr import own_pr_slugs
+    own_prs = own_pr_slugs(metadata)
+    if own_prs:
+        metadata = dict(metadata, own_prs=own_prs)
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
     # leave orphans that make the retry stage ``name_1.ext`` beside them.

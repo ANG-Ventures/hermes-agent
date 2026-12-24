@@ -195,6 +195,40 @@ def test_worker_keep_draft_owned_by_branch_after_a_failed_first_read_goes_to_rev
         assert kb._routed_own_prs(conn, tid, routed_only=True) == ["o/r#5"]
 
 
+@pytest.mark.parametrize("first_read_fails", [True, False], ids=["draft_owned", "branch_owned"])
+def test_own_draft_outside_the_route_is_not_recorded_as_own(board, calls, monkeypatch, first_read_fails):
+    """t_5076c217: own_prs takes a branch-proven ref only when it routes. The operator's keep_draft drops this card's
+    draft o/r#5 from the route while o/r#6 keeps it open, so #5 is recorded neither way its ownership was proven."""
+    with kb.connect() as conn:
+        tid, _ = _claimed(conn)
+        ref = f"worker/{tid}-fix"
+
+        def query(repo, n):
+            if n == 5 and first_read_fails:
+                raise RuntimeError("gh: timed out")
+            return {"state": "OPEN", "head_ref": ref if n == 5 else "someone/branch"}
+
+        def gh(*args):
+            path = args[-1] if not args[0].startswith("-") else args[2]
+            if "/pulls/" in path:
+                own = path.endswith("/pulls/5")
+                return {"state": "open", "draft": own, "head": {"sha": HEAD, "ref": ref if own else "someone/branch"},
+                        "base": {"ref": "main"}, "mergeable_state": "clean"}
+            return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+        seen = []
+        real = fr.check
+        monkeypatch.setattr(fr, "check", lambda *a, **kw: seen.append(real(*a, **kw)) or seen[-1])
+        monkeypatch.setattr(op, "_default_query", lambda: query)
+        monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+        assert kb.complete_task(conn, tid, summary=f"done {PR_URL} and https://github.com/o/r/pull/6",
+                                draft_ok=REASON, draft_kind="keep_draft", force=True) is True
+        assert seen[0]["draft_owned"] == ["o/r#5"]
+        meta = kb.latest_run(conn, tid).metadata
+        assert meta["auto_routed_open_prs"] == ["o/r#6"]
+        assert meta["own_prs"] == []
+
+
 def test_declared_merged_pr_does_not_hide_a_prose_draft_whose_first_read_failed(board, calls, monkeypatch):
     """Prism 3fe1617ce03d (round 3). RED ON 802ec581: done. The worker declares merged o/r#4 in pr_url and names
     its own draft o/r#5 only in prose; the first read of #5 times out. Declared refs used to drop the unverified
