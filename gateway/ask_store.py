@@ -1,0 +1,128 @@
+"""Saved questions nobody waits for (``clarify(wait=false)``): the record every surface shares.
+
+One JSON file per question message under ``<HERMES_HOME>/gateway/asks``. The Discord buttons
+(``plugins/platforms/discord/ask_buttons.py``) look a tap up here, the asking agent closes a question
+here, and the dashboard's "Needs you" list (``hermes_cli/kanban_needs_you.py``) reads it. A question is
+open until it is answered or closed; the file goes with its last open question.
+
+``dashboard.kanban.needs_you`` in the root config is the one switch for the list and for what feeds it:
+empty (default) = off; the owner's card lane (``human:<name>``) = on. Off, a question carries no ``ref``
+and only the buttons' own record is written.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from agent.i18n import t
+from utils import atomic_json_write
+from hermes_cli.config import cfg_get
+from hermes_cli.config_effective import RootConfigUnavailable, load_root_config
+from hermes_constants import get_hermes_home
+
+logger = logging.getLogger(__name__)
+
+LOCK = threading.Lock()  # read-modify-write of a record; taps and closes can race
+
+
+def owner_lane() -> str:
+    """The owner's card lane when the "Needs you" list is on, else ``""``. ``true`` means ``human``."""
+    try:
+        value = cfg_get(load_root_config(), "dashboard", "kanban", "needs_you")
+    except RootConfigUnavailable:
+        return ""
+    lane = "human" if value is True else str(value or "").strip().lower()
+    return lane if lane == "human" or (lane.startswith("human:") and lane != "human:") else ""
+
+
+def asks_dir(home: Optional[Path] = None) -> Path:
+    return (home or get_hermes_home()) / "gateway" / "asks"
+
+
+def load(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+
+
+def is_open(question: dict) -> bool:
+    return question["answer"] is None and not question.get("closed_at")
+
+
+def new_record(questions: list[dict], *, user_id: Any, session_key: str) -> dict:
+    return {"id": uuid.uuid4().hex, "user_id": str(user_id or ""), "session_key": session_key,
+            "asked_at": time.time(), "questions": [{**q, "answer": None} for q in questions]}
+
+
+def write(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json_write(path, record)
+
+
+def write_or_drop(path: Path, record: dict) -> None:
+    """Store a changed record; caller holds ``LOCK``."""
+    if any(is_open(q) for q in record["questions"]):
+        atomic_json_write(path, record)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def typed_text(questions: list[dict]) -> str:
+    """Questions as numbered text, for a chat without buttons."""
+    lines: list[str] = []
+    for q in questions:
+        lines += [t("gateway.clarify.question", question=f"{q['prefix']}{q['question']}"),
+                  *(t("gateway.clarify.option_line", index=i, choice=choice)
+                    for i, choice in enumerate(q["choices"], start=1)), ""]
+    return "\n".join([*lines, t("gateway.clarify.hint_single")])
+
+
+def save_typed(directory: Path, questions: list[dict], *, user_id: Any, session_key: str) -> None:
+    """Keep questions posted without buttons; only the "Needs you" list needs them (they have a ``ref``)."""
+    if all(q.get("ref") for q in questions):
+        record = new_record(questions, user_id=user_id, session_key=session_key)
+        write(directory / f"{record['id']}.json", record)
+
+
+def records(directory: Path) -> Iterator[tuple[Path, Optional[dict]]]:
+    """Every saved record; ``None`` for a file that cannot be read."""
+    for path in sorted(directory.glob("*.json")):
+        try:
+            record = load(path)
+        except (OSError, ValueError):
+            logger.warning("saved question %s cannot be read", path, exc_info=True)
+            yield path, None
+            continue
+        if record is not None:
+            yield path, record
+
+
+def close(directory: Path, refs: list[str], *, session_key: str) -> dict:
+    """Close the questions ``refs`` names, for the chat that asked them only.
+
+    ``{"closed": [ref], "open": [{"id", "question"}]}``: ``open`` is what this chat still has waiting, so
+    an agent that lost an id finds it again.
+    """
+    closed, still_open = [], []
+    with LOCK:
+        for path, record in records(directory):
+            if record is None or record["session_key"] != session_key:
+                continue
+            mine = [q for q in record["questions"] if q.get("ref") and is_open(q)]
+            hit = [q for q in mine if q["ref"] in refs]
+            for question in hit:
+                question["closed_at"] = time.time()
+                closed.append(question["ref"])
+            if hit:
+                write_or_drop(path, record)
+            still_open += [{"id": q["ref"], "question": q["question"]} for q in mine if is_open(q)]
+    if closed:
+        logger.info("questions closed by the asking agent: %s session=%s", ", ".join(closed), session_key)
+    return {"closed": closed, "open": still_open}

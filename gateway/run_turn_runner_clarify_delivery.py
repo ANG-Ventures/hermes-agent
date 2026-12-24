@@ -16,6 +16,9 @@ import logging
 import time
 from typing import Any, Callable, Optional
 
+from gateway import ask_store
+from gateway.config import Platform
+
 logger = logging.getLogger(__name__)
 
 UNDELIVERED = "[clarify prompt could not be delivered]"
@@ -324,3 +327,35 @@ async def await_clarify_context(runner) -> None:
                        SEND_ACK_WINDOW)
     except Exception:  # a failed explanation send was already logged; the card still goes
         logger.debug("clarify context send failed before the prompt", exc_info=True)
+
+
+def _ask_adapter(runner):
+    """The adapter of the chat a ``wait=false`` question goes to; None without one (an API client only
+    gets the response it asked for)."""
+    ctx = runner._ctx
+    adapter = runner._status_adapter_now()
+    return adapter if ctx.session_key and ctx.source.platform != Platform.API_SERVER else None
+
+
+def post_ask(runner, questions: list[dict]) -> bool:
+    """Post the questions right under this turn's final message. Returns at once; False when there is no
+    chat to post to."""
+    ctx, adapter = runner._ctx, _ask_adapter(runner)
+    if not adapter:
+        return False
+
+    async def _post() -> None:
+        result = await (runner._status_adapter_now() or adapter).send_ask(
+            ctx._status_chat_id, questions, source=ctx.source, session_key=ctx.session_key,
+            metadata=ctx._status_thread_metadata)
+        if not result.success:
+            logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
+
+    adapter.register_post_delivery_callback(ctx.session_key, _post, generation=ctx.run_generation)
+    return True
+
+
+def close_asks(runner, refs: list[str]) -> Optional[dict]:
+    """``clarify(close=[...])``: the asking agent settled or dropped these. None when this turn has no chat."""
+    adapter = _ask_adapter(runner)
+    return ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key) if adapter else None

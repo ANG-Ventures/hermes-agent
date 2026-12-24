@@ -5,31 +5,27 @@ into an ordinary message from the owner (question quoted, pick below) and goes t
 ``handle_message`` like anything he types. Unlike the blocking prompts there is no live ``View``
 behind a button. Each ask is one JSON file under ``<HERMES_HOME>/gateway/asks`` and every connect
 registers one ``on_interaction`` listener that looks the tap up there, so a gateway restart loses
-nothing and nothing expires. A file is removed once all its questions are answered.
+nothing and nothing expires. The record itself lives in ``gateway/ask_store.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
-import threading
-import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from agent.i18n import t
+from gateway import ask_store
 from gateway.platforms.base import SendResult
 from gateway.session_identity import replace_source
-from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
 _CUSTOM_ID = re.compile(r"ask:([0-9a-f]{32}):(\d):(\d)")
 _MESSAGE_LIMIT = 2000
 _LABEL_LIMIT = 80
-_LOCK = threading.Lock()  # read-modify-write of a record; taps on one message can race
 _IN_FLIGHT: Set[Tuple[str, int]] = set()  # (ask id, question) whose answer is on its way to the session
 
 
@@ -67,23 +63,16 @@ def _path(adapter, ask_id: str) -> Path:
     return adapter._asks_dir / f"{ask_id}.json"
 
 
-def _load(path: Path) -> Optional[dict]:
-    try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return None
-
-
 def _claim(adapter, ask_id: str, user_id: str, q: int) -> Tuple[str, Optional[dict]]:
     """Take question ``q`` for this tap: ``("ok" | "refused" | "answered", record)``. A claim lives in
     memory until the answer is delivered (``_answer``) or given back (``_IN_FLIGHT.discard``)."""
-    with _LOCK:
-        record = _load(_path(adapter, ask_id))
+    with ask_store.LOCK:
+        record = ask_store.load(_path(adapter, ask_id))
         if record is None:
             return "answered", None
         if user_id != record["user_id"] or user_id != (_configured_owner(adapter) or user_id):
             return "refused", record
-        if record["questions"][q]["answer"] is not None or (ask_id, q) in _IN_FLIGHT:
+        if not ask_store.is_open(record["questions"][q]) or (ask_id, q) in _IN_FLIGHT:
             return "answered", record
         _IN_FLIGHT.add((ask_id, q))
         return "ok", record
@@ -91,16 +80,13 @@ def _claim(adapter, ask_id: str, user_id: str, q: int) -> Tuple[str, Optional[di
 
 def _answer(path: Path, q: int, c: int) -> Optional[dict]:
     """Store a delivered answer and return the record; the file goes with its last open question."""
-    with _LOCK:
-        record = _load(path)
+    with ask_store.LOCK:
+        record = ask_store.load(path)
         if record is None:
             return None
         question = record["questions"][q]
         question["answer"] = question["choices"][c]
-        if all(item["answer"] is not None for item in record["questions"]):
-            path.unlink(missing_ok=True)
-        else:
-            atomic_json_write(path, record)
+        ask_store.write_or_drop(path, record)
         _IN_FLIGHT.discard((record["id"], q))
         return record
 
@@ -127,7 +113,7 @@ def _view(record: dict):
             style = "success" if picked else "primary" if c == 0 else "secondary"
             view.add_item(discord.ui.Button(
                 label=_truncate_discord_component_text(f"{question['prefix'].replace('.', ':')}{choice}", _LABEL_LIMIT),
-                style=getattr(discord.ButtonStyle, style), row=q, disabled=question["answer"] is not None,
+                style=getattr(discord.ButtonStyle, style), row=q, disabled=not ask_store.is_open(question),
                 custom_id=f"ask:{record['id']}:{q}:{c}"))
     # A finished view is sent but never stored by discord.py: taps go to on_interaction only.
     view.stop()
@@ -140,12 +126,9 @@ async def send(adapter, chat_id: str, questions: List[dict], *, source, session_
     owner = tap_owner(adapter, source) if enabled(adapter) else None
     if owner is None:
         return None
-    record = {
-        "id": uuid.uuid4().hex, "user_id": owner, "session_key": session_key,
-        "questions": [{**q, "answer": None} for q in questions]}
+    record = ask_store.new_record(questions, user_id=owner, session_key=session_key)
     path = _path(adapter, record["id"])
-    await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-    await asyncio.to_thread(atomic_json_write, path, record)  # before the send: a tap can follow at once
+    await asyncio.to_thread(ask_store.write, path, record)  # before the send: a tap can follow at once
     result = await adapter._send_prompt(
         chat_id, metadata, lambda _channel: ({"content": _content(record), "view": _view(record)}, None),
         fail_log="ask buttons")

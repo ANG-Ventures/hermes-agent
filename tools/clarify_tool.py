@@ -2,10 +2,13 @@
 Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
+import copy
 import json
+import uuid
 from typing import Callable, Dict, Optional
 
 from approval.human_input_hooks import ClarifyQuestion, human_input_request
+from gateway import ask_store
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
 MAX_QUESTIONS = 5  # independent questions per call
@@ -19,6 +22,9 @@ _ASK_POSTED = (
     "Not asked yet: the question goes out right under your final message of this turn. End the turn normally and "
     "do not repeat the question or its options in that message. The answer arrives later as a user message that "
     "quotes the question, or as a typed reply.")
+_ASK_LISTED = (
+    " Each question stays on the user's Needs you list until it is tapped or closed. As soon as one is settled any "
+    "other way (a typed answer, your own decision) or no longer matters, call clarify with close=[its id].")
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
@@ -141,13 +147,42 @@ def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
     return asks, None
 
 
+def _list_fields(questions: list[dict], prose: Callable) -> tuple:
+    """What the "Needs you" list shows beside each question -> ``(fields, error)``."""
+    fields = []
+    for index, item in enumerate(questions):
+        blocks, link = str(item.get("blocks") or "").strip(), str(item.get("link") or "").strip()
+        if not blocks or len(blocks) > ASK_QUESTION_CHARS:
+            return None, (f"questions[{index}].blocks is required with wait=false: say in up to {ASK_QUESTION_CHARS} "
+                          "characters what waits on the answer, or that nothing does.")
+        if link and not link.startswith(("https://", "http://")):
+            return None, f"questions[{index}].link must be an http(s) address the user can open."
+        fields.append({"ref": uuid.uuid4().hex[:8], "blocks": prose([blocks])[0], "link": link or None,
+                       "hands_on": bool(item.get("hands_on"))})
+    return fields, None
+
+
+def _close(refs, questions, close_callback: Optional[Callable]) -> str:
+    if questions:
+        return tool_error("Send close on its own, without questions.")
+    if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+        return tool_error("close must be a list of question ids.")
+    result = close_callback(refs) if close_callback is not None else None
+    return tool_error("This surface keeps no list of open questions.") if result is None else json.dumps(
+        result, ensure_ascii=False)
+
+
 def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = True,
-                 ask_callback: Optional[Callable] = None, headless_callback: Optional[Callable] = None) -> str:
+                 ask_callback: Optional[Callable] = None, headless_callback: Optional[Callable] = None,
+                 close: Optional[list] = None, close_callback: Optional[Callable] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
     is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
     ``wait=False`` goes to ``ask_callback(asks) -> bool`` where the surface has one (messaging
     gateway) and returns before anyone answers; elsewhere it asks and waits as usual.
-    ``headless_callback() -> reply | None`` answers either form at once while nobody can be asked."""
+    ``headless_callback() -> reply | None`` answers either form at once while nobody can be asked.
+    ``close`` settles posted questions through ``close_callback(refs) -> result | None``."""
+    if close is not None:
+        return _close(close, questions, close_callback)
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
@@ -179,8 +214,17 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
         asks, error = _build_asks(questions, shown)
         if error:
             return tool_error(error)
+        listed = bool(ask_store.owner_lane())
+        if listed:
+            fields, error = _list_fields(questions, prose)
+            if error:
+                return tool_error(error)
+            asks = [{**ask, **extra} for ask, extra in zip(asks, fields)]
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
+        if listed:
+            return json.dumps({"outcome": "posted", "ids": [ask["ref"] for ask in asks],
+                               "notice": _ASK_POSTED + _ASK_LISTED})
         return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
     # Observers see the questions only; the answers stay in the tool result.
     asked = tuple(ClarifyQuestion(str(q["qid"]), str(q["question"]), tuple(q["choices_offered"] or ()), bool(q["multi_select"]))
@@ -275,6 +319,28 @@ CLARIFY_SCHEMA = {
     },
 }
 
+
+def _listed_schema() -> dict:
+    """The extra parameters while the "Needs you" list is on; ``{}`` leaves the stock schema untouched."""
+    if not ask_store.owner_lane():
+        return {}
+    parameters = copy.deepcopy(CLARIFY_SCHEMA["parameters"])
+    parameters["properties"]["questions"]["items"]["properties"].update({
+        "blocks": {"type": "string", "description": (
+            "Required with wait=false. What waits on the answer, in one plain sentence; say so if nothing does.")},
+        "link": {"type": "string", "description": (
+            "wait=false: http(s) address of a picture or page showing the thing to decide.")},
+        "hands_on": {"type": "boolean", "description": (
+            "wait=false: true when you ask the user to do something by hand; use the choices Done and Not today.")}})
+    parameters["properties"]["close"] = {
+        "type": "array", "items": {"type": "string"},
+        "description": (
+            "On its own, without questions: ids of wait=false questions of this chat that are settled or dropped. "
+            "[] only lists the ones still open.")}
+    parameters["required"] = []
+    return {"parameters": parameters}
+
+
 # --- Registry ---
 from tools.registry import registry, tool_error
 
@@ -286,4 +352,5 @@ registry.register(
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),
+    dynamic_schema_overrides=_listed_schema,
 )

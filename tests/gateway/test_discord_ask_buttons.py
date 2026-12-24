@@ -359,3 +359,18 @@ async def test_irreversible_question_has_no_button():
 def test_yaml_keys_reach_the_adapter_config():
     seeded = discord_adapter._apply_yaml_config({}, {"ask_buttons": False, "ask_owner_id": 42})
     assert seeded["ask_buttons"] is False and seeded["ask_owner_id"] == 42
+
+
+@pytest.mark.asyncio
+async def test_tap_on_a_question_the_agent_closed_is_refused():
+    from gateway import ask_store
+
+    adapter = _adapter()
+    question = {**_question("Q1?", prefix="1. "), "ref": "aa"}
+    buttons = await _ask(adapter, question, {**_question("Q2?", prefix="2. "), "ref": "bb"})
+    ask_store.close(adapter._asks_dir, ["aa"], session_key=adapter._source_session_key(_source()))
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_not_awaited()
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
+    adapter.handle_message.assert_awaited_once()
+    assert not list(adapter._asks_dir.glob("*.json"))

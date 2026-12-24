@@ -1,0 +1,39 @@
+// Runs needsYouExample and NeedsYouRow verbatim from the shipped bundle. Prints "PASS" when every case holds.
+//   node kanban_needs_you_probe.js <path-to-bundle>
+"use strict";
+const fs = require("fs");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[2], "utf8");
+function fn(name) {
+  const start = src.indexOf("  function " + name + "(");
+  assert(start !== -1, name + " not found in bundle");
+  return src.slice(start, src.indexOf("\n  }\n", start) + 5);
+}
+const h = (tag, props, ...kids) => ({ tag, props: props || {}, kids: kids.flat(9) });
+const make = new Function("h", "cn", "useI18n", "window", "URL",
+  ["tx", "taskLinkUrl", "needsYouExample", "NeedsYouRow"].map(fn).join("\n") + "\nreturn { needsYouExample, NeedsYouRow };");
+const P = make(h, (...c) => c.filter(Boolean).join(" "), () => ({ t: null }),
+  { location: { href: "https://k.test/kanban?view=needs-you" } }, URL);
+
+const opt = (say, recommended) => ({ text: say, say, recommended: !!recommended });
+const row = (o) => ({ question: "Q?", asked_at: 1, options: [opt("yes"), opt("later", true)], irreversible: false,
+  blocks: null, link: null, card: null, chat: null, ...o });
+assert.strictEqual(P.needsYouExample([
+  row(), row({ irreversible: true }), row({ options: [opt("A"), opt("B")] }),
+  row({ card: { id: "t_1", board: "ops" }, options: [opt("Done"), opt("Not today")] })]), "1 later, 4 Done");
+
+function flat(n, out = []) {
+  if (Array.isArray(n)) n.forEach((k) => flat(k, out));
+  else if (n && n.tag) { out.push(n); flat(n.kids, out); }
+  return out;
+}
+const text = (n) => (n == null ? "" : Array.isArray(n) ? n.map(text).join("") : n.tag ? text(n.kids) : String(n));
+const spend = P.NeedsYouRow({ number: 1, row: row({ irreversible: true, link: { url: "https://x.test/a.png", image: true },
+  chat: { name: "Lab", url: "https://discord.com/channels/9/5" } }) });
+assert(!flat(spend).some((n) => n.tag === "button"));
+assert(text(spend).includes("cannot be undone") && !text(spend).includes("say “"));
+assert(flat(spend).some((n) => n.tag === "img" && n.props.src === "https://x.test/a.png"));
+assert(flat(spend).some((n) => n.props.href === "https://discord.com/channels/9/5"));
+const card = P.NeedsYouRow({ number: 2, row: row({ card: { id: "t_1", board: "ops" } }) });
+assert(flat(card).some((n) => (n.props.href || "").includes("task=t_1&board=ops")));
+console.log("PASS");
