@@ -27,6 +27,7 @@ from gateway import inbound_record
 from gateway import inbox_log
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
+from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent, MessageType, abandon_processing, closing_turn
@@ -2187,8 +2188,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(
                 session_id, getattr(pending_event, "_goal_round", None),
             ):
-                logger.info("Discarding stale goal continuation for session %s", session_key or "?")
-                return result
+                if droppable_goal_turn(self, pending_event):
+                    logger.info("Discarding stale goal continuation for session %s", session_key or "?")
+                    return result
+                shed_goal_prompt(pending_event)
             # Resolve the follow-up's session key BEFORE preparing the inbound text: native image
             # paths are buffered under the key given and consumed under next_session_key.
             try:
@@ -2343,20 +2346,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     (pending_event.metadata or {}).get("notification_category", "result")
                     if pending_event is not None and pending_event.internal else "result"),
             }
-        # The goal judge sees this chain's last reply under the opener: a drained turn the goal loop
-        # did not queue itself makes the chain not the loop's own (t_1e82dd00).
-        if isinstance(merged, dict) and (not getattr(pending_event, "_goal_self_continuation", False)
-                                         or getattr(pending_event, "_absorbed_person_input", False)):
-            merged = {**merged, "goal_chain_not_self": True}
-        # When the chain's newest real event began (a goal turn or check-in is none): a deeper one is newer and wins.
-        if isinstance(merged, dict) and (not self._is_goal_continuation_event(pending_event)
-                                         or getattr(pending_event, "_absorbed_person_input", False)):
-            merged = {"goal_event_started_at": _followup_started_at, **merged}
-        # ...and whether a person's input was among the drained turns: a wake drained behind the
-        # loop's own continuation is judged as a wake, not as the person the chain never had.
-        if isinstance(merged, dict) and (pending_event is None or queue_mgmt.is_person_item(self, pending_event)):
-            merged = {**merged, "goal_chain_person": True}
-        return merged
+        return mark_goal_chain(self, merged, result, pending_event, _followup_started_at)
 
     async def _run_agent_cleanup_turn_tasks(
         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: asyncio.Task,

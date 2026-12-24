@@ -954,6 +954,7 @@ class GatewayAgent:
                          task_id=None, persist_user_message=None, turn_author=None, **_kw):
         turn = self._turn = _Turn(self.session_id)  # first: a turn main gave up on stops consuming
         self._current_turn_timestamp = time.time()  # AIAgent's name; the goal hook reads when the turn began
+        self._turn_input_joined_at = 0.0
         history = list(conversation_history or [])
         self._turn_ask_index = len(history)  # the staged ask's row in this turn's transcript
         self._turn_api_calls = None
@@ -1612,6 +1613,7 @@ class GatewayAgent:
             return out
         self._session_messages = out["messages"]
         self._usage_outran_transcript = False  # this turn's result is the transcript its usage priced
+        self._turn_input_joined_at = stored.get("input_joined_at") or 0.0  # steered in, from any surface
         calls = stored.get("api_calls")
         # An interrupted turn's own count includes the attempt Ctrl-C cut off (the agent counts a call
         # before the request goes out). Only a response prices the ask: fall back to the gateway's

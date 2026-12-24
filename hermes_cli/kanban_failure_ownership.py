@@ -106,11 +106,26 @@ def migrate(conn):
     # savepoint instead, preserving a caller's transaction and atomic trigger DDL.
     conn.execute('SAVEPOINT failure_schema_migration')
     try:
-        statement = ''
+        # A trigger already installed with this text is left alone. Any DDL moves the schema
+        # cookie, and every other process then re-initializes the board (kanban_db_connect
+        # ._is_initialized_file): with two code versions live, each re-init set off the next
+        # and notifier wakes ran up to 45 minutes late (t_9fc68c9f).
+        installed = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'"))
+        statement, drop = '', None
         for line in SCHEMA.splitlines(keepends=True):
             statement += line
             if sqlite3.complete_statement(statement):
-                conn.execute(statement)
+                sql = statement.strip().rstrip(';').rstrip()
+                if sql.startswith('DROP TRIGGER IF EXISTS '):
+                    drop = sql
+                elif sql.startswith('CREATE TRIGGER '):
+                    if installed.get(sql.split()[2]) != sql:
+                        if drop is not None:
+                            conn.execute(drop)
+                        conn.execute(sql)
+                    drop = None
+                else:
+                    conn.execute(statement)
                 statement = ''
         if statement.strip():
             raise ValueError('incomplete failure authority schema')

@@ -43,6 +43,23 @@ def test_the_first_connect_records_the_file_as_it_left_it(tmp_path, monkeypatch)
         assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
+def test_another_code_versions_init_does_not_make_this_process_initialize_again(tmp_path, monkeypatch):
+    """t_9fc68c9f: two code versions on one board (a deploy with old processes still up) re-initialized each
+    other on every connect, and the gateway notifier waited behind the init lock."""
+    path = tmp_path / "shared.db"
+    kbc.connect(path).close()
+    key = str(path.resolve())
+    mine = kbc._INITIALIZED_FILES[key]
+    with monkeypatch.context() as other:   # the other version: empty caches, another signature
+        other.setattr(kbc, "_INITIALIZED_PATHS", set())
+        other.setattr(kbc, "_INITIALIZED_FILES", {})
+        other.setattr(kbc, "_INITIALIZATION_SIGNATURE", "another code version")
+        kbc.connect(path).close()
+    assert kbc._INITIALIZED_FILES[key] == mine
+    monkeypatch.setattr(kbc, "_open_initialized_with_retry", lambda *a: pytest.fail("initialized again"))
+    kbc.connect(path).close()
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.skipif(shutil.which("ps") is None, reason="no ps")
 def test_pid_create_time_falls_back_to_ps_without_psutil(monkeypatch):

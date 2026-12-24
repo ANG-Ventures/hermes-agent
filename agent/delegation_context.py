@@ -8,6 +8,7 @@ closed for them without mutating the process-global environment.
 from __future__ import annotations
 
 import os
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Iterator, Mapping, MutableMapping, overload
@@ -23,6 +24,7 @@ _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatc
 _DELEGATION_ROOT: ContextVar[str] = ContextVar("hermes_delegation_root", default="")
 # child session id -> tree root, written by the builder (see register_delegation_root).
 _ROOT_BY_CHILD: dict[str, str] = {}
+_ROOT_BY_CHILD_LOCK = threading.Lock()  # builders of different sessions run at once
 
 DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 
@@ -173,9 +175,10 @@ def register_delegation_root(child_session_id: str) -> None:
 
     root = _DELEGATION_ROOT.get() or resolve_current_session_id() or ""
     if root:
-        if len(_ROOT_BY_CHILD) >= 4096:  # bounded: drop the oldest
-            _ROOT_BY_CHILD.pop(next(iter(_ROOT_BY_CHILD)), None)
-        _ROOT_BY_CHILD[child_session_id] = root
+        with _ROOT_BY_CHILD_LOCK:
+            if len(_ROOT_BY_CHILD) >= 4096:  # bounded: drop the oldest
+                _ROOT_BY_CHILD.pop(next(iter(_ROOT_BY_CHILD)), None)
+            _ROOT_BY_CHILD[child_session_id] = root
 
 
 def delegation_root_session_id() -> str:

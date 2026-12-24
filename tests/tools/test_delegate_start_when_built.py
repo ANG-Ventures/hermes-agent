@@ -5,7 +5,11 @@ child was built held 8 ready children for 32 minutes. Only the child build and r
 """
 
 import json
+import os
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 import run_agent  # Bootstrap recovery before the per-test home-I/O guard.
@@ -109,6 +113,9 @@ def test_background_first_child_runs_before_the_last_is_built(rig, mode, platfor
     assert {c._delegation_unit_id for c in r.children} == {out["delegation_id"]}
     r.release.set()
     event = _drain_one(20)
+    if event.get("task_failure_notice"):  # beta's failure, reported early when a sibling was still running
+        assert [r["task_index"] for r in event["results"]] == [1]
+        event = _drain_one(20)
     assert event["delegation_id"] == out["delegation_id"]
     _assert_results(event["results"])
     assert sorted(r.runs) == [0, 1, 2]
@@ -135,11 +142,11 @@ def test_a_failed_later_build_stops_the_started_children_and_says_so(rig):
 
 def test_a_refused_dispatch_stops_the_started_children_and_says_so(rig, monkeypatch):
     r = rig("fork")
-    monkeypatch.setattr(ad, "preflight_admission", lambda **kw: None)
-    monkeypatch.setattr(r.dt, "_get_max_async_children", lambda: 0)
+    monkeypatch.setattr(ad._store, "persist_dispatch", lambda **kw: (None, "registry_cap"))
     out = r.call(background=True)
     assert r.early
-    assert (out["status"], out["reason"], out["started"]) == ("rejected", "pool_capacity", True)
+    assert (out["status"], out["reason"], out["started"]) == ("rejected", "registry_cap", True)
+    assert ad.active_count() == 0
     assert "had started" in out["note"]
     assert set(r.stopped) == {0, 1, 2}
 
@@ -166,3 +173,99 @@ def test_an_interrupt_during_a_later_build_stops_the_started_children(rig):
         r.call()
     assert r.early
     assert set(r.stopped) == {0, 1}
+
+
+EXIT = 86
+
+
+# A batch whose process dies while its later children are still being built is reported (t_47022b50): the unit's
+# ledger row must exist before the first child starts, because startup recovery reports only units that have a row.
+def _die_mid_build():
+    """Runs in its own process: exits hard while the last child is built and child 0 is running."""
+    from gateway.session_context import set_session_vars
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr("agent.subagents.config._load_config", lambda: {"background_runtime": "kanban"})
+    set_session_vars(platform="telegram", chat_id="c", session_key="k", session_id="parent-test", async_delivery=True)
+    r = _Rig(patch, "fork")
+    build = r.dt._build_child_agent
+
+    def build_or_die(*, task_index, **kw):
+        if task_index == len(GOALS) - 1:
+            os._exit(EXIT if r.running[0].wait(20) else 1)
+        return build(task_index=task_index, **kw)
+
+    patch.setattr(r.dt, "_build_child_agent", build_or_die)
+    r.call(background=True)
+    os._exit(2)
+
+
+def test_a_batch_whose_process_dies_mid_build_is_reported_once():
+    root = Path(__file__).resolve().parents[2]
+    done = subprocess.run(
+        [sys.executable, "-c", "from tests.tools.test_delegate_start_when_built import _die_mid_build as d; d()"],
+        cwd=root, env={**os.environ, "PYTHONPATH": str(root)}, capture_output=True, text=True, timeout=120, check=False)
+    assert done.returncode == EXIT, done.stderr[-3000:]  # child 0 ran, the last child was never built
+
+    assert ad.recover_abandoned_delegations() == 1, "no unit record: the started child's work is never reported"
+    ad.restore_undelivered_completions(process_registry.completion_queue)
+    event = process_registry.completion_queue.get_nowait()
+    assert (event["session_key"], event["parent_session_id"]) == ("k", "sess")
+    assert (event["status"], event["goals"], event["is_batch"]) == ("unknown", GOALS, True)
+    assert process_registry.completion_queue.empty()
+    assert ad.recover_abandoned_delegations() == 0
+
+
+def test_a_failed_later_build_leaves_no_unit_to_report(rig):
+    r = rig("fork")
+    r.fail_last = ValueError("owner refused this child")
+    out = r.call(background=True)
+    assert r.early and "had started" in out["note"]
+    assert ad.active_count() == 0, "the failed call still holds its pool slot"
+    with ad._ledger_reader() as reader:
+        assert not reader.coordination.list_inflight_delegations()
+
+
+def test_a_session_stop_mid_build_reaches_the_started_children_and_starts_no_more(rig, monkeypatch):
+    r = rig("fork")
+    build = r.dt._build_child_agent
+
+    def stop_then_build(*, task_index, **kw):
+        if task_index == len(GOALS) - 1:
+            assert r.running[0].wait(10) and r.running[1].wait(10)
+            assert ad.interrupt_for_session(session_key="k") == 1
+            assert set(r.stopped) == {0, 1}
+        return build(task_index=task_index, **kw)
+
+    monkeypatch.setattr(r.dt, "_build_child_agent", stop_then_build)
+    out = r.call(background=True)
+    assert (out["status"], out["reason"], out["started"]) == ("rejected", "stopped", True)
+    assert sorted(r.runs) == [0, 1]
+    assert ad.active_count() == 0
+
+
+def test_a_session_closed_mid_build_still_refuses_the_unit(rig, monkeypatch):
+    r = rig("fork")
+    build = r.dt._build_child_agent
+
+    def close_then_build(*, task_index, **kw):
+        if task_index == len(GOALS) - 1:
+            assert r.running[0].wait(10)
+            ad.refuse_for_session("viewer", session_key="k")
+        return build(task_index=task_index, **kw)
+
+    monkeypatch.setattr(r.dt, "_build_child_agent", close_then_build)
+    out = r.call(background=True)
+    assert (out["status"], out["reason"], out["started"]) == ("rejected", "session_closed", True)
+    assert set(r.stopped) == {0, 1, 2}
+    assert ad.active_count() == 0
+
+
+def test_a_full_pool_refuses_before_any_child_starts(rig, monkeypatch):
+    r = rig("fork")
+    r.early_wait = 0.5
+    monkeypatch.setattr(ad, "preflight_admission", lambda **kw: None)
+    monkeypatch.setattr(r.dt, "_get_max_async_children", lambda: 0)
+    out = r.call(background=True)
+    assert (out["status"], out["reason"], out["started"]) == ("rejected", "pool_capacity", False)
+    assert r.runs == []

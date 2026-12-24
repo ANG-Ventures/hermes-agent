@@ -11,11 +11,16 @@ refusal now) and gates the speed tier on the route it will run on, then queues
 Every part is validated before anything is queued, so a refused part queues nothing. The running turn never changes model;
 the handlers post their usual confirmation lines to the chat when they run.
 
+With ``target`` the same change lands in another chat of this gateway (``_switch_agent_route_target``): the
+consent is still read from the calling chat and must name the target by its id (a Discord mention carries it),
+and the sender must be a listed slash-command admin there. A target in mid-turn is refused.
+
 Gateway sessions only: cron jobs, kanban workers and delegate children have their own model
 routing and are refused.
 """
 
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -49,10 +54,6 @@ _COPULA_DENIAL_AFTER = re.compile(
     r"^\s*(?:(?:reasoning|effort|thinking|model|mode)\s+)?"
     r"(?:(?:is|are|was|were|would|will|should|shall|must|be)\s+(?:no|not|never)\b"
     r"|(?:is|are|was|were|would|will|should|must|does|do|did)n['\u2019]?t\b)", re.I)
-# gateway/run_inbound.py _expand_inbound_context_references (agent/context_references.py) appends
-# the expanded @file/@url text after these markers: file content, never the sender's words.
-_EXPANSION_MARKERS = ("\n\n--- Context Warnings ---\n", "\n\n--- Attached Context ---\n")
-_BACKFILL_MARKER = "\n\n[New message]\n"
 _LOOP_WAIT_S = 15.0
 
 # Speed: the tool's argument words -> the /fast argument queued (cold is not offered here).
@@ -99,36 +100,13 @@ def _refusal() -> str | None:
     return None
 
 
-def _current_user_text(runner, session_key: str) -> str:
-    """Text the sender wrote in the message that opened the running turn ('' when unknown).
-
-    The persisted override is the sender's own text whenever the gateway wrapped the API copy
-    (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
-    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    content = getattr(agent, "_persist_user_message_override", None)
-    if content is None:
-        row = getattr(agent, "_turn_user_row", None) or {}
-        content = row.get("content") if isinstance(row, dict) else None
-    if isinstance(content, list):
-        content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    text = _strip_reply_quote(str(content or ""))
-    # Discord history backfill (_prefix_inbound_sender_context) is other people's words, joined
-    # before the trigger message as '<backfill>\n\n[New message]\n<text>'.
-    marker = text.rfind(_BACKFILL_MARKER)
-    if marker >= 0:
-        text = text[marker + len(_BACKFILL_MARKER):]
-    cut = min((i for i in (text.find(m) for m in _EXPANSION_MARKERS) if i >= 0), default=len(text))
-    return text[:cut]
-
-
 def _turn_texts(runner, session_key: str) -> list:
-    """The opener's text, then the typed or spoken words of each mid-turn steer from the SAME sender
-    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone. Where the gateway
-    recorded what the opener's sender said (gateway.inbound_record.sender_words: one text per message, none when
-    nothing in it is his), that is the opener and the assembled turn text is never read (t_73b5f25b)."""
+    """What the opener's sender said, one text per message, then the typed or spoken words of each mid-turn steer
+    from the SAME sender delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone.
+    Only what the gateway recorded of his words counts (gateway.inbound_record.sender_words); with nothing recorded
+    the opener is [""] and every change is refused. The assembled turn text is never read (t_21e40b88)."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    said = getattr(agent, "_turn_sender_words", None)
-    opener = [*said] or [""] if isinstance(said, (tuple, list)) else [_current_user_text(runner, session_key)]
+    opener = [*(getattr(agent, "_turn_sender_words", None) or ("",))]
     try:
         from gateway.run_busy import turn_steer_texts
         from gateway.session_context import get_session_env
@@ -176,20 +154,6 @@ _DISABLED = {"speed": "disable fast", "effort": "no reasoning", "model": ""}
 
 _ALL_EFFORT_WORDS = "|".join(_EFFORT_WORDS.values())
 _ALL_SPEED_WORDS = "|".join(_SPEED_WORDS.values())
-
-
-# gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
-# outermost but for a timestamp / Discord note. The quote is someone else's words, never consent.
-_REPLY_QUOTE = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)*\[Replying to[^\n:]*: \"")
-
-
-def _strip_reply_quote(text: str) -> str:
-    """The sender's text without a leading reply quote. The quote may itself hold '"]\\n\\n', so
-    cut at the LAST one: an ambiguous split drops sender words (refuses), never keeps quoted ones."""
-    if not _REPLY_QUOTE.match(text):
-        return text
-    end = text.rfind('"]\n\n')
-    return text[end + 4:] if end >= 0 else ""
 
 
 def user_asked_for(words: str, user_text: str, *, denial_after: bool = False, copula_denial: bool = False) -> bool:
@@ -295,7 +259,7 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
     level = parsed["effort"]
     if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text, copula_denial=True):
         return None, (f"effort '{level}' is set only when the user asks for it in this message; "
-                      "ask the user.")
+                      f"if they did, ask them to type /reasoning {level}.")
     return level, None
 
 
@@ -312,7 +276,7 @@ def normalize_speed(speed: str, user_text: str) -> tuple[str | None, str | None]
     named = {name for name, words in _SPEED_WORDS.items() if user_asked_for(words, text, denial_after=True)}
     if tier not in named:
         return None, (f"speed '{tier}' is set only when the user asks for it in this message; "
-                      "ask the user.")
+                      f"if they did, ask them to type /fast {tier}.")
     if len(named) > 1:
         return None, (f"the user's message names more than one speed ({', '.join(sorted(named))}); "
                       "ask which one.")
@@ -359,7 +323,37 @@ def _call_on_loop(runner, fn):
         raise
 
 
-def session_model_tool(action: str, model: str = "", effort: str = "", speed: str = "") -> str:
+def _switch_target(runner, target_key: str, source, commands: list, out: dict) -> str:
+    """Run the validated ``commands`` in another chat and report, per setting, what that chat now runs."""
+    import asyncio
+
+    async def _go():  # shielded: a slow switch finishes even when this call stops waiting for it
+        return await asyncio.shield(asyncio.ensure_future(
+            runner._switch_agent_route_target(target_key, source, commands)))
+
+    try:
+        done = _run_coro(runner, _go)
+    except concurrent.futures.TimeoutError:
+        out.update(status="running", applies="still being applied; read it back with action=get and this target")
+        return json.dumps(out, ensure_ascii=False)
+    except Exception as exc:
+        return tool_error(f"could not switch {target_key}: {type(exc).__name__}: {exc}")
+    if done.get("refused"):
+        return tool_error(f"{target_key}: {done['refused']}")
+    out["now"] = runner._agent_route_status(target_key)
+    landed = {name: command in done["landed"]
+              for name, command in (("model", "/model"), ("effort", "/reasoning")) if name in out}
+    if not any(landed.values()):
+        return tool_error(f"nothing landed in {target_key}: " + " ".join(done["replies"]))
+    for name, ok in landed.items():
+        out[name]["landed"] = ok
+    out.update(status="applied", applies="from that chat's next turn, timer and wake turns included")
+    if not all(landed.values()):
+        out.update(status="partly applied", replies=done["replies"])
+    return json.dumps(out, ensure_ascii=False)
+
+
+def session_model_tool(action: str, model: str = "", effort: str = "", speed: str = "", target: str = "") -> str:
     refusal = _refusal()
     if refusal:
         return tool_error(refusal)
@@ -369,17 +363,44 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         return tool_error("No gateway session is bound to this turn.")
     runner = _runner()
     action = (action or "").strip().lower()
+    target_key = target_source = None
+    if target := (target or "").strip():
+        try:
+            target_key, target_source, refused = runner._agent_route_target(
+                session_key, target, platform=get_session_env("HERMES_SESSION_PLATFORM", ""),
+                user_id=get_session_env("HERMES_SESSION_ACTOR_ID", ""))
+        except Exception as exc:
+            return tool_error(f"could not look up target '{target}': {type(exc).__name__}: {exc}")
+        if refused:
+            return tool_error(refused)
+        if target_key == session_key:
+            target_key = None  # this chat, named explicitly
+        else:
+            try:
+                refused = _run_coro(runner, lambda: runner._agent_route_target_refusal(target_source))
+            except Exception as exc:
+                return tool_error(f"could not check access to target '{target}': {type(exc).__name__}: {exc}")
+            if refused:
+                return tool_error(f"target '{target}' refused: {refused}")
+            with contextlib.suppress(Exception):  # an unreadable pin: the status shows what is in memory
+                runner._rehydrate_session_model_override(target_key)
+    route_key = target_key or session_key  # consent reads the CALLING chat, the route is the target's
+    named = {"target": target_key} if target_key else {}
     if action == "get":
-        return json.dumps({"success": True, **runner._agent_route_status(session_key)}, ensure_ascii=False)
+        return json.dumps({"success": True, **named, **runner._agent_route_status(route_key)}, ensure_ascii=False)
     if action != "set":
         return tool_error("action must be 'get' or 'set'.")
     model, effort, speed = (model or "").strip(), (effort or "").strip(), (speed or "").strip()
     if not model and not effort and not speed:
         return tool_error("set needs a model, an effort, a speed, or any of them.")
+    if target_key and speed:
+        return tool_error("speed is set in that chat; with target, give only model and effort. Nothing changed.")
     model_result = None
     texts = _turn_texts(runner, session_key)
+    effort_text = _deciding_text("effort", _ALL_EFFORT_WORDS, texts)
+    consents = []  # the text each accepted model / effort was read from
 
-    commands, out = [], {"success": True, "status": "queued",
+    commands, out = [], {"success": True, **named, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
     if model:
         tokens = model.split()
@@ -387,15 +408,15 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error("session_model changes this session only; drop --global/--once.")
         model_text = _deciding_text("model", _model_words(model), texts)
         if not user_asked_for(_model_words(model), model_text, copula_denial=True):
-            return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
-                              "to a model the user asked for, or ask the user.")
-        model, flag_level, dropped, error = _split_reasoning(
-            model, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
+            return tool_error(f"'{model}' is not named in the user's message this turn; switch only to a model "
+                              "the user asked for. If they did ask, ask them to type /model NAME --session.")
+        consents.append(model_text)
+        model, flag_level, dropped, error = _split_reasoning(model, effort_text)
         if error is None and flag_level and effort:
             error = "give the effort once, in effort, not also as --reasoning in model."
         if error is not None:
             return tool_error(error)
-        result, error = runner._preview_agent_model_switch(session_key, model)
+        result, error = runner._preview_agent_model_switch(route_key, model)
         if error is not None:
             return tool_error(error)
         model_result = result
@@ -406,12 +427,14 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if dropped:
             out["model"]["dropped"] = f"{dropped} (the user's message does not name this effort)"
         if flag_level:  # its own command, after /model: an effort never rides with /model in chat
+            consents.append(effort_text)
             commands.append(f"/reasoning {flag_level}")
             out["effort"] = {"requested": f"--reasoning {flag_level}", "level": flag_level}
     if effort:
-        level, error = normalize_effort(effort, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
+        level, error = normalize_effort(effort, effort_text)
         if error is not None:
             return tool_error(error)
+        consents.append(effort_text)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     if speed:
@@ -427,6 +450,12 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             return tool_error(refused)
         commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
         out["speed"] = {"requested": speed, "tier": tier}
+    if target_key:
+        chat_id = str(target_source.thread_id or target_source.chat_id)
+        if not all(user_asked_for(re.escape(chat_id), text, copula_denial=True) for text in consents):
+            return tool_error(f"the user's message this turn does not name chat {chat_id} with the setting; nothing "
+                              "changed. If they meant that chat, ask them to name it by mention or id.")
+        return _switch_target(runner, target_key, target_source, commands, out)
     try:
         user_id = get_session_env("HERMES_SESSION_USER_ID", "")
         refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
@@ -454,7 +483,7 @@ SESSION_MODEL_SCHEMA = {
         "turn keeps its model. Report the resolved provider/model/effort/speed from the result, or "
         "its refusal text verbatim; a refused part changes nothing. 'get' returns the effective "
         "route and where each part comes from. Effort xhigh/max/ultra and any speed only when the "
-        "user asked for it in this message."
+        "user asked for it in this message. When the user asks for ANOTHER chat's model, pass target."
     ),
     "parameters": {
         "type": "object",
@@ -476,6 +505,14 @@ SESSION_MODEL_SCHEMA = {
                                "Refused when this session's route (or the model being switched to) "
                                "does not support the tier; never substitute another tier.",
             },
+            "target": {
+                "type": "string",
+                "description": "Another chat of this gateway to read or change instead of this one: "
+                               "'<platform>:<chat id>' (a Discord channel or thread id, a Telegram chat id) or its "
+                               "session key (a Telegram topic: only its session key). Omit for this chat. Only for a "
+                               "user on that platform's admin list; model and effort only, not speed. set needs that "
+                               "chat's mention or id in the user's message, and the chat idle.",
+            },
         },
         "required": ["action"],
     },
@@ -486,6 +523,6 @@ registry.register(
     name="session_model", toolset="session_model", schema=SESSION_MODEL_SCHEMA,
     handler=lambda args, **kw: session_model_tool(
         action=args.get("action", ""), model=args.get("model", ""), effort=args.get("effort", ""),
-        speed=args.get("speed", "")),
+        speed=args.get("speed", ""), target=args.get("target", "")),
     check_fn=check_session_model_requirements, emoji="🔀",
 )

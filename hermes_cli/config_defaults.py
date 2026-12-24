@@ -6,6 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
+from hermes_cli.config_defaults_operator import OPERATOR_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -2592,12 +2593,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Seconds to fold home-chat lines into one post per home chat (one
         # operator batch = one line). 0 = one post per line.
         "lifecycle_home_digest_seconds": 120,
-        # True (t_1ae0c35b): a needs_input / precondition block, a stuck
-        # worker, the last blocker of open children going done, or a review
-        # handback whose PR is red/dirty enqueues a handoff TURN into the
-        # card's owning session (when it is live in this gateway). A card
-        # body line `wake: off` opts one card out.
+        # True (t_1ae0c35b): a needs_input / precondition block, a stuck worker, the last blocker of open
+        # children going done, or a review handback whose PR is red/dirty enqueues a handoff TURN into the
+        # card's owning session (when it is live in this gateway). Body line `wake: off` opts one card out.
         "wake_owner_session": True,
+        # Minutes a ready card waits on the start line (`studio_load`) before its home session is woken; 0 = off.
+        "studio_load_wake_minutes": 30,
         # Gateway profiles whose sessions are operator sessions (woken).
         "wake_owner_profiles": ["default", "aegis"],
         # t_4c7da648: withhold the chat line + wake for an event the receiving
@@ -3107,11 +3108,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        # After a messaging user (matrix/discord/telegram/whatsapp/signal/imessage) gets the "Sorry, I
-        # encountered an error" notice, page the operator via <root>/scripts/lib/episode_pager.py:
-        # one page per room per episode, cleared after 30 min with no new error. Read per error
-        # (no restart to flip). No-op when the pager script is absent.
-        "page_on_turn_error": True,
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than

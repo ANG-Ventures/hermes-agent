@@ -89,7 +89,8 @@ def _normalize_questions(questions) -> tuple:
             "qid": f"q{index}", "question": text,
             "choices": mark_recommended(list(choices)) if choices else None,
             "choices_offered": list(choices) if choices else None,
-            "multi_select": bool(item.get("multi_select")) and bool(choices)})
+            "multi_select": bool(item.get("multi_select")) and bool(choices),
+            "blocking": item.get("blocking") is True})
     return normalized, None
 
 
@@ -137,6 +138,7 @@ def _build_asks(questions: list[dict], normalized: list[dict]) -> tuple:
             return None, (f"{where}: wait=false allows {ASK_QUESTION_CHARS} characters for the question and "
                           f"{ASK_CHOICE_CHARS} per choice. Put the detail in your message.")
         asks.append({"question": entry["question"], "choices": choices, "irreversible": item["irreversible"],
+                     "blocking": entry["blocking"],
                      "prefix": f"{index + 1}. " if len(questions) > 1 else ""})
     return asks, None
 
@@ -151,11 +153,7 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
-    if headless_callback is not None and (reply := headless_callback()) is not None:
-        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
     posting = not wait and ask_callback is not None
-    if callback is None and not posting:
-        return tool_error(_UNAVAILABLE)
     from agent.redact import redact_approval_display
 
     def prose(texts):
@@ -179,6 +177,11 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
         asks, error = _build_asks(questions, shown)
         if error:
             return tool_error(error)
+    if headless_callback is not None and (reply := headless_callback()) is not None:
+        return _result(normalized, reply)  # nobody is asked, so the human-input hooks below stay silent
+    if callback is None and not posting:
+        return tool_error(_UNAVAILABLE)
+    if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
         return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
@@ -256,6 +259,14 @@ CLARIFY_SCHEMA = {
                                 "Required with wait=false. true if any answer "
                                 "spends money or starts something that cannot "
                                 "be undone: no buttons, the user types it."
+                            ),
+                        },
+                        "blocking": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional. true if work is stopped until the "
+                                "user answers: he may be texted, then "
+                                "called, while he is away."
                             ),
                         },
                     },

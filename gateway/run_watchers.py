@@ -63,6 +63,10 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                 logger.debug("Session housekeeping error: %s", e)
             await _interruptible_sleep(self, interval)
 
+    async def _owner_reach_watcher(self) -> None:
+        from gateway.owner_reach import watch
+        await watch(self)
+
     async def _cache_edge_watcher(self):
         """Claim each idle chat's cache edge on the owners' cadence (``CHECK_INTERVAL_SECONDS``), not the
         300 s housekeeping pass: the edge falls ~50 s before a 5m entry dies, so a 5-minute scan

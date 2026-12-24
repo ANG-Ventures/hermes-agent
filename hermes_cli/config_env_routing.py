@@ -63,6 +63,7 @@ def is_env_owned_elsewhere(name: str, plugin_dir: Path | None) -> bool:
     from hermes_cli.auth import BUILTIN_PROVIDER_IDS, PROVIDER_REGISTRY
     from hermes_cli.config import (
         _EXTRA_ENV_KEYS, _platform_manifest_env_entries, _platform_manifest_paths, core_declared_env_names)
+    from hermes_cli.provider_seam import stored_rows
     from hermes_cli.setup_hidden_env import is_setup_hidden_env
     from pm.plugin_declarations import read_native_manifest
 
@@ -85,7 +86,8 @@ def is_env_owned_elsewhere(name: str, plugin_dir: Path | None) -> bool:
               or not pkg.resolve().is_relative_to(own)]
     names.update(var.upper() for p in (*providers._REGISTRY.values(), *others)
                  for var in (*p.env_vars, *p.secret_env_vars))
-    names.update(var.upper() for key in BUILTIN_PROVIDER_IDS for var in dict.__getitem__(PROVIDER_REGISTRY, key).api_key_env_vars)
+    rows = stored_rows(PROVIDER_REGISTRY)
+    names.update(var.upper() for key in BUILTIN_PROVIDER_IDS for var in rows[key].api_key_env_vars)
     prefix = name.split("_", 1)[0] + "_"
     return name in names or (is_setup_hidden_env(name) and any(other.startswith(prefix) for other in names))
 

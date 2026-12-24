@@ -228,8 +228,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             return 0.0 if self.started_at is None else time.monotonic() - self.started_at
 
     # Active-work accounting
-    def _active_work_count(self) -> int:
-        """All agent work the gateway must expose and drain as one total."""
+    def _active_work_count(self, delegations: Optional[int] = None) -> int:
+        """All agent work the gateway must expose and drain as one total. ``delegations``: that count
+        when the caller already read it off the loop."""
         return (
             self._running_agent_count()
             + managed_turn_count(self)
@@ -239,7 +240,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             # /compress builds a throwaway AIAgent off ``_running_agents``; a restart armed by an
             # unrelated session once SIGTERMed a 792-message compaction 73s in (2026-08-10).
             + self._active_compaction_count()
-            + _active_async_delegation_count()
+            + (_active_async_delegation_count() if delegations is None else delegations)
         )
 
     @staticmethod
@@ -750,14 +751,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         )
         self._update_runtime_status(self._serving_state())
 
-    def _republish_dropped_work_count(self) -> None:
-        """Publish the in-flight count when it fell below the last one written. Cron jobs, delegations,
-        compactions, API runs and deferred workers end with no turn boundary after them, so without this
-        ``gateway_state.json`` keeps their count until the next turn (25+ min on 2026-12-24). Starts are
-        left to the turn boundaries."""
-        if self._active_work_count() < getattr(self, "_published_work_count", 0):
-            self._persist_active_agents()
-
     async def _drain_control_watcher(self, interval: float = 1.0) -> None:
         """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""
         from gateway.drain_control import drain_requested
@@ -772,7 +765,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     self._persist_active_agents()
                 else:
                     self._exit_external_drain()
-                    self._republish_dropped_work_count()
+                    await self._republish_dropped_work_count()  # ty: ignore[missing-attribute]  # cache mixin
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

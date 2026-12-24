@@ -49,14 +49,17 @@ def _rich_inline(value: Any, depth: int = 0, skip_code: bool = False, urls: bool
     return ""
 
 
-def _rich_lines(blocks: Any, prefix: str = "", depth: int = 0, skip_code: bool = False, urls: bool = True) -> list[str]:
+def _rich_lines(blocks: Any, prefix: str = "", depth: int = 0, skip_code: bool = False, urls: bool = True,
+                quotes: bool = True) -> list[str]:
     """One line per paragraph-like block (``details`` summary and math included) and per table row; a
-    list item's ``label`` (bullet/number) prefixes its first line."""
+    list item's ``label`` (bullet/number) prefixes its first line. ``quotes=False`` leaves quotation blocks out."""
     lines: list[str] = []
     if depth > _MAX_RICH_DEPTH:
         return lines
     for block in blocks if isinstance(blocks, list) else []:
         if not isinstance(block, Mapping):
+            continue
+        if not quotes and str(block.get("type")).endswith("quote"):  # blockquote, expandable_blockquote, pullquote
             continue
         if skip_code and block.get("type") in _ADDRESSING_MASK_TYPES:
             lines.append(prefix + _CODE_PLACEHOLDER)
@@ -74,13 +77,13 @@ def _rich_lines(blocks: Any, prefix: str = "", depth: int = 0, skip_code: bool =
         for item in items if isinstance(items, list) else []:
             if isinstance(item, Mapping):
                 label = str(item.get("label") or "-")
-                lines += _rich_lines(item.get("blocks") or [item], f"{label} ", depth + 1, skip_code, urls)
+                lines += _rich_lines(item.get("blocks") or [item], f"{label} ", depth + 1, skip_code, urls, quotes)
         if block.get("blocks"):
-            lines += _rich_lines(block["blocks"], prefix, depth + 1, skip_code, urls)
+            lines += _rich_lines(block["blocks"], prefix, depth + 1, skip_code, urls, quotes)
     return lines
 
 
-def rich_message_text(message: Any, skip_code: bool = False, urls: bool | None = None) -> str:
+def rich_message_text(message: Any, skip_code: bool = False, urls: bool | None = None, quotes: bool = True) -> str:
     """Flattened text of a ``rich_message`` payload ("" when there is none), for inbound messages and
     the replied-to message alike; ``skip_code`` masks ``code``/``pre`` and linked-label spans with a placeholder, ``urls`` (default: not
     ``skip_code``) inlines hidden link URLs. PTB keeps the Bot API field in ``api_kwargs``, a
@@ -91,7 +94,7 @@ def rich_message_text(message: Any, skip_code: bool = False, urls: bool | None =
     if not isinstance(rich, Mapping):
         return ""
     return "\n".join(_rich_lines(rich.get("blocks"), skip_code=skip_code,
-                                 urls=not skip_code if urls is None else urls)).strip()
+                                 urls=not skip_code if urls is None else urls, quotes=quotes)).strip()
 
 
 # What Telegram itself marks as a mention / bot command in plain text; a rich-only message carries no entities.
@@ -145,6 +148,24 @@ def _code_point_index(text: str, utf16_offset: int) -> int | None:
         return len(text.encode("utf-16-le")[: utf16_offset * 2].decode("utf-16-le"))
     except UnicodeDecodeError:
         return None
+
+
+def typed_text(message: Any) -> str:
+    """What the sender typed in *message* (text or caption as sent, else its rich blocks without hidden URLs),
+    without the blocks he formatted as a quote.
+    "" for a message an inline bot wrote for him (``via_bot``)."""
+    if getattr(message, "via_bot", None):
+        return ""
+    text = getattr(message, "text", None)
+    entities = getattr(message, "entities", None) if text else getattr(message, "caption_entities", None)
+    text = text or getattr(message, "caption", None)
+    if not isinstance(text, str):
+        return rich_message_text(message, urls=False, quotes=False)
+    raw = text.encode("utf-16-le")   # entity offsets are UTF-16 code units
+    quotes = [e for e in entities or () if str(getattr(e, "type", "")).split(".")[-1].lower().endswith("blockquote")]
+    for e in sorted(quotes, key=lambda e: e.offset, reverse=True):
+        raw = raw[:e.offset * 2] + "\n".encode("utf-16-le") + raw[(e.offset + e.length) * 2:]
+    return raw.decode("utf-16-le", "ignore")
 
 
 def expand_link_entities(message: Any) -> str:

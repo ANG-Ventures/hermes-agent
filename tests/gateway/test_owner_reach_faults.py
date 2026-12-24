@@ -1,0 +1,477 @@
+"""Owner reach when something under it stalls or breaks: nothing is sent, and the chat keeps working.
+
+The stall tests run the real ``owner_reach.watch`` over real adapters whose transport is a stand-in, on a fake clock.
+"""
+
+import asyncio
+import errno
+import json
+import os
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from gateway import owner_reach
+from gateway.config import Platform, PlatformConfig
+from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S
+from tests.gateway.test_clarify_delivery_fallback import _CardAdapter, _runner as clarify_runner
+from tests.gateway.test_owner_reach import IDS, OWNER, SOURCE, Fleet, _peer_state
+
+HIM = "@owner:x"
+ALL_IDS = {**IDS, "matrix": frozenset({HIM})}
+
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.status.runtime_status_pid_is_live", lambda state: state.get("alive", True))
+    return Fleet(tmp_path)
+
+
+@pytest.fixture
+def loop():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    yield loop
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=5)
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    monkeypatch.setattr(owner_reach, "_active", None)
+    monkeypatch.setattr(owner_reach, "_failed", set(), raising=False)
+
+
+async def _spin():
+    for _ in range(40):
+        await asyncio.sleep(0)
+
+
+def _fake_time(monkeypatch, module, clock):
+    monkeypatch.setattr(module, "time", SimpleNamespace(
+        **{**vars(time), "time": clock, "monotonic": clock.monotonic, "perf_counter": clock.monotonic}))
+
+
+# ── transports that can stall ───────────────────────────────────────────────────────────────────
+
+
+class MatrixWire:
+    """The real ``_sync_loop``. ``how``: the poll hangs, or a slow handler keeps the next poll from being sent."""
+
+    def __init__(self, monkeypatch, clock, how):
+        from plugins.platforms.matrix import adapter as module, adapter_sync
+        from tests.gateway.test_matrix import _make_adapter
+        for m in (module, adapter_sync):
+            _fake_time(monkeypatch, m, clock)
+        self.how, self.platform, self.adapter = how, Platform.MATRIX, _make_adapter()
+        self.server, self.polls, self.stalled = [], asyncio.Queue(), False
+        self.handlers_free = asyncio.Event()
+        self.handlers_free.set()
+        self.adapter._running = True
+
+        async def sync(**kwargs):
+            await self.polls.get()
+            events, self.server[:] = list(self.server), []
+            joined = {"!r": {"timeline": {"events": events}}} if events else {}
+            return {"next_batch": "s", "rooms": {"join": joined}}
+
+        async def nothing(*args):
+            return None
+
+        self.adapter._client = SimpleNamespace(
+            sync=sync, crypto=object(), sync_store=SimpleNamespace(get_next_batch=nothing, put_next_batch=nothing),
+            handle_sync=lambda data: [asyncio.ensure_future(self.handlers_free.wait())])
+        self.loop = asyncio.create_task(self.adapter._sync_loop())
+
+    async def answer(self):
+        if not (self.stalled and self.how == "poll hangs"):
+            self.polls.put_nowait(None)
+        await _spin()
+
+    async def stall(self):
+        if self.how == "handler blocks":
+            self.handlers_free.clear()
+            self.server.append({"type": "m.room.message", "sender": "@other:x", "event_id": "$1"})
+            await self.answer()
+        self.stalled = True
+
+    async def he_writes(self):
+        self.server.append({"type": "m.room.message", "sender": HIM, "event_id": "$2"})
+
+    async def recover(self):
+        self.stalled = False
+        self.handlers_free.set()
+        await self.answer()
+
+    def close(self):
+        self.loop.cancel()
+
+
+class TelegramWire:
+    """The real instrumented getUpdates request."""
+
+    def __init__(self, monkeypatch, clock, how):
+        from plugins.platforms.telegram import adapter as module, telegram_intake
+        for m in (module, telegram_intake):
+            _fake_time(monkeypatch, m, clock)
+        self.platform, self.stalled, self.waiting = Platform.TELEGRAM, False, []
+        self.adapter = module.TelegramAdapter(PlatformConfig(enabled=True, token="t"))
+        self.adapter._begin_polling_generation()
+        self.adapter._running = True
+        wire = self
+
+        class Request:
+            async def do_request(self, *args):
+                await wire.polls.get()
+                return 200, b"{}"
+
+            def parse_json_payload(self, payload):
+                return {"ok": True, "result": []}
+
+        self.polls = asyncio.Queue()
+        request = self.adapter._instrument_polling_request(Request())
+
+        async def poll():
+            module._POLLING_GENERATION_CONTEXT.set(self.adapter._polling_generation)
+            while True:
+                await request.do_request("getUpdates")
+
+        self.loop = asyncio.create_task(poll())
+
+    async def answer(self):
+        if not self.stalled:
+            self.polls.put_nowait(None)
+        await _spin()
+
+    async def stall(self):
+        self.stalled = True
+
+    async def he_writes(self):
+        self.waiting.append(SimpleNamespace(effective_user=SimpleNamespace(id=OWNER), effective_message=None))
+
+    async def recover(self):
+        self.stalled = False
+        await self.answer()
+        for update in self.waiting:
+            self.adapter.note_update(update)
+
+    def close(self):
+        self.loop.cancel()
+
+
+class DiscordWire:
+    """The real health check over a socket whose heartbeats stop being answered."""
+
+    def __init__(self, monkeypatch, clock, how):
+        from plugins.platforms.discord import adapter as module, adapter_owner_intake
+        _fake_time(monkeypatch, module, clock)
+        if hasattr(adapter_owner_intake, "time"):
+            _fake_time(monkeypatch, adapter_owner_intake, clock)
+        self.platform, self.clock, self.stalled, self.waiting = Platform.DISCORD, clock, False, []
+        self.adapter = module.DiscordAdapter(PlatformConfig(enabled=True, token="t"))
+        self.adapter._intake_session_open = True
+        self.beat = SimpleNamespace(_last_ack=clock.monotonic())
+        self.adapter._client = SimpleNamespace(
+            is_ready=lambda: True, is_closed=lambda: False, latency=0.1,
+            ws=SimpleNamespace(open=True, _keep_alive=self.beat))
+
+    async def answer(self):
+        if not self.stalled:
+            self.beat._last_ack = self.clock.monotonic()
+
+    async def stall(self):
+        self.stalled = True
+
+    async def he_writes(self):
+        self.waiting.append(json.dumps({"op": 0, "t": "MESSAGE_CREATE", "d": {"author": {"id": OWNER}}}))
+
+    async def recover(self):
+        self.stalled = False
+        await self.answer()
+        for frame in self.waiting:
+            self.adapter._note_frame(frame)
+
+    def close(self):
+        pass
+
+
+def _gateway(adapters):
+    return SimpleNamespace(
+        _running=True, adapters=adapters, _profile_adapters={}, _profile_failed_platforms={}, _profile_configs={},
+        _served_profile_homes=None, _unreadable_signatures=None, _primary_profile_name="default",
+        _primary_platform_states=lambda: {p.value: "connected" for p in adapters})
+
+
+class Watchers:
+    """Real ``watch()`` tasks, one per gateway, that tick only when told to."""
+
+    def __init__(self, fleet, monkeypatch):
+        self.fleet, self.sleeping, self.tasks = fleet, {}, []
+        reaches = self.reaches = []
+
+        async def sleep(seconds):
+            task = asyncio.current_task()
+            self.sleeping[task] = asyncio.Event()
+            await self.sleeping[task].wait()
+
+        module = SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
+        monkeypatch.setattr(owner_reach, "asyncio", module)
+        monkeypatch.setattr(owner_reach, "OwnerReach", lambda *args: reaches[-1])
+        monkeypatch.setattr(owner_reach, "configured_owner_ids", lambda: ALL_IDS)
+
+    async def start(self, runner, name="default"):
+        reach = self.fleet.start(name)
+        reach.owner_ids = ALL_IDS
+        self.reaches.append(reach)
+        self.tasks.append(asyncio.create_task(owner_reach.watch(runner)))
+        await self._until_idle()
+        return reach
+
+    async def _until_idle(self):
+        async with asyncio.timeout(10):
+            while len(self.sleeping) < len(self.tasks):
+                for task in self.tasks:
+                    if task.done():
+                        task.result()
+                await asyncio.sleep(0)
+        await self.fleet.settle()
+
+    async def tick(self):
+        for task in self.tasks:
+            self.sleeping.pop(task).set()
+            await self._until_idle()
+
+    def close(self):
+        for task in self.tasks:
+            task.cancel()
+
+
+# ── a stall is not silence ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["asking gateway", "peer gateway"])
+@pytest.mark.parametrize("stage", ["text", "call"])
+@pytest.mark.parametrize("wire_class,how", [
+    (MatrixWire, "poll hangs"), (MatrixWire, "handler blocks"), (TelegramWire, "poll hangs"),
+    (DiscordWire, "no heartbeat answer"), (MatrixWire, ""), (TelegramWire, ""), (DiscordWire, "")])
+async def test_what_he_wrote_during_a_stall_counts(fleet, monkeypatch, wire_class, how, stage, where):
+    """He writes just before the text or call is due, while his platform is not being read. ``how == ""``: no stall
+    and no message, so the same rig does send."""
+    wire, watchers = wire_class(monkeypatch, fleet.clock, how), Watchers(fleet, monkeypatch)
+    try:
+        asking = _gateway({wire.platform: wire.adapter} if where == "asking gateway" else {})
+        reach = await watchers.start(asking)
+        hears = reach
+        if where == "peer gateway":
+            _peer_state(fleet, "aegis")
+            hears = await watchers.start(_gateway({wire.platform: wire.adapter}), "aegis")
+        monkeypatch.setattr(owner_reach, "_active", hears)
+
+        async def step(seconds=TICK_S):
+            fleet.clock.now += seconds
+            await wire.answer()
+            await watchers.tick()
+
+        for _ in range(8):
+            await step()
+        await fleet.ask()
+        (question,) = reach.questions.values()
+        before = []
+        if stage == "call":
+            while not question.texted:
+                assert reach.questions and fleet.clock() < question.since + TEXT_AFTER_S + 120, fleet.ledger()
+                await step()
+            before = ["text"]
+        while fleet.clock() + TICK_S < question.due:
+            await step()
+        assert reach.questions and [kind for kind, *_ in fleet.sent] == before
+        if how:
+            await wire.stall()
+            fleet.clock.now += 5
+            await wire.he_writes()
+            for _ in range(3):
+                await step()
+            assert [kind for kind, *_ in fleet.sent] == before
+            await wire.recover()
+            await fleet.settle()
+        for _ in range(CALL_AFTER_TEXT_S // TICK_S if how else 8):
+            await step()
+        assert [kind for kind, *_ in fleet.sent] == (before if how else [*before, stage])
+        if how:
+            assert fleet.why()[0].startswith(f"owner event: {wire.platform.value} ")
+    finally:
+        watchers.close()
+        wire.close()
+
+
+# ── a fault of ours stays ours ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("bad", [
+    {"type": "m.room.message", "sender": "@eve:x", "content": {"msgtype": "m.text", "body": "hi", "user_ids": 5}},
+    {"type": "m.receipt", "content": {"a": "b"}}])
+async def test_a_malformed_matrix_event_does_not_stop_the_sync(fleet, monkeypatch, bad, on):
+    from tests.gateway.test_matrix import _make_adapter
+    reach = fleet.start()
+    if on:
+        monkeypatch.setattr(owner_reach, "_active", reach)
+        await fleet.run(60)
+    his = {"type": "m.room.message", "sender": HIM, "event_id": "$2", "content": {"msgtype": "m.text", "body": "yes"}}
+    batches = {None: ("s1", bad), "s1": ("s2", his)}
+    asked_since, handled, done = [], [], asyncio.Event()
+
+    async def sync(*, since, **kwargs):
+        asked_since.append(since)
+        if since == "s2":
+            done.set()
+            await asyncio.Event().wait()
+        token, event = batches[since]
+        return {"next_batch": token, "rooms": {"join": {"!r": {"timeline": {"events": [event]}}}}}
+
+    async def nothing(*args):
+        return None
+
+    adapter = _make_adapter()
+    adapter._client = SimpleNamespace(
+        sync=sync, crypto=object(), sync_store=SimpleNamespace(get_next_batch=nothing, put_next_batch=nothing),
+        handle_sync=lambda data: handled.append(data["rooms"]["join"]["!r"]["timeline"]["events"][0]) or [])
+    loop_task = asyncio.create_task(adapter._sync_loop())
+    try:
+        await asyncio.wait_for(done.wait(), 3)
+    finally:
+        loop_task.cancel()
+    assert handled == [bad, his] and asked_since == [None, "s1", "s2"]
+    if on:
+        assert reach.listening_since is None and "failed" in reach.deaf
+
+
+def test_a_full_disk_does_not_cost_the_agent_his_answer(fleet, loop, monkeypatch):
+    from approval import clarify_gateway
+    reach = fleet.start()
+    reach.last_event = None
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    monkeypatch.setattr(owner_reach.time, "time", time.time)
+    reach.clock = time.time
+
+    def full(fd, data):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(owner_reach, "os", SimpleNamespace(**{**vars(os), "write": full}))
+    armed = []
+
+    async def card():
+        from gateway.platforms.base import SendResult
+        return SendResult(success=True, message_id="1")
+
+    def answer():
+        for _ in range(500):
+            if reach.questions:
+                armed.append(True)
+                entry = clarify_gateway.get_pending_for_session("sk-fallback", include_choice_prompts=True)
+                clarify_gateway.resolve_gateway_clarify(entry.clarify_id, "yes, ship")
+                return
+            time.sleep(0.01)
+
+    runner = clarify_runner(_CardAdapter(card), loop, monkeypatch)
+    runner._ctx.source, runner._approval_owner = SOURCE, None
+    thread = threading.Thread(target=answer)
+    thread.start()
+    reply = runner._clarify_callback_sync(
+        [{"qid": "q0", "question": "Ship?", "choices": [], "multi_select": False, "blocking": True}])
+    thread.join()
+    assert armed and reply == {"answers": {"q0": "yes, ship"}, "outcome": "submitted"}
+    assert reach.questions == {}
+
+
+def test_no_hook_raises_into_its_caller_and_each_logs_once(monkeypatch, caplog):
+    from gateway.platforms.base_owner_intake import OwnerIntakeMixin
+
+    def boom(*args, **kwargs):
+        raise OSError("boom")
+
+    monkeypatch.setattr(owner_reach, "_active", SimpleNamespace(
+        is_owner=boom, saw=boom, gap=boom, withdraw=boom, arm=boom, owner_ids=None))
+    adapter = OwnerIntakeMixin()
+    adapter.platform = Platform.DISCORD
+    result = SimpleNamespace(success=True, message_id="1", continuation_message_ids=())
+    for _ in range(2):
+        adapter.note_intake_gap("why")
+        adapter.note_inbound(OWNER, "message")
+        adapter.read_intake(boom)
+        owner_reach.saw_somebody("local", "message")
+        owner_reach.saw_request({"method": "prompt.submit", "params": {}})
+        assert owner_reach.watch_listener({}, boom) is boom
+        asked = owner_reach.Asked([{"question": "Ship?", "blocking": True}])
+        asyncio.run(asked.posted(SOURCE, result))
+        asked.closed()
+        owner_reach.Asked([{"blocking": True}]).closed()
+    messages = [r.getMessage() for r in caplog.records if "owner reach" in r.getMessage()]
+    assert messages and len(messages) == len(set(messages))
+
+
+# ── in doubt, unknown ───────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [True, False])
+async def test_a_served_profile_whose_config_did_not_load_is_unknown(tmp_path, monkeypatch, fleet, fails):
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _drain_background_tasks, _make_runner, _mkprofile
+    runner, home = _make_runner(tmp_path, monkeypatch)
+    _mkprofile(home, "alpha")
+    runner._profile_configs = {}
+    if fails:
+        async def unreadable(*args):
+            raise RuntimeError("config.yaml")
+        monkeypatch.setattr(runner, "_load_secondary_profile_config", unreadable)
+    await runner._start_secondary_profile_adapters()
+    assert "alpha" in runner._served_profile_homes
+    runner._running, watchers = True, Watchers(fleet, monkeypatch)
+    try:
+        reach = await watchers.start(runner)
+        assert (reach.listening_since is None) is fails
+        assert not fails or "alpha" in reach.deaf
+    finally:
+        watchers.close()
+        await _drain_background_tasks(runner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_peer", [False, True])
+async def test_a_clock_set_back_does_not_hide_his_answer(fleet, on_peer):
+    hears = fleet.start()
+    if on_peer:
+        hears = fleet.start("aegis")
+        _peer_state(fleet, "aegis")
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(15)
+    fleet.clock.set_back = 30
+    fleet.clock.now += 5
+    hears.saw("discord", "message")
+    await fleet.run(2 * 3600)
+    assert fleet.sent == []
+    await fleet.ask(key="later")  # and the gateway recovers
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["beat", "process", None])
+async def test_a_live_gateway_without_a_state_file_is_unknown(fleet, monkeypatch, evidence):
+    fleet.start()
+    home = fleet.root / "profiles" / "aegis"
+    home.mkdir(parents=True)
+    if evidence == "beat":
+        fleet.start("aegis")
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda h: 77 if evidence == "process" else None)
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ([] if evidence else ["text"])
+    assert fleet.why() == (["unknown: aegis runs without a state file"] if evidence else [])

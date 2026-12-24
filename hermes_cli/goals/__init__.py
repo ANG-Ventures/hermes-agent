@@ -56,9 +56,9 @@ from hermes_cli.goals.manager import (
     run_gate,
     same_active_goal,
     save_goal,
-    turn_was_real_event,
     undo_idle_wake,
 )
+from hermes_cli.goals.turn_events import newest_turn_event_at, turn_was_real_event
 
 __all__ = [
     "BLOCKED_VERDICTS",
@@ -101,6 +101,7 @@ __all__ = [
     "list_active_goal_session_ids",
     "load_goal",
     "migrate_goal_to_session",
+    "newest_turn_event_at",
     "parse_contract",
     "reap_orphaned_goals_and_loops",
     "retire_goal",

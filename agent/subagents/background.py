@@ -48,6 +48,7 @@ from agent.subagents.live_log import show_transcript_paths
 from agent.subagents.worker_ledger import worker_ledger, require_ledger_owner
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES
 from agent.subagents.receipts import mark_shared_workspace
+from agent.subagents import runner_output as _output
 from agent.subagents.redaction import redact_child_result, redact_completion_event, unwrap_parent_copies
 
 logger = logging.getLogger(__name__)
@@ -76,6 +77,7 @@ ADMISSION_ERROR = ("Failed to schedule async delegation: could not confirm durab
                    "Background work was not started.")
 ADMISSION_CONFLICT_ERROR = ("Failed to schedule async delegation: its delegation ID is already recorded. "
                             "Background work was not started.")
+SESSION_CLOSED = {"status": "rejected", "reason": "session_closed", "error": "This session was closed (exit or /new): no new background work."}
 # The backend is retiring: no background work is admitted, so the caller may still run it inline.
 RETIRING = "retiring"
 # The ledger refused the dispatch (``delegation_capacity``): too many child reports are still owed.
@@ -1355,9 +1357,9 @@ def _child_status(child: Any) -> str | None:
     Return an exact ``str`` or ``None`` so the caller only ever compares
     trusted values. A child must never break the batch.
     """
-    if not _store.isinstance_safe(child, dict):
+    if not _output.isinstance_safe(child, dict):
         return None
-    status = _store._safe_get(child, "status")
+    status = _output._safe_get(child, "status")
     # Return an EXACT str or None -- never anything the caller must trust.
     #
     # Only ``type(x) is str`` is safe here. Every softer test has already been
@@ -1377,7 +1379,7 @@ def _batch_status(combined: dict[str, Any]) -> str:
     NOT crash this classification (it would discard the real children and report a completed batch
     as an error). Only children whose status we can actually READ get a vote; ``timed_out_running``
     means still working, never a failure."""
-    child_results = _store._safe_sequence(_store._safe_get(combined, "results"))
+    child_results = _output._safe_sequence(_output._safe_get(combined, "results"))
     try:
         votes = [s for s in (_child_status(child) for child in child_results) if s is not None]
         # delegate_task's batch runner joins every timed_out_running child (join_late) before
@@ -1386,7 +1388,7 @@ def _batch_status(combined: dict[str, Any]) -> str:
         if "timed_out_running" in votes:
             logger.warning(
                 "async_delegation_batch_open_children delegation_id=%s live=%d (late results: delegate_task action='list')",
-                _store._safe_get(combined, "delegation_id"), votes.count("timed_out_running"))
+                _output._safe_get(combined, "delegation_id"), votes.count("timed_out_running"))
         all_failed = bool(votes) and all(s not in ("completed", "success", "timed_out_running") for s in votes)
     except Exception:
         logger.warning("async_delegation_child_classification_failed", exc_info=True)
@@ -1399,15 +1401,14 @@ def _coerce_runner_result(raw: Any, label: str) -> dict[str, Any]:
     return is NOT a success: reporting it completed would deliver a fabricated green."""
     if raw is None:
         return {}
-    if _store.isinstance_safe(raw, dict):
+    if _output.isinstance_safe(raw, dict):
         return raw
     raise TypeError(f"{label}runner returned {type(raw).__name__}, expected a mapping")
 
 
 def _single_status(result: dict[str, Any]) -> str:
-    # No == on runner data (__eq__ is user-defined). Default only on a genuinely absent status;
-    # the store's guarded terminal_state and _envelope_safe already handle hostile values safely.
-    status = _store._safe_get(result, "status")
+    # No == on runner data (__eq__ is user-defined); the store guards hostile values. Default only when absent.
+    status = _output._safe_get(result, "status")
     if status is None or (type(status) is str and not status):
         return "completed"
     return status
@@ -1415,7 +1416,7 @@ def _single_status(result: dict[str, Any]) -> str:
 
 def _envelope_status(result: dict[str, Any]) -> str:
     # Field presence through the store's safe reader: ``in`` runs a runner-controlled ``__contains__``.
-    has_results = _store._safe_get(result, "results", _store._MISSING) is not _store._MISSING
+    has_results = _output._safe_get(result, "results", _output._MISSING) is not _output._MISSING
     return _batch_status(result) if has_results else _single_status(result)
 
 
@@ -1581,8 +1582,7 @@ def _register_dispatch(
         worker_ledger()  # refuse unbound workers before publishing a live record
         with _records_lock:
             if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
-                return 0, {"status": "rejected", "reason": "session_closed",
-                           "error": "This session was closed (exit or /new): no new background work."}
+                return 0, SESSION_CLOSED
             if len(additions) != len(records) or any(did in _records for did in additions):
                 logger.warning("Async delegation %s refused: an ID of the call is repeated or already in use in this process", delegation_id)
                 return 0, {**failed, "error": ADMISSION_CONFLICT_ERROR}
@@ -2577,7 +2577,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
             "summary": result.get("summary"), "error": result.get("error"),
             **({"api_calls": result["api_calls"]} if result.get("api_calls") is not None else {}),
             "duration_seconds": result.get("duration_seconds", round(completed_at - dispatched_at, 2)),
-            **{k: result[k] for k in _store.SCHEMA_KEYS if k in result}}
+            **{k: result[k] for k in _output.SCHEMA_KEYS if k in result}}
     evt = {
         "type": "async_delegation", "delegation_id": record.get("delegation_id"),
         # session_key routes back to the originating gateway session; "" => CLI.
@@ -2642,8 +2642,8 @@ def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tas
     arrived: 66 minutes of a dead wave with nothing running. The notice rides the same
     ``type="async_delegation"`` event shape as the batch result (so every drain/route/format path
     treats it identically) with ``task_failure_notice=True`` and a single-entry ``results`` list; the
-    batch record is NOT finalized and its consolidated result still arrives as before. In-process
-    queue only (never persisted), so the parent's copy honours ``security.redact_secrets: false``."""
+    batch record is NOT finalized and its consolidated result still arrives. In-process queue only, so the parent's copy
+    honours ``security.redact_secrets: false``."""
     entry = redact_child_result(entry, force=False)
     with _records_lock:
         record = _records.get(delegation_id)
