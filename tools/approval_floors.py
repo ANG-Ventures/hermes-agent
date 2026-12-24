@@ -49,12 +49,17 @@ def _match_user_deny_rule(command: str) -> str | None:
     return None
 
 
+# An unscanned command may hold anything, so never name a file to run in its place: only the launcher would be scanned.
+_SPLIT_ADVICE = (" Split it into shorter commands, so that each one is checked in full. "
+                 "Do not run the same text from a file: it has not been checked.")
+
+
 def _user_deny_block_result(pattern: str) -> dict:
     """Build the standard block result for an ``approvals.deny`` match."""
     if pattern == _SCAN_TIME_DESCRIPTION:
         return {"approved": False, "user_deny": True, "message": (
             f"BLOCKED: {pattern} before this command was compared with every approvals.deny rule in "
-            "config.yaml, so it was not run. Write the script to a file with write_file and run that file.")}
+            "config.yaml, so it was not run." + _SPLIT_ADVICE)}
     return {"approved": False, "user_deny": True, "message": (
         f"BLOCKED: this command matches the user-defined deny rule "
         f"'{pattern}' (approvals.deny in config.yaml). It cannot be "
@@ -116,9 +121,13 @@ def _hardline_block_result(description: str, command: str = "") -> dict:
         "approvals.mode=off, or cron approve mode. If you genuinely "
         "need to run it, run it yourself in a terminal outside the agent."
     )
-    # The parser-limit block (like a scan that ran out of time) is almost always a giant inline payload, not a
-    # forbidden operation, and is typically followed by blind rephrase retries — point at the saved script (or the write_file recipe).
-    if description in (_PARSER_LIMIT_DESCRIPTION, _MALFORMED_EXEC_DESCRIPTION, _SCAN_TIME_DESCRIPTION):
+    if description == _SCAN_TIME_DESCRIPTION:
+        return {"approved": False, "hardline": True, "message": (
+            f"BLOCKED (hardline): {description} before this command was compared with every rule of the "
+            "unconditional blocklist, so it was not run." + _SPLIT_ADVICE)}
+    # The parser-limit block is almost always a giant inline payload, not a forbidden operation, and is typically
+    # followed by blind rephrase retries — point at the saved script (or the write_file recipe).
+    if description in (_PARSER_LIMIT_DESCRIPTION, _MALFORMED_EXEC_DESCRIPTION):
         saved = _save_blocked_payload(command) if command else None
         if saved:
             message += _RECOVERY_PREFIX + (

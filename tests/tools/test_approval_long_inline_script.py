@@ -75,13 +75,16 @@ def test_unfinished_scan_is_refused_even_with_approvals_off(no_time, monkeypatch
     monkeypatch.setattr(approval, "is_approval_bypass_active", lambda: True)
     result = approval.check_all_command_guards("ls", "local")
     assert result["approved"] is False and result["hardline"] is True
-    assert "RECOVERY" in result["message"]
+    # Nobody checked this text, so the refusal must not hand back a file to run in its place.
+    assert "Split it" in result["message"] and "bash " not in result["message"]
+    assert not (tmp_path / "cache" / "blocked-scripts").exists()
 
 
 def test_unfinished_deny_rule_check_is_refused(no_time, monkeypatch):
     monkeypatch.setattr(approval_context, "_get_approval_config", lambda: {"deny": ["git push*"]})
     assert floors._match_user_deny_rule("ls") == detection._SCAN_TIME_DESCRIPTION
-    assert floors._user_deny_block_result(detection._SCAN_TIME_DESCRIPTION)["approved"] is False
+    result = floors._user_deny_block_result(detection._SCAN_TIME_DESCRIPTION)
+    assert result["approved"] is False and "write_file" not in result["message"]
 
 
 def test_time_limit_does_not_leak_into_the_next_scan(monkeypatch):

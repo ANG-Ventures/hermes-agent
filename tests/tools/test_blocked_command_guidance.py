@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from tools.approval import _hardline_block_result, check_all_command_guards
+from tools.approval import _hardline_block_result
 from tools.approval_detection import _PARSER_LIMIT_DESCRIPTION
 from tools.terminal_tool import _foreground_background_guidance
 from tools import approval_floors
@@ -35,10 +35,9 @@ class TestParserLimitRecovery:
         script_dir = tmp_path / ".hermes" / "cache" / "blocked-scripts"
         script_dir.mkdir(parents=True)
         script_dir.chmod(0o755)  # as an earlier version left it
-        monkeypatch.setattr("tools.approval_detection._SCAN_TIME_LIMIT_S", -1)
         old_umask = os.umask(0o022)
         try:
-            r = check_all_command_guards("printf TOKEN_TEST_VALUE", "local")
+            r = _hardline_block_result(_PARSER_LIMIT_DESCRIPTION, "printf TOKEN_TEST_VALUE")
         finally:
             os.umask(old_umask)
         assert r["approved"] is False
