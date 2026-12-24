@@ -5,6 +5,8 @@ then finds no card and leaves the CVC and expiry beside it in cleartext. The num
 """
 
 import asyncio
+import random
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +24,8 @@ _CVC, _EXPIRY = "CVC: 417\n", "Expiry: 08/29\n"
 _BLOCK = f"Card: +{_CARD}\n{_CVC}{_EXPIRY}"
 
 
-def _consumer(frames: list) -> GatewayStreamConsumer:
+def _consumer(frames: list, transport: str = "edit") -> GatewayStreamConsumer:
+    """``transport``: edit, draft (a preview, then a real send) or append_only (Slack: the draft is the message)."""
     cls = type("ChatAdapter", (BasePlatformAdapter,), {"MAX_MESSAGE_LENGTH": 4000})
     cls.__abstractmethods__ = frozenset()
     adapter = cls.__new__(cls)
@@ -38,8 +41,17 @@ def _consumer(frames: list) -> GatewayStreamConsumer:
         frames.append(kw["content"])
         return SimpleNamespace(success=True, message_id=kw["message_id"])
 
+    async def send_draft(**kw):
+        frames.append(kw["content"])
+        return SimpleNamespace(success=True, message_id=None)
+
     adapter.send, adapter.edit_message = send, edit_message
+    if transport != "edit":
+        adapter.supports_draft_streaming = lambda chat_type=None, metadata=None: True
+        adapter.send_draft = send_draft
+        adapter.draft_stream_is_message = transport == "append_only"
     return GatewayStreamConsumer(adapter, "chat", StreamConsumerConfig(
+        transport="auto", chat_type="dm",
         edit_interval=0.001, buffer_threshold=1, cursor=""))
 
 
@@ -163,3 +175,69 @@ async def test_a_growing_settled_line_is_card_scanned_in_bounded_pieces(monkeypa
         consumer._redact_settled_text(done=False)
     assert len(consumer._accumulated) > 20000
     assert max(scanned) < 3000
+
+
+_VISA = next(n for n in (f"453201511283036{d}" for d in range(10)) if luhn(n))
+_FORMS = (f"+{_CARD}", _CARD, _VISA, " ".join(_VISA[i:i + 4] for i in range(0, 16, 4)))
+_TRANSPORTS = ("edit", "draft", "append_only")
+_VALUE_SHOWN = re.compile(r"CVC: ?\d|Expiry: ?\d|417|08/29")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("card", _FORMS, ids=["plus_amex", "amex", "visa", "visa_grouped"])
+async def test_a_cvc_held_while_its_card_is_split_off_is_masked(card, transport):
+    """Prism d2a56fc803b5: the open quote holds the CVC back while the overflow seals the card's text; what is
+    left fits one message, and is final."""
+    frames = []
+    consumer = _consumer(frames, transport)
+    await _stream(consumer, ["note\n" * 5, "note\n" * 797 + f"Card: {card}\ntoken=\"x CVC: 417"])
+    assert consumer._turn_split_delivery
+    assert "CVC: XXX" in frames[-1]
+    assert not _VALUE_SHOWN.search("\n".join(frames))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("block", range(4))
+async def test_no_chunking_ever_shows_a_cvc_or_expiry(transport, block):
+    """Property: a card block near the split point, cut anywhere, never leaves with a CVC or expiry digit in any
+    frame, and the reply still counts as delivered. The seeds are fixed, so a failure names its stream."""
+    async def one(seed: int) -> None:
+        rng = random.Random(seed)
+        card = rng.choice(_FORMS)
+        text = "note\n" * rng.randint(720, 830) + "y" * rng.randint(0, 60) + "\n"
+        at = len(text)
+        text += f"Card: {card}\n{_CVC}{_EXPIRY}" + "note\n" * rng.choice([0, 1, 60, 900])
+        deltas, i = [], 0
+        while i < len(text):
+            near = at - 30 < i < at + 60
+            size = rng.choice([1, 3, 7, 16, 40] if near else [400, 1500, 3900, 9000])
+            if i <= at - 30:
+                size = min(size, at - rng.randint(0, 29) - i)
+            deltas.append(text[i:i + size])
+            i += size
+        frames = []
+        consumer = _consumer(frames, transport)
+        await _stream(consumer, deltas)
+        where = f"seed {seed} {transport}: {[d for d in deltas if len(d) < 41]}"
+        assert any("CVC: XXX" in f or "XXX\n" in f for f in frames), where
+        shown = [m[0] for f in frames for m in _VALUE_SHOWN.finditer(f)]
+        assert not shown, f"{shown} {where}"
+        assert consumer.delivered_final_matches(text) is True, where
+
+    await asyncio.gather(*(one(seed) for seed in range(block * 25, block * 25 + 25)))
+
+
+def test_an_append_only_stream_only_ever_appends_beside_a_card():
+    """Slack refuses a frame that rewrites sent text: the CVC is masked before it is first shown."""
+    consumer = _consumer([], "append_only")
+    consumer._use_draft_streaming = True
+    shown = ""
+    for piece in ["hello\nCard: ", *_VISA, *f"\n{_CVC}{_EXPIRY}bye"]:
+        consumer._accumulated += piece
+        settled = consumer._redact_settled_text(done=False)  # rewrites _accumulated: read it after
+        frame = consumer._accumulated[:settled]
+        assert frame.startswith(shown)
+        shown = frame
+    assert shown.endswith(f"Card: {_VISA}\nCVC: XXX\nExpiry: XX/XX\nbye")
