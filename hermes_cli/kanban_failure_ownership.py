@@ -102,9 +102,16 @@ BEGIN SELECT RAISE(ABORT,'failure_authority: incompatible writer; retain source 
 
 
 def migrate(conn):
-    # executescript commits before running: execute complete statements inside a
-    # savepoint instead, preserving a caller's transaction and atomic trigger DDL.
-    conn.execute('SAVEPOINT failure_schema_migration')
+    # executescript commits before running: execute complete statements inside our
+    # own transaction, or a savepoint of the caller's, so the trigger DDL is atomic.
+    # Take the write lock before any read: a read (a no-op CREATE TABLE IF NOT EXISTS is one
+    # too) pins the WAL snapshot, and a peer commit after it fails our first write with
+    # SQLITE_BUSY_SNAPSHOT, which busy_timeout does not retry (t_4c51c02b).
+    own_txn = not conn.in_transaction
+    if own_txn:
+        conn.execute('BEGIN IMMEDIATE')
+    else:
+        conn.execute('SAVEPOINT failure_schema_migration')
     try:
         # A trigger already installed with this text is left alone. Any DDL moves the schema
         # cookie, and every other process then re-initializes the board (kanban_db_connect
@@ -131,10 +138,16 @@ def migrate(conn):
             raise ValueError('incomplete failure authority schema')
         conn.executemany('INSERT OR IGNORE INTO failure_producers(producer) VALUES(?)',
                          ((p,) for p in PRODUCERS))
-        conn.execute('RELEASE failure_schema_migration')
+        if own_txn:
+            conn.execute('COMMIT')
+        else:
+            conn.execute('RELEASE failure_schema_migration')
     except BaseException:
-        conn.execute('ROLLBACK TO failure_schema_migration')
-        conn.execute('RELEASE failure_schema_migration')
+        if not own_txn:
+            conn.execute('ROLLBACK TO failure_schema_migration')
+            conn.execute('RELEASE failure_schema_migration')
+        elif conn.in_transaction:
+            conn.execute('ROLLBACK')
         raise
 
 
