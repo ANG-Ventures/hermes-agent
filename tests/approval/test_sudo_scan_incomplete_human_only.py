@@ -12,7 +12,7 @@ from approval import context as approval_context
 from approval import gate as approval
 from approval import smart as approval_smart
 from approval.detection import parser_budget, sudo_stdin
-from approval.detection.patterns import detect_hardline_command, hardline_scan_incomplete
+from approval.detection.patterns import _PARSER_LIMIT_DESCRIPTION, detect_hardline_command, hardline_scan_incomplete
 from approval.gate import check_all_command_guards
 
 SESSION = "sudo-scan-incomplete"
@@ -71,6 +71,35 @@ def test_mode_off_refuses_an_unfinished_sudo_check(command, guardian, sudo_check
     assert result["approved"] is False and "too long or complex" in result["message"]
     person.assert_not_called()
     guardian.assert_not_called()
+
+
+@UNREAD
+@pytest.mark.parametrize("mode", ["manual", "smart", "off"])
+def test_a_sudo_check_out_of_cpu_time_is_refused_and_recorded(mode, command, guardian, monkeypatch):
+    """A slow host must not turn into a question what a fast one refuses, and the check still counts as unfinished."""
+    def _too_slow(_command):
+        raise parser_budget.ScanTimeExceeded
+
+    monkeypatch.setattr(sudo_stdin, "_scan", _too_slow)
+    result, person = _guard(monkeypatch, mode, command, answer="once")
+    assert result["approved"] is False
+    person.assert_not_called()
+    guardian.assert_not_called()
+    assert sudo_stdin.check_sudo_stdin_guard(command) == (True, _PARSER_LIMIT_DESCRIPTION)
+    assert parser_budget.recorded_scan(command, "sudo") is False
+    assert sudo_stdin.sudo_scan_incomplete(command) is True
+
+
+@pytest.mark.parametrize("lost", ["hardline", "sudo"])
+def test_a_scan_record_that_is_gone_is_not_a_pass(lost, guardian, monkeypatch):
+    """Other sessions' scans can push the record out between the rescan that wrote it and the read."""
+    command = "echo $x; sudo id"
+    assert not hardline_scan_incomplete(command)
+    recorded = parser_budget.recorded_scan
+    monkeypatch.setattr(parser_budget, "recorded_scan",
+                        lambda command, check="hardline": None if check == lost else recorded(command, check))
+    assert hardline_scan_incomplete(command) is True
+    assert sudo_stdin.sudo_scan_incomplete(command) is (lost == "sudo")
 
 
 def test_padding_that_only_the_sudo_check_cannot_finish_goes_to_a_person(guardian, monkeypatch):
