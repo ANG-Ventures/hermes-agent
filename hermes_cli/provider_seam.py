@@ -62,6 +62,7 @@ __all__ = [
     "refresh",
     "register_refresh",
     "snapshot",
+    "stored_rows",
 ]
 
 REFRESH_REASONS = frozenset({"picker", "typed", "request"})
@@ -497,6 +498,14 @@ class GuardedDict(dict):
         return self
 
     __delitem__ = pop = popitem = clear = _additive
+
+
+def stored_rows(table: dict) -> Mapping:
+    """*table*'s rows as stored, skipping the read rules its class adds (per-home views, lazy fills,
+    plugin discovery): the committed generation of a facade, a copy of any other dict. Code outside
+    this module calls this instead of ``dict.items(table)``, which reads a facade's mirror storage.
+    """
+    return GuardedDict._data(table) if isinstance(table, GuardedDict) else dict(dict.items(table))
 
 
 class GuardedList(list):

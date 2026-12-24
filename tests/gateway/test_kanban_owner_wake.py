@@ -1835,3 +1835,15 @@ def test_home_moved_to_self_does_not_wake(env):
     _home_moved(env, tid, actor=SENDER, previous=own, to=own)   # a no-op rehome (same home before and after)
     assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
     assert env["adapter"].handled == []
+
+
+def test_cards_held_by_the_start_line_share_one_home_turn_and_start_no_child(env):
+    """t_33fac8f7: held cards are boomerang cards; a child per card would add agents to the host refusing starts."""
+    from hermes_cli.kanban_studio_load_wake import WAKE_SOURCE
+    with kb.connect_closing() as conn:
+        tids = [kb.create_task(conn, boomerang_wake=True, title=f"held {i}", assignee="worker",
+                               session_id=env["owner"].session_id) for i in range(2)]
+    for tid in tids:
+        _event(tid, "mechanical_wake", {"source": WAKE_SOURCE, "text": f"{tid} is ready and has waited 31 min"})
+    text = _one_turn(env, _tick(env))
+    assert all(f"{tid} is ready and has waited 31 min" in text for tid in tids)

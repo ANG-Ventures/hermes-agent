@@ -253,6 +253,22 @@ def load_platform_config_strict():
         raise PlatformConfigUnreadable(f"{type(exc).__name__}: {' '.join(str(exc).split())}") from exc
 
 
+@contextlib.contextmanager
+def _process_env_secrets():
+    """A standalone gateway's config read: unscoped secret reads resolve from the live ``os.environ``, also
+    once this process hosts a second profile home and they fail closed (a hosted room, #112878). Without it a
+    plugin's ``is_connected`` raised, which reads as "not configured", and the reconcile stopped a live
+    platform only ``.env`` enables (Home Assistant). Live, not the frozen launch env: that one still holds a
+    token since removed from ``.env``."""
+    import os
+    from agent.secret_scope import reset_launch_body_scope, set_launch_body_scope
+    token = set_launch_body_scope(lambda: os.environ)
+    try:
+        yield
+    finally:
+        reset_launch_body_scope(token)
+
+
 def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -> None:
     """Copy the settings the runner (not the adapter) reads, e.g. ``home_channel``, from a fresh load
     into the live platform configs in place: no rebuild is owed, and every holder of the live object
@@ -267,8 +283,14 @@ def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -
                 setattr(current, name, getattr(new, name))
 
 
-def _read_dotenv(home: Path) -> dict:
-    return load_env_file(home / ".env")
+def _read_dotenv(home: Path, lookup_env: dict | None = None) -> dict:
+    """The launch ``home``'s ``.env`` as the launch loader publishes it into ``os.environ``: ``${VAR}``
+    expanded, credentials ASCII-only. Compared with the literal line, a removed token never matched and
+    stayed, and an unchanged one was overwritten with its template. ``lookup_env``: what ``${VAR}`` falls back to
+    (default: the process environment without the launch loader's own output)."""
+    from hermes_cli.env_loader import cleaned_credential, resolve_home_dotenv
+    resolved = resolve_home_dotenv(home, include_managed=False, process_home=True, lookup_env=lookup_env)
+    return {k: cleaned_credential(k, v) for k, v in resolved.items()}
 
 
 def _credential_print(home: Path) -> str:
@@ -736,13 +758,15 @@ class GatewayPlatformReconcileMixin:
                 prints = {p: (c, platform_build_print(p, c, home)) for p, c in wanted}
         else:
             undo = self._apply_dotenv_changes(home)
-            try:
-                fresh = load_platform_config_strict()
-            except PlatformConfigUnreadable:
-                undo()  # the running adapters keep reading the environment they were built from
-                raise
-            wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
-            prints = {p: (c, self._primary_build_print(p, c)) for p, c in wanted}
+            with _process_env_secrets():
+                try:
+                    fresh = load_platform_config_strict()
+                except PlatformConfigUnreadable:
+                    undo()  # the running adapters keep reading the environment they were built from
+                    raise
+                wanted = [(p, c) for p, c in fresh.platforms.items() if self._primary_platform_wanted(p, c)]
+                prints = {p: (c, self._primary_build_print(p, c)) for p, c in wanted}
+                return fresh, prints, _dependency_blocked(fresh), installed
         return fresh, prints, _dependency_blocked(fresh), installed
 
     def _apply_dotenv_changes(self, home: Path):
@@ -750,20 +774,36 @@ class GatewayPlatformReconcileMixin:
         adapters read it there). A key leaves ``os.environ`` only when the ``.env`` held it and no longer
         does: a value the process was launched with (Docker ``-e``, a unit's ``Environment=``) and the
         ``.env`` never named is not the ``.env``'s to remove. Returns the undo for a reconcile that
-        cannot go on (its config is unreadable): the environment and the last read, as they were."""
+        cannot go on (its config is unreadable): the environment and the last read, as they were.
+        Launch-only and administrator-managed names are neither written nor removed: the profile's line
+        never owned their value."""
         import os
+        from hermes_cli.env_loader import environ_before_dotenv_all, managed_dotenv_keys
         from hermes_constants import is_launch_only_env_key
-        current = _read_dotenv(home)
+        # ``${VAR}`` must not read back what an earlier reconcile wrote: a source line since removed would live on.
+        lookup = environ_before_dotenv_all()
+        writes = getattr(self, "_primary_dotenv_writes", None) or {}  # name -> (value under it, value written)
+        for key, (under, value) in writes.items():
+            if os.environ.get(key) == value:
+                lookup.pop(key, None)
+                if under is not None:
+                    lookup[key] = under
+        current = _read_dotenv(home, lookup)
         previous = self._primary_dotenv
+        managed = managed_dotenv_keys()
         before = {}
+        self._primary_dotenv_writes = dict(writes)
         for key, value in current.items():
-            if not is_launch_only_env_key(key) and os.environ.get(key) != value:
+            if key not in managed and not is_launch_only_env_key(key) and os.environ.get(key) != value:
                 before.setdefault(key, os.environ.get(key))
                 os.environ[key] = value
+                self._primary_dotenv_writes[key] = (lookup.get(key), value)
         for key, value in (previous or {}).items():
-            if key not in current and os.environ.get(key) == value:
+            if (key not in current and key not in managed and not is_launch_only_env_key(key)
+                    and os.environ.get(key) == value):
                 before.setdefault(key, value)
                 os.environ.pop(key, None)
+                self._primary_dotenv_writes.pop(key, None)
         self._primary_dotenv = current
 
         def _undo() -> None:
@@ -773,6 +813,7 @@ class GatewayPlatformReconcileMixin:
                 else:
                     os.environ[key] = value
             self._primary_dotenv = previous
+            self._primary_dotenv_writes = writes
         return _undo
 
     async def _refresh_explicit_plugins(self, reason: str) -> PlatformPlan:

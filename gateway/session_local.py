@@ -659,6 +659,9 @@ def local_session_info(authority, ref):
         # The creation request the route was frozen with (secrets already extracted), so a
         # resuming client can tell "same flags again" from a real override attempt.
         info['launch_request'] = json.loads(policy.request_json)
+        from gateway.session_policy import declared_cache_scope
+        # Fork capabilities the voice client feature-detects, as old main's create/resume/info sent them.
+        info.update(turn_system_context=True, declared_cache_scope=declared_cache_scope(policy) is not None)
         from gateway.session_client import policy_client
         if (client := policy_client(policy)) is not None:  # only a client that named itself
             info['client'] = client

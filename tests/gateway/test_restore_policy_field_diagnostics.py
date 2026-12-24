@@ -38,7 +38,7 @@ def stored_policy(**overrides):
     ({"cwd": "relative/path"}, "cwd"),
     ({"cwd": None}, "cwd"),
     ({"platform": "tui"}, "source"),
-    ({"source": "nowhere", "platform": "nowhere"}, "source"),
+    ({"source": "telegram", "platform": "telegram"}, "source"),
     ({"source": []}, "source"),
     ({"source": {}}, "source"),
     ({"source": "local", "platform": []}, "source"),
