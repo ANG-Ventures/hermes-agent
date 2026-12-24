@@ -337,7 +337,8 @@ def _omitted_diagnostic_count(diagnostics: str) -> int:
 _LOG_LINE_RE = re.compile(r"^rg: (?:ERROR|WARN|INFO|DEBUG|TRACE)\|")
 _GREP_WARNING_RE = re.compile(r"^grep: warning: ")
 _DENIED_END_RE = re.compile(r": Permission denied(?: \(os error \d+\))?$")
-_UNSHOWN_ERROR = "the search engine reported an error that is not shown because it may name a file the read rules refuse"
+_UNSHOWN_ERROR = ("the search engine reported an error that is not shown because it may name a file "
+                  "the read rules refuse")
 
 
 class _Diagnostics(NamedTuple):
@@ -502,8 +503,8 @@ def _find_exit_verdict(exit_code: int, raw_files: list[str], diagnostics: _Diagn
     # A non-permission diagnostic (a dir removed mid-walk) must not be reported as a permission
     # problem: name it, plus any permission skips, so the user chases the real cause.
     if diagnostics.other:
-        return None, f"Some paths could not be read: {diagnostics.other.splitlines()[0]}. Results may be incomplete." + (
-            f" {warning}" if warning else "")
+        return None, (f"Some paths could not be read: {diagnostics.other.splitlines()[0]}. "
+                      "Results may be incomplete.") + (f" {warning}" if warning else "")
     return None, warning or ("find traversal skipped one or more unreadable paths (restricted "
                              "permissions); results are partial.")
 
@@ -1840,7 +1841,8 @@ class Searcher:
                 search_root += f"/{self.shell.quote(relative_path)}"
         cmd_parts.append(search_root)
         printed_root = self._unquoted(self.shell.quote(path)) if is_absolute else self.shell.cwd
-        return self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, line_cap=True, root=printed_root,
+        return self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, line_cap=True,
+                                         root=printed_root,
                                          count_cmd=self._grep_count_cmd(pattern, output_mode))
 
     def _search_with_grep_pruned(self, pattern: str, path: str, file_glob: Optional[str],
