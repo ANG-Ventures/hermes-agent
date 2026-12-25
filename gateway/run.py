@@ -1868,10 +1868,10 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     progress lease and logging start/end per profile (#160479)."""
     from hermes_startup_watchdog import report_startup_progress
     from tools.mcp.auth import suppress_interactive_oauth
-    from tools.mcp.manager import discover_mcp_tools
+    from tools.mcp.manager import discover_mcp_tools, startup_discovery_pass
     from tools.mcp.runtime import discovery_pass_lease_seconds
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
+    with suppress_interactive_oauth(), startup_discovery_pass():
         if not getattr(config, "multiplex_profiles", False):
             await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             return
