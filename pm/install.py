@@ -1109,7 +1109,7 @@ def _sync_nix(nix: NixPackage, extras, *, plugins: PluginInput | None, repair: b
 
 
 def _sync_locked(extras, *, package, plugins, repair: bool, explicit: bool, shipped, frozen,
-                 evict_incompatible_plugins: bool) -> None:
+                 evict_incompatible_plugins: bool, allow_python_move: bool = False) -> None:
     """sync_venv's body under the held dependency lock."""
     from pm import receipt
     from pm.publication import StagedPlugin
@@ -1132,7 +1132,7 @@ def _sync_locked(extras, *, package, plugins, repair: bool, explicit: bool, ship
         current = not repair and _runtime_state_matches(fact, stamp)
         if not current and not repair and not explicit and not lazy_installs_allowed():
             raise _refuse_lazy("venv", str(extras) if extras else "venv out of sync")
-        if not current and not repair and (plugins is not None or not explicit):
+        if not current and not repair and not allow_python_move and (plugins is not None or not explicit):
             _refuse_python_move()
         receipt.record_feature_list(enabled)
         _commit_selection(package, facts, change, enabled=enabled, stamp=stamp, inputs=inputs,
@@ -1142,7 +1142,7 @@ def _sync_locked(extras, *, package, plugins, repair: bool, explicit: bool, ship
 def sync_venv(extras: Optional[list[str]] = None, *, explicit: bool = False,
               plugins: PluginInput | None = None, repair: bool = False,
               evict_incompatible_plugins: bool = False, automatic: Optional[list[str]] = None,
-              carried: Optional[list[str]] = None) -> None:
+              carried: Optional[list[str]] = None, allow_python_move: bool = False) -> None:
     """Make the venv match uv.lock + the enabled extras. Extras union into
     the installed state (one ledger); no-op when the stamp already matches.
     ``repair`` restores the recorded dependency graph into a fresh generation,
@@ -1158,7 +1158,8 @@ def sync_venv(extras: Optional[list[str]] = None, *, explicit: bool = False,
     declined extra back in; every other requested extra does (``--extra NAME``).
     ``carried`` names the automatic entries this sync carries over from a pre-PM venv:
     one that keeps the environment from building is left out, recorded and reported
-    (see pm.carried_extras).
+    (see pm.carried_extras). ``allow_python_move`` says a sync that names ``plugins`` is still about the
+    environment itself (CI toolchain setup), so it may move the install to the lock's Python.
 
     Lazy installs OFF = the frozen feature set: when
     security.allow_lazy_installs is false AND the bundle's
@@ -1198,7 +1199,8 @@ def sync_venv(extras: Optional[list[str]] = None, *, explicit: bool = False,
         package = get_package("venv")
         from functools import partial
         sync = partial(_sync_locked, package=package, plugins=plugins, repair=repair, explicit=explicit,
-                       shipped=shipped, frozen=frozen, evict_incompatible_plugins=evict_incompatible_plugins)
+                       shipped=shipped, frozen=frozen, evict_incompatible_plugins=evict_incompatible_plugins,
+                       allow_python_move=allow_python_move)
         automatic = [*(automatic or ()), *(carried or ())]  # a carried extra is automatic too
         with _venv_install_lock(patient=explicit or repair):
             if not repair:

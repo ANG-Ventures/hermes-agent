@@ -92,6 +92,12 @@ def test_a_plugin_change_does_not_move_the_install(package, tmp_path):
     assert _config(tmp_path).read_text(encoding="utf-8") == "plugins: {}\n"
 
 
+def test_turning_off_the_last_plugin_does_not_move_the_install(package, tmp_path):
+    _venv(package.repo / "venv", OTHER)
+    last_off = Selection({"home": str(tmp_path / ".hermes"), "enabled": [], "disabled": ["demo"], "extra_dirs": []})
+    _assert_refused(package, lambda: _sync(package, plugins=last_off, explicit=True))
+
+
 def test_a_lazy_extra_does_not_move_the_install(package):
     _venv(package.repo / "venv", OTHER)
     _assert_refused(package, lambda: _sync(package, ["fal"], explicit=False))

@@ -274,7 +274,8 @@ def dependencies(args) -> None:
         python = ensure_testenv(project, extras, env=env)
         venv = python.parent.parent
     else:
-        sync_venv(extras, explicit=True, plugins=Members([]))
+        # Setup is about the environment itself: a runner's leftover venv on another Python is replaced.
+        sync_venv(extras, explicit=True, plugins=Members([]), allow_python_move=True)
         venv = selected_venv(project)
     bindir = venv / ("Scripts" if os.name == "nt" else "bin")
     python = bindir / ("python.exe" if os.name == "nt" else "python")

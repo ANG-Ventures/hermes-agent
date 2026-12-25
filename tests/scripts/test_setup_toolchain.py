@@ -83,6 +83,40 @@ def test_development_setup_keeps_test_groups_out_of_the_runtime(tmp_path, monkey
         assert bundle.returncode == 0, bundle.stderr
 
 
+def test_setup_replaces_a_leftover_venv_on_another_python(tmp_path, monkeypatch, build_worker):
+    """Setup names an empty plugin set, which alone would be refused as a plugin change."""
+    from types import SimpleNamespace
+
+    from pm import lock_project
+    from pm.environments import install_state_dir, runtime_facts_path, selected_venv
+    from pm.install import python_move
+    from scripts.ci import setup_toolchain
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    core = tmp_path / "core"
+    (core / "venv").mkdir(parents=True)
+    (core / "venv" / "pyvenv.cfg").write_text("home = fixture\nversion = 3.11.1\n", encoding="utf-8")
+    (core / "pyproject.toml").write_text(
+        '[project]\nname="ci-leftover-venv"\nversion="1"\nrequires-python=">=3.11"\n'
+        '[project.optional-dependencies]\nall=[]\n[tool.uv]\npackage=false\nno-index=true\n', encoding="utf-8")
+    lock_project(core, python=Path(sys.executable), offline=True, explicit=True)
+    home = tmp_path / "ci-home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr("pm.paths.repo_root", lambda: core)
+    for name in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH"):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    # The worker fixture's lock path is empty; the refusal compares with the lock's Python.
+    (tmp_path / "lock.json").write_text(
+        json.dumps({"schema": 1, "packages": {"python": {"version": "3.14.9+20261021"}}}), encoding="utf-8")
+    assert python_move() == ("3.11", "3.14")
+
+    setup_toolchain.dependencies(SimpleNamespace(extras=[], home=home, test_environment=False))
+
+    assert runtime_facts_path(core).exists()
+    built = [path.parent for path in (install_state_dir(core) / "environments").glob("*/venv")]
+    assert [selected_venv(core).parent] == [path.resolve() for path in built]
+
+
 @pytest.mark.parametrize("toolchain,names", [
     ("python", {"just", "python", "uv"}),
     ("node", {"just", "node", "npm", "pnpm"}),

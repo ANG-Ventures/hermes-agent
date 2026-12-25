@@ -335,7 +335,8 @@ def ensure(name, *, base_env=None, explicit=False, verify=True, progress=None, p
 
 def sync_venv(extras=None, *, explicit=False, plugins: PluginInput | None = None, repair=False,
               project_root: Path | None = None, evict_incompatible_plugins: bool = False,
-              automatic: list[str] | None = None, carried: list[str] | None = None) -> None:
+              automatic: list[str] | None = None, carried: list[str] | None = None,
+              allow_python_move: bool = False) -> None:
     from pm.environments import refuse_dependency_change, running_from_selected_environment
 
     refuse_dependency_change()
@@ -370,12 +371,15 @@ def sync_venv(extras=None, *, explicit=False, plugins: PluginInput | None = None
     if is_runtime() and not foreign:
         from pm.install import sync_venv as direct
         direct(extras, explicit=explicit, plugins=plugins, repair=repair,
-               evict_incompatible_plugins=evict_incompatible_plugins, automatic=automatic, carried=carried)
+               evict_incompatible_plugins=evict_incompatible_plugins, automatic=automatic, carried=carried,
+               allow_python_move=allow_python_move)
     else:
         _request("sync_venv", {"extras": extras, "explicit": explicit, "repair": repair,
                                "plugins": plugin_inputs.encode(plugins),
                                "evict_incompatible_plugins": evict_incompatible_plugins, "automatic": automatic,
-                               "carried": carried},
+                               "carried": carried,
+                               # Only when set: a worker of another tree may not know the argument.
+                               **({"allow_python_move": True} if allow_python_move else {})},
                  project_root=project_root)
     if pinned_notices and notice_home is not None:
         from hermes_cli.left_core_migration import defer_startup_notice
