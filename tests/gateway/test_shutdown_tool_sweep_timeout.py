@@ -48,6 +48,26 @@ async def test_a_hung_sweep_is_left_behind_and_named(hung_environments, caplog):
 
 
 @pytest.mark.asyncio
+async def test_a_hung_kill_still_sends_the_cron_interrupt_notices(hung_environments, monkeypatch, caplog):
+    """t_b54c69c5: the jobs were marked after the kill, so a kill left behind meant no notice for that stop, and
+    the next boot sends none either."""
+    release = threading.Event()
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.kill_all",
+                        lambda **_k: release.wait(timeout=60.0) and 0)
+    runner, _adapter = make_restart_runner()
+    runner._notify_interrupted_cron_jobs = AsyncMock(return_value=1)
+    runner._armed_shutdown_deadline_s = 50.0
+    ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0, started_at=time.monotonic() - 46.0)
+    try:
+        with caplog.at_level(logging.WARNING, logger="gateway.run"):
+            await asyncio.wait_for(runner._stop_interrupt_remaining_work(ctx), timeout=20)
+    finally:
+        release.set()
+    assert "in process_registry.kill_all at " in caplog.text
+    runner._notify_interrupted_cron_jobs.assert_awaited_once_with(["job-1"])
+
+
+@pytest.mark.asyncio
 async def test_the_interrupt_phase_ends_before_the_watchdog(hung_environments, caplog):
     """The phase itself, 1 s before a watchdog armed at 50 s, with the sweep hung."""
     runner, _adapter = make_restart_runner()

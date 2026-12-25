@@ -9,24 +9,28 @@ from pathlib import Path
 
 import gateway.run as gateway_run
 import gateway.run_shutdown as gateway_run_shutdown
+import gateway.run_shutdown_tool_sweep as gateway_tool_sweep
 from gateway.shutdown_watchdog import _format_asyncio_tasks, _write_watchdog_dump
 
 
 def _stop_impl_calls_to(name: str):
     """Every Call node naming ``name`` across the stop path (``GatewayShutdownMixin`` — parity
     2026-10-01: upstream split ``GatewayRunner.stop()`` into ``gateway/run_shutdown.py`` phase
-    helpers; the kill sweep is ``_stop_kill_tool_subprocesses`` and its off-loop wrapper).
+    helpers; the kill sweep is ``_stop_kill_tool_subprocesses`` and its off-loop wrapper, in
+    ``GatewayToolSweepMixin``).
 
     Returns ``(direct, offloaded)``: ``direct`` are loop-thread call sites of the blocking
     sweep (any method except its own ``to_thread`` wrapper); ``offloaded`` are the
     ``await <wrapper>(...)`` sites, where the wrapper is the one method that hands
     ``name`` to ``asyncio.to_thread``.
     """
-    tree = ast.parse(Path(gateway_run_shutdown.__file__).read_text(encoding="utf-8"))
-    mixin = next(
-        n for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "GatewayShutdownMixin"
-    )
+    methods = []
+    for module, mixin_name in (
+        (gateway_run_shutdown, "GatewayShutdownMixin"), (gateway_tool_sweep, "GatewayToolSweepMixin"),
+    ):
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        mixin = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == mixin_name)
+        methods += [n for n in mixin.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
     def _names(func):
         if isinstance(func, ast.Name):
@@ -36,9 +40,7 @@ def _stop_impl_calls_to(name: str):
         return None
 
     wrappers = set()
-    for method in mixin.body:
-        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for method in methods:
         for node in ast.walk(method):
             if (
                 isinstance(node, ast.Call)
@@ -48,9 +50,7 @@ def _stop_impl_calls_to(name: str):
             ):
                 wrappers.add(method.name)
     direct, offloaded = [], []
-    for method in mixin.body:
-        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for method in methods:
         for node in ast.walk(method):
             if not isinstance(node, ast.Call):
                 continue
@@ -72,7 +72,7 @@ def test_kill_tool_subprocesses_never_runs_on_the_loop():
 
 
 def test_shutdown_cron_mark_is_bounded():
-    src = Path(gateway_run_shutdown.__file__).read_text(encoding="utf-8")
+    src = Path(gateway_tool_sweep.__file__).read_text(encoding="utf-8")
     assert "lock_timeout=_SHUTDOWN_CRON_MARK_LOCK_TIMEOUT_S" in src
     assert 0 < gateway_run._SHUTDOWN_CRON_MARK_LOCK_TIMEOUT_S < 15.0
 
