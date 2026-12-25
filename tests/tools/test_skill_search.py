@@ -14,7 +14,9 @@ import pytest
 
 import tools.skills_tool as st
 import tools.skill_search as ss
+from agent import skills_refresh
 from agent.turn_context import _merge_skill_hints, compose_user_api_content
+from tests.waiting import wait_until
 from tools.registry import registry
 
 
@@ -364,7 +366,8 @@ def test_cold_start_hint_builds_off_the_turn_thread(home, corpus):
     real = ss._build_index
     import unittest.mock as um
     with um.patch.object(ss, "_build_index", lambda *a: threads.append(threading.current_thread()) or real(*a)):
-        assert "- docker-management:" in _merge_skill_hints(_agent(), msgs, 0, text, "")
+        assert _merge_skill_hints(_agent(), msgs, 0, text, "") == ""  # nothing kept yet: no hint, no wait
+        wait_until(lambda: _merge_skill_hints(_agent(), msgs, 0, text, ""), timeout=20)
     assert threads and all(t is not threading.main_thread() for t in threads)
 
 
@@ -432,9 +435,10 @@ def test_real_turn_sends_hint_once_and_keeps_saved_text(wire_env, monkeypatch):
                  body="Use docker compose to restart a container.")
     for i in range(4):
         _write_skill(h / "skills", "misc", f"other-{i}", f"unrelated helper {i}", body="nothing")
-    _set_config(h, suggestions=True)  # no explicit warm-up: agent init prewarms, the turn waits bounded
+    _set_config(h, suggestions=True)
     text = "restart the docker container please"
 
+    _warm()
     agent = make_agent()
     agent.valid_tool_names = {"read_file", "skill_view"}
     handler.response_queue.append(_tc_resp("read_file", '{"file_path": "/nonexistent-path"}'))
@@ -480,17 +484,20 @@ _ORCHARD_Q = "reconcile the orchard ledger harvest invoices"
 def test_hint_never_serves_old_index_after_disable(home):
     _orchard(home)
     _set_config(home, suggestions=True)
+    _warm()
     msgs = _turn(_ORCHARD_Q)
     assert "- orchard-ledger:" in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
     _set_config(home, suggestions=True, disabled=["orchard-ledger"])
     # Immediately, on the hint path, with no explicit refresh: the old index must not answer.
     assert "orchard-ledger" not in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
+    skills_refresh.refresh()
     assert "orchard-ledger" not in ss.build_skill_hints(_ORCHARD_Q)[1]
 
 
 def test_hint_never_serves_old_index_after_delete(home):
     d = _orchard(home)
     _set_config(home, suggestions=True)
+    _warm()
     msgs = _turn(_ORCHARD_Q)
     assert "- orchard-ledger:" in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
     import shutil
@@ -498,41 +505,13 @@ def test_hint_never_serves_old_index_after_delete(home):
     assert "orchard-ledger" not in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
 
 
-def test_hint_drops_deleted_skill_even_when_signature_misses_it(home, monkeypatch):
+def test_hint_drops_deleted_skill_before_the_next_refresh(home):
     d = _orchard(home)
     _set_config(home, suggestions=True)
+    _warm()
     assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
-    # A delete deeper than the directory signature sees: validity still matches the old index.
-    monkeypatch.setattr(st, "_skills_scan_signature", lambda dirs, disabled: ("frozen", frozenset(disabled)))
-    ss.clear_cache()
-    assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
-    (d / "SKILL.md").unlink()
+    (d / "SKILL.md").unlink()  # the kept index still lists it
     assert "orchard-ledger" not in ss.build_skill_hints(_ORCHARD_Q)[1]
-
-
-def test_first_turn_hint_without_explicit_warmup(home):
-    _orchard(home)
-    _set_config(home, suggestions=True)
-    agent = _agent()
-    msgs = _turn(_ORCHARD_Q)
-    hint = _merge_skill_hints(agent, msgs, 0, _ORCHARD_Q, "")  # cold process, no _warm()
-    assert "- orchard-ledger:" in hint
-    assert agent._skill_hint_usage["skill_hints"] == 1
-    assert agent._skill_hint_usage["skill_hint_ms"] < ss.HINT_INDEX_WAIT_SECONDS * 1000 + 500
-
-
-def test_cold_wait_is_bounded(home, monkeypatch):
-    _orchard(home)
-    _set_config(home, suggestions=True)
-    real = ss._build_index
-    monkeypatch.setattr(ss, "HINT_INDEX_WAIT_SECONDS", 0.2)
-    monkeypatch.setattr(ss, "_build_index", lambda *a: (time.sleep(1.0), real(*a))[1])
-    t0 = time.perf_counter()
-    assert ss.build_skill_hints(_ORCHARD_Q) == ("", [])  # slower than the budget: no hint, no stale data
-    assert time.perf_counter() - t0 < 0.8
-    assert ss.search_stats()["hint_index_unready"] >= 1
-    ss.wait_for_background_builds()
-    assert "orchard-ledger" in ss.build_skill_hints(_ORCHARD_Q)[1]
 
 
 def test_agent_init_prewarm_builds_index_in_background(home, monkeypatch):
@@ -675,11 +654,13 @@ def test_restore_after_disable_hints_on_first_eligible_turn(home):
     msgs = _turn(_ORCHARD_Q)
     assert "orchard-ledger" not in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
     _set_config(home, suggestions=True)  # visibility restored
+    _warm()
     assert "- orchard-ledger:" in _merge_skill_hints(_agent(), msgs, 0, _ORCHARD_Q, "")
 
 
 def test_hint_usage_not_stale_and_suppression_resets_on_new_session(home, corpus):
     _set_config(home, suggestions=True)
+    _warm()
     text = "restart the docker container and prune images"
     agent = SimpleNamespace(valid_tool_names={"skill_view"}, session_id="s1")
     assert "- docker-management:" in _merge_skill_hints(agent, _turn(text), 0, text, "")
@@ -992,6 +973,7 @@ def test_redirect_non_alias_queries_unchanged(home, redirect_corpus, monkeypatch
 @pytest.mark.parametrize("search,suggestions", [(False, False), (True, False), (False, True), (True, True)])
 def test_redirect_all_switch_combinations(home, redirect_corpus, search, suggestions):
     _set_config(home, search=search, suggestions=suggestions)
+    _warm()
     assert ("skill_search" in _defs(["skills"])) is search
     q = "ang closeout checklist before declaring done"
     hint = _merge_skill_hints(_agent(), _turn(q), 0, q, "")

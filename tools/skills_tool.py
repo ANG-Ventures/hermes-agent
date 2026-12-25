@@ -290,10 +290,10 @@ def _category_search_dirs() -> list[Path]:
 def _get_category_from_path(skill_path: Path, *, roots: list[Path] | None = None) -> Optional[str]:
     """``~/.hermes/skills/mlops/axolotl/SKILL.md`` -> ``"mlops"``; active profile dir first
     (respects test monkeypatching), then skills.external_dirs."""
+    above = set(skill_path.parents)  # one hash lookup per root: relative_to() on each took half a catalog scan
     for skills_dir in _category_search_dirs() if roots is None else roots:
-        with suppress(ValueError):
-            if len(parts := skill_path.relative_to(skills_dir).parts) >= 3:
-                return parts[0]
+        if skills_dir in above and len(parts := skill_path.relative_to(skills_dir).parts) >= 3:
+            return parts[0]
     return None
 
 
@@ -401,23 +401,26 @@ def skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
 SESSION_SKILL_GROUPS_FILE = "skill-groups"
 
 
+def session_skill_groups() -> str:
+    """This session's ``skill-groups`` file, ``""`` without one."""
+    try:
+        from gateway.session_context import resolve_current_session_id  # health: allow PLC0415 -- keeps the gateway package out of CLI startup
+        from hermes_constants import get_session_scratch_dir  # health: allow PLC0415 -- read at call time, as before
+        session_id = resolve_current_session_id()
+        scratch = get_session_scratch_dir(session_id, create=False) if session_id else None
+        return "" if scratch is None else (scratch / SESSION_SKILL_GROUPS_FILE).read_text(encoding="utf-8-sig")
+    except (OSError, ImportError, UnicodeDecodeError):
+        return ""
+
+
 def _session_skill_group_dirs(external_dirs: list) -> list:
     """Extra skill dirs THIS session pulled in, read from ``<session scratch>/skill-groups`` (one
     absolute dir per line; written by a terminal child via $HERMES_SESSION_SCRATCH). Session-scoped
     by construction and never touches config. Only a SIBLING of a configured external dir is
     honoured (an unsubscribed group next to subscribed ones), so the file cannot point skill_view
     at an arbitrary tree. Serves skill_view/skills_list only; the system-prompt index is unchanged."""
-    if not external_dirs:
-        return []
-    try:
-        from gateway.session_context import resolve_current_session_id
-        from hermes_constants import get_session_scratch_dir
-        session_id = resolve_current_session_id()
-        scratch = get_session_scratch_dir(session_id, create=False) if session_id else None
-        if scratch is None:
-            return []
-        lines = (scratch / SESSION_SKILL_GROUPS_FILE).read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, ImportError, UnicodeDecodeError):
+    lines = session_skill_groups().splitlines() if external_dirs else []
+    if not lines:
         return []
     parents = {d.resolve().parent for d in external_dirs}
     out: list = []
@@ -515,7 +518,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
 def _mark_flat_file_collisions(skills: list[dict[str, Any]], roots) -> None:
     """Set ``_view_ambiguous`` on a redirect target whose bare name skill_view does not resolve to that entry
     because of a legacy flat ``<name>.md``: the catalog resolves SKILL.md files only. Flat files are walked
-    only when some skill declares a redirect. Like skill_view, rglob does not enter symlinked directories."""
+    only when some skill declares a redirect. Like skill_view, the walk enters neither symlinked directories nor
+    a directory skill (its Markdown is package-owned, never a candidate)."""
     targets = {s["_redirect_to"] for s in skills if isinstance(s.get("_redirect_to"), str)}
     entries = {s["load_name"]: s for s in skills if s["load_name"] in targets}
     if not entries:
@@ -523,9 +527,13 @@ def _mark_flat_file_collisions(skills: list[dict[str, Any]], roots) -> None:
     from agent.skill_utils import pick_skill_candidate, skill_candidate_rank
     flats: dict[str, list] = {}
     for tier, root in roots:
-        for flat in root.rglob("*.md"):
-            if flat.stem in entries and _is_legacy_flat_candidate(flat, root):
-                flats.setdefault(flat.stem, []).append((tier, str(root), skill_candidate_rank(flat, root), flat))
+        for folder, dirs, files in os.walk(root):
+            if "SKILL.md" in files and folder != str(root) and os.path.isfile(os.path.join(folder, "SKILL.md")):
+                dirs.clear()
+                continue
+            for flat in (Path(folder, name) for name in (*files, *dirs) if name.endswith(".md")):
+                if flat.stem in entries and _is_legacy_flat_candidate(flat, root):
+                    flats.setdefault(flat.stem, []).append((tier, str(root), skill_candidate_rank(flat, root), flat))
     for name, found in flats.items():
         s = entries[name]
         own = (s["tier"], str(s["root"]), skill_candidate_rank(s["path"], s["root"]), s["path"])

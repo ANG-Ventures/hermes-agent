@@ -1,0 +1,186 @@
+"""A turn reads the skill index and the skill hints; it never walks the skill folders (t_db81792c).
+
+Both used to walk every skill folder in front of each reply. The background refresh does it now, and
+a skill added or edited by another process must still reach the turns that follow.
+"""
+import os
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+import tools.skill_search as ss
+from agent import prompt_builder as pb, skills_refresh
+from agent.skills_index_delta import stage_skills_index_note
+from agent.system_prompt import _skills_prompt
+from agent.turn_context import _merge_skill_hints, consume_skills_index_note
+from tests.tools.test_skill_search import _ORCHARD_Q, _orchard, _set_config, _write_skill, home
+from tests.waiting import wait_until
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+
+@pytest.fixture
+def skills(home):  # health: allow F811 -- pytest fixture
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _orchard(home)
+    _set_config(home, suggestions=True)
+    return home / "skills"
+
+
+def _agent():
+    return SimpleNamespace(valid_tool_names={"skills_list", "skill_view", "skill_manage"}, platform="discord",
+                           provider="openrouter", api_mode="chat_completions", session_id="s1")
+
+
+def _turn(agent, prompt):
+    """The two skill steps of a turn: (index note, hint)."""
+    stage_skills_index_note(agent, prompt, [])
+    return consume_skills_index_note(agent), _merge_skill_hints(
+        agent, [{"role": "user", "content": _ORCHARD_Q}], 0, _ORCHARD_Q, "")
+
+
+@pytest.fixture
+def folder_reads(monkeypatch):
+    """Folders listed (``os.walk`` uses ``os.scandir`` too), as (thread, path)."""
+    seen, real = [], os.scandir
+
+    def scandir(path="."):
+        seen.append((threading.current_thread(), os.fspath(path)))
+        return real(path)
+    monkeypatch.setattr(os, "scandir", scandir)
+    return seen
+
+
+def _by_this_thread(folder_reads):
+    return [path for thread, path in folder_reads if thread is threading.current_thread()]
+
+
+def test_a_turn_never_walks_the_skill_folders(skills, folder_reads):
+    prompt = _skills_prompt(_agent())
+    skills_refresh.clear()  # a restored prompt in a process that has kept nothing
+    folder_reads.clear()
+    assert _turn(_agent(), prompt) == ("", "")
+    assert _by_this_thread(folder_reads) == []
+
+    skills_refresh.refresh()
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    skills_refresh.refresh()
+    folder_reads.clear()
+    note, hint = _turn(_agent(), prompt)
+    assert "    - terraform-ops: Plan infra." in note and "- orchard-ledger:" in hint
+    assert _by_this_thread(folder_reads) == []
+
+
+def test_a_skill_added_and_edited_elsewhere_is_seen_without_a_turn_asking(skills, monkeypatch):
+    """The file changes alone reach the next turn; nothing in this process announces them. The live
+    interval leaves room for a slow pass inside a minute."""
+    assert skills_refresh.REFRESH_SECONDS <= 30
+    monkeypatch.setattr(skills_refresh, "REFRESH_SECONDS", 0.05)
+    skills_refresh.expire()  # a thread already waiting out the long interval picks up the short one
+    agent = _agent()
+    prompt = _skills_prompt(agent)
+    wait_until(lambda: _turn(_agent(), prompt)[1], timeout=20)
+
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    wait_until(lambda: "- terraform-ops: Plan infra." in _turn(_agent(), prompt)[0], timeout=20)
+    _write_skill(skills, "devops", "terraform-ops", "Plan and apply infra.")
+    wait_until(lambda: "- terraform-ops: Plan and apply infra." in _turn(_agent(), prompt)[0], timeout=20)
+    wait_until(lambda: ss.build_skill_hints("plan and apply terraform infra")[1] == ["terraform-ops"], timeout=20)
+
+
+def test_a_pass_walks_a_folder_once_for_both_answers(skills, monkeypatch):
+    prompt = _skills_prompt(_agent())
+    _turn(_agent(), prompt)
+    ss.wait_for_background_builds()
+    walks, real = [], os.walk
+    monkeypatch.setattr(os, "walk", lambda top, **kw: walks.append(top) or real(top, **kw))
+    skills_refresh.refresh()
+    assert walks == [str(skills)]
+
+
+def test_a_pass_that_began_before_a_prompt_was_built_does_not_undo_it(skills, monkeypatch):
+    """Otherwise the turn would tell the model that a skill its own prompt lists is gone."""
+    agent = _agent()
+    _skills_prompt(agent)
+    real, built = pb.build_skills_system_prompt, []
+
+    def slow(**kwargs):
+        old = real(**kwargs)
+        if not built:  # the pass has its answer; a skill lands and a new prompt is built before it is published
+            built.append("")
+            _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+            skills_refresh.WALKED.set(None)
+            built[0] = _skills_prompt(agent)
+        return old
+    monkeypatch.setattr(pb, "build_skills_system_prompt", slow)
+    skills_refresh.clear()
+    _skills_prompt(agent, kept=True)
+    skills_refresh.refresh()
+    assert "terraform-ops" in built[0] and _turn(agent, built[0])[0] == ""
+
+
+def _broken():
+    raise RuntimeError("this caller's context is gone")
+
+
+def test_a_later_caller_repairs_an_entry_whose_first_caller_stopped_working():
+    skills_refresh.clear()
+    first_works = [True]
+    key = ("search", ("a profile", "a cwd"))
+    skills_refresh.fresh(key, lambda: "old" if first_works[0] else _broken())
+    first_works[0] = False
+    skills_refresh.refresh()
+    assert skills_refresh.read(key, lambda: "new") == "old"  # the turn does not wait
+    skills_refresh.refresh()
+    assert skills_refresh.read(key, lambda: "new") == "new"
+
+
+def test_an_answer_that_stops_refreshing_is_logged(caplog):
+    skills_refresh.clear()
+    key = ("search", ("a profile", "a cwd"))
+
+    def warnings():
+        return [r.getMessage() for r in caplog.records if r.name == skills_refresh.__name__ and r.levelname == "WARNING"]
+    skills_refresh.fresh(key, lambda: "old")
+    skills_refresh.read(key, _broken)
+    skills_refresh.refresh()
+    assert warnings() == []
+    skills_refresh.refresh()
+    assert len(warnings()) == 1 and "a profile" in warnings()[0]
+    skills_refresh.read(key, lambda: "new")
+    skills_refresh.refresh()  # works again: the count starts over
+    skills_refresh.read(key, _broken)
+    skills_refresh.refresh()
+    assert len(warnings()) == 1
+
+
+def test_nine_scopes_are_not_rebuilt_by_every_pass(tmp_path, skills):
+    """A gateway serving more profiles than the index cache held rebuilt every index in every pass."""
+    for n in range(9):
+        profile = tmp_path / f"profile{n}"
+        _write_skill(profile / "skills", "notes", f"note-{n}", "Write notes.")
+        _set_config(profile, suggestions=True)
+        token = set_hermes_home_override(profile)
+        try:
+            ss.build_skill_hints("write notes")
+        finally:
+            reset_hermes_home_override(token)
+    skills_refresh.refresh()
+    built = ss.search_stats()["index_builds"]
+    skills_refresh.refresh()
+    assert ss.search_stats()["index_builds"] == built >= 9
+
+
+def test_switched_off_a_turn_sees_a_new_skill_itself_and_a_pass_does_nothing(skills):
+    agent = _agent()
+    prompt = _skills_prompt(agent)
+    config = skills.parent / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8") + "  background_refresh: false\n", encoding="utf-8")
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    note, hint = _turn(_agent(), prompt)
+    assert "- terraform-ops: Plan infra." in note and "- orchard-ledger:" in hint
+
+    ran = []
+    skills_refresh.fresh(("search", "probe"), lambda: ran.append(1))
+    skills_refresh.refresh()
+    assert ran == [1]

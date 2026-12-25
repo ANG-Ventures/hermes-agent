@@ -5,7 +5,8 @@ for its whole life so the provider prefix cache stays warm (#104414). A skill in
 removed after the prompt was built (hub install, ``skill_manage``, the curator, a plugin going
 live, a change made by another process) therefore never reached the index the model routes on
 until compaction rebuilt the prompt. Every turn compares the index the prompt carries with the
-index the session would build now and delivers the difference on the per-turn user-message note
+index the session would build now (as of the last background refresh, ``agent.skills_refresh``:
+a turn never walks the skill folders) and delivers the difference on the per-turn user-message note
 channel, behind the cached prefix (ported from cloudflare/cloudflare-os#267).
 
 Each note states the FULL difference against the prompt, so the prompt plus the newest note is the
@@ -110,6 +111,8 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
     the index on either side (the trim was switched since the prompt was built). MoA and
     codex_app_server turns never stamp the ``api_content`` sidecar, so the note could not be read
     back from the transcript; those modes skip it, like the surface-switch note."""
+    if not getattr(agent, "_skills_prompt_text", "") and isinstance(prompt, str) and (block := _BLOCK_RE.search(prompt)):
+        agent._skills_prompt_text = block.group(0)  # restored prompt: the request telemetry reads it here, no rebuild
     if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
         return False
     from agent.prompt_builder import HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS  # health: allow PLC0415 -- gateway.session imports this module, and prompt_builder at module top pulls the approval package into that import
@@ -118,7 +121,9 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
         return False
     try:
         from agent.system_prompt import _skills_prompt
-        built = _skills_prompt(agent)
+        built = _skills_prompt(agent, kept=True)
+        if built is None:  # nothing kept yet: the next turn compares
+            return False
         if built == SKILLS_POINTER or (not stored and SKILLS_POINTER in prompt):
             return False
         current = index_entries(built)

@@ -1758,18 +1758,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "write_approval": False,
         # Audit ledger: every skill mutation appends to ~/.hermes/skills/.curator_ledger.jsonl with
         # before/after hashes (blobs under ~/.hermes/.curator_backups/blobs/); powers `hermes
-        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block.
-        # See #79686.
+        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block (#79686).
         "ledger": True,
-        # Size cap for that ledger: once the file grows past this, the next append rewrites it
-        # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
-        # the ledger append-only forever, the previous behaviour).
+        # Size cap for that ledger: past it, the next append rewrites the file through the
+        # unchanged-file dedup and, if still over, drops the oldest entries (0 = append-only forever).
         "ledger_max_bytes": 5 * 1024 * 1024,
-        # Local BM25 skill discovery (tools/skill_search.py), two independent switches; only a
-        # literal true in config.yaml turns either on. search: the skill_search tool.
-        # suggestions: up to 3 optional skill hints on each incoming user message (never loads).
+        # Local BM25 skill discovery (tools/skill_search.py), on only with a literal true. search: the
+        # skill_search tool. suggestions: up to 3 optional hints on each user message (never loads).
         "search": {"enabled": False},
         "suggestions": {"enabled": False},
+        # One thread keeps the skill index and hint index current for every turn (agent/skills_refresh.py).
+        # false = each turn walks the skill folders itself, slower. Applies without a restart.
+        "background_refresh": True,
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks

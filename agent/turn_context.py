@@ -1361,11 +1361,7 @@ def _merge_skill_hints(
         offered |= previously_hinted(
             m.get("api_content") for m in messages[:current_turn_user_idx]
             if isinstance(m, dict) and m.get("role") == "user")
-        # api_server (hermes.ace): never hold the first token on a cold index; use a ready
-        # one or skip the optional hint this turn while the background build continues.
-        api = str(getattr(agent, "platform", "") or "").lower() == "api_server"
-        hint_text, names = build_skill_hints(original_user_message, exclude=offered,
-                                             max_wait=0.0 if api else None)
+        hint_text, names = build_skill_hints(original_user_message, exclude=offered)
         offered.update(names)
     except Exception:
         logger.debug("skill hints skipped", exc_info=True)
