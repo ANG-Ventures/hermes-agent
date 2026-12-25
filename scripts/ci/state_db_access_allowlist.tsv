@@ -33,3 +33,4 @@ scripts/lcm_live_recovery.py	operator script over lcm.db, not state.db
 scripts/lcm_scrub_stored_keys.py	operator script over lcm.db, not state.db
 scripts/route_notes_e2e_probe.py	operator probe: read-only check of a scratch gateway store
 tui_gateway/hosted_room_driver.py	read-only lookup by file in the hosted room process
+fabric/search/index.py	the central store, the receiver's own database, whose full-text tables share names with state.db
