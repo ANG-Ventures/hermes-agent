@@ -174,7 +174,8 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     committed = committed_venv(repo)
     # Not on the bare store Python (prefix == base_prefix): it owns no packages to run on (#123044).
     if committed is not None and _foreign_python(committed) and sys.prefix != sys.base_prefix:
-        return [sys.executable, str(script)], {}
+        # Lazy installs stay off, as on the path below: the script must not finish a dependency change.
+        return [sys.executable, str(script)], {"HERMES_DISABLE_LAZY_INSTALLS": "1"}
     # project_python, not committed_venv as on Windows: a pre-PM venv selected before the first
     # commit runs on its OWN interpreter here, so there is no ABI mix (#122183).
     python = project_python(repo)
