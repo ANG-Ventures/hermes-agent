@@ -61,8 +61,8 @@ def _bootstrapped(python: Path, repo: Path, script: Path) -> tuple[list[str], di
 def test_environment_recorded_for_another_python_runs_on_the_gateway_interpreter(repo, tmp_path):
     _record(repo, OTHER)
     script = tmp_path / "job.py"
-    assert scheduler_script._posix_cron_script_argv(script) == (
-        [sys.executable, str(script)], {"HERMES_DISABLE_LAZY_INSTALLS": "1"})
+    assert scheduler_script._posix_cron_script_argv(script) == _bootstrapped(
+        Path(sys.executable), repo, script)
 
 
 def test_environment_recorded_for_the_same_python_is_used(repo, tmp_path):
