@@ -44,6 +44,16 @@ _REFRESH_RETRY_BACKOFF_SECONDS = (5.0, 10.0, 20.0, 30.0)
 _RELEASE_RETRY_S = 1.0
 
 
+# t_71436b28: session id -> the agent of this process whose turn holds that session's lease.
+_TURN_OWNERS: Dict[str, Any] = {}
+
+
+def turn_owner(session_id: str) -> Any:
+    """The agent of this process running *session_id*'s turn, or None (no turn, or another process's). An
+    adapter restart can detach that turn from the gateway's running slot, whose next agent then only waits here."""
+    return _TURN_OWNERS.get(session_id)
+
+
 def _now() -> float:
     return time.monotonic()
 
@@ -115,6 +125,7 @@ class DurableTurnLease:
     def start(self) -> None:
         with self._lock:
             self.turn_active = True
+        _TURN_OWNERS[self.session_id] = self.agent
         # Stamp the activity clock at turn entry: `_last_activity_ts` persists across turns, so
         # without this the watchdog would measure idle from the PREVIOUS turn and abort a fresh one.
         self.agent._touch_activity("starting new turn")
@@ -154,6 +165,8 @@ class DurableTurnLease:
         """Release the row and drop the agent's holder attrs (only if they still name this lease).
         A refused release retries on the shared scheduler (``_retry_release``)."""
         agent = self.agent
+        if _TURN_OWNERS.get(self.session_id) is agent:
+            del _TURN_OWNERS[self.session_id]
         try:
             self._release_row()
         except Exception:

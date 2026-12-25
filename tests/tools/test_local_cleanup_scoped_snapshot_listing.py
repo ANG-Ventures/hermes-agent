@@ -10,10 +10,11 @@ and 28 s beside four CPU-bound threads (macOS, Python 3.11.15).
 from __future__ import annotations
 
 import os
+import subprocess
 
 import pytest
 
-from terminal_backends.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment, _names_starting_with
 
 
 def _bare_env(tmp_path, n_children: int) -> tuple[LocalEnvironment, set[str]]:
@@ -54,3 +55,23 @@ def test_cleanup_removes_its_leftovers_without_walking_the_temp_dir_in_process(t
 def test_cleanup_survives_a_missing_temp_dir(tmp_path):
     env, _ = _bare_env(tmp_path / "gone", 3)
     env.cleanup()  # no raise
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("failure, reason", [
+    (OSError("no shell"), "no shell"),
+    (subprocess.TimeoutExpired("sh", 2), "timed out after 2 seconds"),
+    (subprocess.CompletedProcess("sh", 3, stdout=b"", stderr=b"glob failed"), "exited 3: glob failed"),
+])
+def test_a_failed_listing_is_logged_once_with_folder_and_reason(tmp_path, monkeypatch, caplog, failure, reason):
+    """t_b3762cd4: it returned no names and no log line, so leftovers piled up unseen."""
+    def run(*_args, **_kwargs):
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    monkeypatch.setattr("terminal_backends.local.subprocess.run", run)
+    assert _names_starting_with(str(tmp_path), "hermes-snap-abc") == []
+    [record] = caplog.records
+    assert record.levelname == "WARNING"
+    assert str(tmp_path) in record.getMessage() and reason in record.getMessage()
