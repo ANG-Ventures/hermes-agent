@@ -352,13 +352,42 @@ def test_hard_exit_kill_never_blocks_on_a_slow_remote_cancel(monkeypatch):
         _kill_process = base.BaseEnvironment._kill_process
         _force_kill_process = base.BaseEnvironment._force_kill_process
 
-    cancelled = threading.Event()
-    handle = _ThreadedProcessHandle(lambda: ("", 0), cancel_fn=lambda: (cancelled.set(), time.sleep(8)))
-    monkeypatch.setitem(fg._live_foreground, id(handle), (_SdkEnv(), handle))
-    t0 = time.monotonic()
-    fg.kill_live_foreground_processes(now=True)
-    elapsed = time.monotonic() - t0
-    assert cancelled.is_set() and elapsed < 1.0, f"blocked {elapsed:.2f}s"
+    release = threading.Event()
+    cancelling = [threading.Event(), threading.Event()]
+    finished: list[int] = []
+
+    def slow_cancel(i):
+        cancelling[i].set()
+        release.wait(20)
+        finished.append(i)
+
+    for i in range(2):
+        handle = _ThreadedProcessHandle(lambda: ("", 0), cancel_fn=lambda i=i: slow_cancel(i))
+        monkeypatch.setitem(fg._live_foreground, id(handle), (_SdkEnv(), handle))
+
+    # Not a stopwatch: the caller's clock moves only by the waits the kill asks for, and a bounded join
+    # returns as one that ran out, so a busy host cannot stretch it.
+    caller = threading.get_ident()
+    asked: list[float | None] = []
+    real_join = threading.Thread.join
+
+    def _recording_join(self, timeout=None):
+        if threading.get_ident() != caller:
+            return real_join(self, timeout)
+        asked.append(timeout)
+        return real_join(self) if timeout is None else None
+
+    monkeypatch.setattr(fg, "time", SimpleNamespace(monotonic=lambda: sum(t or 0.0 for t in asked)))
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "join", _recording_join)
+            fg.kill_live_foreground_processes(now=True)
+        assert finished == [], f"the hard-exit kill waited out a remote cancel; joins asked: {asked}"
+        # One 0.5 s deadline for all of them, not 0.5 s each.
+        assert asked == [0.5, 0.0], f"the remote cancels did not share one short deadline: {asked}"
+        assert all(c.wait(20) for c in cancelling), "a remote cancel was never started"
+    finally:
+        release.set()
 
 
 def test_graceful_cleanup_signals_known_handles_before_waiting_on_stalled_spawn(monkeypatch):
