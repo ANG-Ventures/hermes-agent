@@ -34,10 +34,12 @@ binding free fraction after this job.
 from __future__ import annotations
 
 import dataclasses
+import heapq
 import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -79,6 +81,7 @@ class Lease:
     # claim, long past settle_s), and replaces need.ram_gb so the row is never charged twice.
     commit_gb: Optional[float] = None
     resident: tuple = ()       # ((at, resident_gb), ...) the producer's readings of the guests' resident RAM
+    cpu_seen: tuple = ()       # ((at, cpus), ...) the CPU a commitment's owner already uses (cpu_balance, t_e8cdb5f4)
     # t_ffdc1bd8: a CI allocator's published growth obligations (placement GROWTH_CLASS row). () = not a growth row.
     # GrowthReport tuples, oldest first; charged by growth_balance() INSTEAD of need.ram_gb, at any age.
     growth: tuple = ()
@@ -200,6 +203,13 @@ def commit_balance(le: "Lease", sample_at: Optional[float], fresh_s: float = SAM
         if seen:
             resident = max(seen)[1]
     return max(0.0, float(le.commit_gb) - max(0.0, resident))
+
+
+def cpu_balance(le: "Lease", sample_at: Optional[float]) -> float:
+    """commit_balance's rule on the CPU axis (t_e8cdb5f4): need.cpus minus the LOWEST cpu_seen reading taken in
+    [sample_at - SAMPLE_STALE_AFTER_S, sample_at]. A reading newer than the sample is use the sample does not show."""
+    seen = [] if sample_at is None else [c for at, c in le.cpu_seen if 0 <= sample_at - at <= SAMPLE_STALE_AFTER_S]
+    return max(0.0, le.need.cpus - min(seen, default=0.0))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -431,7 +441,7 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
             continue
         if le.commit_gb is not None:
             # t_1e926b86: RAM = the unresident balance at this sample, at any age; cpu/gpu keep the age rule
-            tot = tot.plus(Estimate(cpus=le.need.cpus if in_cpu else 0.0, ram_gb=commit_balance(le, sample_at),
+            tot = tot.plus(Estimate(cpus=cpu_balance(le, sample_at) if in_cpu else 0.0, ram_gb=commit_balance(le, sample_at),
                                     gpu_mib=le.need.gpu_mib if in_rest else 0.0))
             continue
         if in_rest or in_cpu:
@@ -1058,186 +1068,192 @@ def _history_row(ln) -> Optional[dict]:
     return r if isinstance(r, dict) and r.get("schema") == SCHEMA else None
 
 
-# path -> [open binary file, bytes consumed, rows parsed so far, consumed bytes, head checkpoint, (mtime_ns, size)]
-# (read_history_cached; t_c9fd9c5e). Checkpoints = every consumed byte, kept and compared exactly (t_48cb7ec2,
-# t_990ca939) and the first CHECKPOINT_BYTES of them: re-read before reusing the rows, so a truncate + refill to the old size or past it, or an
-# in-place rewrite of ANY consumed row (same inode), resets the cache instead of replaying the old generation. An append always grows the file, so the same size with a moved mtime
-# is an in-place rewrite and resets too, whatever the checkpoints say (Prism e63812f5e349).
-# The file stays OPEN while its rows are cached, so its inode cannot be recycled by an unlink + recreate (Prism e2ace455c12a).
-_HISTORY_CACHE: dict = {}
+# t_30e2bf1f: the long-lived reader of the class-usage ledger keeps only the rows an estimate can read. work_estimate
+# prices a (class, host) from its newest WINDOW rows and falls back to the class's newest WINDOW rows on any host, and
+# both are subsets of "the newest ``keep`` rows of every (class, host)". The reader before it kept every row of 15 days
+# (379k of 977k on the Studio, 2026-12-23), compared all 290 MB consumed bytes again on every call and handed out a new
+# 379k-row tuple per appended row (43 a minute), which every memo downstream then rebuilt from nothing: allocd spent
+# most of a core on it and a kanban admit waited past its 2 s budget.
+HISTORY_KEEP_S = 15 * 86400.0        # a cold read stops at rows this much older than the newest (readers window at 14 d)
+HISTORY_BLOCK = 1 << 22              # a cold read goes backwards from the end of the file in blocks of this size
+HISTORY_HEAD = 256
+HISTORY_CHECK_S = 60.0               # how often the kept lines are compared with the file again
+HISTORY_CHECK_GAP = 1 << 18          # kept lines closer than this are compared in one read
+HISTORY_RACY_NS = 100_000_000        # a stat this close to the last write proves nothing (coarse mtimes): compare bytes
+_HISTORY_CACHE: dict = {}            # (path, keep) -> _Tail
 _HISTORY_LOCK = threading.Lock()
-CHECKPOINT_BYTES = 256
-# t_f5b780bb: the cached ROWS (and read_history_frozen's copies of them) keep only what a reader can still ask for.
-# Every reader of this cache windows the class-usage ledger at work_estimate.CLASS_USAGE_WINDOW_S (14 d:
-# placement.history_window, allocd's read_history_cached(since=)), and the ledger is never rotated: on the Studio
-# 12-21 it held 891k rows over 58 days, and host-pressure-loop kept all of them twice (rows + frozen copies), 2.7-3.3 GB
-# resident. A row whose `at` is more than HISTORY_CACHE_KEEP_S (14 d + 1 d margin) before the newest row's `at`
-# (capped at the wall clock, so one bogus future row cannot empty the cache) is dropped; the trim runs once the oldest
-# kept row is HISTORY_CACHE_TRIM_SLACK_S past that line, so the frozen tuple stays the same object between trims. A
-# row with no float `at` is kept (every reader drops it itself). The consumed-byte checkpoints are untouched.
-HISTORY_CACHE_KEEP_S = 15 * 86400.0
-HISTORY_CACHE_TRIM_SLACK_S = 6 * 3600.0
+# record_actual writes sorted keys, so a row's key is readable without parsing it; only used to skip a row that is
+# older than the ``keep`` kept ones of its key, and a line of any other shape is parsed.
+_ROW_HEAD = re.compile(rb'\{"at": ([0-9]+(?:\.[0-9]+)?), "class": "([^"\\]*)", ')
+_ROW_HOST = re.compile(rb', "host": "([^"\\]*)", ')
+
+
+def _lines(buf: bytes) -> List[bytes]:
+    """The whole lines of ``buf``, newline kept; a torn tail is left out."""
+    return [ln + b"\n" for ln in buf.split(b"\n")[:-1]]
+
+
+class _Tail:
+    """One ledger file's kept rows. The file stays OPEN while cached, so its inode cannot be recycled by an unlink +
+    recreate (Prism e2ace455c12a)."""
+
+    def __init__(self, fh, keep: int):
+        self.fh, self.keep = fh, keep
+        self.reset()
+
+    def reset(self) -> None:
+        self.end = 0                 # bytes consumed: whole lines only
+        self.head = b""
+        self.sig = None              # (mtime_ns, ctime_ns, size) the rows were read at
+        self.checked = time.monotonic()   # of the last comparison of the kept lines; the cold read that follows is one
+        self.kept: dict = {}         # (class, host) -> min-heap of (at, offset, raw line, read-only row)
+        self.rows: tuple = ()
+        self.moved = False           # an evicted line was not in the file any more
+
+    def take(self, ln: bytes, off: int) -> Optional[float]:
+        """Keep the line at ``off`` if it is among the newest of its key; -> its ``at`` (None: not a usable row)."""
+        m = _ROW_HEAD.match(ln)
+        host = m and _ROW_HOST.search(ln, m.end())
+        if host:
+            heap = self.kept.get((m[2].decode("utf-8", "replace"), host[1].decode("utf-8", "replace")))
+            if heap is not None and len(heap) >= self.keep and (float(m[1]), off) <= heap[0][:2]:
+                return float(m[1])
+        r = _history_row(ln.decode("utf-8-sig" if off == 0 else "utf-8", "replace"))   # Prism 5799d4eb7009: a BOM
+        at = _row_at(r) if r is not None else None
+        if at is None:
+            return None
+        key = (r.get("class"), r.get("host"))
+        heap = self.kept.setdefault(key if all(isinstance(k, str) for k in key) else repr(key), [])
+        item = (at, off, ln, MappingProxyType(r))
+        if len(heap) < self.keep:
+            heapq.heappush(heap, item)
+        elif item[:2] > heap[0][:2]:
+            _, was, old, _ = heapq.heapreplace(heap, item)
+            # no later comparison reads an evicted line, so an append compares it here (3ca362bb4255)
+            if self.sig is not None and self.read(was, len(old)) != old:
+                self.moved = True
+        return at
+
+    def unchanged(self, st) -> bool:
+        """The consumed bytes that matter are still there: the head, and once per HISTORY_CHECK_S every kept line (Prism
+        001b1324e2a1: a middle row rewritten in place at its old length, then followed by an append, which no stat
+        shows). Few large reads: each one gives up the GIL, and one read per kept line (4,166 on the Studio's ledger)
+        waited its turn behind every busy thread 4,166 times."""
+        if st.st_size < self.end or self.read(0, len(self.head)) != self.head:
+            return False
+        if time.monotonic() - self.checked < HISTORY_CHECK_S:
+            return True
+        self.checked = time.monotonic()
+        group: list = []
+        for off, ln in [*sorted((off, ln) for h in self.kept.values() for _, off, ln, _ in h), (math.inf, b"")]:
+            if group and off - group[-1][0] - len(group[-1][1]) > HISTORY_CHECK_GAP:
+                base = group[0][0]
+                buf = self.read(base, group[-1][0] + len(group[-1][1]) - base)
+                if any(buf[o - base:o - base + len(k)] != k for o, k in group):
+                    return False
+                group = []
+            group.append((off, ln))
+        return True
+
+    def refresh(self) -> tuple:
+        st = os.fstat(self.fh.fileno())
+        sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        # a comparison that is due runs on an idle file too: the append after a rewrite may have skipped it (67d87e3bd648)
+        if (sig == self.sig and time.time_ns() - st.st_mtime_ns > HISTORY_RACY_NS
+                and time.monotonic() - self.checked < HISTORY_CHECK_S):
+            return self.rows
+        # the same size with a moved mtime is a rewrite in place: an append always grows the file (Prism e63812f5e349)
+        if self.sig is not None and st.st_size == self.sig[2]:
+            self.checked = -math.inf          # nothing was appended: whatever moved the stat, compare now
+        if self.sig is not None and ((st.st_size == self.sig[2] and st.st_mtime_ns != self.sig[0])
+                                     or not self.unchanged(st)):
+            self.reset()
+        was = self.end
+        self.cold(st.st_size) if was == 0 else self.append(st.st_size)
+        if self.moved:
+            self.reset()
+            was = 0
+            self.cold(st.st_size)
+        if self.end != was:
+            items = sorted((it for h in self.kept.values() for it in h), key=lambda it: it[:2])
+            self.rows = tuple(it[3] for it in items)
+            if len(self.head) < HISTORY_HEAD:
+                self.head = self.read(0, min(HISTORY_HEAD, self.end))
+        self.sig = sig
+        return self.rows
+
+    def read(self, off: int, size: int) -> bytes:
+        """``size`` bytes at ``off``, fewer only at the end of the file: one unbuffered read may stop short of that."""
+        self.fh.seek(off)
+        buf = got = self.fh.read(size)
+        while got and len(buf) < size:
+            got = self.fh.read(size - len(buf))
+            buf += got
+        return buf
+
+    def append(self, size: int) -> None:
+        for ln in _lines(self.read(self.end, size - self.end)):   # a torn tail is read again next call
+            self.take(ln, self.end)
+            self.end += len(ln)
+
+    def cold(self, size: int) -> None:
+        """Backwards from the end: the kept rows are the newest, so almost every older line is skipped unparsed, and
+        the read stops at the first block that holds nothing inside HISTORY_KEEP_S."""
+        pos, rest, newest = size, b"", None
+        while pos > 0:
+            pos, stop = max(0, pos - HISTORY_BLOCK), pos
+            buf = self.read(pos, stop - pos) + rest
+            cut = 0 if pos == 0 else buf.find(b"\n") + 1   # the line the block starts inside belongs to the next one
+            if self.end == 0:
+                last = buf.rfind(b"\n") + 1
+                if last == 0:
+                    rest = buf
+                    continue
+                self.end, buf = pos + last, buf[:last]
+            if pos > 0 and cut == 0:
+                rest = buf
+                continue
+            rest, off, ats = buf[:cut], pos + len(buf), []
+            for ln in reversed(_lines(buf[cut:])):
+                off -= len(ln)
+                at = self.take(ln, off)
+                if at is not None:
+                    ats.append(at)
+            if ats:
+                newest = max(ats) if newest is None else newest
+                if max(ats) < min(newest, time.time()) - HISTORY_KEEP_S:
+                    break
 
 
 def _row_at(r) -> Optional[float]:
     try:
-        a = float(r.get("at") or 0)   # the readers' own read of `at` (history_window, read_history since=)
+        a = float(r.get("at") or 0)
     except (TypeError, ValueError, OverflowError):   # OverflowError: a huge JSON int (Prism 1020d7737d3e)
         return None
-    return a if math.isfinite(a) else None   # NaN/inf never set the trim line; the row is kept for the readers
+    return a if math.isfinite(a) else None
 
 
-def _note_ats(hit, rows) -> None:
-    """hit[7] = [newest `at`, oldest `at`] over the cached rows, folded with ``rows`` (the ones just parsed)."""
-    st = hit[7] if hit[7] is not None else [None, None]
-    for r in rows:
-        a = _row_at(r)
-        if a is None:
-            continue
-        if st[0] is None or a > st[0]:
-            st[0] = a
-        if st[1] is None or a < st[1]:
-            st[1] = a
-    hit[7] = st
-
-
-def _trim_rows(hit) -> None:
-    """Drop cached rows older than the newest row (capped at the wall clock) minus HISTORY_CACHE_KEEP_S; keeps the frozen
-    copies aligned with the rows they copy (copies[i] is rows[i] for every i < len(copies))."""
-    st = hit[7]
-    if st is None or st[0] is None or st[1] is None:
-        return
-    floor = min(st[0], time.time()) - HISTORY_CACHE_KEEP_S
-    if st[1] >= floor - HISTORY_CACHE_TRIM_SLACK_S:
-        return
-    rows = hit[2]
-    keep = [a is None or a >= floor for a in map(_row_at, rows)]
-    kept = [r for r, k in zip(rows, keep) if k]
-    fz = hit[6]
-    if fz is not None and fz[0] is rows:
-        copies = [c for c, k in zip(fz[1], keep) if k]
-        hit[6] = (kept, copies, tuple(copies))
-    else:
-        hit[6] = None
-    hit[2] = kept
-    hit[7] = None
-    _note_ats(hit, kept)
-
-
-def _checkpoint_ok(fh, consumed: int, want) -> bool:
-    """``want`` = EVERY consumed byte, kept (Prism 001b1324e2a1, t_48cb7ec2): a same-size in-place rewrite of a MIDDLE
-    row that keeps the head + tail bytes, followed by an append (size moved, so the mtime arm is blind), still resets.
-    t_990ca939: the re-read prefix is compared byte for byte with the kept bytes instead of re-hashed (21 MB: sha256
-    ~12 ms, compare ~3 ms; 75 MB: 44 vs ~22 ms). Exact equality is at least the guarantee the digest gave; the cost is
-    one copy of the consumed bytes in memory, beside the rows parsed from them. Parsing is ~11 ms/MiB, so the
-    incremental read keeps its point."""
-    if consumed <= 0:
-        return True
-    fh.seek(0)
-    off = 0
-    while off < consumed:
-        b = fh.read(min(consumed - off, 1 << 20))
-        if not b or b != want[off:off + len(b)]:
-            return False
-        off += len(b)
-    return True
-
-
-def _head_ok(fh, want: bytes) -> bool:
-    if not want:
-        return True
-    fh.seek(0)
-    return fh.read(len(want)) == want
-
-
-def read_history_cached(path, *, since: Optional[float] = None) -> List[dict]:
-    """read_history() for a long-lived reader of an APPEND-ONLY ledger: each call parses only the bytes appended since
-    the previous call (t_c9fd9c5e). allocd ran read_history() on the whole 14-day class-usage.jsonl inside every
-    utilization admit, i.e. under the reservation-ledger flock; at 100k rows that is ~0.7 s of flock per admit, so
-    renews queued behind admits past alloc_client's 2 s timeout (allocd_unreachable) and the fallback then lost the
-    flock race (allocd_wedged_lock). Same rows and filters as read_history(); an incomplete last line waits for its
-    newline. A replaced (new inode) or shrunk file is re-read from byte 0. The cached descriptor is held open, so the
-    inode it names cannot be reused while cached; each call compares stat(path) with fstat() of that descriptor, and
-    a mismatch closes it and reads the path afresh from byte 0 (Prism e2ace455c12a). Reads always come from the held
-    descriptor, so a rotation after the stat() returns the old file's rows once, never the old offset in a new file."""
-    rows = _read_cached(path, frozen=False)
-    if since is None:
-        return rows
-    out: List[dict] = []
-    for r in rows:
-        try:
-            if float(r.get("at") or 0) < since:
-                continue
-        except (ValueError, TypeError):
-            continue
-        out.append(r)
-    return out
-
-
-def read_history_frozen(path) -> tuple:
-    """Every row read_history_cached(path) returns, as a TUPLE of read-only copies (MappingProxyType over a private
-    dict), validated exactly as read_history_cached validates. t_71ff933a: placement.history_snapshot() copied every
-    row of the ledger on each call (77k rows: ~170 ms on the Studio's py3.9, twice per unified /admit, under
-    STATE.lock). Each row is now copied once, beside the cached rows; while the ledger has not grown every call
-    returns the SAME tuple object, so the identity memos downstream (placement.history_window, admit_context's class
-    filter, work_estimate._class_rows) hit across requests. A cache reset (rewrite, shrink, new inode) re-copies."""
-    return _read_cached(path, frozen=True)
-
-
-def _read_cached(path, *, frozen: bool):
+def read_history_tail(path, keep: int) -> tuple:
+    """The newest ``keep`` rows of every (class, host) of an APPEND-ONLY history ledger, in ``at`` order, as read-only
+    mappings. While the file does not change every call returns the SAME tuple object, so the identity memos downstream
+    (work_estimate.snap_memo) hit across requests. A replaced (new inode), shrunk or rewritten file is read afresh."""
     p = Path(path)
-    key = str(p)
+    key = (str(p), keep)
     with _HISTORY_LOCK:
-        hit = _HISTORY_CACHE.get(key)
+        tail = _HISTORY_CACHE.get(key)
         try:
             st = os.stat(p)
         except FileNotFoundError:
             st = None
-        if hit is not None:
-            held = os.fstat(hit[0].fileno())
+        if tail is not None:
+            held = os.fstat(tail.fh.fileno())
             if st is None or (st.st_dev, st.st_ino) != (held.st_dev, held.st_ino):
-                hit[0].close()
-                _HISTORY_CACHE.pop(key, None)
-                hit = None
-            elif (held.st_size < hit[1] or (held.st_size == hit[5][1] and held.st_mtime_ns != hit[5][0])
-                  or not _checkpoint_ok(hit[0], hit[1], hit[3]) or not _head_ok(hit[0], hit[4])):
-                hit[1:5] = [0, [], bytearray(), b""]   # shrunk or rewritten in place: start over
-                hit[7] = None
-        if hit is None:
+                _HISTORY_CACHE.pop(key).fh.close()
+                tail = None
+        if tail is None:
             try:
-                hit = [p.open("rb"), 0, [], bytearray(), b"", (None, None), None, None]
+                # unbuffered: a read buffer outlives reset() and hands back bytes rewritten since (Prism 14cd243b036d)
+                tail = _HISTORY_CACHE[key] = _Tail(p.open("rb", buffering=0), keep)
             except FileNotFoundError:
-                return () if frozen else []
-        fh = hit[0]
-        fh.seek(hit[1])
-        chunk = fh.read()
-        end = chunk.rfind(b"\n") + 1               # only whole lines; a torn tail is read again next call
-        # utf-8-sig strips a BOM at byte 0 only: a BOM-prefixed ledger keeps its first row (Prism 5799d4eb7009)
-        text = chunk[:end].decode("utf-8-sig" if hit[1] == 0 else "utf-8", errors="replace")
-        new = []
-        for ln in text.splitlines():
-            r = _history_row(ln)
-            if r is not None:
-                new.append(r)
-        hit[2].extend(new)
-        _note_ats(hit, new)
-        _trim_rows(hit)   # before the frozen copies below: a row past the window is never copied
-        if end:
-            hit[3] += chunk[:end]
-            if len(hit[4]) < CHECKPOINT_BYTES:
-                hit[4] = (hit[4] + chunk[:end])[:CHECKPOINT_BYTES]
-        hit[1] += end
-        after = os.fstat(fh.fileno())
-        hit[5] = (after.st_mtime_ns, after.st_size)
-        _HISTORY_CACHE[str(p)] = hit
-        if not frozen:
-            return list(hit[2])
-        # hit[6] = (the rows list it copies, [copies], tuple of them): a reset replaces hit[2] with a new list
-        fz = hit[6]
-        if fz is None or fz[0] is not hit[2]:
-            fz = hit[6] = (hit[2], [], ())
-        copies = fz[1]
-        if len(copies) < len(hit[2]):
-            copies.extend(MappingProxyType(dict(r)) for r in hit[2][len(copies):])
-            fz = hit[6] = (hit[2], copies, tuple(copies))
-        return fz[2]
+                return ()
+        return tail.refresh()

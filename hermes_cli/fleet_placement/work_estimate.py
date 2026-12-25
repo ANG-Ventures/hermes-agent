@@ -68,6 +68,10 @@ CLASS_USAGE_WINDOW_S = 14 * 86400.0
 # prism-seat history is orphaned).
 CONSUMER_CLASS = {"kanban": "kanban-worker-llm-wait", "athena": "kanban-worker-llm-wait", "test-gate": "test-gate-run",
                   "prism": "prism-review", "ci": "ci-suite-shard"}
+# consumer -> the work kind it IS (t_c820c975: the ONE map; placement.CONSUMER_KIND / REACH_CONSUMERS and
+# admission_demand.workload_of read it). A pause of the kind covers every consumer listed under it; a consumer with no
+# row is its own kind.
+CONSUMER_KIND = {"kanban": "kanban", "athena": "kanban", "factory": "kanban", "prism": "prism", "ci": "ci"}
 PROFILE_CONSUMERS = ("kanban", "athena")   # a Job.profile names a sub-class here (footprints.kanban.profiles)
 # t_7e60c0e7: a family whose BASE estimate reads its sub-classes' rows too. test-gate books test_gate_class(<files>);
 # until a sub-class has MIN_ROWS of its own it falls back to the base, and the base must stay the shared p90 it was
