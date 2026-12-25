@@ -452,11 +452,12 @@ def saw_http(method: str, path: str) -> None:
 
 
 def reports_admitted(check: Callable) -> Callable:
-    """For an adapter method that returns None when it lets a request in: such a request is reported."""
+    """For an adapter method that returns None when it lets a request in: such a request is reported. An object
+    without a method and a path is no HTTP request: nothing is reported."""
     @functools.wraps(check)
     def checked(self: Any, request: Any) -> Any:
         refusal = check(self, request)
-        if refusal is None:
+        if refusal is None and hasattr(request, "method") and hasattr(request, "path"):
             saw_http(request.method, request.path)
         return refusal
     return checked

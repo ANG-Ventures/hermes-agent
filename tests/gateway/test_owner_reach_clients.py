@@ -139,6 +139,12 @@ async def test_the_api_server_reports_only_a_request_it_lets_in(seen, unused_tcp
         await adapter.disconnect()
 
 
+def test_an_object_without_a_method_is_let_in_and_not_reported(seen):
+    check = owner_reach.reports_admitted(lambda self, request: None)
+    assert check(None, types.SimpleNamespace(headers={}, remote="127.0.0.1")) is None
+    assert seen == []
+
+
 @pytest.mark.asyncio
 async def test_the_listener_reports_only_a_request_it_lets_in(seen, monkeypatch):
     from gateway.run_api import GatewayRuntimeAPI
