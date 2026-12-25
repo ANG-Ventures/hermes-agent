@@ -99,6 +99,14 @@ Two more `mem0.json` keys, read when a provider is built (a new session):
 `read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
 can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 
+**What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
+when absent, and neither touches a foreground save or a replayed fact.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dedup_cosine_threshold` | `0.95` | `mem0_remember` stores nothing when the closest stored fact scores this or more and the call names no `supersedes`. The reviewer gets the stored text back and can send only what is missing. Lower skips more repeats and more new facts: in a replay of one week (2026-12, 1,072 facts, two blind graders) the share of skipped facts whose main point the store did not hold was 3% at 0.92, 5-8% at 0.90, 17-22% at 0.85 and 38-44% at 0.80. Use 0.92; do not go below 0.90 |
+| `review_refuse_dated_status` | `false` | `true`: a fact that names itself a dated snapshot in its first 160 characters ("... state 2026-12-22 23:00 PT: ...", "... status as of Dec 22 ...") is refused, and the reviewer is asked for the part that lasts. "state since <date>" is stored |
+
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
 copies new, forgotten, deleted and superseded rows from mem0, on a short interval. Until its next run Hindsight does
 not have a new memory, and **still returns one that was just forgotten or deleted**. "Recall" is `mem0_search` and the
