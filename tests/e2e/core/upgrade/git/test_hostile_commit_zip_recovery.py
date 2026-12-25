@@ -7,6 +7,7 @@ from tests.e2e.core.upgrade.git._hostile_commit import (
     _artifacts,
     _head,
     _launch,
+    _stamp_commit,
     _tracked_dirty,
     _update,
     _zip_killed_at,
@@ -31,4 +32,8 @@ def test_kill_mid_zip_swap_with_hermes_cli_moved_aside_reaches_recovery(world):
         "the launch after a kill with hermes_cli/ moved aside could not reach recovery\n" + I.describe(launch))
     assert not _artifacts(sb) and _head(sb) == pre and not _tracked_dirty(sb), (
         f"left {_artifacts(sb)[:5]} / tracked changes {_tracked_dirty(sb)!r}\n" + I.describe(launch))
-    P.ok(_update(sb), "the update after the restored swap failed")
+    updated = P.ok(_update(sb), "the update after the restored swap failed")
+    # The one uninterrupted `hermes update` of the hostile-commit cells: nothing is owed, the stamp names the release.
+    assert _stamp_commit(sb) == _head(sb) != pre and not P.pending_marker(sb).exists(), (
+        f"an uninterrupted update left install-stamp.json at {_stamp_commit(sb)[:10]} (HEAD {_head(sb)[:10]}, "
+        f"before {pre[:10]})\n" + I.describe(updated))
