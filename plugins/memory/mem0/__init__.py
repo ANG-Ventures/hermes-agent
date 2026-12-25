@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from agent.memory_provider import MemoryProvider, is_trivial_prompt, spawn_context_thread
 from agent.secret_scope import UnscopedSecretError, get_secret
@@ -636,6 +636,10 @@ class _DirectRestMem0Client:
                 body[key] = kwargs[key]
         return self._request("POST", "/memories", body=body)
 
+    def _pages_credential(self) -> Tuple[str, Optional[Dict[str, str]]]:
+        """(the key ``GET /pages`` is asked with, headers beyond the X-API-Key every request has)."""
+        return self._admin_api_key, None
+
     def recall_log_suppressible(self) -> bool:
         """True when a ``/search`` sent with ``X-Mem0-No-Recall-Log: 1`` writes no recall_events row.
 
@@ -646,7 +650,7 @@ class _DirectRestMem0Client:
         so one GET tells. A definite answer is cached per key; a network error is not (False
         now, asked again next time). Never raises.
         """
-        key = self._admin_api_key
+        key, headers = self._pages_credential()
         cached = getattr(self, "_recall_log_probe", None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -654,7 +658,7 @@ class _DirectRestMem0Client:
             self._recall_log_probe = (key, False)
             return False
         try:
-            self._request_once("GET", "/pages", follow_redirects=False)
+            self._request_once("GET", "/pages", headers=headers, follow_redirects=False)
             verdict = True
         except urllib.error.HTTPError as e:
             if e.code == 401:  # rotated key: no verdict for the old one; ask again next time
