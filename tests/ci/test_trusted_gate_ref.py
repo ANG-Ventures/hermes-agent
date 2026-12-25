@@ -35,7 +35,9 @@ def _jobs(workflow: str) -> dict:
 
 
 def _checkout_ref(job: dict) -> str:
-    (step,) = [s for s in job["steps"] if str(s.get("uses", "")).startswith(CHECKOUT)]
+    """The ref the job's deciding steps run from: its first checkout. Only detect has a second
+    (test_the_slice_plan_runs_after_the_lanes_are_decided)."""
+    step = next(s for s in job["steps"] if str(s.get("uses", "")).startswith(CHECKOUT))
     return (step.get("with") or {}).get("ref", "")
 
 
@@ -108,14 +110,18 @@ FAILED_NEEDS = {
 }
 
 
-def _run_evaluate(work: Path, tmp: Path) -> subprocess.CompletedProcess:
-    (step,) = [s for s in _jobs("ci.yaml")["all-checks-pass"]["steps"]
+def _run_evaluate(work: Path, tmp: Path, workflow: str = "ci.yaml", needs: dict = FAILED_NEEDS) -> subprocess.CompletedProcess:
+    (step,) = [s for s in _jobs(workflow)["all-checks-pass"]["steps"]
                if s.get("id") == "evaluate"]
+    script = step["run"].replace("${{ toJSON(needs) }}", json.dumps(needs, indent=2))
+    assert "${{" not in script
+    script_file = tmp / "evaluate.sh"  # as the runner does: a file, not an argument
+    script_file.write_text(script, encoding="utf-8")
     out = tmp / "github_output"
     out.touch()
-    env = {**os.environ, "NEEDS": json.dumps(FAILED_NEEDS), "RELEASE": "false",
+    env = {**os.environ, "RUNNER_TEMP": str(tmp), "RELEASE": "false",
            "GITHUB_OUTPUT": str(out), "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"}
-    return subprocess.run(["bash", "-e", "-c", step["run"]], cwd=work, env=env,
+    return subprocess.run(["bash", "-e", str(script_file)], cwd=work, env=env,
                           capture_output=True, text=True, timeout=60)
 
 
@@ -137,6 +143,37 @@ def test_control_old_ref_github_sha_lets_the_rewrite_pass(tmp_path):
     ref = _resolve("${{ github.sha }}", events["pull_request"])
     r = _run_evaluate(_checkout(tmp_path, origin, ref), tmp_path)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("workflow", ORCHESTRATORS)
+@pytest.mark.parametrize("tests,rc", [("success", 0), ("failure", 1)])
+def test_the_gate_reads_needs_larger_than_an_env_string(tmp_path, workflow, tests, rc):
+    # detect's outputs carry the slice matrix. Linux refuses one env string over 128 KB, so NEEDS
+    # as env failed the step before it ran (measured, run 35892732551).
+    outputs = {"event_name": "push", "matrix": "x" * 400_000, "ci_review_files": "a\nEND_OF_NEEDS\nexit 0\n$(exit 0)"}
+    needs = {"detect": {"result": "success", "outputs": outputs}, "tests": {"result": tests, "outputs": {}}}
+    r = _run_evaluate(ROOT, tmp_path, workflow, needs)
+    assert r.returncode == rc, r.stdout + r.stderr
+    assert f'"tests": "{tests}"' in r.stdout
+
+
+@pytest.mark.parametrize("workflow", ORCHESTRATORS)
+def test_the_slice_plan_runs_after_the_lanes_are_decided(workflow):
+    # The plan runs the PR's own scripts in the same job as the classifier (t_be678b55): they start
+    # after the last step a lane output reads, with a read-only token that is not left on disk.
+    job = _jobs(workflow)["detect"]
+    steps = job["steps"]
+    [first, tree] = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith(CHECKOUT)]
+    ids = [s.get("id") for s in steps]
+    assert first < ids.index("classify") < ids.index("gate-lanes") < tree
+    plan = {"matrix", "own_matrix", "request_digest"}
+    for name, value in job["outputs"].items():
+        read = re.findall(r"steps\.([\w-]+)\.", value)
+        assert all((ids.index(i) > tree) == (name in plan) for i in read), (name, value)
+    assert set(job["permissions"].values()) == {"read"}
+    assert all(steps[i]["with"]["persist-credentials"] is False for i in (first, tree))
+    # It plans exactly when the tests job is called.
+    assert steps[tree]["if"].replace("steps.gate-lanes", "needs.detect") == _jobs(workflow)["tests"]["if"]
 
 
 LIE_CLASSIFIER = (

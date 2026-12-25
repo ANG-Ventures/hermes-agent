@@ -1,11 +1,12 @@
 """CI placement probe (t_eb230c34): the synthetic P4 bench must exercise the REAL Placement path.
 
 ci-placement-probe.yml is only worth its numbers if its Placement job is tests.yml's Placement job and
-its producer uploads the artifacts tests.yml's generate uploads. These contracts compare the two
+its producer uploads the artifacts ci.yaml's detect job uploads. These contracts compare the two
 workflow files directly, so editing one without the other fails here.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -43,16 +44,19 @@ def test_probe_job_names_match_the_controller_synthetic_profile():
 
 
 def test_probe_placement_job_is_tests_yml_placement_job():
-    """Everything but `if:` (tests.yml also gates on merge_group) is identical: steps, env, outputs."""
+    """Identical but for `if:` (tests.yml also gates on merge_group) and where the request digest comes from:
+    the probe's own producer job, or the caller's detect job."""
     real = dict(_load("tests.yml")["jobs"]["placement"])
     probe = dict(_load("ci-placement-probe.yml")["jobs"]["placement"])
     assert real.pop("if") == f"github.event_name == 'merge_group' && {PLACEMENT_IF}"
     assert probe.pop("if") == PLACEMENT_IF
-    assert probe == real
+    assert probe.pop("needs") == "generate" and "needs" not in real
+    as_input = json.dumps(probe).replace("needs.generate.outputs.request_digest", "inputs.request_digest")
+    assert json.loads(as_input) == real
 
 
-def test_probe_producer_uploads_what_tests_yml_generate_uploads():
-    real = _load("tests.yml")["jobs"]["generate"]
+def test_probe_producer_uploads_what_detect_uploads():
+    real = _load("ci.yaml")["jobs"]["detect"]
     probe = _load("ci-placement-probe.yml")["jobs"]["generate"]
     for name in ("Upload CI overflow request", "Upload local matrix for placement"):
         assert _step(probe, name)["uses"] == _step(real, name)["uses"]
@@ -66,19 +70,21 @@ def test_probe_producer_uploads_what_tests_yml_generate_uploads():
         "MANAGED_PLACEMENT"]
 
 
-def test_probe_restores_the_duration_cache_before_slicing_like_tests_yml():
-    """Without tests.yml's restore, LPT slices on 2.0 s defaults and the request differs from merge_group's."""
-    real = _load("tests.yml")["jobs"]["generate"]
+def test_probe_restores_the_duration_cache_before_slicing_like_detect():
+    """Without that restore, LPT slices on 2.0 s defaults and the request differs from merge_group's."""
+    real = _load("ci.yaml")["jobs"]["detect"]
     probe = _load("ci-placement-probe.yml")["jobs"]["generate"]
     name = "Restore duration cache"
-    assert _step(probe, name) == _step(real, name)
+    want = dict(_step(real, name))
+    assert want.pop("if") == "steps.tree.outcome == 'success'"  # the probe always plans
+    assert _step(probe, name) == want
     names = [s.get("name") for s in probe["steps"]]
     assert names.index(name) < names.index("Generate test slices")
 
 
 def test_probe_slice_count_is_ci_yaml_merge_group_branch():
     """The controller derives N from ci.yaml for merge_group; the probe must emit that same N."""
-    ci = _load("ci.yaml")["jobs"]["tests"]["with"]["slice_count"]
+    ci = _step(_load("ci.yaml")["jobs"]["detect"], "Generate test slices")["env"]["slice_count"]
     inner = _step(_load("ci-placement-probe.yml")["jobs"]["generate"], "Generate test slices")["env"]["SLICES"]
     assert inner.startswith("${{ ") and inner.endswith(" }}")
     assert ci == "${{ github.event_name == 'merge_group' && (" + inner[4:-3] + ") || (vars.CI_PY_TEST_PLAN == 'old' && 16 || 40) }}"

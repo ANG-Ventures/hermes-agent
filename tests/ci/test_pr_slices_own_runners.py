@@ -92,16 +92,16 @@ def test_our_slices_take_the_hosts_in_turn():
 
 
 def _generate(tmp_path, **env):
-    """Run tests.yml's real `Generate test slices` script on a small plugin scope; its two matrix outputs."""
-    [step] = [s for s in _load("tests.yml")["jobs"]["generate"]["steps"] if s.get("id") == "matrix"]
+    """Run ci.yaml's real `Generate test slices` script on a small plugin scope; its two matrix outputs."""
+    [step] = [s for s in _load("ci.yaml")["jobs"]["detect"]["steps"] if s.get("id") == "matrix"]
     plugin = next(p.name for p in sorted((ROOT / "tests/plugins").iterdir()) if p.is_dir() and any(p.glob("test_*.py")))
-    script = step["run"].replace("${{ inputs.slice_count }}", "4").replace("${{ inputs.test_scope }}", f"plugin:{plugin}")
+    script = step["run"]
     assert "${{" not in script
     for name in ("scripts", "tests", "plugins"):
         (tmp_path / name).symlink_to(ROOT / name)
     out = tmp_path / "out"
     base = {k: "" for k in step["env"]}
-    base.update({"CHANGED_FILES": '["plugins/x/a.py"]', "GITHUB_OUTPUT": str(out), **env})
+    base.update({"slice_count": "4", "TEST_SCOPE": f"plugin:{plugin}", "CHANGED_FILES": '["plugins/x/a.py"]', "GITHUB_OUTPUT": str(out), **env})
     subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env={**os.environ, **base}, check=True, timeout=120)
     outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
     own = json.loads(outputs["own_matrix"])["slice"] if outputs["own_matrix"] else []
@@ -139,4 +139,4 @@ def test_our_slices_are_defined_on_main():
     jobs = _load("tests.yml")["jobs"]
     call = jobs["test-own-runners"]
     assert call["uses"] == "ANG-Ventures/hermes-agent/.github/workflows/pr-slices-own-runners.yml@main"
-    assert call["if"] == "needs.generate.outputs.own_matrix != ''"
+    assert call["if"] == "inputs.own_matrix != ''"

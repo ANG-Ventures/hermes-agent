@@ -85,7 +85,7 @@ def test_workflow_plumbing_and_matrix_have_independent_fork_guard():
             if 'CI_PLUMBING_RUNNER' in expr or 'CI_RUNNER_LABELS' in expr or 'matrix.slice.runs_on' in expr:
                 assert TRUST in expr, (filename, expr)
                 assert 'ubuntu-latest' in expr
-    text = (ROOT / '.github/workflows/tests.yml').read_text()
+    text = (ROOT / '.github/workflows/ci.yaml').read_text()
     assert 'CI_SELF_HOSTED_LAST_N: ${{ vars.CI_SELF_HOSTED_LAST_N }}' in text
     assert '--self-hosted-last-n="$CI_SELF_HOSTED_LAST_N"' in text
     assert 'GH_REF: ${{ github.ref }}' in text and '--ref="$GH_REF"' in text
