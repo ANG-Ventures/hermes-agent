@@ -14,7 +14,7 @@ import time
 import pytest
 
 from approval import context as approval_context, floors, gate, smart
-from approval.detection import parser_budget, patterns as detection, rule_search
+from approval.detection import match_steps, parser_budget, patterns as detection, rule_search
 from cron import lifecycle_guard
 
 
@@ -156,7 +156,7 @@ def test_the_lifecycle_check_out_of_time_goes_to_a_person(monkeypatch):
         return lifecycle(text)
 
     monkeypatch.setattr(detection, "_is_shell_token_spliced_gateway_lifecycle", out_of_time)
-    person = lambda *a, **k: asked.append(k) or "deny"  # noqa: E731
+    person = lambda *a, **k: asked.append(k) or "deny"
     assert gate.check_all_command_guards(command, "local", approval_callback=person)["approved"] is False
     assert (len(guardian), len(asked)) == (0, 1)
     assert asked[0].get("allow_session") is False
@@ -357,7 +357,7 @@ def test_lifecycle_matches_are_those_of_the_whole_search(pattern):
         text = "".join(rnd.choice(_LIFECYCLE_WORDS) + rnd.choice([" ", " ", "  ", ""]) for _ in range(rnd.randint(2, 12)))
         text += rnd.choice(["", " gateway restart"])
         expected = [(match.span(), match.groups()) for match in re.finditer(plain, text)]
-        assert expected == [(match.span(), match.groups()) for match in parser_budget.iter_matches(
+        assert expected == [(match.span(), match.groups()) for match in match_steps.iter_matches(
             pattern, text, lifecycle_guard._LIFECYCLE_OPENING_RE)], text
         found += bool(expected)
     assert found > 100
@@ -373,7 +373,7 @@ def test_credential_rules_match_what_their_patterns_match():
     for _ in range(30_000):
         text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(2, 10)))
         expected = [match.start() for match in upload[0].finditer(text)]
-        assert expected == [match.start() for match in parser_budget.iter_matches(
+        assert expected == [match.start() for match in match_steps.iter_matches(
             upload[1], text, detection._UPLOAD_FLAG_START_RE)], text
         assert bool(pipe[0].search(text)) == bool(pipe[1].search(text)), text
         found[0] += bool(expected)

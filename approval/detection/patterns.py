@@ -10,15 +10,15 @@ import functools
 import os
 import re
 import shlex
-import tempfile
 import unicodedata
 
 from agent.file_safety import SHELL_RC_FILES
 from approval.detection import parser_budget as _parser_budget
 from approval.detection.parser_budget import (
-    _next_unquoted_stop, iter_matches, _scan_backtick_end, _scan_dollar_paren_end, _scan_shell,
+    _next_unquoted_stop, _scan_backtick_end, _scan_dollar_paren_end, _scan_shell,
 )
 from approval.detection.ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
+from approval.detection.match_steps import iter_matches
 from approval.detection.git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
 from approval.detection.config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
 from approval.detection.env_split import _env_split_payload
@@ -38,6 +38,7 @@ from approval.detection.applescript import OSASCRIPT_OPAQUE_DESCRIPTION, OSASCRI
 from approval.detection.prompt_expansion import _may_expand_prompt_string
 from approval.detection.quoted_args import unquoted_word_variant
 from approval.detection.quoted_newlines import _mask_quoted_newlines
+from approval.detection.verification_cleanup import _is_verification_artifact_cleanup
 from approval.detection.variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_SELECTOR_RE
 from approval.detection.wmic import WmicShadowDeleteMatcher
 from approval.detection.remote_power import SshRemotePowerMatcher
@@ -930,8 +931,7 @@ _PATH_DIRS = r"""(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*"""
 _DIRLESS_FORMS = [
     (r"""\btee\b.*["\']?""" + _PROJECT_SENSITIVE_WRITE_TARGET,
      r"\btee\b.*" + _PROJECT_SENSITIVE_WRITE_TARGET.replace(_PATH_DIRS, "")),
-    # What follows `.env.` may hold separators, and the next separator after it has to be a pipe: it is read one
-    # separator at a time instead of one character at a time.
+    # What follows `.env.` may hold separators, so it is read one separator at a time, not one character at a time.
     (_SECRET_FILE + r"[^|;&\n]*\|",
      _SECRET_FILE.replace(_PATH_DIRS, "").replace(
          r"""\.env(?:\.[^/\s"\'`]+)?)(?![\w-])""",
@@ -946,8 +946,7 @@ def _dirless(pattern: str) -> str:
 def _upload_pattern(pattern: str) -> re.Pattern[str]:
     """The credential upload rule, reading a path once: whatever precedes a file name there takes its directories
     too. Only ``$(`` stops short of a character a directory may hold, a `)`, so the path across it keeps its own."""
-    secret_file = _SECRET_FILE.replace(_PATH_DIRS, "")
-    substitution = r"\$\([^)]*"
+    secret_file, substitution = _SECRET_FILE.replace(_PATH_DIRS, ""), r"\$\([^)]*"
     past_paren = r"""(?:[^\s/"'`]++/)+""" + _PROJECT_ENV_PATH.replace(_PATH_DIRS, "") + r"(?![\w-])"
     return re.compile(pattern.replace(_SECRET_FILE, secret_file).replace(
         substitution + secret_file, rf"(?:{substitution}+{past_paren}|{substitution}{secret_file})"), _RE_FLAGS)
@@ -1057,8 +1056,7 @@ def _lower_preserving_flags(command: str) -> str:
     return ''.join(t if t.startswith('-') else t.lower() for t in re.split(r'(\s+)', command))
 
 
-_DOLLAR_RE = re.compile(r"(?=\$)")
-_IFS_RE = re.compile(r"\$\{IFS\b[^}]*\}|\$IFS\b")
+_DOLLAR_RE, _IFS_RE = re.compile(r"(?=\$)"), re.compile(r"\$\{IFS\b[^}]*\}|\$IFS\b")
 _PARAM_REPLACEMENT_RE = re.compile(r"\$\{[^}/\s]+/[^}/]*/(?P<replacement>[^}]*)\}")
 _PARAM_DEFAULT_RE = re.compile(r"\$\{[^}:}\s]+:-(?P<default>[^}]*)\}")
 _SIMPLE_SHELL_LITERAL_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
@@ -1534,8 +1532,8 @@ def _replace_simple_command_substitutions(word: str) -> str:
 
 def _replace_simple_shell_expansions(word: str) -> str:
     word = _replace_simple_command_substitutions(word)
-    for expansion_re in (_PARAM_REPLACEMENT_RE, _PARAM_DEFAULT_RE):
-        word = _splice(word, [(*match.span(), match[1]) for match in iter_matches(expansion_re, word, _DOLLAR_RE)])
+    for expansion in (_PARAM_REPLACEMENT_RE, _PARAM_DEFAULT_RE):
+        word = _splice(word, [(*match.span(), match[1]) for match in iter_matches(expansion, word, _DOLLAR_RE)])
     return word
 
 
@@ -1883,24 +1881,6 @@ def _single_command_detection_variants(
         # a quoted-delimiter heredoc fed to a non-shell (that body is literal data).
         yield from filter(fresh, (variant, _mark_command_starts(variant, skip=literal_heredoc_bodies(variant))))
         pending = carry
-
-
-def _is_verification_artifact_cleanup(command: str) -> bool:
-    """Return whether *command* only removes one Hermes ad-hoc temp script."""
-    try:
-        argv = shlex.split(command, posix=True)
-    except ValueError:
-        return False
-    if len(argv) != 3 or argv[0] != "rm" or argv[1] != "-f":
-        return False
-    operand = argv[2]
-    temp_dir = os.path.realpath(tempfile.gettempdir())
-    basename = os.path.basename(operand)
-    return (
-        operand == os.path.join(temp_dir, basename)
-        and os.path.dirname(os.path.realpath(operand)) == temp_dir
-        and re.fullmatch(r"hermes-(?:verify|ad-hoc)-[A-Za-z0-9_.-]+", basename) is not None
-    )
 
 
 def _is_shell_token_spliced_gateway_lifecycle(command: str) -> bool:
