@@ -245,11 +245,7 @@ def _head_tail_with_footer(summary: str, cap: int, spill_path: Optional[str]) ->
 def _public_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """JSON-safe copy of a result entry without private ``_`` keys."""
     out = {k: v for k, v in entry.items() if not str(k).startswith("_")}
-    try:
-        json.dumps(out, ensure_ascii=False)
-        return out
-    except (TypeError, ValueError):
-        return json.loads(json.dumps(out, ensure_ascii=False, default=str))
+    return json.loads(json.dumps(out, ensure_ascii=False, default=str))
 
 def _parent_prompt_size_tokens(parent_agent) -> Optional[int]:
     """The parent's current prompt size: the aggregator's own last ``prompt_tokens`` (pre-MoA-fold), else
