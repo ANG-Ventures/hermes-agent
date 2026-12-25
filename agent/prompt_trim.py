@@ -48,7 +48,7 @@ def agent_prompt_trim(agent: Any, home: Path) -> Optional[PromptTrim]:
     """``agent``'s trim, resolved on the first call and kept. Subagents have their own compact index
     (``delegation.compact_skill_index``) and are never trimmed."""
     if "_prompt_trim" not in vars(agent):
-        subagent = (agent.platform or "").lower() == "subagent"
+        subagent = (getattr(agent, "platform", None) or "").lower() == "subagent"
         agent._prompt_trim = None if subagent else profile_prompt_trim(home)
     return agent._prompt_trim
 
