@@ -52,7 +52,7 @@ def with_central_copy(grep: Callable[..., str]) -> Callable[..., str]:
             return answer
         with open_persistence_reader(Path(kwargs["engine"]._hermes_home or get_hermes_home())) as store:
             central = central_for(config, store, sender_scoped=False)
-            if payload.get("session_id") and central.in_own_store(payload["session_id"]):
+            if central is None or (payload.get("session_id") and central.in_own_store(payload["session_id"])):
                 return answer
             return json.dumps(_merged(payload, central))
     return asked

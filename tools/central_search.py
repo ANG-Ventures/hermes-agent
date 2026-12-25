@@ -100,7 +100,7 @@ class CentralSearch:
         doors = (self._config.get("fabric") or {}).get("central_copy")
         if not isinstance(doors, Mapping):
             raise ValueError("fabric.central_copy is not set")
-        key_id, key = next(iter(json.loads(Path(doors["keys"]).expanduser().read_text(encoding="utf-8")).items()),
+        key_id, key = next(iter(json.loads(Path(doors["keys"]).expanduser().read_text(encoding="utf-8-sig")).items()),
                            ("", ""))
         reads = central_reads(self._config, doors["receiver"], doors.get("copies") or (), key_id, bytes.fromhex(key),
                               self._held, call=self._call)
@@ -132,6 +132,7 @@ class CentralSearch:
             except BaseException as error:  # health: allow BLE001 -- handed to the caller's thread
                 answer.set_exception(error)
 
+        # health: allow HX012 -- it makes one HTTP call with what it was handed and reads no profile state
         threading.Thread(target=run, name="central-copy", daemon=True).start()
         value = answer.result(timeout=left)
         if name == "search":
