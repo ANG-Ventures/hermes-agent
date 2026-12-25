@@ -69,6 +69,8 @@ _CARD_CONTEXT_CHARS = 1024  # raw text kept to pair a CVC/expiry with a card up 
 _OPEN_CARD_VALUE_RE = re.compile(
     "(?:" + "|".join(rx.pattern.split("(?P<v>")[0] for rx in (_CVC_RE, _EXP_RE))
     + r"|\|[ \t`*]{0,40})(?P<v>\d{1,4}[ \t]?(?:[/-][ \t]?\d{0,4})?|[A-Za-z]{1,9}[ \t.,/'\u2019-]{0,3}\d{0,4})\Z")
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
 _FUTURE_TYPES = (asyncio.Future, concurrent.futures.Future)
 
 # Boundary finalize text when nothing has accumulated yet (overridable per boundary).
@@ -1174,13 +1176,14 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """The whole buffer, masked as at a segment's end. Every path that publishes text a tick may still hold
         back takes it from here: the card above that text is masked already, so masking the buffer again finds no
         card and leaves the CVC beside it readable (t_c3cec45d). ``cut_short``: the stream stopped mid-text, so a
-        CVC/expiry whose digits were still arriving is masked when its complete form would be."""
+        CVC/expiry still arriving (digits, or a month's name) is masked when its complete form would be."""
         value = self._accumulated[self._open_card_value_start(self._accumulated):] if cut_short else ""
         self._redact_settled_text(done=True)
         ledger = self._stream_ledger
+        rests = ["0", "00", *(m[len(value):] + "00" for m in _MONTH_NAMES if m.startswith(value.lower()))]
         if value and self._accumulated.endswith(value) and ledger.endswith(value) and any(
-                "X" in mask_reply_text(ledger + rest)[len(ledger) - len(value):len(ledger)] for rest in ("0", "00")):
-            self._accumulated = self._accumulated[:-len(value)] + re.sub(r"\d", "X", value)
+                "X" in mask_reply_text(ledger + rest)[len(ledger) - len(value):len(ledger)] for rest in rests):
+            self._accumulated = self._accumulated[:-len(value)] + re.sub(r"[A-Za-z\d]", "X", value)
         return self._accumulated
 
     def _mask_settling_cards(self, text: str, end: int, *, done: bool = False) -> str:
@@ -1196,6 +1199,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         fresh = mask(context + text[start:end])[len(context):]
         if done and self._stream_ledger.endswith(text[start:end]):
             fresh = _masked_in_either(mask(self._stream_ledger)[start - end:], fresh)
+        elif done:
+            logger.warning("card mask: whole-reply pass skipped, the reply ledger does not end with the closing text "
+                           "(chat=%s, turn=%s, transport=%s)", self.chat_id, self._turn_id,
+                           "native" if self._use_native_streaming else "draft" if self._use_draft_streaming
+                           else "edit")
         if self._cumulative_transport():
             return text[:start] + fresh + text[end:]
         # From two lines above (bounded): a number half shown already is masked whole, and so is a CVC/expiry

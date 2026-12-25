@@ -208,6 +208,56 @@ async def test_a_cancel_masks_a_value_cut_mid_digits_only_beside_a_card(held):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["edit", "draft", "append_only"])  # a native stream drops its held text
+@pytest.mark.parametrize("before, held, masked", [
+    (f"Card: {_VISA}\n", "Expiry: Aug 20", "Expiry: XXX XX"),
+    (f"Card: {_VISA}\n", "Expiry: Aug 2", "Expiry: XXX X"),
+    (f"Card: {_VISA}\n", "Expiry: Sept", "Expiry: XXXX"),
+    (f"Card: {_VISA}\n", "Expiry: Au", "Expiry: XX"),
+    (f"| Card | CVC |\n|---|---|\n| {_VISA} ", "| 41", "| XX"),
+    (f"| Card | Expiry |\n|---|---|\n| {_VISA} ", "| Aug 2", "| XXX X"),
+    ("no number here\n", "Expiry: Aug 2", "Expiry: Aug 2"),
+    ("| Item | Count |\n|---|---|\n| pens ", "| 41", "| 41"),
+    (f"| Card | Count |\n|---|---|\n| {_VISA} ", "| 41", "| 41"),
+], ids=["month_and_day", "month_and_digit", "month", "half_month", "cvc_cell", "month_cell", "month_no_card",
+        "cell_no_card", "cell_other_column"])
+async def test_a_cancel_masks_a_month_or_table_cell_cut_short_only_beside_a_card(transport, before, held, masked):
+    frames = []
+    consumer = _consumer(frames, transport)
+    task = await _feed(consumer, ["hello there\n", before, held])
+    assert not any(f.endswith(held) for f in frames)  # held back while it streams
+    # A draft that has shown a frame is sealed with that frame, so the held text goes out only without one.
+    await (_cancel if transport == "edit" else _cancel_nothing_acked)(consumer, task)
+    assert frames[-1].endswith(masked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["edit", "draft"])
+@pytest.mark.parametrize("leave", [_cancel, _cancel_nothing_acked], ids=["cancel", "cancel_nothing_acked"])
+async def test_a_cancel_masks_a_cvc_and_expiry_shown_before_their_card(leave, transport):
+    frames = []
+    consumer = _consumer(frames, transport)
+    task = await _feed(consumer, ["hello there\n", "CVC: 417\n", "Exp: 09/29\n", f"Card: {_VISA}"])
+    await leave(consumer, task)
+    if transport == "edit" or leave is _cancel_nothing_acked:
+        assert frames[-1].endswith(f"CVC: XXX\nExp: XX/XX\nCard: XXXXXXXXXXXX{_VISA[-4:]}")
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_whole_reply_pass_is_logged_without_the_text(caplog):
+    frames = []
+    consumer = _consumer(frames)
+    task = await _feed(consumer, ["hello there\n", f"Card: {_VISA}\n", "CVC: 417"])
+    consumer._stream_ledger = "something else"
+    await _cancel(consumer, task)
+    assert not _shown(frames)  # the incremental mask still covers it
+    lines = [r.getMessage() for r in caplog.records if "whole-reply pass skipped" in r.getMessage()]
+    assert len(lines) == 1
+    assert "chat=chat" in lines[0] and "transport=edit" in lines[0]
+    assert "417" not in lines[0] and _VISA[-4:] not in lines[0]
+
+
+@pytest.mark.asyncio
 async def test_a_reply_resumed_after_a_refused_upload_masks_a_cvc_whose_card_is_in_an_earlier_message():
     frames = []
     consumer = _consumer(frames)
@@ -236,7 +286,7 @@ async def test_a_card_is_found_across_separators_that_are_not_line_breaks(leave)
     """``str.splitlines`` also cuts at a form feed; the card mask does not, so the CVC is still beside its card."""
     frames = []
     consumer = _consumer(frames)
-    task = await _feed(consumer, ["hello there\n", f"Card: {_VISA} \f \f \f ", "CVC: 417"])
+    task = await _feed(consumer, ["hello there\n", f"Card: {_VISA}" + " \f" * 6 + " ", "CVC: 417"])
     await leave(consumer, task)
     assert not _shown(frames)
 
