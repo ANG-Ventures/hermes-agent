@@ -7,7 +7,7 @@ on the SAME head_sha (a re-run of the run, or another run of that SHA), reads
 both attempts' per-file junit, and records every node that failed on red and
 passed on green. A node with >= 2 such pairs on >= 2 distinct days, on SHAs
 that are ancestors of main, is a quarantine CANDIDATE. The candidate is then
-run through the same evidence gate ``Tests complete`` runs on the PR
+run through the same evidence gate ``Python lints`` runs on the PR
 (``flake_quarantine.verify_evidence``) — the ledger has no privilege the gate
 does not re-check.
 

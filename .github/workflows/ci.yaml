@@ -112,7 +112,7 @@ on:
 permissions:
   contents: read
   pull-requests: write # needed by lint (PR comment) + supply-chain review_status
-  # fork: tests.yml's tests-complete job (quarantine evidence gate) needs
+  # fork: lint.yml's quarantine evidence gate needs
   # ``actions: read``; a reusable workflow can only hold what its caller
   # grants, and GitHub fails the WHOLE graph at validation (startup_failure,
   # 0 jobs) when a nested job asks for more. osv-scanner SARIF upload also
@@ -623,6 +623,17 @@ jobs:
           echo "$NEEDS" | python3 scripts/ci/evaluate_needs.py
           if [ "$RELEASE" = true ]; then
             printf '%s' "$NEEDS" | python3 scripts/ci/required_results.py --release
+          fi
+
+      - name: Fail on skipped required tests
+        # tests.yml reports success when its inner jobs were skipped; `missing` names them.
+        if: ${{ !cancelled() && needs.tests.result != 'skipped' }}
+        env:
+          MISSING: ${{ needs.tests.outputs.missing }}
+        run: |
+          if [ "$MISSING" != none ]; then
+            echo "::error::required tests jobs neither passed nor failed: ${MISSING:-no answer from tests.yml}"
+            exit 1
           fi
 
       # ───────────────────────────────────────────────────────────────────

@@ -120,16 +120,8 @@ def test_main_pushes_keep_their_own_routing(tmp_path):
     assert own == [] and [s["runs_on"] for s in hosted].count(OURS) == 1
 
 
-def test_our_slices_are_required_and_defined_on_main():
+def test_our_slices_are_defined_on_main():
     jobs = _load("tests.yml")["jobs"]
     call = jobs["test-own-runners"]
     assert call["uses"] == "ANG-Ventures/hermes-agent/.github/workflows/pr-slices-own-runners.yml@main"
     assert call["if"] == "needs.generate.outputs.own_matrix != ''"
-    done = jobs["tests-complete"]
-    assert "test-own-runners" in done["needs"]
-    [step] = [s for s in done["steps"] if "OWN_RESULT" in s.get("env", {})]
-    for requested, result, ok in (("true", "success", True), ("true", "skipped", False), ("true", "failure", False),
-                                  ("true", "cancelled", False), ("false", "skipped", True)):
-        rc = subprocess.run(["bash", "-e", "-c", step["run"]], capture_output=True,
-                            env={**os.environ, "OWN_REQUESTED": requested, "OWN_RESULT": result}).returncode
-        assert (rc == 0) is ok, (requested, result)

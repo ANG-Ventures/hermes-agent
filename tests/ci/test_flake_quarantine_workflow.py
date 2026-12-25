@@ -62,10 +62,11 @@ def test_slice_writes_junit_and_manifest_and_defers_verdict():
     assert _index("test", "Upload per-file junit") < _index("test", "Slice verdict")
 
 
-def test_tests_complete_runs_evidence_gate_with_actions_read():
-    job = _jobs()["tests-complete"]
+def test_lint_runs_evidence_gate_with_actions_read():
+    job = yaml.safe_load((WF.parent / "lint.yml").read_text(encoding="utf-8"))["jobs"]["lint"]
     assert job["permissions"] == {"contents": "read", "actions": "read"}
-    st = _step("tests-complete", "Quarantine list lint + evidence gate")
+    (st,) = [s for s in job["steps"] if s.get("name") == "Quarantine list lint + evidence gate"]
+    assert "continue-on-error" not in st  # it blocks
     assert st["env"]["BASE_SHA"] == BASE_EXPR
     assert 'git show "$BASE_SHA:scripts/ci/flake_quarantine.py"' in st["run"]
     assert "check-changes" in st["run"]

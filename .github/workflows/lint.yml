@@ -53,6 +53,10 @@ jobs:
     # 30, not 20: the fork's guards alone ran out a 5-minute budget on a loaded ci-box
     # (mirror run 39900711727, t_3475d957), and all four checks now share this job.
     timeout-minutes: 30
+    permissions:
+      contents: read
+      # Quarantine evidence gate re-derives red->green pairs from the Actions API.
+      actions: read
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -248,6 +252,34 @@ jobs:
         continue-on-error: true
         timeout-minutes: 3
         run: python scripts/ci/check_public_surface.py --base HEAD^1 --head HEAD
+
+      # Here, not in tests.yml: it reads no test result, so nothing has to wait for it (t_16ecf676).
+      - name: Quarantine list lint + evidence gate
+        # Spec I4 (p4 B1): any added / changed / later-until entry must cite
+        # >= 2 red->green pairs that this step RE-DERIVES from the Actions API
+        # (runs exist here, same head_sha, >= 2 distinct days, push /
+        # merge_group / schedule junit naming the node, SHA an ancestor of
+        # main). The checker runs from the BASE ref when the base has it, so a
+        # PR that edits the checker and the list together is still checked by
+        # the old checker.
+        if: ${{ !cancelled() && inputs.python }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
+        run: |
+          checker=scripts/ci/flake_quarantine.py
+          base_args=()
+          if git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            if git show "$BASE_SHA:scripts/ci/flake_quarantine.json" > "$RUNNER_TEMP/fq_base.json"; then
+              base_args=(--base "$RUNNER_TEMP/fq_base.json")
+            fi
+            if git show "$BASE_SHA:scripts/ci/flake_quarantine.py" > "$RUNNER_TEMP/fq_base.py"; then
+              checker="$RUNNER_TEMP/fq_base.py"
+            fi
+          fi
+          python3 "$checker" check-changes "${base_args[@]}" \
+            --head scripts/ci/flake_quarantine.json --repo "$REPO"
 
       # ── Pinned ruff (+ ty for PR diffs and main baseline generation) ──────────────────────
 
