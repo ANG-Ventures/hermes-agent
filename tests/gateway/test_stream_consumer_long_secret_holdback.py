@@ -125,7 +125,7 @@ async def test_a_growing_held_value_is_not_card_masked_whole_on_every_tick(monke
     value = random.Random(3).randbytes(12000).hex()
     assert redact_settled(value, "", done=False)[1] == 0  # held whole
     scanned = []
-    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text: (scanned.append(len(text)), text)[1])
+    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text, **kw: (scanned.append(len(text)), text)[1])
     frames = []
     consumer = GatewayStreamConsumer(_adapter(frames), "chat", StreamConsumerConfig(
         edit_interval=0.001, buffer_threshold=1, cursor=""))
