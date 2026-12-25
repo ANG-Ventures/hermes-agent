@@ -301,6 +301,38 @@ def test_a_held_delete_after_a_held_forget_of_the_same_memory_is_applied(stores,
     assert _close() == 0 and hs.docs == {}
 
 
+def test_a_held_delete_by_filter_of_a_fact_that_changed_since_deletes_nothing(stores, make, capsys):  # noqa: F811
+    _, hs, home = stores
+    for i in range(30):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True, max_bulk=1)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    for text in ("fact 1", "fact 2"):   # 11 facts each, over the soft cap
+        token = _call(p, "mem0_delete", filter=text)["confirm_token"]
+        assert _call(p, "mem0_delete", filter=text, confirm_token=token, force=True)["held"] is True
+    hs.version[next(f"fact:{k}" for k, f in hs.facts.items() if f["text"] == "fact 1")] = "written anew"
+    assert _close() == 1
+    assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out
+    assert len(hs.facts) == 19 and "fact 1" in {f["text"] for f in hs.facts.values()}
+    ledger = [json.loads(ln) for ln in (home / "mem0-destructive-ledger.jsonl").read_text().splitlines()]
+    assert [r["force"] for r in ledger if r["outcome"] == "pending"] == [True] * 11
+
+
+def test_a_held_forget_by_filter_of_a_fact_that_changed_since_hides_nothing(stores, make, capsys):  # noqa: F811
+    _, hs, _ = stores
+    for i in range(30):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    p = make("hindsight", pin_user_id=True, hindsight_curate=True)
+    assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
+    for text in ("fact 1", "fact 2"):
+        token = _call(p, "mem0_forget", filter=text)["confirm_token"]
+        assert _call(p, "mem0_forget", filter=text, confirm_token=token)["held"] is True
+    hs.version[next(f"fact:{k}" for k, f in hs.facts.items() if f["text"] == "fact 1")] = "restored since"
+    assert _close() == 1
+    assert "applied=1 rejected=1 still_held=0" in capsys.readouterr().out
+    assert {f["text"] for f in hs.facts.values() if f["state"] == "invalidated"} == {"fact 2", *(f"fact 2{i}" for i in range(10))}
+
+
 def test_a_held_linked_delete_that_was_cut_off_is_finished_by_the_next_close(stores, make):  # noqa: F811
     _, hs, _ = stores
     _held_linked_delete(hs, make("hindsight", pin_user_id=True, hindsight_curate=True))

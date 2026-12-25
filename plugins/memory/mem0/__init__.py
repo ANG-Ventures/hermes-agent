@@ -3353,6 +3353,9 @@ class Mem0MemoryProvider(MemoryProvider):
             super().__init__(rows)
             self.rows = rows
 
+    class FilterRefused(ValueError):
+        """The store cannot apply this filter as one text; the message says why."""
+
     def _read_scope(self, client) -> list:
         """The FULL configured user-wide scope, or raise ScopeTruncated.
 
@@ -3400,6 +3403,20 @@ class Mem0MemoryProvider(MemoryProvider):
         if not f or f in ("*", "all", "everything"):
             return list(allm)
         return [m for m in allm if f in str(m.get("memory", "")).lower()]
+
+    def _match(self, client, filter_arg: str) -> tuple:
+        """(the matching memories, how many match, how many there are). A store that can apply the filter
+        itself (Hindsight with ``hindsight_curate``) names single facts, up to the mass floor: more are
+        refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
+        select = getattr(client, "select", None)
+        text = filter_arg or ""   # as written: a space at its end is a word's end
+        got = select("" if text.strip().lower() in ("", "*", "all", "everything") else text,
+                     int(self._destructive_cfg["absolute_mass_floor"])) if select else None
+        if got is not None:
+            return [{"id": i, "version": got["versions"][i]} for i in got["ids"]], got["count"], got["total"]
+        allm = self._read_scope(client)
+        matches = self._resolve_filter(client, filter_arg, allm)
+        return matches, sum(1 for m in matches if self._mem_id(m)), len(allm)
 
     def _in_scope_total(self, client) -> int:
         """C8a denominator: ALWAYS the full configured user-wide scope count."""
@@ -3458,19 +3475,27 @@ class Mem0MemoryProvider(MemoryProvider):
 
         ids = self._collect_ids(args)
         if ids:
-            return self._forget_ids(client, ids, args.get("reason", ""))
+            forced = {"force": True} if self._replay_at is not None and args.get("force") else {}   # held only when it was used
+            return self._forget_ids(client, ids, args.get("reason", ""), forced, args.get("versions") if self._replay_at is not None else None)
         if args.get("filter") is not None:
             return self._bulk("forget", client, args)
         return tool_error("mem0_forget needs memory_id, memory_ids, filter, or restore.")
 
-    def _forget_ids(self, client, ids: list, reason: str) -> str:
+    def _forget_ids(self, client, ids: list, reason: str, forced: Optional[dict] = None, versions: Optional[dict] = None) -> str:
+        """``forced``: {"force": True} when that lifted a by-filter forget's soft cap, for the ledger. ``versions``: of the
+        memories as a by-filter preview showed them, kept with a forget that a window holds."""
+        forced = forced or {}
         # velocity guard (C8d)
         used = 0 if self._replay_at is not None else self._velocity_count("forget")  # counted when it was held
         cap = self._destructive_cfg["max_forget_per_hour"]
         if used + len(ids) > cap:
             return tool_error(f"forget velocity exceeded: {used}/{cap} in the last hour; "
                               f"cooldown. (requested {len(ids)} more)")
-        if (held := self._hold("mem0_forget", {"memory_ids": ids, "reason": reason})) is not None:
+        if self._replay_at is not None and versions and (changed := client.changed(versions)):
+            return tool_error(f"refused (HTTP 409): {len(changed)} of {len(ids)} memories changed since this forget was confirmed. "
+                              "Nothing was forgotten.")
+        keep = {"memory_ids": ids, "reason": reason, **({"versions": versions} if versions else {}), **forced}
+        if (held := self._hold("mem0_forget", keep)) is not None:
             return json.dumps(held)
         results, failure = [], None
         for mid in ids:
@@ -3494,7 +3519,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 meta.update({"forgotten": True, "forgotten_at": time.time(),
                              "forgotten_by": self._agent_id, "original_text": original})
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid, **self._part_of(m),
-                                     **self._was(original), "outcome": "pending"})
+                                     **self._was(original), **forced, "outcome": "pending"})
                 done = client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
                 said = ({**{k: done[k] for k in ("facts", "queued_save_dropped") if k in (done or {})}, **waited}
                         if self._backend == "hindsight" else {})
@@ -3787,7 +3812,9 @@ class Mem0MemoryProvider(MemoryProvider):
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
         try:
-            allm = self._read_scope(client)
+            matches, count, total = self._match(client, args.get("filter", ""))
+        except self.FilterRefused as e:
+            return tool_error(str(e))
         except self.ScopeTruncated as e:
             msg = (f"refused: the in-scope store read was truncated at {e.rows} rows, so a "
                    "by-filter match and the mass-guard total would be wrong. Find the "
@@ -3797,14 +3824,15 @@ class Mem0MemoryProvider(MemoryProvider):
                         "memory's id from the forget ledger (mem0-destructive-ledger.jsonl) "
                         "or an operator lookup, then call mem0_delete with that memory_id.")
             return tool_error(msg)
-        matches = self._resolve_filter(client, args.get("filter", ""), allm)
         ids = [self._mem_id(m) for m in matches if self._mem_id(m)]
-        total = len(allm)
 
         # C8a catastrophe floor — refuse with NO token, for BOTH verbs.
-        is_mass, why = self._mass_check(len(ids), total)
+        is_mass, why = self._mass_check(count, total)
         if is_mass:
             return tool_error(why)
+        if count > len(ids):  # a raised absolute_mass_floor lets more through than the store names at once
+            return tool_error(f"refused: {count} memories match and the store names {len(ids)} at a time. "
+                              "Use a narrower filter.")
 
         if not token and not ids:
             return json.dumps({"tool": f"mem0_{op}", "dry_run": True, "count": 0,
@@ -3812,8 +3840,8 @@ class Mem0MemoryProvider(MemoryProvider):
                                "result": "No memory matched the filter; nothing to do."})
 
         # Dry-run: no token supplied → preview + mint token, delete nothing.
-        # A row's text, where the store showed it, is its version: the token keeps a hash only.
-        versions = {self._mem_id(m): m.get("memory", "") for m in matches}
+        # Where the store gave no version, a row's text is it: the token keeps a hash only.
+        versions = {self._mem_id(m): m.get("version") or m.get("memory", "") for m in matches}
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
             preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
@@ -3836,7 +3864,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).
-        is_mass, why = self._mass_check(len(ids), total)
+        is_mass, why = self._mass_check(count, total)
         if is_mass:
             return tool_error(why)
         cap_err = self._cap_check(op, len(ids), force=force)
@@ -3848,14 +3876,17 @@ class Mem0MemoryProvider(MemoryProvider):
         if used + len(ids) > vcap:
             return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
 
+        forced = {"force": True} if self._cap_check(op, len(ids), force=False) else {}   # it was needed
+        shown = {self._mem_id(m): m["version"] for m in matches if m.get("version")}
         if op == "forget":
-            return self._forget_ids(client, ids, args.get("reason", "bulk forget"))
-        return self._delete_ids_bulk(client, ids)
+            return self._forget_ids(client, ids, args.get("reason", "bulk forget"), forced, shown)
+        return self._delete_ids_bulk(client, ids, shown, forced)
 
-    def _delete_ids_bulk(self, client, ids: list) -> str:
+    def _delete_ids_bulk(self, client, ids: list, versions: dict, forced: dict) -> str:
         """Bulk hard-delete after token+cap+floor already validated.
-        Caps already enforced by caller; here we just laddered-execute."""
-        if (held := self._hold("mem0_delete", {"memory_ids": ids})) is not None:
+        Caps already enforced by caller; here we just laddered-execute.
+        ``versions``: as the store named them, {} when it did not; ``forced``: for the ledger."""
+        if (held := self._hold("mem0_delete", {"memory_ids": ids, **({"versions": versions} if versions else {}), **forced})) is not None:
             return json.dumps(held)
         results, failure = [], None
         for mid in ids:
@@ -3866,8 +3897,8 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 original = m.get("memory", "")
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **self._part_of(m),
-                                     **self._was(original), "outcome": "pending"})
-                said = self._also_done(client.delete(mid))
+                                     **self._was(original), **forced, "outcome": "pending"})
+                said = self._also_done(client.delete(mid, **self._terms(mid, versions, {})))
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
