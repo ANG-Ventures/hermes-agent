@@ -29,7 +29,9 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     # Attempt 1 only. A slice our pool never picks up cannot be moved while it waits, so any re-run
     # ("Re-run failed jobs" after a cancel) goes to GitHub's machines.
-    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && '["self-hosted","universal-ci"]' || '["ubuntu-latest"]') }}
+    # own_host (CI_PR_OWN_RUNNER_HOSTS) names the machine. A runner must carry every label listed, so it can
+    # only narrow universal-ci. A plan without one goes to GitHub's machines, never to any machine of ours.
+    runs-on: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && matrix.slice.own_host && format('["self-hosted","universal-ci","{0}"]', matrix.slice.own_host) || '["ubuntu-latest"]') }}
     timeout-minutes: 360  # same ceiling as tests.yml's slices
     strategy:
       fail-fast: false

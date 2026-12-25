@@ -19,6 +19,7 @@ import logging
 import re
 from typing import Any
 
+from agent.prompt_trim import SKILLS_POINTER
 from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger("run_agent")
@@ -105,7 +106,8 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
 
     A prompt without an index is compared only when Hermes built it with no skills to list (it then
     carries the no-skills help guidance): a seeded or embedder-supplied prompt has no baseline, and
-    announcing the whole catalog there would only add noise. MoA and
+    announcing the whole catalog there would only add noise. The same holds when ``agent.prompt_trim`` replaced
+    the index on either side (the trim was switched since the prompt was built). MoA and
     codex_app_server turns never stamp the ``api_content`` sidecar, so the note could not be read
     back from the transcript; those modes skip it, like the surface-switch note."""
     if getattr(agent, "provider", None) == "moa" or getattr(agent, "api_mode", None) == "codex_app_server":
@@ -116,7 +118,10 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
         return False
     try:
         from agent.system_prompt import _skills_prompt
-        current = index_entries(_skills_prompt(agent))
+        built = _skills_prompt(agent)
+        if built == SKILLS_POINTER or (not stored and SKILLS_POINTER in prompt):
+            return False
+        current = index_entries(built)
     except Exception:
         logger.debug("skills index delta: current index unavailable", exc_info=True)
         return False

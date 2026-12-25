@@ -46,7 +46,7 @@ def test_shortcut_path_still_routes_a_turn_added_before_a_crash(tmp_path):
     w = CaptureDrainWorker(
         q, add_fn=store.add, recall_idem_fn=store.recall_idem,
         scrub_fn=filter_facts, forget_fn=store.forget,
-        get_written_fn=store.get_written, gate="GATE_V3", model="m",
+        get_written_fn=store.get_written, gate="GATE_V3",
         write_filters={"user_id": "ace"}, max_attempts=3, backoff_base_s=1.0, router=spy)
     k = idem_key("s", 1, "Alex met Maria who runs a FinOps startup.", "cool")
     q.enqueue(k, {"user": "Alex met Maria who runs a FinOps startup.", "assistant": "cool",

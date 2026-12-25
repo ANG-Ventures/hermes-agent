@@ -99,12 +99,12 @@ def stamp_cache_generation(conn, session_id, clock):
     usage receipt that carries it. The worker cannot read that count without an extra RPC through
     its write journal (whose failure is sticky), and the worker holds the turn, so the count at
     commit is the count its request saw. A column this build cannot parse is stored as sent."""
-    from ..conversation._store.usage import _ARCHIVED_ROWS_SQL
+    from ..conversation._store.usage import with_archived_rows_sql
     try:
         event = json.loads(clock)
     except ValueError:
         return clock
     if not isinstance(event, dict):
         return clock
-    event['generation'] = int(conn.execute(_ARCHIVED_ROWS_SQL, (session_id,)).fetchone()[0])
+    event['generation'] = int(with_archived_rows_sql(lambda sql: conn.execute(sql, (session_id,)).fetchone()[0]))
     return json.dumps(event, separators=(',', ':'))

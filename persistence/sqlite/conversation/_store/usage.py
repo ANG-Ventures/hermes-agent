@@ -2,9 +2,11 @@
 
 
 from __future__ import annotations
+import sqlite3
 import time
+from collections.abc import Callable
 from typing import Any, Optional
-from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._holder import StoreHolder, T
 from persistence.sqlite._last_active import (
     _expected_effective_last_active, _recompute_effective_last_active_for_session, _resolve_effective_last_active_root,
 )
@@ -76,8 +78,25 @@ _TOKEN_UPDATE_ABSOLUTE_SQL = _token_update_sql(delta=False)
 
 
 _TOKEN_UPDATE_DELTA_SQL = _token_update_sql(delta=True)
-# Rows a compaction or prune archived: the prompt-cache clock's durable context generation.
-_ARCHIVED_ROWS_SQL = "SELECT COUNT(*) FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1"
+# Rows a compaction or prune archived: the prompt-cache clock's durable context generation. Read about eight
+# times per model call. The partial index holds every such row and ``active`` itself, so the pinned form reads
+# no table row: on a session with 128,000 archived rows 8 ms, where ``compacted`` looked up row by row took 190 ms.
+# Its OR term must repeat the index's WHERE clause as written, which is what proves ``compacted`` to SQLite.
+_ARCHIVED_ROWS_INDEX = "idx_messages_display_page"
+_ARCHIVED_ROWS_SQL = (f"SELECT COUNT(*) FROM messages INDEXED BY {_ARCHIVED_ROWS_INDEX}"
+                      " WHERE session_id = ? AND active = 0 AND (active = 1 OR compacted = 1)")
+_ARCHIVED_ROWS_UNINDEXED_SQL = "SELECT COUNT(*) FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1"
+
+
+def with_archived_rows_sql(run: Callable[[str], T]) -> T:
+    """``run`` with the archived-rows count; again with the unpinned form on a store without the index
+    (one an older build wrote, opened read-only and so never migrated)."""
+    try:
+        return run(_ARCHIVED_ROWS_SQL)
+    except sqlite3.OperationalError as exc:
+        if f"no such index: {_ARCHIVED_ROWS_INDEX}" not in str(exc):
+            raise
+        return run(_ARCHIVED_ROWS_UNINDEXED_SQL)
 
 
 _MODEL_USAGE_UPSERT_SQL = """INSERT INTO session_model_usage (
@@ -295,10 +314,10 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
     sessions stored before the clock existed, and only for sessions whose counters show the cache
     was ever read or written."""
     holder.flush_for_read()
-    row = holder._read_one(
+    row = with_archived_rows_sql(lambda archived: holder._read_one(
         "SELECT s.prompt_cache_clock, CASE WHEN COALESCE(s.cache_read_tokens, 0) + COALESCE(s.cache_write_tokens, 0) > 0"
         " THEN (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant'"
-        f" AND m.active = 1) END, ({_ARCHIVED_ROWS_SQL}) FROM sessions s WHERE s.id = ?", (session_id, session_id))
+        f" AND m.active = 1) END, ({archived}) FROM sessions s WHERE s.id = ?", (session_id, session_id)))
     return {"clock": row[0], "last_assistant_at": row[1], "generation": int(row[2])} if row else {}
 
 
@@ -308,7 +327,7 @@ def prompt_cache_generation(holder: StoreHolder, session_id: str) -> int:
     Every committed in-place rewrite of what the model sees archives at least one row and none
     is ever un-archived, so it only grows and survives restarts, unlike a compressor's
     in-process ``compression_count``. A rotating compaction moves to a new session id instead."""
-    row = holder._read_one(_ARCHIVED_ROWS_SQL, (session_id,))
+    row = with_archived_rows_sql(lambda sql: holder._read_one(sql, (session_id,)))
     return int(row[0]) if row else 0
 
 

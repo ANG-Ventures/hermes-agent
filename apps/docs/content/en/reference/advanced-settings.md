@@ -28,6 +28,8 @@ The second command changes the number of saved output files per job. Use `hermes
 | `agent.gateway_timeout_warning` | `900` | Warn once after this many inactive seconds without interrupting the turn. Zero disables the warning. |
 | `agent.intent_ack_continuation` | `"auto"` | Nudge a model that promises an action but calls no tool. `auto` follows the API mode. |
 | `agent.parallel_tool_call_guidance` | `true` | Include guidance about batching independent tool calls. This does not change which tools can run together. |
+| `agent.prompt_trim.drop_soul_sections` | `[]` | `SOUL.md` sections to leave out while the trim is on, by exact `##` heading. A heading the file does not have is logged and ignored. |
+| `agent.prompt_trim.enabled` | `false` | Start this profile's sessions with a shorter system prompt: one line naming `skill_search` replaces the skills index, and the task-completion and parallel-call guidance is left out. A file named `prompt-trim.off` in the profile home turns it off without a config edit. |
 | `agent.reasoning_echo` | `false` | Compatibility entry, **not** the route switch. For a proxy that needs reasoning padding, set `reasoning_echo` on the model or fallback entry. |
 | `agent.sanitizer_heal_escalation_threshold` | `3` | Number of transcript repairs in ten minutes that triggers a diagnostic notice. Zero disables escalation. |
 | `agent.task_completion_guidance` | `true` | Include guidance to complete requested work and report blockers. |

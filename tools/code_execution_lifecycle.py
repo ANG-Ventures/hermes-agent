@@ -23,6 +23,10 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
+from approval.detection.bounded_scan import scan_clock, scan_within_limit
+from approval.detection.parser_budget import ScanTimeExceeded, time_limit
+from approval.detection.scan_limits import refuse_without_room
+
 # Modules with no way to spawn, signal or exec anything. Everything else (os, sys, subprocess,
 # importlib, ctypes, asyncio, multiprocessing, shutil, pty, hermes_tools, ...) keeps the scan.
 _INERT_IMPORTS = frozenset({
@@ -129,6 +133,14 @@ def _is_inert_python(code: str) -> bool:
     return True
 
 
+_OUT_OF_ROOM = (
+    "Blocked: the lifecycle guard ran out of memory or stack before it had read this script to the end, so it was not "
+    "run. Retry it, or use a smaller, simpler script."
+)
+
+
+@refuse_without_room(lambda: _OUT_OF_ROOM)
+@time_limit(whole_command=True)
 def lifecycle_guard_rejection(code: str) -> Optional[str]:
     """Rejection text when *code* may run a gateway-lifecycle command, else None."""
     from cron.lifecycle_guard import (
@@ -138,11 +150,26 @@ def lifecycle_guard_rejection(code: str) -> Optional[str]:
         first_gateway_lifecycle_match,
     )
 
-    if not contains_gateway_lifecycle_command(code) or _is_inert_python(code):
+    # Asked first: a cell that cannot reach a process passes whatever the scan would find or not finish.
+    if _is_inert_python(code):
         return None
-    if contains_host_interpreter_kill(code):
-        return HOST_INTERPRETER_KILL_REJECTION
-    matched = first_gateway_lifecycle_match(code)
+    unsafe, refusal, _hit = scan_within_limit(lambda: (contains_gateway_lifecycle_command(code), None, None))
+    if not unsafe:
+        return None
+    if refusal:
+        return (
+            f"Blocked: the lifecycle guard could not scan this script: {refusal}. Nothing in it is known to "
+            "restart or stop the gateway, but the guard must read all of it before it may run inside the "
+            "gateway process."
+        )
+    matched = None
+    try:
+        with scan_clock():  # these two only pick the wording
+            if contains_host_interpreter_kill(code):
+                return HOST_INTERPRETER_KILL_REJECTION
+            matched = first_gateway_lifecycle_match(code)
+    except ScanTimeExceeded:
+        pass
     trigger = f" Matched `{matched[:_MAX_MATCH_CHARS]}` in the script." if matched else ""
     return (
         "Blocked: cannot restart or stop the gateway from inside the "

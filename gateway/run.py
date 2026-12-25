@@ -7744,9 +7744,9 @@ class GatewayRunner(
         so it runs atomically w.r.t. the message path between the loop's awaits.
 
         Eviction predicate (per entry, in priority order):
-          * pending sentinel  -> NEVER reap (its async setup may still be in flight).
           * live task (not done) -> NEVER reap (a real turn, any age — INV-4/AC-5).
-          * task is done()    -> reap (the slot leaked; the finally never ran — AC-4).
+          * task is done()    -> reap, a sentinel too (the finally never released it — AC-4).
+          * pending sentinel, no task -> NEVER reap (a queued boot resume holds its slot).
           * no task recorded  -> reap ONLY if entry-age > _REAP_GRACE_SECS, else keep
                                  (the registration window — AC-5b/B1-NEW).
         """
@@ -7756,13 +7756,13 @@ class GatewayRunner(
         evicted = 0
         for key, agent in list(self._running_agents.items()):
             try:
-                if agent is _AGENT_PENDING_SENTINEL:
-                    continue
                 task = tasks.get(key)
                 if task is not None:
                     if not task.done():
                         continue  # LIVE turn — never reap, any age (INV-4/AC-5)
                     reason = "task_done"
+                elif agent is _AGENT_PENDING_SENTINEL:
+                    continue
                 else:
                     age = now - float(ts.get(key, now))
                     if age <= self._REAP_GRACE_SECS:

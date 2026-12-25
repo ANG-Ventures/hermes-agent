@@ -151,11 +151,14 @@ _SECRET_HEADER_UNQUOTED_CURL_RE = re.compile(
 # for ``_PREFIX_RE`` to catch) leak verbatim from serialized request dumps. This
 # mirrors the JSON-field redaction shape, so it is applied under the same
 # ``code_file`` gate.
+# Authorization / Proxy-Authorization join here only: the raw-line passes above keep their scheme word.
+_AUTH_FIELD_NAMES = r"(?:Proxy[_-]?)?Authorization"
+_SECRET_HEADER_JSON_NAMES = rf"(?:{_SECRET_HEADER_NAMES}|{_AUTH_FIELD_NAMES})"
 _SECRET_HEADER_JSON_RE = re.compile(
     # ``(?:\\.|[^"\\])`` consumes JSON string contents escape-aware, so a value
     # containing an escaped quote (``"ab\"cd"``) is masked whole rather than
     # truncated at the embedded quote (which would leave the tail in cleartext).
-    rf'("{_SECRET_HEADER_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])+)(")',
+    rf'("{_SECRET_HEADER_JSON_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])+)(")',
     re.IGNORECASE,
 )
 
@@ -164,7 +167,7 @@ _SECRET_HEADER_JSON_RE = re.compile(
 # fallback is deliberately line-bounded and its alternatives are disjoint so
 # malformed diagnostic output cannot trigger unbounded backtracking.
 _SECRET_HEADER_JSON_UNTERMINATED_RE = re.compile(
-    rf'("{_SECRET_HEADER_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*(?:\\)?)(?=\r?\n|\Z)',
+    rf'("{_SECRET_HEADER_JSON_NAMES}"\s*:\s*")((?:\\[^\r\n]|[^"\\\r\n])*(?:\\)?)(?=\r?\n|\Z)',
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -342,6 +345,43 @@ def cookie_value_is_credential(value: str, *, qualified: bool = False) -> bool:
     return ("=" in value and not value.startswith("$")) or _should_redact_assignment(key, value, check_keyword=False)
 
 
+def is_authorization_key(key: str) -> bool:
+    """A field key, with or without its (escaped) quotes, that names an Authorization header."""
+    return re.fullmatch(_AUTH_FIELD_NAMES, key.strip("\\\"'"), re.IGNORECASE) is not None
+
+
+def is_secret_header_key(key: str) -> bool:
+    """A field key, with or without its (escaped) quotes, that names an API-key style or Authorization header."""
+    return re.fullmatch(_SECRET_HEADER_JSON_NAMES, key.strip("\\\"'"), re.IGNORECASE) is not None
+
+
+def auth_field_value_is_credential(value: str) -> bool:
+    """The raw header pass's exemptions for an Authorization field: a reference (``Bearer ${TOKEN}``) and
+    an already masked value (``Bearer ***``) stay; every other value is masked, whatever its scheme."""
+    from agent.redact import _AUTH_SCHEME_RE, _JUDGING, _is_no_credential
+    value = value.strip()
+    scheme = _AUTH_SCHEME_RE.match(value)
+    credential = value[scheme.end():] if scheme else value
+    return not (is_reference_value(credential) or _MASKED_VALUE_RE.fullmatch(credential)
+                or (_JUDGING.get() and _is_no_credential(credential)))
+
+
+# The field inside a JSON-encoded string. A Digest value holds quotes of its own at a deeper escape
+# level, so only a backslash run as long as the key's closes the value; each run is consumed whole.
+_AUTH_FIELD_ESCAPED_RE = re.compile(
+    rf'((?<!\\)(\\++)"{_AUTH_FIELD_NAMES}\2"\s*+:\s*+\2")((?:[^"\\\r\n]|(?!\2")\\++"?+)++)(\2")', re.IGNORECASE)
+
+
+def redact_escaped_authorization_fields(text: str, mask) -> str:
+    def sub(m: re.Match) -> str:
+        if not auth_field_value_is_credential(m.group(3)):
+            return m.group(0)
+        # Without its quotes and escapes: a head/tail mask must not cut through one.
+        return m.group(1) + mask(re.sub(r'[\\"]', "", m.group(3))) + m.group(4)
+
+    return _AUTH_FIELD_ESCAPED_RE.sub(sub, text)
+
+
 def json_header_value_is_credential(key: str, value: str) -> bool:
     """Gate for a JSON ``"<header>": "<value>"`` field: cookie fields follow the cookie value
     shape; an API-key header masks every value but a whole ``${API_KEY}`` / env-lookup
@@ -349,6 +389,8 @@ def json_header_value_is_credential(key: str, value: str) -> bool:
     from agent.redact import _ENV_LOOKUP_VALUE_RE, _SHELL_VAR_REF
     if "cookie" in key.lower():
         return cookie_value_is_credential(value)
+    if "authorization" in key.lower():
+        return auth_field_value_is_credential(value)
     # An earlier pass's marker keeps its vendor label (``«redacted:ghp_…»``), as main's field pass does.
     return not (value == "***" or value.startswith("«redacted") or _ENV_LOOKUP_VALUE_RE.match(value)
                 or re.fullmatch(_SHELL_VAR_REF, value))

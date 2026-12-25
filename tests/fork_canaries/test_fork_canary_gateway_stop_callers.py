@@ -124,6 +124,7 @@ NAMED = {
         "hermes_cli/_subprocess_compat.py": "_legacy_kill_process_tree kill_process_tree",
         "hermes_cli/cli_tui_mixin.py": "CLITuiMixin._tui_handle_ctrl_z",
         "hermes_cli/dashboard_procs.py": "_kill_pids_posix _reap_orphaned_desktop_local_serves",
+        "hermes_cli/gateway_chat_view.py": "GatewayChatView._stop_turn_on_kill",  # a killed `chat -q` ends itself
         "hermes_cli/gateway_runtime_service.py": "_launchd",
         "hermes_cli/goal_judge_chain.py": "_stop",
         "hermes_cli/kanban_db.py": "_reap_run_env_escapees _reap_worker_session",

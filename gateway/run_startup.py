@@ -163,10 +163,10 @@ class GatewayStartupMixin:
             active = self._startup_resume_active = set()
         active.add(session_key)
         dispatched_ok = False
-        # Explain an UNCLEAN prior death BEFORE the resumed turn runs: the only surface left when no
-        # drain ran (watchdog os._exit / SIGKILL). Best-effort, never raises.
-        await self._maybe_notify_unclean_restart(adapter, event, session_key, resume_reason)
         try:
+            # Explain an UNCLEAN prior death BEFORE the resumed turn runs: the only surface left when no drain
+            # ran (watchdog os._exit / SIGKILL). Best-effort; a cancelled send still needs the finally below.
+            await self._maybe_notify_unclean_restart(adapter, event, session_key, resume_reason)
             from gateway.run_restored_delivery import startup_resume_superseded
             if startup_resume_superseded(self, event, session_key):  # the finally releases our slot
                 # Whoever holds the slot now is no recovery turn: never leave it our protection marker.

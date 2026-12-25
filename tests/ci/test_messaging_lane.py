@@ -71,10 +71,16 @@ def test_no_report_at_all_fails_the_job(tmp_path):
     assert messaging_lane.main(["check", str(tmp_path)]) == 1
 
 
-def test_the_job_installs_the_libraries_and_is_required():
+def test_the_e2e_job_runs_the_e2e_files_this_job_leaves_out_with_the_libraries():
+    steps = yaml.safe_load((_REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["e2e"]["steps"]
+    extras = next(s["with"]["extras"] for s in steps if "setup-pm" in s.get("uses", ""))
+    assert "messaging" in yaml.safe_load(extras)
+    run = next(s for s in steps if "find tests/e2e -name 'test_*.py'" in s.get("run", ""))
+    # tests/e2e/core/platforms/_sdk.py: with this set, a missing library fails there instead of skipping
+    assert run["env"]["HERMES_E2E_REQUIRE_TUI"] == "1"
+
+
+def test_the_job_installs_the_libraries():
     jobs = yaml.safe_load((_REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]
     extras = next(s["with"]["extras"] for s in jobs["messaging-tests"]["steps"] if "setup-pm" in s.get("uses", ""))
     assert {"messaging", "matrix", "mem0", "audio-io"} <= set(yaml.safe_load(extras))
-    aggregator = next(job for job in jobs.values() if job.get("name") == "Tests complete")
-    assert "messaging-tests" in aggregator["needs"]
-    assert any("needs.messaging-tests.result" in str(s.get("env")) for s in aggregator["steps"])

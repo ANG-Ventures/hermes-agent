@@ -1,4 +1,7 @@
-"""The command substitutions a shell runs in a text, for the gateway lifecycle guard."""
+"""Quote-aware reads of a shell text for the gateway lifecycle guard: the command substitutions it runs, and the quote
+it leaves open."""
+
+from typing import Optional
 
 
 def _local_substitution_bodies(text: str) -> list[str]:
@@ -64,3 +67,25 @@ def _substitution_end(text: str, start: int) -> int:
                 return position
         position += 1
     return len(text)
+
+
+# Shell quote chars that open a data region. A `'` or `"` region makes the
+# OTHER quote char (and backticks) literal until it closes — so we track the
+# active region with a left-to-right scan rather than naive per-char counting
+# (which mis-reads a backtick nested inside a single-quoted string).
+_OPENING_QUOTES = ("'", '"')
+
+
+def _open_quote_start(s: str) -> Optional[int]:
+    """Index of the quote char that opens the region still OPEN at the end
+    of *s*, or None when all quotes are balanced. Inside an active region
+    the other quote char is literal."""
+    active: Optional[str] = None
+    start: Optional[int] = None
+    for i, ch in enumerate(s):
+        if active is None:
+            if ch in _OPENING_QUOTES:
+                active, start = ch, i
+        elif ch == active:
+            active, start = None, None
+    return start

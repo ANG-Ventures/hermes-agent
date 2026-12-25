@@ -90,7 +90,6 @@ class CapturePipeline:
         forget_fn: Optional[Callable[[str], None]],
         get_written_fn: Optional[Callable[[str], List[Dict[str, Any]]]],
         write_filters: Dict[str, Any],
-        model: str,
         breaker_open_fn: Optional[Callable[[], bool]] = None,
         alert_fn: Optional[Callable[[str], None]] = None,
         queue_path: Optional[str] = None,
@@ -126,7 +125,6 @@ class CapturePipeline:
             self._alert(
                 f"mem0 auto-capture DISABLED: gate version mismatch/absent "
                 f"(live={self._gate_version!r} expected={self._expected_version!r})")
-        self._model = model
         qp = os.path.expanduser(queue_path) if queue_path else default_queue_path()
         self._queue = CaptureQueue(qp)
         self._target = target or ""
@@ -138,7 +136,6 @@ class CapturePipeline:
             forget_fn=forget_fn,
             get_written_fn=get_written_fn,
             gate=self._gate,
-            model=model,
             write_filters=write_filters,
             breaker_open_fn=breaker_open_fn,
             alert_fn=self._alert,
@@ -205,8 +202,8 @@ class CapturePipeline:
             first_start = not self._started
             self._started = True
             if first_start:
-                logger.info("mem0 capture pipeline started (gate %s, model %s, queue depth %s)",
-                            self._gate_version, self._model, self._queue.counts())
+                logger.info("mem0 capture pipeline started (gate %s, queue depth %s)",
+                            self._gate_version, self._queue.counts())
         self._maybe_retention()
 
     def _maybe_retention(self, now: Optional[float] = None) -> Optional[threading.Thread]:

@@ -1012,6 +1012,35 @@ def test_a_cd_by_another_task_during_a_search_does_not_show_a_refused_file(tmp_p
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_cd_by_the_same_task_during_a_search_does_not_show_a_refused_file(tmp_path, monkeypatch, lane):
+    """The task leaves the Hermes home while its search there runs (a parallel tool call), so only the directory
+    the search ran in still says that ``vault`` is refused: neither the task's record nor the shell does."""
+    _bind_local(monkeypatch, tmp_path)
+    home, ws = tmp_path / ".hermes", tmp_path / "ws"
+    (home / "vault").mkdir(parents=True)
+    ws.mkdir()
+    (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
+    (home / "fine.txt").write_text("needle\n", encoding="utf-8")
+    task = f"t-own-cd-{lane}"
+    ops = _lane_ops(monkeypatch, lane, task)
+    real_search = ops.search
+
+    def search(*args, **kwargs):
+        result = real_search(*args, **kwargs)
+        record_session_cwd(task, str(ws))
+        ops.shell.env.cwd = str(ws)
+        return result
+
+    monkeypatch.setattr(ops, "search", search)
+    for shape, context in _SHAPES:
+        record_session_cwd(task, str(home))
+        ops.shell.env.cwd = str(home)
+        raw = json.dumps(_search_shape(".", task, shape, context))
+        assert "fine.txt" in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
+
+
+@pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("line_break", ["\n", "\r", "\x85", "\u2028"], ids=["LF", "CR", "NEL", "LS"])
 def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_break):
     _bind_local(monkeypatch, tmp_path)
@@ -1032,16 +1061,18 @@ def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_b
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
 def test_similar_paths_do_not_list_a_refused_folder(tmp_path, monkeypatch, lane):
-    """The shell is in a Hermes home and the task elsewhere, so only the listing itself can refuse ``vault``."""
+    """``vault/RF`` is a dead link out of the home, so the check on the path itself lets it through and only the
+    listing can refuse ``vault``."""
     _bind_local(monkeypatch, tmp_path)
     home, ws = tmp_path / ".hermes", tmp_path / "ws"
     (home / "vault").mkdir(parents=True)
     ws.mkdir()
     (ws / "open.txt").write_text("{}", encoding="utf-8")
+    (home / "vault" / "RF").symlink_to(ws / "gone.txt")
     (home / "vault" / "RFNout").symlink_to(ws / "open.txt")
-    monkeypatch.setenv("TERMINAL_CWD", str(ws))
     task = f"t-refused-parent-{lane}"
-    _lane_ops(monkeypatch, lane, task).shell.env.cwd = str(home)
+    _lane_ops(monkeypatch, lane, task)
+    record_session_cwd(task, str(home))
     assert _j(search_tool(pattern="x", path="vault/RF", task_id=task))["error"] == "Path not found: vault/RF"
 
 

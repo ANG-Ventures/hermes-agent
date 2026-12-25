@@ -7,6 +7,7 @@ last 4 characters for debuggability.
 import contextlib
 import contextvars
 import copy
+import functools
 import json
 import logging
 import math
@@ -32,12 +33,17 @@ from agent.redact_credential_stores import (
 )
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
-    _SECRET_HEADER_JSON_UNTERMINATED_RE, is_reference_value, json_header_value_is_credential,
+    _SECRET_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_NAMES, SECRET_HEADER_NAME_LIST,
+    auth_field_value_is_credential, is_authorization_key, is_reference_value, is_secret_header_key,
+    json_header_value_is_credential, redact_escaped_authorization_fields,
     redact_authorization_headers, redact_cookie_assignments, redact_header_credentials,
 )
 from agent.redact_partial_keys import _redact_partial_private_keys
 from agent.redact_hermes_home import _is_under_hermes_home
 from agent.redact_pattern_shape import _pattern_structure
+from agent.redact_secret_lists import (
+    is_credential_list_key, is_everyday_list_key, is_plain_words, redact_secret_lists,
+)
 from agent.redact_secret_sources import redact_secret_source_values
 from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
 from agent.redact_zhipu import _ZHIPU_API_KEY_RE
@@ -623,6 +629,8 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
         return False
     if check_keyword and not _key_has_secret_keyword(key):
         return False
+    if is_authorization_key(key):
+        return auth_field_value_is_credential(value)
     # A shell rc's ``SSH_AUTH_SOCK=$HOME/.ssh/agent.sock`` is configuration the agent must keep
     # readable; only password-class keys mask a path/variable reference.
     password_key = _has_word_bounded_keyword(key, _PASSWORD_KEY_RE) or _has_password_keyword(key)
@@ -658,6 +666,8 @@ _JSON_KEY_NAMES = (
     r"(?:api_?[Kk]ey|token|secret|password|pgpassword|mysql_pwd|sshpass|access_token|refresh_token|auth_token|bearer"
     r"|secret_value|raw_secret|secret_input|key_material|client[_.\-]?key[_.\-]?data"
     r"|passkey|torrent_pass|cookies?|mam_?id|cf_clearance|pass"
+    r"|(?:proxy[_\-]?)?authorization"
+    rf"|{_SECRET_HEADER_NAMES}"
     rf"|{_KEY_QUALIFIED_NAME})"
 )
 _JSON_FIELD_RE = re.compile(rf'("{_JSON_KEY_NAMES}")\s*:\s*"([^"]+)"', re.IGNORECASE)
@@ -696,6 +706,8 @@ _PYTHON_REPR_SECRET_KEYS = frozenset({
     "credential",
     "credentials",
     "authorization",
+    "proxy-authorization",
+    "proxy_authorization",
     "bearer",
     "secret_value",
     "raw_secret",
@@ -710,6 +722,7 @@ _PYTHON_REPR_SECRET_KEYS = frozenset({
     "mam_id",
     "mamid",
     "cf_clearance",
+    *SECRET_HEADER_NAME_LIST,
 })
 _PYTHON_REPR_ENV_SUFFIXES = (
     "_API_KEY",
@@ -735,7 +748,7 @@ _PYTHON_REPR_CREDENTIAL_SUFFIXES = (
     "credentials",
 )
 _PYTHON_REPR_FIELD_RE = re.compile(
-    r"'(?P<key>[A-Za-z_][A-Za-z0-9_]*)'(?P<sep>\s*:\s*)"
+    rf"'(?P<key>(?i:proxy-authorization|{_SECRET_HEADER_NAMES})|[A-Za-z_][A-Za-z0-9_]*)'(?P<sep>\s*:\s*)"
     r"(?:"
     r"(?P<single_prefix>[bB]?)'(?P<single_value>(?:\\.|[^'\\])+)'"
     r"|(?P<double_prefix>[bB]?)\"(?P<double_value>(?:\\.|[^\"\\])+)\""
@@ -1351,6 +1364,8 @@ def _redact_python_repr_fields(text: str) -> str:
         # (``'Authorization': 'Digest ***'`` → ``'***'``).
         if "***" in value or value.startswith("«redacted:"):
             return match.group(0)
+        if is_secret_header_key(key) and not json_header_value_is_credential(key, value):  # ``${API_KEY}``
+            return match.group(0)
         # Do not retain head/tail characters here: escaped repr atoms can cross
         # a slicing boundary and leave an unescaped quote behind. A full mask is
         # parseable for both str and bytes values and leaks no opaque bytes.
@@ -1387,7 +1402,9 @@ def _redact_python_diagnostic_repr_fields(text: str) -> str:
         if match is None:
             match = _PYTHON_EXCEPTION_LINE_RE.match(body_line)
         if match is not None:
-            body = _redact_python_repr_fields(match.group("body"))
+            body = redact_secret_lists(_redact_python_repr_fields(match.group("body")),
+                                       lambda key, quote: quote == "'" and is_secret_list_key(key),
+                                       lambda key, quote, item: _redact_list_item(key, quote, item, _mask_token))
             lines[index] = match.group("prefix") + _NUMERIC_FIELD_RE.sub(_redact_numeric_field, body) + ending
     return "".join(lines)
 
@@ -1554,7 +1571,7 @@ def _redact_json_string_leaf(text: str, kwargs: dict):
     return _json_dumps_literals(redacted, ensure_ascii=ascii_only)
 
 
-def redact_sensitive_json(value, *, json_strings: bool = False, **kwargs):
+def redact_sensitive_json(value, *, json_strings: bool = False, list_key: "str | None" = None, **kwargs):
     """Redact a JSON-compatible structure leaf by leaf; return a new structure.
 
     Use this instead of ``redact_sensitive_text(json.dumps(obj))`` followed by
@@ -1569,19 +1586,22 @@ def redact_sensitive_json(value, *, json_strings: bool = False, **kwargs):
 
     ``json_strings=True``: a string leaf that is itself a JSON object/array is decoded, redacted the same way
     (recursively) and re-encoded; only non-JSON strings take the text patterns (t_66d769d6).
+    ``list_key``: the credential key of the list ``value`` sits in; its credential items are masked whole.
     """
     if isinstance(value, str):
+        if list_key is not None and list_item_is_credential(list_key, value):
+            return _mask_token(value)
         if json_strings:
             nested = _redact_json_string_leaf(value, kwargs)
             if nested is not None:
                 return nested
         return redact_sensitive_text(value, **kwargs)
     if isinstance(value, dict):
-        key_rule = (
+        key_rule = _json_key_field_mask if (
             (kwargs.get("force") or _REDACT_ENABLED)
             and not kwargs.get("code_file")
             and not kwargs.get("file_read")
-        )
+        ) else None
         out = {}
         for k, v in value.items():
             new_k = redact_sensitive_text(k, **kwargs) if isinstance(k, str) else k
@@ -1592,20 +1612,16 @@ def redact_sensitive_json(value, *, json_strings: bool = False, **kwargs):
                 while f"{new_k}#{n}" in out or f"{new_k}#{n}" in value:
                     n += 1
                 new_k = f"{new_k}#{n}"
-            if (
-                key_rule
-                and isinstance(k, str)
-                and isinstance(v, str)
-                and v
-                and _JSON_KEY_FULL_RE.fullmatch(k)
-                and not _ENV_LOOKUP_VALUE_RE.match(v)
-            ):
-                out[new_k] = _mask_token(v)
-            else:
-                out[new_k] = redact_sensitive_json(v, json_strings=json_strings, **kwargs)
+            masked = key_rule(k, v) if key_rule and isinstance(k, str) and isinstance(v, str) else None
+            if masked is not None:
+                out[new_k] = masked
+                continue
+            keyed_list = key_rule and isinstance(k, str) and isinstance(v, (list, tuple)) and is_secret_list_key(k)
+            out[new_k] = redact_sensitive_json(
+                v, json_strings=json_strings, list_key=k if keyed_list else None, **kwargs)
         return out
     if isinstance(value, (list, tuple)):
-        return [redact_sensitive_json(v, json_strings=json_strings, **kwargs) for v in value]
+        return [redact_sensitive_json(v, json_strings=json_strings, list_key=list_key, **kwargs) for v in value]
     return value
 
 
@@ -1684,6 +1700,62 @@ def _json_affixed_key_secret(key: str, value: str) -> bool:
     return _is_python_repr_secret_key(_JSON_VALUE_SUFFIX_RE.sub("", key))
 
 
+def list_item_key(key: str) -> str:
+    """The credential key a list's items are checked under: a plural key (``api_keys``) holds that credential.
+    Plural ``*tokens`` lists are token-id arrays (stop_tokens, input_tokens) and keep their name."""
+    plural = key.endswith(("s", "S")) and not key[:-1].casefold().endswith("token") and not _is_numeric_secret_key(key)
+    return key[:-1] if plural and _is_numeric_secret_key(key[:-1]) else key
+
+
+def is_secret_list_key(key: str) -> bool:
+    return _list_key_rule(key) is not None
+
+
+@functools.lru_cache(maxsize=1024)  # asked for every item of a list
+def _list_key_rule(key: str) -> "tuple[str, str] | None":
+    """How the items of a list under ``key`` are judged (``header``, ``every`` item, by ``shape``) and the key name the
+    shared gate checks them under; None when the key names no credential. The two key sets in
+    agent/redact_secret_lists.py are the line between ``every`` and ``shape``."""
+    name = list_item_key(key)
+    if is_secret_header_key(key):
+        return "header", name
+    if is_everyday_list_key(key) or key.casefold() == "set-cookie":
+        return "shape", name
+    listed = is_credential_list_key(name)
+    if not listed and not _is_numeric_secret_key(name):
+        return None
+    if (_has_word_bounded_keyword(name, _STRONG_KEY_KEYWORD_RE) or _has_password_keyword(name)
+            or _is_glued_credential_env(name) or _is_qualified_key_name(name)):
+        return "every", name
+    return ("every", "secret") if listed else ("shape", name)  # the shared gate judges ``passkey`` by shape
+
+
+def list_item_is_credential(key: str, value: str) -> bool:
+    """Whether a string item of a list under ``key`` holds a credential. References (``${TOKEN}``) and masked values
+    stay under every key."""
+    found = _list_key_rule(key)
+    if not value or found is None:
+        return False
+    rule, name = found
+    if rule == "header" or ("=" in value and key.casefold() in ("cookie", "set-cookie")):
+        return json_header_value_is_credential(key, value)
+    if rule == "shape" and (not _looks_like_opaque_credential(value) or is_plain_words(value)):
+        return False
+    if value[0] == "$" and re.fullmatch(r"\$\{[A-Za-z_]\w*\}", value):  # the shared gate masks it under a password key
+        return False
+    return _should_redact_assignment(name, value, check_keyword=False)
+
+
+def _redact_list_item(key: str, quote: str, item: str, mask) -> str:
+    value = item.replace("\\", "")
+    # An escaped ``«redacted:…»`` marker is judged as the marker it is.
+    decoded = item if value == item else re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), item).replace("\\", "")
+    if not list_item_is_credential(key, decoded):
+        return item
+    # Without quotes and escapes: a head/tail mask must not cut through one. Repr fields are masked whole.
+    return "***" if quote == "'" else mask(re.sub(r"[\"']", "", value))
+
+
 def _redact_json_affixed_key(m: "re.Match[str]", mask) -> str:
     if not _json_affixed_key_secret(m.group(2), m.group(3)):
         return m.group(0)
@@ -1706,6 +1778,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     that read a secret-bearing file would hold a head/tail mask shaped like a real but
     truncated key and could write it back as a dead credential (#35519)."""
     mask = _mask_token_nonreusable if mask_nonreusable else _mask_token
+    if ":" in text and ("[" in text or "(" in text):  # first: the ``=`` passes would cut into an item
+        text = redact_secret_lists(text, lambda key, quote: is_secret_list_key(key),
+                                   lambda key, quote, item: _redact_list_item(key, quote, item, mask))
     if "=" in text and may_have_assignment_key(text):
         text = redact_cookie_assignments(text, mask)
         if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
@@ -1739,8 +1814,10 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             text = pattern.sub(lambda m: _redact_unterminated_json_string_value(m, mask=mask), text)
         redact_json = _assignment_sub(lambda g: f'{g[0]}: "{mask(g[1])}"', check_keyword=False)
         text = _JSON_FIELD_RE.sub(
-            lambda m: m.group(0) if m.group(1)[1:-1].lower() == "apikey" else redact_json(m), text)
+            # decided by the header pass above, whose value match reads past an escaped quote
+            lambda m: m.group(0) if is_secret_header_key(m.group(1)) else redact_json(m), text)
         if '\\"' in text:
+            text = redact_escaped_authorization_fields(text, mask)
             text = _JSON_FIELD_ESCAPED_RE.sub(
                 _assignment_sub(lambda g: f'{g[0]}: {g[1]}"{mask(g[2])}{g[1]}"', check_keyword=False), text)
         text = _JSON_ANY_KEY_FIELD_RE.sub(lambda m: _redact_json_affixed_key(m, mask), text)
@@ -1931,7 +2008,8 @@ _SSN_KEY_RE = re.compile(r"(?<![A-Za-z])(?:ssn|social[\s_-]?security)(?![A-Za-z]
 
 def _json_key_field_mask(key: str, value: str):
     """The serialized path's ``"password": "..."`` rule (_JSON_FIELD_RE), applied to a decoded field."""
-    if value and _JSON_KEY_FULL_RE.fullmatch(key) and not _ENV_LOOKUP_VALUE_RE.match(value):
+    if value and _JSON_KEY_FULL_RE.fullmatch(key) and not _ENV_LOOKUP_VALUE_RE.match(value) and (
+            not is_secret_header_key(key) or json_header_value_is_credential(key, value)):  # ``Bearer ${TOKEN}``
         return _mask_token(value)
     return None
 

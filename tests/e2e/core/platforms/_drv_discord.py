@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from tests.e2e.core.platforms._sdk import require_sdk
 from tests.fakes.platforms._standin import Call, Fault, Visible
 from tests.fakes.platforms.discord_standin import BOT_ID, MAX_TEXT, DiscordStandin
 
@@ -47,6 +48,7 @@ class DiscordDriver:
             self.standin.user(uid)["_in_guild"] = True
 
     def start(self) -> None:
+        require_sdk("discord")  # the gateway child runs this interpreter
         self.standin.start()
 
     def stop(self) -> None:

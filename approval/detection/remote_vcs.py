@@ -121,6 +121,6 @@ def detect_remote_writes(command: str) -> list[str]:
                     _parser_budget.check_time()
                     if description not in found and pattern_re.search(lowered):
                         found[description] = None
-    except (_parser_budget.ParserBudgetExceeded, RecursionError):
+    except (_parser_budget.ParserBudgetExceeded, MemoryError, RecursionError):
         found[_SCAN_INCOMPLETE_DESCRIPTION] = None
     return list(found)

@@ -40,10 +40,10 @@ EXEMPT_CI_JOBS: tuple[str, ...] = (
     "Generate slices",
     "Placement",
     "Run tests ${{ matrix.slice.name }}",
+    "Our runners",  # the call that runs the same slices from main's copy of the job
     "save-durations",
     "Run tests (real PTB)",
     "Run tests (messaging libraries)",
-    "Tests complete",
     "macOS-only tests (*/*)",
     "router-core-lints",
     "Lint Dockerfile (hadolint)",

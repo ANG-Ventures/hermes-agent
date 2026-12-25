@@ -22,13 +22,14 @@
 # bare repo, with a script that lives in this
 # file. The agent's instructions are factory/worker_prompt.md + factory/build_rules.md, read from
 # the workflow's own commit. Canaries without model spend: a contract line `factory-stub: marker` (column 0, outside
-# any code fence: factory/write_scope.py stub_line) commits one marker file, factory/canary/FAC-<n>.txt, which the
-# write scope must grant like any other path; `factory-stub: crash` ends with no result, `factory-stub: sleep <s>`
+# any code fence; the dispatcher reads it and sends it in `parsed`) commits one marker file,
+# factory/canary/FAC-<n>.txt, which the write scope must grant like any other path; `factory-stub: crash` ends with no result, `factory-stub: sleep <s>`
 # (capped at 900) sleeps, then marker.
 #
-# The crash cap is enforced HERE, not in the poller: the `run budget` step counts this issue's earlier runs through
-# the Actions API before any work, and at 1 + MAX_CRASH_RETRIES it answers outcome stuck, summary "over budget",
-# and exits 0 having done nothing (the poller labels the issue stuck and wakes Apollo once).
+# The crash cap: the poller counts the issue's spent attempts and sends the count (`charged`). The `run budget` step
+# refuses here, before any work: with no count, or one this job was not given by the factory App, the run fails; at
+# 1 + MAX_CRASH_RETRIES it answers outcome stuck, summary "over budget", and exits 0 having done nothing (the poller
+# labels the issue stuck and wakes Apollo once).
 #
 # Artifact `result-<run_id>-<run_attempt>` holds result.json: the WorkerResult fields of factory/contract.py
 # (job_id, outcome, pr_number, question, summary) plus head_sha and branch (what this run pushed). A run that ends
@@ -51,10 +52,10 @@ on:  # no-paths-ok: dispatch-only, no push/pull_request trigger
       review_sha: {description: "fix: the PR head the review read", required: false, type: string, default: ""}
       attempt: {description: "1-based attempt number", required: true, type: string}
       answer: {description: "an operator's answer to the previous run's question (untrusted text)", required: false, type: string, default: ""}
-      budget_after: {description: "a release (poll.py): the run id the run budget counts after", required: false, type: string, default: ""}
+      charged: {description: "attempts of the run budget spent before this run, counted by the poller", required: true, type: string}
+      parsed: {description: "the contract as the poller parsed it: {repo, patterns, stub} in JSON", required: true, type: string}
 
 permissions:
-  actions: read  # the run budget step lists this workflow's runs
   contents: write
   pull-requests: read
 
@@ -79,7 +80,7 @@ jobs:
       REVIEW_SHA: ${{ inputs.review_sha }}
       MODEL: ${{ inputs.model }}
       EFFORT: ${{ inputs.effort }}
-      BUDGET_AFTER: ${{ inputs.budget_after }}
+      CHARGED: ${{ inputs.charged }}
       RELAY_PORT: "18818"  # the relay gate's port on the runner's docker bridge gateway (ci-runners/relay-forward/)
       AGENT_WALL_S: "12600"  # 210 min: the agent's wall limit, under the job's 240
       # the factory's commit identity: its own GitHub App bot, the account that opens the PR (numeric noreply from
@@ -120,7 +121,7 @@ jobs:
 
       - name: check the ids
         env:
-          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          DISPATCHED_BY: ${{ github.actor }}  # who dispatched the run, also in a re-run: the inputs are theirs
         run: |
           set -euo pipefail
           [[ $ISSUE =~ ^FAC-[0-9]+$ && $ISSUE == "FAC-$ISSUE_NUMBER" ]] || { echo "::error::bad issue"; exit 1; }
@@ -130,10 +131,8 @@ jobs:
           [[ -z $REVIEW_SHA || $REVIEW_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad review_sha"; exit 1; }
           [[ -z $MODEL || $MODEL =~ ^[a-z0-9][a-z0-9.-]{0,63}$ ]] || { echo "::error::bad model"; exit 1; }
           [[ -z $EFFORT || $EFFORT =~ ^(low|medium|high)$ ]] || { echo "::error::bad effort"; exit 1; }
-          [[ -z $BUDGET_AFTER || $BUDGET_AFTER =~ ^[0-9]{1,19}$ ]] || { echo "::error::bad budget_after"; exit 1; }
-          # a budget reset only from the factory App (the poller's release note), never another Actions-write caller
-          [[ -z $BUDGET_AFTER || ${TRIGGERING_ACTOR:-} == "$FACTORY_GIT_NAME" ]] \
-            || { echo "::error::budget_after from ${TRIGGERING_ACTOR:-unknown}, not the factory App"; exit 1; }
+          # the count is the poller's: another Actions-write caller cannot hand the job a fresh budget
+          [[ ${DISPATCHED_BY:-} == "$FACTORY_GIT_NAME" ]] || { echo "::error::not dispatched by the factory App; no work done"; exit 1; }
           if ! { [[ -n $DEFAULT_BRANCH && $DEFAULT_BRANCH != -* ]] && git check-ref-format --branch "$DEFAULT_BRANCH" >/dev/null 2>&1; }; then
             echo "::error::bad default branch"; exit 1
           fi
@@ -153,71 +152,25 @@ jobs:
           print("private=true" if isinstance(r, dict) and r.get("private") is True else "private=false")' \
             >> "$GITHUB_OUTPUT" 2>/dev/null || echo "private=false" >> "$GITHUB_OUTPUT"
 
-      # The run budget, before any work: the cap holds whatever the poller believed. Counted from the Actions API:
-      # every attempt of the runs titled fac-<n> created before this one (ids grow), back to the newest run on the
-      # default branch that concluded success with its push step, or its "blocked result (budget boundary)" step, successful (an
-      # over-budget run concludes success too, with neither, so it never resets), or 7 days; plus this run's own
-      # earlier attempts. Stale is decided per attempt (stale fix dispatches never spend the cap): an
-      # attempt whose own jobs (/runs/{id}/attempts/{n}/jobs, never the run's latest jobs, which a re-run replaces)
-      # show the "stale result (not a fix round)" step succeeded did no work and is not counted; an earlier attempt
-      # whose jobs cannot be read counts. At BUDGET: write an "over budget" result and do nothing. A listing, or the
-      # latest attempt of a default-branch success, that cannot be read: fail, no work. BUDGET_AFTER (input
-      # budget_after, the poller's release note): runs with that id or lower are not counted.
+      # The run budget, before any work: the poller's count (CHARGED) plus this run's own earlier attempts, which a
+      # re-run adds after that count was sent (a stale one too: it cannot be told apart here). At BUDGET: write an
+      # "over budget" result and do nothing. A count that is missing or not a number fails the step: no work.
       - name: run budget
         id: budget
         env:
-          GH_TOKEN: ${{ github.token }}
           BUDGET: "3"  # 1 + MAX_CRASH_RETRIES of factory/contract.py (test_workflow.py checks they agree)
         run: |
           set -euo pipefail
-          "$FAC_PYTHON3" -I - 2>/dev/null <<'PY' || { echo "::error::run budget unreadable, no work done"; exit 1; }
-          import datetime, json, os, re, subprocess
-          repo, me, n = os.environ["GITHUB_REPOSITORY"], int(os.environ["GITHUB_RUN_ID"]), os.environ["ISSUE_NUMBER"]
-          def gh(*args):
-              p = subprocess.run([os.environ["FAC_GH"], "api", *args], capture_output=True, timeout=120)
-              if p.returncode:
-                  raise SystemExit(1)
-              return json.loads(p.stdout)
-          since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
-          pages = gh("--paginate", "--slurp",
-                     f"repos/{repo}/actions/workflows/factory-worker.yml/runs?created=>={since}&per_page=100")
-          runs = [r for p in pages for r in p["workflow_runs"]]
-          if len(runs) != pages[0]["total_count"] or len({r["id"] for r in runs}) != len(runs):
-              raise SystemExit(1)   # a short or repeated listing is not evidence
-          title = re.compile(rf"fac-{n} (build|fix) #\d+")
-          STALE = "stale result (not a fix round)"
-          def done(rid, a):   # the steps that succeeded in attempt `a` of run `rid`, read from that attempt's own jobs
-              return {s.get("name") for j in gh(f"repos/{repo}/actions/runs/{rid}/attempts/{a}/jobs")["jobs"]
-                      for s in j["steps"] if s.get("conclusion") == "success"}
-          def charged(rid, a):   # 0 for a stale attempt; 1 otherwise, and for one whose jobs cannot be read
-              try:
-                  return 0 if STALE in done(rid, a) else 1
-              except (Exception, SystemExit):
-                  return 1
-          used = sum(charged(me, a) for a in range(1, int(os.environ["GITHUB_RUN_ATTEMPT"])))
-          after = int(os.environ.get("BUDGET_AFTER") or 0)   # a release (poll.py): counted after this run
-          for r in sorted((r for r in runs if r["id"] < me and title.fullmatch(r.get("display_title") or "")),
-                          key=lambda r: r["id"], reverse=True):
-              if r["id"] <= after:
-                  break
-              last = int(r.get("run_attempt") or 1)
-              ours = r.get("event") == "workflow_dispatch" and r.get("head_branch") == os.environ["DEFAULT_BRANCH"]
-              if ours and r.get("conclusion") == "success":
-                  steps = done(r["id"], last)
-                  if steps & {"push the branch (no force)", "blocked result (budget boundary)"}:
-                      break
-                  used += STALE not in steps
-              else:
-                  used += 1
-              used += sum(charged(r["id"], a) if ours else 1 for a in range(1, last))
-          if used >= int(os.environ["BUDGET"]):
-              json.dump({"job_id": f"{os.environ['ISSUE']}#{os.environ['ATTEMPT']}", "outcome": "stuck",
-                         "pr_number": None, "question": "", "summary": "over budget", "head_sha": ""},
-                        open(os.environ["RESULT"], "w"))
-              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-                  fh.write("over=true\n")
-              print("::notice::run budget spent, no work done")
+          [[ ${CHARGED:-} =~ ^[0-9]{1,4}$ ]] || { echo "::error::no charged count, no work done"; exit 1; }
+          if (( 10#$CHARGED + GITHUB_RUN_ATTEMPT - 1 >= BUDGET )); then
+            "$FAC_PYTHON3" -I - <<'PY'
+          import json, os
+          json.dump({"job_id": f"{os.environ['ISSUE']}#{os.environ['ATTEMPT']}", "outcome": "stuck", "pr_number": None,
+                     "question": "", "summary": "over budget", "head_sha": ""}, open(os.environ["RESULT"], "w"))
           PY
+            echo "over=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::run budget spent, no work done"
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         if: steps.budget.outputs.over != 'true'
@@ -235,9 +188,10 @@ jobs:
           set -uo pipefail
           "$FAC_GIT" config user.name "$FACTORY_GIT_NAME"
           "$FAC_GIT" config user.email "$FACTORY_GIT_EMAIL"
-          # the token rides in this step's environment only, never in .git/config
+          # the token rides in this step's environment only, never in .git/config; encoded by the pinned python3 (one line)
+          B64='import base64, sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())'
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | "$FAC_PYTHON3" -I -c "$B64")"
           export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           # git names the ref in its errors: every git call that takes the branch is silenced, the message is constant.
           # The branch is named in full (refs/heads/...) and the listing must hold exactly that ref: ls-remote matches
@@ -282,8 +236,7 @@ jobs:
 
       # A fix is built only on the commit the review read: the PR head (API) AND the checked-out commit
       # (the branch step's start, and HEAD now) must both equal review_sha. Otherwise the result's outcome is `stale`
-      # (no work done, nothing pushed), and the "stale result (not a fix round)" step marks the run so the run budget
-      # does not count it.
+      # (no work done, nothing pushed), which the poller does not count against the run budget.
       - name: fix only, the PR head must still be the reviewed head
         id: stale
         if: inputs.kind == 'fix' && steps.budget.outputs.over != 'true'
@@ -312,6 +265,8 @@ jobs:
           fi
 
       # The agent's inputs, and the mode: a `factory-stub:` line in the contract picks a canary, none runs the agent.
+      # The job never parses the contract: `parsed` carries what the poller read in it (the stub line, the write scope),
+      # and its shape is checked here, before any work.
       # The contract and the answer are read from the event file, never step env: a runner prints a step's env in its
       # log preamble (a run showed the whole contract there).
       - name: agent inputs
@@ -330,17 +285,12 @@ jobs:
           open(d + "/contract.md", "w", encoding="utf-8", newline="").write(i["contract"])
           if i.get("answer"): open(d + "/answer.md", "w", encoding="utf-8", newline="").write(i["answer"])' \
             || { echo "::error::could not read the inputs"; exit 1; }
-          # the directive is read by the dispatcher's parser module (fence state included), from the workflow's commit
-          L="$RUNNER_TEMP/inputs-lib"; rm -rf "$L"; mkdir -p "$L/factory"
-          for f in __init__.py write_scope.py; do
-            "$FAC_GIT" --no-replace-objects show "$GITHUB_SHA:factory/$f" > "$L/factory/$f" 2>/dev/null \
-              || { echo "::error::could not read the contract parser"; exit 1; }
-          done
-          stub=$("$FAC_PYTHON3" -I -c 'import os, sys; sys.path.insert(0, os.environ["RUNNER_TEMP"] + "/inputs-lib")
-          from factory import write_scope
-          c = open(os.environ["RUNNER_TEMP"] + "/agent-in/contract.md", encoding="utf-8", newline="").read()
-          print(write_scope.stub_line(c) or "")') \
-            || { echo "::error::could not read the contract parser"; exit 1; }
+          stub=$("$FAC_PYTHON3" -I -c 'import json, os
+          p = json.loads(json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]["parsed"])
+          assert isinstance(p["patterns"], list) and all(isinstance(x, str) and x for x in p["patterns"])
+          assert p["stub"] is None or (isinstance(p["stub"], str) and p["stub"])
+          print(p["stub"] or "")' 2>/dev/null) \
+            || { echo "::error::no parsed contract, no work done"; exit 1; }
           case "$stub" in
             "") echo "mode=agent" >> "$GITHUB_OUTPUT" ;;
             "factory-stub: marker") echo "mode=marker" >> "$GITHUB_OUTPUT" ;;
@@ -459,8 +409,8 @@ jobs:
       - name: install the agent CLI (pinned)
         if: steps.inputs.outputs.mode == 'agent' && steps.stale.outputs.stale != 'true' && steps.budget.outputs.over != 'true'
         env:
-          CLAUDE_VERSION: "2.1.290"
-          CLAUDE_SHA256: "ea38ee1a1f946eea9bc6e97fb912dbe71fc379b25cc605d91b308afa1ca08be7"  # linux-x64
+          CLAUDE_VERSION: "2.1.354"
+          CLAUDE_SHA256: "90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5"  # linux-x64
         run: |
           set -euo pipefail
           B="$RUNNER_TEMP/agent-bin"; rm -rf "$B"; mkdir -p "$B"
@@ -516,7 +466,7 @@ jobs:
             --scratch "$RUNNER_TEMP/agent-scratch" --pyenv "$RUNNER_TEMP/agent-py"
 
       # After the agent nothing it could write is trusted: git runs in a fresh bare repo with no global or system
-      # config, the scope is read from the workflow input in the event file (not the agent's copy of the contract,
+      # config, the scope is the poller's parsed input in the event file (not the agent's copy of the contract,
       # not step env), and this script lives in this file. A changed path outside `## Write scope`
       # makes the result blocked and nothing is pushed.
       - name: collect the commits, and the write scope (the job's check)
@@ -539,11 +489,11 @@ jobs:
           "$FAC_GIT" -C "$G" -c fetch.fsckObjects=true -c transfer.fsckObjects=true \
             fetch -q --no-tags "$SRC" "+HEAD:refs/heads/agent" >/dev/null 2>&1 \
             || { echo "::error::could not read the work tree's HEAD, or an object failed fsck (crash)"; exit 1; }
-          # the scope is read and matched by the dispatcher's own module (factory/write_scope.py), from the workflow's commit
+          # the granted patterns are matched by factory/write_scope.py, from the workflow's commit
           L="$RUNNER_TEMP/collect-lib"; rm -rf "$L"; mkdir -p "$L/factory"
           for f in __init__.py write_scope.py; do
             "$FAC_GIT" -C "$GITHUB_WORKSPACE" --no-replace-objects show "$GITHUB_SHA:factory/$f" > "$L/factory/$f" 2>/dev/null \
-              || { echo "::error::could not read the contract parser"; exit 1; }
+              || { echo "::error::could not read the scope matcher"; exit 1; }
           done
           "$FAC_PYTHON3" -I - <<'PY'
           import json, os, re, subprocess, sys
@@ -574,13 +524,8 @@ jobs:
               sys.exit(0)
           def shown(b):
               return b.decode("utf-8", "backslashreplace")
-          # a stub's marker commit is checked as the agent's are (it needs a grant too); a scope the dispatcher would
-          # refuse is refused here too, before anything else is read
-          ws = write_scope.parse(json.load(open(e["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]["contract"])
-          if ws.refusal:
-              refuse(f"The contract's ## Write scope cannot be read ({ws.refusal}); the line is: "
-                     f"{write_scope.shown(ws.line)!r}. May the contract be fixed so every line of the section is "
-                     "blank, the first-line Repo: line, or one `- <path>` entry?", "the write scope is refused")
+          # a stub's marker commit is checked as the agent's are (it needs a grant too)
+          pats = json.loads(json.load(open(e["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]["parsed"])["patterns"]
           # entry modes first, for every new commit: only a regular file (100644, 100755) or a deletion is
           # pushed; a symlink (120000), a gitlink (160000) or any other mode is out of scope whatever its name
           for c in git("rev-list", f"{e['START']}..{head}").stdout.decode().split():
@@ -597,7 +542,6 @@ jobs:
           raw, new = git("diff", "--name-only", "-z", "--no-renames", e["BASE"], head).stdout, b""
           for c in git("rev-list", f"{e['START']}..{head}").stdout.decode().split():
               new += b"\0" + git("diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", c).stdout
-          pats = ws.patterns
           # paths stay lossless (surrogateescape): a malformed byte never equals a U+FFFD in the scope
           bad = None if merges else next(
               (p for p in (raw + new).decode("utf-8", "surrogateescape").split("\0")
@@ -605,16 +549,17 @@ jobs:
           if merges:
               refuse("The work has a merge commit, which the job does not push. May I redo it as plain commits?",
                      "the work has a merge commit")
-          if bad is not None:
-              bad = bad.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
-              refuse(f"Write scope: the branch changes {bad[:300]}, outside ## Write scope. May I edit it?",
-                     "a changed path is outside the write scope")
           # the job's token has no `workflows` permission, so GitHub refuses a push whose new commits touch these,
-          # granted or not; pushing anyway is a crash, and a re-run of the agent, every time
+          # granted or not; pushing anyway is a crash, and a re-run of the agent, every time.
+          # Before the scope refusal: that one asks for a grant, which cannot help here
           wf = next((p for p in new.split(b"\0") if p.startswith(b".github/workflows/")), None)
           if wf is not None:
               refuse(f"The branch changes {shown(wf)[:300]}, and the job's token may not push workflow files. May I "
                      "leave that change out, for a person to make?", "a changed path is a workflow file")
+          if bad is not None:
+              bad = bad.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+              refuse(f"Write scope: the branch changes {bad[:300]}, outside ## Write scope. May I edit it?",
+                     "a changed path is outside the write scope")
           out.write("push=true\n")
           PY
 
@@ -630,9 +575,10 @@ jobs:
           set -euo pipefail
           # The push sends only objects push.git holds, never one from a pool mirror
           unset GIT_ALTERNATE_OBJECT_DIRECTORIES
+          B64='import base64, sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())'   # as in the branch step
           GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 \
             GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | "$FAC_PYTHON3" -I -c "$B64")"
           export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           G="$RUNNER_TEMP/push.git"
           "$FAC_GIT" -C "$G" push -q --force-with-lease="refs/heads/$BRANCH:$LEASE" \
@@ -659,8 +605,6 @@ jobs:
           if "$PY3" -I -c 'import json,os,sys; r=json.load(open(os.environ["RESULT"])); sys.exit(not isinstance(r, dict))' 2>/dev/null \
              && [ "${{ job.status }}" = success ]; then
             cp "$RESULT" "$RUNNER_TEMP/out/result.json"
-            "$PY3" -I -c 'import json,os,sys; r=json.load(open(os.environ["RESULT"])); sys.stdout.write("blocked=true\n" if r.get("outcome") == "blocked" else "")' \
-              >> "$GITHUB_OUTPUT" 2>/dev/null || true
           else
             "$PY3" -I - <<'PY'
           import json, os
@@ -670,16 +614,6 @@ jobs:
           PY
             echo "crashed=true" >> "$GITHUB_OUTPUT"
           fi
-
-      # a no-op the run budget reads: a blocked result ends the crash count as a push does (the poller retries it)
-      - name: blocked result (budget boundary)
-        if: steps.result.outputs.blocked == 'true'
-        run: echo "blocked result, a run budget boundary"
-
-      # a no-op the run budget reads: a stale fix attempt (outcome `stale`) did no work and is not counted
-      - name: stale result (not a fix round)
-        if: steps.stale.outputs.stale == 'true'
-        run: echo "stale result, not counted against the run budget"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()

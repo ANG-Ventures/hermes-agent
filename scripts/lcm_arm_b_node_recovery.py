@@ -25,7 +25,7 @@ Cost rule: cheap model only (Haiku). Opus refused.
 
 Usage:
   python scripts/lcm_arm_b_node_recovery.py --profile aegis \
-    --model claude-haiku-4-5 --n 20 --filler-turns 44 --threshold 0.10 \
+    --model haiku --n 20 --filler-turns 44 --threshold 0.10 \
     --out docs/reports/lcm-qa/arm-b-node-recovery.md
 """
 
@@ -274,7 +274,7 @@ class TrialResult:
 @dataclass
 class ArmBConfig:
     profile: str = "aegis"
-    model: str = "claude-haiku-4-5"
+    model: str = "haiku"
     n: int = 20
     filler_turns: int = 44
     filler_tokens: int = 3000
@@ -868,7 +868,7 @@ def _render_md(rep: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="LCM Arm-B node-served recovery gate")
     ap.add_argument("--profile", default="aegis")
-    ap.add_argument("--model", default="claude-haiku-4-5")
+    ap.add_argument("--model", default="haiku")
     ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--filler-turns", type=int, default=44)
     ap.add_argument("--filler-tokens", type=int, default=3000)
