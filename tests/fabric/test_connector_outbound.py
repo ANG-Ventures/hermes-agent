@@ -6,6 +6,7 @@ same action, the test runs both and compares what Discord was left with.
 
 import asyncio
 import json
+import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -333,6 +334,38 @@ async def test_an_upload_needs_the_hosts_secret_and_a_size_the_contract_allows(s
 async def test_a_sent_file_is_not_kept(server, host, tmp_path):
     await _file(host, "send_document", "a.pdf", folder=tmp_path)
     assert list(server.out._uploads.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_discord_did_not_take_can_be_sent_again(server, held, host, tmp_path, monkeypatch):
+    frames, carry_out = [], server.outbound
+
+    async def seen(link, frame):
+        frames.append(frame["action"])
+        return await carry_out(link, frame)
+    server.outbound = seen
+    (tmp_path / "a.pdf").write_bytes(b"a")
+    with monkeypatch.context() as down:
+        down.setattr(held._client.channels[13], "send", AsyncMock(side_effect=ConnectionResetError("reset by peer")))
+        assert not (await host.send_document(CHAT, str(tmp_path / "a.pdf"))).success
+    again = await host._transport.send_outbound(frames[0])
+    assert again["success"], again["error"]
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[("a.pdf", b"a")]]
+    assert list(server.out._uploads.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_an_upload_survives_another_ones_removal(server, monkeypatch):
+    """A file is sent, and removed, while the next upload looks for old ones."""
+    listed = Path.iterdir
+
+    def removed_once_listed(folder):
+        for entry in list(listed(folder)):
+            shutil.rmtree(entry)
+            yield entry
+    server.out._store("sent.png", b"1")
+    monkeypatch.setattr(Path, "iterdir", removed_once_listed)
+    assert server.out._store("next.png", b"2").read_bytes() == b"2"
 
 
 # ---- buttons --------------------------------------------------------------------------------------------------------

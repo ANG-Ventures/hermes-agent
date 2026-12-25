@@ -8,6 +8,7 @@ slash commands, and one message for the images of one album.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -194,7 +195,7 @@ class DiscordOutbound:
 
     # -- files --------------------------------------------------------------------------------------------------------
     async def _receive_file(self, request: web.Request) -> web.StreamResponse:
-        """``POST /relay/media``: a session host's file, kept until its ``send_media`` frame."""
+        """``POST /relay/media``: a session host's file, kept until Discord has it."""
         try:
             self._server.authenticate(request)
         except LinkRefused as refused:
@@ -209,9 +210,10 @@ class DiscordOutbound:
         return web.json_response({"id": self._server.media.put(path), "size": len(data)})
 
     def _store(self, name: str, data: bytes) -> Path:
-        for old in self._uploads.iterdir():  # uploads whose frame never came
-            if old.stat().st_mtime < time.time() - _UPLOAD_KEEP_S:
-                shutil.rmtree(old, ignore_errors=True)
+        for old in self._uploads.iterdir():  # uploads that were never sent
+            with contextlib.suppress(FileNotFoundError):  # sent, and removed, since it was listed
+                if old.stat().st_mtime < time.time() - _UPLOAD_KEEP_S:
+                    shutil.rmtree(old, ignore_errors=True)
         folder = self._uploads / secrets.token_hex(8)  # the file keeps its own name: Discord shows it
         folder.mkdir()
         (folder / name).write_bytes(data)
@@ -230,11 +232,10 @@ class DiscordOutbound:
         path = self._server.media.get(media_id)
         if path is None:
             return _failed("the uploaded file is no longer here")
-        try:
-            return await self._send_file(action, kind, path)
-        finally:
-            if path.parent.parent == self._uploads:
-                await asyncio.to_thread(shutil.rmtree, path.parent, True)
+        answer = await self._send_file(action, kind, path)
+        if answer["success"] and path.parent.parent == self._uploads:  # else the same frame may come again
+            await asyncio.to_thread(shutil.rmtree, path.parent, True)
+        return answer
 
     async def _send_file(self, action: Frame, kind: str, path: Path) -> dict[str, Any]:
         adapter, target, caption = self._adapter, _target(action), action.get("content") or None
