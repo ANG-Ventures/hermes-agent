@@ -32,6 +32,7 @@ def test_a_driver_skips_without_its_sdk_and_fails_in_the_job_that_owns_it(monkey
 
 @pytest.mark.spawns_gateway_lookalike
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group gateway harness")
+@pytest.mark.slow_test(240, reason="boots a real gateway")
 def test_a_gateway_that_refuses_its_platform_fails_the_boot_at_once(tmp_path):
     shim = tmp_path / "shim"
     shim.mkdir()

@@ -153,7 +153,9 @@ class GatewayUnderTest:
 
     def _refused(self) -> str:
         """The gateway's own line that a platform's SDK is missing: no adapter will ever connect."""
-        return self.grep(r"Platform '.*' requirements not met", limit=1)
+        log = self.hermes_home / "logs" / "gateway.log"
+        found = re.search(r"Platform '.*' requirements not met.*", log.read_text(errors="replace")) if log.exists() else None
+        return found[0] if found else ""
 
     def stop(self, timeout: float = 60.0) -> Optional[int]:
         if self.proc is None:
