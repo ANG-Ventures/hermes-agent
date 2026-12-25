@@ -475,6 +475,8 @@ def _url_origin(url: str) -> str:
 def _write_failure_text(exc: Exception) -> str:
     """Whether a failed write was applied, for the tool reply. Names no memory id."""
     from .capture_drain import _classify_add_error, _status_from_msg
+    if getattr(exc, "not_applied", False):
+        return "The change was NOT applied. Re-issue it in a few minutes."
     code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
     why = f"HTTP {code}" if code else "no answer from the store"
     kind = _classify_add_error(exc)
@@ -3099,6 +3101,10 @@ class Mem0MemoryProvider(MemoryProvider):
         self._ledger_append({"op": op, "mode": mode, "id": mid, "rows": 0, "outcome": "not_found"})
         return {"id": mid, "outcome": "not_found", "error": str(e)}
 
+    def _delete_limits(self, client) -> dict:
+        """The argument that bounds one tool call's deletes; only Hindsight's client waits for anything."""
+        return {"limits": client.delete_limits()} if self._backend == "hindsight" else {}
+
     def _also_done(self, answer: Any) -> dict:
         """What Hindsight's delete of one fact did besides, or left undone, for the reply and the ledger: waiting writes
         of its document that were dropped, a vector that could not be made, edges left in the graph (None: not known)."""
@@ -3514,6 +3520,7 @@ class Mem0MemoryProvider(MemoryProvider):
             if not ok:
                 return tool_error(why)
         results, failure = [], None
+        limits = self._delete_limits(client)
         for mid in ids:
             try:
                 m = self._read_before(client, mid)
@@ -3525,7 +3532,7 @@ class Mem0MemoryProvider(MemoryProvider):
                                      **self._was(original), "delete_linked": delete_linked,
                                      **({"linked_to": linked_to[mid]} if mid in linked_to else {}), **forced,
                                      "outcome": "pending"})
-                said = self._also_done(client.delete(mid, delete_linked=delete_linked))
+                said = self._also_done(client.delete(mid, delete_linked=delete_linked, **limits))
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original), **said,
@@ -3698,6 +3705,7 @@ class Mem0MemoryProvider(MemoryProvider):
         """Bulk hard-delete after token+cap+floor already validated.
         Caps already enforced by caller; here we just laddered-execute."""
         results, failure = [], None
+        limits = self._delete_limits(client)
         for mid in ids:
             try:
                 m = self._read_before(client, mid)
@@ -3707,7 +3715,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 original = m.get("memory", "")
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **self._part_of(m),
                                      **self._was(original), "outcome": "pending"})
-                said = self._also_done(client.delete(mid))
+                said = self._also_done(client.delete(mid, **limits))
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})

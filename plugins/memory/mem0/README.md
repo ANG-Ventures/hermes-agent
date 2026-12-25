@@ -85,7 +85,7 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `hindsight_api_key` | | sent as a bearer token |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
-| `hindsight_curate` | off | forget and delete of a single fact ("One fact of a turn" below) |
+| `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -169,6 +169,13 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
   are refused without a request, and the store refuses them too. Without the switch the plugin reads the whole store first and
   refuses above 100,000 rows.
+- **A delete during a write** (needs `hindsight_curate`) waits for that write, by this machine's queue or by the store's worker,
+  and then deletes. The plugin waits, by asking again: the store refuses at once while a worker writes. One call waits 30 s in
+  all, for all its ids, starts no delete after 300 s, and stops when the turn is interrupted. If the write takes longer the
+  reply is "not applied, retry", and nothing was changed: a queued write that the delete had taken out is back in the queue, as
+  after every answer that says nothing was applied. Without the switch it fails at once, and the store's own refusal is an HTTP
+  500. **Limit:** a turn that another machine is sending is not seen; when one fact of it was deleted, the store refuses what
+  that machine sends.
 - **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
   being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
