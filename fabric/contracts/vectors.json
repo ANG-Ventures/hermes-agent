@@ -7,7 +7,9 @@
   "An entry with `verify: true` is a lease grant that passes validate() and that verify_grant(value, keys)",
   "refuses with exactly [reason].",
   "`keys` are test keys (UTF-8 text), public on purpose; the valid grant is signed with test-1.",
-  "`known` holds fixed answers of the hash functions; `switches` rows are read_switch(name, config) == value."
+  "`known` holds fixed answers of the hash functions; `switches` rows are read_switch(name, config) == value.",
+  "The frame header's `key` here is 64 zeros, a placeholder of the right shape: a real one is",
+  "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest."
  ],
  "keys": {"test-1": "fabric-contracts-test-key-000001", "test-2": "fabric-contracts-test-key-000002"},
  "shapes": {
@@ -325,11 +327,6 @@
      "reason": "grant: must be the grant for this batch's session_id, host and epoch"
     },
     {
-     "name": "one row twice",
-     "set": {"rows.1.message_uid": "000000000000000000000000000000a2"},
-     "reason": "rows[1].message_uid: listed twice"
-    },
-    {
      "name": "a row with no message_uid",
      "drop": ["rows.0.message_uid"],
      "reason": "rows[0]: must be a row object with a message_uid"
@@ -416,7 +413,7 @@
     "v": 1,
     "session_id": "20261224_182251_0652a376",
     "epoch": 7,
-    "key": "a00ddc819094cb87c17cebf68c4374b12f2177ab0d27e5ecb0c9b6f14de4bda7"
+    "key": "0000000000000000000000000000000000000000000000000000000000000000"
    },
    "invalid": [
     {
@@ -568,13 +565,13 @@
     "session_id": "20261224_182251_0652a376",
     "message_uid": "000000000000000000000000000000a3",
     "part": 0,
-    "key": "a00ddc819094cb87c17cebf68c4374b12f2177ab0d27e5ecb0c9b6f14de4bda7"
+    "digest": "a00ddc819094cb87c17cebf68c4374b12f2177ab0d27e5ecb0c9b6f14de4bda7"
    },
    {
     "session_id": "20261224_182251_0652a376",
     "message_uid": "000000000000000000000000000000a3",
     "part": 1,
-    "key": "411716f53a19bb6dedaacae261f6e595a3060ba3d125fdea9e2172a983e0968b"
+    "digest": "411716f53a19bb6dedaacae261f6e595a3060ba3d125fdea9e2172a983e0968b"
    }
   ]
  },
@@ -583,6 +580,10 @@
   {"name": "placement.sessions", "config": {"placement": {"sessions": "fabric"}}, "value": "fabric"},
   {"name": "placement.sessions", "config": {"placement": {"sessions": "fabrik"}}, "value": "local"},
   {"name": "placement.sessions", "config": {"placement": "fabric"}, "value": "local"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": {"mode": "fabric", "host": "msa2-3"}}}, "value": "fabric"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": {"host": "msa2-3"}}}, "value": "local"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": {"mode": {"mode": "fabric"}}}}, "value": "local"},
+  {"name": "carry", "config": {"fabric": {"carry": {"mode": true}}}, "value": false},
   {"name": "carry", "config": {}, "value": false},
   {"name": "carry", "config": {"fabric": {"carry": true}}, "value": true},
   {"name": "carry", "config": {"fabric": {"carry": "yes"}}, "value": false},

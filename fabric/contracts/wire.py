@@ -43,10 +43,11 @@ NOT_CARRIED_KINDS = ("work_tree", "file", "process", "service", "browser_identit
 SESSION_EXPORT_KEYS = ("session", "system_prompt", "tool_pin", "usage")
 
 #: name -> where it is set (``key`` inside ``where``), the values it takes, and the default. Every default is
-#: today's path. ``values`` None = a host id.
+#: today's path. ``values`` None = a host id. ``or_mapping``: the key may instead hold a mapping whose field of that
+#: name is the value (``placement.sessions: {mode: fabric, host: msa2-3}``; ``host`` is the profile's pin).
 SWITCHES: dict[str, dict[str, Any]] = {
     "placement.sessions": {"key": "placement.sessions", "where": "a profile's config.yaml",
-                           "values": ("local", "fabric"), "default": "local"},
+                           "values": ("local", "fabric"), "default": "local", "or_mapping": "mode"},
     "carry": {"key": "fabric.carry", "where": "the root config.yaml", "values": (False, True), "default": False},
     "hold": {"key": "fabric.hold", "where": "the root config.yaml", "values": (False, True), "default": False},
     "brake": {"key": "fabric.brake", "where": "the root config.yaml", "values": (False, True), "default": False},
@@ -67,7 +68,18 @@ Rule = Callable[[dict[str, Any]], Optional[str]]
 
 
 def canonical(value: Any) -> bytes:
-    """The bytes that are signed or hashed for *value*. Raises TypeError or ValueError for what JSON cannot say."""
+    """The bytes that are signed or hashed for *value*. Raises TypeError or ValueError for what JSON cannot say.
+    A key that is not a string is refused: json.dumps would write 9 as "9" but sort it as a number, so the bytes
+    would change once the value had been through JSON."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if not all(isinstance(key, str) for key in item):
+                raise TypeError("keys must be strings")
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
@@ -254,8 +266,10 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                       "runs": _list(_obj({"task_id": _ID, "run_id": _int(1), "answer": _one_of("yours", "moved")}))},
     # 4.4: `rows` are the rows after the first `older_count`; `older_digest` is rows_digest() of those older rows
     # (older_count 0 = `rows` is the whole session); `prev_hash` is batch_hash() of the batch before, "" for the first.
+    # A `message_uid` names a message, not a row: a compaction keeps the archived row and writes its copy under the
+    # same uid, so one session, and one batch, can hold several rows with one uid.
     "push_batch": {"v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "prev_hash": _HEX64_OR_EMPTY,
-                   "older_count": _int(0), "older_digest": _HEX64, "rows": _list(_ROW, unique="message_uid"),
+                   "older_count": _int(0), "older_digest": _HEX64, "rows": _list(_ROW),
                    "session_export": _obj({"session": _OBJECT, "system_prompt": _STR_OR_NULL,
                                            "tool_pin": _STR_OR_NULL, "usage": _list(_OBJECT)},
                                           optional=SESSION_EXPORT_KEYS),
@@ -378,6 +392,8 @@ def read_switch(name: str, config: Any) -> Any:
     switch, value = SWITCHES[name], config
     for part in switch["key"].split("."):
         value = value.get(part) if isinstance(value, dict) else None
+    if isinstance(value, dict):
+        value = value.get(switch.get("or_mapping"))
     if switch["values"] is None:
         errors: list[str] = []
         _HOST(value, name, errors)

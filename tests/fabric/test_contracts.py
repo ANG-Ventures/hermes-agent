@@ -78,6 +78,11 @@ def test_what_json_cannot_say_is_not_a_shape():
     batch["rows"][0]["timestamp"] = float("nan")
     assert wire.validate("push_batch", batch) == not_json
     assert wire.validate("lease_grant", dict(GRANT, hold_reason=b"")) == not_json
+    # json.dumps writes the key 9 as "9" but sorts it as a number: the hash would change once the row had been sent.
+    numbered = dict(BATCH, rows=[dict(BATCH["rows"][0], display_metadata={9: "a", 10: "b"})])
+    assert wire.validate("push_batch", numbered) == not_json
+    with pytest.raises(TypeError, match="keys must be strings"):
+        wire.rows_digest(numbered["rows"])
     assert wire.validate("lease_grant", [GRANT]) == ["value: must be an object"]
 
 
@@ -155,6 +160,18 @@ def test_digests_and_the_batch_hash_are_fixed():
                 wire.rows_digest(older[:1])}) == 4
 
 
+def test_a_compacted_session_is_a_valid_batch():
+    """In-place compaction archives a row (active 0) and writes its copy under the same message_uid, and a
+    whole-session batch carries both: the uid names the message, not the row."""
+    kept = BATCH["rows"][1]
+    rows = [dict(row, active=0, compacted=1) for row in BATCH["rows"]] + [
+        dict(kept, message_uid="e" * 32, role="user", content="[CONTEXT COMPACTION] summary"), kept]
+    assert [row["message_uid"] for row in rows].count(kept["message_uid"]) == 2
+    whole = dict(BATCH, older_count=0, older_digest=wire.rows_digest([]), rows=rows)
+    assert wire.validate("push_batch", whole) == []
+    assert wire.rows_digest(rows) != wire.rows_digest(rows[:1] + rows[2:])      # the archived row is in the digest
+
+
 def test_three_chained_batches_verify_and_a_gap_a_fork_and_a_repeat_are_named():
     second = _next_batch(BATCH, "uid-second")
     third = _next_batch(second, "uid-third")
@@ -189,13 +206,14 @@ def test_three_chained_batches_verify_and_a_gap_a_fork_and_a_repeat_are_named():
 def test_a_resent_part_has_the_first_key_and_two_parts_differ():
     first, second = KNOWN["frame_keys"]
     session, row = first["session_id"], first["message_uid"]
-    assert wire.frame_key(session, row, 0) == first["key"] == SHAPES["frame_header"]["valid"]["key"]
-    assert wire.frame_key(session, row, 1) == second["key"] != first["key"]
+    assert wire.frame_key(session, row, 0) == first["digest"]
+    assert wire.frame_key(session, row, 1) == second["digest"] != first["digest"]
     # A continuation re-sends part 0 on another computer under a higher epoch: the header changes, the key does not.
-    resent = dict(SHAPES["frame_header"]["valid"], epoch=8, key=wire.frame_key(session, row, 0))
-    assert wire.validate("frame_header", resent) == []
-    assert resent["key"] == first["key"]
-    assert len({first["key"], second["key"], wire.frame_key(session, row + "x", 0),
+    sent = dict(SHAPES["frame_header"]["valid"], session_id=session, key=wire.frame_key(session, row, 0))
+    resent = dict(sent, epoch=sent["epoch"] + 1, key=wire.frame_key(session, row, 0))
+    assert wire.validate("frame_header", sent) == wire.validate("frame_header", resent) == []
+    assert resent["key"] == sent["key"] == first["digest"]
+    assert len({first["digest"], second["digest"], wire.frame_key(session, row + "x", 0),
                 wire.frame_key(session + "x", row, 0)}) == 4
     for part in (-1, True, "0", 0.0):
         with pytest.raises(ValueError, match="part: must be a whole number >= 0"):
