@@ -133,9 +133,10 @@ class SearchResult:
     def _densify_matches(self) -> Optional[str]:
         """Lossless path-grouped text block: path once, then ``  <line>: <content>``
         rows. Relies on rg/grep emitting a file's hits consecutively. None when
-        too few matches to be worth it, or when a path would not fit on one line."""
+        too few matches to be worth it, or when a path would not fit on one line or would
+        itself read as a row (a relative root named ``  5: d``)."""
         if len(self.matches) < self._DENSIFY_MIN_MATCHES or any(
-                "".join(m.path.splitlines()) != m.path for m in self.matches):
+                "".join(m.path.splitlines()) != m.path or re.match(r"\s*\d+:", m.path) for m in self.matches):
             return None
         lines: list[str] = []
         current_path: Optional[str] = None

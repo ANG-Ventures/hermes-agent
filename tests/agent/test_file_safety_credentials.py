@@ -191,8 +191,7 @@ def test_search_tool_filters_credential_results(fake_home, tmp_path, monkeypatch
     assert str(token) not in returned_paths
     assert "public note" in raw
     assert str(safe) in returned_paths
-    assert out["_omitted"].startswith("4 result(s) omitted")
-    assert out["total_count"] == 5
+    assert "_omitted" not in out and out["total_count"] == 1  # nothing says that refused files matched
     assert out["truncated"] is True
     assert out["_hint"].startswith("Results truncated. Use offset=")
 

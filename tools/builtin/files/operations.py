@@ -34,7 +34,7 @@ from tools.builtin.files.models import (
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
-from tools.builtin.files.search import Searcher, _bundled_rg
+from tools.builtin.files.search import Refused, Searcher, _bundled_rg, _nothing_refused
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
@@ -137,7 +137,7 @@ class FileOperations(ABC):
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery") -> SearchResult:
+               order: str = "discovery", refused: Refused = _nothing_refused) -> SearchResult:
         """Search for content or files."""
 
 
@@ -1963,12 +1963,12 @@ class ShellFileOperations(FileOperations):
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery") -> SearchResult:
+               order: str = "discovery", refused: Refused = _nothing_refused) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob,
         ``target="files"``)."""
         return self.searcher.search(
             pattern, path=path, target=target, file_glob=file_glob, limit=limit,
-            offset=offset, output_mode=output_mode, context=context, order=order)
+            offset=offset, output_mode=output_mode, context=context, order=order, refused=refused)
 
     def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None, shown=()):
         return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob, shown=shown)

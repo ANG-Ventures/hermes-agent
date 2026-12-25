@@ -9,6 +9,7 @@ staleness state).
 import base64
 import binascii
 import errno
+import functools
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
 from tools.results import GUARDRAIL_REFUSAL_KEY
@@ -260,30 +261,35 @@ def _resolved_match_path(path: str, task_id: str) -> str:
         return path
 
 
-def _filter_read_blocked_search_results(result, task_id: str = "default", ran_in: str = "") -> int:
-    """Remove credential/cache/env paths from a SearchResult in-place; return the omitted count.
+def _search_refusal(task_id: str, ran_in: str) -> Callable[[str], bool]:
+    """Whether the read rules refuse a path a search printed, asked once per path.
 
     Each path is resolved against the task cwd first (search backends may
     return cwd-relative paths; the process cwd can differ), and against ``ran_in``, the directory the
     search ran in: tasks share one shell, so another task's ``cd`` moves it away from this task's cwd.
     """
-    omitted = 0
+    @functools.cache
+    def refused(path: str) -> bool:
+        return bool(get_read_block_error(_resolved_match_path(path, task_id))
+                    or (ran_in and get_read_block_error(os.path.join(ran_in, path))))
 
-    def _allowed(path: str) -> bool:
-        nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)) or (
-                ran_in and get_read_block_error(os.path.join(ran_in, path))):
-            omitted += 1
-            return False
-        return True
+    return refused
 
+
+def _filter_read_blocked_search_results(result, refused: Callable[[str], bool]) -> None:
+    """Remove ``refused`` paths from a SearchResult in-place, and from its total. The search itself already
+    left them out, before it cut the page; this holds for a backend that did not."""
     if getattr(result, "matches", None):
-        result.matches = [m for m in result.matches if _allowed(m.path)]
+        kept = [m for m in result.matches if not refused(m.path)]
+        result.total_count -= len(result.matches) - len(kept)
+        result.matches = kept
     if getattr(result, "files", None):
-        result.files = [f for f in result.files if _allowed(f)]
+        files = [f for f in result.files if not refused(f)]
+        result.total_count -= len(result.files) - len(files)
+        result.files = files
     if getattr(result, "counts", None):
-        result.counts = {f: c for f, c in result.counts.items() if _allowed(f)}
-    return omitted
+        result.total_count -= sum(c for f, c in result.counts.items() if refused(f))
+        result.counts = {f: c for f, c in result.counts.items() if not refused(f)}
 
 
 def _is_expected_write_exception(exc: Exception) -> bool:
@@ -1306,11 +1312,12 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = ops.shell.cwd
+        refused = _search_refusal(task_id, ops.shell.cwd)
         result = ops.search(
             pattern=pattern, path=path, target=target, file_glob=file_glob,
-            limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
-        omitted = _filter_read_blocked_search_results(result, task_id, ran_in)
+            limit=limit, offset=offset, output_mode=output_mode, context=context, order=order,
+            refused=refused)
+        _filter_read_blocked_search_results(result, refused)
         for m in getattr(result, "matches", None) or ():
             if getattr(m, "content", None):
                 m.content = redact_sensitive_text(
@@ -1325,11 +1332,6 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 result_dict.setdefault("files", [])
             elif target == "content" and output_mode == "content":
                 result_dict["matches"] = result.to_dict().get("matches", [])
-
-        if omitted:
-            result_dict["_omitted"] = (
-                f"{omitted} result(s) omitted because they target credential, "
-                "token, cache, or secret-bearing environment files.")
 
         # No early return on a cached miss — same rationale as the read path.
         _search_err = result_dict.get("error") or ""
@@ -1364,7 +1366,7 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
     hidden/gitignored files it skips hold more: in the live routing eval Opus re-ran every
     correct search with grep for exactly that reason. A warning means paths were skipped or
     errored, so no claim is made then; a failed hidden-file probe leaves that part unverified."""
-    if result_dict.get("error") or result_dict.get("warning") or result_dict.get("_omitted"):
+    if result_dict.get("error") or result_dict.get("warning"):
         return
     if output_mode == "count":
         # Highest first, so the per-file counts read as the ranking they are asked for.

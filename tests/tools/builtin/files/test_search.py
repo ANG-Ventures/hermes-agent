@@ -1102,10 +1102,7 @@ def test_a_refused_file_reached_through_a_link_and_dotdot_is_not_named(tmp_path,
     for i, path in enumerate((f"{work}/lnk/../auth.json,{work}/a.py", f"{work}/lnk/..,{work}/a.py")):
         hit, miss = _said_on_hit_and_miss([home / "auth.json"], "NOTE_TOKEN = 1\n", pattern,
                                           f"t-ig-lnk-{transport}-{pattern}-{i}", path)
-        if i == 0 and pattern == "NOTE_TOKEN":
-            hit = hit.replace("1 result(s) omitted because they target credential, token, cache, or secret-bearing "
-                              "environment files.", "")  # a refused file searched by its own name: main's own line
-        assert hit.strip() == miss.strip() and "match" not in hit
+        assert hit == miss and "match" not in hit
 
 
 @pytest.mark.parametrize("sep", ["\u2028", "\n", "\r"], ids=["u2028", "newline", "cr"])
@@ -1356,3 +1353,113 @@ def test_a_refused_file_does_not_move_the_hidden_file_bound(catch_all, monkeypat
     (catch_all / "dark" / "c.txt").write_text("NOTE_TOKEN = 1\n")  # the bound still holds for readable files
     said = _said(_j(search_tool("NOTE_TOKEN", path=str(catch_all), task_id=f"t-ig-bound-full-{transport}")))
     assert "not verified" in said
+
+
+# --- a refused file changes no count, page or hint (t_ed480ab5) ---------------------------------
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("readable, limit, offset", [(4, 50, 0), (4, 3, 0), (4, 4, 0), (4, 2, 2), (0, 3, 0)])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_the_whole_reply_is_the_same_whether_or_not_refused_files_match(
+        tmp_path, monkeypatch, lane, readable, limit, offset):
+    """Refused rows used to count toward ``total_count`` and take places on the page."""
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / ".hermes"
+    vault = home / "vault"
+    vault.mkdir(parents=True)
+    for i in range(readable):
+        (home / f"r{i}.txt").write_text("needle\n", encoding="utf-8")
+    refused = [vault / f"{i}.txt" for i in range(12)] + [home / "auth.json"]
+    task = f"t-same-{lane}"
+    _lane_ops(monkeypatch, lane, task)
+    for mode, context in (("content", 0), ("content", 1), ("files_only", 0), ("count", 0)):
+        replies = []
+        for text in ("needle\n", "nothing\n"):
+            for path in refused:  # the first alone fills a context page, which reads 200 rows more
+                path.write_text(text * (300 if path is refused[0] else 2), encoding="utf-8")
+            reply = _j(search_tool(pattern="needle", path=str(home), output_mode=mode, context=context,
+                                   limit=limit, offset=offset, task_id=task))
+            # Which readable files a cut page holds varies between runs of a parallel engine; how many does not.
+            for key in ("matches", "files", "counts"):
+                reply[key] = len(reply.get(key, ()))
+            replies.append(reply)
+        assert replies[0] == replies[1], (mode, context)
+        shown = max(replies[0][key] for key in ("matches", "files", "counts"))
+        assert shown == len(range(readable)[offset:offset + limit]), (mode, context)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("order", ["discovery", "modified"])
+@pytest.mark.parametrize("limit", [50, 4])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_file_listing_does_not_count_refused_names(tmp_path, monkeypatch, lane, limit, order):
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / ".hermes"
+    vault = home / "vault"
+    vault.mkdir(parents=True)
+    for i in range(4):
+        (home / f"r{i}.txt").write_text("x", encoding="utf-8")
+    ops = _lane_ops(monkeypatch, lane, f"t-list-{lane}")
+    if order == "modified":
+        if lane != "grep" and ops.searcher._modified_rg_capability_error(ops.shell.resolve_command("rg")):
+            pytest.skip("needs ripgrep 14 or newer")
+        if lane == "grep" and sys.platform == "darwin":
+            pytest.skip("needs GNU find")
+    replies = []
+    for step in range(2):
+        if step:
+            for i in range(60):
+                (vault / f"{i}.txt").write_text("x", encoding="utf-8")
+            (vault / "folder.txt").mkdir()
+        reply = _j(search_tool(pattern="*.txt", target="files", path=str(home), limit=limit, order=order,
+                               task_id=f"t-list-{lane}"))
+        reply["files"] = len(reply.get("files", ()))
+        replies.append(reply)
+    assert replies[0] == replies[1] and replies[0]["files"] == min(limit, 4)
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode-000 files")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_refused_match_beside_an_unreadable_file_reads_as_no_match(tmp_path, monkeypatch, lane):
+    """The engine then exits 2, and printed rows, refused or not, chose between two answers."""
+    _bind_local(monkeypatch, tmp_path)
+    home = tmp_path / ".hermes"
+    (home / "vault").mkdir(parents=True)
+    (home / "locked.txt").write_text("x\n", encoding="utf-8")
+    (home / "locked.txt").chmod(0)
+    task = f"t-exit2-{lane}"
+    _lane_ops(monkeypatch, lane, task)
+    for mode in ("content", "files_only", "count"):
+        replies = []
+        for text in ("needle\n", "nothing\n"):
+            (home / "vault" / "x.txt").write_text(text, encoding="utf-8")
+            replies.append(_j(search_tool(pattern="needle", path=str(home), output_mode=mode, task_id=task)))
+        assert replies[0] == replies[1] and replies[0]["total_count"] == 0, mode
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_search_that_spends_its_time_on_refused_rows_says_it_was_cut(tmp_path, monkeypatch):
+    from tools.builtin.files import search as file_search
+
+    _bind_local(monkeypatch, tmp_path)
+    vault = tmp_path / ".hermes" / "vault"
+    vault.mkdir(parents=True)
+    (vault / "x.txt").write_text("needle\n" * 50, encoding="utf-8")
+    ops = _lane_ops(monkeypatch, "native", "t-spent")
+    monkeypatch.setattr(file_search, "_SEARCH_SECONDS", 0)
+    result = ops.search("needle", path=str(vault.parent), limit=1, refused=lambda path: "/vault/" in path)
+    assert result.truncated and result.limit_reason == "search_timeout" and result.total_count == 0
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_grouped_text_is_not_used_for_a_path_that_reads_like_a_row(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    root = tmp_path / "  5: d"
+    root.mkdir()
+    (root / "a.txt").write_text("needle\n" * 5, encoding="utf-8")
+    ops = _lane_ops(monkeypatch, "native", "t-rowlike")
+    ops.shell.run(f"cd {ops.shell.quote(str(tmp_path))}")
+    reply = _j(search_tool(pattern="needle", path="  5: d", task_id="t-rowlike"))
+    assert "matches_text" not in reply and [m["path"] for m in reply["matches"]] == ["  5: d/a.txt"] * 5
