@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools import async_delegation_store as _store
-from tools.delegation_store.spill import spilled_results
+from tools.delegation_store.spill import prune_unclaimed, refusal, set_aside, spilled_results
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -738,15 +738,31 @@ def drain_profile(profile_home: Path, boot_id: str, *,
 
 
 def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> None:
-    """Write and queue every finished result whose unit gave up on the registry lock (any runtime)."""
-    for spilled in spilled_results(_store.registry_path(profile_home)):
+    """Write and queue every finished result whose unit gave up on the registry lock (any runtime).
+
+    A file goes only once the registry holds its result; one it refuses for good is set aside."""
+    path = _store.registry_path(profile_home)
+    prune_unclaimed(path)
+    for spill, spilled in spilled_results(path):
+        delegation_id = spilled["delegation_id"]
         try:
             payload = _store.append_terminal(
-                spilled["delegation_id"], spilled["attempt_id"], spilled["result"], spilled["status"],
-                profile_home=profile_home, queued_boot_id=boot_id, budget_seconds=0)
-        except TimeoutError as exc:
-            logger.warning("async_delegation_spill_pending delegation_id=%s: %s", spilled["delegation_id"], exc)
-            return  # still contended: the file stays for the next tick
+                delegation_id, spilled["attempt_id"], spilled["result"], spilled["status"],
+                profile_home=profile_home, queued_boot_id=boot_id, budget_seconds=0, from_spill=True)
+            if payload is None:
+                with _store.locked_registry(profile_home, write=False) as registry:
+                    why = refusal(registry, path, spilled)
+                if why is None:
+                    spill.unlink(missing_ok=True)
+                else:
+                    set_aside(spill, why)
+        except OSError as exc:  # a lock timeout, a full disk: the file stays for the next tick
+            logger.warning("async_delegation_spill_pending delegation_id=%s: %s", delegation_id, exc)
+            return
+        except Exception as exc:
+            logger.warning("async_delegation_spill_refused delegation_id=%s", delegation_id, exc_info=True)
+            set_aside(spill, type(exc).__name__)
+            continue
         if payload is not None:
             _put([payload], profile_home)
             out["queued"] += 1

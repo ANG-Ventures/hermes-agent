@@ -7,6 +7,7 @@ The registry was an 8.7 MB file that every state change rewrote under the lock.
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import time
@@ -102,6 +103,165 @@ def test_a_dead_runners_error_never_replaces_its_spilled_result(unit, short_wait
     assert (payload["status"], payload["summary"]) == ("completed", "finished")
 
 
+def _in_process(did, tmp_path):
+    spec = _spec(tmp_path)
+    spec["execution"]["runtime"] = "in_process"
+    record, why = store.persist_dispatch(delegation_id=did, durable_spec=spec, boot_id=BOOT, dispatched_at=time.time())
+    assert why is None
+    return record["attempt"]["attempt_id"]
+
+
+def _edit(did, **fields):
+    with store.locked_registry() as registry:
+        registry["records"][did].update(fields)
+
+
+def _drop(did):
+    with store.locked_registry() as registry:
+        del registry["records"][did]
+
+
+def _boot_and_drain(home):
+    """The next gateway: its recovery scan, then two drain ticks. What the scan re-dispatched."""
+    claimed, _ = store.claim_recoveries(current_boot_id="200:2.0", resume_enabled=True, owner_alive=lambda boot: False)
+    akb.drain_profile(home, "200:2.0")
+    akb.drain_profile(home, "200:2.0")
+    return claimed
+
+
+@pytest.mark.parametrize("contended", [True, False])
+def test_a_result_finished_across_a_shutdown_is_delivered_once_not_rerun(
+        home, tmp_path, short_waits, completions, monkeypatch, contended):
+    attempt = _in_process("d", tmp_path)
+    if contended:
+        _spill("d", attempt, monkeypatch)
+        _edit("d", state="recoverable")
+    else:  # shutdown marked the record while the finished unit was on its way to the registry
+        _edit("d", state="recoverable")
+        assert store.append_terminal("d", attempt, {"status": "completed", "summary": "finished"}, "completed") is None
+    assert len(_undelivered()) == 1
+
+    assert _boot_and_drain(home) == []
+    assert completions.get_nowait()["summary"] == "finished"
+    assert completions.empty() and _undelivered() == []
+    assert _record("d")["state"] == "done"
+
+
+def test_a_file_whose_result_the_registry_already_holds_is_removed_and_not_delivered_again(
+        home, tmp_path, completions, monkeypatch):
+    attempt = _in_process("d", tmp_path)
+    monkeypatch.setattr(spill.Path, "unlink", lambda *a, **k: None)  # killed between the write and the unlink
+    assert store.append_terminal("d", attempt, {"status": "completed", "summary": "x"}, "completed")
+    monkeypatch.undo()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert len(_undelivered()) == 1
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert _undelivered() == [] and not _unclaimed()
+
+
+def _unclaimed():
+    return sorted(store.registry_path().parent.glob("*.undelivered/unclaimed/*.json"))
+
+
+def test_fifty_refused_results_stay_on_disk_and_none_is_delivered(home, tmp_path, completions, monkeypatch, caplog):
+    def settled(status):
+        return lambda did, attempt: store.append_terminal(
+            did, attempt, {"status": status, "summary": "another answer"}, status)
+
+    breaks = set()
+    refuse = {
+        "unknown_record": lambda did, attempt: _drop(did),
+        "superseded": store.supersede_attempt,
+        "already_cancelled": lambda did, attempt: _edit(did, state="cancelled"),
+        "already_done": settled("completed"),
+        "already_failed": settled("error"),
+        "invalid_record": lambda did, attempt: None,  # its checksum is broken below
+        "unreadable": lambda did, attempt: None,
+        "ValueError": lambda did, attempt: breaks.add(did),
+    }
+    kinds = list(refuse)
+    folder = spill.spill_path(store.registry_path(), "_").parent
+    folder.mkdir(parents=True)
+    expected = {}
+    for i in range(50):
+        kind, did = kinds[i % len(kinds)], f"d{i}"
+        attempt = _in_process(did, tmp_path)
+        refuse[kind](did, attempt)
+        text = json.dumps({"delegation_id": did, "attempt_id": attempt, "status": "completed",
+                           "result": {"status": "completed", "summary": f"work {i}"}})
+        text = text[:-9] if kind == "unreadable" else text
+        spill.spill_path(store.registry_path(), attempt).write_text(text)
+        expected[text] = kind
+    path = store.registry_path()
+    raw = json.loads(path.read_text())
+    for i in range(kinds.index("invalid_record"), 50, len(kinds)):
+        raw["records"][f"d{i}"]["integrity"] = "0" * 64
+    path.write_text(json.dumps(raw))
+    real = store._terminal_payload
+
+    def payload(record, *args):
+        if record["delegation_id"] in breaks:
+            raise ValueError("cannot build an envelope")
+        return real(record, *args)
+
+    monkeypatch.setattr(store, "_terminal_payload", payload)
+    out = {"queued": 0}
+    for _ in range(3):
+        akb._deliver_spilled(home, "200:2.0", out)
+    kept = {file.read_text(): file for file in _unclaimed()}
+    assert set(kept) == set(expected) and len(kept) == 50
+    for text, kind in expected.items():
+        assert f".{kind}." in kept[text].name
+    logged = [r.getMessage() for r in caplog.records if "async_delegation_result_unclaimed " in r.getMessage()]
+    assert len(logged) == 50 and all(any(str(file) in line for line in logged) for file in kept.values())
+    assert out["queued"] == 0 and completions.empty() and _undelivered() == []
+
+
+def test_a_registry_nobody_can_read_keeps_the_result(unit, home, completions, capsys):
+    def factory(record, parent):
+        def runner():
+            store.registry_path().write_text("{ not json")
+            return {"status": "completed", "summary": "81 minutes of work"}
+        return runner
+
+    assert duw.run(runner_factory=factory, parent_factory=_parent) == 1
+    (kept,) = _undelivered()
+    assert str(kept) in capsys.readouterr().out
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    (kept,) = _unclaimed()
+    assert "81 minutes of work" in kept.read_text() and ".RegistryError." in kept.name
+
+
+def test_a_full_disk_leaves_the_result_for_the_next_tick(home, tmp_path, short_waits, completions, monkeypatch):
+    _spill("d", _in_process("d", tmp_path), monkeypatch)
+    real = store._write
+
+    def full(path, registry):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_write", full)
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert len(_undelivered()) == 1 and not _unclaimed()
+    monkeypatch.setattr(store, "_write", real)
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert completions.get_nowait()["summary"] == "finished" and _undelivered() == []
+
+
+def test_unclaimed_results_are_pruned_fourteen_days_after_the_refusal(home):
+    folder = spill.spill_path(store.registry_path(), "_").parent
+    folder.mkdir(parents=True)
+    finished_long_ago = time.time() - 40 * 86400
+    for name in ("a", "b"):
+        (folder / f"{name}.json").write_text("broken")
+        os.utime(folder / f"{name}.json", (finished_long_ago, finished_long_ago))
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    first, second = _unclaimed()
+    for file, days in ((first, 13), (second, 15)):
+        os.utime(file, (time.time() - days * 86400,) * 2)
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert _unclaimed() == [first]
+
+
 def test_a_spilled_result_is_redacted(unit, short_waits, monkeypatch):
     secret = "sk-ant-api03-" + "Ab3dEf9hIj" * 9
     _spill(unit.did, unit.attempt, monkeypatch, summary=f"the key is {secret}")
@@ -170,7 +330,8 @@ def test_dispatch_waits_out_a_busy_registry_without_blocking_other_delegation_ca
 def test_dispatch_is_refused_once_its_budget_is_spent(home, tmp_path, short_waits, monkeypatch):
     monkeypatch.setattr(spill, "DISPATCH_BUDGET_SECONDS", 0.5)
     _seed({})
-    holder = _hold_lock(2.5)
+    holder = _hold_lock(4.0)
+    assert ad.preflight_admission(max_async_children=3, durable=True)["reason"] == "registry_busy"
     out = ad.dispatch_async_delegation(
         goal="g", context=None, toolsets=None, role="leaf", model="m", session_key="k",
         runner=lambda: {"status": "completed"}, durable_spec=_spec(tmp_path), current_boot_id=BOOT)
@@ -187,6 +348,21 @@ def _nine_megabytes():
     _seed(records)
     assert store.registry_path().stat().st_size > 9_000_000
     return records
+
+
+def test_a_big_registry_does_not_delay_the_kept_file(home, tmp_path):
+    """The live 5 s lock wait: the shrink's own wait used to run first, so the file appeared after 10 s."""
+    _nine_megabytes()
+    attempt = _in_process("d", tmp_path)
+    holder = _hold_lock(7.0)
+    t0 = time.monotonic()
+    finisher = threading.Thread(
+        target=store.append_terminal, args=("d", attempt, {"status": "completed", "summary": "x"}, "completed"))
+    finisher.start()
+    assert wait_until(_undelivered, timeout=6)
+    assert time.monotonic() - t0 < 6 and holder.is_alive()
+    finisher.join(60)
+    assert _record("d")["state"] == "done" and _undelivered() == []
 
 
 def test_one_append_on_a_nine_megabyte_registry_holds_the_lock_briefly(home, tmp_path, monkeypatch):

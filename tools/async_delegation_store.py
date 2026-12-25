@@ -1210,7 +1210,7 @@ def redact_url(url: Any) -> str:
 
 
 def admission_refusal(*, profile_home: Path | None = None, max_records: int | None = None) -> str | None:
-    """Would ``persist_dispatch`` refuse a new record right now? ``registry_cap`` / ``registry_error`` / None.
+    """Would ``persist_dispatch`` refuse a new record right now? ``registry_cap`` / ``_busy`` / ``_error`` / None.
 
     A preflight, not a reservation: delegate_task asks before it builds any child, so a full or unreadable
     registry refuses the call with zero child sessions. ``persist_dispatch`` stays the binding check."""
@@ -1225,6 +1225,9 @@ def admission_refusal(*, profile_home: Path | None = None, max_records: int | No
             _prune(registry, time.time(), path, limit=record_limit - 1)
             if len(registry["records"]) >= record_limit:
                 return "registry_cap"
+    except TimeoutError as exc:
+        logger.warning("async_delegation_admission_preflight_busy path=%s reason=%s", path, exc)
+        return "registry_busy"
     except Exception as exc:
         logger.error("async_delegation_admission_preflight_failed path=%s reason=%s", path, exc)
         return "registry_error"
@@ -1479,6 +1482,7 @@ def append_terminal(
     profile_home: Path | None = None,
     queued_boot_id: Any = _OWNER_BOOT,
     budget_seconds: float | None = None,
+    from_spill: bool = False,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
@@ -1486,10 +1490,11 @@ def append_terminal(
     the event unqueued, so the owning profile's gateway queues it (boot replay or the card-end
     drain); the default stamps the attempt's owner boot.
 
-    A lock timeout never drops the result (t_d9505bf9: 81 minutes of work lost to one 5 s wait). After the
-    first one the redacted result goes to a spill file, then the lock is retried until ``budget_seconds``
-    (default ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the
-    gateway's drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back."""
+    A lock timeout never drops the result (t_d9505bf9: 81 minutes of work lost to one 5 s wait). The redacted
+    result is in a spill file until the write lands; the lock is retried until ``budget_seconds`` (default
+    ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the gateway's
+    drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back.
+    ``from_spill``: the unit finished before the shutdown that marked it ``recoverable``, so that state takes it."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1499,23 +1504,24 @@ def append_terminal(
     redacted_archive = redact_child_result(archived_result) if type(archived_result) is dict else None
     budget = spill.TERMINAL_BUDGET_SECONDS if budget_seconds is None else budget_seconds
     path = registry_path(profile_home)
-    if budget > 0:
-        shrink_registry(path)
 
     def write(timeout: float) -> dict[str, Any] | None:
         return _append_terminal_once(
             delegation_id, attempt_id, result, status, output, archived_result, redacted_archive,
-            path=path, queued_boot_id=queued_boot_id, timeout=timeout)
+            path=path, queued_boot_id=queued_boot_id, timeout=timeout,
+            open_states=("running", "recoverable") if from_spill else ("running",))
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
     return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
-                                lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget)
+                                lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
+                                prepare=lambda: shrink_registry(path))
 
 
 def _append_terminal_once(
     delegation_id: str, attempt_id: str, result: Any, status: Any, output: dict[str, Any], archived_result: Any,
     redacted_archive: dict[str, Any] | None, *, path: Path, queued_boot_id: Any, timeout: float,
+    open_states: tuple[str, ...],
 ) -> dict[str, Any] | None:
     with locked_registry(path=path, timeout=timeout) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
@@ -1523,7 +1529,7 @@ def _append_terminal_once(
         record = registry["records"].get(delegation_id)
         if not isinstance(record, dict):
             return None
-        if record.get("state") != "running" or record.get("attempt", {}).get("attempt_id") != attempt_id:
+        if record.get("state") not in open_states or record.get("attempt", {}).get("attempt_id") != attempt_id:
             logger.info(
                 "async_delegation_stale_finalize delegation_id=%s attempt_id=%s current_attempt_id=%s state=%s",
                 delegation_id,
@@ -1611,6 +1617,7 @@ def fail_attempt(
         profile_home=profile_home,
         queued_boot_id=queued_boot_id,
         budget_seconds=budget_seconds,
+        from_spill=spilled is not None,
     )
 
 
@@ -2040,7 +2047,7 @@ def claim_recoveries(
                 continue  # a stood-down child not yet confirmed dead: never run a second generation beside it
             if is_kanban_record(record):
                 continue  # its own process outlives the owner; never re-dispatched (I3)
-            if spill.spill_path(registry_path(profile_home), str(attempt.get("attempt_id") or "")).exists():
+            if spill.read_spill(spill.spill_path(registry_path(profile_home), str(attempt.get("attempt_id") or ""))):
                 continue  # it finished: the drain delivers the spilled result, never a second run
             owner = str(attempt.get("owner_boot_id") or "")
             if state == "running" and owner == current_boot_id:

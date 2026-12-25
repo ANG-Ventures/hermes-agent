@@ -1,18 +1,22 @@
 """A finished result outlives a registry lock its unit cannot take (t_d9505bf9).
 
 Two readers lost 81 and 43 minutes of work to one 5 s lock wait. The owner of a result keeps it in
-``<registry>.undelivered/<attempt>.json`` from the first timeout on, and retries; the gateway's drain
-delivers a file whose owner gave up or died. A dispatch refused by a busy lock retries here too.
+``<registry>.undelivered/<attempt>.json`` until the registry has it, and retries; the gateway's drain
+delivers a file whose owner gave up or died. The file is deleted only once the registry holds its result;
+one the registry refuses for good moves to ``unclaimed/<attempt>.<reason>.json`` and is pruned after
+``UNCLAIMED_KEEP_SECONDS``. A dispatch refused by a busy lock retries here too.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE
+from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE, read_offloaded_record
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -22,10 +26,12 @@ T = TypeVar("T")
 TERMINAL_BUDGET_SECONDS = 300.0
 #: How long a dispatch (and a unit reading its record) keeps retrying the lock before it is refused.
 DISPATCH_BUDGET_SECONDS = 60.0
+#: How long a result the registry refused stays on disk, counted from the refusal.
+UNCLAIMED_KEEP_SECONDS = 14 * 24 * 60 * 60.0
 
 
 class ResultSpilled(TimeoutError):
-    """The registry lock never came free; the finished result is in the file this message names."""
+    """The registry could not be written; the finished result is in the file this message names."""
 
 
 #: Attempts whose result THIS process is still retrying to write: their spill files are not up for pickup.
@@ -38,54 +44,114 @@ def spill_path(registry: Path, attempt_id: str) -> Path:
     return registry.with_name(f"{registry.name}.undelivered") / f"{safe}.json"
 
 
+def _parse(raw: bytes) -> dict[str, Any] | None:
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except ValueError:
+        return None
+    ok = (isinstance(data, dict) and isinstance(data.get("result"), dict) and "status" in data
+          and isinstance(data.get("delegation_id"), str) and isinstance(data.get("attempt_id"), str))
+    return data if ok else None
+
+
 def read_spill(spill: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads(spill.read_text(encoding="utf-8-sig"))
+        return _parse(spill.read_bytes())
     except FileNotFoundError:
         return None
-    except (OSError, ValueError):
+    except OSError:
         logger.warning("async_delegation_spill_unreadable path=%s", spill, exc_info=True)
         return None
-    return data if isinstance(data, dict) and isinstance(data.get("result"), dict) else None
 
 
-def spilled_results(registry: Path) -> list[dict[str, Any]]:
+def spilled_results(registry: Path) -> list[tuple[Path, dict[str, Any]]]:
     """Every spilled result no thread of this process is still retrying. No lock; empty in steady state."""
-    found = [read_spill(path) for path in sorted(spill_path(registry, "_").parent.glob("*.json"))]
-    return [data for data in found if data is not None and data.get("attempt_id") not in _writers]
+    found = []
+    for spill in sorted(spill_path(registry, "_").parent.glob("*.json")):
+        try:
+            data = _parse(spill.read_bytes())
+        except OSError:
+            continue  # delivered meanwhile, or unreadable right now: the next tick looks again
+        if data is None:
+            set_aside(spill, "unreadable")
+        elif data["attempt_id"] not in _writers:
+            found.append((spill, data))
+    return found
+
+
+def refusal(registry: dict[str, Any], path: Path, spilled: dict[str, Any]) -> str | None:
+    """Why the registry took no result from ``spilled``; None when it already holds that very result."""
+    if spilled["delegation_id"] in registry.get("_invalid_record_ids", []):
+        return "invalid_record"
+    record = registry["records"].get(spilled["delegation_id"])
+    if not isinstance(record, dict):
+        return "unknown_record"
+    if (record.get("attempt") or {}).get("attempt_id") != spilled["attempt_id"]:
+        return "superseded"
+    terminal = (read_offloaded_record(path, record) or record).get("terminal") or {}
+    return None if terminal.get("result") == spilled["result"] else f"already_{record.get('state')}"
+
+
+def set_aside(spill: Path, reason: str) -> None:
+    """Move a result the registry refused for good to ``unclaimed/``; the one log line names where it is."""
+    folder = spill.parent / "unclaimed"
+    target, n = folder / f"{spill.stem}.{reason}.json", 1
+    try:
+        folder.mkdir(mode=0o700, exist_ok=True)
+        while target.exists():
+            target, n = folder / f"{spill.stem}.{reason}.{n}.json", n + 1
+        os.utime(spill)  # the keep time runs from here
+        os.replace(spill, target)
+    except FileNotFoundError:
+        return  # another process delivered or moved it
+    except OSError:
+        logger.error("async_delegation_result_unclaimed_move_failed reason=%s path=%s", reason, spill, exc_info=True)
+        return
+    logger.error("async_delegation_result_unclaimed reason=%s path=%s", reason, target)
+
+
+def prune_unclaimed(registry: Path) -> None:
+    for kept in (spill_path(registry, "_").parent / "unclaimed").glob("*.json"):
+        with contextlib.suppress(OSError):
+            if time.time() - kept.stat().st_mtime > UNCLAIMED_KEEP_SECONDS:
+                kept.unlink()
 
 
 def _keep(spill: Path, content: dict[str, Any]) -> bool:
     try:
         spill.parent.mkdir(mode=0o700, exist_ok=True)
         atomic_json_write(spill, content, mode=0o600, fsync_dir=True)
-    except OSError:
+    except (OSError, TypeError, ValueError):
         logger.error("async_delegation_spill_failed path=%s", spill, exc_info=True)
         return False
     return True
 
 
 def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, Any], *,
-                   lock_timeout: float, budget: float) -> T:
+                   lock_timeout: float, budget: float, prepare: Callable[[], Any]) -> T:
     """``write(timeout)``, retried on a lock timeout until ``budget`` seconds are spent.
 
-    ``content`` (the redacted result) is in ``spill`` from the first timeout until the write lands. Raises
-    ``ResultSpilled`` when it never does. ``budget`` 0: one attempt, no spill, for a caller that comes back."""
+    ``content`` (the redacted result) is in ``spill`` before anything here waits (``prepare`` may, too) and until
+    the write lands; a refused write (None) leaves it there for the drain. Raises ``ResultSpilled`` when the lock
+    never came free, or at once when the registry itself cannot be read or written. ``budget`` 0: one attempt,
+    no spill, for a caller that comes back."""
     attempt_id, deadline = content["attempt_id"], time.monotonic() + budget
     timeout, kept = lock_timeout, False
     try:
+        if budget > 0:
+            _writers.add(attempt_id)
+            kept = _keep(spill, content)
+            prepare()
         while True:
             try:
                 out = write(timeout)
-                spill.unlink(missing_ok=True)
+                if out is not None:
+                    spill.unlink(missing_ok=True)
                 return out
-            except TimeoutError as exc:
-                if budget <= 0:
-                    raise
-                _writers.add(attempt_id)
-                kept = kept or _keep(spill, content)
+            except (OSError, RuntimeError) as exc:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                # Anything but a lock timeout (a full disk, a RegistryError) is not worth another try now.
+                if budget <= 0 or remaining <= 0 or not isinstance(exc, TimeoutError):
                     if not kept:
                         raise
                     raise ResultSpilled(f"result of {attempt_id} kept in {spill}: {exc}") from exc
