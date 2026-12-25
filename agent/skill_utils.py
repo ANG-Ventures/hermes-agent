@@ -401,6 +401,17 @@ def get_skill_search_roots(local: Optional[Path] = None, *, include_project: boo
     return [(t, d) for t, d in roots if not (d in seen or seen.add(d))]
 
 
+def skill_roots_identity(local: Optional[Path] = None) -> tuple[str, str]:
+    """What :func:`get_skill_search_roots` depends on besides config.yaml: the profile's skills dir and the
+    working directory. For cache keys on a turn, where checking every configured root is too slow."""
+    from agent.runtime_cwd import resolve_agent_cwd  # health: allow PLC0415 -- same lazy import as find_project_root
+    try:
+        cwd = str(resolve_agent_cwd())
+    except OSError:  # deleted working directory: no project
+        cwd = ""
+    return str(local or get_skills_dir()), cwd
+
+
 def get_all_skills_dirs() -> list[Path]:
     """Skill dirs: local ``~/.hermes/skills/`` first, then create_dir, then external.
     Trusted project dirs are NOT included (higher precedence; see get_project_skills_dirs)."""

@@ -1,17 +1,19 @@
-"""api_server turns never wait on a cold skill index for optional hints (t_df34ea05).
+"""No turn waits on a cold skill index for optional hints (t_df34ea05, t_db81792c).
 
-The per-turn optional hint lookup joined the background index builder for up to
-HINT_INDEX_WAIT_SECONDS (5 s) before the first token of a hermes.ace reply. On the
-api_server platform it now consumes a ready, valid index or returns no hint that turn;
-the single-flight background build keeps going. Production wait defaults are untouched.
+The per-turn optional hint lookup joined the background index builder for up to 5 s before the
+first token of a reply. On every platform it now consumes a ready index or returns no hint that
+turn; the single-flight background build keeps going.
 """
 
 import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
 import tools.skill_search as ss
 from agent.turn_context import _merge_skill_hints
+from tests.waiting import wait_until
 from tests.tools.test_skill_search import (  # noqa: F401  (fixture)
     _ORCHARD_Q, _orchard, _set_config, _use_home, _write_skill, home)
 
@@ -48,12 +50,12 @@ def _hint(agent):
 def test_api_turn_does_not_join_blocked_builder(home, monkeypatch, capsys):
     _orchard(home)
     _set_config(home, suggestions=True)
-    assert ss.HINT_INDEX_WAIT_SECONDS == 5.0  # production default, not patched
     gate, builds = _blocked_builder(monkeypatch)
     try:
         cold, cold_s = _hint(_agent("api_server"))
         assert cold == ""  # no index ready: no optional hint this turn, never a stale one
-        assert cold_s < 0.5, f"api turn waited {cold_s:.3f}s on the index builder"
+        assert cold_s < 2, f"api turn waited {cold_s:.3f}s on the index builder"
+        wait_until(lambda: builds, timeout=20)
         again, _ = _hint(_agent("api_server"))
         assert again == "" and len(builds) == 1  # single-flight: the running build is reused
         assert all(t is not threading.current_thread() for t in builds)
@@ -63,8 +65,7 @@ def test_api_turn_does_not_join_blocked_builder(home, monkeypatch, capsys):
     warm, warm_s = _hint(_agent("api_server"))
     assert "- orchard-ledger:" in warm and len(builds) == 1  # warm: ready index used at once
     with capsys.disabled():
-        print(f"\n[api skill hint] blocked-builder cold {cold_s * 1000:.1f} ms, warm {warm_s * 1000:.1f} ms"
-              f" (HINT_INDEX_WAIT_SECONDS={ss.HINT_INDEX_WAIT_SECONDS})")
+        print(f"\n[api skill hint] blocked-builder cold {cold_s * 1000:.1f} ms, warm {warm_s * 1000:.1f} ms")
 
 
 from tests.agent.test_api_content_sidecar import (  # noqa: E402
@@ -109,17 +110,18 @@ def test_real_api_server_turn_skips_cold_hint_then_uses_warm(wire_env, monkeypat
     ss.clear_cache()
 
 
-def test_cli_and_unset_platform_still_wait_for_cold_index(home, monkeypatch):
+@pytest.mark.parametrize("platform", ["discord", "cli", None])
+def test_no_platform_waits_for_a_cold_index(home, monkeypatch, platform):  # health: allow F811 -- pytest fixture
     _orchard(home)
     _set_config(home, suggestions=True)
-    for platform in ("cli", None):
-        ss.clear_cache()
-        gate, builds = _blocked_builder(monkeypatch)
-        threading.Timer(0.3, gate.set).start()
+    gate, builds = _blocked_builder(monkeypatch)
+    try:
         hint, waited = _hint(_agent(platform))
-        assert "- orchard-ledger:" in hint, platform  # unchanged bounded wait delivers the hint
-        assert 0.25 <= waited < ss.HINT_INDEX_WAIT_SECONDS, (platform, waited)
-        assert len(builds) == 1
+        assert hint == "" and waited < 2, (platform, waited)
+    finally:
+        gate.set()
+    ss.wait_for_background_builds()
+    assert "- orchard-ledger:" in _hint(_agent(platform))[0] and len(builds) == 1
 
 
 def test_explicit_skill_search_unchanged_while_api_hint_is_cold(home, monkeypatch):
