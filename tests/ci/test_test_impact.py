@@ -148,6 +148,43 @@ def test_prefixed_recursive_glob_is_a_repo_scanner(repo: Path, walk: str) -> Non
 
 
 @pytest.mark.parametrize(
+    "test_body",
+    [
+        "from pathlib import Path\nS = Path(__file__).parents[1] / 'scripts' / 'tree_lint.py'\n",
+        "from scripts import tree_lint\n",
+    ],
+    ids=["loaded-by-path", "imported"],
+)
+def test_test_of_a_repo_walking_script_is_a_repo_scanner(repo: Path, test_body: str) -> None:
+    # hermes-agent#1419: the walk lives in the script, not in the test file.
+    _write(
+        repo,
+        "scripts/tree_lint.py",
+        "from pathlib import Path\n"
+        "ROOT = Path(__file__).resolve().parents[1]\n"
+        "def collect():\n    return list(ROOT.rglob('*.py'))\n",
+    )
+    _write(repo, "tests/test_tree_lint.py", test_body)
+    selected = _select(repo, "pkg/other.py")
+    assert selected is not None
+    assert "tests/test_tree_lint.py" in selected
+    # scripts/tool.py does not walk the repo, so its test stays out.
+    assert "tests/test_tool.py" not in selected
+
+
+def test_agent_only_change_selects_the_boundary_lint_test(repo: Path) -> None:
+    # The real lint and its real test, in the small tree (indexing the checkout is slow).
+    for rel in ("scripts/boundary_lint.py", "tests/scripts/test_boundary_lint.py"):
+        _write(repo, rel, (_REPO / rel).read_text(encoding="utf-8"))
+    _write(repo, "agent/turn_iteration_prep.py", "X = 1\n")
+    _write(repo, "tests/test_prep.py", "import agent.turn_iteration_prep\n")
+    selected = _select(repo, "agent/turn_iteration_prep.py")
+    assert selected is not None
+    assert "tests/test_prep.py" in selected
+    assert "tests/scripts/test_boundary_lint.py" in selected
+
+
+@pytest.mark.parametrize(
     "changed",
     [
         ["tests/conftest.py"],
