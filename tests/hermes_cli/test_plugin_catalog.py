@@ -180,6 +180,17 @@ def test_newer_in_tree_pin_outranks_a_fresh_live_cache(tmp_path, monkeypatch):
     assert {e.name: e.sha for e in pc.load_catalog_live()}["shared"] == old
 
 
+def test_a_pin_to_our_own_repo_outranks_a_newer_live_catalog(tmp_path, monkeypatch):
+    """Every rebuild of the published doc is newer than our catalog commit and names upstream's repo: without the
+    rule the next `hermes plugins update` puts a plugin we carry in our own fork back on upstream's copy."""
+    ours = pc.entry_from_mapping({**_entry("shared", sha="a" * 40), "repo": "https://github.com/ANG-Ventures/plugins"}, "t")
+    _fresh_cache(tmp_path, monkeypatch, {"generated_at": "2026-09-22T10:00:00Z",
+                                         "entries": [_entry("shared")], "removed": []})
+    monkeypatch.setattr(pc, "load_catalog", lambda catalog_dir=None: [ours])
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0.0)
+    assert pc.get_live_catalog_entry("shared") == ours
+
+
 def test_live_cache_write_never_truncates_the_previous_copy(tmp_path, monkeypatch):
     """The cache is replaced atomically: a reader racing the writer (or a write that dies half-way)
     sees the whole previous document, never a truncated one."""
