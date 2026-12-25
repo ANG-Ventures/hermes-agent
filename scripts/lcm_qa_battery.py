@@ -10,8 +10,7 @@ Tiers:
   2  Statistical promotion gate (N>=180, Haiku). The only gate-eligible tier.
 
 Cost rule (PRD-7, binding): live tiers default to a CHEAP model
-(claude-haiku-4-5), never Opus. Haiku's ~200k context makes compaction fire on
-natural volume.
+(the haiku slot), never Opus.
 
 Emits a machine-readable JSON report (+ a markdown summary path) so Tier-1
 shakedown results can never be mistaken for the promotion gate.
@@ -27,7 +26,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent  # ~/.hermes/hermes-agent
-DEFAULT_MODEL = "claude-haiku-4-5"
+DEFAULT_MODEL = "haiku"
 
 # Capability -> test mapping (PRD-7 §6 N3: the non-proxy coverage bar).
 # Each entry: surface group -> the test node(s) that exercise it.
@@ -157,7 +156,7 @@ def main() -> int:
 
     if "opus" in args.model.lower():
         print("REFUSED: Opus is prohibited for LCM QA/E2E (PRD-7 cost rule). "
-              "Use a cheap model like claude-haiku-4-5.", file=sys.stderr)
+              "Use a cheap model like haiku.", file=sys.stderr)
         return 2
 
     out = Path(args.out) if args.out else (

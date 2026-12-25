@@ -1027,7 +1027,7 @@ def _canary_control(ctx: Ctx, rep: StepReport) -> str:
     """Send the canary (live) and sync its seat; returns the token the scan must find."""
     token = canary_token(ctx.live, ctx.plan)
     url = os.environ.get("BV2_CANARY_URL") or ctx.plan.get("canary_url") or "http://127.0.0.1:18810/v1/messages"
-    model = ctx.plan.get("canary_model") or "claude-haiku-4-5"
+    model = ctx.plan.get("canary_model") or "haiku"
     shown = (f"$ POST {url}  {CANARY_LANE_SRC_HEADER}: platform={token};delegate_depth=0;aux_task=-  "
              f"{CANARY_HEADER}: {token}  model={model} max_tokens=1")
     if not ctx.live:

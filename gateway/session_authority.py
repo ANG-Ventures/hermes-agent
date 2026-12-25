@@ -1349,7 +1349,7 @@ class SessionAuthority:
             row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation, *, on_stopped=None):
+    async def interrupt(self, actor, ref, generation, *, on_stopped=None, terminal_error=None):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
@@ -1373,6 +1373,9 @@ class SessionAuthority:
                         self.pending_stops[ref.session_id] = generation
                 if agent is not None:
                     self.delivered_stops[ref.session_id] = generation
+                    if terminal_error:
+                        # Before the Stop below: the turn's finalizer reads it (agent/turn_finalizer.py).
+                        agent._turn_terminal_error = (getattr(agent, '_current_turn_id', None), terminal_error)
                 # Read here: once the lock is released the turn's adoption may consume both latches.
                 stopped = generation in (self.delivered_stops.get(ref.session_id), self.pending_stops.get(ref.session_id))
         # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.

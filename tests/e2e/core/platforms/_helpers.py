@@ -139,8 +139,9 @@ class GatewayUnderTest:
         log.close()
         rig_parent_watch.track(self.proc.pid)  # own session: only this watch ends it if pytest dies first
         self.pids.append(self.proc.pid)
-        wait_until(lambda: self._ready() or self.proc.poll() is not None, "adapter connected to the stand-in",
-                   timeout=timeout, on_timeout=self.tail)
+        wait_until(lambda: self._ready() or self.proc.poll() is not None or self._refused(),
+                   "adapter connected to the stand-in", timeout=timeout, on_timeout=self.tail)
+        assert self._ready() or not self._refused(), f"the gateway has no adapter to connect: {self._refused()}"
         # Fork: until the startup restore ends, a message is queued and answered with "Still starting up" first.
         gate, opened = self.hermes_home / "logs" / "gateway.log", self._boots + 1
         wait_until(lambda: self.proc.poll() is not None or (gate.exists() and gate.read_text(errors="replace").count(
@@ -149,6 +150,10 @@ class GatewayUnderTest:
         assert self.proc.poll() is None, f"gateway exited rc={self.proc.returncode}\n{self.tail()}"
         self._boots = opened
         return self
+
+    def _refused(self) -> str:
+        """The gateway's own line that a platform's SDK is missing: no adapter will ever connect."""
+        return self.grep(r"Platform '.*' requirements not met", limit=1)
 
     def stop(self, timeout: float = 60.0) -> Optional[int]:
         if self.proc is None:

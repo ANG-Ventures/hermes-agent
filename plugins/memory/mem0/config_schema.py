@@ -59,12 +59,12 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
     "retrieval_kill": _DICT,
+    "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,
     "prefetch_rerank_gate": _DICT,
     "prefetch_rerank_gap": _DICT,
     # capture / writes
     "capture": _STR,
-    "capture_model": _STR,
     "capture_provenance": _BOOL + _STR,
     "dedup_candidate_k": _NUM,
     "dedup_cosine_threshold": _NUM,
@@ -97,6 +97,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
 # Sub-blocks: key -> accepted types. Unknown sub-keys are warnings.
 BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
     "retrieval_kill": {"rerank": _BOOL + _STR},
+    "hindsight_kill": {"rerank": _BOOL + _STR, "keyword": _BOOL + _STR},
     "prefetch_relevance_floor": {"enabled": _BOOL + _STR, "min_content_tokens": _NUM},
     "prefetch_rerank_gate": {"enabled": _BOOL + _STR, "min_rerank": _NUM, "min_rerank_specific": _NUM,
                              "specific_min_content_tokens": _NUM},

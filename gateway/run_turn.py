@@ -2359,7 +2359,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         if abandoned_context is not None:  # Keep the slot until the loop interrupts and evicts the running agent.
             abandoned_context.run(_cancel_abandoned_tasks, tracking_task, (*tasks, stream_task, tracking_task), turn_ctx, self)
             return
-        for task in filter(None, tasks):
+        # The tracker too, before any await: one cancelled below would let it refill the released slot.
+        for task in filter(None, (tracking_task, *tasks)):
             task.cancel()
         if stream_task:  # No stream consumer was created: nothing to flush, cancel instead of waiting out 5s.
             if not (stream_consumer_holder and stream_consumer_holder[0] is not None):
@@ -2375,7 +2376,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             with suppress(Exception):
                 await _stts_finally.wait_complete(timeout=2.0)
 
-        tracking_task.cancel()
         if session_key:  # Release the slot only if this run's generation still owns it (/stop or /new may own it now).
             self._release_running_agent_state(session_key, run_generation=turn_ctx.run_generation)
         if self._draining:

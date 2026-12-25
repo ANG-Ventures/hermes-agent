@@ -22,10 +22,11 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
 from agent.file_safety import (
-    get_nt_namespace_error, get_read_block_error, is_blocked_device_path, read_rules_for_pass)
+    _classify_write_denial, get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path,
+    read_rules_for_pass)
 from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.user_device.routes import current_machine_shell
-from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
+from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, OperationType, PatchShape, parse_v4a_patch, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
 from tools.builtin.files.operations import ShellFileOperations, hold_cwd
@@ -38,10 +39,10 @@ from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
-from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd
+from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd, plugin_sandbox_home
 from terminal_backends.workspace_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
-    _resolve_path_for_task)
+    _resolve_path_for_task, backend_path, names_a_home)
 from tools.builtin.files.guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_pkill_argorder_script, _check_protected_instruction_write,
@@ -174,40 +175,6 @@ def _file_ops_uses_host_paths(file_ops) -> bool:
 # must be checked).
 _V4A_SINGLE_HEADER_RE = re.compile(r'^(\*\*\*\s*(Update|Add|Delete)\s+File:\s*)(.+)$', re.MULTILINE)
 _V4A_MOVE_HEADER_RE = re.compile(r'^(\*\*\*\s*Move\s+File:\s*)(.+?)\s*->\s*(.+)$', re.MULTILINE)
-
-
-def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_to_entry: dict,
-                                      file_ops, task_id: str = "default") -> str:
-    """Rewrite V4A file headers to the resolved host paths (host backends only).
-
-    The shell layer must patch the SAME files ``patch_tool`` resolved for
-    locking/staleness, not re-resolve a relative header against its own cwd
-    (which can differ — the git-worktree cwd bug). Delete and Move headers take
-    ``path_to_entry``: they act on a symlink itself, never on its target.
-
-    In a hosted scope only a ``~`` header changes, to the sandbox's home; every other header is the
-    sandbox's to anchor and is sent as written.
-    """
-    from terminal_backends.hosted_scope import hosted_scope
-    hosted = hosted_scope() is not None
-    if not _file_ops_uses_host_paths(file_ops) and not hosted:
-        return patch
-
-    def _res(raw: str, entry: bool = False) -> str:
-        raw = raw.strip()
-        if hosted:
-            return _hosted_tilde(raw, task_id) if raw.startswith("~") else raw
-        return (path_to_entry if entry else path_to_resolved).get(raw) or raw
-
-    def _as_written(m: re.Match) -> bool:
-        return hosted and not any(g.strip().startswith("~") for g in m.groups()[1:])
-
-    patch = _V4A_SINGLE_HEADER_RE.sub(
-        lambda m: m.group(0) if _as_written(m) else f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}",
-        patch)
-    return _V4A_MOVE_HEADER_RE.sub(
-        lambda m: m.group(0) if _as_written(m)
-        else f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
 
 
 def _is_blocked_device(filepath: str, base_dir: str | PurePath | None = None) -> bool:
@@ -507,11 +474,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
             sync_manager.sync(force=True)
         except Exception:  # health: allow BLE001 -- a failed push leaves the read to report what the sandbox has
             logger.debug("Archive sync before read failed for %s", path, exc_info=True)
-    # The sandbox resolves its own ``~`` and cwd: _resolved expanded them with the host's, so a sandbox
-    # gets the path as the model gave it, like the ordinary read in read_file_tool.
-    byte_path = str(_resolved) if _file_ops_uses_host_paths(file_ops) else path
     try:
-        binary = file_ops.read_file_bytes(byte_path, max_bytes=MAX_DOCUMENT_BYTES)
+        binary = file_ops.read_file_bytes(str(_resolved), max_bytes=MAX_DOCUMENT_BYTES)
         if binary.error or binary.base64_content is None:
             raise ExtractionError(binary.error or "Document bytes unavailable")
         document_bytes = base64.b64decode(binary.base64_content, validate=True)
@@ -674,6 +638,25 @@ def _read_device_base(path: str, task_id: str) -> tuple[Path | PurePosixPath | N
         return None, True
 
 
+def _also_a_host_name(path: str, target: str) -> bool:
+    """Whether *path* is a ``~`` path the backend opens at *target*, in its own home. The checks judge *target*; what
+    they refuse or ask about for the same name in this host's home, they keep refusing and asking about."""
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
+    return target != path and names_a_home(path) and hosted_scope() is None
+
+
+def _read_target(path: str, task_id: str) -> str:
+    """The path a read of *path* judges and opens (``backend_path``). ``PermissionError`` for a ``~`` path
+    refused under this host's home (``_also_a_host_name``)."""
+    target = backend_path(path, task_id)
+    if _also_a_host_name(path, target):
+        on_host = os.path.expanduser(_resolve_or_none(path, task_id) or "")
+        # Still relative: no such user on this host.
+        if os.path.isabs(on_host) and (block_error := get_read_block_error(on_host)):
+            raise PermissionError(block_error)
+    return target
+
+
 def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
     """The denylist refusal for a read, else a host directory's listing (``ls -la``), else None.
     The denylist runs first so a protected directory is never listed."""
@@ -707,15 +690,15 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         nt_err = get_nt_namespace_error(path, verb="Read")
         if nt_err:
             return tool_error(nt_err)
-        path = _hosted_tilde(path, task_id)  # a hosted read sends the path as given: ``~`` is the sandbox's home
+        target = _read_target(path, task_id)  # judged and opened; *path* stays the model's spelling, for messages
 
-        device_base, unanchored = _read_device_base(path, task_id)
-        if _is_blocked_device(path, base_dir=device_base):
+        device_base, unanchored = _read_device_base(target, task_id)
+        if _is_blocked_device(target, base_dir=device_base):
             return tool_error(
                 f"Cannot read '{path}': this is a device file that would "
                 "block or produce infinite output.")
 
-        _resolved = PurePosixPath(path) if unanchored else _resolve_path_for_task(path, task_id)
+        _resolved = PurePosixPath(target) if unanchored else _resolve_path_for_task(target, task_id)
 
         # A read on a FIFO/socket blocks until the exec timeout: a self-shipped DoS.
         if _file_ops_uses_host_paths(_get_file_ops(task_id)):
@@ -737,6 +720,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if refused_or_listed is not None:
             return refused_or_listed
 
+        file_ops = _get_file_ops(task_id)
         extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail)
         if extracted is not None:
             return extracted
@@ -752,9 +736,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         cached_not_found = _check_not_found_cache("read", resolved_str, task_id)
         if cached_not_found is not None:
             return cached_not_found
-        file_ops = _get_file_ops(task_id)
-        read_path = resolved_str if _file_ops_uses_host_paths(file_ops) else path
-        offset = tail_offset(file_ops, read_path, tail, offset)
+        offset = tail_offset(file_ops, resolved_str, tail, offset)
 
         # Dedup: identical (path, offset, limit) on an unchanged file returns a
         # lightweight stub instead of re-sending the content.
@@ -767,8 +749,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 and version_before == cached_version and content_served_in_generation):
             return _dedup_stub_or_block(task_data, dedup_key, path)
 
-        offset, result = settle_tail(file_ops, read_path, tail, offset, limit,
-                                     file_ops.read_file(read_path, offset, limit))
+        offset, result = settle_tail(file_ops, resolved_str, tail, offset, limit,
+                                     file_ops.read_file(resolved_str, offset, limit))
         dedup_key = (resolved_str, offset, limit)
         result_dict = result.to_dict()
 
@@ -860,19 +842,42 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
         return None
 
 
-def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: str,
+def _home_write_refusal(path: str, target: str, task_id: str, cross_profile: bool) -> str | None:
+    """The write refusal for a ``~`` path under this host's home (``_also_a_host_name``). The safe root is left to the check of *target*, where the file is written."""
+    if not _also_a_host_name(path, target):
+        return None
+    if _classify_write_denial(path) not in (None, "safe_root"):
+        return get_write_denied_error(path)
+    return _check_sensitive_path(path, task_id) or (
+        None if cross_profile else _check_cross_profile_path(path, task_id))
+
+
+def _write_targets(paths: list[str], content_paths: list[str], task_id: str,
+                   cross_profile: bool) -> tuple[dict[str, str], str | None]:
+    """Each path of the call mapped to the one it opens, and the first refusal of the write guards for those."""
+    try:
+        targets = {p: backend_path(p, task_id) for p in paths}
+    except Exception as e:  # health: allow BLE001 -- any backend's connect failure; the caller returns it to the model
+        return {}, str(e)
+    return targets, _write_precheck_error(targets, [targets[p] for p in content_paths], task_id, cross_profile)
+
+
+def _write_precheck_error(targets: dict[str, str], content_paths: list[str], task_id: str,
                           cross_profile: bool) -> str | None:
     """Run the shared write/patch guards in order; return the first error string.
+    *targets* maps each path of the call to the one it opens (``backend_path``).
 
     Order matters: hard denies (sensitive path, mirror) and the corruption
     guard run before anything that could prompt the user, and ONE approval
     prompt covers every path of a multi-file patch.
     """
-    for p in paths:
+    for path, p in targets.items():
         err = _check_sensitive_path(p, task_id) or (
-            None if cross_profile else _check_cross_profile_path(p, task_id))
+            None if cross_profile else _check_cross_profile_path(p, task_id)
+        ) or _home_write_refusal(path, p, task_id, cross_profile)
         if err:
             return err
+    paths = [*targets.values(), *(path for path, p in targets.items() if _also_a_host_name(path, p))]
     for p in content_paths:
         err = _check_binary_document_write(p, task_id)
         if err:
@@ -959,8 +964,8 @@ def _note_edited(
     ledger = file_state.get_ledger()
     skip = already_recorded or set()
     for p in paths:
-        _invalidate_dedup_for_path(p, task_id)
         resolved = path_to_resolved.get(p)
+        _invalidate_dedup_for_path(resolved or p, task_id)
         if not resolved or resolved in skip:
             continue
         expected_sha = (expected_sha256_by_resolved or {}).get(resolved)
@@ -1044,12 +1049,18 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     (unadvertised in the schema; the mirror rejection error teaches it — the
     cross-PROFILE guard it was named for no longer exists).
     """
+    try:
+        target = backend_path(path, task_id)  # judged and written; *path* stays the model's spelling
+    except Exception as e:  # health: allow BLE001 -- any backend's connect failure; returned to the model
+        return tool_error(str(e))
+    judged = [target, path] if _also_a_host_name(path, target) else [target]
     # write_file checks the binary-document guard before the mirror guard.
-    err = (_check_sensitive_path(path, task_id)
-           or _check_binary_document_write(path, task_id)
-           or _check_protected_instruction_write([path], task_id)
-           or _check_approval_required_write([path], task_id)
-           or (None if cross_profile else _check_cross_profile_path(path, task_id))
+    err = (_check_sensitive_path(target, task_id)
+           or _home_write_refusal(path, target, task_id, cross_profile)
+           or _check_binary_document_write(target, task_id)
+           or _check_protected_instruction_write(judged, task_id)
+           or _check_approval_required_write(judged, task_id)
+           or (None if cross_profile else _check_cross_profile_path(target, task_id))
            or _check_pkill_argorder_script(path, content))
     if not err and _is_internal_file_tool_content(content):
         err = ("Refusing to write internal read_file display text as file content. "
@@ -1060,7 +1071,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     try:
         # Resolution failure falls back to the legacy unlocked path (the write
         # still proceeds; the per-task staleness check still runs).
-        _resolved = _resolve_or_none(path, task_id)
+        _resolved = _resolve_or_none(target, task_id)
         path_to_resolved = {path: _resolved}
         with ExitStack() as _lock:
             if _resolved:
@@ -1083,7 +1094,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 current_versions={_resolved: current_ver} if _resolved else None,
             )
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            result = file_ops.write_file(_resolved or path, content)
+            result = file_ops.write_file(_resolved or target, content)
             result_dict = result.to_dict()
             if warnings:
                 result_dict["_warning"] = warnings[0]
@@ -1092,7 +1103,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             if _resolved:
                 result_dict["resolved_path"] = _resolved
             if result_dict.get("error"):
-                _invalidate_dedup_for_path(path, task_id)
+                _invalidate_dedup_for_path(target, task_id)
                 if _resolved:
                     file_state.get_ledger().invalidate(task_id, _resolved)
             else:
@@ -1130,6 +1141,10 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
 
     headers = [(m.group(3), m.group(2) in ("Update", "Add")) for m in _V4A_SINGLE_HEADER_RE.finditer(patch)]
     headers += [(g, False) for m in _V4A_MOVE_HEADER_RE.finditer(patch) for g in (m.group(2), m.group(3))]
+    # An empty header makes the expressions above read the next header as its path, so no check would see that one.
+    seen = {raw.strip() for raw, _writes in headers}
+    if any(p not in seen for op in parse_v4a_patch(patch)[0] for p in (op.file_path, op.new_path) if p):
+        return tool_error("A '*** ... File:' header in the patch names no path. Give every header its path.")
     paths: list[str] = []
     content_paths: list[str] = []
     entry_paths: list[str] = []
@@ -1192,17 +1207,23 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _paths_to_check += collected[0]
         _content_write_paths += collected[1]
         _entry_paths = collected[2]
-    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
+    # Judged and opened: _target's values. Its keys stay the model's spelling.
+    _target, precheck_err = _write_targets(_paths_to_check, _content_write_paths, task_id, cross_profile)
     if precheck_err:
         return tool_error(precheck_err)
     try:
         # Lock paths in sorted, deduplicated order so concurrent callers with
         # overlapping multi-file patches can't deadlock (every caller locks in
         # the same order). An unresolvable path is simply not locked.
-        _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
-        _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
+        _path_to_resolved: dict[str, Optional[str]] = {
+            _p: _resolve_or_none(_target[_p], task_id) for _p in _paths_to_check}
+        _path_to_entry: dict[str, Optional[str]] = {
+            _p: _resolve_or_none(_target[_p], task_id, entry=True) for _p in _entry_paths}
         # As the headers stand now; ``PatchResult._read_refused`` judges each file again when it is read.
-        _read_refused = _any_read_refused(_path_to_resolved)
+        # A ``~`` path also under this host's home, as ``_read_target`` does.
+        _read_refused = _any_read_refused({
+            **{_target[_p]: _r for _p, _r in _path_to_resolved.items()},
+            **{_p: _resolve_or_none(_p, task_id) for _p, _t in _target.items() if _also_a_host_name(_p, _t)}})
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
@@ -1229,13 +1250,18 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                     return tool_error("path required")
                 if old_string is None or new_string is None:
                     return tool_error("old_string and new_string required")
-                _replace_target = _path_to_resolved.get(path) or path
+                _replace_target = _path_to_resolved.get(path) or _target[path]
                 result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
             else:
                 if patch is None:
                     return tool_error(PATCH_SHAPE_ERROR)
-                result = file_ops.patch_v4a(
-                    _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
+
+                def _locate(raw: str, kind: OperationType) -> str:
+                    # Delete and Move act on a symlink itself, never on its target.
+                    located = _path_to_resolved if kind in (OperationType.UPDATE, OperationType.ADD) else _path_to_entry
+                    return located.get(raw) or _target.get(raw, raw)
+
+                result = file_ops.patch_v4a(patch, _locate)
 
             result_dict = result.to_dict()
             if stale_warnings:
@@ -1288,7 +1314,8 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     """The directory this task's search runs in: its own, never the one another task's command left the
     shared shell in. It is the base a relative ``read_file`` path resolves against; in a container, where
     that base can be a host path the sandbox does not have, the directory the task's next terminal command
-    would run in. The shared shell's directory only when the task has no known absolute one."""
+    would run in. The shared shell's directory only when the task has no known one. A leading ``~`` is the remote
+    home, which only the backend can name: ``_absolute_search_cwd``."""
     from tools.terminal_tool import (  # health: allow PLC0415 -- the file tools load without it, like every import of it here
         _get_env_config, _resolve_command_cwd, resolve_task_overrides, session_cwd_key)
 
@@ -1301,6 +1328,8 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
             start = config["cwd"]
         cwd = _resolve_command_cwd(workdir=None, default_cwd=start, session_key=session_cwd_key(task_id),
                                    env_type=env_type, mounted_host=mounted, env=ops.env)
+        if cwd == "~":  # a plugin backend's default: the home that sandbox resolved
+            return plugin_sandbox_home(ops.env) or cwd
         if cwd.startswith("/"):
             return cwd
     try:
@@ -1308,7 +1337,27 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     except (OSError, ValueError, RuntimeError):
         return ops.shell.cwd
     # A sandbox path is absolute without a drive letter, also when this host is Windows.
-    return cwd if cwd.startswith("/") or os.path.isabs(cwd) else ops.shell.cwd
+    return cwd if cwd.startswith(("/", "~")) or os.path.isabs(cwd) else ops.shell.cwd
+
+
+def _absolute_search_cwd(ops: ShellFileOperations, task_id: str, path: str) -> str | None:
+    """``_search_cwd`` as one absolute path, so the search and the read checks on what it found mean the same place:
+    the backend's shell expands ``~`` to the remote home, the checks to this process's. None when the backend does
+    not say where its home is and ``path`` needs it."""
+    cwd = _search_cwd(ops, task_id)
+    if not cwd.startswith("~"):
+        return cwd
+    with hold_cwd(ops.shell, "~"):  # the shared shell's own directory may be gone
+        cwd = ops.shell.expand_path(cwd)
+    if cwd.startswith("/") and cwd.splitlines() == [cwd]:
+        return cwd
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
+    if hosted_scope() is not None and not ops.shell.cwd.startswith(("~", "/")):
+        # The hosted sandbox anchors a relative path itself, as for the other file tools. An absolute directory can
+        # be one another task's command left the shared shell in.
+        return ops.shell.cwd
+    roots = path.replace(",", " ").split()  # one string can name several paths
+    return "/" if roots and all(root.startswith("/") for root in roots) else None
 
 
 def search_tool(pattern: str, target: str = "content", path: str = ".",
@@ -1365,7 +1414,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = _search_cwd(ops, task_id)
+        ran_in = _absolute_search_cwd(ops, task_id, path)
+        if ran_in is None:
+            return tool_error(
+                f"The working directory on the active terminal backend is not known (it did not report its home "
+                f"directory), so {path!r} was not searched. cd to a directory with the terminal tool first.")
         with hold_cwd(ops.shell, ran_in):
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,

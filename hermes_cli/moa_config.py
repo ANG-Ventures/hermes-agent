@@ -20,7 +20,7 @@ def _coerce_bool(value: Any, default: bool = True) -> bool:
 DEFAULT_MOA_PRESET_NAME = "default"
 
 DEFAULT_MOA_REFERENCE_MODELS: list[dict[str, str]] = [
-    {"provider": "openai-codex", "model": "gpt-5.5"},  # fork R6; matches config_defaults
+    {"provider": "openai-codex", "model": "gpt-6.2-sol"},  # fork; matches config_defaults
     {"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"}]
 
 DEFAULT_MOA_AGGREGATOR: dict[str, str] = {
