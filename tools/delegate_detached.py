@@ -790,8 +790,12 @@ def _isolate_process_checkpoint(job_dir: Path) -> None:
         "report its result, or kill it.")
 
 
-def _child_main(job_dir: Path) -> int:
+def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
     _write_json(job_dir / "child.json", {"pid": os.getpid(), "create_time": process_create_time(os.getpid())})
+    if code_moved:  # delegation_code_pin: fail the unit once, before any child exists
+        _write_json(job_dir / "result.json", {
+            "schema_version": SCHEMA_VERSION, "status": "error", "summary": None, "error": code_moved})
+        return 0
     boot_responsible = macos_spawn.responsible_pid(os.getpid())  # unreadable once that process exits
     _isolate_process_checkpoint(job_dir)
     heartbeat = _Heartbeat(job_dir)
@@ -897,7 +901,9 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--job", required=True)
     args = parser.parse_args(argv)
     _boot_dependencies()
-    return _child_main(Path(args.job))
+    from tools.delegation_code_pin import pin_code
+
+    return _child_main(Path(args.job), code_moved=pin_code())
 
 
 if __name__ == "__main__":
