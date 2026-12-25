@@ -64,6 +64,7 @@ import urllib.parse
 GRACE_S = 30
 CONNECT_TIMEOUT_S = 30                      # connecting to the gate only; a response may take as long as it takes
 KEEPALIVE_IDLE_S = 60                       # the first keepalive probe on a silent gate connection
+ACCEPT_RETRY_S = 0.05                       # between accepts after a failed one, so a full process does not spin
 BUNDLE_WALL_S = 600
 PLACEHOLDER_KEY = "relay-gate-takes-no-key"   # not a secret: the gate drops it, the relay needs no credential
 PROMPT = ("Do the one factory job described by the files in $FACTORY_IN, following your system prompt. "
@@ -306,8 +307,11 @@ def _serve(listener: socket.socket, connect) -> None:
     while True:
         try:
             c, _ = listener.accept()
-        except OSError:
-            return
+        except OSError as e:
+            if e.errno in (errno.EBADF, errno.EINVAL):      # the listener itself is gone
+                return
+            time.sleep(ACCEPT_RETRY_S)      # out of fds for now, or that client left: the next accept may work
+            continue
         threading.Thread(target=handle, args=(c,), daemon=True).start()
 
 
