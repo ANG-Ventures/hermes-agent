@@ -6516,8 +6516,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             await self._cache_inbound_av(msg, event, video, "video file" if msg.video else "video note", "video", ".mp4", "video/mp4")
         elif msg.document and await self._cache_inbound_document(msg, event):
             return
-        if msg.voice or msg.audio:   # session_model consent: his caption and this clip, unless he forwarded them
-            event.record_said(lambda: typed_text(msg), event.media_urls, forwarded=event.metadata[inbound_record.KEY]["forwarded"])
+        if msg.voice or msg.audio:   # session_model consent: his caption and this clip, unless forwarded or an inline bot's
+            event.record_said(lambda: typed_text(msg), () if getattr(msg, "via_bot", None) else event.media_urls, forwarded=event.metadata[inbound_record.KEY]["forwarded"])
         absorb_claimed_text(self, msg, event)  # the comment sent just before this attachment joins its turn
         media_group_id = getattr(msg, "media_group_id", None)
         if media_group_id:
