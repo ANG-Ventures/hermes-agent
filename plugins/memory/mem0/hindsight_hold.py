@@ -67,7 +67,7 @@ def active() -> bool:
 
 def _lines(path: Path) -> List[str]:
     # split, not splitlines(): a fact may contain U+2028
-    return [ln for ln in path.read_text(encoding="utf-8").split("\n") if ln.strip()] if path.exists() else []
+    return [ln for ln in path.read_text(encoding="utf-8-sig").split("\n") if ln.strip()] if path.exists() else []
 
 
 def held() -> List[str]:
