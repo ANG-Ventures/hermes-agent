@@ -181,7 +181,11 @@ def _is_read_only_state_compat_check(command: list[str]) -> bool:
 
 def _is_read_only_launch_diagnostic(command: list[str]) -> bool:
     """Whether *command* is a read-only recovery/preflight diagnostic that skips launch completion."""
-    return command[:2] == ["gateway", "status"] or _is_read_only_state_compat_check(command)
+    return (command[:2] == ["gateway", "status"]
+            # The Desktop's daily update probe (`--run-module hermes_cli.source_check`): asking about
+            # an update must not rebuild the install, nor re-select its tools in the shared store.
+            or command[:1] == ["hermes_cli.source_check"]
+            or _is_read_only_state_compat_check(command))
 
 
 def completion_pending_path(project_root: Path) -> Path:
