@@ -53,7 +53,8 @@ def _kill(mode, grace, *repeats):
     env.pop("HERMES_SIGTERM_GRACE", None)
     if grace is not None:
         env["HERMES_SIGTERM_GRACE"] = grace
-    proc = subprocess.Popen([sys.executable, "-c", _CHILD, mode], env=env, stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen([sys.executable, "-c", _CHILD, mode], env=env,
+                            stdout=subprocess.PIPE, text=True, encoding="utf-8")
     try:
         assert proc.stdout.readline() == "ready\n"
         begin = time.monotonic()

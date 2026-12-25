@@ -67,7 +67,7 @@ class _Provider(BaseHTTPRequestHandler):
 class _HeldThenAnswers(_Provider):
     """Holds every completion until ``release``, then answers it."""
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         self.rfile.read(int(self.headers.get("content-length") or 0))
         if "chat/completions" not in self.path:
             self.send_error(404)
@@ -166,7 +166,7 @@ def test_killing_a_queued_one_shot_leaves_the_other_clients_turn_running(tmp_pat
     def client(text, *argv):
         clients.append(subprocess.Popen(
             [sys.executable, str(REPO / "hermes"), "chat", "-q", text, *fmt, *argv], cwd=home, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True))
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", start_new_session=True))
         return clients[-1]
 
     def admissions():
