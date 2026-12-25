@@ -402,7 +402,9 @@ def test_steer_delivered_after_persist_is_removed_from_the_one_record(
 
 # Momus r2 RC-6: the exit callback runs in a fresh copy of the owner context --
 @pytest.mark.parametrize("exit_path", ["immediate", "worker_thread"])
-def test_exit_callback_runs_in_the_owner_context(fleet_home, fast_late, exit_path):
+def test_exit_callback_runs_in_the_owner_context(
+    fleet_home, fast_late, exit_path, monkeypatch
+):
     """Immediate: the turn already exited when the callback is registered, so
     it runs on the late thread (inside the owner context copy). Worker
     thread: the turn exits later and the callback runs there. Both must
@@ -414,7 +416,26 @@ def test_exit_callback_runs_in_the_owner_context(fleet_home, fast_late, exit_pat
     token = marker.set("owner")
     unblock = threading.Event()
     handed = threading.Event()
+    settled = threading.Event()
     seen = []
+
+    # close() is not the end of the exit path: the door closes the child from
+    # its own done-callback, before the one that amends the record. The
+    # machine's teardown edge is the last step, so that is what the test waits
+    # for (the lane went red twice reading the record in between).
+    real_fire = dt._ChildLifecycle.fire
+
+    def _fire(self, event, **kw):
+        state = real_fire(self, event, **kw)
+        if event == "teardown":
+            settled.set()
+        return state
+
+    monkeypatch.setattr(dt._ChildLifecycle, "fire", _fire)
+    if exit_path == "immediate":
+        # The turn returns on the interrupt, which ends the drain; 0.5 s would
+        # race a loaded host.
+        monkeypatch.setattr(dt, "_LATE_STOP_DRAIN_SECONDS", 30.0)
 
     def _hang(self):
         # Active until the late thread owns the child, then stalled: no
@@ -439,8 +460,13 @@ def test_exit_callback_runs_in_the_owner_context(fleet_home, fast_late, exit_pat
             assert not seen
             (late,) = _late_results(parent)
             assert late.get("steer_fate_unknown") is True
+            # The record is visible before the late thread has handed teardown
+            # to the live turn; only once that thread has ended has it.
+            for thread in threading.enumerate():
+                if thread.name == f"delegate-late-{child._subagent_id}":
+                    thread.join(30)
             unblock.set()
-        assert _wait_until(lambda: seen, timeout=5.0), exit_path
+        assert settled.wait(30), exit_path
     finally:
         unblock.set()
         marker.reset(token)
