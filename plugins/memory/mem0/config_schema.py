@@ -69,6 +69,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "dedup_candidate_k": _NUM,
     "dedup_cosine_threshold": _NUM,
     "dedup_embed_model": _STR,
+    "supersedes_retires": _BOOL + _STR,  # default false; backend hindsight only
     "openai_api_key": _STR,
     "mem0_capture_router": _DICT,
     "capture_retention": _DICT,

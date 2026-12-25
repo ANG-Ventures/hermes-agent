@@ -106,6 +106,13 @@ class _Mem0(_Fake):
         return 200, self.rows[mid]
 
 
+def _ilike(q, text):
+    """``text ILIKE '%<q>%'`` with Postgres' default escape, as v1.3.2 builds it."""
+    parts = re.findall(r"\\(.)|(%)|(_)|(.)", q, re.S)
+    rx = "".join(".*" if pct else "." if one else re.escape(esc or ch) for esc, pct, one, ch in parts)
+    return re.search(rx, text, re.S | re.I) is not None
+
+
 class _Hindsight(_Fake):
     """v1.3.2 routes the client uses. Extraction = one fact per non-empty line."""
 
@@ -143,7 +150,8 @@ class _Hindsight(_Fake):
         if kind == "memories" and rest == "list":
             hits = [f for f in self.facts.values() if f["state"] == params.get("state", "valid")
                     and params.get("document_id", f["document_id"]) == f["document_id"]
-                    and ("tags" not in params or params["tags"] in f["tags"])]
+                    and ("tags" not in params or params["tags"] in f["tags"])
+                    and _ilike(params.get("q", ""), f["text"])]
             off, lim = int(params.get("offset", 0)), min(1000, int(params.get("limit", 100)))
             return 200, {"items": hits[off:off + lim], "total": len(hits), "limit": lim, "offset": off}
         if kind == "memories" and method == "PATCH":
@@ -152,7 +160,8 @@ class _Hindsight(_Fake):
             self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"))
             return 200, self.facts[rest]
         if rest is None:  # the document list, two to a page
-            ids = sorted(self.docs)
+            ids = sorted(d for d, i in self.docs.items() if params.get("q", "").lower() in i["content"].lower()
+                         and ("tags" not in params or params["tags"] in (i.get("tags") or [])))
             at = int(params.get("cursor", 0))
             more = {"next_cursor": str(at + 2)} if at + 2 < len(ids) else {}
             return 200, {"items": [{"id": i} for i in ids[at:at + 2]], "total": len(ids), **more}
@@ -719,3 +728,144 @@ def test_mem0_maintenance_window_does_not_stop_hindsight_saves(stores, make, mon
     assert "journaled" in _call(make(), "mem0_conclude", conclusion="the UPS is a PR3000")["result"]
     assert _call(make("hindsight"), "mem0_conclude", conclusion="the NAS is at .10") == {"result": "Fact stored."}
     assert len(hs.docs) == 1 and not mem0.rows
+
+
+# ---------------------------------------------------------------- mem0_remember: a correction and what it replaces
+OLD, NEW = "the NAS is at .10", "the NAS is at .20"
+
+
+def _save(hs, doc, *facts, agent="apollo", text=None, **metadata):
+    hs.retain({"document_id": doc, "content": "\n".join(facts), "tags": [f"agent_id:{agent}"], "metadata": metadata})
+    if text:
+        hs.docs[doc]["content"] = text
+
+
+def _reasons(hs):
+    return {f["invalidation_reason"] for f in hs.facts.values() if f["state"] == "invalidated"}
+
+
+@pytest.mark.parametrize("cfg", [{}, {"supersedes_retires": False}])
+def test_by_default_a_correction_leaves_the_old_fact_live(stores, make, cfg):
+    _, hs, _ = stores
+    _save(hs, "old", OLD)
+    out = make("hindsight", **cfg).remember(NEW, supersedes=OLD)
+    assert (out["result"], out["verdict"]) == ("Fact stored.", "stored_supersedes")
+    assert not {"retired", "not_retired"} & set(out) and hs.live("old") == [OLD]
+    (retain,) = [c for c in hs.calls if c[0] == "POST" and c[1].endswith("/memories")]
+    assert retain[2]["async"] is True and retain[2]["items"][0]["content"] == f'{NEW} (Supersedes: "{OLD}")'
+
+
+def test_a_correction_forgets_the_fact_it_names_and_restore_brings_it_back(stores, make):
+    _, hs, home = stores
+    _save(hs, "old", OLD)
+    _save(hs, "other", "the UPS is a PR3000")
+    p = make("hindsight", supersedes_retires=True)
+    out = p.remember(NEW, supersedes=OLD)
+    assert out["verdict"] == "stored_supersedes" and out["retired"] == {"id": "old", "facts": 1}
+    (new,) = set(hs.docs) - {"old", "other"}
+    assert hs.live("old") == [] and hs.live(new) == [NEW] and hs.live("other")
+    assert _reasons(hs) == {f"[FORGOTTEN] superseded_by:{new}"}
+    assert hs.docs[new]["metadata"]["supersedes"] == OLD
+    order = [c[0] for c in hs.calls if c[0] == "PATCH" or c[1].endswith("/memories")]
+    assert order == ["POST", "PATCH"]  # never a moment without either
+    ledger = (home / "mem0-destructive-ledger.jsonl").read_text()
+    assert '"mode": "supersedes"' in ledger and OLD not in ledger and p._velocity_count("forget") == 1
+    assert _call(p, "mem0_forget", memory_id="old", restore=True)["result"] == "restored"
+    assert hs.live("old") == [OLD] and hs.live(new) == [NEW]
+
+
+@pytest.mark.parametrize("named", [OLD, OLD.replace(" ", "\n "), f"{OLD} | When: today"])
+def test_one_fact_of_a_document_goes_and_its_others_stay(stores, make, named):
+    _, hs, _ = stores
+    _save(hs, "turn", f"{OLD} | When: today | Involving: Ace", "my DNS is AdGuard", capture_idem="turn")
+    p = make("hindsight", supersedes_retires=True)
+    assert p.remember(NEW, supersedes=named)["retired"] == {"id": "turn", "facts": 1}
+    assert hs.live("turn") == ["my DNS is AdGuard"]
+    assert _call(p, "mem0_forget", memory_id="turn", restore=True)["facts"] == 1
+    assert len(hs.live("turn")) == 2
+
+
+@pytest.mark.parametrize("named", ["b it runs TrueNAS a the NAS is at .10", "what was typed"])
+def test_a_saved_statement_goes_whole(stores, make, named):
+    """Named by its facts as a search joins them (in any order), or by the text that was saved."""
+    _, hs, _ = stores
+    _save(hs, "old", "a the NAS is at .10", "b it runs TrueNAS", text="what was typed")
+    out = make("hindsight", supersedes_retires=True).remember(NEW, supersedes=named)
+    assert out["retired"] == {"id": "old", "facts": 2} and hs.live("old") == []
+
+
+@pytest.mark.parametrize("seed, named, why", [
+    ([("a", OLD), ("b", OLD)], OLD, "2 stored memories"),
+    ([("a", OLD), ("b", f"{OLD} | When: today")], OLD, "2 stored memories"),
+    ([("a", OLD)], "the NAS is at .1", "no live stored fact"),
+    ([("a", OLD)], "the NAS is at .1_", "no live stored fact"),
+    ([("a", "the NAS is at .10 since May")], OLD, "no live stored fact"),
+    ([(f"d{i}", f"{OLD} rack {i}") for i in range(51)], OLD, "too common"),
+])
+def test_a_text_that_does_not_name_one_fact_changes_nothing(stores, make, seed, named, why):
+    _, hs, _ = stores
+    for doc, text in seed:
+        _save(hs, doc, text)
+    out = make("hindsight", supersedes_retires=True).remember(NEW, supersedes=named)
+    assert why in out["not_retired"] and why in out["result"] and "retired" not in out
+    assert out["verdict"] == "stored_supersedes" and len(hs.docs) == len(seed) + 1
+    assert _reasons(hs) == set() and all(hs.live(d) for d, _ in seed)
+
+
+def test_another_agents_or_a_whole_turns_facts_are_not_retired(stores, make):
+    _, hs, _ = stores
+    _save(hs, "aegis", OLD, agent="aegis")
+    _save(hs, "turn", "a my DNS is AdGuard", "b the UPS is a PR3000", capture_idem="turn")
+    p = make("hindsight", supersedes_retires=True)
+    assert "no live stored fact" in p.remember(NEW, supersedes=OLD)["not_retired"]
+    out = p.remember("the DNS moved", supersedes="a my DNS is AdGuard b the UPS is a PR3000")
+    assert "captured turn" in out["not_retired"] and _reasons(hs) == set()
+
+
+@pytest.mark.parametrize("text", ["the share is C:\\data\\nas_1", "100% of backups go to nas_1"])
+def test_the_names_own_wildcards_are_plain_characters(stores, make, text):
+    _, hs, _ = stores
+    _save(hs, "old", text)
+    assert make("hindsight", supersedes_retires=True).remember(NEW, supersedes=text)["retired"]["id"] == "old"
+
+
+def test_a_correction_that_cannot_hide_the_old_fact_says_so(stores, make):
+    _, hs, _ = stores
+    _save(hs, "old", OLD)
+    p = make("hindsight", supersedes_retires=True)
+    hs.no_route = "PATCH"
+    out = p.remember(NEW, supersedes=OLD)
+    assert "hiding it failed" in out["not_retired"] and "error" not in out
+    assert hs.live("old") == [OLD] and len(hs.docs) == 2
+
+
+def test_a_half_done_retirement_is_taken_back(stores, make, monkeypatch):
+    _, hs, _ = stores
+    _save(hs, "old", "a one", "b two", text="what was typed")
+    p, real = make("hindsight", supersedes_retires=True), hs.handle
+    hidden = []
+
+    def handle(method, path, body, params):
+        if method == "PATCH" and body["state"] == "invalidated":
+            hidden.append(path)
+            if len(hidden) == 2:
+                return 503, {}
+        return real(method, path, body, params)
+    monkeypatch.setattr(hs, "handle", handle)
+    assert "hiding it failed" in p.remember(NEW, supersedes="what was typed")["not_retired"]
+    assert len(hs.live("old")) == 2
+
+
+def test_nothing_is_retired_for_a_correction_that_left_no_fact(stores, make, monkeypatch):
+    _, hs, _ = stores
+    _save(hs, "old", OLD)
+    p, real = make("hindsight", supersedes_retires=True), hs.retain
+    monkeypatch.setattr(hs, "retain", lambda item: real({**item, "content": ""}))
+    assert "no fact" in p.remember(NEW, supersedes=OLD)["not_retired"] and hs.live("old") == [OLD]
+
+
+def test_retiring_counts_against_the_hourly_forget_limit(stores, make):
+    _, hs, _ = stores
+    _save(hs, "old", OLD)
+    out = make("hindsight", supersedes_retires=True, max_forget_per_hour=0).remember(NEW, supersedes=OLD)
+    assert "hourly forget limit" in out["not_retired"] and hs.live("old") == [OLD]
