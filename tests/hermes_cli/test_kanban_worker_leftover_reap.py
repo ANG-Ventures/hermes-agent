@@ -23,6 +23,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_orphan_scan as scan
 
 pytestmark = [
     pytest.mark.skipif(
@@ -288,3 +289,77 @@ def test_dispatch_tick_finishes_when_an_orphan_cwd_probe_hangs(conn, tmp_path, m
     assert [i["pid"] for i in res.orphans_reaped.get(done_id, [])] == [done_orphan]
     assert _gone(done_orphan)
     assert kb._pid_alive(hung), "the orphan with the unreadable cwd must be skipped, not killed"
+
+
+# --- one process walk for every board's sweep (t_281d31ff) ---
+
+
+@pytest.fixture
+def walks(monkeypatch):
+    """Count the walks over a process table that holds only what this test started."""
+    real, seen = kb.psutil.process_iter, []
+
+    def process_iter(*a, **k):
+        seen.append(1)
+        return (p for p in real(*a, **k) if p.pid in _STARTED)
+
+    monkeypatch.setattr(kb.psutil, "process_iter", process_iter)
+    monkeypatch.setattr(scan, "_last", None)
+    return seen
+
+
+def _sweep_all_boards(slugs):
+    kbd._ORPHAN_SWEEP_LAST.clear()
+    kbd._ORPHAN_SWEEP_JOBS.clear()
+    for slug in slugs:
+        kbd._orphan_sweep_off_tick(slug)
+    return {slug: fut.result(timeout=60) for (_home, slug), fut in list(kbd._ORPHAN_SWEEP_JOBS.items())}
+
+
+def _done_card(conn):
+    tid = kb.create_task(conn, title="done card", assignee="worker")
+    assert kb.claim_task(conn, tid) is not None
+    assert kb.complete_task(conn, tid, summary="done")
+    return tid
+
+
+@pytest.mark.parametrize("switch, expected", [(None, 1), ("true", 1), ("false", 4)])
+def test_boards_due_together_share_one_process_walk(conn, tmp_path, walks, switch, expected):
+    if switch is not None:
+        (tmp_path / ".hermes" / "config.yaml").write_text(f"kanban:\n  orphan_sweep_shared_scan: {switch}\n")
+    slugs = ["default", "b-one", "b-two", "b-three"]
+    for slug in slugs[1:]:
+        kb.create_board(slug)
+    assert _sweep_all_boards(slugs) == {slug: {} for slug in slugs}
+    assert len(walks) == expected
+
+
+def test_a_shared_walk_expires_before_the_next_round(conn, walks, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(scan, "_clock", lambda: now[0])
+    with scan.shared():
+        scan.orphans()
+        now[0] += scan.SHARE_SECONDS - 1
+        scan.orphans()
+        assert len(walks) == 1
+        now[0] += 1
+        scan.orphans()
+    assert len(walks) == 2
+    assert scan.SHARE_SECONDS < kbd.ORPHAN_SWEEP_INTERVAL_SECONDS
+
+
+def test_a_process_that_left_the_workspace_after_the_shared_walk_is_not_reaped(conn, tmp_path, walks):
+    root = tmp_path / "ws"
+    tid = _done_card(conn)
+    (root / tid).mkdir(parents=True)
+    stays, leaves = _spawn_orphan(root / tid), _spawn_orphan(root / tid)
+    with scan.shared():
+        walked = scan.orphans()
+        assert sorted(o.proc.pid for o in walked) == sorted([stays, leaves])
+        # `leaves` has moved on since: what the walk saw is out of date for it.
+        scan._last = (scan._clock(), [o._replace(cwd=str(tmp_path / "elsewhere")) if o.proc.pid == leaves else o
+                                      for o in walked])
+        reaped = kb.sweep_terminal_workspace_orphans(conn, root=root, grace=2.0, min_terminal_age=0, notify=False)
+    assert [i["pid"] for i in reaped[tid]] == [stays]
+    assert _gone(stays)
+    assert kb._pid_alive(leaves)
