@@ -1442,15 +1442,12 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
 
 class RequestChangesBody(BaseModel):
     reason: str
-    # review_coverage JSON text; required for a card parked in ``review``.
-    coverage: Optional[str] = None
+    coverage: Optional[str] = None  # review_coverage JSON text; required for a card parked in ``review``
     author: Optional[str] = None
-    # ``"<who: why>"``: operator send-back without a review (coverage waived, recorded as an
-    # ``operator_override`` event). Operator profiles only.
+    # ``"<who: why>"``: operator profiles only; coverage waived, recorded as an ``operator_override`` event.
     operator: Optional[str] = None
-    # What was asked for: a merge of main / an answer in a comment (CLI ``--merge-main`` / ``--answer-ok``).
-    merge_main: bool = False
-    answer_ok: bool = False
+    merge_main: bool = False  # CLI ``--merge-main``
+    answer_ok: bool = False  # CLI ``--answer-ok``
 
 
 @router.post("/tasks/{task_id}/request-changes")
@@ -1463,9 +1460,8 @@ def request_changes_endpoint(task_id: str, payload: RequestChangesBody, board: O
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         ok, detail = kanban_db.request_changes(
-            conn, task_id, reason=payload.reason, claimer=(payload.author or "dashboard"),
-            coverage=payload.coverage, operator=payload.operator,
-            merge_main=payload.merge_main, answer_ok=payload.answer_ok)
+            conn, task_id, reason=payload.reason, claimer=(payload.author or "dashboard"), coverage=payload.coverage,
+            operator=payload.operator, merge_main=payload.merge_main, answer_ok=payload.answer_ok)
         if not ok:
             raise _conflict(f"cannot request changes for {task_id}: {detail or 'invalid review state'}")
         return {"ok": True, "task_id": task_id, "implementer": detail}

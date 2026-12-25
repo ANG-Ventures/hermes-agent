@@ -1468,8 +1468,6 @@ def _handle_request_changes(args: dict, **kw) -> str:
         coverage = json.dumps(coverage)
     elif coverage is not None:
         coverage = str(coverage)
-    merge_main = _parse_bool_arg(args, "merge_main")
-    answer_ok = _parse_bool_arg(args, "answer_ok")
     with _board(args.get("board"), verb="request-changes", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
         worker_run = _worker_run_id(tid)
@@ -1477,10 +1475,9 @@ def _handle_request_changes(args: dict, **kw) -> str:
         if worker_run is None:
             task = store.get_task(tid)
             if task is not None and task.status == "review":
-                # Same provenance rule as the CLI (``_cmd_request_changes``): only a
-                # session that could hold a human-lane review claim may open one.
-                # Sessionless callers, cron jobs and delegate children are refused
-                # (FleetReview #1081).
+                # Same provenance rule as the CLI (``_cmd_request_changes``): only a session that
+                # could hold a human-lane review claim may open one. Sessionless callers, cron jobs
+                # and delegate children are refused (FleetReview #1081).
                 from hermes_cli.kanban import _operator_review_session_ref
 
                 parked_session = _operator_review_session_ref()
@@ -1496,7 +1493,7 @@ def _handle_request_changes(args: dict, **kw) -> str:
             # misattributes the verdict.
             claimer=_caller_profile() or "reviewer",
             coverage=coverage, session_ref=parked_session,
-            merge_main=merge_main, answer_ok=answer_ok)
+            merge_main=_parse_bool_arg(args, "merge_main"), answer_ok=_parse_bool_arg(args, "answer_ok"))
         _check(ok, f"could not request changes for {tid}: {detail or 'invalid review state'}")
         return _ok_landed(kb, conn, tid, "ready", implementer=detail)
 
