@@ -361,6 +361,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
             lines.append(f"(no summary — status={r_status}" + (f": {r_error}" if r_error else "") + ")")
         if r_status not in _DONE:
             lines += _auto_resume_lines(r) or _failure_recovery_lines(r)
+        if r.get("workspace_left"):
+            lines.append(str(r["workspace_left"]))
         if r.get("live_transcript"):
             lines.append(f"Full live transcript (complete tool/assistant trace): {r['live_transcript']}")
         lines += receipt_lines(r) + _process_accounting_lines(r)

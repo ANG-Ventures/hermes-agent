@@ -50,7 +50,8 @@ def _pool_is_default() -> bool:
 
 _POOL_DEFAULT_RULE = (
     "- A child's terminal, file and execute_code commands run on a fleet pool host by default, not here: it sees none "
-    "of your files, so name the repo and ref to fetch and have it push what must be kept. Only a child that needs "
+    "of your files, so name the repo and ref to fetch and have it push what must be kept. Its starting folder is deleted "
+    "days after it ends: a goal that asks for files must say where to save them, or the call is refused. Only a child that needs "
     "something that exists on this host alone gets placement='studio', and that needs a studio_reason.\n"
 )
 

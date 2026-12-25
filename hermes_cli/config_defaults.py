@@ -1648,9 +1648,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         #   "default" - on a pool host. This host takes placement="studio" plus a non-blank studio_reason, and
         #               the call is refused without the reason (t_4b6e6c7a).
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
-        # does, the child waits pool_wait_seconds for a host and then fails.
+        # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
         "pool_placement": "off",
-        "pool_wait_seconds": 600,
+        "pool_wait_seconds": 600, "workspace_retention_days": 3,
         "surface_child_process_notifications": False,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },

@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_create_warnings import card_warnings
 from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
 kbd = Module("hermes_cli.kanban_db_dispatch")
@@ -1338,9 +1339,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         if ("studio-state" not in declared_words(getattr(args, "body", None))
                 and "studio-state" in declared_words(task.body)):
             print(f"placement: {task_id}: auto-derived requires: studio-state from CARD_NEEDS", file=sys.stderr)
-        scope_warning = kb.inferred_scope_warning(task.body)
-        if scope_warning:
-            print(f"\n⚠  {task_id}: {scope_warning}", file=sys.stderr)
+        for _warning in card_warnings(task).values():
+            print(f"\n⚠  {task_id}: {_warning}", file=sys.stderr)
         for _note in _placement_notes:
             print(f"placement: {task_id}: {_note}", file=sys.stderr)
         if placement_line:  # t_0a5740f3: where the card will run and which line decided it

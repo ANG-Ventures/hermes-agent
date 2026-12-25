@@ -21,6 +21,7 @@ from typing import Any, Callable, Iterable, Optional
 from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
+from hermes_cli.kanban_create_warnings import card_warnings
 from hermes_cli.kanban_identity import safe_comment_provenance
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -2003,7 +2004,6 @@ def _handle_create(args: dict, **kw) -> str:
                               f"create it from the CLI with --session {raw}") from exc
             raise ValueError(str(exc).replace("--session ", "session_id=")) from exc
         dup_warning = store.near_duplicate_warning(new_tid)
-        scope_warning = kb.inferred_scope_warning(store.get_task(new_tid).body)
         # Placeholder-assignee lint (``default``/``apollo``/``human:x``) runs inside
         # ``create_task`` so it can see the parent's lane (r16 K); read the remap back.
         _remap_row = conn.execute(
@@ -2046,7 +2046,7 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),
-                   **({"scope_warning": scope_warning} if scope_warning else {}))
+                   **card_warnings(store.get_task(new_tid)))
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:

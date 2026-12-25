@@ -17,6 +17,9 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
   child's own turn only. Its environment is keyed by its own task id (:func:`bound_env_key`), never the
   parent's ``session:<key>``, so parent and child never share an environment object.
 - The lease is released when the child's handles are released (every exit path, the late-completion path too).
+- The workspace outlives the child by ``delegation.workspace_retention_days`` (t_0aab7067). :func:`hand_back` writes the
+  delete date to ``<workspace>.keep.json`` and returns the line the parent reads; nothing here deletes files. The pool
+  hosts' nightly sweep does (hermes-home ``scripts/worker-host-scratch-retention.py``).
 - Children of one process ask the allocator through one lane (``ASK_SLOTS`` at a time, starts spaced), and a slow or
   refused ask is retried with jittered backoff until the child's ``ASK_BUDGET_S`` is spent (t_8c9f70c0).
 - ``opt_in``: every failure then fails OPEN to local with a loud line in the child's goal, a counter and one
@@ -31,10 +34,13 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import random
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -45,9 +51,10 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from hermes_cli.managed_scope import pinned_terminal_backend
+from tools.delegation_output_check import missing_output_location
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +68,37 @@ NOTE_PREFIX = "[pool placement]"
 NOT_STARTED = "none"
 #: Refusal code: the administrator pins another terminal backend. Waiting for a host does not change it.
 MANAGED_BACKEND = "managed_backend"
-_RM_TIMEOUT_S = 8
+#: The marker beside a finished child's workspace. Beside, not inside: ``git clone <url> .`` needs an empty directory.
+KEEP_SUFFIX = ".keep.json"
+_HAND_BACK_TIMEOUT_S = 15  # limit-reason: ssh connect 4 s + the 6 s count below, with room for a loaded host
+#: Runs on the pool host: argv = workspace, delete date (epoch). The marker is written before the count, so a host too
+#: slow to count still keeps the date. An empty workspace leaves nothing behind.
+_HAND_BACK_SCRIPT = '''
+import json, os, sys, time
+ws, until = sys.argv[1], float(sys.argv[2])
+keep = ws + "%s"
+with open(keep + ".tmp", "w") as fh:
+    json.dump({"delete_after": until}, fh)
+os.replace(keep + ".tmp", keep)
+files = size = 0
+whole, end = True, time.monotonic() + 6
+for d, _dirs, names in os.walk(ws):
+    for n in names:
+        try:
+            size += os.lstat(os.path.join(d, n)).st_size
+        except OSError:
+            continue
+        files += 1
+    if time.monotonic() > end:
+        whole = False
+        break
+try:
+    os.rmdir(ws)
+    os.unlink(keep)
+except OSError:
+    pass
+print(json.dumps({"files": files, "bytes": size, "whole": whole}))
+''' % KEEP_SUFFIX
 
 # Sized from the live allocator, 2026-12-22 (t_8c9f70c0): 715 real admits in 1 h p50 0.65 s, p95 2.2 s, max 4.5 s;
 # 12 shadow asks at once p95 3.5-4.0 s (4 to 6 of 12 over the old 2 s deadline), the same 12 three at a time p95
@@ -126,6 +163,20 @@ def _pool_wait_s() -> float:
                  "delegation.pool_wait_seconds=%r is not a valid number; using default 600")
 
 
+def retention_days() -> float:
+    """``delegation.workspace_retention_days``: how long a finished pool child's workspace is kept. At least 1."""
+    from agent.subagents.config import _knob  # health: allow PLC0415 -- agent.subagents imports this module
+
+    def _days(value) -> float:
+        days = float(value)
+        if not math.isfinite(days):
+            raise ValueError(value)
+        return max(1.0, days)
+
+    return _knob("workspace_retention_days", _days, 3.0,
+                 "delegation.workspace_retention_days=%r is not a valid number; using default 3")
+
+
 def _wants_pool(placement) -> bool:
     """The task goes to the pool: it asked, or ``default`` mode sends it there because it would run on this host."""
     if mode() == MODE_DEFAULT:
@@ -151,24 +202,55 @@ def _clean_reason(value) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
-def settle_tasks(task_list: List[dict], host_reason: Optional[str] = None) -> Tuple[List[dict], Optional[str]]:
-    """``default`` mode's check before any child is built: ``(tasks, None)``, or ``(tasks, one-line refusal)``.
+def attach_placement(child: Any, task: object) -> None:
+    """Carry the task's ``placement`` and ``studio_reason`` onto the built child for ``_run_single_child``."""
+    if isinstance(task, dict) and task.get("placement") is not None:
+        child._delegate_placement = task.get("placement")
+        child._delegate_studio_reason = task.get("studio_reason")
 
+
+def settle_tasks(task_list: List[dict], host_reason: Optional[str] = None, inherited: bool = False,
+                 ) -> Tuple[List[dict], Optional[str]]:
+    """The check before any child is built: ``(tasks, None)``, or ``(tasks, one-line refusal)``.
+
+    Any mode: a pool-bound task says where its files are kept (:func:`_refuse_unplaced_output`; ``inherited`` is the
+    call's own inheritance, for tasks that do not set theirs). ``default`` mode: a ``studio`` task has its reason.
     ``host_reason`` comes from a caller inside Hermes whose children cannot work anywhere else (a boomerang wake,
     /review): its tasks without a ``placement`` become ``studio`` with that reason.
     """
     if mode() != MODE_DEFAULT:
-        return task_list, None
+        return task_list, _refuse_unplaced_output(task_list, inherited)
     if host_reason:
         task_list = [t if t.get("placement") else {**t, "placement": PLACEMENT_STUDIO, "studio_reason": host_reason}
                      for t in task_list]
     bad = [str(i) for i, t in enumerate(task_list)
            if t.get("placement") == PLACEMENT_STUDIO and not _clean_reason(t.get("studio_reason"))]
     if not bad:
-        return task_list, None
+        return task_list, _refuse_unplaced_output(task_list, inherited)
     return task_list, (f"No child started: task {', '.join(bad)} has placement \"studio\" without a studio_reason. Drop "
                        "placement to run on a pool host (the default), or add studio_reason naming what the child needs "
                        "that exists only on this host.")
+
+
+def _refuse_unplaced_output(task_list: List[dict], inherited: bool) -> Optional[str]:
+    """One-line refusal when a pool-bound task asks for a file deliverable and names no place to keep it, else None.
+
+    Refused rather than warned: nothing has started, and one sentence in the brief settles it. A fork child is skipped,
+    its brief is the conversation this check does not read. Replay of 2026-12-10..24: 2 of 6165 distinct briefs."""
+    if mode() == MODE_OFF:
+        return None
+    for i, task in enumerate(task_list):
+        placement = task.get("placement")
+        own = task.get("inherit_context")
+        if (inherited if own is None else own) or task.get("inherit_mode") or placement == PLACEMENT_STUDIO or not (_wants_pool(placement) or _on_pool_host()):
+            continue
+        ask = missing_output_location(task.get("goal"), task.get("context"))
+        if ask:
+            return (f"No child started: task {i} asks for files (\"{ask}\") but does not say where to keep them. A child on a "
+                    f"pool host starts in a temporary folder that is deleted {retention_days():g} days after it ends. Add to "
+                    "the brief one of: \"save everything to ~/JOB_NAME/ on the host you run on and report that path\", \"push "
+                    "it to branch NAME\", or, when the files do not matter, \"nothing to keep\".")
+    return None
 
 
 @dataclass
@@ -181,6 +263,7 @@ class PoolLease:
     pool_host: object = None  # kanban_worker_pool.PoolHost (for the workspace cleanup)
     _stop: threading.Event = field(default_factory=threading.Event)
     _released: bool = False
+    _handed_back: bool = False
 
 
 def _safe_id(child_task_id: str) -> str:
@@ -697,7 +780,11 @@ def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[
                 child_task_id, host.name, host.target, rid)
     note = (f"{NOTE_PREFIX} Your terminal, file and execute_code tools run on fleet pool host {host.name} as "
             f"{host.target}, in {workspace}. None of the gateway host's files or live state are there: fetch "
-            f"what you need there (git, gh), and push anything you must keep.")
+            f"what you need there (git, gh). That starting directory is TEMPORARY: it is deleted {retention_days():g} days "
+            f"after you finish. Put every file somebody needs later where the task says; if it names no place, push it to "
+            # no-tmp: ok — names it as a place that does not last
+            f"a branch or save it under ~/<job name>/ on this host. /tmp, /srv/ci/scratch and any .../workspaces/ folder "
+            f"are swept too. Give the absolute path or the branch in your final answer.")
     return lease, note, Outcome(host.name, True)
 
 
@@ -749,9 +836,61 @@ def bound(lease: Optional[PoolLease]) -> Iterator[None]:
         reset_terminal_scope(scope_token)
 
 
+def _size(n: int) -> str:
+    value = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1000 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1000
+    return ""
+
+
+def hand_back(lease: Optional[PoolLease]) -> Optional[str]:
+    """Date the finished child's workspace for deletion and return the line its parent reads: what is left, where, until
+    when and how to copy it out. None without a lease or when no file is left. Bounded, never raises."""
+    if not isinstance(lease, PoolLease) or lease.pool_host is None or not lease.workspace:
+        return None
+    lease._handed_back = True
+    until = time.time() + retention_days() * 86400
+    target = getattr(lease.pool_host, "target", lease.host)
+    port = getattr(lease.pool_host, "ssh_port", 22)
+    via = "" if port == 22 else f"-e 'ssh -p {port}' "
+    copy = f"rsync -a {via}{target}:{shlex.quote(lease.workspace + '/')} DEST/"
+    try:
+        left = _mark_workspace(lease, until)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, LookupError, TypeError) as exc:
+        logger.warning("delegate pool placement: workspace %s on %s not dated or counted: %s",
+                       lease.workspace, lease.host, exc)
+        return (f"FILES MAY BE LEFT on {lease.host} in {lease.workspace}: the host did not answer when asked "
+                f"({type(exc).__name__}). That folder is temporary; copy out what you need now: {copy}")
+    if left["whole"] and not left["files"]:
+        return None
+    count = f"{'' if left['whole'] else 'at least '}{left['files']} files, {_size(left['bytes'])}"
+    day = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(until))
+    return (f"FILES LEFT on {lease.host} in {lease.workspace}: {count}. That folder is temporary and will be deleted after "
+            f"{day}, sooner if the disk fills. Copy out what you need: {copy}")
+
+
+def _mark_workspace(lease: PoolLease, until: float) -> dict:
+    # health: allow PLC0415 -- the kanban modules load only when a child was placed
+    from hermes_cli.kanban_worker_pool import _ssh_argv
+    # health: allow PLC0415 -- the terminal backends import the tools package
+    from terminal_backends.local import build_subprocess_env
+    env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
+    env["ALLOC_RESERVATION"] = lease.reservation_id
+    cmd = f"python3 -c {shlex.quote(_HAND_BACK_SCRIPT)} {shlex.quote(lease.workspace)} {until:.0f}"
+    r = subprocess.run(_ssh_argv(lease.pool_host, cmd),  # ty: ignore[invalid-argument-type] -- a PoolHost, typed loosely
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=_HAND_BACK_TIMEOUT_S, stdin=subprocess.DEVNULL, env=env)
+    if r.returncode:
+        raise RuntimeError(f"rc {r.returncode}: {r.stderr.strip()[:200]}")
+    left = json.loads(r.stdout.strip().splitlines()[-1])
+    return {"files": int(left["files"]), "bytes": int(left["bytes"]), "whole": bool(left["whole"])}
+
+
 def release(lease: Optional[PoolLease]) -> None:
-    """End the lease: tear down the child's env, release the reservation, remove the workspace. Idempotent,
-    never raises."""
+    """End the lease: tear down the child's env and release the reservation. The workspace stays (:func:`hand_back`).
+    Idempotent, never raises."""
     if not isinstance(lease, PoolLease) or lease._released:
         return
     lease._released = True
@@ -761,11 +900,11 @@ def release(lease: Optional[PoolLease]) -> None:
         cleanup_vm(lease.env_key)
     except Exception as exc:
         logger.debug("delegate pool placement: env cleanup of %s failed: %s", lease.env_key, exc)
-    if lease.pool_host is not None and lease.workspace:
-        # The rm runs on the leased host, so it runs under the reservation; the reservation is released after.
-        _start_cleanup(lease)
-    else:
+    if lease._handed_back:
         _release_reservation(lease)
+    else:
+        # The run ended without a result entry. Marking runs on the leased host, so under the reservation.
+        _start_marking(lease)
 
 
 def _release_reservation(lease: PoolLease) -> None:
@@ -777,26 +916,12 @@ def _release_reservation(lease: PoolLease) -> None:
                        lease.reservation_id, exc)
 
 
-def _remove_then_release(lease: PoolLease) -> None:
+def _mark_then_release(lease: PoolLease) -> None:
     try:
-        _remove_workspace(lease)
+        hand_back(lease)
     finally:
         _release_reservation(lease)
 
 
-def _start_cleanup(lease: PoolLease) -> None:
-    threading.Thread(target=_remove_then_release, args=(lease,), daemon=True).start()
-
-
-def _remove_workspace(lease: PoolLease) -> None:
-    import shlex
-    try:
-        from hermes_cli.kanban_worker_pool import _ssh_argv
-        from terminal_backends.local import build_subprocess_env
-        env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
-        env["ALLOC_RESERVATION"] = lease.reservation_id
-        subprocess.run(_ssh_argv(lease.pool_host, f"rm -rf -- {shlex.quote(lease.workspace)}"),
-                       capture_output=True, timeout=_RM_TIMEOUT_S, stdin=subprocess.DEVNULL,
-                       env=env)
-    except Exception as exc:
-        logger.debug("delegate pool placement: workspace removal on %s failed: %s", lease.host, exc)
+def _start_marking(lease: PoolLease) -> None:
+    threading.Thread(target=_mark_then_release, args=(lease,), daemon=True).start()

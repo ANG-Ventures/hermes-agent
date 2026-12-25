@@ -17,6 +17,7 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from tools.delegate_pool_placement import attach_placement as _attach_placement, hand_back, settle_tasks
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
 from utils import is_truthy_value
 from hermes_logging import session_context_handback
@@ -2771,12 +2772,15 @@ def _run_single_child(
     _worktree_info: Optional[dict[str, str]] = None
 
     def _finish_entry(entry_dict: dict[str, Any]) -> dict[str, Any]:
-        """Every return path: the route report (backend-routed children), the worktree report, then the parent's
-        copy scrubbed of secrets (honours security.redact_secrets=false; persisted copies force it)."""
+        """Every return path: the route report (backend-routed children), the worktree report, the files a pool child
+        left on its host, then the parent's copy scrubbed of secrets (honours security.redact_secrets=false; persisted copies force it)."""
         _route = _route_report(child)
         if _route is not None:
             entry_dict["route"] = _route
         _attach_worktree(entry_dict)
+        _left = hand_back(getattr(child, "_pool_lease", None))
+        if _left:
+            entry_dict["workspace_left"] = _left
         run.settle(entry_dict)
         return redact_child_result(entry_dict, getattr(child, "_delegate_output_schema", None), force=False)
 
@@ -4393,14 +4397,6 @@ def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) 
         _safe_progress(progress_cb, "subagent.text", preview=text + "\n")
 
 
-def _attach_placement(child: Any, task: Any) -> None:
-    """Carry the task's ``placement`` and ``studio_reason`` (delegation.pool_placement) onto the built child for _run_single_child."""
-    if isinstance(task, dict) and task.get("placement") is not None:
-        with _quiet("Could not attach placement to child"):
-            child._delegate_placement = task.get("placement")
-            child._delegate_studio_reason = task.get("studio_reason")
-
-
 def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
                 parent_agent: Any) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
@@ -4808,9 +4804,8 @@ def _delegate_task_impl(
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
     if not _recovery_spec:  # a recovered unit was settled at its dispatch
-        from tools.delegate_pool_placement import settle_tasks
-
-        task_list, _placement_err = settle_tasks(task_list, studio_reason)
+        task_list, _placement_err = settle_tasks(
+            task_list, studio_reason, inherited=bool(inherit_context or inherit_mode or parent_route_only))
         if _placement_err:
             return tool_error(_placement_err)
 
