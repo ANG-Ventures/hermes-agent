@@ -378,6 +378,21 @@ def test_the_summary_tree_follows_a_compaction_and_only_its_new_rows_go(rig):
     assert rig.pushes()[-1][0]["session_export"]["lcm"]["whole"] and copied() == held()
 
 
+def test_a_compaction_while_a_big_tree_is_on_its_way_sends_the_newer_tree(rig):
+    trees = [_tree(40, 2)]
+    rig.stop()
+    rig.tree, rig.options = lambda _sid: trees[-1], {"chunk_bytes": 1000}
+    rig.start()
+    _begin(rig)
+    rig.run(1)
+    assert 0 < len(rig.central.export_session(SID)["lcm"]["messages"]) < 40
+    trees.append(_tree(44, 3))
+    _compact(rig)
+    rig.run(40)
+    held = rig.central.export_session(SID)["lcm"]
+    assert (held["messages"], held["nodes"]) == (trees[-1]["messages"], trees[-1]["nodes"]) and rig.same()
+
+
 def test_a_big_tree_goes_in_pieces_and_one_that_cannot_be_read_does_not_stop_the_rows(rig):
     tree, sent, got, done = _tree(40, 9, **{"a.json": {"c": 1}}), None, {"messages": [], "nodes": [], "files": {}}, False
     pieces = 0

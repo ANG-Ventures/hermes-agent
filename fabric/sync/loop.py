@@ -325,8 +325,10 @@ class SyncLoop:
                  "tool_pin": delta.tool_pin, "usage": [wire.row_to_wire(row) for row in delta.usage]}
         digests = {name: hashlib.sha256(wire.canonical(value)).hexdigest() for name, value in parts.items()}
         export: dict[str, Any] = {name: parts[name] for name in parts if digests[name] != sent.parts.get(name)}
-        tree, tree_due = sent.tree, not sent.tail and (sent.tree_due or any(
-            row.get("compacted") or row.get("_compressed_summary") for _, _, row in delta.rows))
+        compacted = any(row.get("compacted") or row.get("_compressed_summary") for _, _, row in delta.rows)
+        if compacted:
+            self._tree = None       # a tree read before this compaction lacks its nodes
+        tree, tree_due = sent.tree, not sent.tail and (sent.tree_due or compacted)
         if tree_due and delta.complete:
             piece, tree, done = self._tree_piece(source, session_id, tree)
             tree_due = not done
