@@ -33,6 +33,7 @@ from agent.plugin_live_notes import pop_plugin_notices
 from agent.skills_index_delta import stage_skills_index_note
 from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
+from agent.review_signals import prior_counted_turns, tick_memory_nudge
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, recorded_route_note_prefix,
@@ -1104,19 +1105,7 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
         if prior_user_turns > 0:
             agent._user_turn_count = prior_user_turns
             if agent._memory_nudge_interval > 0 and agent._turns_since_memory == 0:
-                agent._turns_since_memory = prior_user_turns % agent._memory_nudge_interval
-
-
-def _tick_memory_nudge(agent: Any) -> bool:
-    """Advance the turn-based memory nudge counter; ``True`` when the review should fire."""
-    if (agent._memory_nudge_interval > 0
-            and "memory" in agent.valid_tool_names
-            and agent._memory_store):
-        agent._turns_since_memory += 1
-        if agent._turns_since_memory >= agent._memory_nudge_interval:
-            agent._turns_since_memory = 0
-            return True
-    return False
+                agent._turns_since_memory = prior_counted_turns(conversation_history) % agent._memory_nudge_interval
 
 
 def _emit_reaction(agent: Any, original_user_message: Any, display_kind: Optional[str] = None) -> None:
@@ -1909,7 +1898,7 @@ def build_turn_context(
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message
-    should_review_memory = _tick_memory_nudge(agent)
+    should_review_memory = tick_memory_nudge(agent, persist_user_display_kind)
     _emit_reaction(agent, original_user_message, persist_user_display_kind)
     # Memory providers hear about the turn as soon as its message is known: a provider that
     # searches here (mem0) overlaps that search with everything below up to _memory_prefetch().

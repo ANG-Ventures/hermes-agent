@@ -283,17 +283,17 @@ def test_no_refused_place_is_read(tmp_path, ops, refused_rows, profile):
 # --- time ---------------------------------------------------------------------------------------
 
 
-def test_the_refused_places_are_worked_out_once_per_search(tmp_path, monkeypatch, ops):
+def test_the_refused_places_are_worked_out_a_few_times_per_search(tmp_path, monkeypatch, ops):
     """With 25 profiles that took 110 ms for every path in the answer."""
     for i in range(300):
         _write(tmp_path / "work" / f"{i}.txt")
     calls = []
     real = file_safety._credential_store_dirs
-    monkeypatch.setattr(file_safety, "_credential_store_dirs", lambda: calls.append(1) or real())
+    monkeypatch.setattr(file_safety, "_credential_store_dirs", lambda **kw: calls.append(1) or real(**kw))
     for path, options in ((tmp_path / "work", {}), (tmp_path / "work", {"pattern": "NEEDLE"}), (tmp_path / "work" / "gone", {})):
         calls.clear()
         _search(path, limit=500, **options)
-        assert len(calls) <= 3  # the search root on its own, then the search
+        assert len(calls) <= 6, calls  # the search root twice, then once for each list of rows
 
 
 def _all_time_used(monkeypatch, ops, seconds_per_run):

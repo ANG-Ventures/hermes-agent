@@ -99,6 +99,8 @@ _SCHEMA = (
     # The remote id of a key, written before its first send and never changed.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_sent ("
     " kind TEXT NOT NULL, key TEXT NOT NULL, remote_id TEXT NOT NULL, PRIMARY KEY (kind, key))",
+    # Every read-back asks for the key of a remote id: 8 ms each without this at 26,000 rows (t_e4777f23).
+    "CREATE INDEX IF NOT EXISTS kanban_linear_out_sent_remote ON kanban_linear_out_sent (kind, remote_id)",
     # The newest generation of a key Linear was read back to hold.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_confirmed ("
     " kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (kind, key))",
@@ -123,10 +125,10 @@ _SCHEMA = (
     # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows are
     # only ever removed (reopen, a new prerequisite): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
-    # t_eb9d3edf: the comment index wire format this enrollment's records are written in ('plain' | 'ci2'), written
+    # t_eb9d3edf: the comment index wire format this enrollment's records are written in (plain, ci2 or ci3), written
     # once in the enrollment's owner-row transaction; never changed. No row (an older enrollment): 'plain'.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_format (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
-    " comment_index TEXT NOT NULL CHECK (comment_index IN ('plain', 'ci2')))",
+    " comment_index TEXT NOT NULL CHECK (comment_index IN ('plain', 'ci2', 'ci3')))",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
@@ -191,10 +193,46 @@ LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492
 # t_eb9d3edf: a large enrollment whose comment index travels compact (kanban_linear_comment_index). Measured at
 # the maximum body: 2,154 attributed comments with mixed labels = 237,831 metadata bytes (cap 261,077).
 COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS = 675, 2154
+# t_e4777f23: a large enrollment whose index may span attachments (kanban_linear_split_index). Both are choices, not
+# byte limits: a card's 10,000 entries take 4 attachments. A card that grows past it: :func:`comments_past_cap`.
+SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS = 1500, 10_000
+
+
+def comments_past_cap(conn: sqlite3.Connection, card: Optional[str] = None) -> dict[str, set[str]]:
+    """t_e4777f23: ``{card: comment ids}`` a split board keeps local for good, the ones that came after a card's
+    :data:`SPLIT_MAX_COMMENTS`. They are not pending: the card is claimed and the board certified without them, and
+    ``linear-sync``, the checkpoint, the rebuild and the rebuilt ``show`` say how many there are. No other board has
+    any."""
+    try:
+        row = conn.execute("SELECT comment_index FROM kanban_linear_out_format").fetchone()
+    except sqlite3.OperationalError:   # an enrollment from before the table
+        return {}
+    return cap.linear_comments_past_cap(conn, SPLIT_MAX_COMMENTS, card) if row and row[0] == SPLIT_FORMAT else {}
+
+
+def disposition_text(conn) -> str:
+    """P2: included cards, excluded cards by status, and withheld links by kind."""
+    included, excluded, withheld, excluded_only = disposition(conn)
+    per = ", ".join(f"{status}={n}" for status, n in excluded.items())
+    line = f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
+    if withheld:
+        line += (f"\nlinks: withheld={sum(withheld.values())} ("
+                 + ", ".join(f"{kind}={n}" for kind, n in withheld.items()) + ")")
+    if excluded_only:
+        line += (f"\nlinks: excluded-only={sum(excluded_only.values())} ("
+                 + ", ".join(f"{kind}={n}" for kind, n in excluded_only.items()) + ")")
+    return line
+
+
+def past_cap_text(conn: sqlite3.Connection) -> str:
+    """The line ``linear-sync`` prints for each included card with :func:`comments_past_cap`."""
+    return "".join(f"comments: {card} has {len(keys)} past the cap of {SPLIT_MAX_COMMENTS} per card: they stay on this "
+                   "board, are not sent, and hold neither the card nor the checkpoint\n"
+                   for card, keys in sorted(comments_past_cap(conn).items()) if included(conn, card))
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
-                  attribution: bool = False) -> Optional[str]:
+                  attribution: bool = False, split: bool = False) -> Optional[str]:
     """Refuse a fresh enrollment over its profile's active-first count limits, never truncate.
     The tentative exclusion rows used to count the cohort are rolled back."""
     from hermes_cli import kanban_mirror_egress as eg
@@ -204,7 +242,7 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
         cap.seed_linear_exclusions(conn)
         cards, most = cap.linear_enrollment_size(conn)
         labels = 0
-        if compact:
+        if compact or split:
             # t_eb9d3edf: the index the compact record carries holds the included cohort's comments AND their
             # retained (locally deleted) ones; count both, per card, for the comment count and the label cap.
             # A file with no retained table gets an empty one for this count only (rolled back below).
@@ -215,11 +253,14 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
                 "author) AS a FROM (SELECT task_id, author FROM task_comments UNION ALL SELECT task_id, author "
                 "FROM kanban_capture_retained) WHERE task_id NOT IN (SELECT card FROM kanban_linear_out_excluded) "
                 "GROUP BY task_id)").fetchone()
+        if split and stored_index_format(conn) == SPLIT_FORMAT:
+            most = min(most, SPLIT_MAX_COMMENTS)   # a re-enrollment: what is past the cap stays local, as before
     finally:
         conn.execute("ROLLBACK")
-    if compact and not large:
+    if (compact or split) and not large:
         raise ValueError("compact comment index requires the large profile")
-    card_cap, comment_cap = ((COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS) if compact
+    card_cap, comment_cap = ((SPLIT_MAX_CARDS, SPLIT_MAX_COMMENTS) if split
+                             else (COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS) if compact
                              else (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS))
     if cards > card_cap or most > comment_cap:
         return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
@@ -360,8 +401,11 @@ def _unenrolled_boards(conn: sqlite3.Connection) -> set[str]:
     return boards
 
 
-def index_format(compact: bool) -> str:
-    return "ci2" if compact else "plain"
+SPLIT_FORMAT = "ci3"
+
+
+def index_format(compact: bool, split: bool = False) -> str:
+    return SPLIT_FORMAT if split else "ci2" if compact else "plain"
 
 
 def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
@@ -390,10 +434,11 @@ def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
 
 
 def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
-           large: bool = False, compact: bool = False, attribution: bool = False) -> cap.Enrollment:
+           large: bool = False, compact: bool = False, attribution: bool = False,
+           split: bool = False) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
     the slug written in the owner row (default: the board owning the file). A file whose owner row names another
-    board, or another enrollment, is refused. ``compact`` (t_eb9d3edf): the ci2 comment index; the format is stored
+    board, or another enrollment, is refused. ``compact`` / ``split``: the ci2 / ci3 comment index; the format is stored
     in the owner-row transaction of a fresh enrollment, and a file whose records (live or retained) are in another
     format is refused before anything is written."""
     if conn.in_transaction:
@@ -413,11 +458,11 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file was enrolled for Linear as board(s) "
                                    f"{sorted(kept)!r}, not {board!r}; nothing changed")
         stored = stored_index_format(conn)
-        if stored is not None and stored != index_format(compact):
+        if stored is not None and stored != index_format(compact, split):
             raise LinearOutRefused(REFUSE_FORMAT, f"refused ({REFUSE_FORMAT}): this board's Linear records use the "
-                                   f"{stored} comment index, the configuration asks for {index_format(compact)}; "
+                                   f"{stored} comment index, the configuration asks for {index_format(compact, split)}; "
                                    "the format of existing records never changes; nothing changed")
-        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution)
+        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution, split=split)
                      if current is None else None)
         if too_large:
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
@@ -430,7 +475,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
             if owner is None:  # A new owner needs its own format row even when reusing retained IDs.
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_format (singleton, comment_index) VALUES (1, ?)",
-                             (index_format(compact),))
+                             (index_format(compact, split),))
             if current is None:   # P2: a fresh enrollment takes the active cards and their required parents only
                 cap.seed_linear_exclusions(conn)
             if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -460,11 +505,15 @@ _CARD_KEYS = (
 
 def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int]]:
     """``(kind, key, generation)`` of every captured revision of ``card`` Linear has not confirmed; none for a card
-    the enrollment excludes (:func:`included`), and no link :func:`link_scope` withholds (it stays captured)."""
+    the enrollment excludes (:func:`included`), no link :func:`link_scope` withholds and no comment
+    :func:`comments_past_cap` names (both stay captured)."""
     if not included(conn, card):
         return []
-    return [(str(k), str(key), int(g)) for k, key, g in conn.execute(_CARD_KEYS, {"id": card}).fetchall()
-            if k != "link" or link_scope(conn, str(key), allow_removed=True) != LINK_WITHHELD]
+    rows = conn.execute(_CARD_KEYS, {"id": card}).fetchall()
+    past = comments_past_cap(conn, card).get(card, ()) if any(k == "comment" for k, _, _ in rows) else ()
+    return [(str(k), str(key), int(g)) for k, key, g in rows
+            if (k != "link" or link_scope(conn, str(key), allow_removed=True) != LINK_WITHHELD)
+            and (k != "comment" or key not in past)]
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
@@ -1036,6 +1085,8 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     dest_held = conflict_hold(conn, dest) if dest != card else None
     if dest_held:   # only that link waits: the card's own later revisions write to an unaffected issue
         return "skip", f"link_held ({dest}: {dest_held})"
+    if kind == "comment" and key in comments_past_cap(conn, card).get(card, ()):
+        return "done", None   # decided here, before an id is reserved: an earlier key of this run took the last place
     snap = _snapshot(conn, enr, kind, key)
     if snap is None:
         return "done", None

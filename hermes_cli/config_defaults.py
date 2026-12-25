@@ -1031,15 +1031,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "monitor": _aux(60),   # important-mail 0-10 scorer; high-volume, small model fine
         # Post-turn self-improvement fork (save memory / patch skill). "auto" = main model replaying
         # the full conversation (warm cache); other models replay a compact digest (~3-5x cheaper).
-        # enabled=false skips auto spawns (/refine still works). An explicit max_input_tokens caps
-        # the SUM of replayed input tokens over the review loop (iterations capped at 16); the loop
-        # stops before crossing it. When unset, the runtime derives a budget from the active model
-        # context window. <= 0 = unlimited.
-        # reasoning_effort is IGNORED while the review stays on the main model: the fork inherits the
-        # conversation's reasoning config verbatim so its request bytes keep the parent's warm
-        # prompt-cache prefix (#30532). Set provider/model below to route the review to another model
-        # if you want a different effort level; a one-time warning says so when the key is set.
-        "background_review": {"enabled": True, **_aux(120)},
+        # enabled=false skips auto spawns (/refine still works). quiet_seconds: wait until the chat has had
+        # no turn for N s, so the next message does not cancel the review (0 = start at turn end).
+        # count_machine_turns=false: goal/wake/delegation/job turns do not advance the nudge counters.
+        # max_input_tokens caps the SUM of replayed input tokens over the review loop (max 16 iterations);
+        # unset = derived from the active model's context window, <= 0 = unlimited.
+        # reasoning_effort is IGNORED while the review stays on the main model: the fork keeps the parent's
+        # reasoning config so its request bytes hit the warm prompt cache (#30532). Route the review to
+        # another provider/model for a different effort; a one-time warning says so when the key is set.
+        "background_review": {"enabled": True, "quiet_seconds": 0, "count_machine_turns": True, **_aux(120)},
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset
         # (moa.presets.<name>.reference_models[].reasoning_effort / aggregator.reasoning_effort).
         "moa_reference": _aux(900, reasoning_effort=False),

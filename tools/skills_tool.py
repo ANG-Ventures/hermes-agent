@@ -29,6 +29,7 @@ from tools.skills_tool_setup import (
     SkillReadinessStatus, _build_setup_note, _capture_required_environment_variables,
     _get_required_environment_variables, _is_env_var_persisted, _is_remote_env_backend)
 from agent import skill_utils
+from utils.files import file_signature, mtime_is_racy
 from tools import skills_tool_plugin
 from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
@@ -59,6 +60,7 @@ def clear_skills_cache() -> None:
     with _PARSE_MEMO_LOCK:  # a parse already in flight must not republish after this purge
         _PARSE_MEMO_GEN += 1
         _PARSE_MEMO.clear()
+        _DECLARED_NAMES.clear()
 
 
 def _walk_dir_tree_signature(
@@ -332,13 +334,34 @@ def _memo_parse(kind: str, path: Path, text: str, compute):
     return value
 
 
+# {path: (file signature, parsers, declared name)} for settled files, so a lookup stats ~1,600 SKILL.md files instead
+# of opening and reading them. Apart from _PARSE_MEMO, which holds two kinds of entry per file and clears whole.
+_DECLARED_NAMES: dict = {}
+_DECLARED_NAMES_MAX = 16_384
+
+
 def _declared_skill_name(skill_md: Path):
-    """``_safe_frontmatter(skill_md).get("name")`` with the parse memoized by content digest."""
+    """``_safe_frontmatter(skill_md).get("name")``, read again only when the file changed. A file whose timestamps
+    are within a clock tick of now, or any file on Windows (ctime is not a change time there), is always read."""
+    path = str(skill_md)
+    gen = _PARSE_MEMO_GEN
     try:
+        st = os.stat(path)  # before the read: a write in between then costs a re-read, never a stale name
+        signature = (st.st_dev, *file_signature(st))
+        held = _DECLARED_NAMES.get(path)
+        if held is not None and held[0] == signature and all(a is b for a, b in zip(held[1], _parsers_in_effect())):
+            return held[2]
         text = skills_tool_plugin._read_skill_text(skill_md)
     except (OSError, UnicodeError):
         return None
-    return _memo_parse("name", skill_md, text, lambda t: _safe_frontmatter(content=t).get("name"))
+    name = _memo_parse("name", skill_md, text, lambda t: _safe_frontmatter(content=t).get("name"))
+    if os.name != "nt" and not mtime_is_racy(max(st.st_mtime_ns, st.st_ctime_ns)):
+        with _PARSE_MEMO_LOCK:
+            if gen == _PARSE_MEMO_GEN:
+                if len(_DECLARED_NAMES) >= _DECLARED_NAMES_MAX:
+                    _DECLARED_NAMES.clear()
+                _DECLARED_NAMES[path] = (signature, _parsers_in_effect(), name)
+    return name
 
 
 def _catalog_row_fields(text: str) -> tuple:
@@ -691,6 +714,22 @@ def _is_package_owned_markdown(path: Path, search_root: Path) -> bool:
     )
 
 
+def _iter_flat_md_py311(directory: str, filename: str):
+    """The Python 3.11 ``rglob`` order for a literal name: a directory's own match, then each child's whole subtree in
+    scandir order. A match must exist (a dangling link is none). A directory that vanishes mid-walk is skipped."""
+    found = os.path.join(directory, filename)
+    if os.path.exists(found):
+        yield Path(found)
+    try:
+        with os.scandir(directory) as it:
+            children = [entry.path for entry in it if entry.is_dir(follow_symlinks=False)]
+    except (FileNotFoundError, NotADirectoryError, PermissionError):  # out of descriptors or an I/O error still raises
+        return
+    for child in children:
+        if not os.path.isfile(os.path.join(child, "SKILL.md")):  # a directory skill owns everything inside it
+            yield from _iter_flat_md_py311(child, filename)
+
+
 def _iter_legacy_flat_md(search_root: Path, filename: str):
     """``search_root.rglob(filename)`` that never enters a directory skill below the root.
 
@@ -698,17 +737,21 @@ def _iter_legacy_flat_md(search_root: Path, filename: str):
     (``_is_package_owned_markdown``) and rejected anyway. On Python 3.13+, this matches CPython
     3.13+'s ``rglob`` walk for a literal name: per directory an ``lexists`` probe (the filesystem's
     own case rule, so case-insensitive on Windows/macOS; directories and dangling links
-    match), a LIFO stack in scandir order, directory symlinks never entered. On Python <3.13, or
+    match), a LIFO stack in scandir order, directory symlinks never entered. On Python 3.11 it matches
+    that version's ``rglob`` (:func:`_iter_flat_md_py311`). On Python 3.12, or
     for anything other than a plain single-component name (glob metacharacters, ``/`` or ``\\``
     separators, drive colons, NUL, a leading dot), this delegates to ``rglob`` itself, so matches,
     order, duplicates, case rules and errors stay exactly ``rglob``'s on every supported Python
     version. Read fresh on every call.
     """
-    if (sys.version_info < (3, 13) or not filename or filename.startswith(".")
+    if (sys.version_info[:2] == (3, 12) or not filename or filename.startswith(".")
             or any(ch in filename for ch in "*?[/\\:\0")):
         yield from search_root.rglob(filename)
         return
     root = str(search_root)
+    if sys.version_info < (3, 12):
+        yield from _iter_flat_md_py311(root, filename)
+        return
     if os.path.lexists(os.path.join(root, filename)):
         yield Path(root, filename)
     stack = [root]

@@ -64,7 +64,7 @@ def _match_user_deny_rule(command: str) -> str | None:
                     for pattern in globs:
                         if fnmatch.fnmatchcase(candidate, pattern.lower()):
                             return pattern
-    except (_parser_budget.ParserBudgetExceeded, RecursionError):
+    except (_parser_budget.ParserBudgetExceeded, MemoryError, RecursionError):
         return _PARSER_LIMIT_DESCRIPTION
     return _PARSER_LIMIT_DESCRIPTION if capped else None
 

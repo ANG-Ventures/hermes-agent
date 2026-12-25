@@ -25,6 +25,8 @@ Without the opt-in the stock limits apply. The profile is not a Linear quota gua
 ``enrollment_profile: compact`` (t_eb9d3edf) is the large profile with the same prerequisites plus the compact ci2
 comment index on the wire (kanban_linear_comment_index). The format is fixed at enrollment and stored on the board;
 config that later disagrees with it refuses every bind, it never re-formats existing records.
+``enrollment_profile: split`` (t_e4777f23) is the large profile, same prerequisites, for a board past the compact caps:
+the ci3 index puts one card's comment index in several attachments (kanban_linear_split_index). Also fixed at enrollment.
 
 A verb path imports this module only after its own config pre-check saw a board written
 ``linear``; on every other board the verbs run with no resolver work.
@@ -175,7 +177,8 @@ def send_deferred(entry: Any) -> bool:
 ENROLLMENT_PROFILE_KEY = "enrollment_profile"
 LARGE_ENROLLMENT = "large"
 COMPACT_ENROLLMENT = "compact"   # t_eb9d3edf: large + the ci2 comment index; opt-in, new enrollments only
-_PROFILES = (LARGE_ENROLLMENT, COMPACT_ENROLLMENT)
+SPLIT_ENROLLMENT = "split"   # t_e4777f23: large + the ci3 comment index; opt-in, new enrollments only
+_PROFILES = (LARGE_ENROLLMENT, COMPACT_ENROLLMENT, SPLIT_ENROLLMENT)
 
 
 def _switch(entry: Any, key: str) -> bool:
@@ -203,7 +206,8 @@ def large_enrollment(entry: Any) -> bool:
         return False
     profile = entry[ENROLLMENT_PROFILE_KEY]
     if profile not in _PROFILES:
-        raise ValueError(f"{ENROLLMENT_PROFILE_KEY} must be exactly {LARGE_ENROLLMENT!r} or {COMPACT_ENROLLMENT!r}")
+        raise ValueError(f"{ENROLLMENT_PROFILE_KEY} must be exactly {LARGE_ENROLLMENT!r}, {COMPACT_ENROLLMENT!r} or "
+                         f"{SPLIT_ENROLLMENT!r}")
     if not real_text_approved(entry) or not send_deferred(entry):
         raise ValueError(f"{ENROLLMENT_PROFILE_KEY}: {profile} requires approved real_text and send: deferred")
     return True

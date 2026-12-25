@@ -87,7 +87,7 @@ def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
 
     A withheld removal must not be silently archived: a fresh enrollment snapshots only live links.
     """
-    from hermes_cli.kanban_linear_out import LINK_WITHHELD, excluded_cards, link_scope
+    from hermes_cli.kanban_linear_out import LINK_WITHHELD, comments_past_cap, excluded_cards, link_scope
 
     # Scope and dirty keys must describe the same SQLite read, but never hold a snapshot during network I/O.
     conn.execute("SAVEPOINT linear_pending_scope")
@@ -96,6 +96,7 @@ def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
                                                "AND name = 'kanban_linear_out_sent'").fetchone()
         excluded = excluded_cards(conn)
         out: Dict[str, FrozenSet[str]] = {}
+        past = frozenset().union(*comments_past_cap(conn).values())   # stay local, like a withheld link
         for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty WHERE generation > ? "
                                       "ORDER BY kind, key", (since,)):
             if kind == "card":
@@ -109,6 +110,8 @@ def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
                     out[f"{kind}:{key}"] = frozenset(key.split(">", 1))
                     continue
                 cards = set(key.split(">", 1))
+            elif key in past:
+                continue
             else:   # comment: its card, if a hot or retained row still names it
                 cards = {r[0] for r in conn.execute(
                     "SELECT task_id FROM task_comments WHERE id = CAST(? AS INTEGER) UNION "

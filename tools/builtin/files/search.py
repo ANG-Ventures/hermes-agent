@@ -922,7 +922,7 @@ class Searcher:
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            readable, checked = _allowed_before(deadline, records, lambda path: self.read_refused(path, call.rules))
+            readable, checked = _allowed_before(deadline, records, call, lambda path: self.read_refused(path, call.rules))
             allowed = [(path, int(n)) for path, n in readable if n.isdigit()]
             if checked and (len(allowed) >= limit or len(records) + unreadable < fetch):
                 return dict(allowed[:limit]), rows.exit_code
@@ -1468,7 +1468,7 @@ class Searcher:
                 dirs = self._filter_hidden_descendants(dirs, Path(path))
             dirs = self._filter_gitignored_paths(dirs, path, call)
         # Checked before they are sorted: a sort that uses up the time then costs the order, not the folders.
-        allowed, checked = _allowed_before(call.deadline, [(name, "") for name in dirs], call.refuses)
+        allowed, checked = _allowed_before(call.deadline, [(name, "") for name in dirs], call, call.refuses)
         dirs, sort_reason = self._sort_paths_by_mtime([name for name, _ in allowed], call)
         return dirs[:fetch_limit], limit_reason or (sort_reason if checked else "search_timeout")
 

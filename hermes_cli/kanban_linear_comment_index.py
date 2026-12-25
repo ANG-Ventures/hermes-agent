@@ -100,7 +100,7 @@ def labels(index: dict) -> set:
     return {e.get("a") for e in index.values() if isinstance(e, dict) and "a" in e}
 
 
-def encode(index: dict) -> str:
+def encode(index: dict, *, max_labels: int = MAX_LABELS) -> str:
     if not isinstance(index, dict) or len(index) > MAX_ENTRIES:
         raise IndexRefused("index_shape")
     flags = _flags(index)
@@ -123,8 +123,8 @@ def encode(index: dict) -> str:
             if a not in lab_ix:
                 lab_ix[a] = len(table)
                 table.append(a)
-    if len(table) > MAX_LABELS:
-        raise LabelLimitExceeded(f"too_many_labels ({len(table)} > {MAX_LABELS})")
+    if len(table) > max_labels:
+        raise LabelLimitExceeded(f"too_many_labels ({len(table)} > {max_labels})")
     out = bytearray([VERSION, flags])
     if attributed:
         _uv(len(table), out)
@@ -150,13 +150,13 @@ def encode(index: dict) -> str:
     enc = PREFIX + base64.urlsafe_b64encode(bytes(out)).rstrip(b"=").decode("ascii")
     if len(enc) > MAX_ENCODED:
         raise IndexRefused("encoded_too_large")
-    back = decode(enc)
+    back = decode(enc, max_labels=max_labels)
     if back != index or any(list(back[k]) != list(index[k]) for k in index):
         raise IndexRefused("roundtrip")
     return enc
 
 
-def decode(s) -> dict:
+def decode(s, *, max_labels: int = MAX_LABELS) -> dict:
     if not isinstance(s, str) or len(s) > MAX_ENCODED or not s.startswith(PREFIX):
         raise IndexRefused("encoded_shape")
     b64 = s[len(PREFIX):]
@@ -173,7 +173,7 @@ def decode(s) -> dict:
     i, table = 2, []
     if attributed:
         nl, i = _ruv(buf, i)
-        if nl > MAX_LABELS:
+        if nl > max_labels:
             raise IndexRefused("too_many_labels")
         for _ in range(nl):
             if i >= len(buf):

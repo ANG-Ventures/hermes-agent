@@ -37,9 +37,12 @@ def redact_structured(payload: Any) -> Any:
     return _SENTINEL
 
 
-def _walk(value: Any, key: Any, *, hard: bool, number_key: Any = None) -> Any:
+def _walk(value: Any, key: Any, *, hard: bool, number_key: Any = None, list_key: Any = None) -> Any:
     # number_key: the key a number is checked under. Items of a list/tuple (nested lists too) inherit
-    # the key the list sits under, so {"api_keys": [918273645546372819]} is masked; strings stay keyless.
+    # the key the list sits under, so {"api_keys": [918273645546372819]} is masked. list_key: that same key as
+    # written, for string items; a string the key does not make a credential is redacted keyless.
+    from agent.redact import is_secret_list_key, list_item_is_credential, list_item_key
+
     if isinstance(value, dict):
         # Dictionary keys can themselves contain a credential (e.g. a token-indexed
         # tool argument). Keeping a raw key makes _settled fail even after every
@@ -47,33 +50,23 @@ def _walk(value: Any, key: Any, *, hard: bool, number_key: Any = None) -> Any:
         result = {}
         for item_key, item in value.items():
             safe_key = _redact_leaf(item_key, None) if isinstance(item_key, str) else item_key
-            number_key = _list_item_key(safe_key) if isinstance(item, (list, tuple)) else safe_key
-            result[safe_key] = _walk(item, safe_key, hard=hard, number_key=number_key)
+            listed = isinstance(item, (list, tuple)) and isinstance(safe_key, str)
+            result[safe_key] = _walk(item, safe_key, hard=hard, number_key=list_item_key(safe_key) if listed else safe_key,
+                                     list_key=safe_key if listed and is_secret_list_key(safe_key) else None)
         return result
     if isinstance(value, list):
-        return [_walk(item, None, hard=hard, number_key=number_key) for item in value]
+        return [_walk(item, None, hard=hard, number_key=number_key, list_key=list_key) for item in value]
     if isinstance(value, tuple):
-        return tuple(_walk(item, None, hard=hard, number_key=number_key) for item in value)
+        return tuple(_walk(item, None, hard=hard, number_key=number_key, list_key=list_key) for item in value)
     if isinstance(value, str):
+        if list_key is not None and list_item_is_credential(list_key, value):
+            return _MASK
         return _MASK if hard else _redact_leaf(value, key)
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
         return _redact_number(value, number_key)
     return _MASK if hard else _redact_leaf(str(value), key)
-
-
-def _list_item_key(key: Any) -> Any:
-    # A list under a plural credential key holds that credential: {"api_keys": [918273645546372819]}.
-    # Plural ``*tokens`` lists are token-id arrays (stop_tokens, input_tokens) and keep their numbers.
-    if not isinstance(key, str) or not key.endswith(("s", "S")):
-        return key
-    from agent.redact import _is_numeric_secret_key
-
-    singular = key[:-1]
-    if singular.casefold().endswith("token") or not _is_numeric_secret_key(singular):
-        return key
-    return singular
 
 
 def _redact_number(value: float, key: Any) -> Any:

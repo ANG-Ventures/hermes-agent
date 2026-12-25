@@ -64,6 +64,12 @@ def clock(monkeypatch):
     return module_clock
 
 
+def _refresh_at(clock, now):
+    """Move the clock and let the background refresher's pass run: reads never re-probe themselves."""
+    clock.now = now
+    registry_mod._refresh_check_fns()
+
+
 def test_reporter_reproducer_explicit_invalidation_reaches_quiet_memo(mail_state):
     kwargs = {"enabled_toolsets": ["mcp-probe-mail"], **BRIDGE_KW}
     assert get_tool_definitions(**kwargs) == []
@@ -82,7 +88,7 @@ def test_false_to_true_recovers_on_natural_ttl_expiry(mail_state, clock):
     clock.now += registry_mod._CHECK_FN_TTL_SECONDS - 1
     assert _names(get_tool_definitions(**kwargs)) == {ANCHOR}  # the False verdict is still within its TTL
 
-    clock.now += 2
+    _refresh_at(clock, clock.now + 2)
     assert _names(get_tool_definitions(**kwargs)) == {ANCHOR, MAIL}
 
 
@@ -102,7 +108,7 @@ def test_memo_hits_within_verdict_ttl(mail_state, clock, monkeypatch):
     assert len(computes) == 1
     assert mail_state["probes"] == 1
 
-    clock.now += registry_mod._CHECK_FN_TTL_SECONDS
+    _refresh_at(clock, clock.now + registry_mod._CHECK_FN_TTL_SECONDS)
     get_tool_definitions(**kwargs)
     get_tool_definitions(**kwargs)
     assert len(computes) == 2
@@ -121,13 +127,13 @@ def test_true_to_false_respects_ttl_then_failure_grace(mail_state, clock):
     assert MAIL in _names(get_tool_definitions(**kwargs))  # cached True verdict
     assert mail_state["probes"] == 1
 
-    clock.now = start + ttl + 1
+    _refresh_at(clock, start + ttl + 1)
     assert MAIL in _names(get_tool_definitions(**kwargs))  # failure inside the grace window: a flake
-    clock.now += 1
+    _refresh_at(clock, clock.now + 1)
     assert MAIL in _names(get_tool_definitions(**kwargs))
     assert mail_state["probes"] == 2  # a list built on the grace verdict is reused for a few seconds
 
-    clock.now = start + grace + 1
+    _refresh_at(clock, start + grace + 1)
     assert _names(get_tool_definitions(**kwargs)) == {ANCHOR}  # grace over: the failure is honored
 
 
@@ -203,7 +209,7 @@ def test_long_running_agent_bridge_recovers_after_mcp_reconnect(mail_state, cloc
         assert any(MAIL in c and "not_found" in c for c in turn_one), turn_one
 
         mail_state["up"] = True
-        clock.now += registry_mod._CHECK_FN_TTL_SECONDS + 1  # the False verdict has expired
+        _refresh_at(clock, clock.now + registry_mod._CHECK_FN_TTL_SECONDS + 1)
         agent.run_conversation("turn two", conversation_history=first.get("messages"))
         turn_two = list(_tool_results(server).values())[len(turn_one):]
 
@@ -246,7 +252,7 @@ def test_direct_tool_list_stays_frozen_mid_session_and_a_new_session_sees_the_re
 
     for up in (True, False, True):  # recover, flap, recover: no registry change, no consent
         mail_state["up"] = up
-        clock.now += grace + 1
+        _refresh_at(clock, clock.now + grace + 1)
         assert refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True) == set()
         assert json.dumps(agent.tools, sort_keys=True) == sent
 
@@ -287,13 +293,14 @@ def test_grace_verdict_reuse_bounds_failing_probes_and_ends_with_the_grace(mail_
     clock.now = start + ttl + 1
     before = mail_state["probes"]
     for _ in range(15):  # 15 reads over 7.5 s, all inside the grace window
+        registry_mod._refresh_check_fns()
         assert MAIL in _names(get_tool_definitions(**kwargs))
         clock.now += 0.5
     assert mail_state["probes"] - before == 2  # one probe per 5 s, not one per read
 
-    clock.now = start + grace - 1
+    _refresh_at(clock, start + grace - 1)
     assert MAIL in _names(get_tool_definitions(**kwargs))
-    clock.now = start + grace + 0.5
+    _refresh_at(clock, start + grace + 0.5)
     assert _names(get_tool_definitions(**kwargs)) == {ANCHOR}  # the reuse stops where the grace does
 
 
@@ -329,7 +336,7 @@ def test_bridge_tools_stay_out_of_a_live_session_when_its_only_deferrable_tools_
     sent = json.dumps(agent.tools, sort_keys=True)
 
     mail_state["up"] = True
-    clock.now += registry_mod._CHECK_FN_TTL_SECONDS + 1
+    _refresh_at(clock, clock.now + registry_mod._CHECK_FN_TTL_SECONDS + 1)
     assert refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True) == set()
     assert json.dumps(agent.tools, sort_keys=True) == sent
 
@@ -424,7 +431,7 @@ def test_pin_restore_in_the_same_process_holds_a_check_fn_flip(mail_state, clock
     assert MAIL not in _names(pin["tools"])
 
     mail_state["up"] = True
-    clock.now += registry_mod._CHECK_FN_TTL_SECONDS + 1
+    _refresh_at(clock, clock.now + registry_mod._CHECK_FN_TTL_SECONDS + 1)
     rebuilt = _session_agent(store, "pinned-session")
     assert MAIL in _names(rebuilt.tools)  # the fresh build sees the recovery
     restore_agent_tool_prefix(rebuilt, pin)
@@ -457,7 +464,7 @@ def test_pin_restore_still_appends_a_late_registration_and_a_restore_in_a_new_pr
     persist_agent_tool_names(_session_agent(store, "resumed-session"))
     pin = store.pins["resumed-session"]
     mail_state["up"] = True
-    clock.now += registry_mod._CHECK_FN_TTL_SECONDS + 1
+    _refresh_at(clock, clock.now + registry_mod._CHECK_FN_TTL_SECONDS + 1)
     monkeypatch.setattr(mcp_tool_agent, "_PINNED_SNAPSHOTS", OrderedDict(), raising=False)  # wrote no pin
     rebuilt = _session_agent(store, "resumed-session")
     restore_agent_tool_prefix(rebuilt, pin)
@@ -486,14 +493,14 @@ def test_pin_restore_in_the_same_process_keeps_the_pinned_bridge_through_an_outa
         return agent
 
     mail_state["up"] = True
-    clock.now += registry_mod._CHECK_FN_TTL_SECONDS + 1
+    _refresh_at(clock, clock.now + registry_mod._CHECK_FN_TTL_SECONDS + 1)
     healthy = rebuild()
     assert BRIDGE <= _names(healthy.tools)
     persist_agent_tool_names(healthy)
     sent = json.dumps(healthy.tools)
 
     mail_state["up"] = False
-    clock.now += registry_mod._CHECK_FN_FAILURE_GRACE_SECONDS + 1
+    _refresh_at(clock, clock.now + registry_mod._CHECK_FN_FAILURE_GRACE_SECONDS + 1)
     down = rebuild()
     assert not BRIDGE & _names(down.tools)  # the fresh build drops the bridge
     restore_agent_tool_prefix(down, json.loads(session_row(db, "bridge-session")["tool_names"]))
@@ -520,6 +527,7 @@ def test_grace_reuse_window_starts_when_a_slow_failing_probe_returns(mail_state,
     clock.now = start + ttl + 1
     before = mail_state["probes"]
     for _ in range(3):
+        registry_mod._refresh_check_fns()
         assert MAIL in _names(get_tool_definitions(**kwargs))
         clock.now += 0.5
     assert mail_state["probes"] - before == 1

@@ -16,7 +16,8 @@ import time
 from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional
 
 from agent.file_safety import (
-    _BLOCKED_PROJECT_ENV_BASENAMES, ReadRules, _resolve_target, deny_key, get_read_block_error, read_rules)
+    _BLOCKED_PROJECT_ENV_BASENAMES, ReadRules, _resolve_target, deny_key, get_read_block_error, read_rules,
+    read_rules_for_pass)
 
 if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
@@ -27,25 +28,36 @@ _FOLDS_CASE = sys.platform in ("darwin", "win32")  # as ``deny_key`` compares
 
 
 class SearchCall:
-    """One search: the paths it must not return (``refused``; None: the caller has no read rules), the refused
-    places, resolved once, and the ``deadline`` for all of it, hints included."""
+    """One search: the paths it must not return (``refused``; None: the caller has no read rules), where the
+    refused places are, and the ``deadline`` for all of it, hints included."""
 
-    def __init__(self, refused: Optional[Callable[[str], bool]] = None, rules: Optional[ReadRules] = None) -> None:
+    def __init__(self, refused: Optional[Callable[[str], bool]] = None) -> None:
         self.refused = refused
         self.deadline = time.monotonic() + _SEARCH_SECONDS
-        self._rules = rules
         self._below: dict[str, Optional[list[str]]] = {}
+        self.new_rows()
+
+    def new_rows(self) -> None:
+        """An engine has just answered: its rows are judged by where the refused places are now, looked up once
+        for all of them, and never by an older look."""
+        self._rules: list[Optional[ReadRules]] = []
+        self._verdicts: dict[str, bool] = {}
 
     @property
-    def rules(self) -> ReadRules:
-        """The refused places as the search began. No folder's real path is kept from one use to the next: a
-        folder can become a link to a refused one while the search runs."""
-        if self._rules is None:
-            self._rules = read_rules()
-        return self._rules._replace(parents={})
+    def rules(self) -> Optional[ReadRules]:
+        """The refused places for these rows; None (check every path on its own) when they cannot be listed. No
+        folder's real path is kept from one use to the next: a folder can become a link to a refused one."""
+        if not self._rules:
+            self._rules.append(read_rules_for_pass())
+        rules = self._rules[0]
+        return rules and rules._replace(parents={})
 
     def refuses(self, path: str) -> bool:
-        return self.refused is not None and self.refused(path)
+        if self.refused is None:
+            return False
+        if path not in self._verdicts:  # a reply has many rows for one file
+            self._verdicts[path] = self.refused(path)
+        return self._verdicts[path]
 
     def expired(self) -> bool:
         return time.monotonic() >= self.deadline
@@ -57,7 +69,7 @@ class SearchCall:
     def below(self, shell: "Shell", root: str) -> Optional[list[str]]:
         """``refused_below``, asked once per root."""
         if root not in self._below:
-            self._below[root] = refused_below(shell, root, self.rules)
+            self._below[root] = refused_below(shell, root, self.rules or read_rules())
         return self._below[root]
 
 
@@ -78,9 +90,11 @@ class _Rows(NamedTuple):
     error: Optional[str] = None  # the reply cannot be read as rows at all
 
 
-def _allowed_before(deadline: float, records: list[tuple[str, str]],
+def _allowed_before(deadline: float, records: list[tuple[str, str]], call: SearchCall,
                     refused: Callable[[str], bool]) -> tuple[list[tuple[str, str]], bool]:
-    """``(the records the read rules allow, whether all of them were checked before deadline)``."""
+    """``(the records an engine just printed that the read rules allow, whether all of them were checked before
+    deadline)``."""
+    call.new_rows()
     allowed = []
     for record in records:
         if time.monotonic() >= deadline:
@@ -103,7 +117,7 @@ def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple
     while True:
         rows = run(fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
         records, unreadable = split(rows.text)
-        allowed, checked = _allowed_before(call.deadline, records, call.refuses)
+        allowed, checked = _allowed_before(call.deadline, records, call, call.refuses)
         if rows.error or rows.limit_reason or (checked and (
                 len(allowed) + unreadable >= limit or len(records) + unreadable < fetch)):
             return rows, allowed[:limit], unreadable

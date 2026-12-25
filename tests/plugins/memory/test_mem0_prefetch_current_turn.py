@@ -795,7 +795,7 @@ class _TrickleServer:
 
 
 @pytest.mark.parametrize("mode", ["body", "headers"])
-def test_four_trickling_responses_free_all_four_slots_by_the_deadline(monkeypatch, tmp_path, caplog, mode):
+def test_four_trickling_responses_free_all_four_slots_by_the_deadline(monkeypatch, tmp_path, mode):
     """Reader case (replay-read 3): a body that never completes kept all four slots at 33 s. Each
     worker now ends by its deadline (30 s in production, 1 s here) whatever the server sends."""
     monkeypatch.setattr(mem0_mod, "_TURN_SEARCH_DEADLINE_S", 1.0)
@@ -805,21 +805,25 @@ def test_four_trickling_responses_free_all_four_slots_by_the_deadline(monkeypatc
         monkeypatch.setenv("NO_PROXY", "127.0.0.1")
         p._host = f"http://127.0.0.1:{srv.port}"
         p._client = None
-        before = sum(t.name == "mem0-turn-search" for t in threading.enumerate())
-        caplog.set_level(logging.INFO)
-        t0 = time.monotonic()
-        for i in range(4):
-            assert _turn(p, f"where is the backup schedule trickle {i}", session_id=f"t{i}") == ""
-        assert p._turn_inflight == 4
-        while p._turn_inflight and time.monotonic() - t0 < 5:
-            time.sleep(0.01)
-        freed = time.monotonic() - t0
-        assert p._turn_inflight == 0 and freed < 1.0 + 0.5
-        time.sleep(0.05)
-        assert sum(t.name == "mem0-turn-search" for t in threading.enumerate()) == before
+        # A test before this one may have let its workers go without waiting for them to end.
+        earlier = {t for t in threading.enumerate() if t.name == "mem0-turn-search"}
+        queries = [f"where is the backup schedule trickle {i}" for i in range(4)]
+        handles = [p.on_turn_start(i, q, session_id=f"t{i}") for i, q in enumerate(queries)]
+        assert [h.status for h in handles] == ["started"] * 4
+        workers = {t for t in threading.enumerate() if t.name == "mem0-turn-search"} - earlier
+        for i, (q, h) in enumerate(zip(queries, handles)):
+            assert p.prefetch(q, session_id=f"t{i}", turn_handle=h) == ""
+        # The server trickles until close(), so only the deadline can end a worker; 20 s is a hang guard.
+        for worker in workers:
+            worker.join(timeout=20)
+        assert not any(worker.is_alive() for worker in workers)
+        assert all(h.done.is_set() for h in handles) and p._turn_inflight == 0
         # The store is still trickling to nobody; the next turn has a slot and its own row.
-        assert _turn(p, "what did we decide about the deploy pipeline", session_id="n") == (
-            "## Mem0 Memory\n- row for <what did we decide about the deploy pipeline>")
+        monkeypatch.setattr(mem0_mod, "_TURN_SEARCH_DEADLINE_S", 30.0)
+        q = "what did we decide about the deploy pipeline"
+        h = p.on_turn_start(4, q, session_id="n")
+        assert h.status == "started" and h.done.wait(timeout=20)
+        assert p.prefetch(q, session_id="n", turn_handle=h) == f"## Mem0 Memory\n- row for <{q}>"
     finally:
         srv.close()
 

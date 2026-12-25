@@ -27,6 +27,7 @@ import threading
 import time
 
 from approval.detection.ansi_c import _is_shell_comment_start
+from approval.detection.scan_limits import call_cpu
 
 # Scanner steps allowed per detection call: one per character lexed, or handed to shlex by a word
 # pass; ~3.5M steps run per second. A fixed ~1 s plus a linear allowance per command char: ordinary
@@ -91,13 +92,18 @@ class _Budget:
 @contextlib.contextmanager
 def time_limit(*, whole_command: bool = False):
     """One CPU limit for every scan run inside (each keeps its own step budget), never past an outer one. Scans
-    only: do not hold it while a person or a model answers. Yields a call that says whether it is spent."""
-    deadline = _deadline(COMMAND_CPU_SECONDS if whole_command else SCAN_CPU_SECONDS)
+    only: do not hold it while a person or a model answers. Yields a call that says whether it is spent. The
+    *whole_command* limits of one terminal call share one allowance, whichever thread each runs in (``call_cpu``)."""
+    start, outer = time.thread_time(), _shared_deadline.get()
+    used = call_cpu.get() if whole_command and (outer is None or outer[0] != threading.get_ident()) else None
+    deadline = _deadline(COMMAND_CPU_SECONDS - (used[0] if used else 0.0) if whole_command else SCAN_CPU_SECONDS)
     token = _shared_deadline.set((threading.get_ident(), deadline))
     try:
         yield lambda: time.thread_time() > deadline
     finally:
         _shared_deadline.reset(token)
+        if used is not None:
+            used[0] += time.thread_time() - start
 
 
 @contextlib.contextmanager

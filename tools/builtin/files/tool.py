@@ -24,8 +24,7 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Callable, Optional
 
 from agent.file_safety import (
-    _classify_write_denial, get_nt_namespace_error, get_read_block_error, get_write_denied_error,
-    is_blocked_device_path, read_rules)
+    _classify_write_denial, get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path)
 from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, OperationType, PatchShape, parse_v4a_patch, patch_shape
@@ -235,18 +234,17 @@ def _resolved_match_path(path: str, task_id: str) -> str:
 
 
 def _search_call(task_id: str, ran_in: str) -> SearchCall:
-    """A search that starts now and returns nothing the read rules refuse. A printed path is asked about once.
+    """A search that starts now and returns nothing the read rules refuse.
 
     Each path is resolved against the task cwd first (search backends may
     return cwd-relative paths; the process cwd can differ), and against ``ran_in``, the directory the
     search ran in, which can differ from the task cwd (``_search_cwd``).
     """
-    @functools.cache
     def refused(path: str) -> bool:
         return bool(get_read_block_error(_resolved_match_path(path, task_id), call.rules)
                     or (ran_in and get_read_block_error(os.path.join(ran_in, path), call.rules)))
 
-    call = SearchCall(refused, read_rules())
+    call = SearchCall(refused)
     return call
 
 
@@ -1434,6 +1432,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 pattern=pattern, path=path, target=target, file_glob=file_glob,
                 limit=limit, offset=offset, output_mode=output_mode, context=context, order=order,
                 call=call)
+        call.new_rows()  # long lines were read again since the rows were checked
         _filter_read_blocked_search_results(result, call.refuses)
         for m in getattr(result, "matches", None) or ():
             if getattr(m, "content", None):
@@ -1504,6 +1503,7 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
     if everywhere is None:
         note += ". Hidden and gitignored files were not verified."
     else:
+        call.new_rows()
         if any(map(call.refuses, everywhere)):
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)

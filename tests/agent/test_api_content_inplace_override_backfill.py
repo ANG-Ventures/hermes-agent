@@ -271,3 +271,66 @@ def test_zero_row_sidecar_update_logs_one_warning(tmp_path, caplog):
         assert db.get_messages_as_conversation(sid)[-1].get("api_content") is None
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# The route note is the third writer of that row (t_d3198186). Live shape: session
+# 20261130_071930_b10f5142, 2026-12-25 07:02:00, "route-note commit failed ... matched no active row":
+# the next request of the same turn said "[quoted route note:" where the first had said "[Route note:",
+# and the reloaded turn had no note at all, so a prefix-keyed cache wrote the whole transcript twice.
+# ---------------------------------------------------------------------------------------------
+
+NOTE = "[Route note: effort none → medium (restored).]"
+
+
+def _noted_turn(db, sid):
+    """An idle in-place commit at turn start, then the first request's note persisted on the user row."""
+    db.create_session(sid, source="discord")
+    big = "x" * 4000
+    db.append_message(sid, "user", content=big)
+    db.append_message(sid, "assistant", content=big)
+    agent, _calls = _idle_in_place_agent(db, sid)
+    with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]):
+        ctx = _build(agent, user_message=SENT, persist_user_message=CLEAN,
+                     conversation_history=db.get_messages_as_conversation(sid))
+    agent._flush_messages_to_session_db = lambda *_a, **_k: True
+    state = types.SimpleNamespace(messages=ctx.messages, current_turn_user_idx=ctx.current_turn_user_idx)
+    return agent, state, ctx.messages[ctx.current_turn_user_idx]
+
+
+def _wire(row):
+    """The bytes a request carries for a stored or live user row (build_api_messages' two steps)."""
+    from agent.message_metadata import recorded_route_note_prefix
+    from agent.route_note_ingest import relabel_replayed_user_content
+    row = dict(row)
+    substitute_api_content(row)
+    return relabel_replayed_user_content(row["content"], recorded_route_note_prefix(row))
+
+
+def test_route_note_lands_on_the_row_an_inplace_compaction_wrote(tmp_path):
+    from agent.route_identity import _persist_note
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        agent, state, live = _noted_turn(db, "sess-note-inplace")
+        sent = f"{NOTE}\n\n{_wire(live)}"
+        _persist_note(agent, state, NOTE)
+        assert _wire(live) == sent
+        reloaded = [m for m in db.get_messages_as_conversation("sess-note-inplace") if m.get("role") == "user"][-1]
+        assert _wire(reloaded) == sent
+    finally:
+        db.close()
+
+
+def test_a_route_note_whose_write_fails_still_replays_the_bytes_sent(tmp_path):
+    import pytest
+    from agent.route_identity import TranscriptWriteFailed, _persist_note
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        agent, state, live = _noted_turn(db, "sess-note-failed")
+        sent = f"{NOTE}\n\n{_wire(live)}"
+        with patch("agent.session_persistence.write_user_row_content", return_value=0), \
+                pytest.raises(TranscriptWriteFailed):
+            _persist_note(agent, state, NOTE)
+        assert _wire(live) == sent
+    finally:
+        db.close()
