@@ -387,8 +387,8 @@ class TestCLI:
                 assert r.returncode == 0, r.stderr
         own = {slug: tmp_path / "kanban" / "boards" / slug / "kanban.db" for slug in ("proja", "projb")}
 
-        pin = {"HERMES_KANBAN_DB": str(own["projb"]),
-               "HERMES_KANBAN_SANDBOX": "0"}  # kanban-sandbox: off — the sandbox drops the pin under test
+        pin = {"HERMES_KANBAN_SANDBOX": "0",  # kanban-sandbox: off — it drops the pin under test; home is tmp_path
+               "HERMES_KANBAN_DB": str(own["projb"])}
         r = _cli(["boards", "list", "--json"], env_extra={**env, **pin})
 
         assert r.returncode == 0, r.stderr
