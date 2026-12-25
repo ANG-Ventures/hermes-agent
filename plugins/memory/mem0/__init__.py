@@ -1881,15 +1881,9 @@ class Mem0MemoryProvider(MemoryProvider):
         except (TypeError, ValueError):
             return 0.95
 
-    # "<subject> state 2026-12-22 23:00 PT: ...", "... status as of Dec 22 ...": the name of a snapshot, in the
-    # opening of the fact. "state since <date>" and a date further on are how lasting facts are written.
-    _DATED_STATUS = re.compile(
-        r"\b(?:state|status|progress|snapshot),?(?: (?:as of|at|on|found|measured))* (?:today\b|now\b|20\d\d-\d\d-\d\d"
-        r"|(?:jan|feb|mar|apr|may|june?|july?|aug|sep|sept|oct|nov|dec)[a-z]*\.? \d{1,2}\b)", re.I)
-
     def _bgr_dated_status(self, fact: str) -> bool:
-        return self._truthy((self._config or {}).get("review_refuse_dated_status", False)) and bool(
-            self._DATED_STATUS.search(fact[:160]))
+        from .dated_status import is_dated_status
+        return self._truthy((self._config or {}).get("review_refuse_dated_status", False)) and is_dated_status(fact)
 
     @staticmethod
     def _bgr_norm_hash(text: str) -> str:
@@ -1953,7 +1947,9 @@ class Mem0MemoryProvider(MemoryProvider):
             self._bgr_ledger({"fact": fact, "verdict": "refused_status", "supersedes": supersedes or None})
             return {"error": "Refused: this is a dated status line, stale within days. Nothing was stored. If part of "
                              "it is still true in a month (a rule, path, command, id or cause), call again with only "
-                             "that part, worded as a lasting fact.", "verdict": "refused_status"}
+                             "that part, worded as a lasting fact."
+                             + (" The older fact named in supersedes is still stored." if supersedes else ""),
+                    "verdict": "refused_status"}
         if (held := self._hold("mem0_remember", {"fact": fact, "supersedes": supersedes})) is not None:
             held["verdict"] = "error" if "error" in held else "held"
             self._bgr_ledger({"fact": fact, "verdict": held["verdict"], "supersedes": supersedes or None})
