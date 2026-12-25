@@ -479,13 +479,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return None if self._delivery_ambiguous else False
 
     def _card_masked_payloads(self, target: str) -> tuple[str, ...]:
-        """How the streamed reply displays with its cards masked before the scrub (whole, or only the CVC/expiry
-        on an append-only stream), when ``target`` is that same reply scrubbed first (as the agent's final is);
-        else empty. See _redact_settled_text."""
+        """How the streamed reply displays on an append-only stream, where only the CVC/expiry is masked before
+        the scrub, when ``target`` is that same reply; else empty. See _redact_settled_text."""
         ledger = self._stream_ledger
         if not ledger or self._display_payload(ledger) != target:
             return ()
-        return tuple(self._display_payload(mask(ledger)) for mask in (mask_reply_text, _mask_card_values))
+        shown = mask_reply_text(self._clean_for_display(_mask_card_values(ledger), mask=False))
+        return (ensure_closed_code_fences(shown).strip(),)
 
     def has_delivered_text(self, text: str) -> bool:
         """Return True if *text* was already delivered as visible chat content."""
@@ -1450,8 +1450,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         through here, so this is where streamed text gets the same forced secret redaction the
         non-streamed final send applies in ``_sanitize_gateway_final_response`` (#56039).
         """
-        text = redact_to_fixpoint(GatewayStreamConsumer._display_text(text))
-        return mask_reply_text(text) if mask else text
+        text = GatewayStreamConsumer._display_text(text)
+        if not mask:
+            return redact_to_fixpoint(text)
+        # Before the scrub too: it can rewrite a card, and the mask then misses the CVC beside it (t_060fd625).
+        return mask_reply_text(redact_to_fixpoint(mask_reply_text(text)))
 
     @staticmethod
     def _display_text(text: str) -> str:

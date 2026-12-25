@@ -125,6 +125,25 @@ async def test_boot_serves_other_platforms_while_one_installs_its_dependencies(t
 
 
 @pytest.mark.asyncio
+async def test_a_failed_boot_install_is_retried_until_it_lands(tmp_path, monkeypatch):
+    """t_ea52c190: another process held the dependency lock, the install refused after 10 s, and the platform was
+    dropped for good: Discord was still down five minutes after a first start."""
+    runner, _release, installed, _installs, slow, _healthy = _boot_with_slow_install(tmp_path, monkeypatch)
+    lock_busy = [True]
+    entry = platform_registry._entries["slowdeps"]
+    entry.ensure_deps_fn = lambda: not lock_busy[0] and (installed.set() or True)
+    await asyncio.wait_for(runner.start(), timeout=60)
+    await asyncio.wait_for(asyncio.gather(*runner._deferred_install_tasks), timeout=30)
+    assert slow not in runner.adapters
+    assert slow in runner._failed_platforms, "nothing will ever retry the install"
+
+    lock_busy[0] = False
+    await runner._reconnect_failed_platform(slow, runner._failed_platforms[slow]["next_retry"] + 1)
+    assert slow in runner.adapters and slow not in runner._failed_platforms
+    await runner.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume_mid_install", [False, True])
 async def test_platform_paused_during_its_boot_install_stays_paused(tmp_path, monkeypatch, resume_mid_install):
     """`/platforms pause` on a platform still installing: the finished install neither connects it nor

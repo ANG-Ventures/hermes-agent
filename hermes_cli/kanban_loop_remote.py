@@ -174,6 +174,9 @@ def make_home(start: dict, runs: Path) -> Path:
     home.mkdir(parents=True, mode=0o700)
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"])), mode="r:gz") as tar:
         tar.extractall(home, filter="data")
+    slots = home.parents[1] / "config" / "model-slots.json"     # the run directory is this home's root
+    slots.parent.mkdir()
+    slots.write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
     return home
 
 

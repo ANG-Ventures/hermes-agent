@@ -84,7 +84,8 @@ class Fleet:
         await self.gateways[name].arm(key, text, SOURCE, since=self.clock(), message_id="55", asks=[], session_key="")
 
     def ledger(self):
-        return [json.loads(line) for line in (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()]
+        lines = (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()
+        return [json.loads(line) for line in lines if line]
 
     def why(self):
         return [r["why"] for r in self.ledger() if r["event"] == "cancelled"]
@@ -480,15 +481,13 @@ async def test_a_row_that_is_still_being_written_keeps_the_question(fleet, name,
 
 @pytest.mark.parametrize("raw, rows", [
     (b'{"a": 1}\n{"a": 2}', [{"a": 1}, {"a": 2}]), (b'{"a": 1}\n{"a"', [{"a": 1}]), (b'{"a"', []), (b"", []),
-    (b'\xef\xbb\xbf{"a": 1}\n', [{"a": 1}]), (b'{"a"\n{"a": 2}\n', None), (b'{"a": 1}\n{"a"\n', None)])
-def test_only_a_last_row_without_its_line_end_may_be_torn(tmp_path, raw, rows):
+    (b'\xef\xbb\xbf{"a": 1}\n', [{"a": 1}]), (b'{"a"\n{"a": 2}\n', [{"a": 2}]), (b'{"a": 1}\n{"a"\n\xc3\n{"a": 2}\n', [{"a": 1}, {"a": 2}])])
+def test_a_torn_row_is_skipped_and_counted_once(tmp_path, caplog, raw, rows):
     path = tmp_path / "ledger.jsonl"
     path.write_bytes(raw)
-    if rows is None:
-        with pytest.raises(ValueError):
-            owner_reach._rows(path)
-    else:
-        assert owner_reach._rows(path) == rows
+    assert owner_reach._rows(path) == rows
+    torn = sum(line not in (b"", b'{"a": 1}', b'{"a": 2}', b'\xef\xbb\xbf{"a": 1}') for line in raw.split(b"\n"))
+    assert [r.args[0] for r in caplog.records] == [torn] * bool(torn)
 
 
 def _runner(adapters, states=None, profiles=None):

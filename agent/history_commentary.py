@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from agent.redact import redact_sensitive_text
+from agent.redact_cards import scrub_reply
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from utils import is_truthy_value
 
@@ -38,7 +39,7 @@ def visible_commentary(text: str, *, strip_thinking=None) -> str:
         strip_thinking = lambda value: strip_think_blocks(None, value)
 
     visible = fence_recalled_context(strip_thinking(text).strip())
-    return redact_sensitive_text(visible) if visible else visible
+    return scrub_reply(visible, redact_sensitive_text) if visible else visible
 
 
 def _phase_message_items(message: dict, phases: frozenset[str | None]) -> list[str]:

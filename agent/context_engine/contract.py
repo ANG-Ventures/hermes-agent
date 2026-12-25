@@ -21,6 +21,7 @@ from typing import Any, Optional, TypeAlias
 
 from agent.compression_marker import elide_middle
 from agent.redact import redact_sensitive_text
+from persistence.workers.vocabulary import LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY
 
 
 MEMORY_CONTEXT_MAX_CHARS = 6_000
@@ -489,6 +490,16 @@ class EngineHost:
 logger = logging.getLogger(__name__)
 
 
+def record_last_compaction_size(engine: Any, tokens: int, session_id: str) -> None:
+    """Publish what a finished pass produced, on *engine* and on the session's row (engines outside the ABC: memory only).
+
+    A pass that folded nothing records its size too: this transcript does not get below it."""
+    engine.last_compression_rough_tokens = tokens
+    persist = getattr(type(engine), "persist_last_compaction_size", None)
+    if callable(persist):
+        persist(engine, session_id)
+
+
 class ContextEngine(ABC):
     """Base class all context engines must implement."""
 
@@ -504,6 +515,8 @@ class ContextEngine(ABC):
     threshold_tokens: int = 0
     context_length: int = 0
     compression_count: int = 0
+    # Rough size of what the last compaction produced (0: none known); the idle growth guard's baseline.
+    last_compression_rough_tokens: int = 0
     # Compaction parameters (read by run_agent.py for preflight). protect_first_n counts
     # non-system head messages kept verbatim IN ADDITION to the always-protected system
     # prompt (3 keeps the historical head shape).
@@ -691,7 +704,7 @@ class ContextEngine(ABC):
         provider = (getattr(self, "provider", "") or "").strip()
         return (provider, model)
 
-    def bind_session_state(self, session_db: "Any" = None, session_id: str = "") -> None:
+    def bind_session_state(self, session_db: "Any" = None, session_id: str = "", *, persistence: "Any" = None) -> None:
         """Hand the engine the session store its persistence layer needs.
 
         ``ContextCompressor`` overrides this with a much larger version that
@@ -711,12 +724,66 @@ class ContextEngine(ABC):
         here fixes the whole class rather than one engine: any future engine
         inherits a working bind instead of failing silently the same way.
 
-        Deliberately minimal and side-effect-free beyond the two attributes:
-        seeding is the caller's business, and a plugin engine must not
-        inherit ContextCompressor's cooldown rehydration.
+        Deliberately minimal: a plugin engine must not inherit
+        ContextCompressor's cooldown rehydration, and skew seeding is the
+        caller's business. The one value read back is the last compaction's
+        size, which the host's idle-compaction guard needs from every engine.
+        ``persistence`` is the storage interface handle beside ``session_db``.
         """
-        self._session_db = session_db
+        self._session_db, self._persistence = session_db, persistence
         self._session_id = session_id or ""
+        self.seed_last_compaction_size()
+
+    def persist_last_compaction_size(self, session_id: str) -> None:
+        """Keep ``last_compression_rough_tokens`` on the session's row for its next agent. Best-effort, never raises.
+
+        Stored with the ``(provider, model)`` it was measured under: the guard may compare it with a provider's
+        own token count, which another model's tokenizer would put on a different scale.
+        """
+        try:
+            route, patch = self.skew_calibration_key(), self._session_row_verb("patch_session_model_config")
+            if route is None or not session_id or not callable(patch):
+                return
+            patch(session_id, {LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY: {
+                "tokens": self.last_compression_rough_tokens, "provider": route[0], "model": route[1]}})
+        except Exception:
+            logger.debug("last compaction size persist failed", exc_info=True)
+
+    def seed_last_compaction_size(self) -> None:
+        """Restore ``last_compression_rough_tokens`` from the bound row after a restart or a cache eviction.
+
+        A live value wins. An unreadable or malformed row, or one measured under another route, leaves 0 and the
+        guard on its bare floor.
+        """
+        if self.last_compression_rough_tokens:
+            return
+        try:
+            route, read = self.skew_calibration_key(), self._session_row_verb("get_session_model_config_value")
+            session_id = getattr(self, "_session_id", "")
+            if route is None or not session_id or not callable(read):
+                return
+            stored = read(session_id, LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY)
+            if not isinstance(stored, dict) or (stored.get("provider"), stored.get("model")) != route:
+                return
+            tokens = stored.get("tokens")
+            if type(tokens) is int and tokens > 0:
+                self.last_compression_rough_tokens = tokens
+        except Exception:
+            logger.debug("last compaction size seed failed", exc_info=True)
+
+    def reseed_last_compaction_size(self, previous_route: "tuple[str, str] | None") -> None:
+        """After a model switch: drop a figure measured under *previous_route*, and take the session row's when it
+        was measured under the route now in use (a switch back)."""
+        if self.skew_calibration_key() != previous_route:
+            self.last_compression_rough_tokens = 0
+            self.seed_last_compaction_size()
+
+    def _session_row_verb(self, method: str) -> "Any":
+        """The bound store's ``method``: the interface handle's verb when there is one, else ``session_db``'s own."""
+        from agent.agent_init_session import writer_interface
+        from agent.context_compressor_durable import _durable_verb
+        session_db = getattr(self, "_session_db", None)
+        return _durable_verb(writer_interface(getattr(self, "_persistence", None), session_db), session_db, method)
 
     def _persist_skew_history(self) -> None:
         """Persist the current skew history (best-effort, never raises).
@@ -1218,6 +1285,7 @@ class ContextEngine(ABC):
         self.last_completion_tokens = 0
         self.last_total_tokens = 0
         self.compression_count = 0
+        self.last_compression_rough_tokens = 0
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
         """Return tool schemas this engine provides to the agent.

@@ -12,6 +12,7 @@ __all__ = [
     "CONTEXT_ROUTE_MODEL_CONFIG_KEY",
     "FALLBACK_PROBE_AT_MODEL_CONFIG_KEY",
     "HANDOFF_MESSAGE_FIELDS",
+    "LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY",
     "PREPARED_SUMMARY_MODEL_CONFIG_KEY",
     "PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY",
     "PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY",
@@ -66,6 +67,9 @@ PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY = "_proactive_prune_cold_credit"
 ANTHROPIC_REJECTED_THINKING_MODEL_CONFIG_KEY = "_anthropic_rejected_thinking"
 WORKTREES_MODEL_CONFIG_KEY = "_worktrees"
 FALLBACK_PROBE_AT_MODEL_CONFIG_KEY = "_fallback_probe_at"
+# Fork: what the session's last compaction produced ({"tokens", "provider", "model"}), the idle-compaction
+# growth guard's baseline for the session's next agent (agent/context_engine/contract.py).
+LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY = "_last_compaction_size"
 CODEX_THREAD_ID_MODEL_CONFIG_KEY = "codex_thread_id"
 REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY = "reasoning_rejected_carriers"
 # The completed summary a closing chat's prepared compaction saved for the session's next agent
@@ -78,6 +82,7 @@ SIDECAR_KEYS = frozenset({
     PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, ANTHROPIC_REJECTED_THINKING_MODEL_CONFIG_KEY,
     WORKTREES_MODEL_CONFIG_KEY, FALLBACK_PROBE_AT_MODEL_CONFIG_KEY, CODEX_THREAD_ID_MODEL_CONFIG_KEY,
     REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY, PREPARED_SUMMARY_MODEL_CONFIG_KEY,
+    LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY,
 })
 
 #: The ``model_config`` keys the worker's constructor upsert accepts.

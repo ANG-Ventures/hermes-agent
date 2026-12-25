@@ -143,18 +143,28 @@ class Said(NamedTuple):
 
 
 # A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message. The first one may
-# follow the command that leads the message (``/queue > ...``, ``/queue edit 1 > ...``).
-_LEAD = r"\A\s*/\S+\s+(?:add\s+|(?:edit|set)\s+\d+\s+)?"
-_QUOTED = re.compile(rf"(?:^[ \t]*|{_LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
+# follow the bot's address and the command that lead the message (``@bot > ...``, ``/queue @bot edit 1 > ...``).
+_ADDRESS = r"@[^\s>@]+(?:\s+|(?=>))"
+LEAD = rf"\A\s*(?:{_ADDRESS})*(?:[/!]\S+\s+(?:{_ADDRESS}|(?:add|(?:edit|set)\s+\d+)\s+)*)?"
+_QUOTED = re.compile(rf"(?:^[ \t]*|{LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
 
 
 def _own_text(typed: Any) -> str:
     return _QUOTED.sub("", typed or "")
 
 
+# What an unreadable message counts as: it asks for nothing, and it may have taken an earlier request back.
+WITHDRAWN = "don't switch"
+
+
 def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
-    """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words."""
-    return () if forwarded else (Said(_own_text(typed), tuple(os.path.basename(str(p)) for p in own_media or ())),)
+    """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words.
+    *typed* None: he typed words that cannot be told from others', so the message and its clips are a bare decline."""
+    if forwarded:
+        return ()
+    if typed is None:
+        return (Said(WITHDRAWN),)
+    return (Said(_own_text(typed), tuple(os.path.basename(str(p)) for p in own_media or ())),)
 
 
 def heard(event: Any, clips: Any) -> None:
@@ -168,13 +178,13 @@ def heard(event: Any, clips: Any) -> None:
 def retyped(event: Any, by: Any) -> Any:
     """``_said`` of a queued *event* whose text ``/queue edit`` replaced: what the editing message *by* recorded as
     typed, if the item's own sender sent it; anyone else's edit, or one nobody recorded, leaves no typed words. The
-    clips that were his own still are. No consent (a merged batch, a forward) stays no consent, and an event nobody
-    recorded stays unrecorded."""
+    clips that were his own still are, each an earlier message than the edit. No consent (a merged batch, a forward)
+    stays no consent, and an event nobody recorded stays unrecorded."""
     old = getattr(event, "_said", None)
     if getattr(event, "inbound_merged", False) or not old:
         return old and ()
     his = by is not None and by.sender_id() and str(by.sender_id()) == str(event.sender_id())
-    return (Said("\n".join(sender_words(by)) if his else "", tuple(c for part in old for c in part[1])),)
+    return (*(Said("", part[1], part[2]) for part in old if part[1]), Said("\n".join(sender_words(by)) if his else ""))
 
 
 def sender_words(event: Any) -> tuple:

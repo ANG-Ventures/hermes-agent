@@ -1131,6 +1131,7 @@ def test_install_if_missing_only_installs_when_no_service_exists(monkeypatch, in
     from hermes_cli import gateway_setup_service
 
     installs = []
+    monkeypatch.setattr("hermes_constants.is_container", lambda: False)  # CI runners are containers
     monkeypatch.setattr(gateway, "is_managed", lambda: False)
     monkeypatch.setattr(gateway, "_is_service_installed", lambda: installed)
     monkeypatch.setattr(gateway_setup_service, "_recorded_choice", lambda: None)

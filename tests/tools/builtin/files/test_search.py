@@ -1022,6 +1022,22 @@ def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_b
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_similar_paths_do_not_list_a_refused_folder(tmp_path, monkeypatch, lane):
+    """The shell is in a Hermes home and the task elsewhere, so only the listing itself can refuse ``vault``."""
+    _bind_local(monkeypatch, tmp_path)
+    home, ws = tmp_path / ".hermes", tmp_path / "ws"
+    (home / "vault").mkdir(parents=True)
+    ws.mkdir()
+    (ws / "open.txt").write_text("{}", encoding="utf-8")
+    (home / "vault" / "RFNout").symlink_to(ws / "open.txt")
+    monkeypatch.setenv("TERMINAL_CWD", str(ws))
+    task = f"t-refused-parent-{lane}"
+    _lane_ops(monkeypatch, lane, task).shell.env.cwd = str(home)
+    assert _j(search_tool(pattern="x", path="vault/RF", task_id=task))["error"] == "Path not found: vault/RF"
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_similar_paths_do_not_name_a_refused_file(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"
@@ -1550,7 +1566,7 @@ def test_the_time_limit_of_a_hint_covers_its_read_checks(tmp_path, monkeypatch):
         (work / f"{i}.txt").write_text("needle\n", encoding="utf-8")
     searcher = _lane_ops(monkeypatch, "native", "t-hint-limit").searcher
     checks = _slow_read_check(monkeypatch)
-    monkeypatch.setattr(searcher, "_read_refused", checks.append)
+    monkeypatch.setattr(searcher, "read_refused", checks.append)
     assert searcher.hidden_match_counts("needle", str(work), None, timeout=10) is None
     assert 0 < len(checks) <= 200
 
@@ -1677,14 +1693,14 @@ def test_refused_rows_do_not_hide_the_unreadable_file_warning(tmp_path, monkeypa
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"
     (home / "zz").mkdir(parents=True)
-    (home / "r.txt").write_text("needle\n" * 30, encoding="utf-8")
+    (home / "r.txt").write_text("needle\n" * 300, encoding="utf-8")
     (home / "zz" / "lock.txt").write_text("x\n", encoding="utf-8")
     (home / "zz" / "lock.txt").chmod(0)
     task = f"t-lock-{lane}"
     _lane_ops(monkeypatch, lane, task)
     replies = []
     for word in ("needle\n", "nothing\n"):
-        (home / "auth.json").write_text(word * 20_000, encoding="utf-8")
+        (home / "auth.json").write_text(word * 2000, encoding="utf-8")
         replies.append(_j(search_tool(pattern="needle", path=str(home), task_id=task)))
     assert replies[0] == replies[1] and "Skipped 1 unreadable" in replies[0]["warning"]
 
