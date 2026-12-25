@@ -162,12 +162,18 @@ def _posix_cron_script_argv(script: Path) -> tuple[list[str], dict[str, str]]:
     extensions (#123440). The venv resolves Hermes from its generation's workspace snapshot,
     rebuilt only on a dependency change, so the bootstrap puts the live checkout first.
     Lazy installs are off for the script's process tree: a script importing ``hermes_bootstrap``
-    could otherwise complete a source update and ``execv`` itself onto the bare store Python."""
+    could otherwise complete a source update and ``execv`` itself onto the bare store Python.
+    A committed environment built for another Python is skipped when this interpreter is a venv's:
+    the script runs here, on the packages ``activate_dependencies`` kept for this process."""
     from hermes_cli._launchers import resolve_store_python
-    from pm.environments import project_python
+    from pm.environments import _foreign_python, committed_venv, project_python
 
     repo = Path(project_root_str())
     if resolve_store_python(repo) is None:
+        return [sys.executable, str(script)], {}
+    committed = committed_venv(repo)
+    # Not on the bare store Python (prefix == base_prefix): it owns no packages to run on (#123044).
+    if committed is not None and _foreign_python(committed) and sys.prefix != sys.base_prefix:
         return [sys.executable, str(script)], {}
     # project_python, not committed_venv as on Windows: a pre-PM venv selected before the first
     # commit runs on its OWN interpreter here, so there is no ABI mix (#122183).
