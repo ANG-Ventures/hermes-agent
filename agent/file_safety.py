@@ -559,6 +559,19 @@ _READ_DENIED_DIRS += tuple(
      "is inside a Hermes credential store and cannot be read directly.")
     for store in CREDENTIAL_STORE_DIRS if store not in {entry[0] for entry in _READ_DENIED_DIRS})
 
+# Skill-hub cache under every Hermes home: third-party text, a prompt-injection carrier.
+_SKILL_HUB_CACHE = os.path.join("skills", ".hub")
+
+
+def read_denied_places() -> list[Path]:
+    """Every file and folder ``get_read_block_error`` refuses by location, under each Hermes home. A search
+    leaves them out of its walk. Not listed, because they have no fixed place: env file names
+    (``_BLOCKED_PROJECT_ENV_BASENAMES``, anywhere on disk) and device or process files."""
+    homes = _credential_store_dirs()
+    names = (*_CREDENTIAL_FILE_NAMES, *(entry[0] for entry in _READ_DENIED_DIRS))
+    return [*_resolve_each(home / name for home in homes for name in names),
+            *(home / _SKILL_HUB_CACHE for home in homes)]
+
 
 # Device/fd paths whose reads hang the process. Checked by path only — no I/O.
 _BLOCKED_DEVICE_PATHS = frozenset({
@@ -630,7 +643,7 @@ def get_read_block_error(path: str) -> Optional[str]:
             "is a device or process file: reading it can hang or leak process state "
             "(environment, command line, memory layout)." + _DID_SUFFIX
         )
-    elif any(deny_path_under(resolved, hd / "skills" / ".hub") for hd in hermes_dirs):
+    elif any(deny_path_under(resolved, hd / _SKILL_HUB_CACHE) for hd in hermes_dirs):
         reason = (
             "is an internal Hermes cache file and cannot be read directly to prevent "
             "prompt injection. Use the skills_list or skill_view tools instead."
