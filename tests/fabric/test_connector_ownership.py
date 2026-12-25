@@ -472,6 +472,43 @@ async def test_a_computer_that_keeps_answering_through_its_holder_keeps_its_chat
     assert len(rig.sent) == 6
 
 
+@pytest.mark.asyncio
+async def test_a_session_in_no_chat_is_not_told_to_keep_what_it_has_and_stops_at_45_s(rig, relay_host):
+    """The coordinator asks the holder only before it takes a session that is in a chat; a session in no chat it
+    gives to another computer after the 75 s alone. So "coordinator unreachable" must not keep that one working."""
+    grants, stops = {"chat": rig.grant("chat", A, 1), "none": rig.grant("none", A, 1),
+                     "refused": rig.grant("refused", B, 1)}, []
+
+    def post(path, body):
+        raise ConnectionRefusedError("no route to the coordinator")
+
+    relay_host.holder_link = link = link_for(relay_host, rig, "chat")
+    lease = LeaseClient(A, post, clock=lambda: rig.clock, holder_word=link.word,
+                        on_stop=lambda session_id, reason: stops.append((session_id, reason)))
+    lease.adopt(grants["chat"], rig.clock)
+    lease.adopt(grants["none"], rig.clock)
+    holds = [{"grant": grants["chat"], "chat": CHAT}, {"grant": grants["none"], "chat": None},
+             {"grant": grants["refused"], "chat": {"scope_id": "1", "chat_id": "20"}}]
+
+    rig.coordinator = False                          # the computer and the holder are both cut from the coordinator
+    for _tick in range(3):
+        rig.clock += 15
+        await rig.own.check_coordinator()
+        lease.confirm({"chat": None, "none": None})
+        lease.renew_once()
+        held = await link.hold(holds)
+        assert (held["word"], held["held"]["chat"], held["held"]["none"]) == ("coordinator_unreachable", "", "")
+        lease.tick()
+    assert (link.word("chat"), link.word("none")) == (HolderWord.COORDINATOR_UNREACHABLE, HolderWord.NOTHING)
+    assert link.word("refused") is HolderWord.LOST   # a chat was named, the holder refused the hold
+    assert link.word("never shown") is HolderWord.NOTHING
+    assert (lease.may_work("chat"), lease.may_work("none")) == (True, False)
+    assert stops == [("none", "lease")]              # 45 s: before the 75 s at which another computer may get it
+
+    await link.hold([{"grant": grants["chat"], "chat": None}])   # the hold in force no longer names the chat
+    assert link.word("chat") is HolderWord.NOTHING
+
+
 def test_the_holder_is_lost_after_30_s_without_an_answer_or_when_it_refuses_the_hold():
     clock, answers = [0.0], []
 
@@ -480,10 +517,11 @@ def test_the_holder_is_lost_after_30_s_without_an_answer_or_when_it_refuses_the_
     link = HolderLink(send, lambda _action: None, clock=lambda: clock[0])
     answers += [{"success": True, "word": "coordinator_unreachable", "held": {"s1": "", "s2": "the chat is msa2-4's"}},
                 {"success": False, "error": "relay transport not connected"}]
-    asyncio.run(link.hold([]))
+    holds = [{"grant": {"session_id": session_id}, "chat": CHAT} for session_id in ("s1", "s2")]
+    asyncio.run(link.hold(holds))
     assert (link.word("s1"), link.word("s2")) == (HolderWord.COORDINATOR_UNREACHABLE, HolderWord.LOST)
     clock[0] = HOLDER_LOST_S - 1
-    asyncio.run(link.hold([]))            # no answer: the last word stands and the 30 s keep counting
+    asyncio.run(link.hold(holds))         # no answer: the last word stands and the 30 s keep counting
     assert link.word("s1") is HolderWord.COORDINATOR_UNREACHABLE
     clock[0] = HOLDER_LOST_S
     assert link.word("s1") is HolderWord.LOST

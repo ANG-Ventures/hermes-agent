@@ -10,6 +10,17 @@ adapter has no link, and every frame leaves as it does today.
   is what the holder last told this computer; ``word`` gives it to the lease client (``LeaseClient``'s
   ``holder_word``). No answer for 30 s, or a hold the holder refused, reads LOST: the session stops and its lease
   is released (``LeaseClient.stop``, then ``ended`` and ``release``).
+* **"Coordinator unreachable" is for a session in a chat only**: one whose hold in force named its chat and was
+  accepted. The coordinator asks the holder only before it takes a session that is in a chat; a session in no chat
+  it gives to another computer after the 75 s alone, so that one is told NOTHING and stops at 45 s.
+
+What the caller must keep (the lease wiring):
+
+* A hold lists ONLY the sessions for which ``LeaseClient.may_work`` is true. Each hold is the holder hearing this
+  computer for that session, so a stopped session that is still shown keeps the holder's quiet time near 0 and its
+  chat can never move to another computer.
+* A hold names a chat only for a session whose lease was asked for with ``chat: true``; the grant does not carry
+  that, so nothing here can check it.
 """
 
 from __future__ import annotations
@@ -36,6 +47,7 @@ class HolderLink:
         self._answered_at = self._clock()
         self._word = HolderWord.NOTHING
         self._held: dict[str, str] = {}  # session id -> "" or why the holder refused its hold
+        self._in_chat: frozenset[str] = frozenset()  # sessions whose hold in force named a chat and was accepted
 
     def header(self, action: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         frame = self._frame_of(action)
@@ -51,6 +63,9 @@ class HolderLink:
         result = await self._send({"op": HOLD_OP, "holds": list(holds), "release": list(release)})
         if result.get("success"):
             self._answered_at, self._held = self._clock(), dict(result.get("held") or {})
+            self._in_chat = frozenset(
+                hold["grant"]["session_id"] for hold in holds
+                if hold.get("chat") is not None and self._held.get(hold["grant"]["session_id"]) == "")
             self._word = (HolderWord.COORDINATOR_UNREACHABLE
                           if result.get("word") == HolderWord.COORDINATOR_UNREACHABLE.value else HolderWord.NOTHING)
         return result
@@ -58,7 +73,7 @@ class HolderLink:
     def word(self, session_id: str) -> HolderWord:
         if self._clock() - self._answered_at >= HOLDER_LOST_S or self._held.get(session_id):
             return HolderWord.LOST
-        return self._word
+        return self._word if session_id in self._in_chat else HolderWord.NOTHING
 
 
 def framed(adapter: Any, action: dict) -> dict:
