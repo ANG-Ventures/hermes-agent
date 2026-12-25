@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import os
 
 from gateway import kanban_boomerang_wake as ah
+from utils import jsonl
 
 T = ah.STATE_TERMINAL
 
@@ -217,11 +218,11 @@ def test_an_unchanged_archive_is_parsed_once(tmp_path, monkeypatch):
         lines.append(text)
         return json.loads(text, *a, **k)
 
-    monkeypatch.setattr(ah, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    monkeypatch.setattr(jsonl, "json", SimpleNamespace(loads=loads))
     for _ in range(10):
         state.get_claim(_key(3))["outcome"] = "changed by a caller"
         assert ah.BoomerangWakeState(state.path).get_claim(_key(3))["outcome"] == "surfaced"
-    assert len([t for t in lines if isinstance(t, str) and t.count('"claimed_at"') == 1]) <= 20
+    assert len(lines) == 20
     # A line another writer appends is seen by the next read.
     with open(state.archive_path, "a") as fh:
         fh.write(json.dumps({"key": _key(3), "task_id": "t_00000003", "state": T, "outcome": "lost"}) + "\n")

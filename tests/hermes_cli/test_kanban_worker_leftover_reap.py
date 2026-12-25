@@ -337,7 +337,7 @@ def test_boards_due_together_share_one_process_walk(conn, tmp_path, walks, switc
 def test_a_shared_walk_expires_before_the_next_round(conn, walks, monkeypatch):
     now = [1000.0]
     monkeypatch.setattr(scan, "_clock", lambda: now[0])
-    with scan.shared():
+    with scan.shared({}):
         scan.orphans()
         now[0] += scan.SHARE_SECONDS - 1
         scan.orphans()
@@ -353,7 +353,7 @@ def test_a_process_that_left_the_workspace_after_the_shared_walk_is_not_reaped(c
     tid = _done_card(conn)
     (root / tid).mkdir(parents=True)
     stays, leaves = _spawn_orphan(root / tid), _spawn_orphan(root / tid)
-    with scan.shared():
+    with scan.shared({}):
         walked = scan.orphans()
         assert sorted(o.proc.pid for o in walked) == sorted([stays, leaves])
         # `leaves` has moved on since: what the walk saw is out of date for it.

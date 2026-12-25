@@ -764,13 +764,9 @@ _ORPHAN_SWEEP_JOBS: dict = {}
 
 
 def _orphan_sweep_job(board: Optional[str]) -> dict:
-    share = _root_kanban_cfg().get("orphan_sweep_shared_scan", True) is not False
-    conn = _kb.connect(board=board)
-    try:
-        with kanban_orphan_scan.shared() if share else contextlib.nullcontext():
-            return _kb.sweep_terminal_workspace_orphans(conn, board=board)
-    finally:
-        conn.close()
+    with (contextlib.closing(_kb.connect(board=board)) as conn,
+          kanban_orphan_scan.shared(_root_kanban_cfg())):
+        return _kb.sweep_terminal_workspace_orphans(conn, board=board)
 
 
 def _orphan_sweep_off_tick(board: Optional[str]) -> dict:

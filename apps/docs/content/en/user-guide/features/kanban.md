@@ -468,6 +468,9 @@ up on the next tick (60s by default).
 kanban:
   dispatch_in_gateway: true        # default
   dispatch_interval_seconds: 60    # default
+  orphan_sweep_shared_scan: true   # default: boards share one process-list walk when
+                                   # they look for stray processes of finished cards.
+                                   # false: one walk per board (read on every sweep)
   review_dispatch: true            # default: spawn the assigned profile with
                                    # the bundled sdlc-review skill. Set false
                                    # for human-only review boards.

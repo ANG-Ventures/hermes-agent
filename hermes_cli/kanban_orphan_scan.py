@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from contextvars import ContextVar
-from typing import Iterable, Iterator, NamedTuple, Optional
+from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Optional
 
 import psutil
 
@@ -35,9 +35,10 @@ _clock = time.monotonic
 
 
 @contextlib.contextmanager
-def shared() -> Iterator[None]:
-    """Sweeps in this context may use a walk another board did less than ``SHARE_SECONDS`` ago."""
-    token = _SHARING.set(True)
+def shared(kanban_cfg: Mapping[str, Any]) -> Iterator[None]:
+    """Sweeps in this context may use a walk another board did less than ``SHARE_SECONDS`` ago.
+    ``kanban.orphan_sweep_shared_scan: false`` gives every board its own walk again."""
+    token = _SHARING.set(kanban_cfg.get("orphan_sweep_shared_scan", True) is not False)
     try:
         yield
     finally:

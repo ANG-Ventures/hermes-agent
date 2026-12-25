@@ -21,6 +21,7 @@ import pytest
 
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
+from utils import gil
 
 from tests.tools.test_async_delegation_persistence import (  # noqa: F401
     _isolated_registry,
@@ -411,14 +412,14 @@ def test_a_registry_read_never_copies_two_records_in_one_call(monkeypatch):
     stopped every thread of the gateway. Threads get their turn between records."""
     _seed({f"d{i}": _big_done_record(f"d{i}", size=30_000) for i in range(12)})
     before = store.read_registry()
-    real, copied = store.marshal.dumps, []
+    real, copied = gil.marshal.dumps, []
 
     def dumps(value):
         data = real(value)
         copied.append(sum(f"d{i}:terminal:g0".encode() in data for i in range(12)))
         return data
 
-    monkeypatch.setattr(store, "marshal", SimpleNamespace(dumps=dumps, loads=store.marshal.loads))
+    monkeypatch.setattr(gil, "marshal", SimpleNamespace(dumps=dumps, loads=gil.marshal.loads))
     after = store.read_registry()
     assert after == before and list(after) == list(before) and list(after["records"]) == list(before["records"])
     assert sum(copied) == 12 and max(copied) == 1
@@ -435,11 +436,14 @@ def test_the_periodic_readers_copy_no_registry_and_change_none(monkeypatch):
     for delegation_id in records:  # the mirror rows the recovery compares with the registry
         ad._persist_dispatch({"delegation_id": delegation_id, "session_key": "k", "dispatched_at": time.time()})
     before = store.read_registry()
-    monkeypatch.setattr(store, "_copy_registry", lambda _r: pytest.fail("copied the whole registry"))
-    (event,) = store.admitted_events()
-    event["payload"]["summary"] = "changed by a caller"
-    assert ad._sync_canonical_terminals(set()) == set(records)
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_copy_registry", lambda _r: pytest.fail("copied the whole registry"))
+        (event,) = store.admitted_events()
+        event["payload"]["summary"] = "changed by a caller"
+        assert ad._sync_canonical_terminals(set()) == set(records)
     assert store.read_registry() == before
-    with pytest.raises(ValueError, match="read-only"), store.locked_registry(shared=True):
-        pass
+    # A writer never gets the cached object, whatever it asks for.
+    with pytest.raises(RuntimeError), store.locked_registry(shared=True) as registry:
+        registry["records"].clear()
+        raise RuntimeError
+    assert store.read_registry() == before
