@@ -12,7 +12,8 @@ Each gateway is its own process, so each writes a small beat file under ``<root>
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
 event there. A text or call needs every live gateway on this host to have been read up to the due time. A gateway that
 restarted, reconnected or does not report since the question was asked means "unknown", and so does a clock set back.
-Unknown means no text, no call.
+Unknown means no text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its
+text can go out early.
 
 The hooks on the intake and turn paths (``_hook``) never raise into their caller; one that fails is a gap.
 
@@ -542,7 +543,8 @@ def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, float]:
     """``(why this gateway may be missing something the owner does or "", seconds since all its input was read)``."""
     primary = runner._primary_profile_name or "default"
     for name in runner._served_profile_homes or {}:
-        if name != primary and (name not in runner._profile_configs or name in (runner._unreadable_signatures or {})):
+        if name != primary and (name not in runner._profile_configs or runner._profile_configs[name].yaml_unreadable
+                                or name in (runner._unreadable_signatures or {})):
             return f"the config of profile {name} did not load", 0.0
     states = [runner._primary_platform_states()]
     states += [runner._secondary_platform_states(name) for name in runner._profile_adapters.keys() | runner._profile_failed_platforms.keys()]

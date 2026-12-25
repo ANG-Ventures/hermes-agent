@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import owner_reach
-from gateway.config import Platform, PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.owner_reach import CALL_AFTER_TEXT_S, TEXT_AFTER_S, TICK_S, OwnerReach
 from gateway.platforms.base import SendResult, merge_pending_message_event
 from gateway.platforms.event import MessageEvent, MessageType
@@ -459,7 +459,8 @@ def _runner(adapters, states=None, profiles=None):
     return SimpleNamespace(
         adapters=adapters, _profile_adapters=profiles or {}, _profile_failed_platforms={},
         _primary_profile_name="default", _served_profile_homes={"default": None, **(profiles or {})},
-        _profile_configs=dict(profiles or {}), _unreadable_signatures=None, _primary_platform_states=lambda: states,
+        _profile_configs={name: GatewayConfig() for name in profiles or {}}, _unreadable_signatures=None,
+        _primary_platform_states=lambda: states,
         _secondary_platform_states=lambda name: {p.value: "connected" for p in profiles[name]})
 
 
@@ -477,6 +478,23 @@ def test_only_a_gateway_whose_every_platform_reports_is_certain():
     assert deaf(_runner({Platform.RELAY: HEARS}), IDS) == "no owner id for relay"
     assert deaf(_runner({}, {"telegram": "retrying"}), IDS) == "telegram is retrying"
     assert deaf(_runner({}, {"telegram": "unavailable"}), IDS) == "telegram is unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,why", [
+    ("model: {default: m}\n", ""), ("a: [unclosed\n  b: }", "the config of profile alpha did not load")])
+async def test_a_profile_whose_first_config_is_broken_is_unknown(tmp_path, monkeypatch, text, why):
+    """The gateway then runs it from .env alone, without the platforms only its config.yaml enables."""
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _drain_background_tasks, _make_runner, _mkprofile
+    runner, home = _make_runner(tmp_path, monkeypatch)
+    _mkprofile(home, "alpha", config_yaml=text)
+    runner._profile_configs = {}
+    try:
+        await runner._start_secondary_profile_adapters()
+        assert "alpha" in runner._profile_configs
+        assert owner_reach._intake(runner, IDS)[0] == why
+    finally:
+        await _drain_background_tasks(runner)
 
 
 def test_a_bot_that_only_a_secondary_profile_runs_counts():

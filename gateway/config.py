@@ -822,6 +822,8 @@ class GatewayConfig:
     # the profile home's config.yaml/.env. Explicit ``gateway --config <file>`` and programmatic configs
     # leave it False so the home-file reconcile watcher never replaces their platforms.
     loaded_from_home: bool = field(default=False, compare=False, repr=False)
+    # Runtime-only: config.yaml could not be read, so platforms that only it enables are missing here.
+    yaml_unreadable: bool = field(default=False, compare=False, repr=False)
 
     # Scalar fields serialized verbatim by ``to_dict`` (in output order).
     _SCALAR_DICT_FIELDS = (
@@ -1048,16 +1050,20 @@ def _load_gateway_config_layers(_home: Path, gw_data: dict, strict: bool) -> Gat
     # The overlay fills a copy: a merge that raises partway (one malformed block after a good one) must not
     # leave the blocks it already merged in the gateway.json-only fallback the other readers agree with.
     layered = copy.deepcopy(gw_data)
+    yaml_unreadable = False
 
     def overlay() -> dict:
         config_loader.load_yaml_layer(_home, layered)
         return layered
 
     def legacy_only() -> dict:
+        nonlocal yaml_unreadable
+        yaml_unreadable = True
         abort_yaml_env_refresh()
         return gw_data
 
     config = GatewayConfig.from_dict(config_loader.with_yaml_fallback(_home, overlay, legacy_only, strict=strict))
+    config.yaml_unreadable = yaml_unreadable
     _apply_env_overrides(config)
     _validate_gateway_config(config)
     return config

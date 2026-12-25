@@ -60,6 +60,15 @@ def test_what_he_does_by_hand_is(seen, method, params):
     assert seen == [method]
 
 
+@pytest.mark.parametrize("path,counts", [
+    ("/api/git/review/pr-list", False), ("/api/relay/a/api/git/review/pr-list", False),
+    ("/api/profiles/sessions/pull-requests", False), ("/api/git/review/commit", True), ("/api/git/review/create-pr", True),
+])
+def test_a_post_a_client_sends_by_itself_is_not_him(seen, path, counts):
+    owner_reach.saw_http("POST", path)
+    assert bool(seen) is counts
+
+
 def test_the_automatic_requests_exist():
     from gateway.owner_reach_requests import AUTOMATIC, AUTOMATIC_WHEN
     from tui_gateway.contracts.registry import CANONICAL_METHODS, METHODS

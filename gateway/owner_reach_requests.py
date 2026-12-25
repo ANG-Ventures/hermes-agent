@@ -79,6 +79,7 @@ _ANSWERED_BY_THE_WINDOW = frozenset({
 _AUTOMATIC_PATH = re.compile(
     r"/api/(auth/ws-ticket|webapp/(socket-ticket|experiments/evaluate)|sessions/owner-backfill"
     r"|profiles/sessions/pull-requests|audio/(speak|stt-lease|tts-lease|voice-live/session)"
+    r"|git/review/pr-list"  # a read: the sidebar and the composer refresh the state of pull requests
     r"|cloud/(machines/refresh|agents/[^/]+/(token|connect)))")
 _RELAYED = re.compile(r"/api/relay/[^/]+(?=/)")
 
