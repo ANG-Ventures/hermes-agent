@@ -25,6 +25,7 @@ from typing import Optional
 
 from approval.detection.bounded_scan import scan_clock, scan_within_limit
 from approval.detection.parser_budget import ScanTimeExceeded, time_limit
+from approval.detection.scan_limits import refuse_without_room
 
 # Modules with no way to spawn, signal or exec anything. Everything else (os, sys, subprocess,
 # importlib, ctypes, asyncio, multiprocessing, shutil, pty, hermes_tools, ...) keeps the scan.
@@ -132,6 +133,13 @@ def _is_inert_python(code: str) -> bool:
     return True
 
 
+_OUT_OF_ROOM = (
+    "Blocked: the lifecycle guard ran out of memory or stack before it had read this script to the end, so it was not "
+    "run. Retry it, or use a smaller, simpler script."
+)
+
+
+@refuse_without_room(lambda: _OUT_OF_ROOM)
 @time_limit(whole_command=True)
 def lifecycle_guard_rejection(code: str) -> Optional[str]:
     """Rejection text when *code* may run a gateway-lifecycle command, else None."""

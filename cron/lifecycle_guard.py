@@ -70,11 +70,11 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from approval.detection.bounded_scan import parse_python, scan_within_limit
-from approval.detection.match_steps import iter_matches
+from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
 from approval.detection.parser_budget import ScanTimeExceeded, check_time
+from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
-from cron.lifecycle_substitutions import _local_substitution_bodies
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +155,24 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
 )
 # Every match above, and of the profile-flag form below, begins at one of these words.
 _LIFECYCLE_OPENING_RE = re.compile(r"(?i)(?=hermes|launchctl|systemctl|pkill|kill|taskkill|stop-process)")
-# Every branch above names hermes. Asked first: 100 KB of `kill` without it took over a minute to search.
+# Every branch above, and the profile-flag form, names hermes.
 _NAMES_HERMES_RE = re.compile(r"(?i)hermes")
 
 
+def _lifecycle_matches(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """``pattern.finditer(text)``, tried at each opening word in turn so that the time limit is seen. None begins after
+    the last ``hermes``: 50 KB of `kill` behind `hermes gateway status` took 11 CPU s to search."""
+    last = max((name.end() for name in _NAMES_HERMES_RE.finditer(text)), default=0)
+    end = 0
+    for at in _LIFECYCLE_OPENING_RE.finditer(text, 0, last):
+        check_time()
+        if at.start() >= end and (match := pattern.match(text, at.start())):
+            yield match
+            end = match.end()
+
+
 def _first_match(pattern: re.Pattern[str], text: str) -> Optional[re.Match[str]]:
-    return next(iter_matches(pattern, text, _LIFECYCLE_OPENING_RE), None)
+    return next(_lifecycle_matches(pattern, text), None)
 
 
 # A lifecycle command wrapped in an ssh invocation targets a *remote* host's
@@ -454,22 +466,6 @@ def _segment_is_ssh_remote(segment: str) -> bool:
     return True
 
 
-def _open_quote_start(s: str) -> Optional[int]:
-    """Index of the quote char that opens the region still OPEN at the end
-    of *s*, or None when all quotes are balanced. Same scan rules as
-    ``_open_quote_at``: inside an active region the other quote char is
-    literal."""
-    active: Optional[str] = None
-    start: Optional[int] = None
-    for i, ch in enumerate(s):
-        if active is None:
-            if ch in _OPENING_QUOTES:
-                active, start = ch, i
-        elif ch == active:
-            active, start = None, None
-    return start
-
-
 def _match_is_ssh_remote(text: str, match_start: int) -> bool:
     """Return True if the lifecycle match at *match_start* sits inside an
     ssh invocation targeting a non-loopback host.
@@ -528,26 +524,6 @@ _TEXT_CONSUMER_RE = re.compile(
     r")\b"
 )
 
-# Shell quote chars that open a data region. A `'` or `"` region makes the
-# OTHER quote char (and backticks) literal until it closes — so we track the
-# active region with a left-to-right scan rather than naive per-char counting
-# (which mis-reads a backtick nested inside a single-quoted string).
-_OPENING_QUOTES = ("'", '"')
-
-
-def _open_quote_at(s: str) -> Optional[str]:
-    """Left-to-right scan of *s*; return the quote char still OPEN at the end
-    of the string, or None if all quotes are balanced. Inside an active
-    single/double quote region the other quote char is literal."""
-    active: Optional[str] = None
-    for ch in s:
-        if active is None:
-            if ch in _OPENING_QUOTES:
-                active = ch
-        elif ch == active:
-            active = None
-    return active
-
 
 def _match_is_quoted_data(text: str, match_start: int, match_str: str) -> bool:
     """Return True if the Branch-A `hermes gateway restart|stop` match at
@@ -592,8 +568,8 @@ def _match_is_quoted_data(text: str, match_start: int, match_str: str) -> bool:
 
     # Condition 1: a single/double quote region is OPEN at the match, and it
     # closes somewhere in the suffix (data is bounded, not a trailing dangle).
-    open_q = _open_quote_at(prefix)
-    if open_q is None or open_q not in suffix:
+    open_at = _open_quote_start(prefix)
+    if open_at is None or (open_q := prefix[open_at]) not in suffix:
         return False
 
     # Condition 1b: no COMMAND SUBSTITUTION between the opening quote and the
@@ -842,6 +818,8 @@ def _profile_derived_self_names() -> set[str]:
         if unit:
             names.add(_normalize_service_name(unit))
         return names
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return set()
 
@@ -1021,7 +999,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # Collapse POSIX shell line-continuations first (#62891) so a multi-line
     # invocation cannot slip past the `[^\\n]*` branches.
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    for match in iter_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized, _LIFECYCLE_OPENING_RE) if _NAMES_HERMES_RE.search(normalized) else ():
+    for match in _lifecycle_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized):
         # ssh-wrapped remote lifecycle commands are legitimate fleet ops.
         if _match_is_ssh_remote(normalized, match.start()):
             continue
@@ -3238,6 +3216,8 @@ def _expand_candidate_path(candidate: str) -> Optional[Path]:
         return None
     try:
         return Path(candidate).expanduser()
+    except RecursionError:
+        raise  # also a RuntimeError, but it says nothing about the path
     except (ValueError, RuntimeError, OSError):
         return None
 
@@ -3467,6 +3447,8 @@ def _resolve_script_directory(script_path: str) -> Optional[str]:
         path = _resolve_script_path(script_path)
         if path is not None and path.is_absolute():
             return str(path.parent)
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         pass
     return None
@@ -4568,8 +4550,8 @@ def _scan_gateway_lifecycle(
         if not unsafe:
             return False, None, None
         return True, budget.refusal, None if budget.refusal else budget.hit
-    except ScanTimeExceeded:
-        raise
+    except (ScanTimeExceeded, MemoryError, RecursionError):
+        raise  # the weaker scans below must not answer for it
     except Exception:
         logger.warning(
             "lifecycle guard referenced-script walk failed; "
@@ -4582,6 +4564,8 @@ def _scan_gateway_lifecycle(
             if hit is None and gateway_pid is not None and _targets_gateway_pid(command, gateway_pid):
                 hit = f"a kill of this gateway's own PID {gateway_pid}"
             return hit is not None, None, hit
+        except (ScanTimeExceeded, MemoryError, RecursionError):
+            raise
         except Exception:  # health: allow BLE001 -- moved as-is; the raw scan below is the last resort
             # The data-argument masker tokenizes arbitrary text; if even
             # that fails, fall to the raw regex + submit scan so the guard
@@ -4628,6 +4612,8 @@ def _resolve_script_path(script_path: str) -> Optional[Path]:
         return raw
     try:
         return get_hermes_home() / "scripts" / raw
+    except RecursionError:
+        raise
     except (RuntimeError, OSError):
         # get_hermes_home() falls back to Path.home(), which raises when
         # neither HERMES_HOME nor HOME is resolvable (launchd/systemd
@@ -4648,6 +4634,13 @@ def _read_script_for_scanning(script_path: str) -> tuple[str, Optional[str]]:
     return script_text or "", None
 
 
+def _raise_out_of_room() -> None:
+    raise GatewayLifecycleBlocked(
+        "Blocked: the lifecycle guard ran out of memory or stack before it had read this cron job to the end. "
+        "Try again, or use a smaller, simpler script.")
+
+
+@refuse_without_room(_raise_out_of_room)
 def check_gateway_lifecycle(
     prompt: Optional[str],
     script: Optional[str] = None,

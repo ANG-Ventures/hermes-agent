@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 
 from approval.detection.bounded_scan import scan_clock
 from approval.detection.parser_budget import ScanTimeExceeded, time_limit
+from approval.detection.scan_limits import refuse_without_room
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
 logger = logging.getLogger("tools.terminal_tool")
@@ -49,6 +50,17 @@ def _validate_workdir(workdir: str) -> str | None:
                 "Use a simple filesystem path without shell metacharacters."
             )
     return None
+
+
+def _docker_volume_uses_host_path(volume_spec: str) -> bool:
+    """Return True when a docker volume spec bind-mounts a host path."""
+    if not isinstance(volume_spec, str):
+        return False
+    vol = volume_spec.strip()
+    return bool(vol) and (
+        vol.startswith(("/", "~", "./", "../")) or
+        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
+    )
 
 
 def _safe_command_preview(command: Any, limit: int = 200) -> str:
@@ -498,6 +510,7 @@ def _approval_identity(command: str) -> tuple:
     )
 
 
+@refuse_without_room(lambda: None)  # the refusal of the `&` stands
 def trailing_amp_background_command(command: str) -> str | None:
     """The command without its trailing `&` when that `&` is its ONLY backgrounding, else None.
 
@@ -559,6 +572,8 @@ def _read_script_for_guard(
                 data = local_path.read_bytes()
                 if len(data) <= max_bytes:
                     return None if b"\x00" in data else data.decode("utf-8", errors="replace")
+    except (MemoryError, RecursionError):
+        raise  # None would read as "no such script"
     except Exception:
         pass
     if local_backend:
@@ -573,6 +588,8 @@ def _read_script_for_guard(
         if result.get("returncode", -1) == 0:
             output = result.get("output", "")
             return None if output and "\x00" in output else output
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         pass
     return None
@@ -615,6 +632,12 @@ _LAUNCHCTL_SANCTIONED_ROUTE = (
 )
 
 
+_OUT_OF_ROOM_BLOCK = _blocked_json(
+    "Blocked: the lifecycle guard ran out of memory or stack before it had read this command to the end, so it was not "
+    "run. Retry it, or use smaller, simpler commands.", "error", blocked_by="gateway_lifecycle_guard")
+
+
+@refuse_without_room(lambda: _OUT_OF_ROOM_BLOCK)
 @time_limit(whole_command=True)
 def gateway_lifecycle_block(
     *,
@@ -660,7 +683,7 @@ def gateway_lifecycle_block(
         try:
             with scan_clock():
                 return lifecycle_scan_root_within_budget(command) and check(command)
-        except ScanTimeExceeded:
+        except (ScanTimeExceeded, MemoryError, RecursionError):
             return False
 
     # Keep the specific launchctl diagnostic when this optional pre-scan fits the
