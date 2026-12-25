@@ -470,8 +470,13 @@ def _persist_note(agent: Any, s: Any, note: str) -> None:
             prefix = f"{note}\n\n" + (earlier if earlier and base.startswith(earlier) else "")
             api_content = f"{note}\n\n{base}"
             durable, api_content = durable_user_row_content(agent, tail, content, api_content)
+            if getattr(agent, "_last_compaction_in_place", False):
+                durable = content  # that pass wrote the row from the live dict (turn_context's stamp, t_1bd794a7)
             tail["api_content"] = api_content
             patch = {ROUTE_NOTE_PREFIX: {"text": prefix}}
+            # With the bytes, before the write: a write that fails must not leave a note this turn's next
+            # request relabels as quoted, which breaks the prefix already sent (t_d3198186).
+            tail["display_metadata"] = {**(tail.get("display_metadata") or {}), **patch}
             if db is not None and isinstance(row_id, int):
                 with _persist_lock(agent):
                     _require_row(write_user_row_content(agent, tail, agent.session_id, row_id, durable,
@@ -479,7 +484,6 @@ def _persist_note(agent: Any, s: Any, note: str) -> None:
                                  "set_message_api_content")
             elif db is not None:
                 _persist_note_on_fold_head(agent, db, tail, note, base, patch)
-            tail["display_metadata"] = {**(tail.get("display_metadata") or {}), **patch}
         elif isinstance(content, list):
             # Multimodal rows have no string sidecar: the live parts ARE what replays (same writer
             # protocol as the turn-start multimodal context backfill), so the note takes the exact
@@ -494,13 +498,13 @@ def _persist_note(agent: Any, s: Any, note: str) -> None:
             prefix = note if head is None else f"{note}\n\n" + (
                 earlier if earlier and isinstance(head, str) and head.startswith(earlier) else "")
             patch = {ROUTE_NOTE_PREFIX: {"text": prefix}}
+            tail["display_metadata"] = {**(tail.get("display_metadata") or {}), **patch}
             if db is not None and isinstance(row_id, int):
                 with _persist_lock(agent):
                     _require_row(write_user_row_content(agent, tail, agent.session_id, row_id,
                                                         _persisted_content_projection(tail, tail["content"]),
                                                         display_metadata_patch=patch),
                                  "set_user_message_content")
-            tail["display_metadata"] = {**(tail.get("display_metadata") or {}), **patch}
     if db is not None:
         if agent._flush_messages_to_session_db(messages, getattr(s, "conversation_history", None)) is False:
             raise TranscriptWriteFailed("route note: session flush failed")
