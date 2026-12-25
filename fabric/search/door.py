@@ -232,7 +232,8 @@ _CALLS: dict[str, Callable[[Any, Mapping[str, Any]], Any]] = {
 
 
 def listen(store: SearchableStore | FallbackCopy, host: str, port: int) -> HTTPServer:
-    """``service.listen`` for *store* with the read calls added; the caller runs ``serve_forever()``."""
+    """``service.listen`` for *store* with the read calls added; the caller runs ``serve_forever()``. The calls join the
+    receiver's table for the whole process, so each of them passes the receiver's own check of a call."""
     service.CALLS.update(_CALLS)
     receiver = service.listen(store, host, 0)
     receiver.server_close()     # only its handler is used: how a call is checked stays the receiver's

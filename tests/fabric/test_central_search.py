@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from fabric.contracts import wire
-from fabric.receiver import CentralStore, call
+from fabric.receiver import CentralStore, call, service
 from fabric.search import CentralReads, FallbackCopy, SearchableStore, central_reads, listen
 from fabric.search.__main__ import check
 from fabric.search.client import merge
@@ -54,6 +54,12 @@ def _push(store, source, session):
     answer = store.push(host.batch(whole=True, rows=rows, through_version=len(rows), row_count=len(rows),
                                    session_export={name: sent[name] for name in wire.SESSION_EXPORT_KEYS}))
     assert answer["result"] == "applied", answer["reason"]
+
+
+@pytest.fixture(autouse=True)
+def _own_call_table(monkeypatch):
+    """``listen`` adds its calls to the receiver's table for the life of the process; here, of the test."""
+    monkeypatch.setattr(service, "CALLS", dict(service.CALLS))
 
 
 @pytest.fixture
