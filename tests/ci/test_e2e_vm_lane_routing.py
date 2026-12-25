@@ -132,6 +132,37 @@ def test_e2e_job_is_not_bound_by_the_shard_slice():
     assert evaluate(expr, _vm_ctx("push", "true", "open", vm_shards=None), STATUS) == VM
 
 
+def _shards(event, *, enabled=None, route=None, managed=None, switch=None):
+    ctx = _vm_ctx(event, enabled, route)
+    ctx["vars"].update(CI_OVERFLOW_PLACEMENT_ENABLED=managed, CI_E2E_SHARDS=switch)
+    return evaluate(_tests_yml()["jobs"]["e2e"]["strategy"]["matrix"]["shard"], ctx, STATUS)
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push", "merge_group", "workflow_dispatch"])
+def test_e2e_shards_cover_the_suite_once(event):
+    # Every I of one N, plus the messaging step: a missing or repeated shard drops or repeats tests.
+    messaging, *slices = _shards(event)
+    assert messaging == "messaging"
+    assert slices == [f"{i}/{len(slices)}" for i in range(1, len(slices) + 1)] and len(slices) > 1
+
+
+def test_e2e_single_job_switch_and_one_job_routes():
+    assert _shards("push", switch='["1/1"]') == ["1/1"]  # repo var CI_E2E_SHARDS: the rollback
+    # The managed plan and the VM class reserve one runner for one e2e job.
+    assert _shards("push", enabled="true", route="open") == ["1/1"]
+    assert _shards("merge_group", managed="true") == ["1/1"]
+    assert len(_shards("push", managed="true")) > 1  # placement runs on merge_group only
+    assert len(_shards("push", enabled="true", route="closed")) > 1
+
+
+@pytest.mark.parametrize("shard,ran", [("messaging", (True, False)), ("1/14", (False, True)), ("1/1", (True, True))])
+def test_each_e2e_shard_runs_its_steps(shard, ran):
+    steps = {s.get("name"): s for s in _tests_yml()["jobs"]["e2e"]["steps"]}
+    names = ("Run messaging-gated gateway cases", "Run e2e tests")
+    assert tuple(evaluate(steps[n]["if"], {"matrix": {"shard": shard}}, STATUS) for n in names) == ran
+    assert steps["Run e2e tests"]["env"]["HERMES_TEST_SLICE"] == "${{ matrix.shard }}"
+
+
 def test_validated_merge_group_plan_still_wins_over_vm_lane():
     # The attempt-bound managed plan is the first clause; the VM lane must not pre-empt it.
     expr = _tests_yml()["jobs"]["e2e"]["runs-on"]
