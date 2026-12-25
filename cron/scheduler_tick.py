@@ -165,11 +165,8 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
 
 
 def _due_scan_kwargs(scan_lane: str, named_rows_only: bool) -> dict[str, Any]:
-    """The due scan's arguments: only what differs from its defaults."""
-    from hermes_cli import studio_agent_pause
+    """The due scan's lane and row filter: only what differs from its defaults."""
     scan: dict[str, Any] = {} if scan_lane == "all" else {"lane": scan_lane}
-    if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
-        scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
     if named_rows_only:
         scan["named_rows_only"] = True
     return scan
@@ -251,7 +248,11 @@ def _tick_admitted(
             except Exception as _wt_exc:
                 _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
-        due_jobs = _sched.get_due_jobs(**_due_scan_kwargs(scan_lane, named_rows_only))
+        from hermes_cli import studio_agent_pause
+        _scan = _due_scan_kwargs(scan_lane, named_rows_only)
+        if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
+            _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
+        due_jobs = _sched.get_due_jobs(**_scan)
         report(TickOutcome.ADMITTED)
         # LOUD missed one-shot notices (fork #1087): a one-shot past its grace window is reported
         # to its delivery target instead of silently expiring.
