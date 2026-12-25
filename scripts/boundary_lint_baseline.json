@@ -293,6 +293,7 @@
     "plugins/memory/mem0/__init__.py hermes_cli.profiles.get_active_profile_name": 1,
     "plugins/memory/mem0/__init__.py tools.daemon_pool.DaemonThreadPoolExecutor": 1,
     "plugins/memory/mem0/capture_router.py hermes_cli.profiles.get_active_profile_name": 1,
+    "plugins/memory/mem0/hindsight_backend.py tools.interrupt.is_interrupted": 1,
     "plugins/memory/mem0/rerank_guard.py hermes_cli.send_cmd._load_hermes_env": 1,
     "plugins/memory/mem0/rerank_guard.py tools.send_message_tool.send_message_tool": 1,
     "plugins/model-providers/actual/__init__.py agent.reasoning_effort.ACTUAL_RELAY_EFFORTS": 1,

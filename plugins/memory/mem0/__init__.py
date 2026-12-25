@@ -477,6 +477,8 @@ def _write_failure_text(exc: Exception) -> str:
     from .capture_drain import _classify_add_error, _status_from_msg
     if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
         return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
+    if getattr(exc, "not_applied", False):
+        return "The change was NOT applied. Re-issue it in a few minutes."
     code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
     why = f"HTTP {code}" if code else "no answer from the store"
     kind = _classify_add_error(exc)
@@ -3187,6 +3189,10 @@ class Mem0MemoryProvider(MemoryProvider):
         self._ledger_append({"op": op, "mode": mode, "id": mid, "rows": 0, "outcome": "not_found"})
         return {"id": mid, "outcome": "not_found", "error": str(e)}
 
+    def _delete_limits(self, client) -> dict:
+        """The argument that bounds one tool call's deletes; only Hindsight's client waits for anything."""
+        return {"limits": client.delete_limits()} if self._backend == "hindsight" else {}
+
     def _also_done(self, answer: Any) -> dict:
         """What Hindsight's delete of one fact did besides, or left undone, for the reply and the ledger: waiting writes
         of its document that were dropped, a vector that could not be made, edges left in the graph (None: not known)."""
@@ -3667,6 +3673,7 @@ class Mem0MemoryProvider(MemoryProvider):
             if (answer := self._hold("mem0_delete", {**keep, **forced})) is not None:
                 return json.dumps({**note, **answer})
         results, failure = [], None
+        limits = self._delete_limits(client)
         for mid in ids:
             try:
                 m = self._read_before(client, mid)
@@ -3678,7 +3685,7 @@ class Mem0MemoryProvider(MemoryProvider):
                                      **self._was(original), "delete_linked": delete_linked,
                                      **({"linked_to": linked_to[mid]} if mid in linked_to else {}), **forced,
                                      "outcome": "pending"})
-                said = self._also_done(client.delete(mid, delete_linked=delete_linked, **self._terms(mid, confirmed, linked_to)))
+                said = self._also_done(client.delete(mid, delete_linked=delete_linked, **self._terms(mid, confirmed, linked_to), **limits))
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original), **said,
@@ -3694,9 +3701,10 @@ class Mem0MemoryProvider(MemoryProvider):
                     continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
-                self._ledger_append({"op": "delete", "mode": "id", "id": mid,
+                lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
+                self._ledger_append({"op": "delete", "mode": "id", "id": mid, **lost,
                                      "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
+                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120], **lost})
                 remaining = ids[ids.index(mid) + 1:]
                 for r in remaining:
                     results.append({"id": r, "outcome": "skipped"})
@@ -3889,6 +3897,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if (held := self._hold("mem0_delete", {"memory_ids": ids, **({"versions": versions} if versions else {}), **forced})) is not None:
             return json.dumps(held)
         results, failure = [], None
+        limits = self._delete_limits(client)
         for mid in ids:
             try:
                 m = self._read_before(client, mid)
@@ -3898,7 +3907,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 original = m.get("memory", "")
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **self._part_of(m),
                                      **self._was(original), **forced, "outcome": "pending"})
-                said = self._also_done(client.delete(mid, **self._terms(mid, versions, {})))
+                said = self._also_done(client.delete(mid, **self._terms(mid, versions, {}), **limits))
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
@@ -3907,9 +3916,10 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append(row)
                     continue
                 failure = e
-                self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
+                lost = {"queued_save_dropped": True} if getattr(e, "queued_save_dropped", False) else {}
+                self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **lost,
                                      "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
+                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120], **lost})
                 for r in ids[ids.index(mid) + 1:]:
                     results.append({"id": r, "outcome": "skipped"})
                 break
