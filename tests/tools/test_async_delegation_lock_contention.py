@@ -425,3 +425,21 @@ def test_a_registry_read_never_copies_two_records_in_one_call(monkeypatch):
     after["records"]["d1"]["terminal"]["result"]["summary"] = "changed by a caller"
     after["records"].pop("d2")
     assert store.read_registry() == before
+
+
+def test_the_periodic_readers_copy_no_registry_and_change_none(monkeypatch):
+    """The admitted-completion sweep and the mirror recovery read the whole registry every few seconds."""
+    records = {f"d{i}": _big_done_record(f"d{i}", size=3000) for i in range(3)}
+    records["d1"]["outbox"][0].update(state="admitted", admitted_at=time.time())
+    _seed(records)
+    for delegation_id in records:  # the mirror rows the recovery compares with the registry
+        ad._persist_dispatch({"delegation_id": delegation_id, "session_key": "k", "dispatched_at": time.time()})
+    before = store.read_registry()
+    monkeypatch.setattr(store, "_copy_registry", lambda _r: pytest.fail("copied the whole registry"))
+    (event,) = store.admitted_events()
+    event["payload"]["summary"] = "changed by a caller"
+    assert ad._sync_canonical_terminals(set()) == set(records)
+    monkeypatch.undo()
+    assert store.read_registry() == before
+    with pytest.raises(ValueError, match="read-only"), store.locked_registry(shared=True):
+        pass

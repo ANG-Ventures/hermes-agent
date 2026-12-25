@@ -464,12 +464,12 @@ def _canonical_evidence(registry: dict[str, Any], mirrored, invalid_ids: Optiona
 def _sync_canonical_terminals(invalid_ids: Optional[set[str]]) -> frozenset:
     """Bring the mirror up to the registry's terminal evidence; returns the settled ids (``_canonical_evidence``).
 
-    Failed reads remain retryable. The registry lock covers only taking a private snapshot: the store pass waits on
+    Failed reads remain retryable. The registry lock covers only taking a snapshot: the store pass waits on
     other writers and held the registry lock across that wait, 6-8 s every few sweeps, long enough to time out a
     dispatch-path writer (t_ad0710c9). Every mirror write is guarded by its row, so a snapshot a few ms old is safe."""
     try:
-        with _store.locked_registry(write=False) as snapshot:
-            pass  # already a private copy
+        with _store.locked_registry(write=False, shared=True) as snapshot:
+            pass  # read below, never changed
         if not snapshot["records"]:
             return frozenset()
         with _ledger_reader() as reader:

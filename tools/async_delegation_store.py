@@ -202,7 +202,7 @@ def _record_checksum(record: dict[str, Any]) -> str:
 # cached_at, registry, strict_error)}. st_ctime_ns is kernel-owned: any write, or an os.utime that
 # restores an old mtime, moves it, so a same-size in-place rewrite never keeps the stat key. The registry is the lenient (quarantining) parse; ``strict_error`` is
 # the RegistryError a strict load of the same bytes raises (None when every record is valid).
-# The cached object is NEVER handed out: every load returns a private marshal copy of it (~5 ms on
+# The cached object is handed out only to a ``shared`` reader: every other load returns a private marshal copy of it (~5 ms on
 # the 2.8 MB compacted live registry vs ~90 ms parse + checksums), so a caller that mutates what
 # it read cannot corrupt later reads (Prism 81679117ed4f). Integrity checksums are verified on every
 # miss (the first load after any change), so a corrupted file is still caught once it changes.
@@ -250,11 +250,14 @@ def _load(
     private: bool = False,
     trusted_records: dict[str, tuple[str, bytes]] | None = None,
     verify_content: bool = False,
+    shared: bool = False,
 ) -> dict[str, Any]:
     """Load a registry; strict mode raises on the first invalid record, lenient quarantines.
 
     Served from ``_REGISTRY_CACHE`` while the file's (mtime_ns, size, inode, ctime_ns) is unchanged.
     Every result is a private copy nobody else holds; ``private`` is kept for call-site clarity.
+    ``shared`` returns the cached object itself (``locked_registry(shared=True)``). A later load replaces that
+    object and never changes it, so a reader may keep it after the lock.
     ``trusted_records`` (the records this process just wrote and hashed) forces a re-parse and
     skips re-hashing a record only when the parsed record is EQUAL to the one written.
     ``verify_content`` confirms every cache hit by content hash: a read-modify-write never trusts
@@ -291,7 +294,7 @@ def _load(
                 registry, strict_error = cached[3], cached[4]
                 if strict_error is not None and not allow_invalid_records:
                     raise RegistryError(strict_error)
-                return _copy_registry(registry)
+                return registry if shared else _copy_registry(registry)
         if raw is None:
             raw = handle.read()
     data, strict_error = _parse_registry(raw, path, trusted_records=trusted_records)
@@ -299,7 +302,7 @@ def _load(
         _REGISTRY_CACHE[key] = (stamp, hashlib.sha256(raw).hexdigest(), now, data, strict_error)
     if strict_error is not None and not allow_invalid_records:
         raise RegistryError(strict_error)
-    return _copy_registry(data)
+    return data if shared else _copy_registry(data)
 
 
 def _parse_registry(
@@ -531,16 +534,21 @@ def locked_registry(
     timeout: float | None = None,
     write: bool = True,
     path: Path | None = None,
+    shared: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Lock, load, and optionally atomically persist one profile registry.
 
-    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``path`` (an already-resolved
+    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``shared``
+    (reads only) skips that copy, for a periodic reader of the whole registry: neither the registry nor
+    anything taken from it may be changed (t_281d31ff). ``path`` (an already-resolved
     registry path) lets a caller that needs the path again (backup) use the very file locked here.
     """
     if path is None:
         path = registry_path(profile_home)
     elif profile_home is not None:
         raise ValueError("pass profile_home or path, not both")
+    if shared and write:
+        raise ValueError("a shared registry is read-only")
     lpath = path.with_suffix(".lock")  # Same captured home, even if cwd/symlink changes.
     _prepare_directory(path)
     if timeout is None:
@@ -592,7 +600,7 @@ def locked_registry(
                              f"argv={argv}".encode("utf-8", "replace"))
                 handle.flush()
         acquired_at = time.monotonic()
-        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write)
+        registry = _load(path, allow_invalid_records=True, private=write, verify_content=write, shared=shared)
         yield registry
         # Sidecars of records dropped in this transaction are unlinked only after the registry
         # that no longer references them is durably on disk (Prism de9f5c835503).
@@ -2672,7 +2680,7 @@ def admit(
 def admitted_events(profile_home: Path | None = None) -> list[dict[str, Any]]:
     """Copies of every ``admitted`` outbox event (the consumption sweeper's work list)."""
     out: list[dict[str, Any]] = []
-    with locked_registry(profile_home, write=False) as registry:
+    with locked_registry(profile_home, write=False, shared=True) as registry:
         invalid_record_ids = set(registry.get("_invalid_record_ids", []))
         for delegation_id, record in registry["records"].items():
             if str(delegation_id) in invalid_record_ids or not isinstance(record, dict):
