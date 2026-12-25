@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
+from tests.e2e.core.platforms._sdk import require_sdk
 from tests.fakes.platforms._standin import Call, Fault, Visible
 from tests.fakes.platforms.telegram_standin import MAX_TEXT, TelegramStandin
 
@@ -44,6 +45,7 @@ class TelegramDriver:
         self.standin = TelegramStandin()
 
     def start(self) -> None:
+        require_sdk("telegram")  # the gateway child runs this interpreter
         self.standin.start()
 
     def stop(self) -> None:

@@ -32,6 +32,10 @@ _RETAIN_TIMEOUT_S = 100.0
 _PAGE = 1000            # Hindsight trims a list page to 1,000 rows
 _PROFILE_LIMIT = 20     # mem0's own default page for GET /memories
 _RECALL_TRY_S = 4.0     # recall_backend: Hindsight's share of a search before mem0 is asked instead
+_ROUTE_TOP_K = 10       # above it the recall route is told how many documents are wanted; at most _ROUTE_TOP_K_MAX
+_ROUTE_TOP_K_MAX = 50
+_MAX_TOKENS = 4096      # of fact text in one answer, for up to 20 documents; more documents get more
+_FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and every imported row also has as a tag
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
 
@@ -117,6 +121,11 @@ class HindsightClient(_DirectRestMem0Client):
             # No response body: a 422 echoes the text it rejected.
             raise RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}") from None
 
+    def _pages_credential(self):
+        """Hindsight serves mem0's ``GET /pages`` to its admin key only, the key whose no-log header it honours.
+        404 while the app's switch for it is off."""
+        return self._key, {"Authorization": f"Bearer {self._key}"}
+
     @staticmethod
     def _object_missing(error: urllib.error.HTTPError) -> bool:
         """True for v1.3.2's own "no such document / memory unit" 404. An unknown route or bank, or a
@@ -152,15 +161,26 @@ class HindsightClient(_DirectRestMem0Client):
     # ---- reads -------------------------------------------------------------
     def search(self, query=None, filters=None, rerank=None, top_k=None, keyword_search=None,
                reference_date=None, rerank_deadline_ms=None, no_recall_log=False, deadline=None,
-               temporal_window=None, **kwargs):
-        """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` have no per-request switch
-        there (both always run; the route itself keeps literals out of the reranker).
+               temporal_window=None, rerank_off=False, keyword_off=False, **kwargs):
+        """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
+        sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
+        ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
+        ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone."""
         body: Dict[str, Any] = {"bank_id": self.bank, "query": query or "",
                                 "types": ["world", "experience"], "budget": "mid",
-                                "max_tokens": 4096, "include": {"entities": None}}
-        if agent := (filters or {}).get("agent_id"):
-            body.update(tags=[f"agent_id:{agent}"], tags_match="all_strict")
+                                "max_tokens": _MAX_TOKENS, "include": {"entities": None}}
+        wanted = {k: v for k, v in (filters or {}).items() if v and k != "user_id"}  # user_id is the bank
+        if unknown := sorted(set(wanted) - set(_FILTER_TAGS)):
+            raise ValueError(f"Hindsight search cannot filter by {unknown}")
+        if wanted:
+            body.update(tags=[f"{k}:{wanted[k]}" for k in _FILTER_TAGS if k in wanted], tags_match="all_strict")
+        if (n := min(int(top_k or 0), _ROUTE_TOP_K_MAX)) > _ROUTE_TOP_K:
+            body.update(top_k=n, max_tokens=_MAX_TOKENS * max(20, n) // 20)
+        if rerank_off:
+            body["use_rerank"] = False
+        if keyword_off:
+            body["use_keywords"] = False
         if reference_date:
             body["query_timestamp"] = str(reference_date)
         if temporal_window is not None:

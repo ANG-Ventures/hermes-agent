@@ -1,0 +1,603 @@
+{
+ "_doc": [
+  "Test vectors for fabric/contracts/wire.py (card t_0b4248fa).",
+  "shapes.<name>.valid passes validate(name, value).",
+  "Each invalid entry is the valid value with `set` (dotted path -> value) and `drop` (dotted paths) applied;",
+  "validate() answers exactly [reason].",
+  "An entry with `verify: true` is a lease grant that passes validate() and that verify_grant(value, keys)",
+  "refuses with exactly [reason].",
+  "`keys` are test keys (UTF-8 text), public on purpose; the valid grant is signed with test-1.",
+  "`known` holds fixed answers of the hash functions; `switches` rows are read_switch(name, config) == value.",
+  "The frame header's `key` here is 64 zeros, a placeholder of the right shape: a real one is",
+  "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest."
+ ],
+ "keys": {"test-1": "fabric-contracts-test-key-000001", "test-2": "fabric-contracts-test-key-000002"},
+ "shapes": {
+  "lease_grant": {
+   "valid": {
+    "v": 1,
+    "alg": "hmac-sha256",
+    "key_id": "test-1",
+    "session_id": "20261224_182251_0652a376",
+    "host": "gpu-box",
+    "epoch": 7,
+    "expires_at_ms": 1798261591000,
+    "coordinator_epoch": 3,
+    "held_until_ms": 0,
+    "hold_reason": "",
+    "signature": "325bf5c7476b1600ec7c339c10085b628e19c96217e427c96bd5a7dd3bb7317a"
+   },
+   "invalid": [
+    {"name": "epoch zero", "set": {"epoch": 0}, "reason": "epoch: must be a whole number >= 1"},
+    {"name": "a boolean is not an epoch", "set": {"epoch": true}, "reason": "epoch: must be a whole number >= 1"},
+    {
+     "name": "expiry in seconds, not milliseconds",
+     "set": {"expires_at_ms": 1798261591},
+     "reason": "expires_at_ms: must be a time in whole milliseconds since the Unix epoch"
+    },
+    {
+     "name": "expiry with a fraction",
+     "set": {"expires_at_ms": 1798261591000.5},
+     "reason": "expires_at_ms: must be a time in whole milliseconds since the Unix epoch"
+    },
+    {"name": "no signature", "drop": ["signature"], "reason": "signature: missing"},
+    {
+     "name": "held with no reason",
+     "set": {"held_until_ms": 1798263331000},
+     "reason": "hold_reason: must be set exactly when held_until_ms is"
+    },
+    {"name": "a field the contract does not name", "set": {"ttl_s": 60}, "reason": "ttl_s: unknown field"},
+    {
+     "name": "host is not a host id",
+     "set": {"host": "GPU box"},
+     "reason": "host: must be a host id (lower-case letters, digits, . _ -)"
+    },
+    {
+     "name": "signed with another key",
+     "set": {"signature": "975778d8008046ad99ae9865add8e3b6444890894a0dbfd388f5b4ddf001db8e"},
+     "verify": true,
+     "reason": "signature: does not match"
+    },
+    {
+     "name": "one field changed after signing",
+     "set": {"epoch": 8},
+     "verify": true,
+     "reason": "signature: does not match"
+    },
+    {
+     "name": "names a key the checker does not hold",
+     "set": {"key_id": "test-9"},
+     "verify": true,
+     "reason": "key_id: no such key"
+    }
+   ]
+  },
+  "renew_call": {
+   "valid": {
+    "v": 1,
+    "host": "gpu-box",
+    "grants": [
+     {
+      "v": 1,
+      "alg": "hmac-sha256",
+      "key_id": "test-1",
+      "session_id": "20261224_182251_0652a376",
+      "host": "gpu-box",
+      "epoch": 7,
+      "expires_at_ms": 1798261591000,
+      "coordinator_epoch": 3,
+      "held_until_ms": 0,
+      "hold_reason": "",
+      "signature": "325bf5c7476b1600ec7c339c10085b628e19c96217e427c96bd5a7dd3bb7317a"
+     },
+     {
+      "v": 1,
+      "alg": "hmac-sha256",
+      "key_id": "test-1",
+      "session_id": "20261225_090000_1a2b3c4d",
+      "host": "gpu-box",
+      "epoch": 7,
+      "expires_at_ms": 1798261591000,
+      "coordinator_epoch": 3,
+      "held_until_ms": 0,
+      "hold_reason": "",
+      "signature": "297833513548ba023a2f7e07dc93181ad4346c0799c05b5f6f959eed23a5a2de"
+     }
+    ]
+   },
+   "invalid": [
+    {
+     "name": "a grant made out to another computer",
+     "set": {"host": "msa2-3"},
+     "reason": "grants[0].host: must be the calling host"
+    },
+    {
+     "name": "one session listed twice",
+     "set": {
+      "grants.1": {
+       "v": 1,
+       "alg": "hmac-sha256",
+       "key_id": "test-1",
+       "session_id": "20261224_182251_0652a376",
+       "host": "gpu-box",
+       "epoch": 7,
+       "expires_at_ms": 1798261591000,
+       "coordinator_epoch": 3,
+       "held_until_ms": 0,
+       "hold_reason": "",
+       "signature": "325bf5c7476b1600ec7c339c10085b628e19c96217e427c96bd5a7dd3bb7317a"
+      }
+     },
+     "reason": "grants[1].session_id: listed twice"
+    },
+    {"name": "no host", "drop": ["host"], "reason": "host: missing"}
+   ]
+  },
+  "renew_answer": {
+   "valid": {
+    "v": 1,
+    "coordinator_epoch": 3,
+    "answers": [
+     {
+      "session_id": "20261224_182251_0652a376",
+      "result": "renewed",
+      "grant": {
+       "v": 1,
+       "alg": "hmac-sha256",
+       "key_id": "test-1",
+       "session_id": "20261224_182251_0652a376",
+       "host": "gpu-box",
+       "epoch": 7,
+       "expires_at_ms": 1798261591000,
+       "coordinator_epoch": 3,
+       "held_until_ms": 0,
+       "hold_reason": "",
+       "signature": "325bf5c7476b1600ec7c339c10085b628e19c96217e427c96bd5a7dd3bb7317a"
+      }
+     },
+     {"session_id": "20261225_090000_1a2b3c4d", "result": "moved", "epoch": 8},
+     {
+      "session_id": "20261225_091500_5e6f7a8b",
+      "result": "refused",
+      "reason": "the grant's signature does not match"
+     }
+    ]
+   },
+   "invalid": [
+    {"name": "renewed with no new grant", "drop": ["answers.0.grant"], "reason": "answers[0].grant: missing"},
+    {
+     "name": "moved without the epoch that won",
+     "drop": ["answers.1.epoch"],
+     "reason": "answers[1].epoch: missing"
+    },
+    {
+     "name": "the new grant is for another session",
+     "set": {"answers.0.session_id": "20261225_100000_00000000"},
+     "reason": "answers[0].grant.session_id: must be this item's session_id"
+    },
+    {
+     "name": "refused without a reason",
+     "set": {"answers.2.reason": " "},
+     "reason": "answers[2].reason: must be words (1 to 2,000 characters)"
+    }
+   ]
+  },
+  "rejoin_call": {
+   "valid": {
+    "v": 1,
+    "host": "msa2-3",
+    "sessions": [{"session_id": "20261224_182251_0652a376", "epoch": 6}],
+    "runs": [{"task_id": "t_0b4248fa", "run_id": 132167}]
+   },
+   "invalid": [
+    {
+     "name": "epoch zero",
+     "set": {"sessions.0.epoch": 0},
+     "reason": "sessions[0].epoch: must be a whole number >= 1"
+    },
+    {
+     "name": "run id as text",
+     "set": {"runs.0.run_id": "132167"},
+     "reason": "runs[0].run_id: must be a whole number >= 1"
+    },
+    {"name": "no runs list", "drop": ["runs"], "reason": "runs: missing"}
+   ]
+  },
+  "rejoin_answer": {
+   "valid": {
+    "v": 1,
+    "coordinator_epoch": 3,
+    "sessions": [
+     {
+      "session_id": "20261224_182251_0652a376",
+      "answer": "yours",
+      "grant": {
+       "v": 1,
+       "alg": "hmac-sha256",
+       "key_id": "test-1",
+       "session_id": "20261224_182251_0652a376",
+       "host": "gpu-box",
+       "epoch": 7,
+       "expires_at_ms": 1798261591000,
+       "coordinator_epoch": 3,
+       "held_until_ms": 0,
+       "hold_reason": "",
+       "signature": "325bf5c7476b1600ec7c339c10085b628e19c96217e427c96bd5a7dd3bb7317a"
+      }
+     },
+     {"session_id": "20261225_090000_1a2b3c4d", "answer": "moved", "epoch": 8}
+    ],
+    "runs": [
+     {"task_id": "t_0b4248fa", "run_id": 132167, "answer": "moved"},
+     {"task_id": "t_fb65cced", "run_id": 132001, "answer": "yours"}
+    ]
+   },
+   "invalid": [
+    {
+     "name": "yours with no grant to run under",
+     "drop": ["sessions.0.grant"],
+     "reason": "sessions[0].grant: missing"
+    },
+    {
+     "name": "an answer that is neither yours nor moved",
+     "set": {"runs.0.answer": "ended"},
+     "reason": "runs[0].answer: must be \"yours\" | \"moved\""
+    },
+    {
+     "name": "coordinator epoch zero",
+     "set": {"coordinator_epoch": 0},
+     "reason": "coordinator_epoch: must be a whole number >= 1"
+    }
+   ]
+  },
+  "push_batch": {
+   "valid": {
+    "v": 1,
+    "session_id": "20261224_182251_0652a376",
+    "host": "gpu-box",
+    "epoch": 7,
+    "prev_hash": "",
+    "older_count": 2,
+    "older_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+    "rows": [
+     {
+      "message_uid": "000000000000000000000000000000a2",
+      "role": "tool",
+      "content": "{\"exit_code\": 0}",
+      "timestamp": 1798261402.25,
+      "active": 1
+     },
+     {
+      "message_uid": "000000000000000000000000000000a3",
+      "role": "assistant",
+      "content": "Fixed in fix-x. caf\u00e9 \ud83d\ude00",
+      "timestamp": 1798261403.25,
+      "active": 1
+     }
+    ],
+    "session_export": {"session": {"id": "20261224_182251_0652a376", "title": "flaky test", "message_count": 4}},
+    "manifest": {
+     "v": 1,
+     "at_ms": 1798261430000,
+     "trees": [
+      {
+       "path": "/work/hermes-agent",
+       "repository": "https://github.com/ANG-Ventures/hermes-agent.git",
+       "branch": "fix-x",
+       "ref": "refs/wip/20261224_182251_0652a376/fix-x",
+       "commit": "9f3c2e1a0b4d5c6e7f8091a2b3c4d5e6f7089abc",
+       "at_ms": 1798261430000
+      }
+     ],
+     "files": [
+      {
+       "path": "notes/draft.md",
+       "size": 2048,
+       "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+      }
+     ],
+     "not_carried": [
+      {"path": "/work/bench/out.bin", "size": 2254857830, "kind": "file", "reason": "over 10 MB"},
+      {
+       "path": "pytest -x",
+       "size": 0,
+       "kind": "process",
+       "reason": "a running command is never carried; started 21:01 PT"
+      }
+     ]
+    },
+    "grant": {
+     "v": 1,
+     "alg": "hmac-sha256",
+     "key_id": "test-1",
+     "session_id": "20261224_182251_0652a376",
+     "host": "gpu-box",
+     "epoch": 7,
+     "expires_at_ms": 1798261591000,
+     "coordinator_epoch": 3,
+     "held_until_ms": 0,
+     "hold_reason": "",
+     "signature": "325bf5c7476b1600ec7c339c10085b628e19c96217e427c96bd5a7dd3bb7317a"
+    }
+   },
+   "invalid": [
+    {
+     "name": "the grant is for another epoch",
+     "set": {"epoch": 6},
+     "reason": "grant: must be the grant for this batch's session_id, host and epoch"
+    },
+    {
+     "name": "a row with no message_uid",
+     "drop": ["rows.0.message_uid"],
+     "reason": "rows[0]: must be a row object with a message_uid"
+    },
+    {
+     "name": "previous hash cut short",
+     "set": {"prev_hash": "abc123"},
+     "reason": "prev_hash: must be 64 lower-case hex characters, or empty"
+    },
+    {
+     "name": "whole-session batch with a digest of older rows",
+     "set": {"older_count": 0},
+     "reason": "older_digest: must be the digest of no rows when older_count is 0"
+    },
+    {
+     "name": "message rows put in the session export",
+     "set": {"session_export.messages": []},
+     "reason": "session_export.messages: unknown field"
+    },
+    {"name": "no carry manifest", "drop": ["manifest"], "reason": "manifest: missing"}
+   ]
+  },
+  "carry_manifest": {
+   "valid": {
+    "v": 1,
+    "at_ms": 1798261430000,
+    "trees": [
+     {
+      "path": "/work/hermes-agent",
+      "repository": "https://github.com/ANG-Ventures/hermes-agent.git",
+      "branch": "fix-x",
+      "ref": "refs/wip/20261224_182251_0652a376/fix-x",
+      "commit": "9f3c2e1a0b4d5c6e7f8091a2b3c4d5e6f7089abc",
+      "at_ms": 1798261430000
+     }
+    ],
+    "files": [
+     {
+      "path": "notes/draft.md",
+      "size": 2048,
+      "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+     }
+    ],
+    "not_carried": [
+     {"path": "/work/bench/out.bin", "size": 2254857830, "kind": "file", "reason": "over 10 MB"},
+     {
+      "path": "pytest -x",
+      "size": 0,
+      "kind": "process",
+      "reason": "a running command is never carried; started 21:01 PT"
+     }
+    ]
+   },
+   "invalid": [
+    {
+     "name": "a snapshot on a branch",
+     "set": {"trees.0.ref": "refs/heads/fix-x"},
+     "reason": "trees[0].ref: must be a ref under refs/wip/"
+    },
+    {
+     "name": "a short commit id",
+     "set": {"trees.0.commit": "9f3c2e1"},
+     "reason": "trees[0].commit: must be a full commit id (40 or 64 hex characters)"
+    },
+    {
+     "name": "a kind the list does not have",
+     "set": {"not_carried.0.kind": "big"},
+     "reason": "not_carried[0].kind: must be \"work_tree\" | \"file\" | \"process\" | \"service\" | \"browser_identity\" | \"other\""
+    },
+    {
+     "name": "a negative size",
+     "set": {"files.0.size": -1},
+     "reason": "files[0].size: must be a whole number >= 0"
+    },
+    {
+     "name": "a time in seconds",
+     "set": {"at_ms": 1798261430},
+     "reason": "at_ms: must be a time in whole milliseconds since the Unix epoch"
+    }
+   ]
+  },
+  "frame_header": {
+   "valid": {
+    "v": 1,
+    "session_id": "20261224_182251_0652a376",
+    "epoch": 7,
+    "key": "0000000000000000000000000000000000000000000000000000000000000000"
+   },
+   "invalid": [
+    {
+     "name": "a key that is not a frame key",
+     "set": {"key": "part-0"},
+     "reason": "key: must be 64 lower-case hex characters"
+    },
+    {"name": "epoch zero", "set": {"epoch": 0}, "reason": "epoch: must be a whole number >= 1"},
+    {"name": "no session", "drop": ["session_id"], "reason": "session_id: missing"}
+   ]
+  },
+  "move_note": {
+   "valid": {
+    "v": 1,
+    "session_id": "20261224_182251_0652a376",
+    "reason": "host_lost",
+    "reason_words": "no lease renewal for 75 s",
+    "from_host": "msa2-3",
+    "to_host": "gpu-box",
+    "stopped_at_ms": 1798261450000,
+    "moved_at_ms": 1798261531000,
+    "epoch": 7,
+    "previous_epoch": 6,
+    "last_saved_step": 412,
+    "last_saved_what": "the result of `terminal`",
+    "last_saved_at_ms": 1798261438000,
+    "unrecorded_call": "terminal: git push origin fix-x",
+    "manifest": {
+     "v": 1,
+     "at_ms": 1798261430000,
+     "trees": [
+      {
+       "path": "/work/hermes-agent",
+       "repository": "https://github.com/ANG-Ventures/hermes-agent.git",
+       "branch": "fix-x",
+       "ref": "refs/wip/20261224_182251_0652a376/fix-x",
+       "commit": "9f3c2e1a0b4d5c6e7f8091a2b3c4d5e6f7089abc",
+       "at_ms": 1798261430000
+      }
+     ],
+     "files": [
+      {
+       "path": "notes/draft.md",
+       "size": 2048,
+       "sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+      }
+     ],
+     "not_carried": [
+      {"path": "/work/bench/out.bin", "size": 2254857830, "kind": "file", "reason": "over 10 MB"},
+      {
+       "path": "pytest -x",
+       "size": 0,
+       "kind": "process",
+       "reason": "a running command is never carried; started 21:01 PT"
+      }
+     ]
+    }
+   },
+   "invalid": [
+    {
+     "name": "the epoch did not go up",
+     "set": {"previous_epoch": 7},
+     "reason": "epoch: must be higher than previous_epoch"
+    },
+    {
+     "name": "moved with no words",
+     "set": {"reason": "moved", "reason_words": ""},
+     "reason": "reason_words: must say why when reason is moved"
+    },
+    {
+     "name": "a planned move that names a lost call",
+     "set": {"reason": "rebalance"},
+     "reason": "unrecorded_call: must be empty for a planned move"
+    },
+    {
+     "name": "a reason the list does not have",
+     "set": {"reason": "crashed"},
+     "reason": "reason: must be \"host_lost\" | \"host_excluded\" | \"rebalance\" | \"pin_changed\" | \"brake_released\" | \"coordinator_promoted\" | \"moved\""
+    },
+    {
+     "name": "no manifest field (null is the way to say none)",
+     "drop": ["manifest"],
+     "reason": "manifest: missing"
+    }
+   ]
+  },
+  "epoch_read_answer": {
+   "valid": {"v": 1, "coordinator_epoch": 3, "coordinator": "nas-stores"},
+   "invalid": [
+    {
+     "name": "epoch 0 with a coordinator named",
+     "set": {"coordinator_epoch": 0},
+     "reason": "coordinator: must be empty exactly when coordinator_epoch is 0"
+    },
+    {
+     "name": "a negative epoch",
+     "set": {"coordinator_epoch": -1},
+     "reason": "coordinator_epoch: must be a whole number >= 0"
+    },
+    {"name": "another contract version", "set": {"v": 2}, "reason": "v: must be 1"}
+   ]
+  },
+  "epoch_raise_call": {
+   "valid": {"v": 1, "coordinator_epoch": 4, "coordinator": "mac-studio-m3u", "why": "the NAS box lost power"},
+   "invalid": [
+    {"name": "no reason given", "set": {"why": ""}, "reason": "why: must be words (1 to 2,000 characters)"},
+    {
+     "name": "raise to zero",
+     "set": {"coordinator_epoch": 0},
+     "reason": "coordinator_epoch: must be a whole number >= 1"
+    },
+    {"name": "no coordinator named", "drop": ["coordinator"], "reason": "coordinator: missing"}
+   ]
+  },
+  "epoch_raise_answer": {
+   "valid": {"v": 1, "raised": true, "coordinator_epoch": 4, "coordinator": "mac-studio-m3u"},
+   "invalid": [
+    {"name": "raised as a word", "set": {"raised": "yes"}, "reason": "raised: must be true or false"},
+    {"name": "no epoch in the answer", "drop": ["coordinator_epoch"], "reason": "coordinator_epoch: missing"}
+   ]
+  }
+ },
+ "known": {
+  "canonical": {
+   "value": {"b": [1, 2.5, true, null], "a": "caf\u00e9 \ud83d\ude00"},
+   "text": "{\"a\":\"caf\\u00e9 \\ud83d\\ude00\",\"b\":[1,2.5,true,null]}"
+  },
+  "older_rows": [
+   {
+    "message_uid": "000000000000000000000000000000a0",
+    "role": "user",
+    "content": "fix the flaky test",
+    "timestamp": 1798261400.25,
+    "active": 1
+   },
+   {
+    "message_uid": "000000000000000000000000000000a1",
+    "role": "assistant",
+    "content": "Looking.",
+    "timestamp": 1798261401.25,
+    "active": 1
+   }
+  ],
+  "older_rows_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+  "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
+  "push_batch_hash": "916ed34b20a69340f9a4e8b71f480ec26c977d6b6c45274ed3c052a65bdd07f0",
+  "frame_keys": [
+   {
+    "session_id": "20261224_182251_0652a376",
+    "message_uid": "000000000000000000000000000000a3",
+    "part": 0,
+    "digest": "a00ddc819094cb87c17cebf68c4374b12f2177ab0d27e5ecb0c9b6f14de4bda7"
+   },
+   {
+    "session_id": "20261224_182251_0652a376",
+    "message_uid": "000000000000000000000000000000a3",
+    "part": 1,
+    "digest": "411716f53a19bb6dedaacae261f6e595a3060ba3d125fdea9e2172a983e0968b"
+   }
+  ]
+ },
+ "switches": [
+  {"name": "placement.sessions", "config": {}, "value": "local"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": "fabric"}}, "value": "fabric"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": "fabrik"}}, "value": "local"},
+  {"name": "placement.sessions", "config": {"placement": "fabric"}, "value": "local"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": {"mode": "fabric", "host": "msa2-3"}}}, "value": "fabric"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": {"host": "msa2-3"}}}, "value": "local"},
+  {"name": "placement.sessions", "config": {"placement": {"sessions": {"mode": {"mode": "fabric"}}}}, "value": "local"},
+  {"name": "carry", "config": {"fabric": {"carry": {"mode": true}}}, "value": false},
+  {"name": "carry", "config": {}, "value": false},
+  {"name": "carry", "config": {"fabric": {"carry": true}}, "value": true},
+  {"name": "carry", "config": {"fabric": {"carry": "yes"}}, "value": false},
+  {"name": "hold", "config": {"fabric": {"hold": true}}, "value": true},
+  {"name": "hold", "config": {"fabric": {"carry": true}}, "value": false},
+  {"name": "brake", "config": {"fabric": {"brake": true}}, "value": true},
+  {"name": "brake", "config": {"fabric": {"brake": 1}}, "value": false},
+  {"name": "paced_recovery", "config": {"fabric": {"paced_recovery": true}}, "value": true},
+  {"name": "paced_recovery", "config": {"fabric": null}, "value": false},
+  {"name": "runs_on", "config": {"id": "a1b2c3d4e5f6", "script": "x.py"}, "value": null},
+  {"name": "runs_on", "config": {"id": "a1b2c3d4e5f6", "runs_on": "ci-box"}, "value": "ci-box"},
+  {"name": "runs_on", "config": {"id": "a1b2c3d4e5f6", "runs_on": "CI box"}, "value": null},
+  {"name": "dispatch.local_slot", "config": {}, "value": true},
+  {"name": "dispatch.local_slot", "config": {"kanban": {"dispatch": {"local_slot": false}}}, "value": false},
+  {"name": "dispatch.local_slot", "config": {"kanban": {"dispatch": {"local_slot": 0}}}, "value": true}
+ ]
+}

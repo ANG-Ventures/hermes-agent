@@ -1,8 +1,8 @@
-"""Every check a terminal command passes ends within its CPU limit, and out of time it refuses (t_09e5b1fc).
+"""Every check a terminal command passes ends within its CPU limit, and out of time it refuses (t_09e5b1fc, t_42b5223e).
 
 The limit itself is tested in ``test_approval_long_inline_script.py``. These are the checks that did not keep to it:
-the sudo check's quick re-read and the lifecycle guard the supervised gateway runs first. Commands are only
-passed to the guards, never run.
+the sudo check's quick re-read, and the lifecycle guard as the supervised gateway, cron and execute_code run it.
+Commands are only passed to the guards, never run.
 """
 
 import json
@@ -13,9 +13,10 @@ import time
 
 import pytest
 
+from approval import gate
 from approval.detection import parser_budget, patterns, sudo_stdin
 from cron import lifecycle_guard
-from tools import terminal_tool_guards
+from tools import code_execution_lifecycle, terminal_tool_guards
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +74,15 @@ def test_out_of_time_before_the_sudo_scan_starts_is_not_a_pass(monkeypatch):
     monkeypatch.setattr(sudo_stdin, "_normalize_command_for_detection", slow)
     assert sudo_stdin.check_sudo_stdin_guard("sudo ls")[0] is True
     assert sudo_stdin.sudo_scan_incomplete("sudo ls") is True
+
+
+def test_a_stack_overflow_before_the_sudo_scan_starts_is_not_a_pass(monkeypatch):
+    def deep(command):
+        raise RecursionError
+
+    monkeypatch.setattr(sudo_stdin, "_normalize_command_for_detection", deep)
+    assert sudo_stdin.check_sudo_stdin_guard("sudo ls") == (False, None)
+    assert sudo_stdin.sudo_scan_incomplete("sudo ls") is True  # so a person is asked
 
 
 # --- the lifecycle guard of the supervised gateway --------------------------------------------------------
@@ -136,9 +146,53 @@ def test_choosing_the_words_of_a_refusal_has_a_limit_too(monkeypatch, tmp_path):
     assert "cannot restart, stop, or uninstall the gateway" in error
 
 
-def test_a_cron_job_out_of_time_is_not_created(short_limit):
+def test_all_checks_of_one_command_or_cell_share_one_limit(monkeypatch, tmp_path):
+    """Each check has time of its own here; only the total is spent."""
+    monkeypatch.setattr(parser_budget, "COMMAND_CPU_SECONDS", -1.0)
+    assert "ran out of CPU time" in _terminal_block("ls", monkeypatch, tmp_path)
+    assert "ran out of CPU time" in code_execution_lifecycle.lifecycle_guard_rejection("import os")
+
+
+@pytest.mark.parametrize("script", [None, "job.sh", "job.py"])
+def test_a_cron_job_out_of_time_is_not_created(script, short_limit, tmp_path):
+    prompt = "pkill a " * 6_000
+    if script:
+        (tmp_path / script).write_text(prompt)
+        prompt, script = "", str(tmp_path / script)
+    start = time.thread_time()
     with pytest.raises(lifecycle_guard.GatewayLifecycleBlocked, match="ran out of CPU time"):
-        lifecycle_guard.check_gateway_lifecycle("pkill a " * 6_000)
+        lifecycle_guard.check_gateway_lifecycle(prompt, script)
+    assert time.thread_time() - start < 2
+
+
+def test_an_execute_code_cell_out_of_time_is_not_run(short_limit):
+    error, spent = _timed(code_execution_lifecycle.lifecycle_guard_rejection, "pkill a " * 6_000)
+    assert spent < 2, f"check took {spent:.1f} CPU seconds"
+    assert "could not scan" in error and "ran out of CPU time" in error
+
+
+def test_choosing_the_words_for_an_execute_code_cell_has_a_limit_too(monkeypatch):
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 2.0)  # enough for the scan on a busy host
+    error, spent = _timed(code_execution_lifecycle.lifecycle_guard_rejection,
+                          "hermes gateway restart; " + "pkill a " * 6_000)
+    assert spent < 7, f"check took {spent:.1f} CPU seconds"
+    assert "cannot restart or stop the gateway" in error
+
+
+# --- Python nested too deeply for Python's own parser -----------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "x = " + "lambda: " * 3_000 + "1", "x = " + "-" * 6_000 + "1", "if a: pass\n" + "elif a: pass\n" * 6_000,
+], ids=["lambda", "minus", "elif"])
+def test_too_deep_python_refuses(body, monkeypatch, tmp_path):
+    """The approval gate raised MemoryError, and the lifecycle guard dropped it and allowed the command."""
+    command = f"python3 - <<'PY'\n{body}\nPY\n"
+    assert "nested too deeply" in _terminal_block(command, monkeypatch, tmp_path)
+    with pytest.raises(lifecycle_guard.GatewayLifecycleBlocked, match="nested too deeply"):
+        lifecycle_guard.check_gateway_lifecycle(command)
+    verdict = gate.check_all_command_guards(command, "local")
+    assert verdict["approved"] is False and "nested too deeply" in verdict["message"]
+    assert patterns.hardline_scan_incomplete(command)
 
 
 # --- a heredoc with an empty delimiter on the last line ---------------------------------------------------
@@ -148,7 +202,9 @@ def test_a_cron_job_out_of_time_is_not_created(short_limit):
 ])
 def test_an_empty_heredoc_delimiter_at_the_end_refuses(command):
     """The detectors raised IndexError, so the terminal tool failed with "string index out of range"."""
-    assert patterns.detect_hardline_command(command) == (True, patterns._MALFORMED_EXEC_DESCRIPTION)
+    assert patterns.detect_hardline_command(command)[0] is True
+    message = gate.check_all_command_guards(command, "local")["message"]
+    assert "empty heredoc delimiter" in message and "unconditional blocklist" not in message
     assert patterns.hardline_scan_incomplete(command)
     assert patterns.detect_dangerous_command(command)[0] is True
     assert isinstance(sudo_stdin.check_sudo_stdin_guard(command)[0], bool)
