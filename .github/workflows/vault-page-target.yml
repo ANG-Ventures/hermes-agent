@@ -14,7 +14,7 @@ jobs:
     runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.commit }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # 10.4.2
@@ -31,7 +31,7 @@ jobs:
         run: |
           uv run --no-sync pytest tests/tools/test_browser_vault.py tests/tools/test_browser_vault_cards.py tests/tools/test_browser_vault_target.py tests/tools/test_browser_vault_cli_target.py tests/tools/test_browser_vault_browser_use.py -q --tb=short --junitxml=vault-target.xml
           uv run --no-sync python -c "import xml.etree.ElementTree as E; s=E.parse('vault-target.xml').getroot().find('testsuite'); assert int(s.attrib['tests']) >= 143 and s.attrib['skipped'] == '0', s.attrib"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: vault-target-results

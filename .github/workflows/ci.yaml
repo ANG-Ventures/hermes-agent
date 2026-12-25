@@ -236,7 +236,7 @@ jobs:
       # job reads the diff through the API and needs no PR bytes. merge_group
       # takes base_REF (main), not base_sha: base_sha is the previous queue
       # candidate, i.e. unmerged PRs. tests/ci/test_trusted_gate_ref.py.
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v7.0.1
         with:
           ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
           persist-credentials: false
@@ -837,7 +837,7 @@ jobs:
       # TRUSTED REF (see detect): the evaluator below IS the required verdict;
       # a PR that rewrites scripts/ci/evaluate_needs.py to exit 0 must not
       # run it here. needs-json comes from the expression context, not the tree.
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v7.0.1
         with:
           ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
           persist-credentials: false
