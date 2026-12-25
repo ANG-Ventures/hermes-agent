@@ -10,7 +10,10 @@
   "`known` holds fixed answers of the hash functions; `switches` rows are read_switch(name, config) == value.",
   "known.wire_row is a store row as a batch carries it: its display_identity is the bytes 00 ff 10 a3 in the store.",
   "The frame header's `key` here is 64 zeros, a placeholder of the right shape: a real one is",
-  "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest."
+  "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest.",
+  "known.call: sign_call(call, body, at_ms, key_id, keys[key_id]) == credential, and verify_call(credential, call,",
+  "body, keys, at_ms) == []. Each `refused` entry is that verify_call with `set` applied (credential, call, body or",
+  "now_ms, the clock of the one that checks); it answers exactly [reason]."
  ],
  "keys": {"test-1": "fabric-contracts-test-key-000001", "test-2": "fabric-contracts-test-key-000002"},
  "shapes": {
@@ -257,6 +260,7 @@
     "session_id": "20261224_182251_0652a376",
     "host": "gpu-box",
     "epoch": 7,
+    "base_epoch": 6,
     "prev_hash": "",
     "after_version": 0,
     "through_version": 4,
@@ -389,6 +393,8 @@
      "reason": "through_version: must be at least after_version"
     },
     {"name": "one row id twice", "set": {"rows.1.row_id": 1}, "reason": "rows: must name each row_id once"},
+    {"name": "a history built on its own epoch", "set": {"base_epoch": 7}, "reason": "base_epoch: must be below epoch"},
+    {"name": "no word on what the history was built on", "drop": ["base_epoch"], "reason": "base_epoch: missing"},
     {
      "name": "previous hash cut short",
      "set": {"prev_hash": "abc123"},
@@ -691,7 +697,26 @@
    "token_count": null
   },
   "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
-  "push_batch_hash": "3599889fca0db7d9ea92132b97da7a48f15968f256ca862bb817fde0fc264660",
+  "push_batch_hash": "03c6287d910447c1367b8598ead4074856dc818946397c78966699bcd65308e2",
+  "call": {
+   "call": "purge",
+   "body": "{\"older_than_ms\": 2592000000}",
+   "at_ms": 1798261400000,
+   "key_id": "test-1",
+   "credential": "test-1 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6",
+   "refused": [
+    {"name": "no credential", "set": {"credential": null}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
+    {"name": "a credential without its mac", "set": {"credential": "test-1 1798261400000"}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
+    {"name": "a time that is not a whole number", "set": {"credential": "test-1 1798261400000.5 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
+    {"name": "a key the keyring does not hold", "set": {"credential": "test-9 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "key_id: no such key"},
+    {"name": "another key of the keyring", "set": {"credential": "test-2 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "signature: does not match"},
+    {"name": "another call", "set": {"call": "keep"}, "reason": "signature: does not match"},
+    {"name": "another body", "set": {"body": "{\"older_than_ms\": 86400000}"}, "reason": "signature: does not match"},
+    {"name": "another time than the signed one", "set": {"credential": "test-1 1798261400001 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "signature: does not match"},
+    {"name": "made more than a minute ago", "set": {"now_ms": 1798261460001}, "reason": "at_ms: must be within 60000 ms of the clock here"},
+    {"name": "made more than a minute ahead", "set": {"now_ms": 1798261339999}, "reason": "at_ms: must be within 60000 ms of the clock here"}
+   ]
+  },
   "frame_keys": [
    {
     "session_id": "20261224_182251_0652a376",

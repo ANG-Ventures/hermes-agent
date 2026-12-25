@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from fabric.contracts import wire
-from fabric.receiver import CentralStore, StoreLocked, call, listen
+from fabric.receiver import CentralStore, StoreLocked, call, listen, service
 from fabric.receiver.__main__ import main
 from persistence import ProfileScope
 from persistence.conversation.messages import NewMessage
@@ -38,7 +38,7 @@ class Host:
     def __init__(self, name, epoch, *, first_row_id=1, key_id="test-1", session=SESSION):
         self.name, self.epoch, self.key_id, self.session = name, epoch, key_id, session
         self.rows, self.writes, self.next_id = {}, 0, first_row_id
-        self.head, self.sent, self.title = "", 0, "flaky test"
+        self.head, self.sent, self.title, self.base = "", 0, "flaky test", 0
 
     def write(self, uid, content="", **columns):
         self.writes, row_id, self.next_id = self.writes + 1, self.next_id, self.next_id + 1
@@ -59,8 +59,10 @@ class Host:
         self.write(f"summary-{self.writes}", "[CONTEXT COMPACTION] summary")
         self.write(live[-1]["row"]["message_uid"], live[-1]["row"]["content"])
 
-    def adopt(self, history):
-        """Take over a conversation pulled from the central copy: the same messages under this store's row ids."""
+    def adopt(self, history, epoch):
+        """Take over a conversation pulled from the central copy at *epoch*: the same messages under this store's
+        row ids."""
+        self.base = epoch
         for row in history:
             self.write(row["message_uid"], **{name: value for name, value in row.items() if name != "message_uid"})
 
@@ -72,7 +74,8 @@ class Host:
         grant = wire.sign_grant({"session_id": self.session, "host": self.name, "epoch": self.epoch,
                                  "expires_at_ms": T0 + 60_000, "coordinator_epoch": 3, "held_until_ms": 0,
                                  "hold_reason": ""}, self.key_id, KEYS[self.key_id])
-        batch = {"v": 1, "session_id": self.session, "host": self.name, "epoch": self.epoch, "prev_hash": self.head,
+        batch = {"v": 1, "session_id": self.session, "host": self.name, "epoch": self.epoch, "base_epoch": self.base,
+                 "prev_hash": self.head,
                  "after_version": after, "through_version": self.writes, "row_count": len(self.rows),
                  "rows": [entry for _, entry in sorted(self.rows.items()) if entry["version"] > after],
                  "session_export": {"session": {"id": self.session, "title": self.title}, "system_prompt": "sys"},
@@ -202,7 +205,7 @@ def test_a_compaction_sends_the_rows_it_wrote_and_the_copy_matches(store):
 def test_a_push_under_an_old_epoch_lands_as_a_tail_and_the_conversation_is_unchanged(store):
     old = _first_push(store, "u1", "u2")
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history())
+    new.adopt(old.history(), 7)
     new.write("u3-on-ci-box")
     assert new.send(store, whole=True)["result"] == "applied"
     before = (_held(store), store.position(SESSION))
@@ -236,7 +239,7 @@ def test_one_epoch_has_one_host_and_a_new_epoch_starts_with_the_whole_session(st
     assert answer["result"] == "tail" and "epoch 7 is held by gpu-box" in answer["reason"]
 
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(held.history())
+    new.adopt(held.history(), 7)
     new.sent = new.writes - 1
     answer = new.send(store)
     assert answer["result"] == "resend" and "epoch 8 starts with the whole session" in answer["reason"]
@@ -253,7 +256,7 @@ def test_a_new_epoch_replaces_the_history_and_files_what_it_does_not_carry(store
     history. The new history replaces the old one whole, and those rows go to the old host's tail."""
     old = _first_push(store, "u1", "u2")
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history())
+    new.adopt(old.history(), 7)
     old.write("u3-never-pulled")
     assert old.send(store)["result"] == "applied"                   # epoch 7 is still the current one
     new.write("u4-on-ci-box")
@@ -263,6 +266,40 @@ def test_a_new_epoch_replaces_the_history_and_files_what_it_does_not_carry(store
     [tail] = store.tails()
     assert (tail["host"], tail["epoch"]) == ("gpu-box", 7) and "epoch 8's history does not carry" in tail["reason"]
     assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3-never-pulled"]
+
+
+def test_a_computer_that_comes_back_with_its_old_copy_must_pull_before_it_pushes(store):
+    """A writes m1 and m2 under epoch 1. B continues under epoch 2 with m3 and m4. A is granted epoch 3 and still
+    holds what it had, plus m5. Its history was built on epoch 1 and the copy is at epoch 2: nothing is applied or
+    filed, and A is told to pull. Epochs are compared, not rows."""
+    first = Host("gpu-box", 1)
+    for uid in ("m1", "m2"):
+        first.write(uid)
+    assert first.send(store, whole=True)["result"] == "applied"
+    other = Host("ci-box", 2, first_row_id=100)
+    other.adopt(first.history(), 1)
+    for uid in ("m3", "m4"):
+        other.write(uid)
+    assert other.send(store, whole=True)["result"] == "applied"
+    before = (_held(store), store.position(SESSION))
+    assert [row["message_uid"] for row in before[0]] == ["m1", "m2", "m3", "m4"]
+
+    back = Host("gpu-box", 3)
+    for uid in ("m1", "m2", "m5"):
+        back.write(uid)
+    for built_on in (1, 0):                                         # its own old lease, or a claim to be new
+        back.base = built_on
+        answer = back.send(store, whole=True)
+        assert answer["result"] == "resend" and answer["position"] == before[1]
+        assert f"built on epoch {built_on}, the copy is at epoch 2: pull it, then push" in answer["reason"]
+    assert (_held(store), store.position(SESSION)) == before and store.tails() == []
+
+    pulled = Host("gpu-box", 3, first_row_id=200)
+    pulled.adopt(_held(store), store.position(SESSION)["epoch"])
+    pulled.write("m5")
+    assert pulled.send(store, whole=True)["result"] == "applied"
+    assert [row["message_uid"] for row in _held(store)] == ["m1", "m2", "m3", "m4", "m5"]
+    assert store.tails() == [] and store.position(SESSION)["epoch"] == 3
 
 
 def test_a_batch_that_does_not_fit_the_copy_is_not_applied_and_the_whole_session_is_asked_for(store):
@@ -309,6 +346,67 @@ def test_a_store_that_went_back_in_time_cannot_overwrite_a_row_with_another_mess
     assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3"]
 
 
+def _went_back(host, *uids):
+    """*host*'s store restored from an older copy and written again: the same row ids, from the first, now name
+    *uids*. It takes the copy's position as its own."""
+    restored = Host(host.name, host.epoch)
+    for uid in uids:
+        restored.write(uid)
+    restored.head, restored.sent = host.head, host.sent
+    return restored
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["a tail", "a tail marked kept"])
+def test_a_tail_holds_every_message_that_a_whole_session_batch_dropped_from_one_row_id(store, kept):
+    """Three chained whole-session batches under one host and epoch whose row 6 is A, then B, then C: the
+    conversation holds C, and the tail holds A and B. Nothing applied is dropped unfiled."""
+    first = _first_push(store, "u1", "u2", "u3", "u4", "u5", "A")
+    second = _went_back(first, "u1", "u2", "u3", "u4", "u5", "B")
+    assert second.send(store, whole=True)["result"] == "applied"
+    [tail] = store.tails()
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["A"]
+    if kept:
+        assert store.keep_tail(tail["tail_id"]) is True
+
+    third = _went_back(second, "u1", "u2", "u3", "u4", "u5", "C")
+    assert third.send(store, whole=True)["result"] == "applied"
+    assert [row["message_uid"] for row in _held(store)] == ["u1", "u2", "u3", "u4", "u5", "C"]
+    [tail] = store.tails()                                          # one tail per host and epoch, both rows in it
+    assert (tail["rows"], tail["kept"], tail["host"], tail["epoch"]) == (2, kept, "gpu-box", 7)
+    assert store.tail_rows(tail["tail_id"]) == [first.history()[5], second.history()[5]]
+
+    again = _went_back(third, "u1", "u2", "u3", "u4", "u5", "A")    # the message A once more, under row 6 again
+    again.change(6, content="A, a newer copy")
+    assert again.send(store, whole=True)["result"] == "applied"
+    assert again.send(store, whole=True, rows=again.batch(whole=True)["rows"][:5], row_count=5)["result"] == "applied"
+    # Dropped in its turn, it replaces its own older copy and nothing else.
+    assert [(row["message_uid"], row["content"]) for row in store.tail_rows(tail["tail_id"])] == [
+        ("B", "B"), ("C", "C"), ("A", "A, a newer copy")]
+
+
+def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
+    """A stale host files row 3, goes back in time and files another message as row 3: the tail has both, and a
+    newer copy of one of them replaces only that one."""
+    old = _first_push(store, "u1", "u2")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(old.history(), 7)
+    assert new.send(store, whole=True)["result"] == "applied"
+    before = (_held(store), store.position(SESSION))
+
+    old.write("late-a")
+    assert old.send(store)["result"] == "tail"
+    restored = _went_back(old, "u1", "u2", "late-b")
+    assert [entry["row_id"] for entry in restored.batch()["rows"]] == [3]
+    assert restored.send(store)["result"] == "tail"
+    [tail] = store.tails()
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["late-a", "late-b"]
+
+    restored.change(3, content="late-b, edited")
+    assert restored.send(store)["result"] == "tail"
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["late-a", "late-b, edited"]
+    assert (_held(store), store.position(SESSION)) == before
+
+
 # ---- the LCM summary tree
 
 def _tree(whole, stores=(), nodes=(), lifecycle=None, files=()):
@@ -349,7 +447,7 @@ def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(
     assert old.send(store, lcm=held)["result"] == "applied"
 
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history())
+    new.adopt(old.history(), 7)
     assert new.send(store, whole=True)["result"] == "applied"      # no tree yet: epoch 7's is still the copy's
     assert store.export_session(SESSION)["lcm"] == held
     before = (store.export_session(SESSION), store.position(SESSION))
@@ -529,7 +627,11 @@ def test_a_tail_older_than_thirty_days_is_purged_unless_it_is_kept(store, clock)
     assert store.purge_tails(30 * DAY_MS) == 0
 
     clock[0] = T0 + 400 * DAY_MS
-    assert store.purge_tails(30 * DAY_MS) == 2
+    for under_a_day in (DAY_MS - 1, 0, -DAY_MS, True, 30.0 * DAY_MS, "30d", None):
+        with pytest.raises(ValueError, match="at least 86400000"):
+            store.purge_tails(under_a_day)
+    assert len(store.tails()) == 3
+    assert store.purge_tails(DAY_MS) == 2
     assert [tail["tail_id"] for tail in store.tails()] == [kept]    # a kept tail is never deleted
 
 
@@ -545,7 +647,7 @@ def test_the_last_carry_manifest_of_each_epoch_is_returned(store):
     assert store.manifest(SESSION) == {"session_id": SESSION, "epoch": 7, "host": "gpu-box", "manifest": manifest(1)}
 
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history())
+    new.adopt(old.history(), 7)
     assert new.send(store, whole=True, manifest=manifest(2))["result"] == "applied"
     old.write("late")
     assert old.send(store, manifest=manifest(3))["result"] == "tail"
@@ -558,7 +660,8 @@ def test_the_last_carry_manifest_of_each_epoch_is_returned(store):
 # ---- the door and the commands
 
 @pytest.fixture
-def url(store):
+def url(store, clock, monkeypatch):
+    monkeypatch.setattr(service, "_now_ms", lambda: clock[0])      # a caller's clock is the store's
     server = listen(store, "127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -568,86 +671,181 @@ def url(store):
     thread.join(timeout=10)
 
 
+@pytest.fixture
+def keys_file(tmp_path):
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({key_id: key.hex() for key_id, key in KEYS.items()}), encoding="utf-8")
+    return str(path)
+
+
+def _ask(url, name, args, key_id="test-1"):
+    return call(url, name, args, key_id, KEYS[key_id])
+
+
 def test_the_door_takes_a_push_and_answers_for_the_store(store, url):
     host = Host("gpu-box", 7)
     host.write("u1")
-    answer = call(url, "push", host.batch(whole=True))
+    answer = _ask(url, "push", host.batch(whole=True))
     assert wire.validate("push_answer", answer) == [] and answer["result"] == "applied"
-    assert call(url, "position", {"session_id": SESSION}) == answer["position"] == store.position(SESSION)
-    assert call(url, "session", {"session_id": SESSION})["messages"] == host.history()
-    assert call(url, "manifest", {"session_id": SESSION})["manifest"] == MANIFEST
+    assert _ask(url, "position", {"session_id": SESSION}) == answer["position"] == store.position(SESSION)
+    assert _ask(url, "session", {"session_id": SESSION}, "test-2")["messages"] == host.history()
+    assert _ask(url, "manifest", {"session_id": SESSION})["manifest"] == MANIFEST
     host.head, host.sent = answer["position"]["head"], answer["position"]["version"]
     host.write("u2")
     tree = _tree(True, stores=(5,), nodes=(4,), files=("a.json",))
-    assert call(url, "push", host.batch(lcm=tree))["result"] == "applied"
-    assert call(url, "session", {"session_id": SESSION})["lcm"] == tree
-    assert call(url, "position", {"session_id": "no-such-session"}) is None
-    assert call(url, "push", {"v": 1})["result"] == "refused"
-    for name, args, status in (("position", {}, 400), ("drop-everything", {}, 404)):
+    assert _ask(url, "push", host.batch(lcm=tree))["result"] == "applied"
+    assert _ask(url, "session", {"session_id": SESSION})["lcm"] == tree
+    assert _ask(url, "position", {"session_id": "no-such-session"}) is None
+    assert _ask(url, "push", {"v": 1})["result"] == "refused"
+    for name, args, status in (("position", {}, 400), ("drop-everything", {}, 404),
+                               ("purge", {"older_than_ms": DAY_MS - 1}, 400), ("purge", {"older_than_ms": -1}, 400)):
         with pytest.raises(urllib.error.HTTPError) as refused:
-            call(url, name, args)
+            _ask(url, name, args)
         assert refused.value.code == status
 
 
-def test_the_tails_commands_list_keep_and_purge(store, url, clock, capsys):
+def _post(url, name, args, credential=None):
+    """A call of the door made by hand; (the status, the answer)."""
+    headers = {wire.CALL_HEADER: credential} if credential is not None else {}
+    request = urllib.request.Request(f"{url}/{name}", data=json.dumps(args).encode("ascii"), headers=headers,
+                                     method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_nothing(store, url, clock):
+    """A computer that can reach the port and holds no fleet key reads no conversation, lists no tail and deletes
+    none: each call is answered 401 with the reason alone, and the store is as it was."""
+    Host("ci-box", 8).send(store, whole=True)
+    stale = Host("gpu-box", 7)
+    stale.write("late")
+    assert stale.send(store, whole=True)["result"] == "tail"
+    other = Host("gpu-box", 7, session=SESSION + "-unsent")
+    other.write("u1")
+    clock[0] = T0 + 45 * DAY_MS
+    before = (store.tails(), store.export_session(SESSION), store.position(SESSION))
+    calls = {"push": other.batch(whole=True), "position": {"session_id": SESSION}, "session": {"session_id": SESSION},
+             "manifest": {"session_id": SESSION}, "tails": {}, "tail": {"tail_id": 1}, "keep": {"tail_id": 1},
+             "purge": {"older_than_ms": 30 * DAY_MS}}
+    assert set(calls) == set(service.CALLS)
+    malformed = "credential: must be '<key_id> <at_ms> <mac>'"
+    for name, args in calls.items():
+        body = json.dumps(args).encode("ascii")
+        signed = wire.sign_call(name, body, clock[0], "test-1", KEYS["test-1"])
+        assert _post(url, name, args) == (401, {"error": malformed}), name
+        assert _post(url, name, args, "") == (401, {"error": malformed}), name
+        for why, credential in (
+                ("key_id: no such key", signed.replace("test-1", "test-9")),
+                ("signature: does not match", wire.sign_call(name, body, clock[0], "test-1", KEYS["test-2"])),
+                ("signature: does not match", wire.sign_call(name + "s", body, clock[0], "test-1", KEYS["test-1"])),
+                ("signature: does not match", wire.sign_call(name, body + b" ", clock[0], "test-1", KEYS["test-1"])),
+                ("at_ms: must be within 60000 ms of the clock here",
+                 wire.sign_call(name, body, clock[0] - 60_001, "test-1", KEYS["test-1"])),
+                ("at_ms: must be within 60000 ms of the clock here",
+                 wire.sign_call(name, body, clock[0] + 60_001, "test-1", KEYS["test-1"]))):
+            assert _post(url, name, args, credential) == (401, {"error": why}), (name, why)
+    assert (store.tails(), store.export_session(SESSION), store.position(SESSION)) == before
+    assert store.position(other.session) is None                    # the push, the keep and the purge did nothing
+
+    for name, args in calls.items():                                # the same calls, signed a minute ago, are let in
+        body = json.dumps(args).encode("ascii")
+        assert _post(url, name, args, wire.sign_call(name, body, clock[0] - 60_000, "test-1", KEYS["test-1"]))[0] == 200
+    assert store.position(other.session)["row_count"] == 1 and store.tails()[0]["kept"] is True
+
+
+def test_the_door_listens_beyond_loopback_only_with_a_key(tmp_path, store, keys_file, capsys):
+    keyless = CentralStore(tmp_path / "keyless.db", {})
+    try:
+        for host in ("0.0.0.0", "192.0.2.7", "nas-fleet", ""):
+            with pytest.raises(ValueError, match="is not loopback"):
+                listen(keyless, host, 0)
+        for host in ("127.0.0.1", "localhost"):
+            listen(keyless, host, 0).server_close()                 # loopback: it answers 401 to everyone
+    finally:
+        keyless.close()
+    listen(store, "0.0.0.0", 0).server_close()                      # a keyring: every call is checked
+
+    empty = tmp_path / "no-keys.json"
+    empty.write_text("{}", encoding="utf-8")
+    serve = ["serve", "--store", str(tmp_path / "served.db"), "--keys", str(empty), "--listen"]
+    assert main(serve + ["0.0.0.0:0"]) == 1
+    assert "serve: 0.0.0.0 is not loopback" in capsys.readouterr().err
+    assert main(["tails", "list", "--url", "http://127.0.0.1:9", "--keys", str(empty)]) == 1    # nothing to sign with
+    assert "at least 32 bytes" in capsys.readouterr().err
+
+
+def test_the_tails_commands_list_keep_and_purge(store, url, keys_file, clock, capsys):
     Host("ci-box", 8).send(store, whole=True)
     stale = Host("gpu-box", 7)
     stale.write("late")
     assert stale.send(store, whole=True)["result"] == "tail"
     clock[0] = T0 + 45 * DAY_MS
 
-    assert main(["tails", "list", "--url", url]) == 0
+    assert main(["tails", "list", "--url", url, "--keys", keys_file]) == 0
     listed = capsys.readouterr().out
     assert listed.startswith("1\t45.0d\t-\t1 rows\ttail from gpu-box, epoch 7\t" + SESSION)
-    assert main(["tails", "keep", "1", "--url", url]) == 0 and main(["tails", "keep", "7", "--url", url]) == 1
-    assert main(["tails", "purge", "--older-than", "30d", "--url", url]) == 0
+    assert main(["tails", "keep", "1", "--url", url, "--keys", keys_file]) == 0 and main(["tails", "keep", "7", "--url", url, "--keys", keys_file]) == 1
+    assert main(["tails", "purge", "--older-than", "30d", "--url", url, "--keys", keys_file]) == 0
     assert "0 tails deleted" in capsys.readouterr().out and store.tails()[0]["kept"] is True
 
     stale.session = other = SESSION + "-other"
     Host("ci-box", 8, session=other).send(store, whole=True)
     assert stale.send(store, whole=True)["result"] == "tail"
     clock[0] += 31 * DAY_MS
-    assert main(["tails", "purge", "--older-than", "30d", "--url", url]) == 0
+    assert main(["tails", "purge", "--older-than", "30d", "--url", url, "--keys", keys_file]) == 0
     assert "1 tails deleted" in capsys.readouterr().out
-    assert main(["tails", "list", "--url", url]) == 0
+    assert main(["tails", "list", "--url", url, "--keys", keys_file]) == 0
     assert capsys.readouterr().out.startswith("1\t76.0d\tkept\t")
+    assert main(["tails", "purge", "--older-than", "23h", "--url", url, "--keys", keys_file]) == 1
+    assert "tails: HTTP Error 400" in capsys.readouterr().err and len(store.tails()) == 1
     with pytest.raises(SystemExit):
-        main(["tails", "purge", "--older-than", "soon", "--url", url])
+        main(["tails", "purge", "--older-than", "soon", "--url", url, "--keys", keys_file])
+    with pytest.raises(SystemExit):
+        main(["tails", "list", "--url", url])                       # no key file: nothing is called
 
 
-def _serve(tmp_path):
-    keys = tmp_path / "keys.json"
-    keys.write_text(json.dumps({key_id: key.hex() for key_id, key in KEYS.items()}), encoding="utf-8")
+def _serve(tmp_path, keys_file, listen_at="127.0.0.1:0"):
     return subprocess.Popen([sys.executable, "-m", "fabric.receiver", "serve", "--store", tmp_path / "central.db",
-                             "--keys", keys, "--listen", "127.0.0.1:0"], cwd=REPO, stdout=subprocess.PIPE,
+                             "--keys", keys_file, "--listen", listen_at], cwd=REPO, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
 
 
+def _stop(process):
+    process.kill()
+    process.wait(timeout=30)
+
+
 @pytest.mark.platforms("posix")
-def test_serve_is_the_one_writer_and_a_killed_one_can_be_started_again(tmp_path):
-    first = _serve(tmp_path)
+def test_serve_is_the_one_writer_and_a_killed_one_can_be_started_again(tmp_path, keys_file):
+    first = _serve(tmp_path, keys_file)
     try:
         url = "http://" + first.stdout.readline().split(" on ")[1].strip()
         host = Host("gpu-box", 7)
         host.write("u1")
-        assert call(url, "push", host.batch(whole=True))["result"] == "applied"
+        assert _ask(url, "push", host.batch(whole=True))["result"] == "applied"
+        assert _post(url, "session", {"session_id": SESSION})[0] == 401     # the real process checks the call too
 
-        second = _serve(tmp_path)
-        assert second.wait(timeout=30) != 0 and "StoreLocked" in second.stderr.read()
-        assert call(url, "position", {"session_id": SESSION})["row_count"] == 1
+        second = _serve(tmp_path, keys_file)
+        try:
+            assert second.wait(timeout=30) != 0 and "StoreLocked" in second.stderr.read()
+        finally:
+            _stop(second)
+        assert _ask(url, "position", {"session_id": SESSION})["row_count"] == 1
     finally:
-        first.kill()
-        first.wait(timeout=30)
-    third = _serve(tmp_path)
+        _stop(first)
+    third = _serve(tmp_path, keys_file, "0")                        # a port with no host is loopback
     try:
-        url = "http://" + third.stdout.readline().split(" on ")[1].strip()
-        assert call(url, "session", {"session_id": SESSION})["messages"] == host.history()
+        where = third.stdout.readline().split(" on ")[1].strip()
+        assert where.startswith("127.0.0.1:")
+        assert _ask("http://" + where, "session", {"session_id": SESSION})["messages"] == host.history()
     finally:
-        third.kill()
-        third.wait(timeout=30)
+        _stop(third)
 
 
-def test_nothing_runs_until_serve_is_started(tmp_path):
+def test_nothing_runs_until_serve_is_started(tmp_path, keys_file):
     """The receiver ships off: no caller exists until card FAB-C2, and without `serve` the module opens no file and
     binds no port."""
     cwd = tmp_path / "cwd"
@@ -656,5 +854,5 @@ def test_nothing_runs_until_serve_is_started(tmp_path):
                            "import fabric.receiver.__main__ as m; sys.exit(m.main(sys.argv[2:]))", str(REPO)],
                           cwd=cwd, capture_output=True, text=True, timeout=30, check=False)
     assert done.returncode == 2 and "serve" in done.stderr
-    assert main(["tails", "list", "--url", "http://127.0.0.1:9"]) == 1      # no receiver: said, not started
+    assert main(["tails", "list", "--url", "http://127.0.0.1:9", "--keys", keys_file]) == 1     # no receiver: said
     assert list(cwd.iterdir()) == []

@@ -21,6 +21,7 @@ Bytes that are signed or hashed are ``canonical(value)``: JSON with sorted keys,
 
 The lease grant is signed with HMAC-SHA256 under a fleet key named by ``key_id``, so a holder and the receiver check
 it from their own keyring without calling the coordinator. ``alg`` and ``key_id`` are inside the signed bytes.
+A call of the receiver's door carries a credential made with the same keyring (``sign_call``).
 """
 from __future__ import annotations
 
@@ -42,9 +43,14 @@ NOT_CARRIED_KINDS = ("work_tree", "file", "process", "service", "browser_identit
 #: The parts of ``export_session_for_move``'s payload a push batch may carry beside the message rows.
 SESSION_EXPORT_KEYS = ("session", "system_prompt", "tool_pin", "usage")
 #: The receiver's answers to a push. ``applied`` and ``repeat``: the batch is in the copy. ``gap``: its ``prev_hash``
-#: is not in the chain; send what follows ``position``. ``resend``: send the whole session. ``tail``: filed beside the
-#: conversation, not applied. ``refused``: malformed, or its grant does not verify.
+#: is not in the chain; send what follows ``position``. ``resend``: send the whole session, after a pull of the copy
+#: when ``position`` holds a higher epoch than the batch's ``base_epoch``. ``tail``: filed beside the conversation, not
+#: applied. ``refused``: malformed, or its grant does not verify.
 PUSH_RESULTS = ("applied", "repeat", "gap", "resend", "tail", "refused")
+#: The request header that carries a door call's credential, ``sign_call``'s answer.
+CALL_HEADER = "X-Fabric-Call"
+#: How far a call's ``at_ms`` may stand from the clock of the one that checks it, either way.
+CALL_FRESH_MS = 60_000
 
 #: name -> where it is set (``key`` inside ``where``), the values it takes, and the default. Every default is
 #: today's path. ``values`` None = a host id. ``or_mapping``: the key may instead hold a mapping whose field of that
@@ -63,6 +69,7 @@ SWITCHES: dict[str, dict[str, Any]] = {
 }
 
 _GRANT_DOMAIN = b"fabric/lease-grant/v1\n"
+_CALL_DOMAIN = b"fabric/door-call/v1\n"
 _BATCH_DOMAIN = b"fabric/push-batch/v1\n"
 _ROWS_DOMAIN = b"fabric/rows-digest/v1\n"
 _FRAME_DOMAIN = b"fabric/frame-key/v1\n"
@@ -224,6 +231,8 @@ def _renew_call_rule(call: dict[str, Any]) -> Optional[str]:
 def _push_batch_rule(batch: dict[str, Any]) -> Optional[str]:
     if any(batch["grant"][name] != batch[name] for name in ("session_id", "host", "epoch")):
         return "grant: must be the grant for this batch's session_id, host and epoch"
+    if batch["base_epoch"] >= batch["epoch"]:
+        return "base_epoch: must be below epoch"
     low, high, rows = batch["after_version"], batch["through_version"], batch["rows"]
     if high < low:
         return "through_version: must be at least after_version"
@@ -312,13 +321,18 @@ SCHEMAS: dict[str, dict[str, Check]] = {
     # the store's write counter when the row was last written, a compaction's change of `active` included. A version
     # does not see a delete, so `row_count` is how many rows the session holds after this batch. `prev_hash` is
     # batch_hash() of the batch before, "" for the first of this session and epoch.
+    # `base_epoch` is the epoch the history was last written under before `epoch`: the epoch of the copy the host
+    # pulled, or of its own earlier lease when it pulled nothing; 0 for a session that begins under `epoch`. The
+    # receiver does not let an epoch start on a history built on an epoch below the one it holds: a computer that
+    # comes back with an old copy pulls first, then pushes.
     # A `message_uid` names a message, not a row: a compaction keeps the archived row and writes its copy under the
     # same uid. A row is named by `row_id`, the source store's row id, within the batch's host and epoch. `row` is
     # row_to_wire() of the store's row.
     # `session_export.lcm` is the session's LCM summary tree (t_bd6e93fb): its LCM message rows, its nodes, its
     # lifecycle row and its payload files by name, with the numbers of the computer that sent them. `whole` true
     # replaces the copy's tree; false adds the rows sent to it. The first one of an epoch is whole: the numbers changed.
-    "push_batch": {"v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "prev_hash": _HEX64_OR_EMPTY,
+    "push_batch": {"v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "base_epoch": _int(0),
+                   "prev_hash": _HEX64_OR_EMPTY,
                    "after_version": _int(0), "through_version": _int(0), "row_count": _int(0),
                    "rows": _list(_obj({"row_id": _int(1), "version": _int(1), "row": _ROW})),
                    "session_export": _obj({"session": _OBJECT, "system_prompt": _STR_OR_NULL,
@@ -327,7 +341,7 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                    "manifest": _MANIFEST, "grant": _GRANT},
     # 4.4: what the receiver holds for a session: its epoch and host, the head of that epoch's chain, the version the
     # copy is at and its row count. The next batch of that epoch names `head` as prev_hash and `version` as
-    # after_version; the first batch of a higher epoch names "" and 0.
+    # after_version; the first batch of a higher epoch names "" and 0, and `epoch` as its base_epoch.
     "copy_position": _POSITION_FIELDS,
     # 4.4: the receiver's answer to a push (PUSH_RESULTS). `position` is null when it holds nothing for the session.
     "push_answer": {"v": _V, "result": _one_of(*PUSH_RESULTS), "reason": _WORDS_OR_EMPTY,
@@ -367,11 +381,15 @@ def validate(shape: str, value: Any) -> list[str]:
 
 # ---- the lease grant's signature ------------------------------------------------------------------------------------
 
-def _mac(key: bytes, grant: Mapping[str, Any]) -> str:
+def _hmac(key: bytes, signed: bytes) -> str:
     if not isinstance(key, (bytes, bytearray)) or len(key) < MIN_KEY_BYTES:
         raise ValueError(f"a fabric signing key is at least {MIN_KEY_BYTES} bytes")
+    return hmac.new(bytes(key), signed, hashlib.sha256).hexdigest()
+
+
+def _mac(key: bytes, grant: Mapping[str, Any]) -> str:
     body = {name: value for name, value in grant.items() if name != "signature"}
-    return hmac.new(bytes(key), _GRANT_DOMAIN + canonical(body), hashlib.sha256).hexdigest()
+    return _hmac(key, _GRANT_DOMAIN + canonical(body))
 
 
 def sign_grant(fields: Mapping[str, Any], key_id: str, key: bytes) -> dict[str, Any]:
@@ -396,6 +414,36 @@ def verify_grant(grant: Any, keys: Mapping[str, bytes]) -> list[str]:
         return ["key_id: no such key"]
     if not hmac.compare_digest(_mac(key, grant), grant["signature"]):
         return ["signature: does not match"]
+    return []
+
+
+# ---- the credential of a call of the receiver's door ----------------------------------------------------------------
+
+def _call_mac(key: bytes, name: str, body: bytes, at_ms: int) -> str:
+    signed = {"call": name, "at_ms": at_ms, "body_sha256": hashlib.sha256(body).hexdigest()}
+    return _hmac(key, _CALL_DOMAIN + canonical(signed))
+
+
+def sign_call(name: str, body: bytes, at_ms: int, key_id: str, key: bytes) -> str:
+    """The credential of the door call *name* whose request body is *body*, made at *at_ms* with *key*:
+    ``"<key_id> <at_ms> <mac>"``, sent as the ``CALL_HEADER`` header."""
+    return f"{key_id} {at_ms} {_call_mac(key, name, body, at_ms)}"
+
+
+def verify_call(credential: Any, name: str, body: bytes, keys: Mapping[str, bytes], now_ms: int) -> list[str]:
+    """``[]`` when *credential* is ``sign_call``'s for this call name and this body, made with the key it names in
+    *keys* no more than ``CALL_FRESH_MS`` from *now_ms*, the caller's clock; else the reason."""
+    parts = credential.split(" ") if isinstance(credential, str) else []
+    if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,15}", parts[1]):
+        return ["credential: must be '<key_id> <at_ms> <mac>'"]
+    key = keys.get(parts[0])
+    if key is None:
+        return ["key_id: no such key"]
+    at_ms = int(parts[1])
+    if not hmac.compare_digest(_call_mac(key, name, body, at_ms).encode("ascii"), parts[2].encode("utf-8")):
+        return ["signature: does not match"]
+    if abs(now_ms - at_ms) > CALL_FRESH_MS:
+        return [f"at_ms: must be within {CALL_FRESH_MS} ms of the clock here"]
     return []
 
 
@@ -504,9 +552,9 @@ SessionExport = TypedDict("SessionExport", {"session": dict[str, Any], "system_p
                                             "lcm": LcmTree}, total=False)
 VersionedRow = TypedDict("VersionedRow", {"row_id": int, "version": int, "row": dict[str, Any]})
 PushBatch = TypedDict("PushBatch", {
-    "v": int, "session_id": str, "host": str, "epoch": int, "prev_hash": str, "after_version": int,
-    "through_version": int, "row_count": int, "rows": list[VersionedRow], "session_export": SessionExport,
-    "manifest": CarryManifest, "grant": LeaseGrant})
+    "v": int, "session_id": str, "host": str, "epoch": int, "base_epoch": int, "prev_hash": str,
+    "after_version": int, "through_version": int, "row_count": int, "rows": list[VersionedRow],
+    "session_export": SessionExport, "manifest": CarryManifest, "grant": LeaseGrant})
 CopyPosition = TypedDict("CopyPosition", {"v": int, "session_id": str, "host": str, "epoch": int, "head": str,
                                           "version": int, "row_count": int})
 PushAnswer = TypedDict("PushAnswer", {"v": int, "result": str, "reason": str, "position": Optional[CopyPosition]})

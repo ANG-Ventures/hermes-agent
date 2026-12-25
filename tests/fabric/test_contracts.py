@@ -134,6 +134,33 @@ def test_a_short_key_signs_and_checks_nothing():
         wire.verify_grant(GRANT, {"test-1": b"too short"})
 
 
+# ---- the credential of a door call
+
+CALL = KNOWN["call"]
+
+
+def _verify_call(**changed):
+    call = {**CALL, "now_ms": CALL["at_ms"], **changed}
+    return wire.verify_call(call["credential"], call["call"], call["body"].encode("ascii"), KEYS, call["now_ms"])
+
+
+def test_signing_the_vector_call_gives_the_vector_credential_and_it_verifies_for_a_minute_either_way():
+    key_id = CALL["key_id"]
+    assert wire.sign_call(CALL["call"], CALL["body"].encode("ascii"), CALL["at_ms"], key_id, KEYS[key_id]) \
+        == CALL["credential"]
+    assert _verify_call() == []
+    for now_ms in (CALL["at_ms"] + wire.CALL_FRESH_MS, CALL["at_ms"] - wire.CALL_FRESH_MS):
+        assert _verify_call(now_ms=now_ms) == []
+    with pytest.raises(ValueError, match="at least 32 bytes"):
+        wire.verify_call(CALL["credential"], CALL["call"], b"", {key_id: b"too short"}, CALL["at_ms"])
+
+
+@pytest.mark.parametrize("entry", CALL["refused"], ids=lambda entry: entry["name"])
+def test_a_call_whose_credential_does_not_verify_is_refused_for_its_reason(entry):
+    assert _verify_call(**entry["set"]) == [entry["reason"]]
+    assert _verify_call(credential="test-1 1798261400000 caf\u00e9") == MISMATCH   # a mac that is not ASCII
+
+
 # ---- the copy stream
 
 def _next_batch(previous, uid):

@@ -5,16 +5,24 @@ A push is checked in this order: its shape and its grant's signature, its epoch 
 transaction. A batch that is stale (an older epoch), a rival (a second batch after the same one) or from a second
 host under one epoch is filed as a tail: rows kept beside the conversation and never merged into it.
 
-A row is named by the session, the tail it belongs to (0 is the conversation) and the source store's row id. The
-conversation's rows all come from one host and epoch, the ones on its session row; a tail's from the host and epoch
-on its tail row. A ``message_uid`` names a message, not a row, so it is never the key.
+A conversation row is named by the session and the source store's row id. The conversation's rows all come from one
+host and epoch, the ones on its session row; a tail's from the host and epoch on its tail row. A ``message_uid``
+names a message, not a row, so it is never the key alone. In a tail (``tail_id`` above 0) a row is named by its row
+id and its ``message_uid`` together: a source store that went back in time gives one row id to several messages,
+and a tail holds every one of them.
 
 Nothing applied is dropped unfiled: rows that a whole-session batch no longer holds, or that a new epoch's history
-does not carry, move to the tail of the host and epoch that wrote them.
+does not carry, move to the tail of the host and epoch that wrote them, and a row in a tail is replaced only by a
+newer copy of the same message under the same row id.
 
 A batch may carry the session's LCM summary tree (``session_export.lcm``). Its rows are kept with the numbers of the
 computer that sent them and returned on a pull as one whole tree; nothing is renumbered here. Rows are only added to
 a tree of the same epoch, since another computer's numbers name other rows. A tail's tree is not kept.
+
+An epoch starts on the history the copy holds. The first batch of a new epoch says which epoch's copy its history
+was built on (``base_epoch``); when that is below the epoch held, a computer came back with an old copy, and the
+answer is ``resend`` with the position: it pulls, then pushes. Epochs are compared, not rows: a new host may rightly
+lack the last rows the old host pushed late, and those go to the old host's tail.
 
 The grant's expiry is not read. The epoch is the fence: a host that still holds the current epoch may push late, and
 one that lost it is a tail whatever the clocks say.
@@ -55,8 +63,9 @@ CREATE TABLE IF NOT EXISTS copy_rows (
     version INTEGER NOT NULL,
     message_uid TEXT NOT NULL,
     row TEXT NOT NULL,
-    PRIMARY KEY (session_id, tail_id, row_id)
+    PRIMARY KEY (session_id, tail_id, row_id, message_uid)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS copy_conversation_row ON copy_rows (session_id, row_id) WHERE tail_id = 0;
 CREATE TABLE IF NOT EXISTS copy_chain (
     session_id TEXT NOT NULL,
     seq INTEGER NOT NULL,
@@ -82,12 +91,14 @@ CREATE TABLE IF NOT EXISTS copy_tails (
     UNIQUE (session_id, host, epoch)
 );
 """
-#: A conversation row is overwritten only by the same message: a row id that names another message means the
-#: source store went back in time, and that is a second history.
-_PUT_ROW = ("INSERT INTO copy_rows VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (session_id, tail_id, row_id) DO UPDATE SET "
-            "version = excluded.version, row = excluded.row, message_uid = excluded.message_uid "
-            "WHERE copy_rows.tail_id != 0 OR copy_rows.message_uid = excluded.message_uid")
+#: A row is overwritten only by the same message. In the conversation a row id that names another message breaks
+#: copy_conversation_row: the source store went back in time, and that is a second history. In a tail it is one more
+#: row.
+_PUT_ROW = ("INSERT INTO copy_rows VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (session_id, tail_id, row_id, message_uid) "
+            "DO UPDATE SET version = excluded.version, row = excluded.row")
 _GAP = "prev_hash names a batch this epoch's chain does not hold"
+#: No purge reaches a tail filed within the last day, whoever asks.
+MIN_PURGE_AGE_MS = 86_400_000
 
 
 class StoreLocked(RuntimeError):
@@ -195,6 +206,9 @@ class CentralStore:
         if held and epoch == held.epoch and host != held.host:
             return self._tail(conn, batch, f"epoch {epoch} is held by {held.host}")
         current = held if held and epoch == held.epoch else None
+        if held and current is None and batch["base_epoch"] < held.epoch:
+            raise _Resend(f"epoch {epoch}'s history was built on epoch {batch['base_epoch']}, the copy is at epoch "
+                          f"{held.epoch}: pull it, then push")
         verdict = wire.chain_verdict(_Chain(conn, session_id) if current else (), batch)
         if verdict == "fork":
             return self._tail(conn, batch, "a second batch after " + (batch["prev_hash"] or "the start of the chain"))
@@ -263,10 +277,11 @@ class CentralStore:
         return tree
 
     def _put_row(self, conn: sqlite3.Connection, session_id: str, tail_id: int, entry: Mapping[str, Any]) -> None:
-        written = conn.execute(_PUT_ROW, (session_id, tail_id, entry["row_id"], entry["version"],
-                                          entry["row"]["message_uid"], json.dumps(entry["row"]))).rowcount
-        if written != 1:
-            raise _Resend(f"row {entry['row_id']} is another message in the copy")
+        try:
+            conn.execute(_PUT_ROW, (session_id, tail_id, entry["row_id"], entry["version"],
+                                    entry["row"]["message_uid"], json.dumps(entry["row"])))
+        except sqlite3.IntegrityError:
+            raise _Resend(f"row {entry['row_id']} is another message in the copy") from None
 
     def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any]) -> None:
         """A whole-session batch replaces the conversation. What it no longer holds goes to the tail of the host and
@@ -319,10 +334,10 @@ class CentralStore:
                     "FROM copy_tails t ORDER BY t.tail_id")]
 
     def tail_rows(self, tail_id: int) -> list[dict[str, Any]]:
-        """The rows of one tail, in the order of their source row ids."""
+        """The rows of one tail, in the order of their source row ids; under one row id, the order they arrived in."""
         return [json.loads(row) for (row,) in self._conn.execute(
             "SELECT r.row FROM copy_rows r JOIN copy_tails t ON t.session_id = r.session_id AND t.tail_id = r.tail_id "
-            "WHERE t.tail_id = ? ORDER BY r.row_id", (tail_id,))]
+            "WHERE t.tail_id = ? ORDER BY r.row_id, r.rowid", (tail_id,))]
 
     def keep_tail(self, tail_id: int) -> bool:
         """Mark a tail kept, so no purge deletes it. False when there is no such tail."""
@@ -330,13 +345,28 @@ class CentralStore:
             return conn.execute("UPDATE copy_tails SET kept = 1 WHERE tail_id = ?", (tail_id,)).rowcount == 1
 
     def purge_tails(self, older_than_ms: int) -> int:
-        """Delete every tail last filed more than *older_than_ms* ago and not marked kept; how many went."""
+        """Delete every tail last filed more than *older_than_ms* ago and not marked kept; how many went.
+        ValueError for an age under ``MIN_PURGE_AGE_MS``."""
+        if type(older_than_ms) is not int or older_than_ms < MIN_PURGE_AGE_MS:
+            raise ValueError(f"older_than_ms: must be a whole number of at least {MIN_PURGE_AGE_MS} (one day)")
         with self._write() as conn:
             old = conn.execute("SELECT tail_id, session_id FROM copy_tails WHERE kept = 0 AND filed_at_ms < ?",
                                (self._now_ms() - older_than_ms,)).fetchall()
             conn.executemany("DELETE FROM copy_rows WHERE tail_id = ? AND session_id = ?", old)
             conn.executemany("DELETE FROM copy_tails WHERE tail_id = ?", [(tail_id,) for tail_id, _ in old])
         return len(old)
+
+    # ---- the door's credential
+
+    def refuses_call(self, credential: Any, name: str, body: bytes) -> list[str]:
+        """Why the door does not let call *name* in: ``[]`` when *credential* is ``wire.sign_call``'s for this
+        name and *body*, made with a key of the keyring and fresh by this store's clock."""
+        return wire.verify_call(credential, name, body, self._keys, self._now_ms())
+
+    @property
+    def keyed(self) -> bool:
+        """Whether the keyring holds a key: without one no call verifies."""
+        return bool(self._keys)
 
     # ---- reads
 
@@ -354,9 +384,10 @@ class CentralStore:
                 "version": version, "row_count": row_count}
 
     def export_session(self, session_id: str) -> Optional[dict[str, Any]]:
-        """The conversation as ``import_moved_session`` takes it: what the pushes carried of the session's export,
-        and every message row in the order of its source row id; with ``lcm``, its summary tree, when one is held.
-        None when nothing is held."""
+        """The conversation in the shape ``import_moved_session`` takes: what the pushes carried of the session's
+        export, and every message row in the order of its source row id; with ``lcm``, its summary tree, when one is
+        held. Each message is as a batch carried it: pass it through ``wire.row_from_wire`` before the import, or a
+        bytes column arrives there as ``{"bytes_hex": ...}``. None when nothing is held."""
         row = self._conn.execute("SELECT export, lcm_epoch FROM copy_sessions WHERE session_id = ?",
                                  (session_id,)).fetchone()
         if row is None:
