@@ -295,10 +295,16 @@ def _split_rows(text: str, root: str = "") -> tuple[list[tuple[str, str]], int]:
 # Whether the read rules refuse a path, as the engine printed it.
 Refused = Callable[[str], bool]
 _SEARCH_SECONDS = 60
+_CHECK_SHARE = 10  # the engine leaves a tenth of the time, so the rows of a run it cut short can be checked
 
 
 def _nothing_refused(path: str) -> bool:
     return False
+
+
+def _engine_seconds(deadline: float, limit: float) -> int:
+    """How long an engine run may take when it and its read checks must end by ``deadline``, ``limit`` in all."""
+    return max(1, math.ceil(deadline - time.monotonic() - limit / _CHECK_SHARE))
 
 
 def _allowed_before(deadline: float, records: list[tuple[str, str]],
@@ -322,7 +328,7 @@ def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple
     or a "truncated". ``_SEARCH_SECONDS`` covers the engine runs and the read checks together."""
     fetch, deadline = limit, time.monotonic() + _SEARCH_SECONDS
     while True:
-        rows = run(fetch, max(1, math.ceil(deadline - time.monotonic())))
+        rows = run(fetch, _engine_seconds(deadline, _SEARCH_SECONDS))
         records, unreadable = split(rows.text)
         allowed, checked = _allowed_before(deadline, records, refused)
         if rows.error or rows.limit_reason or (checked and (
@@ -960,7 +966,7 @@ class Searcher:
         words = [rg, *_RG_ROW_FLAGS, *args]
         fetch, deadline = limit, time.monotonic() + timeout
         while True:
-            rows = self._run_rg_rows(words, fetch, max(1, math.ceil(deadline - time.monotonic())))
+            rows = self._run_rg_rows(words, fetch, _engine_seconds(deadline, timeout))
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices

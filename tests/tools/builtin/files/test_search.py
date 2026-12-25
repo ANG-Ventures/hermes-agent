@@ -1557,6 +1557,58 @@ def test_the_time_limit_covers_the_read_checks(tmp_path, monkeypatch, lane, mode
     assert 0 < len(checks) <= 200  # 10 s of 0.05 s each
 
 
+def _engine_out_of_time(monkeypatch, ops):
+    """Every engine run prints its rows, then uses all the time it was given; returns those times."""
+    from tools.builtin.files import search as file_search
+
+    given = []
+    monkeypatch.setattr(file_search, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + sum(given)))
+
+    def timed_out(run):
+        def wrapped(command, *args, timeout=60, **kwargs):
+            result = run(command, *args, timeout=timeout, **kwargs)
+            if "\0" not in result.stdout:  # not an engine run
+                return result
+            given.append(timeout)
+            return ExecuteResult(stdout=f"{result.stdout}\n[Command timed out after {timeout}s]", exit_code=124)
+        return wrapped
+
+    monkeypatch.setattr(ops.shell, "run", timed_out(ops.shell.run))
+    native = ops.searcher._run_rg_native
+    monkeypatch.setattr(ops.searcher, "_run_rg_native",
+                        lambda words, fetch, timeout, **kw: timed_out(
+                            lambda _c, timeout: native(words, fetch, timeout, **kw))(words, timeout=timeout))
+    return given
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("shape", ["content", "files_only", "count", "files"])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_search_cut_by_the_time_limit_keeps_the_rows_it_had(tmp_path, monkeypatch, lane, shape):
+    _bind_local(monkeypatch, tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    for i in range(20):
+        (work / f"{i}.txt").write_text("needle\n", encoding="utf-8")
+    ops = _lane_ops(monkeypatch, lane, f"t-cut-{lane}")
+    given = _engine_out_of_time(monkeypatch, ops)
+    options = {"target": "files"} if shape == "files" else {"output_mode": shape}
+    result = ops.search("*.txt" if shape == "files" else "needle", path=str(work),
+                        refused=lambda path: path.endswith("/7.txt"), **options)
+    assert result.total_count == 19 and result.truncated and result.limit_reason == "search_timeout"
+    assert len(given) == 1 and given[0] < 60  # the read checks are inside the limit, not on top of it
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_hint_cut_by_its_time_limit_keeps_the_counts_it_had(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    (tmp_path / "x.txt").write_text("needle\n", encoding="utf-8")
+    ops = _lane_ops(monkeypatch, "native", "t-hint-cut")
+    _engine_out_of_time(monkeypatch, ops)
+    words = [ops.shell.resolve_command("rg"), "--count", "--with-filename", "-e", "needle", "--", str(tmp_path)]
+    assert ops.searcher._rg_hint_counts(words, 50, timeout=30) == ({str(tmp_path / "x.txt"): 1}, 124)
+
+
 @pytest.mark.platforms("linux", "macos")
 def test_the_time_limit_of_a_hint_covers_its_read_checks(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
