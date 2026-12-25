@@ -231,6 +231,8 @@ class OwnerReach:
         try:
             why = "off switch" if os.path.lexists(self.dir / "OFF") else self._hand_contact(q)
             beats = [self._gateway_beat(home, q) for home in (self.root, *sorted((self.root / "profiles").glob("*")))]
+            if all(b is None for b in beats):  # the text store alone does not speak for the gateways
+                why = why or "unknown: no gateway reports"
             beats.append(owner_reach_texts.survey(
                 self.root, self.owner_ids.get(owner_reach_texts.PLATFORM, frozenset()), q.since, self.clock()))
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
@@ -238,7 +240,7 @@ class OwnerReach:
             return f"unknown: {type(exc).__name__}", 0.0
         why = why or next((b for b in beats if isinstance(b, str)), "")
         ats = [b for b in beats if isinstance(b, float)]
-        return (why or ("" if ats else "unknown: no gateway reports")), min(ats, default=0.0)
+        return why, min(ats, default=0.0)
 
     def _gateway_beat(self, home: Path, q: _Question) -> float | str | None:
         """Up to when the gateway has handled its events, a reason to drop ``q``, or None when it does not count:
@@ -251,12 +253,13 @@ class OwnerReach:
         state = read_runtime_status(path)
         beat_path = self._beat_path(name)
         beat = json.loads(beat_path.read_text(encoding="utf-8-sig")) if beat_path.exists() else None
+        serves = self.serves if own else beat is None or beat.get("serves", True)
+        if (not own and state and (state.get("gateway_state") == "starting" or not serves)
+                and runtime_status_pid_is_live(state) and (beat is None or beat["pid"] != state["pid"])):
+            return 0.0  # its first beat tells whether it counts: wait for that
+        if not serves:
+            return None
         if not own:
-            if (state and state.get("gateway_state") == "starting" and runtime_status_pid_is_live(state)
-                    and (beat is None or beat["pid"] != state["pid"])):
-                return 0.0  # its first beat tells whether it counts: wait for that
-            if beat and not beat.get("serves", True):
-                return None
             if state is None:
                 if path.exists():
                     return f"unknown: {name} has an unreadable state file"

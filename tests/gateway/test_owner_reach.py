@@ -177,6 +177,40 @@ async def test_a_gateway_counts_only_with_a_platform_that_has_an_owner_id(fleet,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text_store", [False, True])
+async def test_the_asking_gateway_alone_without_an_owner_platform_sends_nothing(fleet, monkeypatch, text_store):
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach.owner_reach_texts, "survey",
+                        lambda *_: float(fleet.clock()) if text_store else None)
+    _peer_state(fleet, "aegis", alive=False)  # the gateway that would hear him: down since before the question
+    tick = reach.tick
+    reach.tick = lambda *_: tick(*owner_reach._intake(_runner({Platform.API_SERVER: HEARS}), IDS))
+    await fleet.run(60)
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == [] and fleet.why() == ["unknown: no gateway reports"]
+
+
+@pytest.mark.asyncio
+async def test_a_beat_from_before_a_restart_does_not_excuse_a_running_peer(fleet):
+    """momus got Telegram and restarted: its old beat still says that it serves nothing."""
+    fleet.start()
+    momus = fleet.start("momus")
+    _peer_state(fleet, "momus")
+    tick = momus.tick
+    momus.tick = lambda *_: tick(*owner_reach._intake(_runner({Platform.API_SERVER: HEARS}), IDS))
+    await fleet.run(60)
+    del fleet.gateways["momus"]
+    _peer_state(fleet, "momus", pid=-1, gateway_state="running")
+    await fleet.ask()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == [] and fleet.why() == []  # waits for the new process's first beat
+    _peer_state(fleet, "momus", gateway_state="running")  # that beat, still without an owner platform
+    await fleet.run(60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
 async def test_a_gateway_that_starts_while_the_slot_is_taken_holds_the_send(fleet, monkeypatch):
     reach = fleet.start()
     await fleet.run(60)
