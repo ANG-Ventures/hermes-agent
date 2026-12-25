@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from types import SimpleNamespace
+
+import pytest
 
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryDAG, SummaryNode
@@ -38,7 +42,7 @@ def _secret_corpus() -> dict[str, str]:
     return {
         "onepassword_ref": _joined("op", "://", "Engineering/LCM Sentinel/password"),
         "bearer_jwt": _joined("Authorization: ", "Bear", "er ", jwt),
-        "cookie": _joined("Cookie: sessionid=", "a" * 32, "; csrftoken=", "b" * 32),
+        "cookie": _joined("Cookie: ***a" * 32, "; csrftoken=", "b" * 32),
         "aws_access_key": _joined("AK", "IA", "ABCDEFGHIJKLMNOP"),
         "github_token": _joined("gh", "p_", "c" * 36),
         "openai_key": _joined("sk", "-", "proj", "-", "d" * 48),
@@ -142,12 +146,24 @@ def test_redaction_corpus_is_removed_from_raw_dag_summary_and_fts(tmp_path):
     dag.close()
 
 
-def test_a_private_key_cut_by_a_spill_preview_is_redacted_whole():
-    """The preview ends inside the key, so there is no END line to match; a bare header is prose."""
-    from plugins.context_engine.lcm.ingest_protection import _redact_private_key_blocks
+# The optional ``regex`` package as the module uses it; the test environment does not install it.
+_REGEX_ENGINE = SimpleNamespace(
+    IGNORECASE=re.IGNORECASE, DOTALL=re.DOTALL, MULTILINE=re.MULTILINE, VERBOSE=re.VERBOSE,
+    compile=lambda pattern, flags: SimpleNamespace(
+        sub=lambda repl, text, timeout: re.sub(pattern, repl, text, flags=flags)))
 
+
+@pytest.mark.parametrize("engine", [_REGEX_ENGINE, None], ids=["regex", "no-regex"])
+def test_a_private_key_cut_by_a_spill_preview_is_redacted_whole(engine, monkeypatch):
+    """The preview ends inside the key, so there is no END line to match; a bare header is prose."""
+    from plugins.context_engine.lcm import ingest_protection
+
+    monkeypatch.setattr(ingest_protection, "_regex_engine", engine)
+    monkeypatch.setattr(ingest_protection, "_SENSITIVE_REGEX_CATALOG", {})
     dashes = "-" * 5
     begin = f"{dashes}BEGIN RSA PRIVATE KEY{dashes}"
     line = "MIIEpAIBAAKCAQEA" + "q7Zk9XcVbN2mLp4RtYhGfD8s" * 2
-    out = _redact_private_key_blocks(f"grep '{begin}' found\nnotes\n{begin}\n{line}\n{line}\n{line[:9]}")
+    out = ingest_protection.redact_sensitive_text(
+        f"grep '{begin}' found\nnotes\n{begin}\n{line}\n{line}\n{line[:9]}",
+        LCMConfig(sensitive_patterns_enabled=True, sensitive_patterns=["private_key"]))
     assert line[:16] not in out and "notes" in out and out.startswith("grep '")

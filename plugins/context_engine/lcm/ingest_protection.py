@@ -261,9 +261,10 @@ def _apply_sensitive_pattern(name: str, repl, text: str) -> str:
         regex_pattern = _regex_pattern_for(name)
         if regex_pattern is not None:
             try:
-                return regex_pattern.sub(
+                # The pattern needs an END line; the scanner also takes a key cut before it.
+                return _redact_private_key_blocks(regex_pattern.sub(
                     repl, text, timeout=_SENSITIVE_MATCH_TIMEOUT_SECONDS
-                )
+                ))
             except TimeoutError:
                 if name not in _SENSITIVE_TIMEOUT_WARNED:
                     _SENSITIVE_TIMEOUT_WARNED.add(name)
