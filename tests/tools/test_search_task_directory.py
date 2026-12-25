@@ -270,6 +270,81 @@ def test_an_unknown_remote_home_is_not_searched(home_backend, tmp_path, monkeypa
     _names_only(_call(_MINE, "search_files", pattern="needle", path="."), "mine")
 
 
+@pytest.mark.parametrize("home_backend", ["ssh", "plugin-home-unknown"], indirect=True)
+@pytest.mark.parametrize("answer", ["other", "gone"])
+def test_a_home_answer_that_is_not_where_the_shell_starts_is_not_believed(home_backend, tmp_path, monkeypatch, answer):
+    monkeypatch.setattr(_RemoteHome, "answer", str(tmp_path / answer))
+    reply = _call(_MINE, "search_files", pattern="needle", path=".")
+    assert "not known" in reply["error"], reply
+    _names_only(_call(_MINE, "search_files", pattern="needle", path=str(tmp_path / "other")), "other")
+
+
+@pytest.mark.parametrize("home_backend", ["ssh"], indirect=True)
+def test_a_home_reached_through_a_link_is_believed(home_backend, tmp_path, monkeypatch):
+    (tmp_path / "home-link").symlink_to(tmp_path / "remote-home")
+    monkeypatch.setattr(_RemoteHome, "answer", str(tmp_path / "home-link"))
+    _names_only(_call(_MINE, "search_files", pattern="needle", path="."), "mine")
+
+
+@pytest.mark.parametrize("home_backend", ["ssh", "plugin-home-unknown"], indirect=True)
+def test_an_absolute_path_with_a_blank_or_comma_needs_no_remote_home(home_backend, tmp_path, monkeypatch):
+    """The path is one root when it exists. Only when it does not is it split, and each piece has to be placed."""
+    monkeypatch.setattr(_RemoteHome, "answer", "")
+    for name in ("a b", "c,d"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "f.txt").write_text("needle spaced\n", encoding="utf-8")
+    other = tmp_path / "other"
+    for path in ("a b", "a b/f.txt", "c,d", "c,d/f.txt"):
+        for args in ({"pattern": "needle"}, {"pattern": "*.txt", "target": "files"}):
+            assert "f.txt" in json.dumps(_call(_MINE, "search_files", path=str(tmp_path / path), **args)), (path, args)
+    both = json.dumps(_call(_MINE, "search_files", pattern="needle", path=f"{tmp_path / 'a b'}, {other}"))
+    assert "f.txt" in both and "other.txt" in both, both
+    # No piece exists: an ordinary miss, not a question about the home.
+    missing = _call(_MINE, "search_files", pattern="needle", path=str(tmp_path / "no such/f.txt"))
+    assert missing["error"].startswith("Path not found:"), missing
+    # A piece that needs the directory, and a path that is relative because it starts with a blank.
+    for path in (f"{other} mine.txt", f"{other}, ~", f" {other}"):
+        reply = _call(_MINE, "search_files", pattern="needle", path=path)
+        assert "not known" in reply["error"] and "other.txt" not in json.dumps(reply), (path, reply)
+
+
+@pytest.mark.parametrize("home_backend", ["ssh"], indirect=True)
+@pytest.mark.parametrize("rg", [True, False], ids=["rg", "grep"])
+def test_a_hint_does_not_name_a_file_the_row_filter_drops(home_backend, tmp_path, monkeypatch, rg):
+    """With the remote home undetected the row filter reads ``.hermes/auth.json`` as this process's. The zero-match and
+    similar-path hints judged only the remote path."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "host-home" / ".hermes"))
+    if not rg:
+        real = Shell.resolve_command
+        monkeypatch.setattr(Shell, "resolve_command", lambda self, cmd: None if cmd == "rg" else real(self, cmd))
+    home = tmp_path / "remote-home" / ".hermes"
+    (home / "vault").mkdir(parents=True)
+    (home / "vault" / "v.txt").write_text("needle V\n", encoding="utf-8")
+    (home / "auth.json").write_text('{"k": "needle A"}\n', encoding="utf-8")
+    (home / "fine.txt").write_text("needle fine\n", encoding="utf-8")
+    for path in (".", ".hermes", ".hermes/auth.jso", ".hermes/vaul"):
+        for pattern in ("needle", "NEEDLE", "needle(", "need"):
+            for args in ({}, {"limit": 1}, {"output_mode": "count"}, {"target": "files"}):
+                reply = _call(_MINE, "search_files", pattern=pattern, path=path, **args)
+                text = json.dumps(reply).replace(f"under {path}", "").replace(f"not found: {path}", "")
+                assert not any(name in text for name in ("auth.json", "v.txt", "vault")), (path, pattern, args, reply)
+    if rg:
+        assert "fine.txt" in json.dumps(_call(_MINE, "search_files", pattern="NEEDLE", path=".hermes"))
+    assert "fine.txt" in json.dumps(_call(_MINE, "search_files", pattern="needle", path=".hermes/fine.tx"))
+
+
+@pytest.mark.parametrize("home_backend", ["plugin-home-unknown"], indirect=True)
+def test_a_container_directory_below_its_home_is_never_this_hosts(home_backend, tmp_path, monkeypatch):
+    """The terminal config replaces such a directory with the backend's default today; the search does not rely on it."""
+    monkeypatch.setattr("tools.terminal_tool._resolve_config_cwd", lambda *_: ("~/work", None))
+    (tmp_path / "remote-home" / "work").mkdir()
+    (tmp_path / "remote-home" / "work" / "work.txt").write_text("needle work\n", encoding="utf-8")
+    _cd(_OTHER, tmp_path / "other")
+    for reply in _searches(_MINE):
+        text = json.dumps(reply)
+        assert "work.txt" in text and "mine.txt" not in text and "other.txt" not in text, reply
+
+
 @pytest.mark.parametrize("home_backend", ["plugin"], indirect=True)
 def test_the_home_a_sandbox_declared_is_searched_when_its_shell_names_none(home_backend, monkeypatch):
     monkeypatch.setattr(_RemoteHome, "answer", "")
