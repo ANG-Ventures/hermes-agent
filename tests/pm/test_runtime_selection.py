@@ -259,3 +259,32 @@ def test_external_checkout_owner_ignores_stale_pm_selection(tmp_path, monkeypatc
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "stale"
 
+
+
+def test_bootstrap_uses_the_pinned_store_python_after_another_checkout_reselected_the_tools(tmp_path, monkeypatch):
+    """A checkout on an older PM leaves only its own pins in the shared facts; ours are still on disk."""
+    from pm import paths, runtime
+    from pm.lock import Facts, Lockfile
+    from pm.registry import get_package
+    from pm.store import current_target
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(tmp_path / "store"))
+    monkeypatch.setattr(runtime, "is_runtime", lambda: False)
+    monkeypatch.setattr(runtime, "_resident_runtime", lambda: None)
+    store, target, lockfile = paths.store_root(), current_target(), Lockfile(paths.lockfile_path())
+    pinned = {}
+    for name in ("uv", "python"):
+        package = get_package(name)
+        pinned[name] = package.binary(store / package.store_entry(lockfile.version(name), target), target)
+        pinned[name].parent.mkdir(parents=True)
+        pinned[name].write_bytes(b"")
+        pinned[name].chmod(0o755)
+        (store / f"{name}-other").mkdir()
+        Facts(paths.facts_path()).record(name, "0-other", f"{name}-other", {}, store, target=target, artifacts=["0" * 64])
+    chosen = []
+    monkeypatch.setattr(runtime, "prepare_runtime", lambda uv, python, root, **kwargs: chosen.append((uv, python)) or python)
+
+    runtime.runtime_python()
+
+    assert chosen == [(pinned["uv"], pinned["python"])]

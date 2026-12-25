@@ -461,6 +461,23 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
         note="\n".join(dict.fromkeys(notes)) or None)
 
 
+class JudgedReads:
+    """The ``file_ops`` of one patch, noting whether any file it read is one the read rules refuse. Judged at each
+    read, not once before the patch: a relative link that an operation moves can lead to such a file only then."""
+
+    def __init__(self, file_ops: Any) -> None:
+        self._file_ops = file_ops
+        self.refused = False
+
+    def read_file_raw(self, path: str) -> Any:
+        result, refused = self._file_ops.searcher.read_judged(path, self._file_ops.read_file_raw)
+        self.refused = self.refused or refused
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._file_ops, name)
+
+
 def _write_file_accepts_pre_content(file_ops: Any) -> bool:
     """Whether ``file_ops.write_file`` accepts ``pre_content`` — read from the signature, not by
     catching TypeError around the call, so a TypeError raised *inside* it can't double-write."""

@@ -1812,7 +1812,8 @@ class Mem0MemoryProvider(MemoryProvider):
     # The reviewer is unattended, so every write goes through: exact-hash skip -> similarity skip
     # (cosine >= dedup_cosine_threshold against what search returns) -> write. A fact that CHANGES a
     # stored one is written only with ``supersedes`` naming the stored text, so recall shows both and
-    # the newer row says what it replaces; nothing is overwritten or deleted. Cosine cannot tell a
+    # the newer row says what it replaces; nothing is overwritten or deleted. With
+    # ``supersedes_retires`` (backend hindsight) the stored fact is forgotten instead. Cosine cannot tell a
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
@@ -1896,11 +1897,20 @@ class Mem0MemoryProvider(MemoryProvider):
                     meta = filters["metadata"]
                     meta.update(write_origin="background_review", dedup_hash=norm_hash)
                     content = fact
+                    retires = bool(supersedes) and self._supersedes_retires()
+                    old, why = client.find_superseded(supersedes) if retires else ([], "")
+                    if old and self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]:
+                        old, why = [], "the hourly forget limit is reached"
                     if supersedes:
                         meta["supersedes"] = supersedes[:500]
+                    if supersedes and not old:  # else the old value would live on as a fact of the new one
                         content = f'{fact} (Supersedes: "{supersedes[:300]}")'
-                    client.add([{"role": "user", "content": content}], **filters, infer=False)
+                    # Waiting: the old fact goes only once the new one can be found.
+                    saved = client.add([{"role": "user", "content": content}], **filters, infer=False,
+                                       **({"wait": True} if old else {}))
                     out = {"result": "Fact stored.", "verdict": "stored_supersedes" if supersedes else "stored"}
+                    if retires:
+                        out.update(self._retire_superseded(client, old, why, saved["results"]))
                     if matched:
                         out.update(matched=matched, score=round(score, 3))
             self._record_success()
@@ -1908,8 +1918,31 @@ class Mem0MemoryProvider(MemoryProvider):
             self._record_failure()
             out = {"error": f"Failed to remember: {e}. {_write_failure_text(e)}", "verdict": "error"}
         self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None,
-                          "matched": out.get("matched"), "score": out.get("score")})
+                          "matched": out.get("matched"), "score": out.get("score"),
+                          **{k: out[k] for k in ("retired", "not_retired") if k in out}})
         return out
+
+    def _supersedes_retires(self) -> bool:
+        return self._backend == "hindsight" and self._truthy((self._config or {}).get("supersedes_retires", False))
+
+    def _retire_superseded(self, client, old: list, why: str, saved: list) -> Dict[str, Any]:
+        """Forget what a stored correction replaces; the reply's fields. The correction is stored by
+        now, so a failure here is reported and never raised."""
+        if old and not saved:
+            why = "no fact could be extracted from the new one"
+        elif old:
+            entry = {"op": "forget", "mode": "supersedes", "id": old[0]["document_id"], "by": saved[0]["id"]}
+            try:
+                self._ledger_append({**entry, "outcome": "pending"})
+                if n := client.retire(old, saved[0]["id"]):
+                    self._ledger_append({**entry, "rows": 1, "facts": n, "outcome": "ok"})
+                    return {"result": "Fact stored. The fact it replaces is forgotten (mem0_forget restores it).",
+                            "retired": {"id": entry["id"], "facts": n}}
+                why = "it was already gone"
+            except Exception as e:
+                why = f"hiding it failed: {str(e)[:120]}"
+            self._ledger_append({**entry, "outcome": "fail", "error": why})
+        return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why}
 
     # -- Durable queue for foreground mem0_conclude (store unreachable) ----------------------------
 
@@ -3281,7 +3314,14 @@ class Mem0MemoryProvider(MemoryProvider):
             return json.dumps({"tool": "mem0_forget", "result": "not found, nothing restored", "id": mid})
         meta = dict(m.get("metadata") or {})
         if not self._is_forgotten(m):
-            return json.dumps({"tool": "mem0_forget", "result": "not forgotten — no-op", "id": mid})
+            # A correction may have hidden one fact of a document whose other facts are live.
+            n = (client.update(mid, metadata={"forgotten": False})["facts"]
+                 if self._backend == "hindsight" else 0)
+            if not n:
+                return json.dumps({"tool": "mem0_forget", "result": "not forgotten — no-op", "id": mid})
+            self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, "facts": n, "outcome": "ok"})
+            self._record_success()
+            return json.dumps({"tool": "mem0_forget", "result": "restored", "id": mid, "facts": n})
         original = meta.get("original_text")
         if not original:
             # fall back to history()

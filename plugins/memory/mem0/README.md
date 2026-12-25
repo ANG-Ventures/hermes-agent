@@ -84,6 +84,7 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
 | `hindsight_api_key` | | sent as a bearer token |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
+| `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
@@ -139,6 +140,14 @@ On `backend: hindsight` (`hindsight_backend.py`):
   bounds the whole request. The `temporal_search` window is sent as `temporal_window`. `keyword_search` has no
   equivalent (always on). Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
+- **Corrections** (`mem0_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
+  with the old text quoted in it and the old one stays live. With `supersedes_retires: true` the old one is forgotten,
+  after the new one can be found, when the text names exactly one stored memory of the same bank and agent: one fact (its
+  text, with or without the ` | When: ...` details), or one saved statement (what was saved, or its facts joined as a
+  search returns them), which goes with all its facts. Several matches, none, or the joined facts of a captured turn
+  change nothing, and the reply says so (`not_retired`). The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
+  the new document>`; `mem0_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
+  against `max_forget_per_hour`.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
 - **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
 

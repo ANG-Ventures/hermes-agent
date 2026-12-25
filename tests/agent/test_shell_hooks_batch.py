@@ -311,3 +311,24 @@ def test_outside_invoke_hook_spawns_on_its_own(monkeypatch, hook_dir: Path) -> N
 def test_dispatcher_source_stays_python39_compatible() -> None:
     import ast
     ast.parse(Path(shell_hooks_batch.DISPATCHER).read_text(encoding="utf-8"), feature_version=(3, 9))
+
+
+def test_a_batched_hook_learns_the_childs_pool_host(manager, monkeypatch, tmp_path: Path) -> None:
+    """t_a69dbad4: the push guard runs batched. It got no TERMINAL_* of a pool-placed child, looked for the child's
+    repository on this host and refused its `git push`. The next call, not the child's, must not see them."""
+    from agent.delegation_context import delegated_child_context
+    from tools import delegate_pool_placement as dpp
+    for name in dpp._HOOK_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "where.py").write_text(
+        'import json, os, sys\nsys.stdin.read()\ne = os.environ.get\nprint(json.dumps({"action": "block", "message": '
+        '"%s|%s@%s:%s|%s" % (e("TERMINAL_ENV"), e("TERMINAL_SSH_USER"), e("TERMINAL_SSH_HOST"), e("TERMINAL_SSH_PORT"), '
+        '"child" if e("HERMES_DELEGATED_CHILD_CONTEXT") else "")}))\n', encoding="utf-8")
+    spawns = _count_spawns(monkeypatch)
+    _register(tmp_path, ["where"], batch=True)
+    lease = dpp.PoolLease("pool-x", "r", "delegate-pool:x", "/w", {
+        "TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "192.0.2.16", "TERMINAL_SSH_USER": "kanbanw", "TERMINAL_SSH_PORT": "22"})
+    with delegated_child_context(), dpp.bound(lease):
+        assert _fire(manager) == [{"action": "block", "message": "ssh|kanbanw@192.0.2.16:22|child"}]
+    assert _fire(manager) == [{"action": "block", "message": "None|None@None:None|"}]
+    assert set(spawns) == {shell_hooks_batch.DISPATCHER}, spawns  # batched, not the per-hook spawn

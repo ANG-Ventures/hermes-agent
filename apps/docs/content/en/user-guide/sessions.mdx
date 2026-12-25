@@ -1330,7 +1330,10 @@ sooner than 6 hours after its last activity, since an idle classic CLI only
 reconnects when you next use it). While `orphan_end_grace_s` is unset, the
 legacy `dashboard.ws_orphan_reap_grace_s: 0` turns this off, and
 `dashboard.startup_orphan_sweep: false` turns off the after-restart end. A turn
-still running keeps running, and the session ends once it settles; one paused on
+still running keeps running, and the session ends once it settles. Only a turn
+you submitted that has been idle for `dashboard.ws_orphan_activity_stale_s`
+seconds (default `600`), with no background delegation still running, is stopped;
+messages queued behind it then stay queued until you return. A session paused on
 an interrupted turn stays open until you Discard it. A viewer that reconnects
 within the grace keeps the session open. Ending is non-destructive: the session
 stays resumable, and its next message reopens it on the same id.
