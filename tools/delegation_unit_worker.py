@@ -15,6 +15,7 @@ exception after step 2 -> ``fail_attempt`` with the traceback tail. Never exits 
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -29,7 +30,9 @@ logger = logging.getLogger("tools.delegation_unit_worker")
 
 HEARTBEAT_SECONDS = 60.0
 CARD_POLL_SECONDS = 5.0
-SIGNAL_RECORD_SECONDS = 10.0
+# Below the kernel's SIGTERM -> SIGKILL grace: 5 s, the ``range(10)`` x ``sleep(0.5)`` poll in
+# ``kanban_db_dispatch._terminate_reclaimed_worker`` (no constant there; a test measures it).
+SIGNAL_RECORD_SECONDS = 4.0
 
 
 def _log(msg: str) -> None:
@@ -338,17 +341,19 @@ def _record_lanes_on_signal(parent_box: Dict[str, Any]) -> Dict[int, Any]:
     def _handler(signum, _frame):
         for sig in previous:  # a second signal ends the process at once
             signal.signal(sig, signal.SIG_DFL)
-        # A helper thread: the interrupted main thread may hold a lock the record takes. The kernel follows with
-        # SIGKILL after 5 s.
-        recorder = threading.Thread(target=emit_abandoned_session_ends, daemon=True, name="delegation-unit-record",
-                                    args=([parent_box.get("parent")], f"signal_{int(signum)}"))
+        # A helper thread: the interrupted main thread may hold a lock the record takes. copy_context: the profile
+        # home is a ContextVar.
+        recorder = threading.Thread(target=contextvars.copy_context().run, daemon=True, name="delegation-unit-record",
+                                    args=(emit_abandoned_session_ends, [parent_box.get("parent")],
+                                          f"signal_{int(signum)}"))
         recorder.start()
         recorder.join(timeout=SIGNAL_RECORD_SECONDS)
         os.kill(os.getpid(), signum)
 
     previous: Dict[int, Any] = {}
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-        if sig is not None:
+        # An ignored signal stays ignored: a unit started under nohup survives a hangup.
+        if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
             previous[sig] = signal.signal(sig, _handler)
     return previous
 

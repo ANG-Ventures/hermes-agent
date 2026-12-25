@@ -762,8 +762,7 @@ duw._isolate_process_checkpoint = lambda task_id: None
 from plugins.blackbox import _on_session_start, _on_turn_abandoned, store
 from agent.usage_pricing import CanonicalUsage
 from hermes_cli.plugins import get_plugin_manager
-
-get_plugin_manager()._hooks["on_turn_abandoned"] = [_on_turn_abandoned]
+from hermes_constants import set_hermes_home_override
 
 
 def lane(name, ended=False):
@@ -776,25 +775,71 @@ def lane(name, ended=False):
 
 def factory(record, parent):
     def runner():
-        os.kill(os.getpid(), signal.SIGTERM)   # the kernel, after the card was archived
-        time.sleep(30)
+        if len(sys.argv) > 2:
+            set_hermes_home_override(sys.argv[2])
+        get_plugin_manager()._hooks["on_turn_abandoned"] = [_on_turn_abandoned]   # one manager per home
+        parent._active_children = [lane("live-1"), lane("live-2"), lane("finished", ended=True)]
+        os.kill(os.getpid(), getattr(signal, sys.argv[1]))   # SIGTERM: the kernel, after the card was archived
+        time.sleep(1 if sys.argv[1] == "SIGHUP" else 30)
         return {"status": "completed", "summary": "never"}
     return runner
 
 
-parent = SimpleNamespace(interrupt=lambda msg: None, _active_children_lock=threading.Lock(),
-                         _active_children=[lane("live-1"), lane("live-2"), lane("finished", ended=True)])
+parent = SimpleNamespace(interrupt=lambda msg: None, _active_children_lock=threading.Lock(), _active_children=[])
 sys.exit(duw.run(runner_factory=factory, parent_factory=lambda record: parent))
 '''
+
+
+def _run_killed_unit(*args, **kwargs):
+    root = Path(duw.__file__).resolve().parents[1]
+    return subprocess.run([sys.executable, "-c", _KILLED_UNIT, *args], cwd=root, timeout=120, capture_output=True,
+                          text=True, env={**os.environ, "PYTHONPATH": str(root)}, **kwargs)
+
+
+def _turn_rows(home):
+    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
+        return conn.execute("SELECT turn_id, interrupted, is_subagent, input_tokens FROM turns ORDER BY 1").fetchall()
 
 
 def test_a_killed_unit_records_the_turn_of_every_live_lane(unit, home):
     """12-24 17:30, card t_fe9789da: six lanes left billed calls and no turns row (t_0c87f047)."""
     (home / "config.yaml").write_text("blackbox:\n  enabled: true\n")
-    root = Path(duw.__file__).resolve().parents[1]
-    done = subprocess.run([sys.executable, "-c", _KILLED_UNIT], cwd=root, timeout=120, capture_output=True, text=True,
-                          env={**os.environ, "PYTHONPATH": str(root)})
+    done = _run_killed_unit("SIGTERM")
     assert done.returncode == -signal.SIGTERM, done.stderr  # the kernel still reads a death by its own signal
-    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
-        rows = conn.execute("SELECT turn_id, interrupted, is_subagent, input_tokens FROM turns ORDER BY 1").fetchall()
-    assert rows == [("live-1", 1, 1, 10), ("live-2", 1, 1, 10)]
+    assert _turn_rows(home) == [("live-1", 1, 1, 10), ("live-2", 1, 1, 10)]
+
+
+def test_a_killed_unit_records_in_the_profile_home_of_its_context(unit, home, tmp_path):
+    """The home override is a ContextVar, which a new thread does not inherit (Prism 06eb2ae8a054)."""
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    for root in (home, profile):
+        (root / "config.yaml").write_text("blackbox:\n  enabled: true\n")
+    done = _run_killed_unit("SIGTERM", str(profile))
+    assert done.returncode == -signal.SIGTERM, done.stderr
+    assert _turn_rows(profile) == [("live-1", 1, 1, 10), ("live-2", 1, 1, 10)]
+    assert not (home / "blackbox" / "turns.db").exists()
+
+
+def test_a_unit_that_inherited_an_ignored_hangup_survives_one(unit, home):
+    """nohup, or a parent that ignores SIGHUP (Prism 007e2e62ca35)."""
+    (home / "config.yaml").write_text("blackbox:\n  enabled: true\n")
+    done = _run_killed_unit("SIGHUP", preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    assert done.returncode == 0, done.stderr
+    assert _turn_rows(home) == []
+    assert _card(unit.task_id).status == "done"
+
+
+def test_the_signal_record_wait_ends_before_the_kernel_kills(monkeypatch):
+    """A longer wait always loses to SIGKILL (Prism 0de07b7603b8). The grace is read off the kernel's own poll."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    slept, sent = [], []
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(kb, "_owner_identity", lambda *a: "verified")
+    monkeypatch.setattr(kbd, "time", SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=slept.append))
+    kbd._terminate_reclaimed_worker(4242, kb._claimer_id(), owner_window=(None, None, None),
+                                    signal_fn=lambda pid, sig: sent.append((sig, sum(slept))))
+    assert [sig for sig, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
+    assert duw.SIGNAL_RECORD_SECONDS <= sent[1][1] - 1
