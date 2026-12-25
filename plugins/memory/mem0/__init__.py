@@ -1896,12 +1896,17 @@ class Mem0MemoryProvider(MemoryProvider):
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
             old, why = client.find_superseded(supersedes) if retires else ([], "")
-            # A replay that died after the old fact was hidden runs again: its new fact is there already.
-            again = retires and not old and self._replay_at is not None
-            hit = [] if supersedes and not again else self._unwrap_results(
-                client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=1))
-            if self._drop_forgotten(hit):
+            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
+            again = retires and self._replay_at is not None
+            hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
+                client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=5)))
+            if again:  # the old fact itself, when the correction repeats its text, is no replacement for it
+                hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
+            if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
+                from .hindsight_backend import NOT_FOUND
+                if again and why != NOT_FOUND:  # not found = hidden by the earlier run
+                    out.update(self._retire_superseded(client, old, why, hit))
             else:
                 matched, score = self._bgr_nearest(client, fact)
                 # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
@@ -1916,7 +1921,9 @@ class Mem0MemoryProvider(MemoryProvider):
                     if self._replay_at is not None:
                         meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
-                    if old and self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]:
+                    # As in _forget_ids, a replay is not counted against the hourly cap.
+                    if old and self._replay_at is None and (
+                            self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
                         meta["supersedes"] = supersedes[:500]

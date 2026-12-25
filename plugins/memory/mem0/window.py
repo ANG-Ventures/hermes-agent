@@ -391,8 +391,10 @@ def main(argv: Optional[List[str]] = None, *, add_fn: Optional[AddFn] = None) ->
     if args.store == "hindsight":
         if args.dry_run:
             return hindsight_hold.dry_run()
-        applied, rejected, left, why = hindsight_hold.replay() if args.cmd == "replay" else hindsight_hold.close()
+        applied, rejected, left, why, kept = hindsight_hold.replay() if args.cmd == "replay" else hindsight_hold.close()
         print(f"applied={applied} rejected={rejected} still_held={left}" + (f" stopped: {why}" if why else ""))
+        for reason, n in sorted(kept.items()):
+            print(f"corrections stored, old fact still live: {n} ({reason})")
         if why and hindsight_hold.active():
             print("the window is still open; run the same command again when the store answers")
         return 1 if rejected or left else 0

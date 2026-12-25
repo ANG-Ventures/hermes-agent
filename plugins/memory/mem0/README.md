@@ -465,7 +465,10 @@ nothing is left, so none overtakes a held one. It stops at the first row the sto
 open, nothing passes that row): fix the store and run it again. A row the store refuses for good (HTTP 4xx) or that
 cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps the date it was said. A fact from
 `mem0_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
-because no reviewer is there to answer it.
+because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the
+replay whatever the hourly cap says by then; if hiding fails the row stays held, and the next `close` only hides, without
+storing the correction again. When the old fact cannot be named (none, several, too common), the correction is stored and
+`close` prints how many, by reason.
 
 A window that runs out holds nothing more, and its rows wait for `close`; `status --check` (exit 2) and an ERROR at every
 session start say so. A process holds writes only if it runs this code: restart the gateways before the first window.

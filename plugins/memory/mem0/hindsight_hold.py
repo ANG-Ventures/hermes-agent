@@ -13,12 +13,13 @@ harmless: a save has a fixed document id, and a forget, restore or delete that i
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import json
 import logging
 import os
+import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -182,7 +183,8 @@ def _provider(entry: Dict[str, Any]):
     return p
 
 
-def _apply(entry: Dict[str, Any]) -> None:
+def _apply(entry: Dict[str, Any]) -> str:
+    """"", or why a stored correction left the old fact live for good. Raises when the row must stay or be set aside."""
     from .capture_drain import _classify_add_error
     tool, args = entry["tool"], entry["args"]
     errors: List[Exception] = []
@@ -192,7 +194,7 @@ def _apply(entry: Dict[str, Any]) -> None:
             if tool == "mem0_conclude":
                 if not p._queued_conclude_landed(args):
                     p._land_queued_conclude(args)
-                return
+                return ""
             out = p.remember(**args) if tool == "mem0_remember" else json.loads(p.handle_tool_call(tool, args))
         if (why := str(out.get("not_retired") or "")).startswith("hiding it failed"):
             raise StoreError(why)  # the correction is stored, the old fact still live: the next run hides it
@@ -206,6 +208,7 @@ def _apply(entry: Dict[str, Any]) -> None:
             raise e
     if errors:
         raise Rejected("the store rejected it")
+    return re.sub(r"^\d+ ", "several ", why)  # the count differs per row, the reason does not
 
 
 def _why(e: Exception) -> str:
@@ -222,9 +225,11 @@ def _why(e: Exception) -> str:
     return type(e).__name__
 
 
-def replay() -> Tuple[int, int, int, str]:
-    """(applied, rejected, still held, why it stopped or ""). Safe to run again, and while the window is open."""
+def replay() -> Tuple[int, int, int, str, Counter]:
+    """(applied, rejected, still held, why it stopped or "", corrections that retired nothing by reason). Safe to run
+    again, and while the window is open."""
     applied = rejected = 0
+    kept: Counter = Counter()
     with window._journal_lock(window.state_dir() / REPLAY_LOCK_NAME):
         while True:
             if not _replaying().exists():
@@ -233,39 +238,41 @@ def replay() -> Tuple[int, int, int, str]:
             rows = _lines(_replaying())
             if not rows:
                 _replaying().unlink(missing_ok=True)
-                return applied, rejected, 0, ""
+                return applied, rejected, 0, "", kept
             for i, line in enumerate(rows):
                 try:
-                    _apply(_parse(line))
+                    if why := _apply(_parse(line)):
+                        kept[why] += 1
                     applied += 1
                 except Rejected as e:
                     logger.error("hindsight window replay: a row was set aside in %s: %s", REJECTED_NAME, e)
                     _append(_rejected(), line)
                     rejected += 1
                 except Exception as e:
-                    return applied, rejected, len(held()), _why(e)
+                    return applied, rejected, len(held()), _why(e), kept
                 _rewrite(_replaying(), rows[i + 1:])
 
 
-def close() -> Tuple[int, int, int, str]:
+def close() -> Tuple[int, int, int, str, Counter]:
     """Replay, then remove the flag at a moment when nothing is held."""
     window.pause_flag_path().unlink(missing_ok=True)  # a held forget may need a queued turn to finish first
     applied = rejected = 0
+    kept: Counter = Counter()
     while True:
-        a, r, left, why = replay()
-        applied, rejected = applied + a, rejected + r
+        a, r, left, why, k = replay()
+        applied, rejected, kept = applied + a, rejected + r, kept + k
         if why:
-            return applied, rejected, left, why
+            return applied, rejected, left, why, kept
         with window._journal_lock():
             if not held():
                 flag_path().unlink(missing_ok=True)
-                return applied, rejected, 0, ""
+                return applied, rejected, 0, "", kept
 
 
 def dry_run() -> int:
     """What a replay would send, in order: one line per run of like rows. Contacts no store, prints no text or id."""
     runs: List[List[Any]] = []
-    problems: collections.Counter = collections.Counter()
+    problems: Counter = Counter()
     for line in held():
         try:
             e = _parse(line)

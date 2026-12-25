@@ -303,23 +303,53 @@ def test_a_held_correction_that_retires_is_done_once(stores, make):  # noqa: F81
     assert [f["text"] for f in hs.facts.values() if f["state"] == "valid"] == live and len(hs.docs) == 2
 
 
-def test_a_held_correction_whose_old_fact_could_not_be_hidden_stays_held(stores, make, monkeypatch):  # noqa: F811
+def _valid(hs):
+    return [f["text"] for f in hs.facts.values() if f["state"] == "valid"]
+
+
+def test_a_held_correction_whose_hide_failed_is_stored_once_and_hidden_by_the_next_close(  # noqa: F811
+        stores, make, monkeypatch, capsys):  # noqa: F811
     _, hs, _ = stores
     _correcting(make)
+    hs.calls.clear()
     real = hs.handle
     monkeypatch.setattr(hs, "handle", lambda m, *a: (503, {}) if m == "PATCH" else real(m, *a))
     assert _close() == 1 and len(hindsight_hold.held()) == 1
+    assert "applied=0 rejected=0 still_held=1 stopped: HTTP 503" in capsys.readouterr().out
     monkeypatch.setattr(hs, "handle", real)
     assert _close() == 0
-    assert [f["text"] for f in hs.facts.values() if f["state"] == "valid"] == [NEW] and len(hs.docs) == 2
+    assert _valid(hs) == [NEW] and len(hs.docs) == 2
+    assert [m for m, _ in _writes(hs)].count("POST") == 1  # the second close did not store it again
+    new, = [d["document_id"] for d in hs.docs.values() if d["content"] == NEW]
+    old, = [f for f in hs.facts.values() if f["text"] == OLD]
+    assert old["invalidation_reason"] == f"[FORGOTTEN] superseded_by:{new}"
 
 
-def test_a_held_correction_does_not_pass_the_hourly_forget_cap(stores, make):  # noqa: F811
-    _, hs, home = stores
+def test_a_held_correction_retires_whatever_the_hourly_forget_cap_says_by_then(stores, make):  # noqa: F811
+    _, hs, _ = stores
     p = _correcting(make)
     p._ledger_append({"op": "forget", "outcome": "ok", "rows": 10_000})
     assert _close() == 0
-    assert OLD in [f["text"] for f in hs.facts.values() if f["state"] == "valid"]  # stored, nothing retired
+    assert _valid(hs) == [NEW] and hindsight_hold.held() == []
+    # Outside a replay the cap holds.
+    assert "hourly forget limit" in p.remember("the NAS is at .30", supersedes=NEW)["not_retired"]
+
+
+def test_a_correction_that_can_retire_nothing_is_stored_and_counted_by_reason(stores, make, capsys):  # noqa: F811
+    _, hs, _ = stores
+    p = _correcting(make)
+    p.remember(UPS, supersedes="the UPS is a PR9999")
+    p.remember("the UPS has two batteries", supersedes="the UPS has one battery")
+    tags = next(f for f in hs.facts.values() if f["text"] == OLD)["tags"]
+    hs.retain({"document_id": "twin", "content": OLD, "tags": tags})
+    capsys.readouterr()
+    assert _close() == 0
+    out = capsys.readouterr().out
+    assert "applied=3 rejected=0 still_held=0" in out
+    assert "corrections stored, old fact still live: 1 (several stored memories have that text)" in out
+    assert "corrections stored, old fact still live: 2 (no live stored fact has that text)" in out
+    assert OLD not in out and UPS not in out and hindsight_hold.held() == []
+    assert _valid(hs).count(OLD) == 2
 
 
 def test_the_mem0_window_does_not_hold_hindsight_writes_and_the_other_way_round(stores, make, capsys):  # noqa: F811
