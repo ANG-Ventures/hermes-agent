@@ -352,7 +352,7 @@ def _delivery_row(entry: dict, result: dict) -> tuple:
     asker = (f"{head} cut=none kind=fallback-queued-wake\nNo fork answer: {reason}; sent as a queued wake. The "
              f"target answers when it reaches it.\n{question}")
     wake = (f"[session ask] {ask_id}: session {entry['asker_sid']} ({entry['asker_at']}) asks you a question. No "
-            f"fork could answer it ({reason}). Answer with scripts/wake-agent --origin {entry['asker_at']}.\n{question}")
+            f"fork could answer it ({reason}). Answer with scripts/wake-agent --origin {entry['asker_at']}\n{question}")
     return "fallback", {**row, "parts": [PART_WAKE, PART_ASKER], "asker_text": asker, "wake_text": wake}
 
 

@@ -22,6 +22,7 @@ from gateway.session import SessionSource, SessionStore
 from persistence.conversation.messages import NewMessage
 from tools.delegate_tool_fork import FORK_TOOL_ALLOWLIST, LiveParentForkRefused
 from hermes_cli import kanban_db as kb
+from tests.waiting import async_wait_until
 
 ANSWER = "ANSWER: about 40 min, from context, not checked live.\nREAD LIVE: nothing\nFROM CONTEXT: the run plan\nPROPOSALS: none"
 
@@ -218,16 +219,20 @@ def test_the_loop_survives_a_drain_that_is_called_off(env):
     env.mp.setattr(sa, "TICK_S", 0.01)
     env.runner._draining = True
     _claimed(env)
+    ticks, real = [], sa.tick
+
+    async def tick(*args):
+        await real(*args)
+        ticks.append(1)
+
+    env.mp.setattr(sa, "tick", tick)
 
     async def go():
         sa.verb(env.runner, asyncio.get_running_loop())
-        await asyncio.sleep(0.1)
+        await async_wait_until(lambda: len(ticks) >= 2)
         assert env.adapter.turns == []   # draining: nothing is sent
         env.runner._draining = False
-        for _ in range(300):
-            if len(env.adapter.turns) == 2:
-                break
-            await asyncio.sleep(0.01)
+        await async_wait_until(lambda: len(env.adapter.turns) == 2)
         for task in list(env.runner._background_tasks):
             task.cancel()
 
@@ -342,15 +347,14 @@ def test_a_verb_timeout_is_an_id_or_a_refusal_never_both(env, saved):
     """A client told "not taken" sends the question itself, so the ask must not also run."""
     env.mp.setattr("gateway.control_socket.WAKE_SERVER_TIMEOUT", 0.3)
     env.mp.setattr(sa, "enabled", lambda: True)
-    release, real = threading.Event(), sa._claim
+    release, ended, real = threading.Event(), threading.Event(), sa._claim
 
     def slow(*args):
-        if saved:
-            out = real(*args)
-            release.wait(5)
-            return out
+        out = real(*args) if saved else None
         release.wait(5)
-        return real(*args)
+        out = out if saved else real(*args)
+        ended.set()
+        return out
 
     env.mp.setattr(sa, "_claim", slow)
 
@@ -360,8 +364,9 @@ def test_a_verb_timeout_is_an_id_or_a_refusal_never_both(env, saved):
         out = await asyncio.to_thread(handler, {"asker": env.asker.session_id, "target": env.target.session_id,
                                                 "question": "q?"})
         release.set()
-        for _ in range(30):
-            await asyncio.sleep(0.01)
+        await async_wait_until(ended.is_set)
+        if saved:
+            await async_wait_until(lambda: env.adapter.turns)
         await sa.tick(env.runner, env.state)
         for task in list(env.runner._background_tasks):
             task.cancel()
