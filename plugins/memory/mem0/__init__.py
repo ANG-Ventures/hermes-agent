@@ -461,6 +461,30 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
+def _destructive_limits(config: Optional[dict]) -> dict:
+    """The forget/delete caps: the defaults, each overridable via mem0.json."""
+    limits = dict(_DEFAULT_DESTRUCTIVE)
+    for k in limits:
+        if (config or {}).get(k) is not None:
+            try:
+                limits[k] = type(limits[k])(config[k])
+            except (ValueError, TypeError):
+                pass
+    return limits
+
+
+def _write_failure_text(exc: Exception) -> str:
+    """Whether a failed write was applied, for the tool reply. Names no memory id."""
+    from .capture_drain import _classify_add_error, _status_from_msg
+    code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
+    why = f"HTTP {code}" if code else "no answer from the store"
+    kind = _classify_add_error(exc)
+    if kind == "deterministic_client_error":
+        return f"The change was NOT applied: the store rejected it ({why})."
+    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
+    return f"The change {was} ({why}). Re-issue it when the store is back."
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
     request is never re-sent to the redirect target."""
@@ -891,6 +915,8 @@ class Mem0MemoryProvider(MemoryProvider):
     _recall_backend = "mem0"
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
+    _replays = False        # True on the copy that makes a held change: it writes, it never holds
+    _home_dir = None        # ... into this profile's ledger (None = the active home)
 
     def __init__(self):
         self._config = None
@@ -1690,13 +1716,7 @@ class Mem0MemoryProvider(MemoryProvider):
             flag = self._config.get("destructive_tools_enabled", False)
         self._destructive_enabled = str(flag).strip().lower() in ("1", "true", "yes", "on")
         # Per-key config overrides (all caps/limits tunable via mem0.json)
-        self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
-        for k in self._destructive_cfg:
-            if k in self._config and self._config[k] is not None:
-                try:
-                    self._destructive_cfg[k] = type(self._destructive_cfg[k])(self._config[k])
-                except (ValueError, TypeError):
-                    pass
+        self._destructive_cfg = _destructive_limits(self._config)
         # Startup orphan-recovery: the capture drain worker (and its lease-reaper) runs INSIDE a
         # daemon thread that dies with the process on a gateway restart. If rows were `inflight`
         # (leased) at that moment they're orphaned — and the reaper that would reclaim them is only
@@ -1844,8 +1864,6 @@ class Mem0MemoryProvider(MemoryProvider):
         if not str((self._config or {}).get("user_id") or "").strip():
             return {"error": "mem0_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
-        if self._is_breaker_open():
-            return {"error": "Mem0 temporarily unavailable.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
         if (hits := _secret_scan(fact) + _secret_scan(supersedes or "")):
             # Deterministic boundary BEFORE any search/embed/add: the model's "never the secret"
@@ -1856,9 +1874,27 @@ class Mem0MemoryProvider(MemoryProvider):
                              + ", ".join(sorted(set(hits))) + "). Store a pointer, never the secret.",
                     "verdict": "refused_secret"}
         out: Dict[str, Any]
+        norm_hash = self._bgr_norm_hash(fact)
+        filters = self._write_filters(write_kind="deliberate")
+        meta = filters["metadata"]
+        meta.update(write_origin="background_review", dedup_hash=norm_hash)
+        content = fact
+        if supersedes:
+            meta["supersedes"] = supersedes[:500]
+            content = f'{fact} (Supersedes: "{supersedes[:300]}")'
+        # Held before the ladder, which reads the store. The replay skips an exact match only: nobody
+        # is left to judge a near one.
+        held = self._hold({"text": content, "metadata": meta})
+        if held is not None:
+            out = json.loads(held)
+            out["verdict"] = "error" if "error" in out else "journaled"
+            self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None})
+            return out
+        if self._is_breaker_open():
+            return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
+                             "store is back.", "verdict": "error"}
         try:
             client = self._get_client()
-            norm_hash = self._bgr_norm_hash(fact)
             hit = [] if supersedes else self._unwrap_results(
                 client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=1))
             if self._drop_forgotten(hit):
@@ -1870,13 +1906,6 @@ class Mem0MemoryProvider(MemoryProvider):
                                      "or corrects it, call again with supersedes=<the stored text>.",
                            "verdict": "deduped_similar", "matched": matched, "score": round(score, 3)}
                 else:
-                    filters = self._write_filters(write_kind="deliberate")
-                    meta = filters["metadata"]
-                    meta.update(write_origin="background_review", dedup_hash=norm_hash)
-                    content = fact
-                    if supersedes:
-                        meta["supersedes"] = supersedes[:500]
-                        content = f'{fact} (Supersedes: "{supersedes[:300]}")'
                     client.add([{"role": "user", "content": content}], **filters, infer=False)
                     out = {"result": "Fact stored.", "verdict": "stored_supersedes" if supersedes else "stored"}
                     if matched:
@@ -1884,7 +1913,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._record_success()
         except Exception as e:
             self._record_failure()
-            out = {"error": f"Failed to remember: {e}", "verdict": "error"}
+            out = {"error": f"Failed to remember: {e}. {_write_failure_text(e)}", "verdict": "error"}
         self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None,
                           "matched": out.get("matched"), "score": out.get("score")})
         return out
@@ -1929,6 +1958,8 @@ class Mem0MemoryProvider(MemoryProvider):
         """True if the queued fact is already live (same dedup_hash, not forgotten). Raises on a
         lookup failure so the drain retries instead of writing a possible duplicate."""
         self._check_queued_host(payload)
+        if payload.get("op"):
+            return False  # a change: making it again is harmless
         dedup_hash = (payload.get("metadata") or {}).get("dedup_hash")
         if not dedup_hash:
             return False
@@ -1937,13 +1968,70 @@ class Mem0MemoryProvider(MemoryProvider):
         return bool(self._drop_forgotten(hits))
 
     def _land_queued_conclude(self, payload: Dict[str, Any]) -> None:
-        """The direct verbatim POST for a queued conclude: infer=false, no gate, no model."""
+        """The direct verbatim POST for a queued conclude: infer=false, no gate, no model. Or the
+        forget / restore / delete that a window held and ``readdress`` queued."""
         self._check_queued_host(payload)
+        if payload.get("op"):
+            self._apply_change(payload)
+            self._record_success()
+            return
         self._get_client().add(
             [{"role": "user", "content": payload["text"]}],
             user_id=payload.get("user_id"), agent_id=payload.get("agent_id"),
             metadata=dict(payload.get("metadata") or {}), infer=False)
         self._record_success()
+
+    # -- Writes held by the maintenance window (window.py) ------------------------------------------
+
+    def _hold(self, entry: Dict[str, Any]) -> Optional[str]:
+        """The tool reply when an open window journaled this write, else None: send it to the store."""
+        if self._replays or self._backend == "hindsight":
+            return None
+        from . import window
+        return window.hold({"user_id": self._user_id, "agent_id": self._agent_id, **entry})
+
+    def _hold_change(self, op: str, ids: list, **how) -> Optional[str]:
+        """Called after the caps and before the first request: a held change is one that would have
+        been sent, and a by-filter one is held as the ids its confirm_token was checked against."""
+        import uuid
+        return self._hold({"op": op, "ids": list(ids), **how, "home": str(self._hermes_home()),
+                           "key": uuid.uuid4().hex})
+
+    def _change_is_held(self, tool_name: str, args: dict) -> bool:
+        """A by-id change during a window needs no store, so an open breaker must not refuse it."""
+        if (tool_name not in ("mem0_forget", "mem0_delete") or self._backend == "hindsight"
+                or not self._collect_ids(args)):
+            return False
+        from . import window
+        return window.flag_active(window.window_flag_path())[0]
+
+    def _apply_change(self, entry: Dict[str, Any]) -> None:
+        """Make a held forget / restore / delete as the agent that asked for it (its ledger, its
+        hourly caps). Raises, naming no id, unless every id is done; a repeat is harmless."""
+        import copy
+        from pathlib import Path
+        p = copy.copy(self)
+        p._replays, p._agent_id = True, entry.get("agent_id") or self._agent_id
+        if entry.get("home") and os.path.isdir(entry["home"]):
+            p._home_dir = Path(entry["home"])
+        op, ids, client = entry["op"], entry["ids"], self._get_client()
+        try:
+            if op == "forget":
+                out = p._forget_ids(client, ids, entry.get("reason", ""))
+            elif op == "restore":
+                out = p._forget_restore(client, ids[0])
+            elif op == "delete" and entry.get("bulk"):
+                out = p._delete_ids_bulk(client, ids)
+            elif op == "delete":
+                out = p._delete_ids(client, ids, bool(entry.get("delete_linked")))
+            else:
+                raise ValueError("unknown op")
+        except Exception as e:
+            raise RuntimeError(f"held {op}: {_write_failure_text(e)}") from None
+        if error := json.loads(out).get("error"):
+            for mid in ids:
+                error = error.replace(str(mid), "<id>")
+            raise RuntimeError(f"held {op}: {error}")
 
     @staticmethod
     def _unwrap_results(response: Any) -> list:
@@ -2773,7 +2861,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 return refused
 
         side = self._recall_side() if tool_name == "mem0_search" else self
-        if side._is_breaker_open():
+        if side._is_breaker_open() and not self._change_is_held(tool_name, args):
             if tool_name == "mem0_conclude" and args.get("conclusion"):
                 queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
                 if queued is not None:
@@ -2783,7 +2871,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
-                f"do not answer as if nothing was stored.")
+                f"do not answer as if nothing was stored."
+                + ("" if tool_name in ("mem0_search", "mem0_profile") else
+                   " The change was NOT applied. Re-issue it when the store is back."))
 
         try:
             client = self._get_recall_client() if tool_name == "mem0_search" else self._get_client()
@@ -2928,7 +3018,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     queued = self._queue_conclude(conclusion, str(e))
                     if queued is not None:
                         return queued
-                return tool_error(f"Failed to store: {e}")
+                return tool_error(f"Failed to store: {e}. {_write_failure_text(e)}")
 
         elif tool_name in ("mem0_forget", "mem0_delete"):
             # C1 fail-closed: if the gate is off these tools were never registered,
@@ -2945,7 +3035,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._handle_delete(client, args)
             except Exception as e:
                 self._record_failure()
-                return tool_error(f"{tool_name} failed: {e}")
+                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}")
 
         return tool_error(f"Unknown tool: {tool_name}")
 
@@ -2955,6 +3045,8 @@ class Mem0MemoryProvider(MemoryProvider):
     # -----------------------------------------------------------------------
 
     def _hermes_home(self):
+        if self._home_dir is not None:
+            return self._home_dir
         from hermes_constants import get_hermes_home
         return get_hermes_home()
 
@@ -3171,12 +3263,24 @@ class Mem0MemoryProvider(MemoryProvider):
         return m.get("id") or m.get("memory_id")
 
     def _read_before(self, client, mid: str):
-        """C2: get(mid) before any destroy. Returns (mem_dict | None)."""
+        """C2: get(mid) before any destroy. Returns (mem_dict | None). Raises when the store did not
+        say: an outage reported as "not found" is a change lost without a word."""
+        from .capture_drain import _status_from_msg
         try:
             m = client.get(mid)
             return m if isinstance(m, dict) and m else None
-        except Exception:
-            return None
+        except Exception as e:
+            if "not found" in str(e).lower() or _status_from_msg(str(e).lower()) in (400, 404, 422):
+                return None
+            raise
+
+    @staticmethod
+    def _failed_ids(results: list, failure: Optional[Exception]) -> dict:
+        """The top-level ``error`` of a by-id reply in which an id failed."""
+        if failure is None:
+            return {}
+        n = sum(1 for r in results if r["outcome"] in ("fail", "skipped"))
+        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole
@@ -3204,38 +3308,45 @@ class Mem0MemoryProvider(MemoryProvider):
         if used + len(ids) > cap:
             return tool_error(f"forget velocity exceeded: {used}/{cap} in the last hour; "
                               f"cooldown. (requested {len(ids)} more)")
-        results = []
+        held = self._hold_change("forget", ids, reason=reason)
+        if held is not None:
+            return held
+        results, failure = [], None
         for mid in ids:
-            m = self._read_before(client, mid)
-            if not m:
-                results.append({"id": mid, "outcome": "not_found"})
-                continue
-            original = m.get("memory", "")
-            if self._is_forgotten(m):
-                results.append({"id": mid, "outcome": "already_forgotten"})
-                continue
-            meta = dict(m.get("metadata") or {})
-            safe_reason = (reason or "superseded").replace("\n", " ")[:120]
-            meta.update({"forgotten": True, "forgotten_at": time.time(),
-                         "forgotten_by": self._agent_id, "original_text": original})
-            self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                 **self._was(original), "outcome": "pending"})
             try:
+                m = self._read_before(client, mid)
+                if not m:
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                original = m.get("memory", "")
+                if self._is_forgotten(m):
+                    results.append({"id": mid, "outcome": "already_forgotten"})
+                    continue
+                meta = dict(m.get("metadata") or {})
+                safe_reason = (reason or "superseded").replace("\n", " ")[:120]
+                meta.update({"forgotten": True, "forgotten_at": time.time(),
+                             "forgotten_by": self._agent_id, "original_text": original})
+                self._ledger_append({"op": "forget", "mode": "id", "id": mid,
+                                     **self._was(original), "outcome": "pending"})
                 client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "forgotten", **self._was(original)})
             except Exception as e:
+                failure = e
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
                 results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
         self._record_success()
-        return json.dumps({"tool": "mem0_forget", "results": results,
+        return json.dumps({"tool": "mem0_forget", "results": results, **self._failed_ids(results, failure),
                            "forgotten": sum(1 for r in results if r["outcome"] == "forgotten")})
 
     def _forget_restore(self, client, mid) -> str:
         if not mid:
             return tool_error("restore needs a memory_id.")
+        held = self._hold_change("restore", [mid])
+        if held is not None:
+            return held
         m = self._read_before(client, mid)
         if not m:
             return json.dumps({"tool": "mem0_forget", "result": "not found, nothing restored", "id": mid})
@@ -3288,22 +3399,26 @@ class Mem0MemoryProvider(MemoryProvider):
         over = self._cap_check("delete", len(ids), force=False)
         if over:
             return tool_error(over)
-        results = []
+        held = self._hold_change("delete", ids, delete_linked=delete_linked)
+        if held is not None:
+            return held
+        results, failure = [], None
         for mid in ids:
-            m = self._read_before(client, mid)
-            if not m:
-                results.append({"id": mid, "outcome": "not_found"})
-                continue
-            original = m.get("memory", "")
-            self._ledger_append({"op": "delete", "mode": "id", "id": mid,
-                                 **self._was(original), "delete_linked": delete_linked,
-                                 "outcome": "pending"})
             try:
+                m = self._read_before(client, mid)
+                if not m:
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                original = m.get("memory", "")
+                self._ledger_append({"op": "delete", "mode": "id", "id": mid,
+                                     **self._was(original), "delete_linked": delete_linked,
+                                     "outcome": "pending"})
                 client.delete(mid, delete_linked=delete_linked)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
+                failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
@@ -3314,7 +3429,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 break
         self._record_success()
         return json.dumps({"tool": "mem0_delete",
-                           "results": results,
+                           "results": results, **self._failed_ids(results, failure),
                            "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
                            "irreversible": True})
 
@@ -3426,21 +3541,25 @@ class Mem0MemoryProvider(MemoryProvider):
     def _delete_ids_bulk(self, client, ids: list) -> str:
         """Bulk hard-delete after token+cap+floor already validated.
         Caps already enforced by caller; here we just laddered-execute."""
-        results = []
+        held = self._hold_change("delete", ids, bulk=True)
+        if held is not None:
+            return held
+        results, failure = [], None
         for mid in ids:
-            m = self._read_before(client, mid)
-            if not m:
-                results.append({"id": mid, "outcome": "not_found"})
-                continue
-            original = m.get("memory", "")
-            self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
-                                 **self._was(original), "outcome": "pending"})
             try:
+                m = self._read_before(client, mid)
+                if not m:
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                original = m.get("memory", "")
+                self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
+                                     **self._was(original), "outcome": "pending"})
                 client.delete(mid)
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
+                failure = e
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
                 results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
@@ -3448,7 +3567,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append({"id": r, "outcome": "skipped"})
                 break
         self._record_success()
-        return json.dumps({"tool": "mem0_delete", "mode": "filter", "results": results,
+        return json.dumps({"tool": "mem0_delete", "mode": "filter", "results": results, **self._failed_ids(results, failure),
                            "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
                            "irreversible": True})
 

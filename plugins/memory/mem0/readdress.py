@@ -8,7 +8,8 @@ belong to the machine, not to one profile: run it once per machine, after its la
 ``backend: hindsight`` (all with the same ``hindsight_host``). It contacts no store; the normal drain
 worker sends the rows.
 
-A turn goes to the bank of the profile that queued it, a save to the bank of the user it was made for.
+A turn goes to the bank of the profile that queued it; a save, forget, restore or delete to the bank of
+the user it was made for. The writes in the journal keep their order.
 Exit 0 = nothing is left for mem0, 1 = something is still held (the reasons are printed), 2 = refused.
 """
 
@@ -27,7 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import Mem0MemoryProvider, _iso_utc, _load_config, _resolve_backend, _url_origin, window
 from .capture_pipeline import default_queue_path
-from .capture_queue import _SCHEMA, KIND_CONCLUDE, CaptureQueue, conclude_idem_key
+from .capture_queue import _SCHEMA, CHANGE_KEY_PREFIX, KIND_CONCLUDE, CaptureQueue, conclude_idem_key
 from .hindsight_backend import target as hindsight_target
 
 _OPEN = "status IN ('pending','inflight')"
@@ -99,8 +100,8 @@ def _turn_target(payload: Dict[str, Any], own_home: str, configs: Dict[str, Dict
 
 def _save_target(config: Dict[str, Any], entry: Dict[str, Any]) -> str:
     user = str(entry.get("user_id") or "").strip()
-    if not (user and entry.get("text")):
-        raise ValueError("no user_id or no text")
+    if not (user and (entry.get("text") or (entry.get("op") and entry.get("ids") and entry.get("key")))):
+        raise ValueError("no user_id, or neither a text nor a change")
     return hindsight_target(config, user)
 
 
@@ -163,9 +164,14 @@ def readdress(*, dry_run: bool = False) -> int:
                     if not isinstance(entry, dict):
                         raise ValueError("not an object")
                     target, at = _save_target(config, entry), window._parse_ts(entry.get("ts"))
+                    if entry.get("op"):  # its mem0 ids are the document ids in Hindsight
+                        add(f"{entry.get('agent_id')}(agent_id)", "journal", None, CHANGE_KEY_PREFIX + entry["key"],
+                            KIND_CONCLUDE, target, {**entry, "host": target, "queued_at": at}, at)
+                        continue
                     payload = {"text": entry["text"], "user_id": entry["user_id"], "agent_id": entry.get("agent_id"),
                                "metadata": {"write_kind": "deliberate", "source_turn_at": _iso_utc(at),
-                                            "dedup_hash": Mem0MemoryProvider._bgr_norm_hash(entry["text"])},
+                                            "dedup_hash": Mem0MemoryProvider._bgr_norm_hash(entry["text"]),
+                                            **(entry.get("metadata") or {})},
                                "host": target, "queued_at": at}
                     key = conclude_idem_key(entry["user_id"], entry.get("agent_id"), entry["text"], target)
                     add(f"{entry.get('agent_id')}(agent_id)", "journal", None, key, KIND_CONCLUDE, target, payload, at)
