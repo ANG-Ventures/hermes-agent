@@ -2400,10 +2400,10 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             metadata={inbound_record.KEY: record} if record else {})
         if msg_event is None:
             return
-        sealed = inbound_record.seal_normalized(record, msg_event.text)
+        sealed = inbound_record.seal_normalized(rec := record or {}, msg_event.text)
         if record:  # mention stripping can expose a card the raw-body mask missed: drop the words (f22e8d7647df)
             msg_event.metadata[inbound_record.KEY] = sealed
-        msg_event.record_said(lambda: typed_text(source_content, msg_event.text, self._strip_mention) if sealed is record else "",
+        msg_event.record_said(lambda: typed_text(source_content, msg_event.text) if sealed is rec else None,
                               forwarded=record["forwarded"] if record else is_forwarded(source_content))
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
@@ -2476,7 +2476,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         if msg_event is not None:
             # A caption that shows a card number is dropped, and the clip with it: the caption may have withdrawn it.
             msg_event.record_said(
-                lambda: media_caption(source_content, msg_event.text, self._strip_mention)
+                lambda: media_caption(source_content, msg_event.text)
                 if inbound_record.seal_normalized(rec := record or {}, msg_event.text) is rec else None,
                 media_urls, forwarded=is_forwarded(source_content))
             await self.handle_message(msg_event)

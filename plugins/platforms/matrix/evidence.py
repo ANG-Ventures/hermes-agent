@@ -6,7 +6,6 @@ never speaker proof. No SDK objects or crypto material leave this module.
 """
 from __future__ import annotations
 
-import html as html_lib
 import re
 import time
 from typing import Any
@@ -69,10 +68,7 @@ def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
         return False, False, False
 
 
-_REPLY_HTML = re.compile(r"\A\s*<mx-reply>.*?</mx-reply>", re.DOTALL | re.IGNORECASE)
 _QUOTE_TAG = re.compile(r"<(?:blockquote|mx-reply)", re.IGNORECASE)
-_LINE_TAG = re.compile(r"<(?:br|hr|/?(?:p|div|li|[uo]l|pre|tr|h\d))\b[^<>]*>", re.IGNORECASE)
-_TAG = re.compile(r"<[^<>]*>")
 
 
 def is_forwarded(content: dict) -> bool:
@@ -85,27 +81,21 @@ def forwarded_or_unread(event: Any, pending: bool) -> bool:
     return _trust(event, pending)[::2] != (True, False)
 
 
-def typed_text(content: dict, text: str, strip_mention: Any = str) -> str | None:
-    """*text* when the sender typed all of it, None when his words cannot be told from a quote's: the HTML marks one
-    outside the leading reply fallback, or a reply's body has one and the HTML no fallback. Beside the fallback, the
-    last lines of *text*: exactly those the HTML has after it (it never adds a line), and none with a ``>``."""
+def typed_text(content: dict, text: str) -> str | None:
+    """*text*, or None when it may hold a quotation: the HTML has one, or a reply's body starts with one. Where a quote
+    ends cannot be told from the body or the HTML, so no words of such a message count (``inbound_record.said``)."""
     html = content.get("formatted_body")
-    own, fallback = _REPLY_HTML.subn("", html) if isinstance(html, str) else ("", 0)
-    quote = _QUOTE_TAG.search(own) or (not fallback and content["body"].lstrip().startswith(">")
-                                       and "m.in_reply_to" in (content.get("m.relates_to") or {}))
-    if not text or not (quote or fallback):
-        return text
-    his, kept = ([line for raw in words.splitlines() if (line := strip_mention(" ".join(raw.split())))] for words in (
-        html_lib.unescape(_TAG.sub("", _LINE_TAG.sub("\n", own))), inbound_record.own_text(text)))
-    return "\n".join(his) if not quote and his and his == kept[-len(his):] and ">" not in "".join(his) else None
+    quote = (isinstance(html, str) and _QUOTE_TAG.search(html)) or (
+        content["body"].lstrip().startswith(">") and "m.in_reply_to" in (content.get("m.relates_to") or {}))
+    return None if text and quote else text
 
 
-def media_caption(content: dict, text: str, strip_mention: Any = str) -> str | None:
+def media_caption(content: dict, text: str) -> str | None:
     """``typed_text`` of a media event's body as the turn shows it (*text*), "" without a caption: a body is one only
     beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
     name = content.get("filename")
     captioned = name and isinstance(name, str) and name not in (content.get("body"), text)
-    return typed_text(content, text, strip_mention) if captioned else ""
+    return typed_text(content, text) if captioned else ""
 
 
 def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None = None) -> dict | None:

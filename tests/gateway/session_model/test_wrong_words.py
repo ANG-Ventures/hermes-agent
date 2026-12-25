@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway import inbound_record
-from tests.gateway.session_model.test_recorded_words import ASK, M, _check, _got, _telegram_text_then_voice
+from tests.gateway.session_model.test_recorded_words import ASK, M, _check, _got, _source, _telegram_text_then_voice
 from tests.tools.test_session_model_mid_turn_steer import _model_refused, _steer, _turn, _typed, _voice, _voice_rig
 from tests.tools.test_session_model_speed import _not_a_kanban_worker  # noqa: F401
 from tools.session_model_tool import _BARE_DECLINE
@@ -24,88 +24,72 @@ def x(monkeypatch):
     return x
 
 
-# 1. dcf37c4c5457
-FALLBACK = '<mx-reply><blockquote><a href="u">In reply to</a> bob<br>{}</blockquote></mx-reply>'
-PILL = '<a href="https://matrix.to/#/@bot:example.org">{}</a>'
+# 1. dcf37c4c5457: a Matrix message that may hold a quotation asks for nothing, and takes an earlier request back
 Q = "> <@bob:x.org> hello\n\n"
+BLOCK = "<mx-reply><blockquote>In reply to bob<br>hello</blockquote></mx-reply>"
+REPLY = {"m.relates_to": {"m.in_reply_to": {"event_id": "$q"}}}
 
 
-async def _matrix_reply(x, body, html, caption, a=None, **extra):
+async def _matrix(x, body, html=None, caption=False, a=None, **extra):
     a = a or x.adapter()
     a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
     if caption:
-        extra.update(msgtype="m.audio", filename="clip.ogg", url="mxc://example.org/v")
+        extra.update({"msgtype": "m.audio", "filename": "clip.ogg", "url": "mxc://example.org/v",
+                      "org.matrix.msc3245.voice": {}})
     if html is not None:
         extra.update(format="org.matrix.custom.html", formatted_body=html)
-    await a._on_room_message(x.event(body=body, **extra, **{"m.relates_to": {"m.in_reply_to": {"event_id": "$q"}}}))
+    await a._on_room_message(x.event(body=body, **extra))
     return _got(a)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("caption", [False, True], ids=["text", "caption"])
-@pytest.mark.parametrize("quoted,body,own,counts", [
-    (f"hello<br>{ASK}", f"> <@bob:x.org> hello\n{ASK}\n\nwhat?", "what?", False),
-    (f"<p>hello</p><p>{ASK}</p>", f"{Q}{ASK}\n\nwhat?", "what?", False),
-    (f"hello<br>{ASK}", f"> <@bob:x.org> hello\n{ASK}\n\n{DECLINE}", DECLINE.replace("'", "&#39;"), False),
-    (f"hello<br>{ASK}", f"> <@bob:x.org> hello\n> {ASK}\n\n{ASK}", ASK, True),
-    ("hello<br>there", f"> <@bob:x.org> hello\nthere\n\nyes.\n{ASK}", f"<p>yes.</p><p><b>Switch</b>  to {M}</p>", True),
-    ("hello", f"{Q}1. {ASK}\n2. see [a](https://a.b)", f"<ol><li>{ASK}</li><li>see <a href='https://a.b'>a</a></li></ol>", False),
-    ("hello", f"{Q}{ASK}\nno, **don't**", f"{ASK}<br>no, <b>don't</b>", False),
-    ("hello", f"{Q}look\n> {ASK}", f"look<hr>&gt; {ASK}", False),
-    ("hello", f"{Q}look\n{ASK}", f"look<hr>&gt; {ASK}", False),
-    ("hello", f"{Q}look> {ASK}", f"look<hr>&gt; {ASK}", False),
-    ("hello", f"{Q}look\n> {ASK}", f"<table><tr><td>look</td></tr><tr><td>&gt; {ASK}</td></tr></table>", False),
-    ("hello", f"{Q}look\n{ASK}", f"<table><tr><td>look</td></tr><tr><td>&gt; {ASK}</td></tr></table>", False),
-    ("hello", f"{Q}Bot > {ASK}", f"{PILL.format('Bot')} &gt; {ASK}", False),
-    ("hello", f"{Q}look\n@bot:example.org > {ASK}", f"look<br>{PILL.format('@bot:example.org')} &gt; {ASK}", False),
-    (ASK, f"> <@bob:x.org> {ASK}\n\nsee this", f'<a href="u" title="bob> {ASK}">see this</a>', False),
-    (ASK, f"> <@bob:x.org> {ASK}\n\nhello", ASK, False),
-    ("hello", f"{Q}>>> bob\n{ASK}", ASK, False),
-    ("hello", f"{Q}{ASK}", "", False),
-    ("hello", f"{Q}{ASK}", f"<mx-reply>{ASK}</mx-reply>", False),
-], ids=["second line unmarked", "blank line in the quote", "his decline repeats the line", "he repeats the line",
-        "his lines after an unmarked one", "markdown list", "markdown decline", "rule", "rule, body unmarked",
-        "rule, body in one line", "table row", "table row, body unmarked", "named pill", "id pill", "tag attribute",
-        "html alone asks", "quote to the end", "html has no words", "second block"])
-async def test_a_matrix_reply_fallback_with_an_unmarked_line(tmp_path, monkeypatch, x, quoted, body, own, counts, caption):
-    """The HTML after the block can only take lines of the body away, never add one."""
-    event = await _matrix_reply(x, body, FALLBACK.format(quoted) + own, caption)
-    await _check(tmp_path, monkeypatch, event, counts, said="good morning")
+QUOTING = {
+    "unmarked line": (f"> <@bob:x.org> hello\n{ASK}\n\nwhat?", f"{BLOCK}what?", REPLY),
+    "his own words": (f"{Q}{ASK}", f"{BLOCK}{ASK}", REPLY),
+    "nested block": (f"> <@bob:x.org> hello\n{ASK}\n\nwhat?",
+                     f"<mx-reply><blockquote><mx-reply>old</mx-reply>{ASK}</blockquote></mx-reply>what?", REPLY),
+    "upper case": (f"{ASK}\nwhat?", f"<BLOCKQUOTE>{ASK}</BLOCKQUOTE>what?", {}),
+    "blockquote, no reply": (f"{ASK}\nwhat?", f"<blockquote>{ASK}</blockquote>what?", {}),
+    "no html": (f"> <@bob:x.org> hello\n{ASK}\n\nwhat?", None, REPLY),
+    "blank line first": (f"\n > <@bob:x.org> hello\n{ASK}\n\nwhat?", None, REPLY),
+}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caption", [False, True], ids=["text", "caption"])
-@pytest.mark.parametrize("html", [None, f"<p>hello</p>{ASK}"], ids=["no html", "html without the block"])
-async def test_a_matrix_reply_with_a_quote_and_no_block_records_nothing(tmp_path, monkeypatch, x, html, caption):
-    event = await _matrix_reply(x, f"> <@bob:x.org> hello\n{ASK}\n\nwhat?", html, caption)
-    await _check(tmp_path, monkeypatch, event, False, said="good morning")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["@bot:example.org", "Bot"])
-async def test_a_matrix_group_reply_that_addresses_the_bot(tmp_path, monkeypatch, x, name):
-    """The adapter strips the bot's id from the turn text; the HTML line is read without it too."""
-    a = x._group_adapter()
-    a._is_bot_mentioned = lambda *_a: True
-    event = await _matrix_reply(x, f"{Q}{name}: {ASK}", f"{FALLBACK.format('hello')}{PILL.format(name)}: {ASK}", False, a)
-    await _check(tmp_path, monkeypatch, event, True)
-
-
-@pytest.mark.asyncio
-async def test_a_matrix_clip_whose_caption_cannot_be_read(tmp_path, monkeypatch, x):
-    """The unread caption may be what withdrew the clip's request."""
-    event = await _matrix_reply(x, f"{Q}no, **don't**", FALLBACK.format("hello") + "no, <b>don't</b>", True,
-                                **{"org.matrix.msc3245.voice": {}})
+@pytest.mark.parametrize("body,html,extra", QUOTING.values(), ids=QUOTING)
+async def test_a_matrix_message_with_a_quotation_asks_for_nothing(tmp_path, monkeypatch, x, body, html, extra, caption):
+    """The clip beside such a caption does not count either."""
+    event = await _matrix(x, body, html, caption, **extra)
     await _check(tmp_path, monkeypatch, event, False, said=ASK)
 
 
 @pytest.mark.asyncio
-async def test_a_sealed_matrix_reply_stays_empty(tmp_path, monkeypatch, x):
-    a, words = x._group_adapter(), f"{ASK} {x.BOT}{x.VISA}"
-    a._is_bot_mentioned = lambda *_a: True
-    event = await _matrix_reply(x, f"{Q}{words}", FALLBACK.format("hello") + words, False, a)
-    assert not any(inbound_record.sender_words(event)) and x.evidence.typed_text(event.raw_message, "") == ""
-    await _check(tmp_path, monkeypatch, event, False)
+@pytest.mark.parametrize("caption", [False, True], ids=["text", "caption"])
+@pytest.mark.parametrize("html", [None, f"<p>Switch to <strong>{M}</strong></p>"], ids=["plain", "html"])
+async def test_a_matrix_reply_without_a_quotation_still_counts(tmp_path, monkeypatch, x, html, caption):
+    """What a current Element client sends: the reply relation and no copy of the quoted message."""
+    await _check(tmp_path, monkeypatch, await _matrix(x, ASK, html, caption, **REPLY), True, said="good morning")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask,args", [(ASK, {"model": M}), ("switch to priority speed", {"speed": "fast"}),
+                                      ("use high reasoning", {"effort": "high"})], ids=["model", "speed", "effort"])
+@pytest.mark.parametrize("body,html,extra", [
+    (f"{Q}{DECLINE}", None, REPLY), (f"{Q}leave the model alone", None, REPLY), (f"{Q}no, **don't**", f"{BLOCK}no, <b>don't</b>", REPLY),
+], ids=["no html", "left alone", "html"])
+async def test_a_matrix_steer_that_cannot_be_read_takes_the_request_back(tmp_path, monkeypatch, x, ask, args, body, html, extra):
+    rig = _voice_rig(tmp_path, monkeypatch, None)
+    _r, agent = _turn(rig, "check the tablets")
+
+    def steer(event):
+        event.source = _source("901", user_id="ace")
+        assert rig.runner._try_agent_verb(agent, "steer", event.text, rig.ka, event=event) and agent._drain_pending_steer()
+    steer(_typed(ask))
+    steer(await _matrix(x, body, html, **extra))
+    out = await rig.call(action="set", **args)
+    assert out.get("error") and rig.nothing_queued(), out
+    steer(_typed(ask))      # asked again: it counts
+    assert (await rig.call(action="set", **args)).get("status") == "queued"
 
 
 # 2. fcf317d29c52
@@ -188,15 +172,6 @@ def test_a_long_message_is_read_in_linear_time(text):
     inbound_record.said(text)
     _BARE_DECLINE.match(text)
     assert time.process_time() - started < 1   # quadratic: over 30 s
-
-
-@pytest.mark.parametrize("own", ["<" * 100_000, "<p" * 50_000, "\u00a0" * 100_000, "&gt;" * 25_000, "<br>" * 25_000 + "@" * 9],
-                         ids=lambda t: t[:4])
-def test_a_long_matrix_reply_is_read_in_linear_time(x, own):
-    content = {"body": own, "formatted_body": f"{FALLBACK.format('hello')}{own}"}
-    started = time.process_time()
-    x.evidence.typed_text(content, own, x.adapter()._strip_mention)
-    assert time.process_time() - started < 1
 
 
 # 5. db774493af9c

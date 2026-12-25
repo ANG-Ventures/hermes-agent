@@ -149,15 +149,22 @@ LEAD = rf"\A\s*(?:{_ADDRESS})*(?:[/!]\S+\s+(?:{_ADDRESS}|(?:add|(?:edit|set)\s+\
 _QUOTED = re.compile(rf"(?:^[ \t]*|{LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
 
 
-def own_text(typed: Any) -> str:
+def _own_text(typed: Any) -> str:
     return _QUOTED.sub("", typed or "")
+
+
+# What an unreadable message counts as: it asks for nothing, and it may have taken an earlier request back.
+_WITHDRAWN = "don't switch"
 
 
 def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
     """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words.
-    *typed* None: he typed words that cannot be told from others', so nothing counts (they may withdraw his clip)."""
-    clips = tuple(os.path.basename(str(p)) for p in own_media or ())
-    return () if forwarded or typed is None else (Said(own_text(typed), clips),)
+    *typed* None: he typed words that cannot be told from others', so the message and its clips are a bare decline."""
+    if forwarded:
+        return ()
+    if typed is None:
+        return (Said(_WITHDRAWN),)
+    return (Said(_own_text(typed), tuple(os.path.basename(str(p)) for p in own_media or ())),)
 
 
 def heard(event: Any, clips: Any) -> None:

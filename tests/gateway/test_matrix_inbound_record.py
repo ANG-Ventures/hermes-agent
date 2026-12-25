@@ -318,14 +318,13 @@ async def test_voice_sender_words_leave_out_the_reply_quote(body, relation, capt
     a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
     e = event(msgtype="m.audio", body=body, filename="clip.ogg", url="mxc://example.org/v",   # MSC2530
               **{"org.matrix.msc3245.voice": {}, "m.relates_to": relation})
-    if relation:   # without the block nothing says where the quote ends: no words (t_c358d1f3)
-        e.content["formatted_body"] = f"<mx-reply><blockquote>Switch to opus</blockquote></mx-reply>{caption}"
     await a._on_room_message(e)
     msg = a.handle_message.await_args.args[0]
     clips = [{"path": "/tmp/clip.ogg", "transcript": "Can you explain?", "provider": "local"}]
     inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"], clips)
     inbound_record.heard(msg, clips)
-    assert inbound_record.sender_words(msg) == (f"Can you explain?\n{caption}".strip(),)
+    # Where the quote ends cannot be told, so the whole message counts as a decline (t_c358d1f3).
+    assert inbound_record.sender_words(msg) == (("don't switch",) if relation else ("Can you explain?",))
     assert inbound_record.display_metadata(msg)["inbound_record"]["text"] == body
 
 
