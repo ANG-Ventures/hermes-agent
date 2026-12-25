@@ -64,6 +64,9 @@ inputs:
       built (only wheels built from source; uv downloads the rest). built suits hosts where
       restoring downloaded wheels is slower than fetching them, and has its own key namespace.
     default: lock
+  uv-host-seed:
+    description: Self-hosted only; start uv's cache from the host's copy of the test slices' packages.
+    default: 'false'
   cache-suffix:
     description: Optional namespace for isolated cache smoke tests.
     default: ''
@@ -277,6 +280,38 @@ runs:
         path: ${{ steps.install.outputs.uv-cache-path }}
         key: setup-pm-uv-v3-${{ inputs.cache-suffix || 'production' }}${{ inputs.python-cache-contents == 'built' && '-built' || '' }}-${{ steps.prepare.outputs.target }}-${{ steps.prepare.outputs.os-version }}-${{ steps.prepare.outputs.python-version }}-${{ hashFiles(inputs.python-cache-dependency-glob) || 'no-dependency-glob' }}
         restore-keys: ${{ inputs.cache-suffix == '' && format('setup-pm-uv-v3-production{0}-{1}-{2}-{3}-', inputs.python-cache-contents == 'built' && '-built' || '', steps.prepare.outputs.target, steps.prepare.outputs.os-version, steps.prepare.outputs.python-version) || '' }}
+
+    # HOST SEED, Python packages (t_ce194e09). Every slice on our runners downloaded ~150 MB of wheels, 25-40 s and
+    # over 4 min when the link was slow. The host's daily warm publishes uv's cache of the slices' packages beside
+    # tools/ in the same generation. uv takes from it what uv.lock names and downloads the rest, so a stale copy only
+    # costs what it lacks; no copy, or a failed one, is the plain download. Off switch: repo variable
+    # CI_UV_HOST_SEED=off (a composite action cannot read vars, so the slice workflows pass it as uv-host-seed).
+    - name: Seed uv packages from the host store
+      if: inputs.uv-host-seed == 'true' && inputs.toolchain != 'node' && inputs.cache-python == 'true' && runner.environment == 'self-hosted' && inputs.save-on-self-hosted != 'true'
+      id: python-host-seed
+      shell: bash
+      env:
+        _PM_SEED: /ci-cache/setup-pm/${{ steps.prepare.outputs.target }}
+        _PM_UV_CACHE: ${{ steps.install.outputs.uv-cache-path }}
+      run: |
+        set -uo pipefail
+        hit=false
+        gen=$(readlink "$_PM_SEED/current" 2>/dev/null || true)
+        case "$gen" in */*) gen= ;; gen-*) ;; *) gen= ;; esac
+        src="$_PM_SEED/$gen/uv"
+        if [ -n "$gen" ] && [ -d "$src" ]; then
+          flags=-a
+          [ "$RUNNER_OS" = Linux ] && flags='-a --reflink=auto'
+          # shellcheck disable=SC2086  # flags is a word list on purpose
+          if mkdir -p "$_PM_UV_CACHE" && cp $flags "$src/." "$_PM_UV_CACHE/" && chmod -R u+w "$_PM_UV_CACHE"; then
+            hit=true
+          else
+            printf '%s\n' "::warning::host uv seed copy failed; downloading the packages"
+            rm -rf "$_PM_UV_CACHE"
+          fi
+        fi
+        printf 'hit=%s\n' "$hit" >> "$GITHUB_OUTPUT"
+        printf 'uv host seed: %s (%s)\n' "$hit" "$_PM_SEED/${gen:-<none>}"
 
     # Post steps run in reverse registration order: prune before cache save.
     - name: Register uv cache pruning

@@ -18,7 +18,9 @@ The expressions are evaluated from the real YAML, not matched as text.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -167,6 +169,55 @@ def test_setup_pm_host_seed_only_on_self_hosted_with_the_cache_on():
     assert seed["env"]["_PM_STORE"] == "${{ steps.prepare.outputs.store }}"
     order = list(_setup_steps())
     assert order.index("tools-host-seed") < order.index("install")
+
+
+def test_uv_host_seed_runs_only_for_a_self_hosted_job_that_asks():
+    seed = _setup_steps()["python-host-seed"]
+    base = {**_CACHE_ON, "uv-host-seed": "true"}
+
+    def runs(environment="self-hosted", **inputs):
+        ctx = {"inputs": {**base, **inputs}, "runner": {"environment": environment}, "steps": {}}
+        return bool(_cond(seed["if"], ctx))
+
+    assert runs()
+    assert not runs(environment="github-hosted")
+    for off in ({"uv-host-seed": "false"}, {"toolchain": "node"}, {"cache-python": "false"},
+                {"save-on-self-hosted": "true"}):
+        assert not runs(**off), off
+    order = list(_setup_steps())
+    assert order.index("install") < order.index("python-host-seed") < order.index("dependencies")
+
+
+@pytest.mark.parametrize("path", [WORKFLOWS / "tests.yml", WORKFLOWS / "pr-slices-own-runners.yml"], ids=lambda p: p.name)
+def test_one_repo_variable_turns_the_uv_host_seed_off(path):
+    (step,) = [s for s in _load(path)["jobs"]["test"]["steps"] if s.get("uses") == "./.github/actions/setup-pm"]
+    expr = step["with"]["uv-host-seed"]
+    assert _eval(expr, {"vars": {}}) is True
+    assert _eval(expr, {"vars": {"CI_UV_HOST_SEED": "off"}}) is False
+
+
+@pytest.mark.parametrize("current,has_uv,hit", [
+    ("gen-1", True, True), ("gen-1", False, False), (None, True, False), ("../gen-1", True, False),
+])
+def test_uv_host_seed_copies_one_generation_or_leaves_the_download(tmp_path, current, has_uv, hit):
+    seed, cache, out = tmp_path / "seed", tmp_path / "home/cache/uv", tmp_path / "out"
+    (seed / "gen-1/tools").mkdir(parents=True)
+    if has_uv:
+        (seed / "gen-1/uv/archive-v0").mkdir(parents=True)
+        (seed / "gen-1/uv/archive-v0/w").write_text("wheel", encoding="utf-8")
+        (seed / "gen-1/uv/archive-v0").chmod(0o555)
+    if current:
+        (seed / "current").symlink_to(current)
+    cache.mkdir(parents=True)
+    (cache / "CACHEDIR.TAG").write_text("uv", encoding="utf-8")  # the install step has already made the cache
+    env = {**os.environ, "_PM_SEED": str(seed), "_PM_UV_CACHE": str(cache), "GITHUB_OUTPUT": str(out),
+           "RUNNER_OS": "Linux" if os.uname().sysname == "Linux" else "macOS"}
+    subprocess.run(["bash", "-c", _setup_steps()["python-host-seed"]["run"]], env=env, check=True, timeout=30)
+    assert out.read_text(encoding="utf-8") == f"hit={str(hit).lower()}\n"
+    assert (cache / "archive-v0/w").exists() is hit
+    assert (cache / "CACHEDIR.TAG").exists()
+    if hit:
+        (cache / "archive-v0/new").write_text("uv can add to it", encoding="utf-8")
 
 
 def test_setup_pm_self_hosted_npm_restore_reads_the_namespace_hosted_saves():

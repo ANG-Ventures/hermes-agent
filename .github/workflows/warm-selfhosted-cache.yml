@@ -47,5 +47,6 @@ jobs:
           packages: pnpm
           extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]'
           test-environment: 'true'
+          uv-host-seed: ${{ vars.CI_UV_HOST_SEED != 'off' }}
           prune-python-cache: true
           save-on-self-hosted: 'true'
