@@ -7,12 +7,14 @@ registered at a time (tool-schema bloat, conflicting backends).
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import inspect
 import json
 import logging
 import re
 import threading
 import time
+from collections.abc import Collection
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional
@@ -28,7 +30,7 @@ from session_rules.turns import sanitize_context
 from agent.memory_manager_tools import (inject_memory_provider_tools, memory_provider_tools_enabled,
                                         memory_provider_tools_exposed, normalize_tool_schema)
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
-from agent.redact import redact_for_egress
+from agent.redact import REDACTION_UNAVAILABLE, redact_for_egress
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config, spill_if_oversized
@@ -115,7 +117,12 @@ def _scrub(text: str, *, urls: bool = True) -> str:
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 
 
-def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
+def _masked_tokens(text: str, scrubbed: str) -> set:
+    """The secret-shaped tokens of ``text`` that ``scrubbed``, its scrubbed copy, no longer holds."""
+    return set() if scrubbed == text else set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(scrubbed))
+
+
+def _redact_for_provider(*values: Any, urls: bool = True, learned: Collection[str] = ()) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
     Providers archive whatever they are handed (#115104), so each manager fan-out (turn sync, recall
@@ -124,9 +131,10 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
     parts are covered; ``data:`` URLs (inline media) pass through. A value the scrub masked anywhere in the
     hand-off is then masked everywhere in it, so a key detected in a tool result is also caught where the
     model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
-    changed containers as shallow copies. One value in → one value out; several → a tuple.
+    changed containers as shallow copies. One value in → one value out; several → a tuple. ``learned`` adds tokens
+    the caller already found masked in text that belongs to the hand-off but is not in ``values``.
     """
-    learned: set = set()
+    learned = set(learned)
 
     def walk(value: Any, fix) -> Any:
         if isinstance(value, str):
@@ -143,8 +151,7 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
 
     def scrub(text: str) -> str:
         out = _scrub(text, urls=urls)
-        if out != text:
-            learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
+        learned.update(_masked_tokens(text, out))
         return out
 
     scrubbed = [walk(v, scrub) for v in values]
@@ -260,6 +267,8 @@ class MemoryManager:
         # construction path keeps writing.
         self._agent_context = "primary"
         self._history: SessionHistory | None = None
+        # _transcript_tokens(): digest of a transcript string -> the tokens the scrub masked in it.
+        self._tokens_by_text: dict[bytes, frozenset[str]] = {}
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
 
@@ -563,6 +572,32 @@ class MemoryManager:
         params = _signature_params(provider.sync_turn)
         return params is None or _has_var_kwargs(params) or keyword in params
 
+    def _transcript_tokens(self, messages: list[Any]) -> set[str]:
+        """Every token the scrub masks somewhere in ``messages``, scrubbing only the strings new since the last call.
+
+        A turn hands over the whole transcript, so scrubbing it all again cost more every turn. What a pattern finds
+        in a string never changes; a vault value registered later is masked by value in the text that is sent."""
+        known, seen, found, stack = self._tokens_by_text, {}, set(), [messages]
+        while stack:
+            value = stack.pop()
+            if isinstance(value, dict):
+                stack.extend(value.values())
+            elif isinstance(value, (list, tuple)):
+                stack.extend(value)
+            elif isinstance(value, str) and value and not value.startswith("data:"):
+                key = hashlib.blake2b(value.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+                tokens = seen.get(key, known.get(key))
+                if tokens is None:
+                    scrubbed = _scrub(value)
+                    tokens = frozenset(_masked_tokens(value, scrubbed))
+                    if scrubbed == REDACTION_UNAVAILABLE:  # the scrub failed: nothing learned about this text
+                        found |= tokens
+                        continue
+                seen[key] = tokens
+                found |= tokens
+        self._tokens_by_text = seen
+        return found
+
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None,
@@ -584,8 +619,13 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
             return
-        clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
-            clean_user_content, assistant_content, messages)
+        if messages is None or any(self._provider_sync_accepts(p, "messages") for p in providers):
+            clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
+                clean_user_content, assistant_content, messages)
+        else:  # no provider takes the rows: they only say which tokens to mask in the two texts
+            clean_user_content, assistant_content = _redact_for_provider(
+                clean_user_content, assistant_content, learned=self._transcript_tokens(messages))
+            redacted_messages = None
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at}
 
         def _sync(provider: MemoryProvider) -> None:
