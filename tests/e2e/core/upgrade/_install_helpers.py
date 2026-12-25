@@ -148,9 +148,22 @@ def install_root(prefix: str) -> Iterator[Path]:
             shutil.rmtree(root, ignore_errors=True)
 
 
-def make_origin(root: Path, ref: str, *, history: bool = True) -> Path:
-    """Bare origin with ``main`` at ``ref``; ``history=False``: at a parentless commit of ``ref``'s tree,
-    the only one served (cloning all of history is most of a minute on a loaded host).
+#: Left out of a lean install: files the running agent never reads, and the frontends (nothing to build).
+UNREAD_DIRS = frozenset({"tests", "contributors", "docs"})
+LEAN_DROPS = UNREAD_DIRS | {"apps", "web", "ui-tui"}
+
+
+def lean_commit(repo: Path, ref: str, drops: frozenset[str] = LEAN_DROPS) -> str:
+    """A parentless commit in ``repo`` of ``ref``'s tree without the top-level ``drops``."""
+    entries = [e for e in git("ls-tree", ref, cwd=repo).splitlines() if e.split("\t", 1)[1] not in drops]
+    tree = subprocess.run(["git", "mktree"], cwd=str(repo), input="\n".join(entries) + "\n", capture_output=True,
+                          text=True, check=True).stdout.strip()
+    return git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit-tree", tree,
+               "-m", "e2e: lean HEAD", cwd=repo)
+
+
+def make_origin(root: Path, ref: str, *, lean: bool = False) -> Path:
+    """Bare origin with ``main`` at ``ref``; ``lean``: at ``lean_commit`` of it, the only commit served.
 
     ``--single-branch``: only this checkout's branch is copied, never every local branch of the
     host repository (a blobless developer clone holds branches whose blobs it never fetched, and
@@ -159,12 +172,11 @@ def make_origin(root: Path, ref: str, *, history: bool = True) -> Path:
     installer's clone of this origin needs the filter capability to be served from it."""
     origin = root / "origin.git"
     git("clone", "-q", "--bare", "--shared", "--no-tags", "--single-branch", str(H.WORKTREE), str(origin), cwd=root)
-    if not history:
-        ref = git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit-tree", f"{ref}^{{tree}}",
-                  "-m", "e2e: HEAD without its history", cwd=origin)
+    if lean:
+        ref = lean_commit(origin, ref)
     git("update-ref", "refs/heads/main", ref, cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
-    if not history:
+    if lean:
         for other in git("for-each-ref", "--format=%(refname)", cwd=origin).split():
             if other != "refs/heads/main":
                 git("update-ref", "-d", other, cwd=origin)

@@ -39,10 +39,8 @@ def test_kill_after_tree_moved_still_owes_the_tail(world):
 
 def test_torn_tree_on_git_failure_is_restored(world):
     sb = world["sb"]
-    # Release 1 adds a file under a directory; the user makes that directory read-only.
-    ok = _release(world, {"aaa_e2e_first.py": "V = 1\n", "zzz_e2e_locked/mod.py": "V = 1\n"})
-    P.ok(_update(sb), "harness: plain update to the first release failed")
-    assert _head(sb) == ok
+    ok = _head(sb)
+    # The user makes a directory the release writes to read-only.
     _release(world, {"aaa_e2e_first.py": "V = 2\n", "zzz_e2e_locked/mod.py": "V = 2\n"})
     locked = sb.checkout / "zzz_e2e_locked"
     locked.chmod(0o555)
@@ -62,9 +60,6 @@ def test_failed_upstream_sync_after_origin_pull_keeps_the_tail_owed(world):
     on a read-only directory and is put back to the post-origin commit. That failure must not hand
     back the obligations the origin pull armed: a kill right after it still owes the tail."""
     sb, root = world["sb"], world["root"]
-    first = _release(world, {"zzz_e2e_fork/mod.py": "V = 1\n"})
-    P.ok(_update(sb), "harness: plain update to the first release failed")
-    assert _head(sb) == first and _stamp_commit(sb) == first
     moved = _release(world, {"e2e_fork_origin.py": "B = 1\n"})
     upstream = root / "upstream.git"
     I.git("clone", "-q", "--bare", "--shared", str(world["origin"]), str(upstream), cwd=root)

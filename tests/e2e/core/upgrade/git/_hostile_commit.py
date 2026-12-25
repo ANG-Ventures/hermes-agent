@@ -35,7 +35,7 @@ real git failure, and then judges the next real launch from the files the update
   launch must reclaim the dead lock, redo the rollback and land on the pre-update commit whole.
 
 One file per theme, because CI and the deploy grader time a file as a whole: ``test_hostile_commit``
-(pull), ``_switch``, ``_zip`` and ``_rollback``. This module is their shared rig.
+(pull), ``_switch``, ``_zip``, ``_zip_recovery`` and ``_rollback``. This module is their shared rig.
 """
 
 from __future__ import annotations
@@ -63,6 +63,12 @@ pytestmark = [
 ]
 
 REAL_GIT = shutil.which("git") or "git"
+# The release every install sits on, one commit ahead of a parentless HEAD: what a cell needs already
+# installed, so that no cell spends a plain `hermes update` on it.
+SEED = {
+    "aaa_e2e_first.py": "V = 1\n", "zzz_e2e_locked/mod.py": "V = 1\n", "zzz_e2e_fork/mod.py": "V = 1\n",
+    "e2e_parked_a.py": "A = 1\n", "e2e_parked_b.py": "B = 1\n", "e2e_zip_lost/m.py": "OLD = 1\n",
+}
 ARTIFACT_SUFFIXES = (".hermes-update-staging", ".hermes-update-old")
 
 
@@ -72,7 +78,7 @@ def installed():
     with I.install_root("hc") as base:
         root, pristine = base / "live", base / "pristine"
         root.mkdir()
-        sb, origin = P.install_head(root, lean=True)
+        sb, origin = P.install_head(root, lean=True, seed=SEED)
         # No turn is sent, so no provider answers; lazy installs off: the first launch would otherwise
         # fetch the default plugins from GitHub.
         P.configure(sb, "http://127.0.0.1:9/v1", "security:\n  allow_lazy_installs: false\n")
@@ -133,3 +139,42 @@ def _update(sb) -> subprocess.CompletedProcess:
 
 def _artifacts(sb) -> list[str]:
     return sorted(p.name for p in sb.checkout.iterdir() if p.name.endswith(ARTIFACT_SUFFIXES))
+
+
+_ZIP_DRIVER = r"""
+import os, signal, sys
+sys.path.insert(0, sys.argv[3])  # the install's checkout (the venv's own path points at its workspace)
+from hermes_cli import update_cmd_zip as z
+import hermes_cli.main as m
+assert str(m.PROJECT_ROOT) == sys.argv[3], m.PROJECT_ROOT
+swaps, kill_at = [0], sys.argv[2]
+def killing(real):
+    def move(src, dst):
+        real(src, dst)
+        if kill_at.startswith("after:"):  # right after the named entry's replacement landed
+            if os.path.basename(str(src)) == kill_at[6:] + ".hermes-update-staging":
+                os.kill(os.getpid(), signal.SIGKILL)
+        elif kill_at == "hermes_cli-moved-aside":  # the live package renamed away, its replacement not yet in
+            if os.path.basename(str(src)) == "hermes_cli" and str(dst).endswith(".hermes-update-old"):
+                os.kill(os.getpid(), signal.SIGKILL)
+        elif str(src).endswith(".hermes-update-staging"):  # one entry swapped in
+            swaps[0] += 1
+            if swaps[0] >= int(kill_at):
+                os.kill(os.getpid(), signal.SIGKILL)
+    return move
+os.rename, os.replace = killing(os.rename), killing(os.replace)
+z._download_and_swap_zip("main", sys.argv[1])
+"""
+
+
+def _zip_killed_at(world, kill_at: str, files: dict[str, str] | None = None):
+    """A ZIP update of a fresh release, SIGKILLed at ``kill_at`` (N-th entry swapped in, or a named point)."""
+    sb = world["sb"]
+    target = _release(world, {"e2e_zip_release.py": f"Z = {world['n']}\n", "hermes_cli/e2e_zip_marker.py": "M = 1\n",
+                              **(files or {})})
+    archive = world["root"] / f"release-{world['n']}.zip"
+    I.git("archive", "--format=zip", "--prefix=hermes-agent-main/", "-o", str(archive), target, cwd=world["origin"])
+    driver = world["root"] / "zip_driver.py"
+    driver.write_text(_ZIP_DRIVER, encoding="utf-8")
+    return P.run_env(sb, [sb.python, str(driver), archive.as_uri(), kill_at, str(sb.checkout)], sb.env,
+                     timeout=P.UPDATE_TIMEOUT)
