@@ -67,7 +67,7 @@ class _Provider(BaseHTTPRequestHandler):
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGHUP"), reason="POSIX signals")
 @pytest.mark.parametrize("argv", [
     pytest.param(["chat", "-q", "say hi", "--oneshot", "-Q"], id="quiet"),
-    pytest.param(["chat", "-q", "say hi", "--output-format", "stream-json"], id="stream-json"),
+    pytest.param(["chat", "-q", "say hi", "--format", "stream-json"], id="stream-json"),
     pytest.param(["-z", "say hi"], id="z"),
 ])
 def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path, argv):
