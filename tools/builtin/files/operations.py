@@ -37,7 +37,7 @@ from tools.builtin.files.models import (
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
 from tools.builtin.files.fuzzy import (
     boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
-from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
+from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS, _json_nonstandard_constant
 from tools.builtin.files.refused import SearchCall
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import JudgedReads, OperationType, apply_v4a_operations, parse_v4a_patch
@@ -188,24 +188,6 @@ def _split_segments(output: str, sentinel: str) -> list[str]:
     always ``sentinel + "\n"`` on its own line; the text after the final sentinel
     is the status segment."""
     return output.split(sentinel + "\n")
-
-
-def _json_nonstandard_constant(text: str) -> Optional[str]:
-    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
-    else None. ``json.loads`` accepts these JavaScript extensions by default."""
-    if "NaN" not in text and "Infinity" not in text:
-        return None
-    found: list[str] = []
-
-    def note_constant(value: str) -> float:
-        found.append(value)
-        return float("nan")
-
-    try:
-        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
-    except (ValueError, RecursionError):  # unparseable text has no constant to report
-        return None
-    return found[0] if found else None
 
 
 def _refuse_introduced_json_constant(path: str, content: str,

@@ -33,7 +33,8 @@ from terminal_backends.local import (
 from tools import context as tool_interrupt
 from tools.builtin.files.models import ExecuteResult, SearchMatch, SearchResult, normalize_search_pagination
 from tools.builtin.files.refused import (
-    _SEARCH_SECONDS, SearchCall, engine_seconds, find_refused_prune, refused_name_globs, rg_refused_args)
+    _SEARCH_SECONDS, SearchCall, _allowed_before, _read_allowed, _Rows, engine_seconds, find_refused_prune,
+    refused_name_globs, rg_refused_args)
 from tools.terminal_tool_guards import _effective_local_run_env
 
 if TYPE_CHECKING:
@@ -203,15 +204,6 @@ _LINE_BYTES = 2000
 _PATH_BYTES = 4096
 
 
-class _Rows(NamedTuple):
-    """One engine run: its stdout, its stderr, and how it ended."""
-    text: str
-    diagnostics: str
-    exit_code: int
-    limit_reason: Optional[str] = None
-    error: Optional[str] = None  # the reply cannot be read as rows at all
-
-
 def _head_records(limit: int, nul: bool) -> str:
     """Pipe stage keeping the first ``limit`` names (``nul``) or ``name NUL rest newline`` rows. No ``head -z``
     on BSD, so NUL and newline trade places: a newline inside a name is never counted. Swapped, a line of
@@ -290,40 +282,6 @@ def _split_rows(text: str, root: str = "") -> tuple[list[tuple[str, str]], int]:
                 r" \(found [^\n]*\n", "", following)
         path = _SEPARATORS_RE.sub("", following)
     return rows, unreadable
-
-
-def _allowed_before(deadline: float, records: list[tuple[str, str]],
-                    refused: Callable[[str], bool]) -> tuple[list[tuple[str, str]], bool]:
-    """``(the records the read rules allow, whether all of them were checked before deadline)``."""
-    allowed = []
-    for record in records:
-        if time.monotonic() >= deadline:
-            return allowed, False
-        if not refused(record[0]):
-            allowed.append(record)
-    return allowed, True
-
-
-def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple[list[tuple[str, str]], int]],
-                  limit: int, call: SearchCall) -> tuple[_Rows, list[tuple[str, str]], int]:
-    """``(last run, its first ``limit`` records the read rules allow, records left out as unreadable)``.
-    ``run(fetch, timeout)`` runs the engine for its first ``fetch`` records. Refused ones (few: the engine
-    skips what ``refused_below`` lists) are dropped before anything is counted or cut, and a longer
-    list is read when they took places in it: whether a refused file matches must not show in a total, a page
-    or a "truncated". The engine runs and the read checks together end by the call's deadline."""
-    if call.expired():
-        return _Rows("", "", 124, "search_timeout"), [], 0
-    fetch = limit
-    while True:
-        rows = run(fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
-        records, unreadable = split(rows.text)
-        allowed, checked = _allowed_before(call.deadline, records, call.refuses)
-        if rows.error or rows.limit_reason or (checked and (
-                len(allowed) + unreadable >= limit or len(records) + unreadable < fetch)):
-            return rows, allowed[:limit], unreadable
-        if not checked or call.expired():
-            return rows._replace(exit_code=124, limit_reason="search_timeout"), allowed[:limit], unreadable
-        fetch *= 4
 
 
 def _tag_rg_stderr(text: str) -> str:

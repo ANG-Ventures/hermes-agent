@@ -3,7 +3,7 @@
 The engine must not read such a file at all: dropping its rows afterwards costs time per match, and a full
 output buffer or an early stop would show that there were some. It must leave out nothing else: a folder that
 has the name of a refused file (a ``.env`` virtualenv) is searched. What no path can state is left to the check
-on every row (``search._read_allowed``): device and process files, and files reached through a link (a
+on every row (``_read_allowed``): device and process files, and files reached through a link (a
 ``--follow`` in the user's ripgrep config).
 """
 
@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional
 
 from agent.file_safety import (
     _BLOCKED_PROJECT_ENV_BASENAMES, ReadRules, _resolve_target, deny_key, get_read_block_error, read_rules)
@@ -64,6 +64,52 @@ class SearchCall:
 def engine_seconds(deadline: float, limit: float) -> int:
     """How long an engine run may take when it and its read checks must end by ``deadline``, ``limit`` in all."""
     return max(1, math.ceil(deadline - time.monotonic() - (_CHECK_SECONDS if limit > 10 else 0)))
+
+
+# --- rows ---------------------------------------------------------------------------------------
+
+
+class _Rows(NamedTuple):
+    """One engine run: its stdout, its stderr, and how it ended."""
+    text: str
+    diagnostics: str
+    exit_code: int
+    limit_reason: Optional[str] = None
+    error: Optional[str] = None  # the reply cannot be read as rows at all
+
+
+def _allowed_before(deadline: float, records: list[tuple[str, str]],
+                    refused: Callable[[str], bool]) -> tuple[list[tuple[str, str]], bool]:
+    """``(the records the read rules allow, whether all of them were checked before deadline)``."""
+    allowed = []
+    for record in records:
+        if time.monotonic() >= deadline:
+            return allowed, False
+        if not refused(record[0]):
+            allowed.append(record)
+    return allowed, True
+
+
+def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple[list[tuple[str, str]], int]],
+                  limit: int, call: SearchCall) -> tuple[_Rows, list[tuple[str, str]], int]:
+    """``(last run, its first ``limit`` records the read rules allow, records left out as unreadable)``.
+    ``run(fetch, timeout)`` runs the engine for its first ``fetch`` records. Refused ones (few: the engine
+    skips what ``refused_below`` lists) are dropped before anything is counted or cut, and a longer
+    list is read when they took places in it: whether a refused file matches must not show in a total, a page
+    or a "truncated". The engine runs and the read checks together end by the call's deadline."""
+    if call.expired():
+        return _Rows("", "", 124, "search_timeout"), [], 0
+    fetch = limit
+    while True:
+        rows = run(fetch, engine_seconds(call.deadline, _SEARCH_SECONDS))
+        records, unreadable = split(rows.text)
+        allowed, checked = _allowed_before(call.deadline, records, call.refuses)
+        if rows.error or rows.limit_reason or (checked and (
+                len(allowed) + unreadable >= limit or len(records) + unreadable < fetch)):
+            return rows, allowed[:limit], unreadable
+        if not checked or call.expired():
+            return rows._replace(exit_code=124, limit_reason="search_timeout"), allowed[:limit], unreadable
+        fetch *= 4
 
 
 # --- places -------------------------------------------------------------------------------------
