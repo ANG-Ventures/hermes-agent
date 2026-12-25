@@ -15,7 +15,8 @@ from pathlib import Path, PurePosixPath
 
 from agent.runtime_cwd import process_cwd
 from agent.runtime_self_protection import split_entry
-from terminal_backends.config import _is_container_backend
+from terminal_backends.config import (
+    _in_sandbox_home, _is_container_backend, _is_unusable_container_cwd, translate_mounted_host_path)
 
 logger = logging.getLogger(__name__)
 
@@ -336,21 +337,60 @@ def _resolve_base_dir(
         if _terminal_env_type_for_task(task_id) == "ssh":
             return _resolve_ssh_path(".", task_id)
         container_paths = _uses_container_paths(task_id)
-    root = _authoritative_workspace_root(task_id) or (_container_default_cwd(task_id) if container_paths else None)
+    root = _authoritative_workspace_root(task_id)
     from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
-        # The process cwd is this host's directory, never the sandbox's: with no absolute in-sandbox anchor a
-        # relative path has nothing to resolve against.
+        # The process cwd is this host's directory, never the sandbox's. With no known working directory, use the
+        # one the sandbox's shell is in: a relative path would open there.
+        root = root or getattr(_live_or_started_env(task_id), "cwd", None)
         text = _host_text(root, container_paths, task_id) if root else ""
         if not posixpath.isabs(text):
             raise ValueError("Cannot resolve a relative path: the sandbox's working directory is not known. "
                              "Pass an absolute path.")
         return _anchor(text, os.getcwd, container_paths)
+    if container_paths and _bound_env_type(task_id) is None:
+        root = _container_workspace_root(root, task_id)
     # A backend's relative cwd is anchored to the process cwd once, here; a deleted process
     # cwd (removed worktree) falls back to home, like the terminal tool's _safe_getcwd.
     def _cwd() -> str:
         return process_cwd() or os.path.expanduser("~")
     return _anchor(_host_text(root or _cwd(), container_paths, task_id), _cwd, container_paths)
+
+
+def _container_workspace_root(root: str | None, task_id: str) -> str | None:
+    """*root* when the container has that directory, else the directory the task's next terminal command would run in.
+
+    The session's directory can be a folder of this host (a desktop workspace, ``TERMINAL_CWD``). When it is mounted
+    the host spelling is kept: the backend translates it (``Shell.expand_path``) and the path guards know it. When
+    it is not, the terminal ignores it, and the file tools must open files in the same place."""
+    try:
+        from tools.terminal_tool import (  # health: allow PLC0415 -- lazy like every tools.* import here
+            _get_env_config, _resolve_command_cwd, _under_refused_host_cwd, resolve_task_overrides, session_cwd_key,
+            tool_session_cwd)
+
+        config = _get_env_config()
+        host_shaped = root is not None and _is_unusable_container_cwd(root)
+        if not host_shaped and not config.get("docker_mount_cwd_to_workspace"):
+            return root or _container_default_cwd(task_id)
+        env = _live_or_started_env(task_id)
+        if root is not None:
+            mount = getattr(env, "host_cwd_mount", None) or "/workspace"
+            if mounted := translate_mounted_host_path(root, getattr(env, "host_cwd", None) or "", mount):
+                return root if posixpath.isabs(root) else mounted
+            # A container's own directory can look like a host one (``/home/node/app``): one the session's
+            # terminal reported is kept.
+            reported = root == tool_session_cwd(task_id) and root != resolve_task_overrides(task_id).get("cwd")
+            if not _under_refused_host_cwd(root, env) and (
+                    not host_shaped or _in_sandbox_home(root, env) or (reported and not os.path.isdir(root))):
+                return root
+        cwd = _resolve_command_cwd(
+            workdir=None, default_cwd=config["cwd"], session_key=session_cwd_key(task_id),
+            env_type=_terminal_env_type_for_task(task_id), mounted_host=getattr(env, "host_cwd", None), env=env)
+        return cwd if posixpath.isabs(cwd) else _container_default_cwd(task_id)
+    except Exception:
+        # Path resolution must not fail on a broken terminal config, like ``_container_default_cwd``.
+        logger.debug("container directory unavailable for task %s", task_id, exc_info=True)
+        return root
 
 
 def _container_default_cwd(task_id: str = "default") -> str | None:
@@ -423,7 +463,7 @@ def _path_resolution_warning(filepath: str, resolved: Path | PurePosixPath, task
             if not workspace_root:
                 return None
             if _uses_container_paths(task_id):
-                root = _normalize_without_host_deref(Path(_expand_tilde(workspace_root, task_id)))
+                root = _resolve_base_dir(task_id)
             else:
                 root = Path(_expand_tilde(workspace_root)).resolve()
         if resolved.is_relative_to(root):

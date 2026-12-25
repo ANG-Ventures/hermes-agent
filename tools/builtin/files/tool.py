@@ -12,6 +12,7 @@ import errno
 import json
 import logging
 import os
+import posixpath
 import re
 import stat
 import threading
@@ -173,38 +174,31 @@ _V4A_SINGLE_HEADER_RE = re.compile(r'^(\*\*\*\s*(Update|Add|Delete)\s+File:\s*)(
 _V4A_MOVE_HEADER_RE = re.compile(r'^(\*\*\*\s*Move\s+File:\s*)(.+?)\s*->\s*(.+)$', re.MULTILINE)
 
 
-def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_to_entry: dict,
-                                      file_ops, task_id: str = "default") -> str:
-    """Rewrite V4A file headers to the resolved host paths (host backends only).
+def _rewrite_v4a_patch_paths(patch: str, path_to_resolved: dict, path_to_entry: dict,
+                             file_ops, task_id: str = "default") -> str:
+    """Rewrite V4A file headers to the resolved paths, on every backend.
 
-    The shell layer must patch the SAME files ``patch_tool`` resolved for
-    locking/staleness, not re-resolve a relative header against its own cwd
-    (which can differ — the git-worktree cwd bug). Delete and Move headers take
+    The shell layer must patch the SAME files ``patch_tool`` resolved for the
+    guards, locking and staleness, not re-resolve a relative header against its own cwd
+    (the shared shell's: another task can have moved it). Delete and Move headers take
     ``path_to_entry``: they act on a symlink itself, never on its target.
 
-    In a hosted scope only a ``~`` header changes, to the sandbox's home; every other header is the
-    sandbox's to anchor and is sent as written.
+    A ``~`` header off this host names the backend's home: the hosted sandbox's declared one, else
+    left for the backend to expand.
     """
     from terminal_backends.hosted_scope import hosted_scope
-    hosted = hosted_scope() is not None
-    if not _file_ops_uses_host_paths(file_ops) and not hosted:
-        return patch
+    off_host = not _file_ops_uses_host_paths(file_ops)
 
     def _res(raw: str, entry: bool = False) -> str:
         raw = raw.strip()
-        if hosted:
-            return _hosted_tilde(raw, task_id) if raw.startswith("~") else raw
+        if raw.startswith("~") and (off_host or hosted_scope() is not None):
+            return _hosted_tilde(raw, task_id)
         return (path_to_entry if entry else path_to_resolved).get(raw) or raw
 
-    def _as_written(m: re.Match) -> bool:
-        return hosted and not any(g.strip().startswith("~") for g in m.groups()[1:])
-
     patch = _V4A_SINGLE_HEADER_RE.sub(
-        lambda m: m.group(0) if _as_written(m) else f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}",
-        patch)
+        lambda m: f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}", patch)
     return _V4A_MOVE_HEADER_RE.sub(
-        lambda m: m.group(0) if _as_written(m)
-        else f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
+        lambda m: f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
 
 
 def _is_blocked_device(filepath: str, base_dir: str | PurePath | None = None) -> bool:
@@ -467,8 +461,19 @@ def _special_file_kind(path) -> str | None:
                 "a special (non-regular) file")
 
 
+def _path_to_open(path: str, resolved: Path | PurePosixPath, file_ops) -> str:
+    """The path a read of *path* opens: *resolved*, the one the read check judged. A relative path is never sent
+    as given: the shared shell would open it in the directory another task left it in. Off this host a ``~`` path
+    is the backend's own home, which this host cannot name; the caller judges what it expands to."""
+    target = path if path.startswith("~") else str(resolved)
+    if target.startswith("~") and not _file_ops_uses_host_paths(file_ops):
+        expanded = file_ops._expand_path(target)
+        return posixpath.normpath(expanded) if posixpath.isabs(expanded) else target
+    return str(resolved)
+
+
 def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task_id: str,
-                             tail: int | None = None) -> str | None:
+                             tail: int | None = None, read_path: str | None = None) -> str | None:
     """Render an extractable document (.docx/.xlsx/.pdf/...) as paginated text.
 
     Returns the JSON result, a tool_error for an actionable extraction failure
@@ -498,11 +503,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
             sync_manager.sync(force=True)
         except Exception:  # health: allow BLE001 -- a failed push leaves the read to report what the sandbox has
             logger.debug("Archive sync before read failed for %s", path, exc_info=True)
-    # The sandbox resolves its own ``~`` and cwd: _resolved expanded them with the host's, so a sandbox
-    # gets the path as the model gave it, like the ordinary read in read_file_tool.
-    byte_path = str(_resolved) if _file_ops_uses_host_paths(file_ops) else path
     try:
-        binary = file_ops.read_file_bytes(byte_path, max_bytes=MAX_DOCUMENT_BYTES)
+        binary = file_ops.read_file_bytes(read_path or str(_resolved), max_bytes=MAX_DOCUMENT_BYTES)
         if binary.error or binary.base64_content is None:
             raise ExtractionError(binary.error or "Document bytes unavailable")
         document_bytes = base64.b64decode(binary.base64_content, validate=True)
@@ -728,7 +730,12 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if refused_or_listed is not None:
             return refused_or_listed
 
-        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail)
+        file_ops = _get_file_ops(task_id)
+        read_path = _path_to_open(path, _resolved, file_ops)
+        if read_path != str(_resolved) and (block_error := get_read_block_error(read_path)):
+            return tool_error(block_error)
+
+        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail, read_path=read_path)
         if extracted is not None:
             return extracted
 
@@ -743,8 +750,6 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         cached_not_found = _check_not_found_cache("read", resolved_str, task_id)
         if cached_not_found is not None:
             return cached_not_found
-        file_ops = _get_file_ops(task_id)
-        read_path = resolved_str if _file_ops_uses_host_paths(file_ops) else path
         offset = tail_offset(file_ops, read_path, tail, offset)
 
         # Dedup: identical (path, offset, limit) on an unchanged file returns a
@@ -1204,7 +1209,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 if patch is None:
                     return tool_error(PATCH_SHAPE_ERROR)
                 result = file_ops.patch_v4a(
-                    _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
+                    _rewrite_v4a_patch_paths(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
 
             result_dict = result.to_dict()
             if stale_warnings:
