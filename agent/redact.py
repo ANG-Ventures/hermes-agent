@@ -32,7 +32,8 @@ from agent.redact_credential_stores import (
 )
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
-    _SECRET_HEADER_JSON_UNTERMINATED_RE, is_reference_value, json_header_value_is_credential,
+    _SECRET_HEADER_JSON_UNTERMINATED_RE, auth_field_value_is_credential, is_authorization_key, is_reference_value,
+    json_header_value_is_credential, redact_escaped_authorization_fields,
     redact_authorization_headers, redact_cookie_assignments, redact_header_credentials,
 )
 from agent.redact_partial_keys import _redact_partial_private_keys
@@ -623,6 +624,8 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
         return False
     if check_keyword and not _key_has_secret_keyword(key):
         return False
+    if is_authorization_key(key):
+        return auth_field_value_is_credential(value)
     # A shell rc's ``SSH_AUTH_SOCK=$HOME/.ssh/agent.sock`` is configuration the agent must keep
     # readable; only password-class keys mask a path/variable reference.
     password_key = _has_word_bounded_keyword(key, _PASSWORD_KEY_RE) or _has_password_keyword(key)
@@ -658,6 +661,7 @@ _JSON_KEY_NAMES = (
     r"(?:api_?[Kk]ey|token|secret|password|pgpassword|mysql_pwd|sshpass|access_token|refresh_token|auth_token|bearer"
     r"|secret_value|raw_secret|secret_input|key_material|client[_.\-]?key[_.\-]?data"
     r"|passkey|torrent_pass|cookies?|mam_?id|cf_clearance|pass"
+    r"|(?:proxy[_\-]?)?authorization"
     rf"|{_KEY_QUALIFIED_NAME})"
 )
 _JSON_FIELD_RE = re.compile(rf'("{_JSON_KEY_NAMES}")\s*:\s*"([^"]+)"', re.IGNORECASE)
@@ -696,6 +700,8 @@ _PYTHON_REPR_SECRET_KEYS = frozenset({
     "credential",
     "credentials",
     "authorization",
+    "proxy-authorization",
+    "proxy_authorization",
     "bearer",
     "secret_value",
     "raw_secret",
@@ -735,7 +741,7 @@ _PYTHON_REPR_CREDENTIAL_SUFFIXES = (
     "credentials",
 )
 _PYTHON_REPR_FIELD_RE = re.compile(
-    r"'(?P<key>[A-Za-z_][A-Za-z0-9_]*)'(?P<sep>\s*:\s*)"
+    r"'(?P<key>(?i:proxy-authorization)|[A-Za-z_][A-Za-z0-9_]*)'(?P<sep>\s*:\s*)"
     r"(?:"
     r"(?P<single_prefix>[bB]?)'(?P<single_value>(?:\\.|[^'\\])+)'"
     r"|(?P<double_prefix>[bB]?)\"(?P<double_value>(?:\\.|[^\"\\])+)\""
@@ -1739,8 +1745,11 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             text = pattern.sub(lambda m: _redact_unterminated_json_string_value(m, mask=mask), text)
         redact_json = _assignment_sub(lambda g: f'{g[0]}: "{mask(g[1])}"', check_keyword=False)
         text = _JSON_FIELD_RE.sub(
-            lambda m: m.group(0) if m.group(1)[1:-1].lower() == "apikey" else redact_json(m), text)
+            # decided by the header pass above, whose value match reads past an escaped quote
+            lambda m: m.group(0) if m.group(1)[1:-1].lower() == "apikey" or is_authorization_key(m.group(1))
+            else redact_json(m), text)
         if '\\"' in text:
+            text = redact_escaped_authorization_fields(text, mask)
             text = _JSON_FIELD_ESCAPED_RE.sub(
                 _assignment_sub(lambda g: f'{g[0]}: {g[1]}"{mask(g[2])}{g[1]}"', check_keyword=False), text)
         text = _JSON_ANY_KEY_FIELD_RE.sub(lambda m: _redact_json_affixed_key(m, mask), text)

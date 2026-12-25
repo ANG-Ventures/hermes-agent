@@ -216,3 +216,60 @@ def test_credential_in_mapping_key_does_not_erase_safe_siblings():
     assert list(out["counts"].values()) == ["one call"]
     assert token not in json.dumps(out)
     assert _settled(out)
+
+
+_AUTH_VALUES = [
+    "Bearer " + "opaqueCred1234567890abcd",
+    "Basic " + "dXNlcjpwYXNzd29yZA==",
+    'Digest username="u", response="' + "6629fae49393a05397450978507c4ef1" + '"',
+    "short7",
+]
+_AUTH_KEYS = ["Authorization", "authorization", "AUTHORIZATION", "aUtHoRiZaTiOn",
+              "Proxy-Authorization", "proxy-authorization", "PROXY-AUTHORIZATION", "proxy_authorization"]
+_NEIGHBOURS = {"Accept": "application/json", "User-Agent": "hermes/1.0", "X-Request-Id": "req-42",
+               "authorization_endpoint": "https://idp.example/authorize", "authorized": "yes", "author": "ace"}
+
+
+def _secret_part(value):
+    return value.split('response="')[-1].split(" ")[-1].rstrip('"')
+
+
+@pytest.mark.parametrize("value", _AUTH_VALUES)
+@pytest.mark.parametrize("key", _AUTH_KEYS)
+def test_authorization_header_is_masked_and_neighbours_are_untouched(key, value):
+    payload = {"request": {"headers": {key: value, **_NEIGHBOURS}, "hops": [{"headers": {key: value}}]}, "status": 401}
+    out = redact_structured(payload)
+    assert _secret_part(value) not in json.dumps(out)
+    assert out["request"]["headers"].keys() == payload["request"]["headers"].keys()
+    assert {k: out["request"]["headers"][k] for k in _NEIGHBOURS} == _NEIGHBOURS
+    assert out["status"] == 401
+    assert _settled(out)
+
+
+@pytest.mark.parametrize("value", _AUTH_VALUES)
+@pytest.mark.parametrize("key", _AUTH_KEYS)
+def test_sibling_key_lists_mask_authorization_too(key, value):
+    from agent.redact import is_secret_field_name, redact_sensitive_json
+
+    headers = {"headers": {key: value, **_NEIGHBOURS}}
+    doc = json.dumps(headers)
+    outs = {
+        "leaf": json.dumps(redact_sensitive_json(headers, force=True)),
+        "json": redact_sensitive_text(doc, force=True),
+        "log line": redact_sensitive_text("sent " + doc, force=True),
+        "json in json": redact_sensitive_text(json.dumps({"output": doc}), force=True),
+        "repr": redact_sensitive_text(repr(headers), force=True),
+    }
+    for shape, out in outs.items():
+        assert _secret_part(value) not in out, (shape, out)
+        for kept in _NEIGHBOURS.values():
+            assert kept in out, (shape, out)
+    assert json.loads(outs["log line"].removeprefix("sent ")).keys() == headers.keys()
+    assert json.loads(json.loads(outs["json in json"])["output"]).keys() == headers.keys()
+    assert is_secret_field_name(key)
+
+
+@pytest.mark.parametrize("value", ["Bearer ${API_TOKEN}", "Bearer $(gh auth token)", "Bearer ***"])
+def test_authorization_reference_or_masked_value_is_kept(value):
+    payload = {"headers": {"Authorization": value, "Proxy-Authorization": value}}
+    assert redact_structured(payload) == payload
