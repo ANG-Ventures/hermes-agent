@@ -41,6 +41,9 @@ _MAX_TOKENS = 4096      # of fact text in one answer, for up to 20 documents; mo
 _FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and every imported row also has as a tag
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
+_SELECT_MAX = 10_000    # POST /ext/fleet/select names at most this many
+_SELECT_CHARS = (3, 500)   # the route refuses shorter and longer texts
+_SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -264,6 +267,19 @@ class HindsightClient(_DirectRestMem0Client):
             rows.setdefault(doc, {"id": doc, "memory": "", "metadata": {}})
         whole = not page.get("next_cursor") and len(docs) >= int(page.get("total") or 0)
         return list(rows.values()), complete and hidden_complete and whole
+
+    def select(self, text: str, limit: int) -> Optional[dict]:
+        """``total`` facts in the bank, the ``count`` that hold ``text`` (forgotten and superseded ones too),
+        and the ``ids`` of the first ``limit``: the store searches, nothing is read here. None: switched off."""
+        if not self._curate:
+            return None
+        if not text:
+            raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
+                                                   "operator-CLI action, not an agent tool.")
+        if len(text.strip()) < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
+            raise Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*_SELECT_CHARS))
+        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S,
+                             body={"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)})
 
     def get(self, memory_id):
         """The document as one row, {} when there is none. Forgotten = its facts are all invalidated."""

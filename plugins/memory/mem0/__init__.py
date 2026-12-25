@@ -3262,6 +3262,9 @@ class Mem0MemoryProvider(MemoryProvider):
             super().__init__(rows)
             self.rows = rows
 
+    class FilterRefused(ValueError):
+        """The store cannot apply this filter as one text; the message says why."""
+
     def _read_scope(self, client) -> list:
         """The FULL configured user-wide scope, or raise ScopeTruncated.
 
@@ -3309,6 +3312,20 @@ class Mem0MemoryProvider(MemoryProvider):
         if not f or f in ("*", "all", "everything"):
             return list(allm)
         return [m for m in allm if f in str(m.get("memory", "")).lower()]
+
+    def _match(self, client, filter_arg: str) -> tuple:
+        """(the matching memories, how many match, how many there are). A store that can apply the filter
+        itself (Hindsight with ``hindsight_curate``) names single facts, up to the mass floor: more are
+        refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
+        select = getattr(client, "select", None)
+        text = filter_arg or ""   # as written: a space at its end is a word's end
+        got = select("" if text.strip().lower() in ("", "*", "all", "everything") else text,
+                     int(self._destructive_cfg["absolute_mass_floor"])) if select else None
+        if got is not None:
+            return [{"id": i} for i in got["ids"]], got["count"], got["total"]
+        allm = self._read_scope(client)
+        matches = self._resolve_filter(client, filter_arg, allm)
+        return matches, sum(1 for m in matches if self._mem_id(m)), len(allm)
 
     def _in_scope_total(self, client) -> int:
         """C8a denominator: ALWAYS the full configured user-wide scope count."""
@@ -3609,7 +3626,9 @@ class Mem0MemoryProvider(MemoryProvider):
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
         try:
-            allm = self._read_scope(client)
+            matches, count, total = self._match(client, args.get("filter", ""))
+        except self.FilterRefused as e:
+            return tool_error(str(e))
         except self.ScopeTruncated as e:
             msg = (f"refused: the in-scope store read was truncated at {e.rows} rows, so a "
                    "by-filter match and the mass-guard total would be wrong. Find the "
@@ -3619,14 +3638,15 @@ class Mem0MemoryProvider(MemoryProvider):
                         "memory's id from the forget ledger (mem0-destructive-ledger.jsonl) "
                         "or an operator lookup, then call mem0_delete with that memory_id.")
             return tool_error(msg)
-        matches = self._resolve_filter(client, args.get("filter", ""), allm)
         ids = [self._mem_id(m) for m in matches if self._mem_id(m)]
-        total = len(allm)
 
         # C8a catastrophe floor — refuse with NO token, for BOTH verbs.
-        is_mass, why = self._mass_check(len(ids), total)
+        is_mass, why = self._mass_check(count, total)
         if is_mass:
             return tool_error(why)
+        if count > len(ids):  # a raised absolute_mass_floor lets more through than the store names at once
+            return tool_error(f"refused: {count} memories match and the store names {len(ids)} at a time. "
+                              "Use a narrower filter.")
 
         if not token and not ids:
             return json.dumps({"tool": f"mem0_{op}", "dry_run": True, "count": 0,
@@ -3658,7 +3678,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).
-        is_mass, why = self._mass_check(len(ids), total)
+        is_mass, why = self._mass_check(count, total)
         if is_mass:
             return tool_error(why)
         cap_err = self._cap_check(op, len(ids), force=force)

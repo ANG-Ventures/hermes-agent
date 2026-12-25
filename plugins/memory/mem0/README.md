@@ -162,8 +162,13 @@ On `backend: hindsight` (`hindsight_backend.py`):
   A statement that was saved again or restored after the correction is not in the list. No text is shown: a reply would keep a
   copy of what is being deleted. A token is good for one operation, on the memories as they were shown: one that is written
   anew in between is refused. The chain counts against the soft and hourly caps; the reply has `linked`
-  (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
-  delete by id up to the hard ceiling (100); the ledger row says `force`.
+  (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap
+  (25) of a delete by id up to the hard ceiling (100); the ledger row says `force`.
+- **By filter** (needs `hindsight_curate`): the store applies the filter, so the preview and the confirmed run work at any
+  size. A match is one fact that holds the text, live, forgotten or superseded, not the turn around it, and `count`,
+  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
+  are refused without a request, and the store refuses them too. Without the switch the plugin reads the whole store first and
+  refuses above 100,000 rows.
 - **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
   being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves

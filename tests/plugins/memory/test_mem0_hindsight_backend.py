@@ -161,6 +161,9 @@ class _Hindsight(_Fake):
         if (method, path) == ("POST", "/ext/fleet/recall"):
             return 200, {"results": [{**f, "scores": {"final": 0.5}} for f in self.facts.values()
                                      if f["state"] == "valid"]}
+        if (method, path) == ("POST", "/ext/fleet/select"):
+            hits = sorted(f"fact:{k}" for k, f in self.facts.items() if body["text"].lower() in f["text"].lower())
+            return 200, {"total": len(self.facts), "count": len(hits), "ids": hits[:body["limit"]]}
         if (method, path) == ("POST", "/ext/fleet/linked"):
             out = {"ambiguous": 0, "unattributed": 0, "ids": [], **self.links.get(body["id"], {})}
             return 200, {**out, "about": {i: {"saved": "2026-12-22", "live": bool(self.live(i)), "version": self.version.get(i, "v")}
@@ -952,6 +955,80 @@ def test_the_hosted_client_is_not_said_to_ignore_the_flag(stores, make, monkeypa
     p = make("mem0")
     monkeypatch.setattr(p, "_get_client", Hosted)
     assert "note" not in _call(p, "mem0_delete", memory_id="new", delete_linked=True) and calls == [("new", True)]
+
+
+# ---------------------------------------------------------------- by filter, applied by the store (hindsight_curate)
+@pytest.fixture
+def big(stores, make, monkeypatch):
+    """1,500 one-fact documents and one turn, with a provider that may read 1,000 rows at most."""
+    _, hs, _ = stores
+    for i in range(1500):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    hs.retain({"document_id": "turn", "content": "the old Door Code\nthe UPS is a PR3000"})
+    monkeypatch.setattr(Mem0MemoryProvider, "_DESTRUCTIVE_LIST_LIMIT", 1000)
+    hs.calls.clear()
+    return make("hindsight", hindsight_curate=True), hs
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_by_filter_takes_the_matching_fact_whatever_the_size_of_the_store(big, stores, tool):
+    p, hs = big
+    dry = _call(p, tool, filter="door code")
+    assert (dry["dry_run"], dry["count"], dry["total_in_scope"]) == (True, 1, 1502)
+    assert dry["preview"] == [{"id": next(f"fact:{k}" for k, f in hs.facts.items() if "Door" in f["text"])}]
+    assert [c[1] for c in hs.calls] == ["/ext/fleet/select"]   # nothing else is read
+    out = _call(p, tool, filter="door code", confirm_token=dry["confirm_token"])
+    assert out["results"][0]["outcome"] in ("forgotten", "deleted") and hs.live("turn") == ["the UPS is a PR3000"]
+    assert "token" in _call(p, tool, filter="door code", confirm_token=dry["confirm_token"])["error"]
+    assert [(r["outcome"], r["document_id"]) for r in _ledger(stores[2]) if r["outcome"] == "pending"] == [("pending", "turn")]
+
+
+def test_the_floor_the_caps_and_the_token_hold_for_a_filter_the_store_applies(big):
+    p, hs = big
+    assert "mass" in _call(p, "mem0_delete", filter="fact")["error"]
+    p._destructive_cfg["absolute_mass_floor"] = 1200
+    p._destructive_cfg["max_bulk_forget_force"] = 5
+    assert "exceeds the absolute ceiling" in _call(p, "mem0_delete", filter="fact 14")["note"]
+    dry = _call(p, "mem0_forget", filter="fact 14")
+    assert "exceeds the ceiling" in _call(p, "mem0_forget", filter="fact 14", force=True,
+                                          confirm_token=dry["confirm_token"])["error"]
+    dry = _call(p, "mem0_delete", filter="fact 1499")
+    hs.retain({"document_id": "late", "content": "fact 1499 again"})
+    assert "TOCTOU" in _call(p, "mem0_delete", filter="fact 1499", confirm_token=dry["confirm_token"])["error"]
+    assert _call(p, "mem0_delete", filter="no such text")["count"] == 0
+    assert len(hs.docs) == 1502
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_a_filter_that_names_everything_or_next_to_nothing_never_reaches_the_store(big, tool):
+    p, hs = big
+    for everything in ("", "  ", "\n", "*", " ALL ", "everything"):
+        assert "mass" in _call(p, tool, filter=everything)["error"]
+    for text in ("f", " fa ", "x" * 501, "fa\0ct"):
+        assert "3 to 500 characters" in _call(p, tool, filter=text)["error"]
+    assert not hs.calls
+
+
+def test_a_filter_is_matched_as_written(big):
+    p, _ = big
+    assert _call(p, "mem0_forget", filter="oor code")["count"] == 1
+    assert _call(p, "mem0_forget", filter=" oor code").get("count", 0) == 0
+
+
+def test_a_filter_on_superseded_facts_forgets_nothing_and_costs_nothing(big):
+    p, hs = big
+    fact = next(f for f in hs.facts.values() if "Door" in f["text"])
+    fact.update(state="invalidated", invalidation_reason="superseded_by:x")
+    dry = _call(p, "mem0_forget", filter="door code")
+    out = _call(p, "mem0_forget", filter="door code", confirm_token=dry["confirm_token"])
+    assert (out["forgotten"], out["results"][0]["outcome"]) == (0, "nothing_changed") and p._velocity_count("forget") == 0
+
+
+def test_a_match_the_store_does_not_name_in_full_is_refused(big, monkeypatch):
+    p, _ = big
+    p._destructive_cfg["absolute_mass_floor"] = 5000
+    monkeypatch.setattr(hindsight_backend, "_SELECT_MAX", 100)
+    assert "narrower" in _call(p, "mem0_forget", filter="fact 1")["error"]
 
 
 # ---------------------------------------------------------------- default and config
