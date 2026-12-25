@@ -926,3 +926,20 @@ def test_retiring_counts_against_the_hourly_forget_limit(stores, make):
     _save(hs, "old", OLD)
     out = make("hindsight", supersedes_retires=True, max_forget_per_hour=0).remember(NEW, supersedes=OLD)
     assert "hourly forget limit" in out["not_retired"] and hs.live("old") == [OLD]
+
+
+@pytest.mark.parametrize("status,verdict", [(200, True), (404, False), (403, False)])
+def test_the_pages_probe_asks_the_store_in_use(stores, make, status, verdict):
+    """``GET /pages`` tells whether the no-log header is honoured. With backend hindsight it goes to
+    Hindsight with Hindsight's key, never to mem0; 404 = the app's /pages switch is off."""
+    mem0, hs, _ = stores
+    real = hs.handle
+    hs.handle = lambda method, path, body, params: (
+        (status, {"topics": []}) if (method, path) == ("GET", "/pages") else real(method, path, body, params))
+    client = make("hindsight")._get_client()
+    assert client.recall_log_suppressible() is verdict
+    assert client.recall_log_suppressible() is verdict           # one probe per key
+    probes = [h for m, p, _, _, h in hs.calls if (m, p) == ("GET", "/pages")]
+    assert [h.get("Authorization") for h in probes] == ["Bearer hs-key"]
+    assert not [h for h in probes if "X-Api-Key" in {k.title() for k in h}]
+    assert mem0.calls == []

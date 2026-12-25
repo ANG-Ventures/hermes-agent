@@ -121,6 +121,11 @@ class HindsightClient(_DirectRestMem0Client):
             # No response body: a 422 echoes the text it rejected.
             raise RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}") from None
 
+    def _pages_credential(self):
+        """Hindsight serves mem0's ``GET /pages`` to its admin key only, the key whose no-log header it honours.
+        404 while the app's switch for it is off."""
+        return self._key, {"Authorization": f"Bearer {self._key}"}
+
     @staticmethod
     def _object_missing(error: urllib.error.HTTPError) -> bool:
         """True for v1.3.2's own "no such document / memory unit" 404. An unknown route or bank, or a
