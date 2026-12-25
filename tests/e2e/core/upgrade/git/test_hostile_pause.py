@@ -43,7 +43,9 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -88,12 +90,18 @@ _SLOW_DEPS = f"""    {_DEPS_MARK}
 @pytest.fixture(scope="module")
 def w() -> Iterator[G.World]:
     """A SHORT root: the gateway's AF_UNIX control socket lives under ``$HERMES_HOME``."""
-    with I.install_root("hz") as root, G.world(root, base=I.head_sha()) as world:
-        cfg_path = world.sb.hermes_home / "config.yaml"
-        cfg = (yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.is_file() else None) or {}
-        cfg["updates"] = {**(cfg.get("updates") or {}), "check": False}
-        cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-        yield world
+    base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    root = Path(tempfile.mkdtemp(prefix="hz", dir=base))
+    try:
+        with G.world(root, base=I.head_sha()) as world:
+            cfg_path = world.sb.hermes_home / "config.yaml"
+            cfg = (yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig")) if cfg_path.is_file() else None) or {}
+            cfg["updates"] = {**(cfg.get("updates") or {}), "check": False}
+            cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+            yield world
+    finally:
+        if not os.environ.get("HERMES_E2E_KEEP_ROOT"):
+            shutil.rmtree(root, ignore_errors=True)
 
 
 # -- helpers ---------------------------------------------------------------------------------------
