@@ -158,7 +158,23 @@ def test_signing_the_vector_call_gives_the_vector_credential_and_it_verifies_for
 @pytest.mark.parametrize("entry", CALL["refused"], ids=lambda entry: entry["name"])
 def test_a_call_whose_credential_does_not_verify_is_refused_for_its_reason(entry):
     assert _verify_call(**entry["set"]) == [entry["reason"]]
-    assert _verify_call(credential="test-1 1798261400000 caf\u00e9") == MISMATCH   # a mac that is not ASCII
+    not_ascii = " ".join(CALL["credential"].split(" ")[:4] + ["caf\u00e9"])     # a mac that is not ASCII
+    assert _verify_call(credential=not_ascii) == MISMATCH
+
+
+@pytest.mark.parametrize("entry", CALL["refused"], ids=lambda entry: entry["name"])
+def test_a_call_is_refused_before_its_body_is_read_unless_only_the_body_is_wrong(entry):
+    """The caller is known from the header and the body's stated length: every refusal but the one of a body that
+    is not the signed one, at the signed length, is given with no byte of the body."""
+    call = {**CALL, "now_ms": CALL["at_ms"], **entry["set"]}
+    unread = wire.verify_call_header(call["credential"], call["call"], len(call["body"]), KEYS, call["now_ms"])
+    if entry["reason"].startswith("body_sha256"):
+        assert unread == []
+        assert wire.verify_call_body(call["credential"], call["body"].encode("ascii")) == [entry["reason"]]
+    else:
+        assert unread == [entry["reason"]]
+    assert wire.verify_call_header(CALL["credential"], CALL["call"], len(CALL["body"]), KEYS, CALL["at_ms"]) == []
+    assert wire.verify_call_body(CALL["credential"], CALL["body"].encode("ascii")) == []
 
 
 # ---- the copy stream

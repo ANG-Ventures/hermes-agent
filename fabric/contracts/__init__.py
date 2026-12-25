@@ -34,6 +34,8 @@ from .wire import (
     sign_grant,
     validate,
     verify_call,
+    verify_call_body,
+    verify_call_header,
     verify_grant,
 )
 
@@ -62,5 +64,7 @@ __all__ = [
     "sign_grant",
     "validate",
     "verify_call",
+    "verify_call_body",
+    "verify_call_header",
     "verify_grant",
 ]
