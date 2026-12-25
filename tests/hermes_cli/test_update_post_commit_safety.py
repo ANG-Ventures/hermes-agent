@@ -294,7 +294,7 @@ _ZIP_PARENT = textwrap.dedent('''
     sys.path.insert(0, root_checkout)
     cell = Path(cell)
     calls = cell / "parent-resume-calls.jsonl"
-    from hermes_cli import main as hermes_main, update_cmd, update_inventory, update_receipt
+    from hermes_cli import main as hermes_main, update_cmd, update_inventory, update_owning_install, update_receipt
     hermes_main.PROJECT_ROOT = cell / "source"
     receipts = update_receipt._receipt_dir()
     receipts.mkdir(parents=True, exist_ok=True)
@@ -304,6 +304,9 @@ _ZIP_PARENT = textwrap.dedent('''
     def no_inventory():
         raise RuntimeError("the host's runtime inventory is not part of this probe")
     update_inventory.collect_runtime_inventory = no_inventory
+    # Run from a checkout's own .venv, the fake tree reads as a redirected install (conftest stubs
+    # this in-process; this is a child).
+    update_owning_install.retarget_to_owning_install = lambda project_root: None
     hermes_main._update_preflight_handled = lambda args: False
     hermes_main._install_hangup_protection = lambda **kwargs: None
     hermes_main._finalize_update_output = lambda state: None

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -210,21 +211,23 @@ def test_a_marker_written_by_another_process_is_seen_at_the_next_read(root):
     assert cfg.get_env_value("MH2_KEY") == "from-the-ops-home"
 
 
-def test_a_marker_is_seen_when_its_folders_time_does_not_move(root):
+def test_a_marker_is_seen_when_its_folders_stat_does_not_move(root, monkeypatch):
     """Not every filesystem touches a folder's time when a file is added to it, and two changes can
-    share one tick of its clock: the marker file's own stat is part of what is compared."""
+    share one tick of its clock: the marker file's own stat is part of what is compared. The folder's
+    stat is held still here, because tmpfs and xfs also change a folder's size with its entries."""
     folder = pre.run_elsewhere_dir(root)
     folder.mkdir()
     (folder / "dev.json").write_text("{}", encoding="utf-8")
+    settled = time.time() - 3600  # long enough ago for the kept answer to be relied on
+    os.utime(folder, (settled, settled))
+    before, real_stat = os.stat(folder), os.stat
+    monkeypatch.setattr(pre.os, "stat", lambda path, *args, **kwargs: (
+        before if str(path) == str(folder) else real_stat(path, *args, **kwargs)))
     assert cfg.get_env_value("MH2_KEY") == "from-the-ops-home"
-    before = os.stat(folder)
     marker = folder / "ops.json"
     for change, expected in ((lambda: marker.write_text("{}", encoding="utf-8"), None),
                              (marker.unlink, "from-the-ops-home")):
         change()
-        os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
-        after = os.stat(folder)
-        assert (after.st_mode, after.st_size, after.st_mtime_ns) == (before.st_mode, before.st_size, before.st_mtime_ns)
         assert cfg.get_env_value("MH2_KEY") == expected
 
 

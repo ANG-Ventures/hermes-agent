@@ -181,8 +181,22 @@ def test_aborted_final_edge_write_leaves_zero_state(tmp_path):
     assert (got["cards"], got["edges"]) == (EXPECTED_CARDS, EXPECTED_EDGES)
 
 
+def test_write_lock_held_elsewhere_is_refused(tmp_path):
+    path = tmp_path / "stage.db"
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    conn = sqlite3.connect(path, timeout=0)
+    with pytest.raises(StageStateError, match="could not take the write lock"):
+        stage(conn)
+    conn.close()
+    holder.execute("ROLLBACK")
+    holder.close()
+    assert raw(path) == {"objects": []}
+
+
 def test_race_two_connections_one_winner(tmp_path):
-    for i, timeout in enumerate((5.0, 5.0, 0.0, 0.0)):
+    # With no busy timeout the loser's BEGIN can fail the winner's COMMIT (both then write nothing).
+    for i, timeout in enumerate((5.0, 5.0)):
         path = tmp_path / f"race{i}.db"
         sqlite3.connect(path).close()
         barrier = threading.Barrier(2)

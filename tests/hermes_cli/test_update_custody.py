@@ -410,23 +410,29 @@ def test_no_build_descendant_outlives_the_build_call(repo, tmp_path, monkeypatch
     assert not late.exists(), "a build descendant kept writing after the build call returned"
 
 
-def _late_writer(late: Path, *, detach: bool = False, delay: float = 2.0) -> str:
+def _late_writer(late: Path, *, delay: float = 2.0) -> str:
     """Python source for a build descendant that writes ``late`` after ``delay`` seconds, holding
-    no inherited fd and no pipe (so nothing but a kill stops it); ``detach`` starts its own session."""
-    detach_code = "os.setsid(); " if detach else ""  # windows-footgun: ok - the callers are POSIX-only
-    return (f"import os, pathlib, time; {detach_code}os.closerange(3, 4096); "
+    no inherited fd and no pipe (so nothing but a kill stops it)."""
+    return (f"import os, pathlib, time; os.closerange(3, 4096); "
             f"time.sleep({delay}); pathlib.Path({str(late)!r}).touch()")
 
 
-def _heartbeat_writer(beat: Path) -> str:
-    """Python source for a detached build writer (own session, no inherited fd) that rewrites
+def _heartbeat_writer(beat: Path, *, detach: bool = True) -> str:
+    """Python source for a build writer (its own session if ``detach``; no inherited fd) that rewrites
     ``beat`` with ``"<pid> <n>"`` every 0.1 s. Each beat lands via a temp file + ``os.replace``:
     custody SIGKILLs this writer at an arbitrary instant, and an in-place ``write_text`` killed
     between its truncating open and its write leaves ``beat`` empty, so the test could no longer
     read the pid back out of it."""
-    return (f"import os, pathlib, time; os.setsid(); os.closerange(3, 4096); p = pathlib.Path({str(beat)!r})\n"  # windows-footgun: ok - Linux-only callers
+    detach_code = "os.setsid(); " if detach else ""  # windows-footgun: ok - Linux-only callers
+    return (f"import os, pathlib, time; {detach_code}os.closerange(3, 4096); p = pathlib.Path({str(beat)!r})\n"
             "t = p.with_name(p.name + '.tmp')\n"
             "for i in range(300):\n    t.write_text(f'{os.getpid()} {i}'); os.replace(t, p); time.sleep(0.1)")
+
+
+def _assert_stopped(beat: Path, message: str) -> None:
+    seen = beat.read_text(encoding="utf-8")
+    time.sleep(1)
+    assert beat.read_text(encoding="utf-8") == seen, message
 
 
 def _node_starting(writer: str, *, then: str) -> list[str]:
@@ -580,12 +586,13 @@ def test_a_detached_grandchild_outliving_node_dies_before_the_build_returns(repo
     """N13/L1: a descendant that left node's process group (its own session) and outlives node
     is still killed before the build call returns: Linux through the subreaper, elsewhere
     through the recorded descendant tree."""
-    late = tmp_path / "late"
-    node = _node_starting(_late_writer(late, detach=True), then="time.sleep(1.2)")
+    beat = tmp_path / "beat"
+    # Node outlives the writer's start by several of the launcher's 0.5 s ``ps`` samples.
+    node = _node_starting(_heartbeat_writer(beat), then=(
+        f"import os\nwhile not os.path.exists({str(beat)!r}): time.sleep(0.1)\ntime.sleep(3)"))
     launcher = _launch_in_custody(repo, tmp_path, node, platform=platform)
     assert launcher.wait(timeout=30) == 0
-    time.sleep(3)
-    assert not late.exists(), "a detached build descendant kept writing after the build call returned"
+    _assert_stopped(beat, "a detached build descendant kept writing after the build call returned")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX signals + /proc")
@@ -594,14 +601,16 @@ def test_a_terminated_launcher_takes_node_and_its_descendants_with_it(repo, tmp_
     node, and what node started is killed too, before the launcher exits."""
     import signal
 
-    late = tmp_path / "late"
-    node = _node_starting(_late_writer(late), then="time.sleep(30)")
+    beat = tmp_path / "beat"
+    node = _node_starting(_heartbeat_writer(beat, detach=False), then="time.sleep(30)")
     launcher = _launch_in_custody(repo, tmp_path, node, start_new_session=True)
-    time.sleep(1)
+    deadline = time.monotonic() + 20
+    while not beat.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert beat.exists(), "the writer never started"
     launcher.send_signal(signal.SIGTERM)
     assert launcher.wait(timeout=20) == 128 + signal.SIGTERM
-    time.sleep(3)
-    assert not late.exists(), "a build descendant kept writing after its launcher was terminated"
+    _assert_stopped(beat, "a build descendant kept writing after its launcher was terminated")
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc fd listing")

@@ -352,14 +352,24 @@ class StatusReporter:
             self._confirming = asyncio.get_running_loop().create_task(self._confirm())
             # Unread when every caller was cancelled, the loop would log the error's text.
             self._confirming.add_done_callback(consume_detached_task_result)
-        return await asyncio.shield(self._confirming)
+        return await self._wait_uncancelled(self._confirming)
+
+    @staticmethod
+    async def _wait_uncancelled(work: asyncio.Future[_T]) -> _T:
+        """The result of *work*, which a cancel of this caller leaves running. Not ``asyncio.shield``:
+        since Python 3.14 it hands an error that comes after the cancel to the loop's exception
+        handler, text and all, even when a callback has read it."""
+        await asyncio.wait({work})
+        return work.result()
 
     async def _confirm(self) -> bool:
         taking = self._submit(acquire_scoped_lock, _LOCK_SCOPE, self._target.url)
         try:
-            acquired, _holder = await asyncio.shield(asyncio.wrap_future(taking))
+            answer = asyncio.wrap_future(taking)
+            answer.add_done_callback(consume_detached_task_result)  # unread after a cancel, as in _outlast
+            acquired, _holder = await self._wait_uncancelled(answer)
         except asyncio.CancelledError:
-            # Callers wait through a shield; this is the loop's shutdown, after which nothing on
+            # A cancelled caller leaves this running; this is the loop's shutdown, after which nothing on
             # it runs, so the thread releases, and only the thread: a watcher still waiting for
             # its last report must not release as well.
             was_sender, self._is_sender = self._is_sender, False
