@@ -1036,6 +1036,21 @@ def test_d_code_skew_bounded_drain_marks_a_term_trapping_clean_exit_for_refire(r
     assert rec.get("last_status") != "ok", rec
 
 
+def _term_waits_for(monkeypatch, path):
+    """The TERM leg returns once the script's TERM handler has written *path*, so the kill grace never
+    races the handler's fork on a loaded host. The grace, re-snapshot and KILL after it are the real ones."""
+    from cron import scheduler_script as ss
+
+    real = ss._signal_script_tree
+
+    def signal_tree(proc, snapshot, sig):
+        real(proc, snapshot, sig)
+        if sig == signal.SIGTERM:
+            _wait_for(lambda: path.exists() and path.read_text().strip(), 30, what="TERM handler's fork")
+
+    monkeypatch.setattr(ss, "_signal_script_tree", signal_tree)
+
+
 # The late child is reparented outside the pytest subtree once its parent dies; the conftest
 # kill guard would block the very SIGKILL under test.
 @pytest.mark.live_system_guard_bypass
@@ -1052,7 +1067,7 @@ def test_d_skew_kill_reaches_a_descendant_forked_during_the_term_grace(root, tmp
     import cron.scheduler as sched
     from cron import lanes
 
-    gpid = tmp_path / "g.pid"
+    gpid, ready = tmp_path / "g.pid", tmp_path / "ready"
     child = tmp_path / "child.py"
     child.write_text(
         "import os, signal, subprocess, sys, time\n"
@@ -1063,12 +1078,13 @@ def test_d_skew_kill_reaches_a_descendant_forked_during_the_term_grace(root, tmp
         f"    open({str(gpid)!r}, 'w').write(str(g.pid))\n"
         + ("    os._exit(0)\n" if late == "same_group_parent_exits" else "") +
         "signal.signal(signal.SIGTERM, on_term)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
         "while True:\n    time.sleep(0.1)\n")
     leader = subprocess.Popen(["/bin/sh", "-c", f"{sys.executable} {child} & wait"],
                               start_new_session=True)
     g = None
     try:
-        _wait_for(lambda: psutil.Process(leader.pid).children(), 30, what="script child")
+        _wait_for(ready.exists, 60, what="TERM handler installed")  # before it, TERM just kills the child
         key = sched._inflight_key("latefork", root)
         monkeypatch.setattr(sched, "_active_script_procs", {id(leader): leader})
         monkeypatch.setattr(sched, "_script_proc_job_ids", {id(leader): key})
@@ -1077,8 +1093,9 @@ def test_d_skew_kill_reaches_a_descendant_forked_during_the_term_grace(root, tmp
         monkeypatch.setattr(sched, "_skew_interrupted_job_ids", set(), raising=False)
         runner = _skew_kill_runner(root, monkeypatch)
         monkeypatch.setattr(lanes, "RUNNER_SKEW_KILL_GRACE_S", 1.0)
+        _term_waits_for(monkeypatch, gpid)
         runner._skew_kill()
-        g = int(_wait_for(lambda: gpid.exists() and gpid.read_text().strip(), 5, what="grandchild"))
+        g = int(gpid.read_text())
         assert _wait_for(lambda: not psutil.pid_exists(g)
                          or psutil.Process(g).status() == psutil.STATUS_ZOMBIE, 3,
                          what="late grandchild killed")
@@ -1108,7 +1125,7 @@ def test_d_skew_kill_reaches_a_setsid_escapee_of_an_exited_parent(root, tmp_path
 
     env_name = getattr(ss, "SCRIPT_RUN_TOKEN_ENV", "_HERMES_CRON_SCRIPT_RUN")
     token = uuid.uuid4().hex
-    gpid = tmp_path / "g.pid"
+    gpid, ready = tmp_path / "g.pid", tmp_path / "ready"
     child = tmp_path / "child.py"
     child.write_text(
         "import os, signal, subprocess, sys, time\n"
@@ -1119,13 +1136,14 @@ def test_d_skew_kill_reaches_a_setsid_escapee_of_an_exited_parent(root, tmp_path
         f"    open({str(gpid)!r}, 'w').write(str(g.pid))\n"
         "    os._exit(0)\n"
         "signal.signal(signal.SIGTERM, on_term)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
         "while True:\n    time.sleep(0.1)\n")
     env = dict(os.environ, **{env_name: token})
     leader = subprocess.Popen([sys.executable, str(child)], start_new_session=True, env=env)
     leader._hermes_script_run_token = token
     g = None
     try:
-        time.sleep(1.0)  # the handler is installed
+        _wait_for(ready.exists, 60, what="TERM handler installed")
         key = sched._inflight_key("escapee", root)
         monkeypatch.setattr(sched, "_active_script_procs", {id(leader): leader})
         monkeypatch.setattr(sched, "_script_proc_job_ids", {id(leader): key})
@@ -1134,8 +1152,9 @@ def test_d_skew_kill_reaches_a_setsid_escapee_of_an_exited_parent(root, tmp_path
         monkeypatch.setattr(sched, "_skew_interrupted_job_ids", set(), raising=False)
         runner = _skew_kill_runner(root, monkeypatch)
         monkeypatch.setattr(lanes, "RUNNER_SKEW_KILL_GRACE_S", 1.0)
+        _term_waits_for(monkeypatch, gpid)
         runner._skew_kill()
-        g = int(_wait_for(lambda: gpid.exists() and gpid.read_text().strip(), 5, what="escapee"))
+        g = int(gpid.read_text())
         assert _wait_for(lambda: not psutil.pid_exists(g)
                          or psutil.Process(g).status() == psutil.STATUS_ZOMBIE, 3,
                          what="setsid escapee killed")
