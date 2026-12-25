@@ -40,11 +40,12 @@ def test_a_gateway_that_refuses_its_platform_fails_the_boot_at_once(tmp_path):
     drv = DiscordDriver()  # not started: the gateway has to refuse before it dials anything
     with FakeLLMServer(Director()) as llm:
         gw = GatewayUnderTest(tmp_path / "rig", llm_base_url=llm.base_url, config=drv.gateway_config(),
-                              env={"DISCORD_BOT_TOKEN": "x", "PYTHONPATH_PREPEND": str(shim)}, ready=lambda: False)
+                              env={**drv.gateway_env(), "HERMES_ALLOW_SHADOW_CWD": "1", "PYTHONPATH_PREPEND": str(shim)},
+                              ready=lambda: False)
         began = time.monotonic()
         try:
             with pytest.raises(AssertionError, match="Platform 'Discord' requirements not met"):
-                gw.start(timeout=600)
-            assert time.monotonic() - began < 300, "it waited for the timeout"
+                gw.start(timeout=150)
+            assert time.monotonic() - began < 150, "it waited for the timeout"
         finally:
             gw.stop()
