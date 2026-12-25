@@ -336,6 +336,13 @@ def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tu
     return "auto", "default"
 
 
+def is_read_only(config: Optional[dict]) -> bool:
+    """mem0.json ``read_only``: recall works, nothing from this profile is saved. Only an absent key or
+    a plain "no" leaves saving on, so a mistyped value locks the profile instead of unlocking it."""
+    value = (config or {}).get("read_only", False)
+    return str(value).strip().lower() not in ("", "none", "false", "0", "no", "off")
+
+
 def capture_is_on(value: str) -> bool:
     """True if a resolved capture value means auto-capture is active."""
     return str(value).strip().lower() in _CAPTURE_ON
@@ -489,6 +496,13 @@ class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
 
     _LABEL = "Mem0 self-host REST"
+    # mem0.json read_only: only requests that read leave this client. The last lock, below the tools.
+    read_only = False
+    _READ_POSTS = ("/search", "/ext/fleet/recall")
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionError("memory is read-only for this profile (mem0.json read_only): nothing was sent")
 
     def __init__(self, host: str, admin_api_key: str, agent_id: str, user_id: str = "",
                  ca_bundle: str = "", key_refresh: Optional[Callable[[], Optional[str]]] = None):
@@ -572,6 +586,8 @@ class _DirectRestMem0Client:
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
                       deadline: Optional[float] = None, timeout: float = 30) -> Any:
+        if method != "GET" and not (method == "POST" and path in self._READ_POSTS):
+            self._require_writable()
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -975,6 +991,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # Circuit breaker state
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
+        # mem0.json read_only / auto_recall (read at initialize; a change needs a new session)
+        self._read_only = False
+        self._auto_recall = True
         # Destructive-tools state (gated; Apollo+Aegis only)
         self._destructive_enabled = False
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
@@ -1037,6 +1056,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     self._host, self._admin_api_key, self._agent_id, self._user_id,
                     ca_bundle=self._ca_bundle, key_refresh=self._reread_admin_key_if_rotated,
                 )
+                self._client.read_only = self._read_only
                 return self._client
             try:
                 from mem0 import MemoryClient
@@ -1522,6 +1542,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._admin_key_path = get_hermes_home() / "mem0.json"
         self._admin_key_mtime = self._admin_key_file_mtime()
         self._config = _load_config()
+        self._read_only = is_read_only(self._config)
+        self._auto_recall = self._truthy(self._config.get("auto_recall", True))
         self._api_key = self._config.get("api_key", "")
         self._host = str(self._config.get("host", "") or "").strip().rstrip("/")
         self._admin_api_key = str(self._config.get("admin_api_key", "") or "").strip()
@@ -1707,6 +1729,9 @@ class Mem0MemoryProvider(MemoryProvider):
             os.environ.get("MEM0_CAPTURE"),
             self._config.get("capture"),
         )
+        if self._read_only:
+            self._capture, self._capture_source = "off", "read_only"
+            logger.info("mem0: read_only: no save tools and no capture for this process (pid %s)", os.getpid())
         # F1-L1: make the in-effect capture state an explicit, timestamped,
         # greppable fact in agent.log (turns the silent flip-lag — disk says off
         # but the running process still captures — into something verifiable by
@@ -1723,7 +1748,7 @@ class Mem0MemoryProvider(MemoryProvider):
         flag = os.environ.get("MEM0_DESTRUCTIVE_TOOLS")
         if flag is None:
             flag = self._config.get("destructive_tools_enabled", False)
-        self._destructive_enabled = str(flag).strip().lower() in ("1", "true", "yes", "on")
+        self._destructive_enabled = not self._read_only and str(flag).strip().lower() in ("1", "true", "yes", "on")
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         for k in self._destructive_cfg:
@@ -1877,6 +1902,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def remember(self, fact: str, *, supersedes: str = "") -> Dict[str, Any]:
         """Write one reviewer fact through the ladder; returns ``{"result", "verdict", ...}``."""
+        if self._read_only:
+            return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
             return {"error": "mem0_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
@@ -2113,6 +2140,13 @@ class Mem0MemoryProvider(MemoryProvider):
             return self._temporal_executor
 
     def system_prompt_block(self) -> str:
+        if self._read_only:
+            return (
+                "# Mem0 Memory\n"
+                f"Active, read-only. User: {self._user_id}.\n"
+                "Recall with mem0_search; mem0_profile for an overview. This profile cannot save memories: "
+                "put a durable fact the user should keep in your reply or handoff instead."
+            )
         return (
             "# Mem0 Memory\n"
             f"Active. User: {self._user_id}.\n"
@@ -2177,7 +2211,7 @@ class Mem0MemoryProvider(MemoryProvider):
         keeps the handle and passes the same object to prefetch(turn_handle=...); nothing else can
         reach the search. ``session_id`` is read here once, for the document block only.
         Legacy mode returns None (prefetch() then serves the previous-message lookup)."""
-        if not self._prefetch_current_turn:
+        if not self._prefetch_current_turn or not self._auto_recall:
             return None
         sid = str(kwargs.get("session_id") or "")
         query = self._current_turn_query(message)
@@ -2294,6 +2328,8 @@ class Mem0MemoryProvider(MemoryProvider):
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def prefetch(self, query: str, *, session_id: str = "", turn_handle: Any = None) -> str:
+        if not self._auto_recall:
+            return ""
         if self._prefetch_current_turn:
             # Only the handle this provider gave the caller at on_turn_start; no handle, no block.
             if not isinstance(turn_handle, _TurnSearch) or turn_handle.provider is not self:
@@ -2422,7 +2458,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return text
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        if self._recall_side()._is_breaker_open():
+        if not self._auto_recall or self._recall_side()._is_breaker_open():
             return
         # Current-turn mode: the mem0 search runs at turn start (on_turn_start); the end of the
         # turn only warms the document leg from this message, for the next turn to use unwaited.
@@ -2619,7 +2655,10 @@ class Mem0MemoryProvider(MemoryProvider):
     def _get_capture_pipeline(self):
         """Lazy-build the A-lite capture pipeline (queue + drain worker + gate-version guard +
         cross-process bgr interlock). Composed, not inlined — see capture_pipeline.py. Built once,
-        degrade-safe: on any construction error, returns None and capture stays off (INV-3)."""
+        degrade-safe: on any construction error, returns None and capture stays off (INV-3).
+        None for a read_only profile: the queue file is shared, so its drain would send other profiles' saves."""
+        if self._read_only:
+            return None
         pipe = getattr(self, "_capture_pipeline", None)
         if pipe is not None:
             # If capture was OFF at build time (worker not started) and has since been flipped ON,
@@ -2698,7 +2737,6 @@ class Mem0MemoryProvider(MemoryProvider):
                 forget_fn=_forget,
                 get_written_fn=_get_written,
                 write_filters=self._write_filters(write_kind="auto"),
-                model=str(self._config.get("capture_model", "gpt-5.4-mini")),
                 breaker_open_fn=self._is_breaker_open,
                 alert_fn=lambda m: logger.warning("MEM0-CAPTURE-ALERT %s", m),
                 # Arm-B two-pass capture router (Phase 2.5), flag-gated via mem0.json
@@ -2771,7 +2809,7 @@ class Mem0MemoryProvider(MemoryProvider):
         Reads the LIVE capture flag (self._live_capture) so an off->on/on->off flip takes effect
         without a restart (flip-lag footgun).
         """
-        if not capture_is_on(self._live_capture()):
+        if self._read_only or not capture_is_on(self._live_capture()):
             return
         if self._capture_router_config_error() is not None:
             return  # router enabled but unconfigured: queue nothing (see the method's docstring)
@@ -2830,12 +2868,17 @@ class Mem0MemoryProvider(MemoryProvider):
             return {"capture": self._capture, "error": str(e)[:120]}
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        if self._read_only:
+            return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
         if self._destructive_enabled:
             schemas += [FORGET_SCHEMA, DELETE_SCHEMA]
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+        # Not offered, but still routable (the manager indexes the tools before initialize() too).
+        if self._read_only and tool_name not in ("mem0_profile", "mem0_search"):
+            return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
         if tool_name == "mem0_conclude" and args.get("conclusion") and self._backend != "hindsight":
             # Maintenance window (PRD-studio-cutover I2b): refuse + journal for replay. Checked
             # before the breaker and the client so a down store never drops the fact.

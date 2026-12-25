@@ -284,7 +284,7 @@ def _instrument(dump: Path, role: str) -> None:
             ticks.append({"t": started, "lane": kwargs.get("lane", "all"), "role": role,
                           "ring": entry, "outcome": outcome[0] if outcome else None})
 
-    sched.tick = logged_tick
+    sched.tick = logged_tick  # ty: ignore[invalid-assignment]  # the wrapper passes every argument through
     threading.Thread(target=_dumper, args=(dump, ticks, threading.Event()), daemon=True,
                      name="ac13-dump").start()
 

@@ -123,8 +123,8 @@ class FileOperations(ABC):
         """Replace text in a file using fuzzy matching."""
 
     @abstractmethod
-    def patch_v4a(self, patch_content: str) -> PatchResult:
-        """Apply a V4A format patch."""
+    def patch_v4a(self, patch_content: str, locate: Optional[Callable[[str, OperationType], str]] = None) -> PatchResult:
+        """Apply a V4A format patch. ``locate`` maps each header path to the path its operation opens."""
 
     @abstractmethod
     def entry_write_denied(self, path: str, verb: str) -> Optional[str]:
@@ -1921,13 +1921,13 @@ class ShellFileOperations(FileOperations):
             lsp_diagnostics=write_result.lsp_diagnostics,
             _writes=[(path, hashlib.sha256(data).hexdigest(), write_result._content_sha256)])
 
-    def patch_v4a(self, patch_content: str) -> PatchResult:
+    def patch_v4a(self, patch_content: str, locate: Optional[Callable[[str, OperationType], str]] = None) -> PatchResult:
         """Apply a V4A format patch (``*** Begin Patch`` / ``*** Update File:`` /
         ``@@ hint @@`` hunks / ``*** End Patch``)."""
         if not patch_content or not patch_content.strip():
             return PatchResult(success=True)
 
-        operations, parse_error = parse_v4a_patch(patch_content)
+        operations, parse_error = parse_v4a_patch(patch_content, locate)
         if parse_error:
             return PatchResult(error=f"Failed to parse patch: {parse_error}", _unread=True)
 

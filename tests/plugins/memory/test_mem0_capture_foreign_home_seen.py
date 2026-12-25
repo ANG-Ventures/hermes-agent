@@ -53,7 +53,7 @@ def _drain(tmp_path, payload, worker_home):
     w = CaptureDrainWorker(
         q, add_fn=store.add, recall_idem_fn=store.recall_idem,
         scrub_fn=lambda facts: filter_facts(facts), forget_fn=store.forget,
-        get_written_fn=store.get_written, gate="G", model="m",
+        get_written_fn=store.get_written, gate="G",
         write_filters={"user_id": "ace"}, router=router, home=worker_home,
         experience_lane_fn=lambda h: (None, False))
     assert w.drain_once() is True

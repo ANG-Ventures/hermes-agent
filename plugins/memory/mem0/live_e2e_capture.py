@@ -99,7 +99,6 @@ def main():
         scrub_fn=lambda f: scrub.filter_facts(f),
         forget_fn=forget_fn, get_written_fn=get_written_fn,
         write_filters={"user_id": TEST_USER},
-        model="gpt-5.4-mini",
         queue_path=f"/tmp/capture_e2e_{uuid.uuid4().hex[:6]}.db",
     )
     print(f"  certified={pipe._certified} gate={pipe._gate_version}")

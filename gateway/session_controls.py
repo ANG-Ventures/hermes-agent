@@ -1323,6 +1323,7 @@ class AuthorityConnection:
         from gateway.session_queue_hold import hold, store_hold
         generation = params.get('execution_generation')
         hold_queue = params.get('hold_queue') is True
+        killed = {'terminal_error': params['terminal_error']} if params.get('terminal_error') else {}
         store_task = None
 
         def arm_hold(_stopped=None):  # also on_stopped: the hold is armed whether or not it landed
@@ -1340,13 +1341,13 @@ class AuthorityConnection:
                 arm_hold()
         elif hold_queue:
             try:
-                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold)
+                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold, **killed)
             except BaseException:
                 if store_task is not None:
                     await asyncio.shield(store_task)
                 raise
         else:
-            handle = await self.authority.interrupt(self.actor, ref, generation)
+            handle = await self.authority.interrupt(self.actor, ref, generation, **killed)
         result = asdict(handle)
         if store_task is not None and not await asyncio.shield(store_task):
             result['hold_stored'] = False

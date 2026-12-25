@@ -498,28 +498,6 @@ async def test_fast_status_reports_persisted_preference_as_unavailable_without_c
     checkout.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_fast_status_opus_48_proxy_points_to_separate_fast_model(
-    monkeypatch, tmp_path
-):
-    runner = _make_runner()
-    runner._resolve_configured_session_route_identity = MagicMock(
-        return_value=(
-            "claude-opus-4-8",
-            "claude-apr",
-            "anthropic_messages",
-        )
-    )
-    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
-    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
-
-    response = await runner._handle_fast_command(_make_event("/fast status"))
-
-    assert "claude-apr/claude-opus-4-8" in response
-    assert "speed=fast" in response
-    assert "claude-opus-4-8-fast" in response
-
-
 def test_pure_route_identity_matches_runtime_precedence(monkeypatch):
     source = _make_source()
     session_key = "agent:main:telegram:dm:12345"

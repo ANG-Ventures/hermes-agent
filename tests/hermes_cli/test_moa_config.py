@@ -213,7 +213,11 @@ def test_billing_notice_silent_when_providers_match_or_main_unknown(cfg, capsys)
 # --- privacy_filter normalization ---
 
 
+def test_no_default_advisor_is_a_retired_model():
+    """The Codex advisor was gpt-5.5, which Codex sign-in answers with HTTP 400."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    from hermes_cli.model_retirement import model_retirement
 
-
-
-
+    preset = DEFAULT_CONFIG["moa"]["presets"][DEFAULT_MOA_PRESET_NAME]
+    assert preset["reference_models"] == DEFAULT_MOA_REFERENCE_MODELS
+    assert [s for s in DEFAULT_MOA_REFERENCE_MODELS if model_retirement(s["provider"], s["model"])] == []

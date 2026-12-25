@@ -1258,8 +1258,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # under the ~100 s tunnel cap (web_server_keepalive). Remote: 60/40. null or 0 = pings off.
         "ws_ping_interval": 20.0,
         "ws_ping_timeout": 20.0,
-        # Grace (seconds) before a WS-orphaned gateway session is interrupted/reaped after its
-        # client disconnects. 0 = park forever. Env: HERMES_TUI_WS_ORPHAN_REAP_GRACE_S.
+        # Grace (s) before a WS-orphaned session is interrupted/reaped; 0 = park forever. Env, standalone
+        # TUI server only: HERMES_TUI_WS_ORPHAN_REAP_GRACE_S (the gateway ignores it).
         "ws_orphan_reap_grace_s": 20.0,
         # A detached RUNNING turn is only interrupted once its activity clock (API waits, stream
         # tokens, tool heartbeats) has been idle this many seconds; an active turn runs to
@@ -1708,7 +1708,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "presets": {
             "default": {
                 "reference_models": [
-                    {"provider": "openai-codex", "model": "gpt-5.5"},  # fork R6 (upstream: gpt-6.1-sol)
+                    {"provider": "openai-codex", "model": "gpt-6.2-sol"},  # fork: the Sol slot's id (upstream: gpt-6.1-sol)
                     {"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"},
                 ],
                 "aggregator": {"provider": "openrouter", "model": "anthropic/claude-opus-4.8"},

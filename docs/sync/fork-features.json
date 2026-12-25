@@ -9291,13 +9291,19 @@
       "tests/gateway/test_local_session_orphan_end.py::test_the_turn_record_names_the_vanished_client",
       "tests/gateway/test_local_session_orphan_end.py::test_a_background_turn_in_a_client_session_outlives_the_client",
       "tests/gateway/test_local_session_orphan_end.py::test_a_client_that_only_watched_a_chat_never_arms_the_stop",
-      "tests/gateway/test_local_session_orphan_end.py::test_a_client_still_there_or_back_in_time_keeps_the_turn"
+      "tests/gateway/test_local_session_orphan_end.py::test_a_client_still_there_or_back_in_time_keeps_the_turn",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_restart_that_is_called_off_leaves_no_turn_unwatched",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_failed_check_is_tried_again_a_bounded_number_of_times",
+      "tests/gateway/test_local_session_orphan_end.py::test_the_cause_outlives_the_gateway_that_sent_the_stop",
+      "tests/contracts/authority/test_admission_stop_cause_contract.py"
     ],
     "paths": [
       "gateway/session_viewer_close.py",
       "gateway/session_controls.py",
       "gateway/session_authority.py",
-      "gateway/session_settlement_recovery.py"
+      "gateway/session_settlement_recovery.py",
+      "persistence/authority/admissions.py",
+      "persistence/sqlite/authority/_admission_store.py"
     ],
     "why": "2026-07-05: a kill -9'd client left about 20 turns running and wedged the dashboard (INV-7). Since 2026-10-03 (2d966948b074) the fork deferred BUSY turns: a turn whose client is gone runs to completion while its activity clock is fresh or it has live async delegations, and only one idle for dashboard.ws_orphan_activity_stale_s (600 s; 0 = stop at the grace) is interrupted. Parity 2026-12-22 moved these clients to the gateway's session authority, which never stopped one; the row for the standalone TUI server stayed green. Do not make this stop busy turns (closed laptop, dashboard restart). On a merge keep the arm_client_gone_stop calls in AuthorityConnection._teardown and the record_client_gone call in commit_and_publish. Card t_fc8206d1.",
     "lifecycle": "fork-permanent",
@@ -9308,5 +9314,29 @@
       "tui",
       "cli"
     ]
+  },
+  {
+    "feature": "A one-shot run (`chat -q`/`-Q`, `--format stream-json`, `-z`) killed by SIGTERM/SIGHUP leaves a blackbox turns row whose terminal_error names the signal (signal_15), although the turn runs in the gateway; a person's Stop leaves none",
+    "tests": [
+      "tests/hermes_cli/test_chat_oneshot_sigterm_blackbox.py"
+    ],
+    "paths": [
+      "hermes_cli/cli_single_query.py",
+      "hermes_cli/gateway_agent.py",
+      "hermes_cli/gateway_chat_view.py",
+      "gateway/session_controls.py",
+      "gateway/session_authority.py",
+      "agent/turn_finalizer.py",
+      "tui_gateway/contracts/canonical_sessions.py"
+    ],
+    "why": "Fleet jobs read terminal_error to tell a killed run from a stopped or crashed one. The 2026-12-23 parity merge moved one-shot turns into the gateway, which was never told the signal: `chat -Q` rows lost signal_15, and a stream-json or -z run that had started its own gateway left no turns row at all. The merge edited the test to accept it. On a merge keep terminal_error on session.interrupt end to end (client, contract, SessionAuthority.interrupt stamp) and _stop_turn_on_kill in GatewayChatView.run; never drop signal_15 from the assertion. Card t_b687e9bd.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ],
+    "proposed_canary": "tests/hermes_cli/test_chat_oneshot_sigterm_blackbox.py (RED-proven t_b687e9bd: all three kill cases fail on main 9e8a08f408f)"
   }
 ]
