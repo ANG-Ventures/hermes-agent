@@ -4,6 +4,7 @@
 331 tests/gateway/test_kanban_boomerang_wake_dispatch.py
 307 tests/hermes_cli/test_kanban_linear_comment_index.py
 300 tests/cron/test_cron_script_runner.py
+279 tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py
 250 tests/hermes_cli/test_kanban_pause_hold_fwa.py
 222 tests/tools/test_delegate_sibling_shell_isolation.py
 209 tests/gateway/test_person_first_stop_hold_matrix.py

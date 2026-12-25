@@ -310,6 +310,34 @@ def _is_os_metadata(path: Path) -> bool:
     return stat.S_ISREG(mode) and not mode & 0o111
 
 
+def first_named_file(root: Path, names: frozenset) -> Path | None:
+    """The first regular file below *root*, in sorted path order, whose name is in *names*."""
+    return next((p for p in sorted(root.rglob("*")) if p.name in names and p.is_file()), None)
+
+
+_NAMED_FILES: dict[tuple[str, frozenset], Path] = {}
+_NAMED_FILES_MAX = 64
+
+
+def remembered_named_file(root: Path, names: frozenset) -> Path | None:
+    """:func:`first_named_file`, searched once per *root* in this process while the file it found is still there.
+
+    A full browser build holds hundreds of files, and ten tool availability checks per agent build each asked
+    for its executable twice. Installs replace a whole entry by rename, so a file that is still at its path is
+    still the answer. A miss is never remembered (the install that follows it must be seen), and ``verify()``
+    does not come through here: it judges the bytes on disk now."""
+    key = (str(root), names)
+    hit = _NAMED_FILES.get(key)
+    if hit is not None and os.path.isfile(hit):  # not Path.is_file(): before 3.12 that raises on EACCES
+        return hit
+    found = first_named_file(root, names)
+    if found is not None:
+        if len(_NAMED_FILES) >= _NAMED_FILES_MAX:
+            _NAMED_FILES.clear()
+        _NAMED_FILES[key] = found
+    return found
+
+
 def flatten_single_dir(dest: Path) -> None:
     """Hoist a lone top-level dir's contents unless it IS the layout
     (bin/, cmd/, lib/...). Refuses on name collisions. The tree was extracted

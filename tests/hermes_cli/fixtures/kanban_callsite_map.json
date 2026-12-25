@@ -20,10 +20,11 @@
    "hermes_cli.kanban_linear_out.board_sync_lock",
    "hermes_cli.kanban_linear_out.clear_conflict",
    "hermes_cli.kanban_linear_out.conflict_hold",
-   "hermes_cli.kanban_linear_out.disposition",
+   "hermes_cli.kanban_linear_out.disposition_text",
    "hermes_cli.kanban_linear_out.enroll",
    "hermes_cli.kanban_linear_out.flush",
    "hermes_cli.kanban_linear_out.flush_cards",
+   "hermes_cli.kanban_linear_out.past_cap_text",
    "hermes_cli.kanban_linear_out.reconcile_status_requests",
    "hermes_cli.kanban_linear_out.refresh_excluded",
    "hermes_cli.kanban_linear_out.sendable",
@@ -172,7 +173,6 @@
    "hermes_cli.kanban._last_event_id",
    "hermes_cli.kanban._linear_attribution_upgrade",
    "hermes_cli.kanban._linear_bound",
-   "hermes_cli.kanban._linear_disposition",
    "hermes_cli.kanban._linear_dry_run",
    "hermes_cli.kanban._linear_out",
    "hermes_cli.kanban._linear_sync_run",
@@ -207,7 +207,6 @@
   "hermes_cli.kanban._last_event_id": "surface_helper",
   "hermes_cli.kanban._linear_attribution_upgrade": "surface_helper",
   "hermes_cli.kanban._linear_bound": "surface_helper",
-  "hermes_cli.kanban._linear_disposition": "surface_helper",
   "hermes_cli.kanban._linear_dry_run": "surface_helper",
   "hermes_cli.kanban._linear_out": "surface_helper",
   "hermes_cli.kanban._linear_sync_run": "surface_helper",
@@ -330,12 +329,13 @@
   "hermes_cli.kanban_linear_out.board_sync_lock": "admin",
   "hermes_cli.kanban_linear_out.clear_conflict": "admin",
   "hermes_cli.kanban_linear_out.conflict_hold": "admin",
-  "hermes_cli.kanban_linear_out.disposition": "admin",
+  "hermes_cli.kanban_linear_out.disposition_text": "admin",
   "hermes_cli.kanban_linear_out.enroll": "admin",
   "hermes_cli.kanban_linear_out.flush": "admin",
   "hermes_cli.kanban_linear_out.flush_cards": "admin",
   "hermes_cli.kanban_linear_out.linear_gate": "local_policy",
   "hermes_cli.kanban_linear_out.linear_settings": "local_policy",
+  "hermes_cli.kanban_linear_out.past_cap_text": "admin",
   "hermes_cli.kanban_linear_out.reconcile_status_requests": "admin",
   "hermes_cli.kanban_linear_out.refresh_excluded": "admin",
   "hermes_cli.kanban_linear_out.sendable": "admin",
@@ -2178,14 +2178,6 @@
      "mode": "positional"
     }
    ],
-   "_linear_disposition": [
-    {
-     "callee": "hermes_cli.kanban_linear_out.disposition",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    }
-   ],
    "_linear_dry_run": [
     {
      "callee": "hermes_cli.kanban_db_connect.linear_dry_run_copy",
@@ -2223,12 +2215,6 @@
     },
     {
      "callee": "hermes_cli.kanban._linear_attribution_upgrade",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban._linear_disposition",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
@@ -2282,6 +2268,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_linear_out.disposition_text",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_linear_out.enroll",
      "count": 1,
      "kind": "handle",
@@ -2295,6 +2287,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_out.linear_settings",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.past_cap_text",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

@@ -99,6 +99,14 @@ Two more `mem0.json` keys, read when a provider is built (a new session):
 `read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
 can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 
+**What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
+when absent, and neither touches a foreground save or a replayed fact.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dedup_cosine_threshold` | `0.95` | `mem0_remember` stores nothing when the closest stored fact scores this or more and the call names no `supersedes`. The reviewer gets the stored text back and can send only what is missing. Lower skips more repeats and more new facts: in a replay of one week (2026-12, 1,072 facts, two blind graders) the share of skipped facts whose main point the store did not hold was 3% at 0.92, 5-8% at 0.90, 17-22% at 0.85 and 38-44% at 0.80. Use 0.92; do not go below 0.90 |
+| `review_refuse_dated_status` | `false` | `true`: a fact that names itself a dated snapshot in its first 160 characters ("... state 2026-12-22 23:00 PT: ...", "... status as of Dec 22 ...") is refused, and the reviewer is asked for the part that lasts. "state since <date>" is stored |
+
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
 copies new, forgotten, deleted and superseded rows from mem0, on a short interval. Until its next run Hindsight does
 not have a new memory, and **still returns one that was just forgotten or deleted**. "Recall" is `mem0_search` and the
@@ -166,6 +174,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   against `max_forget_per_hour`.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
 - **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
+  `window open --store hindsight` holds every write (see "Maintenance window on Hindsight").
 
 Who loads this plugin, and what each step means for them. The keys come from the `mem0.json` of the profile
 (`HERMES_HOME`) they run under:
@@ -460,3 +469,30 @@ python3 -m plugins.memory.mem0.window replay               # direct POST /memori
                                                            # stamps dedup_hash; a fact already live is skipped
 python3 -m plugins.memory.mem0.window close                # remove flags, replay, sweep once more; exit 1 if M != N
 ```
+
+### Maintenance window on Hindsight
+
+```bash
+python3 -m plugins.memory.mem0.window open --store hindsight --minutes 30   # hold the writes, pause the drain; re-run to extend
+python3 -m plugins.memory.mem0.window close --store hindsight --dry-run     # what would be sent: verbs, agents, counts; no store call
+python3 -m plugins.memory.mem0.window close --store hindsight               # replay, then end the window
+```
+
+Without `--store hindsight` nothing here happens. While the window is open, `mem0_conclude`, `mem0_remember`,
+`mem0_forget` (restore too) and `mem0_delete` on `backend: hindsight` write the call to
+`<hermes root>/state/hindsight-window-journal.jsonl` (mode 600, fsynced) and answer `held: ...`. Reads go to the store as
+always. A by-filter change needs the store for its preview; its confirmed call is held as the ids that were confirmed.
+Hourly caps, bulk caps and the secret check apply when a call is held, with the ids already held counted.
+
+`close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
+nothing is left, so none overtakes a held one. It stops at the first row the store does not take (exit 1, window still
+open, nothing passes that row): fix the store and run it again. A row the store refuses for good (HTTP 4xx) or that
+cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps the date it was said. A fact from
+`mem0_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
+because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the
+replay whatever the hourly cap says by then; if hiding fails the row stays held, and the next `close` only hides, without
+storing the correction again. When the old fact cannot be named (none, several, too common), the correction is stored and
+`close` prints how many, by reason.
+
+A window that runs out holds nothing more, and its rows wait for `close`; `status --check` (exit 2) and an ERROR at every
+session start say so. A process holds writes only if it runs this code: restart the gateways before the first window.

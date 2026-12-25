@@ -5,6 +5,7 @@
 - ``parser_budget``: work bounds for the shell scanners and the budgeted lexer.
 - ``prompt_expansion``: ``${name@P}`` / PS4, which run text that reads as data.
 - ``bounded_scan``: one CPU limit for a scan outside the gate, and its refusal when it does not finish.
+- ``scan_limits``: the CPU time one terminal call has used, and the refusal of a check out of memory or stack.
 - ``match_steps``: a pattern search that looks at the scan's time limit between tries.
 - ``rule_search``: bounded search over the pattern tables.
 - ``shell_tokens``: the span-keeping shell word lexer.

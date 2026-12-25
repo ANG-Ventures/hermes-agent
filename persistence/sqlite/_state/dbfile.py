@@ -22,7 +22,10 @@ is that the open path no longer runs per call: the kanban notifier's ``_session_
 remaining opens are rare (process start, reopen after a lost generation).  ``registry`` checks
 in-process writers only (no scan; a foreign writer then detects its own lost generation on its
 next write via ``_wal_generation_was_lost`` and halts), ``scan`` is the old behaviour, and
-``off`` skips the check entirely.  The scan also stays available for diagnostics
+``off`` skips the check entirely.  A finished scan that found nothing is remembered on the database
+file, so later opens of the same sidecar generation, in any process, skip it (:mod:`scanmark`,
+t_89d544ee: worker starts on a host with 18,000 open files spent up to 5 s here, and past 5 s the
+macOS scan gives up and protects nothing).  The scan also stays available for diagnostics
 (``iter_deleted_sqlite_sidecar_holders``, ``hermes doctor``).
 """
 
@@ -45,7 +48,7 @@ import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from persistence.sqlite._state import darwinfds
+from persistence.sqlite._state import darwinfds, scanmark
 from persistence.sqlite._state.holders import canonical_sqlite_path, read_only_db_uri
 from persistence.sqlite._state.common import (
     FTS_REBUILD_DEFERRAL_KEY, path_is_under, stat_db_file_identity as _stat_db_file_identity
@@ -380,7 +383,9 @@ def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
     generation can exist; any other platform returns ``[]`` as before.
 
     Includes this process: on the open/write refuse path the in-process writer holding the orphan
-    inode must not mint a replacement WAL (``_foreign_state_db_holders`` skips this PID)."""
+    inode must not mint a replacement WAL (``_foreign_state_db_holders`` skips this PID).
+
+    An empty :class:`darwinfds.UnfinishedScan` means the scan gave up or failed, not that no process holds one."""
     if sys.platform == "win32":
         return []
     holders: list[tuple[int, str]] = []
@@ -396,6 +401,7 @@ def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
                     holders.append((pid, target))
     except Exception as exc:
         logger.debug("deleted-WAL holder scan failed for %s: %s", db_path, exc)
+        return holders or darwinfds.UnfinishedScan()
     return holders
 
 
@@ -484,14 +490,24 @@ def _deleted_wal_check_mode() -> str:
     return raw
 
 
+def _scanmark_or_none(call, db_path, *args, **kwargs):
+    """A clean-scan mark only ever saves a scan: whatever goes wrong with it means no mark, never a failed open."""
+    try:
+        return call(db_path, *args, **kwargs)
+    except Exception as exc:
+        logger.debug("deleted-WAL clean-scan mark unavailable for %s: %s", db_path, exc)
+        return None
+
+
 def refuse_deleted_wal_generation(db_path) -> None:
     """Raise if any process holds a deleted WAL/SHM generation for *db_path*; called
     *before* ``sqlite3.connect`` so a second opener cannot mint a replacement WAL inode.
 
     ``HERMES_STATE_DELETED_WAL_CHECK``: ``registry+scan`` (default) consults this process's live
-    writers first (no descriptor enumeration), then runs the cross-process fd-table scan;
+    writers first (no descriptor enumeration), then runs the cross-process fd-table scan, unless
+    a recent finished scan already cleared the sidecars the paths name now (:mod:`scanmark`);
     ``registry`` checks in-process writers only (see the module docstring); ``scan`` runs the
-    fd-table scan only; ``off`` skips the check."""
+    fd-table scan only, every time; ``off`` skips the check."""
     from persistence.sqlite._state.errors import _DELETED_WAL_GENERATION_MSG, DeletedWalGenerationError
     mode = _deleted_wal_check_mode()
     if mode == "off":
@@ -503,8 +519,13 @@ def refuse_deleted_wal_generation(db_path) -> None:
         except Exception as exc:  # same fail-open stance as the scan
             logger.debug("deleted-WAL registry check failed for %s: %s", db_path, exc)
             holders = []
-    if not holders and mode in ("registry+scan", "scan"):
+    if not holders and mode == "scan":
         holders = iter_deleted_sqlite_sidecar_holders(db_path)
+    elif not holders and mode == "registry+scan" and not _scanmark_or_none(scanmark.is_marked_clean, db_path):
+        before = _scanmark_or_none(scanmark.current_generation, db_path, set_tokens=True)
+        holders = iter_deleted_sqlite_sidecar_holders(db_path)
+        if not holders and not isinstance(holders, darwinfds.UnfinishedScan):
+            _scanmark_or_none(scanmark.mark_clean, db_path, before)
     if not holders:
         return
     logger.error(_DELETED_WAL_GENERATION_MSG)

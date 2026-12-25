@@ -96,6 +96,9 @@ def withheld_count(obj):
 # owner's ``kanban.linear.boards.<slug>`` has this same key ``true``. Without it a refused text keeps the checkpoint
 # pending. Reading the field needs no switch.
 TEXTS = "withheld_texts"
+# t_e4777f23: the comments a split board keeps local (``kanban_linear_out.comments_past_cap``): how many per card and one
+# digest over their ids. Absent: none. Only a clean witness carries it.
+PAST_CAP = "comments_past_cap"
 MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
 _FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
 _CODE = re.compile(r"egress:[a-z_]+")
@@ -150,8 +153,15 @@ def _texts_ok(held):
                and w["links"] == sorted(set(w["links"])) for card, w in held["waiting"].items())
 
 
+def _past_cap_ok(past):
+    return (isinstance(past, dict) and set(past) == {"cards", "digest"} and isinstance(past["cards"], dict)
+            and past["cards"] and all(_TASK.fullmatch(card) and type(n) is int and n >= 1
+                                      for card, n in past["cards"].items())
+            and isinstance(past["digest"], str) and _HASH.fullmatch(past["digest"]))
+
+
 def _size_ok(obj, size):
-    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and TEXTS in obj else MAX_BYTES)
+    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and (TEXTS in obj or PAST_CAP in obj) else MAX_BYTES)
 
 
 # Version 2 digests bind the informational record rows (status/priority). A version 1 witness, written before them,
@@ -190,7 +200,8 @@ def read(path):
              and ("excluded" not in obj or _excluded_ok(obj["excluded"]))
              and ("withheld" not in obj or (obj.get("state") == "clean" and _withheld_ok(obj["withheld"])))
              and (TEXTS not in obj or (obj.get("state") == "clean" and _texts_ok(obj[TEXTS])))
-             and set(obj) - {"previous", "excluded", "withheld", TEXTS} == {
+             and (PAST_CAP not in obj or (obj.get("state") == "clean" and _past_cap_ok(obj[PAST_CAP])))
+             and set(obj) - {"previous", "excluded", "withheld", TEXTS, PAST_CAP} == {
                  "version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
              and obj["version"] in (1, FORMAT) and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
@@ -231,6 +242,7 @@ def _changed(path, obj, state, **fields):
         new["digest"] = None
         new.pop("withheld", None)
         new.pop(TEXTS, None)
+        new.pop(PAST_CAP, None)
     if state != "pending":
         new.pop("previous", None)
     _store(path, new)
@@ -726,6 +738,24 @@ def _refused_texts(conn, tr):
             "issues": {t[0]: issues[t[0]] for t in texts if t[1] in ("title", "body") and t[0] in issues}}
 
 
+def _past_cap(conn):
+    """The witness's :data:`PAST_CAP` field; {} when no included card has such comments."""
+    from hermes_cli import kanban_linear_out as lo
+
+    out = lo.excluded_cards(conn)
+    past = {tid: keys for tid, keys in lo.comments_past_cap(conn).items() if tid not in out}
+    return {PAST_CAP: {"cards": {tid: len(keys) for tid, keys in past.items()}, "digest": hashlib.sha256(_json(
+        [DOMAIN, PAST_CAP, sorted(key for keys in past.values() for key in keys)])).hexdigest()}} if past else {}
+
+
+def _sent_comments(conn, comments):
+    """``comments`` without the ones a split board keeps local: those have no row, only the field above."""
+    from hermes_cli import kanban_linear_out as lo
+
+    past = lo.comments_past_cap(conn)
+    return (c for c in comments if str(c[0]) not in past.get(c[1], ()))
+
+
 def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), withheld=None, refused=None):
     """The projected rows of this exact SQLite snapshot.
 
@@ -797,7 +827,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     _require(all(kind != "card" or key in cards or key in allowed for kind, key in sent),
              "a mapped card is missing or excluded")
 
-    for cid, tid, body, *stored in source.comments:   # stored: the exact author label and created_at
+    for cid, tid, body, *stored in _sent_comments(conn, source.comments):   # stored: the exact author label and created_at
         key = str(cid)
         rid = sent.get(("comment", key))
         if tid in allowed:
@@ -909,7 +939,7 @@ def _certify(path, conn, tr, obj, excluded, refused):
     """Publish ``obj`` clean: the strict projection's rows and withheld sets, from one snapshot, under one digest."""
     held = {}
     rows = list(_rows(conn, tr, excluded, withheld=held, refused=refused))
-    obj = {**obj, **({"withheld": held} if held else {}), **({TEXTS: refused} if refused else {})}
+    obj = {**obj, **({"withheld": held} if held else {}), **({TEXTS: refused} if refused else {}), **_past_cap(conn)}
     return _changed(path, obj, "clean", digest=digest(obj, rows))
 
 
@@ -1006,6 +1036,7 @@ def bootstrap(conn, board, settings, enrollment, tr):
             next_obj.pop("excluded", None)
             next_obj.pop("withheld", None)
             next_obj.pop(TEXTS, None)
+            next_obj.pop(PAST_CAP, None)
             if pairs:
                 next_obj["excluded"] = pairs
             # The ordinary strict projection now holds on its own receipts.
@@ -1026,6 +1057,8 @@ def digest(witness, rows):
         head += ["withheld", witness["withheld"]]
     if TEXTS in witness:
         head += [TEXTS, witness[TEXTS]]
+    if PAST_CAP in witness:
+        head += [PAST_CAP, witness[PAST_CAP]]
     h.update(_json(head) + b"\n")
     for row in sorted(_json(r) for r in rows):
         h.update(row + b"\n")

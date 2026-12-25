@@ -174,7 +174,7 @@ def _run_gate(orchestrator: str, tmp: Path, base_entries: list, head_entries: li
     head.write_text(json.dumps({"schema": 1, "entries": head_entries}))
     (tmp / "bin").mkdir()
     gh = tmp / "bin/gh"
-    gh.write_text(f'#!/bin/bash\n[[ "$*" == *"/contents/{LIST}?ref=headsha" ]] || exit 9\ncat "{head}"\nexit {gh_rc}\n')
+    gh.write_text(f'#!/usr/bin/env bash\n[[ "$*" == *"/contents/{LIST}?ref=headsha" ]] || exit 9\ncat "{head}"\nexit {gh_rc}\n')
     gh.chmod(0o755)
     os.symlink(sys.executable, tmp / "bin/python3")
     env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "REPO": "o/r",

@@ -245,8 +245,8 @@ _CONSUMERS: dict[str, tuple[tuple[str, ...], ...]] = {
     "e2e_upgrade": (
         ("tests", "e2e-upgrade-plan"),
         ("tests", "e2e-upgrade"),
-        ("tests-os", "install-update-e2e", "install-update"),
     ),
+    "windows_install": (("tests-os", "install-update-e2e", "install-update"),),
     "e2e": (("tests", "e2e"), ("tests-os", "e2e-windows")),
     "e2e_desktop_update": (("e2e-desktop-update", "update"),),
 }
@@ -267,7 +267,7 @@ def _consumers_reached(run: dict, lane: str) -> dict[str, bool]:
     return reached
 
 
-_GATED = ("python", "desktop_updater", "e2e", "e2e_upgrade", "e2e_desktop_update")
+_GATED = ("python", "desktop_updater", "e2e", "e2e_upgrade", "windows_install", "e2e_desktop_update")
 
 
 def test_replay_evaluator_follows_actions_semantics():
@@ -290,7 +290,7 @@ def test_every_set_lane_reaches_its_consumer_whatever_the_other_lanes_say(combo)
     lanes = {k: False for k in cc.classify(["README.md"])}
     lanes.update(zip(_GATED, combo))
     run = _ci_run(lanes)
-    for lane in ("desktop_updater", "e2e", "e2e_upgrade", "e2e_desktop_update"):
+    for lane in ("desktop_updater", "e2e", "e2e_upgrade", "windows_install", "e2e_desktop_update"):
         reached = _consumers_reached(run, lane)
         if lanes[lane]:
             assert all(reached.values()), f"{lane}=true but not dispatched: {reached}"
@@ -388,7 +388,7 @@ def test_tauri_updater_routes_as_one_unit_to_the_lane_that_builds_it(path):
 ])
 def test_only_the_forks_narrow_list_starts_the_upgrade_shards_on_a_pr(path, starts):
     """Fork ruling (owner 2026-11-01, operator 2026-12-22): upstream's import-derived list would start the
-    upgrade shards and the Windows legs on most PRs. push:main runs them whatever changed."""
+    upgrade shards on most PRs. push:main runs them whatever changed."""
     assert _real_classifier([path])["e2e_upgrade"] is starts
 
 
@@ -493,7 +493,7 @@ def test_native_windows_lane_selects_the_replay_and_its_controls():
 _REQUIRED_STEP_CASES = (
     ("e2e_desktop_update", ".github/workflows/e2e-desktop-update.yml", "update", "Run the update suite under xvfb"),
     ("e2e_upgrade", ".github/workflows/tests.yml", "e2e-upgrade", "Run upgrade e2e tests"),
-    ("e2e_upgrade", ".github/workflows/windows-install-update-e2e.yml", "install-update", "Run Windows install + update E2E"),
+    ("windows_install", ".github/workflows/windows-install-update-e2e.yml", "install-update", "Run Windows install + update E2E"),
     ("desktop_updater", ".github/workflows/tests-os.yml", "os-tests", "Run ${{ matrix.marker }} tests"),
     ("e2e", ".github/workflows/tests.yml", "e2e", "Run e2e tests"),
     ("e2e", ".github/workflows/tests-os.yml", "e2e-windows", "Run Windows E2E suite"),
@@ -815,6 +815,11 @@ def test_pull_requests_and_main_pushes_run_the_e2e_lanes_the_classifier_sets(eve
     for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
         reached = _consumers_reached(run, lane)
         assert all(reached.values()), f"{event_name}: {lane} forced off: {reached}"
+    # The Windows install + update legs run daily (windows-install-daily.yml), not on a push (t_aca4466c).
+    on_pr = event_name == "pull_request"
+    assert _consumers_reached(run, "windows_install") == {"tests-os/install-update-e2e/install-update": on_pr}
+    assert (_reached(run, "bootstrap-installer", "windows") is not None) is on_pr
+    assert _reached(run, "bootstrap-installer", "posix") is not None
     assert "e2e-desktop-perf" not in run  # fork: desktop-perf.yml is dispatch-only and ci.yaml never calls it
 
 
@@ -825,7 +830,7 @@ def test_a_canary_e2e_run_reaches_every_e2e_suite():
     inputs = _inputs_for(".github/workflows/ci.yaml", {k: gha.render(v, ctx) for k, v in call["with"].items()})
     run = _run_workflow(".github/workflows/ci.yaml", inputs=inputs,
                         detect=_detect_outputs(cc.classify([]), "workflow_run", inputs), event_name="workflow_run")
-    for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
+    for lane in ("e2e", "e2e_upgrade", "windows_install", "e2e_desktop_update"):
         reached = _consumers_reached(run, lane)
         assert reached and all(reached.values()), f"{lane}: {reached}"
     assert "e2e-desktop-core" in run

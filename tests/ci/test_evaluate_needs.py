@@ -110,7 +110,7 @@ def test_tests_os_all_children_unselected_passes():
     )) == {}
 
 
-@pytest.mark.parametrize("lane", ["os_tests", "desktop_updater", "e2e", "e2e_upgrade"])
+@pytest.mark.parametrize("lane", ["os_tests", "desktop_updater", "e2e", "windows_install"])
 @pytest.mark.parametrize("python", ["true", "false"])
 def test_tests_os_selected_child_cannot_disappear(lane, python):
     violations = evaluate_needs(_needs(

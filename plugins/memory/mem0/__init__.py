@@ -927,6 +927,7 @@ class Mem0MemoryProvider(MemoryProvider):
     _recall_backend = "mem0"
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
+    _replay_at = None       # hindsight_hold replays a held write: when the agent made it
 
     def __init__(self):
         self._config = None
@@ -1616,6 +1617,13 @@ class Mem0MemoryProvider(MemoryProvider):
                                      "python -m plugins.memory.mem0.readdress", rows, entries)
                 except Exception as e:
                     logger.warning("mem0: could not check for saves still held for mem0: %s", e)
+                try:
+                    from . import hindsight_hold
+                    if (n := len(hindsight_hold.held())) and not hindsight_hold.active():
+                        logger.error("mem0: %d writes are still held from a Hindsight maintenance window that has "
+                                     "expired: run python -m plugins.memory.mem0.window close --store hindsight", n)
+                except Exception as e:
+                    logger.warning("mem0: could not check for writes held for Hindsight: %s", e)
             else:
                 self._recall_client = hindsight_backend.RecallClient(
                     self._config, user_id=self._user_id, agent_id=self._agent_id,
@@ -1816,27 +1824,38 @@ class Mem0MemoryProvider(MemoryProvider):
         """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
 
         Returns a list of vectors aligned to ``texts``, or None on any failure (the
-        caller fails-open to WRITE). Uses the OpenAI embeddings REST API directly with
-        the key already in the runtime env — no new dependency, no SDK.
+        caller fails-open to WRITE). Posts to the fleet embeddings door when the profile sets
+        both OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY, else to api.openai.com. A door failure is
+        never retried direct: that would move the spend back onto the shared OpenAI key.
         """
         import urllib.request as _u
         # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
         try:
+            door = (get_secret("OPENAI_ELR_BASE_URL", "") or "").strip().rstrip("/").removesuffix("/v1")
+            door_key = (get_secret("OPENAI_ELR_KEY", "") or "").strip()
             key = get_secret("OPENAI_API_KEY", "") or ""
         except UnscopedSecretError:
-            key = ""
-        key = key or (self._config.get("openai_api_key", "") if self._config else "")
+            door = door_key = key = ""
+        via_door = bool(door and door_key)
+        url = "https://api.openai.com/v1/embeddings"
+        if via_door:
+            url, key = f"{door}/c/dedup/v1/embeddings", door_key
+        else:
+            key = key or (self._config.get("openai_api_key", "") if self._config else "")
         if not key or not texts:
             return None
         model = (self._config.get("dedup_embed_model") if self._config else None) or "text-embedding-3-small"
         body = json.dumps({"model": model, "input": list(texts)}).encode("utf-8")
-        req = _u.Request("https://api.openai.com/v1/embeddings", data=body, method="POST",
-                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
+            req = _u.Request(url, data=body, method="POST",
+                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
             with _u.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             return [d["embedding"] for d in data.get("data", [])]
-        except Exception:
+        except Exception as e:
+            if via_door:  # type and status only: an invalid-header error's text quotes the key
+                logger.warning("mem0: embeddings door failed (%s %s); duplicate check compared text only",
+                               type(e).__name__, getattr(e, "code", ""))
             return None
 
     @staticmethod
@@ -1861,6 +1880,16 @@ class Mem0MemoryProvider(MemoryProvider):
             return float((self._config or {}).get("dedup_cosine_threshold", 0.95))
         except (TypeError, ValueError):
             return 0.95
+
+    # "<subject> state 2026-12-22 23:00 PT: ...", "... status as of Dec 22 ...": the name of a snapshot, in the
+    # opening of the fact. "state since <date>" and a date further on are how lasting facts are written.
+    _DATED_STATUS = re.compile(
+        r"\b(?:state|status|progress|snapshot),?(?: (?:as of|at|on|found|measured))* (?:today\b|now\b|20\d\d-\d\d-\d\d"
+        r"|(?:jan|feb|mar|apr|may|june?|july?|aug|sep|sept|oct|nov|dec)[a-z]*\.? \d{1,2}\b)", re.I)
+
+    def _bgr_dated_status(self, fact: str) -> bool:
+        return self._truthy((self._config or {}).get("review_refuse_dated_status", False)) and bool(
+            self._DATED_STATUS.search(fact[:160]))
 
     @staticmethod
     def _bgr_norm_hash(text: str) -> str:
@@ -1907,7 +1936,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not str((self._config or {}).get("user_id") or "").strip():
             return {"error": "mem0_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
-        if self._is_breaker_open():
+        if self._is_breaker_open() and not self._window_open():
             return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
                              "store is back.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
@@ -1919,28 +1948,51 @@ class Mem0MemoryProvider(MemoryProvider):
             return {"error": "Refused: the fact looks like it contains a secret ("
                              + ", ".join(sorted(set(hits))) + "). Store a pointer, never the secret.",
                     "verdict": "refused_secret"}
+        # A replayed fact has no reviewer to reword it: it is stored.
+        if self._replay_at is None and self._bgr_dated_status(fact):
+            self._bgr_ledger({"fact": fact, "verdict": "refused_status", "supersedes": supersedes or None})
+            return {"error": "Refused: this is a dated status line, stale within days. Nothing was stored. If part of "
+                             "it is still true in a month (a rule, path, command, id or cause), call again with only "
+                             "that part, worded as a lasting fact.", "verdict": "refused_status"}
+        if (held := self._hold("mem0_remember", {"fact": fact, "supersedes": supersedes})) is not None:
+            held["verdict"] = "error" if "error" in held else "held"
+            self._bgr_ledger({"fact": fact, "verdict": held["verdict"], "supersedes": supersedes or None})
+            return held
         out: Dict[str, Any]
         try:
             client = self._get_client()
             norm_hash = self._bgr_norm_hash(fact)
-            hit = [] if supersedes else self._unwrap_results(
-                client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=1))
-            if self._drop_forgotten(hit):
+            retires = bool(supersedes) and self._supersedes_retires()
+            old, why = client.find_superseded(supersedes) if retires else ([], "")
+            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
+            again = retires and self._replay_at is not None
+            hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
+                client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=5)))
+            if again:  # the old fact itself, when the correction repeats its text, is no replacement for it
+                hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
+            if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
+                from .hindsight_backend import NOT_FOUND
+                if again and why != NOT_FOUND:  # not found = hidden by the earlier run
+                    out.update(self._retire_superseded(client, old, why, hit))
             else:
                 matched, score = self._bgr_nearest(client, fact)
-                if not supersedes and matched and score >= self._bgr_threshold():
+                # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
+                if not supersedes and matched and score >= self._bgr_threshold() and self._replay_at is None:
                     out = {"result": "A near-identical fact is already stored; nothing written. If yours changes "
-                                     "or corrects it, call again with supersedes=<the stored text>.",
+                                     "or corrects it, call again with supersedes=<the stored text>. If yours adds "
+                                     "something it lacks, call again with only that part.",
                            "verdict": "deduped_similar", "matched": matched, "score": round(score, 3)}
                 else:
                     filters = self._write_filters(write_kind="deliberate")
                     meta = filters["metadata"]
                     meta.update(write_origin="background_review", dedup_hash=norm_hash)
+                    if self._replay_at is not None:
+                        meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
-                    retires = bool(supersedes) and self._supersedes_retires()
-                    old, why = client.find_superseded(supersedes) if retires else ([], "")
-                    if old and self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]:
+                    # As in _forget_ids, a replay is not counted against the hourly cap.
+                    if old and self._replay_at is None and (
+                            self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
                         meta["supersedes"] = supersedes[:500]
@@ -1994,16 +2046,8 @@ class Mem0MemoryProvider(MemoryProvider):
         if pipe is None:
             return None
         from .capture_queue import conclude_idem_key
-        filters = self._write_filters(write_kind="deliberate")
-        metadata = dict(filters["metadata"])
-        metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
-        self._conclude_metadata(metadata)
-        if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
-            metadata["source_turn_at"] = _iso_utc(time.time())
-        payload = {"text": conclusion, "user_id": filters["user_id"],
-                   "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
-                   "queued_at": time.time()}
-        key = conclude_idem_key(filters["user_id"], filters["agent_id"], conclusion, self._host)
+        payload = self._conclude_payload(conclusion)
+        key = conclude_idem_key(payload["user_id"], payload["agent_id"], conclusion, self._host)
         try:
             pipe.enqueue_conclude(key, payload)
         except Exception as e:
@@ -2012,6 +2056,36 @@ class Mem0MemoryProvider(MemoryProvider):
         logger.warning("mem0_conclude queued for retry (store unreachable: %s)", reason[:200])
         return json.dumps({"result": "queued (store unreachable); will land when mem0 is back",
                            "queued": True})
+
+    def _conclude_payload(self, conclusion: str) -> Dict[str, Any]:
+        """A conclude that lands later (_land_queued_conclude)."""
+        filters = self._write_filters(write_kind="deliberate")
+        metadata = dict(filters["metadata"])
+        metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
+        self._conclude_metadata(metadata)
+        if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
+            metadata["source_turn_at"] = _iso_utc(time.time())
+        return {"text": conclusion, "user_id": filters["user_id"],
+                "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
+                "queued_at": time.time()}
+
+    # -- Hindsight maintenance window (hindsight_hold.py) -------------------------------------------
+
+    def _window_open(self) -> bool:
+        if self._backend != "hindsight" or self._replay_at is not None:
+            return False
+        from . import hindsight_hold
+        return hindsight_hold.active()
+
+    def _hold(self, tool: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The reply when an open Hindsight window took this write, None when it must go to the store."""
+        if not self._window_open():
+            return None
+        from . import hindsight_hold
+        return hindsight_hold.hold({
+            "tool": tool, "args": args, "home": str(self._hermes_home()), "target": self._host,
+            "user_id": self._user_id, "agent_id": self._agent_id,
+            "lane": getattr(self, "_orig_lane", None), "sender": getattr(self, "_orig_sender_id", None)})
 
     def _check_queued_host(self, payload: Dict[str, Any]) -> None:
         # The queue file is per machine, shared by every profile on it. Leasing is scoped to this
@@ -2886,9 +2960,13 @@ class Mem0MemoryProvider(MemoryProvider):
             refused = window.refuse_conclude(self._user_id, self._agent_id, args["conclusion"])
             if refused is not None:
                 return refused
+        if tool_name == "mem0_conclude" and args.get("conclusion") and self._window_open():
+            held = self._hold(tool_name, self._conclude_payload(args["conclusion"]))
+            if held is not None:
+                return json.dumps(held)
 
         side = self._recall_side() if tool_name == "mem0_search" else self
-        if side._is_breaker_open():
+        if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()):
             if tool_name == "mem0_conclude" and args.get("conclusion"):
                 queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
                 if queued is not None:
@@ -3108,11 +3186,14 @@ class Mem0MemoryProvider(MemoryProvider):
     def _velocity_count(self, op: str) -> int:
         """C8d: count trailing-hour terminal `ok` records of an op-type from the
         DURABLE ledger (not process memory — a restart can't reset the guard)."""
+        n = 0
+        if self._window_open():
+            from . import hindsight_hold
+            n = hindsight_hold.held_ids(f"mem0_{op}", self._agent_id)
         path = self._ledger_path()
         if not path.exists():
-            return 0
+            return n
         cutoff = time.time() - 3600.0
-        n = 0
         try:
             with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
@@ -3128,7 +3209,7 @@ class Mem0MemoryProvider(MemoryProvider):
                             and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
         except OSError:
-            return 0
+            return n
         return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
@@ -3328,11 +3409,13 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _forget_ids(self, client, ids: list, reason: str) -> str:
         # velocity guard (C8d)
-        used = self._velocity_count("forget")
+        used = 0 if self._replay_at is not None else self._velocity_count("forget")  # counted when it was held
         cap = self._destructive_cfg["max_forget_per_hour"]
         if used + len(ids) > cap:
             return tool_error(f"forget velocity exceeded: {used}/{cap} in the last hour; "
                               f"cooldown. (requested {len(ids)} more)")
+        if (held := self._hold("mem0_forget", {"memory_ids": ids, "reason": reason})) is not None:
+            return json.dumps(held)
         results, failure = [], None
         for mid in ids:
             try:
@@ -3366,6 +3449,8 @@ class Mem0MemoryProvider(MemoryProvider):
     def _forget_restore(self, client, mid) -> str:
         if not mid:
             return tool_error("restore needs a memory_id.")
+        if (held := self._hold("mem0_forget", {"memory_id": mid, "restore": True})) is not None:
+            return json.dumps(held)
         m = self._read_before(client, mid)
         if not m:
             return json.dumps({"tool": "mem0_forget", "result": "not found, nothing restored", "id": mid})
@@ -3416,7 +3501,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # D3: when delete_linked, count the full superseded chain. Hosted SDK does
         # not expose the chain pre-delete, so we conservatively count provided ids;
         # the linked rows are surfaced post-hoc in the ledger response count.
-        used = self._velocity_count("delete")
+        used = 0 if self._replay_at is not None else self._velocity_count("delete")  # counted when it was held
         cap = self._destructive_cfg["max_delete_per_hour"]
         if used + len(ids) > cap:
             return tool_error(f"delete velocity exceeded: {used}/{cap} in the last hour; "
@@ -3425,6 +3510,8 @@ class Mem0MemoryProvider(MemoryProvider):
         over = self._cap_check("delete", len(ids), force=False)
         if over:
             return tool_error(over)
+        if (held := self._hold("mem0_delete", {"memory_ids": ids, "delete_linked": delete_linked})) is not None:
+            return json.dumps(held)
         results, failure = [], None
         for mid in ids:
             try:
@@ -3474,6 +3561,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _cap_check(self, op: str, count: int, force: bool) -> str:
         """Return an error string if count breaches caps for op, else ''. C8b/C8c."""
+        if self._replay_at is not None:  # checked when it was held
+            return ""
         if op == "delete":
             soft = self._destructive_cfg["max_bulk"]
             hard = self._destructive_cfg["max_bulk_hard_force"]
@@ -3564,6 +3653,8 @@ class Mem0MemoryProvider(MemoryProvider):
     def _delete_ids_bulk(self, client, ids: list) -> str:
         """Bulk hard-delete after token+cap+floor already validated.
         Caps already enforced by caller; here we just laddered-execute."""
+        if (held := self._hold("mem0_delete", {"memory_ids": ids})) is not None:
+            return json.dumps(held)
         results, failure = [], None
         for mid in ids:
             try:

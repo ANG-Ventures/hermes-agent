@@ -33,6 +33,8 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from agent import skills_refresh
+from agent.skill_utils import skill_roots_identity
 from tools.registry import no_cache_check_fn, registry, tool_error
 
 logger = logging.getLogger(__name__)
@@ -54,16 +56,13 @@ MAX_HINTS = 3
 HINT_MIN_SCORE = 4.0
 HINT_RELATIVE_CUT = 0.5
 HINT_MIN_TERMS = 2
-# Add / remove / disable are seen at once (directory signature + disabled set). In-place
-# SKILL.md edits change no directory mtime, so a warm index is rebuilt at most this often;
-# unchanged files are not re-read (memo keyed on mtime_ns + size).
+# A changed SKILL.md or disabled set rebuilds the index at once. An edit to references/*.md is not
+# in the signature, so an index is also rebuilt at this age; unchanged files are not re-read
+# (memo keyed on mtime_ns + size).
 INDEX_TTL_SECONDS = 120.0
-# The hint path waits at most this long for an index that is not ready (cold process, or the
-# scope / disabled set / directory signature changed). Agent construction starts the build
-# (``prewarm_for_agent``), so a first turn usually waits only for the remainder. Past the
-# budget the turn gets no hint, never one from an outdated index.
-HINT_INDEX_WAIT_SECONDS = 5.0
-_INDEX_CACHE_MAX = 8
+# As many as the background refresh keeps: with fewer, its pass over all of them evicts each index
+# before the next pass reuses it, and every pass rebuilds every index.
+_INDEX_CACHE_MAX = skills_refresh.KEPT_MAX
 _DOC_MEMO_MAX = 8192
 _K1, _B = 1.2, 0.75
 _NAME_WEIGHT, _DESCRIPTION_WEIGHT = 3, 2
@@ -92,7 +91,6 @@ _STOPWORDS = frozenset(
 
 _lock = threading.Lock()
 _index_cache: "OrderedDict[tuple, Tuple[tuple, float, '_Index']]" = OrderedDict()
-_builders: Dict[tuple, Tuple[threading.Thread, tuple]] = {}
 _doc_memo: "OrderedDict[str, Tuple[Counter, bool]]" = OrderedDict()
 _disk_loaded: set = set()
 _stats: Dict[str, float] = {
@@ -249,8 +247,19 @@ def _linked_files(skill_dir: Path) -> List[Tuple[Path, int, int, int]]:
     return out
 
 
+def _real(path: Path, seen: dict[Path, str]) -> str:
+    """``os.path.realpath`` that looks at each folder once per *seen* (one index build): every skill
+    file otherwise re-checks all its parents, half of the file calls of a rebuild."""
+    if path not in seen:
+        if path.parent == path or path.name == ".." or path.is_symlink():
+            seen[path] = os.path.realpath(path)
+        else:
+            seen[path] = os.path.join(_real(path.parent, seen), path.name)
+    return seen[path]
+
+
 def _doc_terms(entry: Dict[str, Any], roots: List[Path], used: Optional[list] = None,
-               computed: Optional[list] = None) -> Tuple[Counter, bool]:
+               computed: Optional[list] = None, real: dict[Path, str] | None = None) -> Tuple[Counter, bool]:
     """``(terms, body_indexed)``. A body is indexed only when the opened SKILL.md lies in an
     authorized root; a reference only when it lies in an authorized root AND its skill's own
     directory. When the body is not indexed and the listing derived the description from the
@@ -268,9 +277,10 @@ def _doc_terms(entry: Dict[str, Any], roots: List[Path], used: Optional[list] = 
         pass
     # Real paths ride in the key: a file whose path now resolves elsewhere (outside the roots)
     # is a miss and goes back through _read_inside's containment check, never a memo hit.
-    key = json.dumps([str(skill_md), os.path.realpath(skill_md), name, description,
+    real = {} if real is None else real
+    key = json.dumps([str(skill_md), _real(skill_md, real), name, description,
                       bool(entry.get("_body_description")), stat_key,
-                      [(str(p), os.path.realpath(p), i, m, z) for p, i, m, z in linked],
+                      [(str(p), _real(p, real), i, m, z) for p, i, m, z in linked],
                       [str(r) for r in roots]])
     if used is not None:
         used.append(key)
@@ -340,6 +350,7 @@ class _Index:
     """Postings-list BM25 index over the visible skill entries."""
 
     def __init__(self, entries: List[Dict[str, Any]], docs: List[Counter], trusted: List[bool]):
+        self.used = False  # read by a hint or a search since it was built
         self.entries = entries
         self.by_name = {e["name"]: i for i, e in enumerate(entries)}
         self.canon, self.redirect_invalid = _resolve_redirects(entries, self.by_name, trusted)
@@ -376,12 +387,12 @@ class _Index:
         return [(score, i, hits[i], meta_hit[i]) for i, score in ranked if score > 0]
 
 
-def _scope_key(all_dirs: List[Path]) -> tuple:
+def _scope_key(all_dirs: List[Path], disabled: frozenset) -> tuple:
     from hermes_constants import get_hermes_home
-    return (str(get_hermes_home()), tuple(str(d) for d in all_dirs))
+    return (str(get_hermes_home()), tuple(str(d) for d in all_dirs), disabled)
 
 
-def _build_index(scope: tuple, validity: tuple, all_dirs: List[Path]) -> "_Index":
+def _build_index(scope: tuple, signature: tuple, all_dirs: List[Path]) -> "_Index":
     from tools import skills_tool as st
     entries = [e for e in st.find_all_skills(with_paths=True)
                if _SAFE_NAME_RE.match(str(e.get("name") or "")) and isinstance(e.get("_skill_md"), Path)]
@@ -395,16 +406,17 @@ def _build_index(scope: tuple, validity: tuple, all_dirs: List[Path]) -> "_Index
     _load_disk_memo(home)
     used: list = []
     computed: list = []
+    real: dict[Path, str] = {}
     docs, trusted = [], []
     for i, entry in enumerate(entries):
-        terms, body_ok = _doc_terms(entry, roots, used, computed)
+        terms, body_ok = _doc_terms(entry, roots, used, computed, real)
         if not body_ok and entry.get("_body_description"):
             entries[i] = dict(entry, description="")  # never show text from an unread body
         docs.append(terms)
         trusted.append(body_ok)  # redirects only between files read inside the authorized roots
     index = _Index(entries, docs, trusted)
     with _lock:
-        _index_cache[scope] = (validity, time.monotonic(), index)
+        _index_cache[scope] = (signature, time.monotonic(), index)
         _index_cache.move_to_end(scope)
         while len(_index_cache) > _INDEX_CACHE_MAX:
             _index_cache.popitem(last=False)
@@ -461,7 +473,7 @@ def _save_disk_memo(home: str, keys: List[str]) -> None:
         fd, tmp = tempfile.mkstemp(prefix=f".{_DISK_MEMO_NAME}.", suffix=".tmp", dir=path.parent)
         try:  # O_EXCL-created staging file: never follows a pre-placed symlink
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"v": 1, "docs": rows}, fh, separators=(",", ":"))
+                fh.write(json.dumps({"v": 1, "docs": rows}, separators=(",", ":")))  # C encoder; json.dump is not
             os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -471,120 +483,82 @@ def _save_disk_memo(home: str, keys: List[str]) -> None:
         logger.debug("skill_search: term cache not written", exc_info=True)
 
 
-def _current_scope() -> Tuple[tuple, tuple, List[Path]]:
-    """``(scope, validity, all_dirs)`` for the active profile. O(#dirs + #categories) stats and
-    one config read; never walks the corpus."""
-    from tools import skills_tool as st
-    roots, _active = st.skill_search_dirs()
-    all_dirs = [d for _tier, d in roots]
-    disabled = st._get_disabled_skill_names()
-    return (_scope_key(all_dirs),
-            (st._skills_scan_signature(all_dirs, disabled), frozenset(disabled)), all_dirs)
-
-
-def _start_builder(scope: tuple, validity: tuple, all_dirs: List[Path]) -> threading.Thread:
-    """One background build per (scope, validity); caller holds ``_lock``."""
-    running = _builders.get(scope)
-    if running is not None and running[0].is_alive() and running[1] == validity:
-        return running[0]
-    import contextvars
-    ctx = contextvars.copy_context()  # profile home override + session context
-
-    def _run() -> None:
-        try:
-            ctx.run(_build_index, scope, validity, all_dirs)
-        except Exception:
-            logger.debug("skill_search background index build failed", exc_info=True)
-        finally:
-            with _lock:
-                if _builders.get(scope, (None,))[0] is threading.current_thread():
-                    _builders.pop(scope, None)
-
-    thread = threading.Thread(target=_run, name="skill-search-index", daemon=True)
-    _builders[scope] = (thread, validity)
-    thread.start()
-    return thread
-
-
-def _get_index(*, wait: bool = True, max_wait: Optional[float] = None) -> Optional["_Index"]:
-    """The index for the active profile + search roots, never one built for another scope or
-    validity (directory signature + disabled set).
-
-    ``wait=True`` (the tool): builds synchronously when there is no valid, fresh index.
-    ``wait=False`` (hints, prewarm): builds on a background thread and waits for it at most
-    ``max_wait`` seconds (default ``HINT_INDEX_WAIT_SECONDS``), then returns None. The only
-    stale index ever served is one whose validity still matches and whose TTL lapsed (in-place
-    body edits); it is refreshed in the background meanwhile."""
-    scope, validity, all_dirs = _current_scope()
+def _current_index() -> _Index:
+    """The current index for the active profile + search roots, built here when a skill changed or
+    the TTL lapsed. Walks the skill folders: for the tool and the background refresh, not a turn."""
+    from agent.prompt_builder import _build_skills_manifest  # health: allow PLC0415 -- heavy import, needed only here
+    from tools import skills_tool as st  # health: allow PLC0415 -- skills_tool registers its own tools on import
+    all_dirs = [d for _tier, d in st.skill_search_dirs()[0]]
+    signature = tuple(frozenset((rel, *sig) for rel, sig in _build_skills_manifest(d).items()) for d in all_dirs)
+    scope = _scope_key(all_dirs, frozenset(st._get_disabled_skill_names()))
     with _lock:
         cached = _index_cache.get(scope)
-        if cached is not None:
-            _index_cache.move_to_end(scope)
-            if cached[0] == validity:
-                if time.monotonic() - cached[1] < INDEX_TTL_SECONDS:
-                    return cached[2]
-                if not wait:
-                    _start_builder(scope, validity, all_dirs)
-                    return cached[2]
-        if not wait:
-            thread = _start_builder(scope, validity, all_dirs)
-    if wait:
-        return _build_index(scope, validity, all_dirs)
-    budget = HINT_INDEX_WAIT_SECONDS if max_wait is None else max(0.0, max_wait)
-    deadline = time.monotonic() + budget
-    while True:
-        thread.join(max(0.0, deadline - time.monotonic()))
-        with _lock:
-            cached = _index_cache.get(scope)
-            if cached is not None and cached[0] == validity:
+        if cached is not None and cached[0] == signature:
+            # A background pass leaves an index nothing has read alone: an idle process does no TTL rebuilds.
+            idle = skills_refresh.WALKED.get() is not None and not cached[2].used
+            if idle or time.monotonic() - cached[1] < INDEX_TTL_SECONDS:
+                _index_cache.move_to_end(scope)
                 return cached[2]
-            if thread.is_alive() or time.monotonic() >= deadline:
-                return None
-            # The thread we joined was building an older validity: start ours.
-            thread = _start_builder(scope, validity, all_dirs)
+    return _build_index(scope, signature, all_dirs)
+
+
+def _index_key() -> tuple:
+    from tools import skills_tool as st  # health: allow PLC0415 -- skills_tool registers its own tools on import
+    return ("search", skill_roots_identity(), st.session_skill_groups(), frozenset(st._get_disabled_skill_names()))
+
+
+def _get_index(*, kept: bool = False) -> _Index | None:
+    """The index for this session's skills, current as of now. ``kept=True`` (hints, prewarm): the
+    one the background refresh keeps, or None when it is not ready yet; never walks the skill
+    folders, never waits."""
+    key = _index_key()
+
+    def current() -> _Index | None:
+        # config.yaml or the session's skill groups may have moved on since the key was asked for.
+        return _current_index() if _index_key() == key else None
+
+    index = skills_refresh.read(key, current) if kept else skills_refresh.fresh(key, current)
+    if index is not None:
+        index.used = True
+    return index
 
 
 def prewarm_for_agent(agent: Any) -> None:
     """Agent-construction hook: when suggestions are on and this agent can ``skill_view``,
-    start the background index build now so the first user turn's hint finds it ready (or
-    waits only for the remainder). No-op otherwise; never raises, never blocks."""
+    ask for the background index now so the first user turn's hint can find it ready. No-op
+    otherwise; never raises, never blocks."""
     try:
         if "skill_view" not in (getattr(agent, "valid_tool_names", None) or ()):
             return
-        if not suggestions_enabled():
+        if not suggestions_enabled() or not skills_refresh.enabled():
             return
-        _get_index(wait=False, max_wait=0.0)
+        _get_index(kept=True)
         _bump(prewarms=1)
     except Exception:
         logger.debug("skill_search prewarm skipped", exc_info=True)
 
 
-def wait_for_background_builds(timeout: float = 30.0) -> None:
-    """Test / maintenance hook: join any running background index build."""
-    with _lock:
-        threads = [entry[0] for entry in _builders.values()]
-    for thread in threads:
-        thread.join(timeout)
+def wait_for_background_builds() -> None:
+    """Test / maintenance hook: return once every index asked for is ready."""
+    skills_refresh.refresh(everything=False)
 
 
 def clear_cache() -> None:
     """Test / maintenance hook: drop every index and doc memo."""
-    wait_for_background_builds()
+    skills_refresh.clear()
     with _lock:
         _index_cache.clear()
         _doc_memo.clear()
         _disk_loaded.clear()
 
 
-def _matches(query: str, *, wait: bool = True, max_wait: Optional[float] = None
-             ) -> Tuple[Optional["_Index"], List[Tuple[float, int, int, bool]]]:
+def _matches(query: str, *, kept: bool = False) -> Tuple[Optional["_Index"], List[Tuple[float, int, int, bool]]]:
     terms = _query_terms(query or "")
     if not terms:
         return None, []
-    index = _get_index(wait=wait, max_wait=max_wait)
+    index = _get_index(kept=kept)
     if index is None:
-        if not wait:
-            _bump(hint_index_unready=1)
+        _bump(hint_index_unready=1)
         return None, []
     return index, index.rank_all(terms)
 
@@ -594,11 +568,11 @@ def _present(index: "_Index", i: int) -> bool:
     return _still_present(index.entries[i]) and (index.canon[i] == i or _still_present(index.entries[index.canon[i]]))
 
 
-def _ranked(query: str, limit: int, *, wait: bool = True) -> List[Tuple[float, Dict[str, Any], int, bool]]:
+def _ranked(query: str, limit: int) -> List[Tuple[float, Dict[str, Any], int, bool]]:
     """Distinct results best first: each row is the canonical entry carrying the best single
     score among the matches that resolve to it. Distinct results are collected before the limit
     applies, so a collapsed alias frees its slot for the next distinct match."""
-    index, rows = _matches(query, wait=wait)
+    index, rows = _matches(query)
     limit = max(1, min(int(limit), MAX_LIMIT))
     out: List[Tuple[float, Dict[str, Any], int, bool]] = []
     seen: set = set()
@@ -673,14 +647,13 @@ def previously_hinted(texts: Iterable[Any]) -> set:
     return names
 
 
-def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int = MAX_HINTS,
-                      max_wait: Optional[float] = None) -> Tuple[str, List[str]]:
+def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int = MAX_HINTS) -> Tuple[str, List[str]]:
     """``(hint_block, names)`` for at most ``max_hints`` clearly relevant skills not in
-    ``exclude``; ``("", [])`` when nothing clears the bar or no current index is ready within
-    ``max_wait`` (default ``HINT_INDEX_WAIT_SECONDS``). Never loads a skill."""
+    ``exclude``; ``("", [])`` when nothing clears the bar or no index is ready yet. The index is at
+    most one background refresh old (``agent.skills_refresh``). Never loads a skill, never waits."""
     if _WORKER_BOILERPLATE_RE.fullmatch(query or ""):
         return "", []
-    index, rows = _matches(query, wait=False, max_wait=max_wait)  # bounded wait when cold
+    index, rows = _matches(query, kept=True)
     # Exclusion is by canonical identity: a skill hinted under an alias is not hinted again
     # under its current name, nor the other way round.
     excluded = {index.canon[index.by_name[n]] for n in exclude if n in index.by_name} if index else set()

@@ -246,21 +246,11 @@ def _container_profile() -> str:
 from approval.context import get_current_session_key
 from gateway.session_context import get_session_env
 from utils import is_truthy_value
+from approval.detection.scan_limits import one_terminal_call
 from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
     check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
-
-
-def _docker_volume_uses_host_path(volume_spec: str) -> bool:
-    """Return True when a docker volume spec bind-mounts a host path."""
-    if not isinstance(volume_spec, str):
-        return False
-    vol = volume_spec.strip()
-    return bool(vol) and (
-        vol.startswith(("/", "~", "./", "../")) or
-        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
-    )
 
 
 def _docker_has_host_access(config: dict[str, Any]) -> bool:
@@ -1459,7 +1449,7 @@ def _command_requires_pipe_stdin(command: str) -> bool:
 
 
 from tools.terminal_tool_guards import (
-    _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+    _docker_volume_uses_host_path, _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, home_deletion_block, locked_skill_block, pkill_argorder_block, self_repo_block,
     trailing_amp_background_command,
 )
@@ -1910,6 +1900,10 @@ def _env_before_consent(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         return _lookup_active_env(plan.effective_task_id, task_id, plan.backends)
 
 
+_OUT_OF_ROOM_ERROR = _error_json("Terminal pre-execution safety checks ran out of memory or stack; the command was not run. "
+                                 "Retry the call, or use a smaller command.", status="error")
+
+
 def _bounded_pre_exec_block(
     command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str], session_key: str, cwd: str, background: bool,
 ) -> None:
@@ -1923,6 +1917,8 @@ def _bounded_pre_exec_block(
                                                            workdir=workdir, session_key=session_key,
                                                            background=background),
                                    timeout, label="terminal.pre-exec-guard")
+    except (MemoryError, RecursionError):
+        raise _Rejected(_OUT_OF_ROOM_ERROR) from None
     finally:
         acting_for_tid.reset(token)
     if bounded.timed_out:
@@ -2150,6 +2146,7 @@ def _degraded_result(e: EnvironmentConnectionError, task_id: Optional[str]) -> s
     }, ensure_ascii=False)
 
 
+@one_terminal_call()  # the guards and the approval checks share one CPU limit
 def terminal_tool(
     command: str,
     background: bool = False,

@@ -42,6 +42,8 @@ def _create(assignee, body, *extra):
     ("use the `docker-ops` skill", False),
     ("do it\nskills: docker-ops", False),
     ("do it\n- **skills:** none", False),
+    ("do it\n**Skills**: docker-ops", False),
+    ("do it\n**skills:**", True),                       # names nothing
 ])
 def test_warns_only_when_the_body_names_no_skill(smith, body, warned):
     assert (WARNING in _create("smith", body)) is warned

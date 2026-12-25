@@ -1,0 +1,144 @@
+name: Windows install + update (daily)
+
+# Fork (operator ruling 2026-12-25, t_aca4466c): the Windows install + update journeys and the
+# install.ps1 protocol job run on main once a day instead of on every push. A pull request that
+# touches _WINDOWS_INSTALL_PATHS (scripts/ci/classify_changes.py) still runs them through ci.yaml.
+# Rollback: repo variable CI_WINDOWS_INSTALL_E2E=every-run puts them back on every main run and
+# skips this schedule.
+
+on:
+  schedule:
+    # 03:17 PST / 04:17 PDT: inside GitHub's quietest hours for this org (03:00-05:00 Pacific).
+    - cron: '17 11 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-install-daily
+  cancel-in-progress: false
+
+jobs:
+  install-update:
+    name: Windows install + update E2E
+    # CI_HOSTED_OS_JOBS=off: the private mirror, which has no hosted Windows runners.
+    if: vars.CI_HOSTED_OS_JOBS != 'off' && (github.event_name != 'schedule' || vars.CI_WINDOWS_INSTALL_E2E != 'every-run')
+    uses: ./.github/workflows/windows-install-update-e2e.yml
+
+  install-ps1:
+    name: Bootstrap installer
+    if: vars.CI_HOSTED_OS_JOBS != 'off' && (github.event_name != 'schedule' || vars.CI_WINDOWS_INSTALL_E2E != 'every-run')
+    uses: ./.github/workflows/bootstrap-installer.yml
+    with:
+      posix: false
+
+  alert:
+    name: Page on a real failure
+    needs: [install-update, install-ps1]
+    # A leg that hits its job timeout reads `cancelled` here, not `failure`.
+    if: ${{ !cancelled() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read # this run's jobs and logs, and the previous scheduled run
+    steps:
+      # Pages when a test failed, or when the previous daily run was red too. A single red that is
+      # GitHub's side (download, 5xx, setup that never reached a test) only leaves the run red.
+      # Anything this step cannot read counts as a reason to page.
+      - name: Decide and page
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_FAIL_WEBHOOK_SECRET: ${{ secrets.CI_FAIL_WEBHOOK_SECRET }}
+          WEBHOOK_URL: https://hooks.angventures.io/webhooks/ci-fail
+        run: |
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, re, sys, time, urllib.request
+
+          run_id = os.environ['GITHUB_RUN_ID']
+          repo = os.environ['GITHUB_REPOSITORY']
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{run_id}"
+          BAD = ('failure', 'timed_out', 'cancelled')
+          JOURNEYS = 'Run Windows install + update E2E'
+          # Steps that only fail on what they check; none of them downloads anything.
+          CHECKS = ('Every crash cell ran', 'Protocol version + stage manifest')
+          OUTSIDE = re.compile(r'download failed from https?://|requested URL returned error: (?:429|5\d\d)'
+                               r'|HTTP Error (?:429|5\d\d|618)|Could not resolve host')
+          FAILED = re.compile(r'(?:FAILED|ERROR) (tests[/\\]\S+?::\S+)(?: - (.*))?')
+
+          def get(path):
+              request = urllib.request.Request(
+                  f"{os.environ['GITHUB_API_URL']}/repos/{repo}/actions/{path}",
+                  headers={'Accept': 'application/vnd.github+json'})
+              # Unredirected: a log download redirects to a storage host that must not get the token.
+              request.add_unredirected_header('Authorization', f"Bearer {os.environ['GH_TOKEN']}")
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=60) as response:
+                          return response.read().decode('utf-8', 'replace')
+                  except OSError as error:
+                      print(f'::warning::{path}: {error}')
+                      time.sleep(5 * attempt)
+              return None
+
+          def test_failure(job):
+              """Why this red job is a failed test, or '' when it is not one."""
+              red = [s['name'] for s in job.get('steps') or [] if s.get('conclusion') == 'failure']
+              for name in red:
+                  if name.startswith(CHECKS):
+                      return f"{job['name']}: {name}"
+              if JOURNEYS not in red:
+                  return ''
+              log = get(f"jobs/{job['id']}/logs")
+              if log is None:
+                  return f"{job['name']}: log unreadable"
+              if OUTSIDE.search(log):
+                  return ''
+              # "journey step 'x' never ran": the install before it stopped, so that test judged nothing.
+              failed = [test for test, why in FAILED.findall(log) if 'never ran' not in why]
+              return failed[0] if failed else ''
+
+          reasons = []
+          jobs = get(f'runs/{run_id}/jobs?per_page=100')
+          if jobs is None:
+              reasons.append('cannot read the jobs of this run')
+          else:
+              red_jobs = [j for j in json.loads(jobs)['jobs'] if j.get('conclusion') in BAD]
+              print('red jobs:', [j['name'] for j in red_jobs])
+              reasons += filter(None, map(test_failure, red_jobs))
+          if not reasons:
+              runs = get('workflows/windows-install-daily.yml/runs?event=schedule&status=completed&per_page=10')
+              if runs is None:
+                  reasons.append('cannot read the previous daily run')
+              else:
+                  # Newest first. A skipped run (the rollback variable) says nothing.
+                  previous = [r for r in json.loads(runs)['workflow_runs']
+                              if str(r['id']) != run_id and r['conclusion'] != 'skipped'][:1]
+                  if previous and previous[0]['conclusion'] != 'success':
+                      reasons.append(f"red two days in a row (also run {previous[0]['id']})")
+          if not reasons:
+              print('no page: no test failed and the previous daily run was not red')
+              sys.exit(0)
+
+          summary = '; '.join(reasons)[:400]
+          print('page:', summary)
+          secret = os.environ.get('CI_FAIL_WEBHOOK_SECRET')
+          if not secret:
+              sys.exit('::error::CI_FAIL_WEBHOOK_SECRET is not set; nobody was paged')
+          # Same event, headers and V2 signature (HMAC of "<ts>.<body>") as fleet-ci-fail-alert.yml,
+          # which cannot replay a run that is still in progress.
+          body = json.dumps({
+              'event_type': 'ci_failure', 'card': '', 'repo': repo,
+              'workflow': f"{os.environ['GITHUB_WORKFLOW']}: {summary}",
+              'branch': os.environ['GITHUB_REF_NAME'], 'sha': os.environ['GITHUB_SHA'],
+              'run_url': run_url, 'actor': 'cron', 'trigger': 'scheduled run, not a merge', 'pr': '',
+          })
+          stamp = str(int(time.time()))
+          signature = hmac.new(secret.encode(), f'{stamp}.{body}'.encode(), hashlib.sha256).hexdigest()
+          request = urllib.request.Request(os.environ['WEBHOOK_URL'], data=body.encode(), headers={
+              'Content-Type': 'application/json', 'User-Agent': 'fleet-ci',
+              'X-GitHub-Event': 'ci_failure', 'X-GitHub-Delivery': f'ci-fail-{run_id}',
+              'X-Webhook-Timestamp': stamp, 'X-Webhook-Signature-V2': signature})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              print('receiver HTTP', response.status)
+          PY

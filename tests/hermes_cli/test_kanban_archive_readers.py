@@ -150,10 +150,91 @@ def test_pr_cards_survives_a_move_between_archive_and_live_reads(conn, monkeypat
     tid = _done_card(conn)
     real = kar.task_ids_with_run_metadata_like
 
-    def archive_then_move(c, patterns):
-        out = real(c, patterns)
+    def archive_then_move(c, repo, n):
+        out = real(c, repo, n)
         _move_out(c, tid)
         return out
 
     monkeypatch.setattr(kar, "task_ids_with_run_metadata_like", archive_then_move)
+    assert [c[0] for c in po.pr_cards(conn, TARGET)] == [tid]
+
+
+def _index_archive(arch: Path, expr: str = kar.PR_EXPR, where: str = "metadata IS NOT NULL") -> None:
+    a = sqlite3.connect(arch)
+    a.execute("CREATE INDEX %s ON task_runs(%s, task_id) WHERE %s" % (kar.PR_INDEX, expr, where))
+    a.commit()
+    a.close()
+
+
+def _archive_statements(monkeypatch) -> list:
+    """Every statement the archive connections run."""
+    ran, real = [], kar._connect_ro
+
+    def traced(c):
+        arch = real(c)
+        if arch is not None:
+            arch.set_trace_callback(ran.append)
+        return arch
+
+    monkeypatch.setattr(kar, "_connect_ro", traced)
+    return ran
+
+
+@pytest.mark.parametrize("metadata", [
+    {"pr_url": PR_URL}, {"pr_urls": ["https://x.test/1", PR_URL]}, {"pr": "ANG-Ventures/hermes-agent#4242"}])
+def test_pr_index_finds_what_the_scan_finds(conn, monkeypatch, metadata):
+    tid = kb.create_task(conn, title="old", assignee="daedalus")
+    kb.claim_task(conn, tid)
+    kb.complete_task(conn, tid, summary="s", metadata=metadata)
+    other = kb.create_task(conn, title="names it in prose only", assignee="daedalus")
+    kb.claim_task(conn, other)
+    kb.complete_task(conn, other, summary="s", metadata={"note": "see " + PR_URL})
+    for t in (tid, other):
+        arch = _move_out(conn, t)
+    scanned = po.pr_cards(conn, TARGET)
+    _index_archive(arch)
+    ran = _archive_statements(monkeypatch)
+    assert po.pr_cards(conn, TARGET) == scanned == [(tid, "done", "daedalus")]
+    lookups = [q for q in ran if "DISTINCT task_id" in q]
+    assert len(lookups) == 1 and "INDEXED BY " + kar.PR_INDEX in lookups[0]   # never fell back to the scan
+
+
+@pytest.mark.parametrize("raw", [
+    # a bare ref in the PR field, the qualified spelling only elsewhere in the metadata
+    '{"pr": "ANG-Ventures/hermes-agent#4241, stacked on #4242", "note": "base ANG-Ventures/hermes-agent#4242"}',
+    # json.dumps writes NaN, json.loads reads it, sqlite's json_valid does not
+    '{"pr_url": "%s", "coverage": NaN}' % PR_URL])
+def test_pr_index_keeps_what_the_scan_found_in_odd_metadata(conn, raw):
+    tid = _done_card(conn)
+    conn.execute("UPDATE task_runs SET metadata=? WHERE task_id=? AND metadata IS NOT NULL", (raw, tid))
+    conn.commit()
+    arch = _move_out(conn, tid)
+    scanned = po.pr_cards(conn, TARGET)
+    _index_archive(arch)
+    assert [c[0] for c in scanned] == [tid] and po.pr_cards(conn, TARGET) == scanned
+
+
+def test_pr_index_tolerates_metadata_that_is_not_json(conn):
+    tid = _done_card(conn)
+    arch = _move_out(conn, tid)
+    a = sqlite3.connect(arch)
+    a.execute("INSERT INTO task_runs (id, task_id, metadata, moved_at) VALUES (999999, 't_bad', 'not json', 1)")
+    a.commit()
+    a.close()
+    _index_archive(arch)
+    assert [c[0] for c in po.pr_cards(conn, TARGET)] == [tid]
+
+
+@pytest.mark.parametrize("expr,where", [("metadata", "metadata IS NOT NULL"), (kar.PR_EXPR, "task_id = 't_x'")])
+def test_a_same_named_index_of_another_shape_never_hides_a_card(conn, monkeypatch, expr, where):
+    tid = _done_card(conn)
+    _index_archive(_move_out(conn, tid), expr, where)
+    ran = _archive_statements(monkeypatch)
+    assert [c[0] for c in po.pr_cards(conn, TARGET)] == [tid]
+    if where != "metadata IS NOT NULL":   # rows outside the index: sqlite refuses it, the lookup scans
+        assert any("DISTINCT task_id" in q and "INDEXED BY" not in q for q in ran)
+
+
+def test_card_whose_title_holds_the_pull_url_is_found(conn):
+    tid = kb.create_task(conn, title="review " + PR_URL, assignee="daedalus")
     assert [c[0] for c in po.pr_cards(conn, TARGET)] == [tid]

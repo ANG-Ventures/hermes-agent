@@ -14,6 +14,7 @@ from approval.detection import parser_budget as _parser_budget
 logger = logging.getLogger(__name__)
 
 _SCAN_TIME_REFUSAL = "the scan ran out of CPU time before it had read everything; use smaller, simpler commands or scripts"
+_SCAN_ROOM_REFUSAL = "the scan ran out of memory or stack before it had read everything; retry, or use smaller, simpler commands or scripts"
 
 
 @contextlib.contextmanager
@@ -35,7 +36,7 @@ def scan_within_limit(
     scan: Callable[[], tuple[bool, str | None, str | None]],
 ) -> tuple[bool, str | None, str | None]:
     """The ``(unsafe, refusal, hit)`` of *scan*, run on one :func:`scan_clock`. A scan that uses up its CPU time,
-    or meets text it cannot read, refuses."""
+    memory or stack, or meets text it cannot read, refuses."""
     nested = _parser_budget._active.get() is not None  # part of another scan (a plist's argv): its limit, and its answer
     try:
         with scan_clock() as clock:
@@ -43,11 +44,12 @@ def scan_within_limit(
             if not verdict[0]:
                 clock.check_time()  # a best-effort step on the way may have dropped the exception
             return verdict
-    except _parser_budget.ScanTimeExceeded as stop:
+    except (_parser_budget.ScanTimeExceeded, MemoryError, RecursionError) as stop:
         if nested:
             raise
-        refusal = str(stop) or _SCAN_TIME_REFUSAL
-        logger.warning("lifecycle guard scan stopped: %s; failing closed", refusal)
+        refusal = (str(stop) or _SCAN_TIME_REFUSAL) if isinstance(stop, _parser_budget.ScanTimeExceeded) else _SCAN_ROOM_REFUSAL
+        with contextlib.suppress(MemoryError, RecursionError):
+            logger.warning("lifecycle guard scan stopped: %s; failing closed", refusal)
         return True, refusal, None
 
 

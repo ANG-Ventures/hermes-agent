@@ -336,12 +336,12 @@ def pr_cards(conn: sqlite3.Connection, target: tuple) -> list:
     # deletes the live runs, so a move between the two reads is seen by one of them (t_589fb988, t_78dbef10).
     rows = conn.execute(
         "SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' AND ("
-        "title LIKE ? OR idempotency_key LIKE ? OR id IN (SELECT task_id FROM task_runs "
+        "title LIKE ? OR title LIKE ? OR idempotency_key LIKE ? OR id IN (SELECT task_id FROM task_runs "
         "WHERE metadata LIKE ? OR metadata LIKE ?))",
-        (f"%#{n}%", f"rebase:{repo}#{n}@%", *meta_like),
+        (f"%#{n}%", f"%pull/{n}%", f"rebase:{repo}#{n}@%", *meta_like),
     ).fetchall()
     # R8 moves a long-done card's runs to kanban-archive.db; its tasks row stays.
-    archived = sorted(_kar.task_ids_with_run_metadata_like(conn, meta_like))
+    archived = sorted(_kar.task_ids_with_run_metadata_like(conn, repo, n))
     seen = {r[0] for r in rows}
     if archived:
         rows += [r for r in conn.execute(

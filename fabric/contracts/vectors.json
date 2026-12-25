@@ -8,8 +8,12 @@
   "refuses with exactly [reason].",
   "`keys` are test keys (UTF-8 text), public on purpose; the valid grant is signed with test-1.",
   "`known` holds fixed answers of the hash functions; `switches` rows are read_switch(name, config) == value.",
+  "known.wire_row is a store row as a batch carries it: its display_identity is the bytes 00 ff 10 a3 in the store.",
   "The frame header's `key` here is 64 zeros, a placeholder of the right shape: a real one is",
-  "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest."
+  "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest.",
+  "known.call: sign_call(call, body, at_ms, key_id, keys[key_id]) == credential, and verify_call(credential, call,",
+  "body, keys, at_ms) == []. Each `refused` entry is that verify_call with `set` applied (credential, call, body or",
+  "now_ms, the clock of the one that checks); it answers exactly [reason]."
  ],
  "keys": {"test-1": "fabric-contracts-test-key-000001", "test-2": "fabric-contracts-test-key-000002"},
  "shapes": {
@@ -256,26 +260,73 @@
     "session_id": "20261224_182251_0652a376",
     "host": "gpu-box",
     "epoch": 7,
+    "base_epoch": 6,
+    "base_version": 9,
     "prev_hash": "",
-    "older_count": 2,
-    "older_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+    "after_version": 0,
+    "through_version": 4,
+    "row_count": 4,
     "rows": [
      {
-      "message_uid": "000000000000000000000000000000a2",
-      "role": "tool",
-      "content": "{\"exit_code\": 0}",
-      "timestamp": 1798261402.25,
-      "active": 1
+      "row_id": 1,
+      "version": 1,
+      "row": {
+       "message_uid": "000000000000000000000000000000a0",
+       "role": "user",
+       "content": "fix the flaky test",
+       "timestamp": 1798261400.25,
+       "active": 1
+      }
      },
      {
-      "message_uid": "000000000000000000000000000000a3",
-      "role": "assistant",
-      "content": "Fixed in fix-x. caf\u00e9 \ud83d\ude00",
-      "timestamp": 1798261403.25,
-      "active": 1
+      "row_id": 2,
+      "version": 2,
+      "row": {
+       "message_uid": "000000000000000000000000000000a1",
+       "role": "assistant",
+       "content": "Looking.",
+       "timestamp": 1798261401.25,
+       "active": 1
+      }
+     },
+     {
+      "row_id": 3,
+      "version": 3,
+      "row": {
+       "message_uid": "000000000000000000000000000000a2",
+       "role": "tool",
+       "content": "{\"exit_code\": 0}",
+       "timestamp": 1798261402.25,
+       "active": 1
+      }
+     },
+     {
+      "row_id": 4,
+      "version": 4,
+      "row": {
+       "message_uid": "000000000000000000000000000000a3",
+       "role": "assistant",
+       "content": "Fixed in fix-x. caf\u00e9 \ud83d\ude00",
+       "timestamp": 1798261403.25,
+       "active": 1
+      }
      }
     ],
-    "session_export": {"session": {"id": "20261224_182251_0652a376", "title": "flaky test", "message_count": 4}},
+    "session_export": {
+     "session": {"id": "20261224_182251_0652a376", "title": "flaky test", "message_count": 4},
+     "lcm": {
+      "whole": true,
+      "messages": [
+       {"store_id": 5, "session_id": "20261224_182251_0652a376", "role": "user", "content": "fix the flaky test"},
+       {"store_id": 9, "session_id": "20261224_182251_0652a376", "role": "tool", "content": "[externalized: 9f3c2e1a.json]"}
+      ],
+      "nodes": [
+       {"node_id": 4, "session_id": "20261224_182251_0652a376", "depth": 0, "summary": "The test was flaky.", "source_ids": "[5, 9]"}
+      ],
+      "lifecycle": {"current_session_id": "20261224_182251_0652a376", "current_frontier_store_id": 9},
+      "files": {"9f3c2e1a.json": {"kind": "tool_result", "content": "{\"exit_code\": 0}"}}
+     }
+    },
     "manifest": {
      "v": 1,
      "at_ms": 1798261430000,
@@ -328,18 +379,44 @@
     },
     {
      "name": "a row with no message_uid",
-     "drop": ["rows.0.message_uid"],
-     "reason": "rows[0]: must be a row object with a message_uid"
+     "drop": ["rows.0.row.message_uid"],
+     "reason": "rows[0].row: must be a row object with a message_uid"
     },
+    {"name": "a row with no version", "drop": ["rows.0.version"], "reason": "rows[0].version: missing"},
+    {
+     "name": "a row written after the version the batch runs to",
+     "set": {"rows.1.version": 9},
+     "reason": "rows[1].version: must be above after_version and at most through_version"
+    },
+    {
+     "name": "a version range that runs backwards",
+     "set": {"after_version": 5},
+     "reason": "through_version: must be at least after_version"
+    },
+    {"name": "one row id twice", "set": {"rows.1.row_id": 1}, "reason": "rows: must name each row_id once"},
+    {"name": "a history built on its own epoch", "set": {"base_epoch": 7}, "reason": "base_epoch: must be below epoch"},
+    {"name": "no word on what the history was built on", "drop": ["base_epoch"], "reason": "base_epoch: missing"},
+    {"name": "a version of a copy that was never pulled", "set": {"base_epoch": 0}, "reason": "base_version: must be 0 when base_epoch is 0"},
+    {"name": "no version of the copy the history was built on", "drop": ["base_version"], "reason": "base_version: missing"},
     {
      "name": "previous hash cut short",
      "set": {"prev_hash": "abc123"},
      "reason": "prev_hash: must be 64 lower-case hex characters, or empty"
     },
     {
-     "name": "whole-session batch with a digest of older rows",
-     "set": {"older_count": 0},
-     "reason": "older_digest: must be the digest of no rows when older_count is 0"
+     "name": "a whole-session batch that counts a row it does not carry",
+     "set": {"row_count": 5},
+     "reason": "row_count: must be the number of rows when after_version is 0"
+    },
+    {
+     "name": "a field the summary tree does not have",
+     "set": {"session_export.lcm.embeddings": []},
+     "reason": "session_export.lcm.embeddings: unknown field"
+    },
+    {
+     "name": "a payload file name that is a path",
+     "set": {"session_export.lcm.files": {"payloads/9f3c2e1a.json": {}}},
+     "reason": "session_export.lcm.files.payloads/9f3c2e1a.json: must be a file name (1 to 255 characters, no / or \\)"
     },
     {
      "name": "message rows put in the session export",
@@ -347,6 +424,64 @@
      "reason": "session_export.messages: unknown field"
     },
     {"name": "no carry manifest", "drop": ["manifest"], "reason": "manifest: missing"}
+   ]
+  },
+  "copy_position": {
+   "valid": {
+    "v": 1,
+    "session_id": "20261224_182251_0652a376",
+    "host": "gpu-box",
+    "epoch": 7,
+    "head": "3599889fca0db7d9ea92132b97da7a48f15968f256ca862bb817fde0fc264660",
+    "version": 4,
+    "row_count": 4
+   },
+   "invalid": [
+    {
+     "name": "a head cut short",
+     "set": {"head": "abc123"},
+     "reason": "head: must be 64 lower-case hex characters, or empty"
+    },
+    {"name": "epoch zero", "set": {"epoch": 0}, "reason": "epoch: must be a whole number >= 1"},
+    {"name": "no version", "drop": ["version"], "reason": "version: missing"}
+   ]
+  },
+  "push_answer": {
+   "valid": {
+    "v": 1,
+    "result": "applied",
+    "reason": "",
+    "position": {
+     "v": 1,
+     "session_id": "20261224_182251_0652a376",
+     "host": "gpu-box",
+     "epoch": 7,
+     "head": "3599889fca0db7d9ea92132b97da7a48f15968f256ca862bb817fde0fc264660",
+     "version": 4,
+     "row_count": 4
+    }
+   },
+   "invalid": [
+    {
+     "name": "a result the receiver does not give",
+     "set": {"result": "ok"},
+     "reason": "result: must be \"applied\" | \"repeat\" | \"gap\" | \"resend\" | \"tail\" | \"refused\""
+    },
+    {
+     "name": "a tail that does not say why",
+     "set": {"result": "tail"},
+     "reason": "reason: must say why, and be empty when the batch is in the copy"
+    },
+    {
+     "name": "a refused push that is told the position",
+     "set": {"result": "refused", "reason": "grant: signature: does not match"},
+     "reason": "position: must be null for a refused push"
+    },
+    {
+     "name": "applied, with no position",
+     "set": {"position": null},
+     "reason": "position: must be set once the receiver holds the session"
+    }
    ]
   },
   "carry_manifest": {
@@ -541,7 +676,7 @@
    "value": {"b": [1, 2.5, true, null], "a": "caf\u00e9 \ud83d\ude00"},
    "text": "{\"a\":\"caf\\u00e9 \\ud83d\\ude00\",\"b\":[1,2.5,true,null]}"
   },
-  "older_rows": [
+  "rows": [
    {
     "message_uid": "000000000000000000000000000000a0",
     "role": "user",
@@ -557,9 +692,34 @@
     "active": 1
    }
   ],
-  "older_rows_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+  "rows_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+  "wire_row": {
+   "message_uid": "000000000000000000000000000000a3",
+   "content": "Fixed in fix-x.",
+   "display_identity": {"bytes_hex": "00ff10a3"},
+   "token_count": null
+  },
   "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
-  "push_batch_hash": "916ed34b20a69340f9a4e8b71f480ec26c977d6b6c45274ed3c052a65bdd07f0",
+  "push_batch_hash": "344bcf2c6eb0354cb0316dd96b74d4ce196d73c12a32672ef90bab1337e9e2b3",
+  "call": {
+   "call": "purge",
+   "body": "{\"older_than_ms\": 2592000000}",
+   "at_ms": 1798261400000,
+   "key_id": "test-1",
+   "credential": "test-1 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6",
+   "refused": [
+    {"name": "no credential", "set": {"credential": null}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
+    {"name": "a credential without its mac", "set": {"credential": "test-1 1798261400000"}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
+    {"name": "a time that is not a whole number", "set": {"credential": "test-1 1798261400000.5 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
+    {"name": "a key the keyring does not hold", "set": {"credential": "test-9 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "key_id: no such key"},
+    {"name": "another key of the keyring", "set": {"credential": "test-2 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "signature: does not match"},
+    {"name": "another call", "set": {"call": "keep"}, "reason": "signature: does not match"},
+    {"name": "another body", "set": {"body": "{\"older_than_ms\": 86400000}"}, "reason": "signature: does not match"},
+    {"name": "another time than the signed one", "set": {"credential": "test-1 1798261400001 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "signature: does not match"},
+    {"name": "made more than a minute ago", "set": {"now_ms": 1798261460001}, "reason": "at_ms: must be within 60000 ms of the clock here"},
+    {"name": "made more than a minute ahead", "set": {"now_ms": 1798261339999}, "reason": "at_ms: must be within 60000 ms of the clock here"}
+   ]
+  },
   "frame_keys": [
    {
     "session_id": "20261224_182251_0652a376",

@@ -145,6 +145,23 @@ def test_fork_first_request_prefix_byte_identical_to_parent_next_request():
     assert child_req["extra_headers"][_PIN] == _SEAT
 
 
+def test_fork_of_old_rows_is_not_idle_compacted_before_its_first_call():
+    """A parent whose rows are older than ``idle_compact_after_seconds`` (one long turn: its cache is warm).
+    The child's first request must read that cache, so nothing may rewrite the inherited rows before it."""
+    parent = _warm_parent()
+    for row in parent._session_messages:
+        row["timestamp"] = time.time() - 7200
+    child = _build(parent)
+    child.compression_enabled, child.compression_idle_compact_after_seconds = True, 3600
+    child.context_compressor.threshold_tokens = 10   # an idle floor of 2 tokens: only the clock can refuse
+    child.context_compressor.awaiting_real_usage_after_compression = False
+    with patch.object(child, "_compress_context", side_effect=lambda messages, *_a, **_k: (messages, "SYSTEM")) as compress:
+        child_req = _child_first_request(child)
+    assert [c.kwargs["trigger"] for c in compress.call_args_list if c.kwargs.get("trigger") == "idle"] == []
+    _, parent_next = _run(parent, "and the next thing", parent._session_messages)
+    assert _prefix_digest(child_req) == _prefix_digest(parent_next[0])
+
+
 @pytest.mark.parametrize("mode", ["fork", None])
 def test_parent_route_policy_survives_eligible_fork_and_fresh(mode):
     parent = _warm_parent()

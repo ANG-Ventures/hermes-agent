@@ -3707,6 +3707,7 @@
       "tests/plugins/memory/test_mem0_conclude_queue.py",
       "tests/plugins/memory/test_mem0_destructive_scope.py",
       "tests/plugins/memory/test_mem0_window.py",
+      "tests/plugins/memory/test_mem0_hindsight_window.py",
       "tests/plugins/memory/test_mem0_write_failure_text.py",
       "tests/plugins/memory/test_mem0_readdress.py",
       "tests/plugins/memory/test_mem0_rerank_guard.py",
@@ -9340,5 +9341,23 @@
       "gateway"
     ],
     "proposed_canary": "tests/hermes_cli/test_chat_oneshot_sigterm_blackbox.py (RED-proven t_b687e9bd: all three kill cases fail on main 9e8a08f408f)"
+  },
+  {
+    "feature": "mem0_remember's duplicate check embeds through the fleet embeddings door (caller `dedup`) when OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY are set, with no direct retry when the door fails",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_mem0_dedup_door.py"
+    ],
+    "paths": [
+      "plugins/memory/mem0/__init__.py"
+    ],
+    "why": "2026-12-25: this was the last embedding caller on the shared OPENAI_API_KEY (about 0.3M tokens in 14 h), so the key could not be retired and free grant credit went unused. A merge that restores the hard-coded api.openai.com URL, or adds a direct fallback on the door's 503, brings the spend back with no error. Card t_aca4c736.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_mem0_dedup_door.py (RED-proven t_aca4c736: 5 of 8 fail with the product change reverted)"
   }
 ]

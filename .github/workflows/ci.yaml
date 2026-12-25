@@ -62,10 +62,12 @@ name: CI
 #     desktop app is in use. Desktop core E2E, Desktop update E2E, the UI test
 #     shards and the apps/desktop check units run only when apps/desktop/**
 #     changed AND vars.CI_DESKTOP_JOBS == 'on'. A release run forces them on.
-#   * install/update: e2e-upgrade, Windows install + update E2E and Bootstrap
-#     installer run on a PR only when the diff touches _INSTALL_PATHS.
-#     merge_group forces them on and push:main runs everything, so a PR run is
-#     never the only gate (t_e8c5045e).
+#   * install/update: e2e-upgrade and Bootstrap installer run on a PR only when
+#     the diff touches _INSTALL_PATHS. merge_group forces them on and push:main
+#     runs everything, so a PR run is never the only gate (t_e8c5045e).
+#   * Windows install + update E2E and the install.ps1 job: only on a PR that
+#     touches _WINDOWS_INSTALL_PATHS, plus windows-install-daily.yml once a day.
+#     Never on push:main (t_aca4466c). Rollback: CI_WINDOWS_INSTALL_E2E=every-run.
 
 on:
   workflow_dispatch:
@@ -203,6 +205,7 @@ jobs:
       mcp_catalog: ${{ steps.gate-lanes.outputs.mcp_catalog }}
       e2e: ${{ steps.gate-lanes.outputs.e2e }}
       e2e_upgrade: ${{ steps.gate-lanes.outputs.e2e_upgrade }}
+      windows_install: ${{ steps.gate-lanes.outputs.windows_install }}
       e2e_desktop_core: ${{ steps.gate-lanes.outputs.e2e_desktop_core }}
       e2e_desktop_update: ${{ steps.gate-lanes.outputs.e2e_desktop_update }}
       desktop: ${{ steps.gate-lanes.outputs.desktop }}
@@ -239,9 +242,8 @@ jobs:
         # `desktop` (apps/desktop/** changed) is ANDed with the repo var here, so
         # every Electron-app job reads one output. A release run forces it on.
         #
-        # The install/update lanes (e2e_upgrade -> e2e-upgrade shards + the
-        # Windows install + update E2E legs; bootstrap -> Bootstrap installer)
-        # are path-gated on pull_request only. merge_group forces them on, and
+        # The install/update lanes (e2e_upgrade -> e2e-upgrade shards;
+        # bootstrap -> Bootstrap installer) are path-gated on pull_request only. merge_group forces them on, and
         # push has an empty diff (every lane on): a PR run is never the only
         # gate (t_e8c5045e).
         #
@@ -262,6 +264,7 @@ jobs:
           DESKTOP_JOBS: ${{ vars.CI_DESKTOP_JOBS }}
           PR_OS_TESTS: ${{ vars.CI_PR_OS_TESTS }}
           PR_E2E_UPGRADE: ${{ vars.CI_PR_E2E_UPGRADE }}
+          WINDOWS_INSTALL_E2E: ${{ vars.CI_WINDOWS_INSTALL_E2E }}
           HOSTED_OS_JOBS: ${{ vars.CI_HOSTED_OS_JOBS }}
           CLASSIFIED: ${{ toJSON(steps.classify.outputs) }}
         run: |
@@ -281,6 +284,18 @@ jobs:
           # path itself; `on` runs it on every pull request again. push:main always runs it.
           if os.environ['EVENT_NAME'] == 'pull_request' and os.environ.get('PR_E2E_UPGRADE') == 'on':
               values['e2e_upgrade'] = 'true'
+          # Windows install-and-update legs and the install.ps1 job (t_aca4466c): on a PR whose diff
+          # touches _WINDOWS_INSTALL_PATHS, never on a push; windows-install-daily.yml covers main.
+          # CI_WINDOWS_INSTALL_E2E=every-run restores the old triggers (they follow e2e_upgrade).
+          # `detect` runs the BASE's classifier: one without this lane also follows e2e_upgrade.
+          if os.environ.get('WINDOWS_INSTALL_E2E') == 'every-run':
+              values['windows_install'] = values.get('e2e_upgrade')
+          elif os.environ['EVENT_NAME'] == 'push':
+              values['windows_install'] = 'false'
+          elif not values.get('windows_install') or (
+              os.environ['EVENT_NAME'] == 'pull_request' and os.environ.get('PR_E2E_UPGRADE') == 'off'
+          ):
+              values['windows_install'] = values.get('e2e_upgrade')
           if not release and os.environ['DESKTOP_JOBS'] != 'on':
               values['desktop'] = 'false'
           # macOS + Windows unit lanes: path-gated on pull_request only
@@ -341,8 +356,8 @@ jobs:
   # On a pull request each runs only when the diff touches that suite or the
   # code it guards, or the PR carries the `run-e2e` label
   # (scripts/ci/classify_changes.py::_E2E_LANES). Every push to main runs
-  # all of them, so a regression the path lists miss turns main red after
-  # the merge. (Upstream runs them only on a release or a dispatch.)
+  # all of them but the Windows install + update journey (daily, see detect),
+  # so a regression the path lists miss turns main red after the merge. (Upstream runs them only on a release or a dispatch.)
   # ─────────────────────────────────────────────────────────────────────
   tests:
     name: Python tests
@@ -401,7 +416,7 @@ jobs:
     name: OS-specific tests
     needs: detect
     # Every job in tests-os.yml is hosted macOS/Windows; hosted_os gates it (CI_HOSTED_OS_JOBS).
-    if: needs.detect.outputs.hosted_os == 'true' && (needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true')
+    if: needs.detect.outputs.hosted_os == 'true' && (needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.windows_install == 'true')
     uses: ./.github/workflows/tests-os.yml
     with:
       commit: ${{ inputs.commit }}
@@ -416,7 +431,7 @@ jobs:
       # change to the hand-off's marker / result readers would otherwise run nothing here.
       os_tests: ${{ needs.detect.outputs.os_tests == 'true' || needs.detect.outputs.desktop_updater == 'true' }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
-      e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
+      e2e_upgrade: ${{ needs.detect.outputs.windows_install == 'true' }}
       strict_acceptance: ${{ inputs.strict_acceptance || '' }}
 
   lint:
@@ -462,7 +477,7 @@ jobs:
     uses: ./.github/workflows/bootstrap-installer.yml
     with:
       commit: ${{ inputs.commit }}
-      hosted_os: ${{ needs.detect.outputs.hosted_os == 'true' }}
+      hosted_os: ${{ needs.detect.outputs.hosted_os == 'true' && (needs.detect.outputs.windows_install == 'true' || vars.CI_WINDOWS_INSTALL_E2E == 'every-run') }}
 
   e2e-desktop-core:
     name: Desktop core E2E

@@ -18,7 +18,7 @@ from hermes_cli.profiles import get_profile_dir, profile_exists
 
 _log = logging.getLogger(__name__)
 
-_SKILLS_LINE_RE = re.compile(r"(?im)^[ \t>*-]*skills?:[ \t*]*\S")
+_SKILLS_LINE_RE = re.compile(r"(?im)^[ \t>*-]*skills?\**:[ \t*]*[^\s*]")
 _BACKTICKED_RE = re.compile(r"`([\w./-]+)`")
 # Every worker loads it already, so naming it says nothing about the task.
 _ALWAYS_LOADED = "kanban-worker"

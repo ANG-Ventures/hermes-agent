@@ -6,6 +6,9 @@ ONE ssh connection, then blocks on that pipe and answers the loop's requests (on
 ``hermes_cli.kanban_loop_remote``) with the existing kanban handlers. The grant, the run id and ``auth.json`` never leave
 this host, and the board is opened only here. No timer thread: the loop's ``tick`` carries the heartbeat.
 
+This process lives as long as the run, so a deploy can replace the tree under it. Its imports are pinned to the commit
+it started from (``hermes_cli.pinned_imports``), which is also the commit the loop runs.
+
 Every import beyond the standard library is inside a function: the dispatcher imports this module only for an opted-in
 card, and then only for :func:`opted_in` and :func:`stub_argv`.
 """
@@ -372,6 +375,12 @@ def serve(proc: subprocess.Popen, start: dict, stub: Stub) -> int:
 
 
 def main() -> int:
+    from hermes_cli.pinned_imports import pin_imports
+    commit = runtime_commit() or ""
+    try:
+        pin_imports(ROOT, commit)       # before any other import: a handler's own imports run hours from here
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log(f"imports not pinned to {commit[:12]}, a deploy during this run can break board calls: {exc}")
     from agent.delegation_context import claim_kanban_worker_authority
     claim_kanban_worker_authority()
     home = Path(os.environ["HERMES_HOME"])
@@ -383,7 +392,6 @@ def main() -> int:
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
-    commit = runtime_commit() or ""
     stub = Stub(commit)
     if not stub.kt.register_current_worker_from_env():
         return 0                        # the run was already reclaimed

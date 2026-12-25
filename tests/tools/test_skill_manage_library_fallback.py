@@ -148,6 +148,24 @@ def test_skill_view_reads_unmounted_skill_read_only(tmp_path, monkeypatch):
         assert mounted["success"] is True and "library" not in mounted
 
 
+@pytest.mark.parametrize("group, name", [("devops", "big-mounted"), ("media-aux", "big-library")])
+def test_skill_view_reports_the_size_of_a_large_skill_md_only(tmp_path, monkeypatch, group, name):
+    import tools.skills_tool as st
+    from agent.skill_utils import LARGE_SKILL_MD_BYTES
+    with _fleet(tmp_path) as (_root, local, shared):
+        monkeypatch.setattr(st, "skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
+        skill_md = _skill(shared / group, name) / "SKILL.md"
+        # "é" is one character and two bytes: the limit counts bytes.
+        pad = LARGE_SKILL_MD_BYTES - skill_md.stat().st_size - len("é".encode())
+        skill_md.write_text(skill_md.read_text(encoding="utf-8") + "é" + "x" * pad, encoding="utf-8")
+        assert skill_md.stat().st_size == LARGE_SKILL_MD_BYTES
+        at_limit = json.loads(st.skill_view(name, preprocess=False))
+        assert at_limit["success"] is True and "skill_md_bytes" not in at_limit
+        skill_md.write_text(skill_md.read_text(encoding="utf-8") + "x", encoding="utf-8")
+        over = json.loads(st.skill_view(name, preprocess=False))
+        assert over["skill_md_bytes"] == LARGE_SKILL_MD_BYTES + 1
+
+
 def test_skill_index_is_byte_identical(tmp_path, monkeypatch):
     """Nothing joins the profile's available-skills index: same bytes before and after a library
     view + patch of an unmounted skill."""
