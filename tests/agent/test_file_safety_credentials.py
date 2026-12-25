@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -141,6 +142,8 @@ def test_search_tool_filters_credential_results(fake_home, tmp_path, monkeypatch
     safe = _create(fake_home, "notes.txt")
 
     class FakeFileOps:
+        shell = SimpleNamespace(cwd=str(tmp_path))
+
         def search(self, **kwargs):
             return SearchResult(
                 matches=[

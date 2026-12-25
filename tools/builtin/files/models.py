@@ -122,11 +122,9 @@ class SearchResult:
     limit_reason: Optional[str] = None
     warning: Optional[str] = None
     error: Optional[str] = None
-    # Unreadable paths behind the "Skipped N unreadable path(s)" sentence in ``warning``,
-    # plus the diagnostics dropped past the runner's cap: a multi-root merge recomposes
-    # one sentence from this data instead of parsing the text. Never serialized.
-    skipped_paths: list[str] = field(default_factory=list)
-    skipped_omitted: int = 0
+    # The N of the "Skipped N unreadable path(s)" sentence in ``warning``: a multi-root merge sums it
+    # instead of parsing the text. Never serialized.
+    skipped_count: int = 0
 
     # Below this many matches the verbose array is already compact enough that
     # a path-grouping header would cost more tokens than it saves.
@@ -135,8 +133,9 @@ class SearchResult:
     def _densify_matches(self) -> Optional[str]:
         """Lossless path-grouped text block: path once, then ``  <line>: <content>``
         rows. Relies on rg/grep emitting a file's hits consecutively. None when
-        too few matches to be worth it."""
-        if len(self.matches) < self._DENSIFY_MIN_MATCHES:
+        too few matches to be worth it, or when a path would not fit on one line."""
+        if len(self.matches) < self._DENSIFY_MIN_MATCHES or any(
+                "".join(m.path.splitlines()) != m.path for m in self.matches):
             return None
         lines: list[str] = []
         current_path: Optional[str] = None

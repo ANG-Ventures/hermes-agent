@@ -127,7 +127,7 @@ def test_rg_multi_root_scopes_protected_globs_and_restores_absolute_paths(monkey
             return {"output": "ripgrep 14.1.1\n", "returncode": 0}
         if "--files" in command:
             return {
-                "output": "repo/Downloads/visible.txt\nUsers/alice/safe.txt\n",
+                "output": "\0repo/Downloads/visible.txt\0Users/alice/safe.txt\0\0\0",
                 "returncode": 0,
             }
         raise AssertionError(command)
@@ -140,7 +140,7 @@ def test_rg_multi_root_scopes_protected_globs_and_restores_absolute_paths(monkey
     commands = _rg_files_commands(env.commands)
     assert len(commands) == 1
     command = commands[0]
-    assert command.startswith("set -o pipefail; cd '/' && ")
+    assert "{ cd '/' && " in command
     assert "--sortr=modified" in command
     assert "'!Users/alice/Downloads/**'" in command
     assert "'!repo/Downloads/**'" not in command

@@ -25,12 +25,12 @@ class RecordingEnvironment:
         if "--version" in command:
             return {"output": "ripgrep 14.1.1\n", "returncode": 0}
         if "--files" in command:
-            return {"output": "/repo/x.py\n", "returncode": 0}
+            return {"output": "\0/repo/x.py\0\0\0", "returncode": 0}
         return {"output": "", "returncode": 1}
 
     @property
     def walks(self):
-        return [c for c in self.commands if "--files" in c or c.startswith("set -o pipefail; find")]
+        return [c for c in self.commands if "--files" in c or "{ find " in c]
 
 
 @pytest.mark.parametrize("path", ["/Volumes/fleet-scratch/tmp", "/Volumes/fleet-scratch/tmp/", "/Volumes/fleet-scratch",

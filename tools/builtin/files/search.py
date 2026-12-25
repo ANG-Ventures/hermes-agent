@@ -5,6 +5,7 @@ helpers are pure (no I/O).
 """
 
 import base64
+import math
 import os
 import posixpath
 import re
@@ -14,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Collection, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
@@ -183,44 +184,110 @@ def _bundled_rg() -> Optional[str]:
     return str(binary).replace("\\", "/") if binary is not None and binary.is_file() else None
 
 
-# A real rg/grep output line is a whitespace-free path token followed by ``:``
-# (match/count), ``-`` (context), or nothing (files_only); tool diagnostics
-# ("rg: ...", indented carets) never match.
-_SEARCH_OUTPUT_RE = re.compile(r'^([A-Za-z]:)?[^\s:][^\n]*?[:\-]\d|^[^\s:][^\s]*$')
+# --- Result rows: file names end in a NUL, the one byte a name cannot hold ------------
+#
+# A name can hold a newline, ``:9:`` or ``-9-``. Read as lines, a refused ``vault/a<newline>b.txt``
+# came back as an allowed ``b.txt`` with its matching line. So every engine ends names with a NUL,
+# and both transports hand back ``NUL rows NUL NUL stderr``: stderr never joins a name.
 
-# Prefixed to every STDOUT line of a files_only search (before stderr joins it), so a
-# file name of any shape is told apart from a diagnostic or banner without guessing.
-_FILE_ROW_MARK = "@hermes-file@ "
+# Between context groups. grep prints a run of them, also before its first row, for matches ``-I`` holds back.
+_SEPARATORS_RE = re.compile(r"\A(?:--\n)+")
+_SWAP_NUL_NEWLINE = "LC_ALL=C tr '\\000\\012' '\\012\\000'"
+# Pinned for rows: a user's ripgrep config could color names, change their separator or group them.
+# ``--crlf --no-crlf`` is ripgrep's only way to undo ``--null-data``, which ends rows in a NUL too.
+_RG_ROW_FLAGS = ["--null", "--crlf", "--no-crlf", "--color=never", "--path-separator", "''", "--context-separator=--"]
+_LINE_BYTES = 2000
+# Longest path a file can be opened by. A longer "name" is a row that lost its NUL and ran into the next.
+_PATH_BYTES = 4096
 
 
-def _mark_rows(row_mark: str) -> str:
-    """Shell pipe stage that prefixes ``row_mark`` to every stdout line (stderr bypasses it).
-    Shell builtins only, so no backend needs sed; the rows are already bounded by ``head``."""
-    return (f" | while IFS= read -r row || [ -n \"$row\" ]; do printf '%s%s\\n' '{row_mark}' \"$row\"; done"
-            if row_mark else "")
+class _Rows(NamedTuple):
+    """One engine run: its stdout, its stderr, and how it ended."""
+    text: str
+    diagnostics: str
+    exit_code: int
+    limit_reason: Optional[str] = None
+    error: Optional[str] = None  # the reply cannot be read as rows at all
 
 
-def _split_tool_diagnostics(output: str, *, row_mark: str = "") -> tuple[str, str]:
-    """Separate rg/grep diagnostic lines from real match output → ``(diagnostics, payload)``.
-    ``_exec`` merges stderr into stdout; classifying by SHAPE lets the exit-2 guard
-    tell a pure failure (no payload) from a partial one (one unreadable file, others
-    matched) and guarantees error text is never parsed as a match. With ``row_mark``
-    only marked lines are payload (mark removed): file names may hold spaces."""
-    diagnostics: list[str] = []
-    payload: list[str] = []
-    for line in output.split('\n'):
-        if not line.strip():
-            continue
-        if row_mark:
-            (payload.append(line[len(row_mark):]) if line.startswith(row_mark) else diagnostics.append(line))
-        # Prefix check first: a match path can contain "-<digit>" (".../pytest-686/...").
-        elif line.lstrip().startswith(("rg: ", "grep: ", "find: ")):
-            diagnostics.append(line)
-        elif line == "--" or _SEARCH_OUTPUT_RE.match(line):
-            payload.append(line)
+def _head_records(limit: int, nul: bool) -> str:
+    """Pipe stage keeping the first ``limit`` names (``nul``) or ``name NUL rest newline`` rows. No ``head -z``
+    on BSD, so NUL and newline trade places: a newline inside a name is never counted. Swapped, a line of
+    rows runs from one name's end to the next, so ``limit`` rows are ``limit + 1`` lines and the last is a
+    name with nothing behind it, which ``_split_rows`` drops."""
+    return f"{_SWAP_NUL_NEWLINE} | head -n {limit if nul else limit + 1} | {_SWAP_NUL_NEWLINE}"
+
+
+def _swapped_names(paths: list[str]) -> str:
+    """``paths`` as stdin for ``_SWAP_NUL_NEWLINE``, which turns it into NUL-separated names. Sent as lines
+    because some backends carry stdin in a heredoc, which drops NULs and ends in a newline of its own."""
+    return "\n".join(path.replace("\n", "\0") for path in paths)
+
+
+def _rows_command(pipeline: str) -> str:
+    """Shell command printing ``NUL <stdout of pipeline> NUL NUL <its stderr>`` with the pipeline's exit
+    code. The first NUL fences off what the backend's shell prints before; ``set +x`` keeps a trace
+    out of the rows."""
+    return (f"( set +x; set -o pipefail; printf '\\000'; __e=$( {{ {pipeline} >&3; }} 2>&1 ); __rc=$?; "
+            f"printf '\\000\\000%s' \"$__e\"; exit $__rc ) 3>&1")
+
+
+def _read_rows(result: ExecuteResult, tool: str = "") -> _Rows:
+    """Take a ``NUL rows NUL NUL stderr`` reply apart. The last double NUL is the fence: stderr holds no
+    NUL, while a name may end in a newline. ``tool="rg"`` tags stderr lines, which old rg prints bare."""
+    stdout, limit_reason = _search_stdout_and_limit(result)
+    code = result.exit_code
+    if result.cwd_error and "\0" not in result.cwd_error:  # a NUL: the command ran, so this quotes its output
+        return _Rows("", "", code, limit_reason, error=f"Search failed: {result.cwd_error}")
+    _noise, start, body = stdout.partition("\0")
+    if not start:
+        if code in _SHELL_EXEC_FAILURE_CODES:
+            return _Rows("", "", code, limit_reason)
+        # Never quoted: without its NULs the output may show what the read rules refuse.
+        broken = stdout.strip() and code not in (124, 130)
+        return _Rows("", "", code, limit_reason, error=(
+            f"Search failed (exit {code}): the terminal backend returned output without the NUL bytes that "
+            "separate file names, so it cannot be read safely.") if broken else None)
+    text, fence, err = body.rpartition("\0\0")
+    if not fence:  # stopped before the end
+        text, err = body, ""
+    return _Rows(text, _tag_rg_stderr(err) if tool == "rg" else err, code, limit_reason)
+
+
+def _split_names(text: str) -> list[str]:
+    """NUL-terminated names; what follows the last NUL was cut off and is no name."""
+    return text.split("\0")[:-1]
+
+
+def _split_rows(text: str, root: str = "") -> tuple[list[tuple[str, str]], int]:
+    """``([(path, rest of the line)], rows left out)`` from ``path NUL rest newline`` output. The lines
+    rg prints without a name (its binary-file notice, the ``--`` between context groups) are removed:
+    left in place, they would become part of the next path and hide it from the read check. rg starts
+    every path with the search ``root`` as given, so a row that does not is left out, never guessed at.
+    A notice in a wording not known here differs from a file merely named like one: behind it the next
+    path starts, with ``root``. No ``root`` (grep, rg counts): the rows hold no notice."""
+    notice = re.compile(rf"inary file.* \(found [^\n]*\)\n(?:--\n)*{re.escape(root)}", re.DOTALL)
+    path, *pieces = text.split("\0")
+    path = _SEPARATORS_RE.sub("", path)
+    if pieces and not pieces[-1].rstrip("\n"):
+        pieces.pop()  # the name ``_head_records`` stopped at (``cut`` may have ended its line)
+    rows: list[tuple[str, str]] = []
+    unreadable = 0
+    for piece in pieces:
+        rest, _, following = piece.partition("\n")
+        if (path and path.startswith(root) and len(path.encode("utf-8", "replace")) <= _PATH_BYTES
+                and not (root and notice.search(path))):  # a notice not recognised below
+            rows.append((path, rest))
         else:
-            diagnostics.append(line)
-    return '\n'.join(diagnostics), '\n'.join(payload)
+            unreadable += 1
+        if "inary file" in following:
+            name = re.escape(path)
+            following = re.sub(
+                rf"\A(?:{name}: (?:WARNING: stopped searching binary file after match|binary file matches)"
+                rf"|WARNING: stopped searching binary file {name} after match|Binary file {name} matches)"
+                r" \(found [^\n]*\n", "", following)
+        path = _SEPARATORS_RE.sub("", following)
+    return rows, unreadable
 
 
 def _tag_rg_stderr(text: str) -> str:
@@ -246,12 +313,14 @@ _PERMISSION_DENIED_RE = re.compile(
 
 
 _SHELL_EXEC_FAILURE_CODES = frozenset({126, 127})
-
-_FIND_QUOTES_RE = re.compile(r"^['\u2018]|['\u2019]$")
+# busybox grep: ``find -exec`` folds its exit code, so without this it reads as "no matches".
+_NO_NULL_OPTION_RE = re.compile(r"^grep: (?:unrecognized|unknown|invalid|illegal) option.*null", re.MULTILINE)
 
 # The native rg runner keeps at most this much stderr (a huge tree of unreadable dirs
 # would otherwise be held in memory whole) and appends one tally line for the rest.
 _STDERR_RETAIN_BYTES = 64 * 1024
+# ... and this much stdout: rows are short, so more means output that never ends a record.
+_STDOUT_RETAIN_BYTES = 64 * 1024 * 1024
 _OMITTED_DIAGNOSTICS_RE = re.compile(r"^rg: \.\.\. (\d+) more diagnostic line\(s\) omitted$")
 
 
@@ -259,70 +328,68 @@ def _omitted_diagnostics_line(count: int) -> str:
     return f"rg: ... {count} more diagnostic line(s) omitted"
 
 
-def _omitted_diagnostic_count(diagnostics: str) -> int:
-    return sum(int(m.group(1)) for line in diagnostics.splitlines()
-               if (m := _OMITTED_DIAGNOSTICS_RE.match(line.strip())))
+# Lines that report nothing about a path: ripgrep's own log (``--debug`` in a config), grep's pattern warnings.
+_LOG_LINE_RE = re.compile(r"^rg: (?:ERROR|WARN|INFO|DEBUG|TRACE)\|")
+_GREP_WARNING_RE = re.compile(r"^grep: warning: ")
+_DENIED_END_RE = re.compile(r": Permission denied(?: \(os error \d+\))?$")
+_UNSHOWN_ERROR = "its text is not shown because it may name a file the read rules refuse"
 
 
-def _is_permission_only_error(diagnostics: str) -> bool:
-    """True when every diagnostic line reports an unreadable path (rg or grep).
-    That is a partial-success condition — the tool still emits results for the
-    readable remainder — not a broken invocation like a bad glob or regex. The
-    native runner's omitted-lines tally is judged by the lines it kept."""
-    lines = [line.strip() for line in diagnostics.splitlines()
-             if line.strip() and not _OMITTED_DIAGNOSTICS_RE.match(line.strip())]
-    return bool(lines) and all(_PERMISSION_DENIED_RE.match(line) for line in lines)
+class _Diagnostics(NamedTuple):
+    """An engine's stderr as counts. It keeps no text and no path: a file name can imitate a whole engine
+    message, so no reading of that text can tell which names the read rules refuse."""
+    skipped: int  # unreadable paths
+    errors: int  # everything else
+
+    @property
+    def permission_only(self) -> bool:
+        """Only unreadable paths were reported: a partial success, since the tool still emits results for
+        the readable remainder, not a broken invocation like a bad glob or regex."""
+        return bool(self.skipped) and not self.errors
 
 
-def _extract_unreadable_paths(diagnostics: str) -> list[str]:
-    """Paths reported unreadable by rg or grep, deduplicated in first-seen order."""
-    paths: list[str] = []
-    seen: set[str] = set()
-    for line in diagnostics.splitlines():
-        match = _PERMISSION_DENIED_RE.match(line.strip())
-        if not match:
+def _read_diagnostics(text: str, roots: Collection[str]) -> _Diagnostics:
+    """Count what an engine's stderr reports. A message about a path starts ``<tool>: <root>``, with the
+    search root as given; lines after it that do not are the rest of a name that holds a newline (or of a
+    regex error). An odd name can still make a count wrong, never show."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    omitted = sum(int(m.group(1)) for line in lines if (m := _OMITTED_DIAGNOSTICS_RE.match(line)))
+    starts = re.compile(rf"^(?:rg|grep|find): ['\u2018]?(?:{'|'.join(re.escape(r.split(chr(10))[0]) for r in roots)})")
+    messages: list[list[str]] = []
+    for line in lines:
+        if _OMITTED_DIAGNOSTICS_RE.match(line) or _LOG_LINE_RE.match(line) or _GREP_WARNING_RE.match(line):
             continue
-        path = match.group("path").strip()
-        if match.group("tool") == "find":
-            path = _FIND_QUOTES_RE.sub("", path)
-        if path and path not in seen:
-            seen.add(path)
-            paths.append(path)
-    return paths
+        if messages and not starts.match(line):
+            messages[-1].append(line)
+        else:
+            messages.append([line])
+    # rg reports a directory twice when it sorts.
+    denied = {"\n".join(message) for message in messages if _DENIED_END_RE.search(message[-1])}
+    errors = sum(not _DENIED_END_RE.search(message[-1]) for message in messages)
+    return _Diagnostics(len(denied) + (omitted if denied else 0), errors)
 
 
-def _compact_unreadable_paths(paths: list[str], keep: int = 3, omitted: int = 0) -> str:
-    shown = ", ".join(paths[:keep])
-    extra = max(len(paths) - keep, 0) + omitted
-    return shown + (f" (+{extra} more)" if extra > 0 else "")
+def _engine_failure(exit_code: int) -> str:
+    """Why a run failed, in the tool's own words."""
+    if exit_code in _SHELL_EXEC_FAILURE_CODES:
+        return f"the search engine could not be started (exit {exit_code})"
+    return f"the search engine reported an error (exit {exit_code}); {_UNSHOWN_ERROR}"
 
 
-def _skipped_unreadable_warning(paths: list[str], omitted: int = 0) -> str:
-    """``omitted`` counts diagnostics the native runner dropped past its retention cap."""
-    return ("Skipped " + str(len(paths) + omitted) + " unreadable path(s) with restricted "
-            "permissions: " + _compact_unreadable_paths(paths, omitted=omitted)
-            + ". Results may be incomplete; fix permissions or run as a user that "
-            "can read them to include them.")
+def _path_errors_warning(count: int) -> str:
+    return f"The search reported {count} error(s); results may be incomplete ({_UNSHOWN_ERROR})."
 
 
-def _skipped_fields(diagnostics: str) -> dict:
-    """SearchResult skip fields from rg/grep/find diagnostics (nothing skipped → empty lists)."""
-    paths = _extract_unreadable_paths(diagnostics)
-    return {"skipped_paths": paths, "skipped_omitted": _omitted_diagnostic_count(diagnostics) if paths else 0}
+def _skipped_unreadable_warning(count: int) -> str:
+    return (f"Skipped {count} unreadable path(s) with restricted permissions. Results may be incomplete; "
+            "fix permissions or run as a user that can read them to include them.")
 
 
-def _skipped_sentence(result: SearchResult) -> Optional[str]:
-    """The skipped-paths sentence ``result.warning`` carries, rebuilt from its structured data."""
-    if not result.skipped_paths:
-        return None
-    return _skipped_unreadable_warning(result.skipped_paths, result.skipped_omitted)
-
-
-def _prepend_skipped_paths_warning(skip: dict, existing: Optional[str]) -> Optional[str]:
-    """Warning naming the skipped unreadable paths, prepended to any existing warning."""
-    if not skip["skipped_paths"]:
+def _prepend_skipped_paths_warning(skipped: int, existing: Optional[str]) -> Optional[str]:
+    """Warning about the skipped unreadable paths, prepended to any existing warning."""
+    if not skipped:
         return existing
-    warning = _skipped_unreadable_warning(skip["skipped_paths"], skip["skipped_omitted"])
+    warning = _skipped_unreadable_warning(skipped)
     return warning if not existing else f"{warning} {existing}"
 
 
@@ -331,32 +398,24 @@ _PERMISSION_SEARCH_HINT = "Nothing matched in the readable part of the search sc
 
 def _merge_child_warnings(children: list[SearchResult], has_results: bool) -> list[str]:
     """Combine per-root search warnings into one list: the skipped-path sentences collapse
-    into one sentence composed from each child's structured skip data (summed count), the
+    into one sentence with the summed count, the
     rest of the text is deduplicated in order. The nothing-matched hint is dropped once
     any root produced results."""
-    total, shown, rest = 0, [], []
+    total, rest = 0, []
     for child in children:
         if not child.warning:
             continue
-        warning, sentence = child.warning, _skipped_sentence(child)
-        if sentence:
-            total += len(child.skipped_paths) + child.skipped_omitted
-            for path in child.skipped_paths:  # only three are displayed; never scan thousands
-                if len(shown) >= 3:
-                    break
-                if path not in shown:
-                    shown.append(path)
-            warning = warning.replace(sentence, "\0")
+        warning = child.warning
+        if child.skipped_count:
+            total += child.skipped_count
+            warning = warning.replace(_skipped_unreadable_warning(child.skipped_count), "\0")
         for piece in warning.split("\0"):
             piece = piece.strip()
             if has_results:
                 piece = piece.replace(_PERMISSION_SEARCH_HINT, "").strip()
             if piece and piece not in rest:
                 rest.append(piece)
-    if not total:
-        return rest
-    sentence = _skipped_unreadable_warning(shown, max(total - len(shown), 0))
-    return [sentence, *rest]
+    return [_skipped_unreadable_warning(total), *rest] if total else rest
 
 
 _FIND_MODIFIED_ORDER_ERROR = (
@@ -364,29 +423,13 @@ _FIND_MODIFIED_ORDER_ERROR = (
     "-printf support; install ripgrep 14+ or use order='discovery'.")
 
 
-def _split_find_output(stdout: str, order: str) -> tuple[list[str], list[str]]:
-    """``(paths, diagnostics)`` from a bounded find run; ``find: `` lines are stderr."""
-    raw_files: list[str] = []
-    diagnostics: list[str] = []
-    for line in stdout.splitlines():
-        if line.startswith("find: "):
-            diagnostics.append(line)
-        elif order == "modified":
-            parts = line.split(" ", 1)
-            if len(parts) == 2 and parts[0].replace(".", "", 1).isdigit():
-                raw_files.append(parts[1])
-        elif line:
-            raw_files.append(line)
-    return raw_files, diagnostics
-
-
-def _find_exit_verdict(exit_code: int, raw_files: list[str], diagnostics: list[str],
+def _find_exit_verdict(exit_code: int, raw_files: list[str], diagnostics: _Diagnostics,
                        fetch_limit: int, order: str) -> tuple[Optional[SearchResult], Optional[str]]:
     """``(terminal result or None, warning)`` for a bounded find run.
 
     Exit 141 is benign only when the payload proves head closed the pipe at the
     bound. find exits 1 when traversal hit unreadable dirs (EACCES) but still prints
-    what it could read: a partial success, named from its diagnostics. Exit 1 with no
+    what it could read: a partial success. Exit 1 with no
     payload is a real failure unless every diagnostic is such a skip (bad expressions
     and BSD find's missing -printf also exit 1)."""
     bounded_sigpipe = exit_code == 141 and len(raw_files) >= fetch_limit
@@ -394,27 +437,44 @@ def _find_exit_verdict(exit_code: int, raw_files: list[str], diagnostics: list[s
         if order == "modified":
             return SearchResult(error=_FIND_MODIFIED_ORDER_ERROR), None
         return SearchResult(error="File search failed while running bounded find traversal."), None
-    diagnostic_text = "\n".join(diagnostics)
-    skipped = _extract_unreadable_paths(diagnostic_text)
-    warning = _skipped_unreadable_warning(skipped) if skipped else None
+    warning = _prepend_skipped_paths_warning(diagnostics.skipped, None)
     if exit_code != 1:
         return None, warning
-    if not raw_files and _is_permission_only_error(diagnostic_text):
+    if not raw_files and diagnostics.permission_only:
         return SearchResult(total_count=0, warning=f"{warning} {_PERMISSION_SEARCH_HINT}",
-                            skipped_paths=skipped), None
+                            skipped_count=diagnostics.skipped), None
     if not raw_files:
         if order == "modified":
             return SearchResult(error=_FIND_MODIFIED_ORDER_ERROR), None
-        detail = f": {diagnostics[0]}" if diagnostics else "."
-        return SearchResult(error=f"File search failed while running bounded find traversal{detail}"), None
-    # A non-permission diagnostic (a dir removed mid-walk) must not be reported as a permission
-    # problem: name it, plus any permission skips, so the user chases the real cause.
-    other = next((d.strip() for d in diagnostics if d.strip() and not _PERMISSION_DENIED_RE.match(d.strip())), None)
-    if other:
-        return None, f"Some paths could not be read: {other}. Results may be incomplete." + (
-            f" {warning}" if warning else "")
+        return SearchResult(error=("File search failed while running bounded find traversal: "
+                                   f"{_engine_failure(exit_code)}.")), None
+    # A non-permission diagnostic (a dir removed mid-walk) must not be reported as a permission problem.
+    if diagnostics.errors:
+        return None, _path_errors_warning(diagnostics.errors) + (f" {warning}" if warning else "")
     return None, warning or ("find traversal skipped one or more unreadable paths (restricted "
                              "permissions); results are partial.")
+
+
+def _drain_records(pipe, ends: tuple[bytes, ...], limit: int, chunks: list[bytes], bounded: threading.Event,
+                   overflow: threading.Event) -> None:
+    """Read ``pipe`` until ``limit`` records (then ``bounded``), ``_STDOUT_RETAIN_BYTES`` (then ``overflow``)
+    or EOF. A record ends once each of ``ends`` was seen in turn: a row is a name up to its NUL, then
+    the rest up to a newline. Each byte is looked at once, however long a record is."""
+    kept = seen = 0
+    while chunk := pipe.read1(65536):
+        at = 0
+        while at := chunk.find(ends[seen], at) + 1:
+            seen = (seen + 1) % len(ends)
+            limit -= not seen
+            if limit <= 0:
+                chunks.append(chunk[:at])
+                bounded.set()
+                return
+        chunks.append(chunk)
+        kept += len(chunk)
+        if kept >= _STDOUT_RETAIN_BYTES:
+            overflow.set()
+            return
 
 
 def _drain_stderr_capped(pipe, chunks: list[bytes], omitted: list[int]) -> None:
@@ -436,20 +496,6 @@ def _drain_stderr_capped(pipe, chunks: list[bytes], omitted: list[int]) -> None:
             continue
         chunks.append(raw)
         kept += len(raw)
-
-
-def _parse_search_context_line(line: str) -> tuple[str, int, str] | None:
-    """Parse a ``path-line-content`` context line using the RIGHTMOST numeric
-    separator (filenames may contain ``-<digits>-`` segments):
-    ``dir/file-12-name.py-8-context`` → (``dir/file-12-name.py``, 8, ``context``)."""
-    if not line or line == "--":
-        return None
-    match = None
-    for candidate in re.finditer(r'-(\d+)-', line):
-        match = candidate
-    if match is None or match.start() == 0:
-        return None
-    return line[:match.start()], int(match.group(1)), line[match.end():]
 
 
 _REGEX_NEWLINE_ESCAPE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\n")
@@ -502,7 +548,7 @@ def _maybe_warn_line_oriented_newline_pattern(result: SearchResult, pattern: str
     if result.error and not _is_line_oriented_newline_error(result.error):
         return result
     result.error = None
-    result.skipped_paths, result.skipped_omitted = [], 0
+    result.skipped_count = 0
     result.warning = (
         "0 results found. Note: search_files content search is line-oriented "
         "and does not run ripgrep with -U/--multiline, so `\\n` in the regex "
@@ -511,9 +557,8 @@ def _maybe_warn_line_oriented_newline_pattern(result: SearchResult, pattern: str
     return result
 
 
-# Match lines are "file:lineno:content". Windows paths carry a drive letter
-# ("C:\path"), so a naive split(":") breaks — the regex handles both.
-_MATCH_LINE_RE = re.compile(r'^([A-Za-z]:)?(.*?):(\d+):(.*)$')
+# What follows the name in a content row: ``<line>:<match>`` or ``<line>-<context>``.
+_ROW_RE = re.compile(r"(\d+)([:-])(.*)", re.DOTALL)
 
 # Output-mode → engine flag (identical for rg and grep).
 _OUTPUT_MODE_FLAGS = {"files_only": "-l", "count": "-c"}
@@ -547,108 +592,116 @@ def _match_window(segment: str, half: int, span: int) -> Optional[str]:
     return lead + before[-half:] + after[:2 * half - min(len(before), half)] + "..."
 
 
-def _parse_search_output(result, output_mode: str, limit: int, offset: int,
-                         context: int, warning: Optional[str] = None) -> SearchResult:
-    """Parse rg/grep ``| head`` output into a SearchResult (shared by both engines).
+def _parse_search_output(rows: _Rows, output_mode: str, limit: int, offset: int,
+                         context: int, warning: Optional[str] = None,
+                         fetch_limit: Optional[int] = None, root: str = "", *,
+                         diagnosed: _Diagnostics,
+                         rejected_input: Callable[[], Optional[str]]) -> SearchResult:
+    """Parse rg/grep rows into a SearchResult (shared by both engines).
     Exit codes: 0=matches, 1=none, 2=error — but both tools return 2 on PARTIAL
     errors (one unreadable file), so an error is surfaced only when exit==2 AND no
-    usable payload remains. ``warning`` is attached to files_only/content results."""
-    stdout, limit_reason = _search_stdout_and_limit(result)
-    diagnostics, payload = _split_tool_diagnostics(
-        stdout, row_mark=_FILE_ROW_MARK if output_mode == "files_only" else "")
-    if result.exit_code in _SHELL_EXEC_FAILURE_CODES:
+    usable payload remains. ``warning`` is attached to files_only/content results.
+    ``rejected_input`` says, after such an error, which of the caller's inputs the engine cannot read."""
+    diagnostics, limit_reason = rows.diagnostics, rows.limit_reason
+    if rows.error:
+        return SearchResult(error=rows.error, total_count=0)
+    if rows.exit_code in _SHELL_EXEC_FAILURE_CODES:
         # The shell could not run the engine at all (126 not executable, 127 not found).
-        return SearchResult(error=f"Search failed: {result.stdout.strip() or 'Search error'}",
-                            total_count=0)
-    if result.exit_code == 2 and not payload.strip():
-        error_msg = diagnostics.strip() or result.stdout.strip() or "Search error"
-        if _is_permission_only_error(error_msg):
+        return SearchResult(error=f"Search failed: {_engine_failure(rows.exit_code)}", total_count=0)
+    if not rows.text and _NO_NULL_OPTION_RE.search(diagnostics):
+        return SearchResult(total_count=0, error=(
+            "Search failed: this backend's grep has no --null option, so file names cannot be told apart "
+            "from matches safely. Install ripgrep there."))
+    if rows.exit_code == 2 and not rows.text:
+        if diagnosed.permission_only:
             # Pure unreadable-path failure: rg read nothing but the invocation was
-            # sound. Degrade to an explicit empty result instead of failing — the
-            # model can still act on the named paths.
-            skip = _skipped_fields(error_msg)
-            warning = _prepend_skipped_paths_warning(skip, warning)
-            if not warning:
-                warning = _PERMISSION_SEARCH_HINT
-            elif _PERMISSION_SEARCH_HINT not in warning:
+            # sound. Degrade to an explicit empty result instead of failing.
+            warning = _prepend_skipped_paths_warning(diagnosed.skipped, warning)
+            if _PERMISSION_SEARCH_HINT not in (warning or ""):
                 warning = f"{warning} {_PERMISSION_SEARCH_HINT}"
-            return SearchResult(total_count=0, warning=warning, **skip)
-        return SearchResult(error=f"Search failed: {error_msg}", total_count=0)
-    skip = _skipped_fields(diagnostics)
-    skipped_warning = _prepend_skipped_paths_warning(skip, None)
-    # A non-permission error beside the skips (a path removed mid-search) is named too, not
+            return SearchResult(total_count=0, warning=warning, skipped_count=diagnosed.skipped)
+        return SearchResult(error=f"Search failed: {rejected_input() or _engine_failure(2)}", total_count=0)
+    skipped = diagnosed.skipped
+    skipped_warning = _prepend_skipped_paths_warning(skipped, None)
+    # A non-permission error beside the skips (a path removed mid-search) is reported too, not
     # folded into the permission warning.
-    other_errors = [ln.strip() for ln in diagnostics.splitlines()
-                    if ln.lstrip().startswith(("rg: ", "grep: "))
-                    and not _PERMISSION_DENIED_RE.match(ln.strip())
-                    and not _OMITTED_DIAGNOSTICS_RE.match(ln.strip())]
-    if result.exit_code == 2 and other_errors:
-        error_warning = f"The search reported errors for some paths; results may be incomplete ({other_errors[0]})."
+    if rows.exit_code == 2 and diagnosed.errors:
+        error_warning = _path_errors_warning(diagnosed.errors)
         skipped_warning = f"{error_warning} {skipped_warning}" if skipped_warning else error_warning
     if skipped_warning:
         warning = skipped_warning if not warning else f"{skipped_warning} {warning}"
-    # A files_only row is a whole file name ("report.txt " is not "report.txt"): never trim it.
-    rows = payload if output_mode == "files_only" else payload.strip()
-    lines = [ln for ln in rows.split('\n') if ln]
+    # 141: the native reader stopped at its byte bound.
+    cut_short = bool(limit_reason) or rows.exit_code == 141
     # The pipeline fetches one row past the page, so a longer list means more exist.
     if output_mode == "files_only":
+        names = _split_names(rows.text)
         return SearchResult(
-            files=lines[offset:offset + limit], total_count=len(lines),
-            truncated=len(lines) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
-            warning=warning, **skip)
+            files=names[offset:offset + limit], total_count=len(names),
+            truncated=len(names) > offset + limit or bool(limit_reason) or rows.exit_code == 141,
+            limit_reason=limit_reason, warning=warning, skipped_count=skipped)
+    records, unreadable = _split_rows(rows.text, root)
+    cut_short = cut_short or (fetch_limit is not None and len(records) + unreadable >= fetch_limit)
     if output_mode == "count":
-        counts = {}
-        for line in lines[:offset + limit]:
-            if ':' in line:
-                path, n = line.rsplit(':', 1)
-                try:
-                    counts[path] = int(n)
-                except ValueError:
-                    pass
+        counted = [(path, int(n)) for path, n in records if n.isdigit()]
+        unreadable += len(records) - len(counted)
+        counts = dict(counted[:offset + limit])
         return SearchResult(
             counts=dict(list(counts.items())[offset:]), total_count=sum(counts.values()),
-            truncated=len(lines) > offset + limit or bool(limit_reason), limit_reason=limit_reason,
-            warning=warning, **skip)
+            truncated=len(counted) > offset + limit or cut_short, limit_reason=limit_reason,
+            warning=_unreadable_rows_warning(unreadable, warning), skipped_count=skipped)
     matches = []
-    for line in lines:
-        if line == "--":
-            continue
-        m = _MATCH_LINE_RE.match(line)
-        if m:
-            matches.append(SearchMatch(
-                path=(m.group(1) or '') + m.group(2), line_number=int(m.group(3)), content=m.group(4)[:_PREVIEW_CHARS],
-            ))
-            continue
-        # Context lines only when requested, to avoid false positives on dashy paths.
-        if context > 0:
-            parsed = _parse_search_context_line(line)
-            if parsed:
-                matches.append(SearchMatch(path=parsed[0], line_number=parsed[1], content=parsed[2][:_PREVIEW_CHARS]))
+    for path, rest in records:
+        m = _ROW_RE.match(rest)
+        if m is None:
+            unreadable += 1
+        elif m.group(2) == ":" or context > 0:
+            matches.append(SearchMatch(path=path, line_number=int(m.group(1)), content=m.group(3)[:_PREVIEW_CHARS]))
     total = len(matches)
     return SearchResult(
         matches=matches[offset:offset + limit], total_count=total,
-        truncated=total > offset + limit or bool(limit_reason), limit_reason=limit_reason, warning=warning,
-        **skip,
+        truncated=total > offset + limit or cut_short, limit_reason=limit_reason,
+        warning=_unreadable_rows_warning(unreadable, warning), skipped_count=skipped,
     )
 
 
-# Kept out of every hint probe: a probe keeps a bounded number of files, and files the read rules refuse
-# would push allowed ones out of it. ``_read_refused`` is the rule; these are the names it refuses anywhere.
+def _unreadable_rows_warning(count: int, warning: Optional[str]) -> Optional[str]:
+    if not count:
+        return warning
+    note = f"{count} result row(s) could not be read and were left out."
+    return f"{warning} {note}" if warning else note
+
+
+# The names a hint or note lists: at most this many, and at most this many bytes of them.
+_NAMED_FILES = 5
+_NAMED_BYTES = 1000
+
+
+def named_files(paths: list[str], number: bool = True) -> str:
+    """The first of ``paths`` for a note, bounded in count and bytes (a path can be 4 KB), and how
+    many are not shown (``number=False``: only that there are more, for a list that was cut). A first
+    name too long by itself keeps its end, which tells files apart."""
+    shown: list[str] = []
+    room = _NAMED_BYTES
+    for path in paths[:_NAMED_FILES]:
+        raw = path.encode("utf-8", "replace")
+        if len(raw) > room:
+            if not shown:
+                shown.append("..." + raw[-(room - 3):].decode("utf-8", "ignore"))
+            break
+        shown.append(path)
+        room -= len(raw) + 2
+    extra = len(paths) - len(shown)
+    more = f" (+{extra} more)" if number else " (and more)"
+    return ", ".join(shown) + (more if extra > 0 else "")
+
+
+# Kept out of every hint probe to save work: the names ``_read_refused`` refuses anywhere. It is the rule,
+# and drops what gets past this (a ``file_glob`` outranks a file type).
 # A file type, not a glob: a glob would also skip a readable folder of that name (a ``.env`` virtualenv).
 _HINT_REFUSED_TYPE = " ".join(
     f"--type-add 'refusedenv:{re.sub('[a-z]', lambda c: f'[{c[0]}{c[0].upper()}]', name)}'"
     for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES)) + " --type-not refusedenv"
 _HIDDEN_MATCH_BOUND = 1000  # files; a list this long proves nothing about the rest
-
-
-def _nul_records(stream):
-    """NUL-terminated records of a binary pipe, then the unterminated tail."""
-    tail = b""
-    while chunk := stream.read1(65536):
-        *records, tail = (tail + chunk).split(b"\0")
-        yield from (record + b"\0" for record in records)
-    if tail:
-        yield tail
 
 
 def _posix_roots(roots: list[str]) -> bool:
@@ -758,34 +811,30 @@ class Searcher:
         return "/", (_missing_session_cwd_error(cwd, relative[0]) if relative else None)
 
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
-                       merge_stderr: bool = False, row_mark: str = "", nul: bool = False) -> ExecuteResult:
+                       merge_stderr: bool = False, nul: bool = False) -> ExecuteResult:
         """Run ``argv`` (shell-quoted rg words) natively and stop reading after
-        ``fetch_limit`` lines — the ``| head -n`` of the shell pipeline without the
-        two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
-        the shell path, so both transports see identical arguments. Exit code and
+        ``fetch_limit`` result rows (``nul``: NUL-terminated names) — the ``| head -n`` of
+        the shell pipeline without the two bash spawns. ``shlex.split`` undoes the escaping
+        the builders apply for the shell path, so both transports see identical arguments. Exit code and
         stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
-        output; 130 on interrupt), so ``_parse_search_output`` is shared. Once the
-        bound is reached rg is killed like ``head`` closing the pipe would.
-        ``merge_stderr`` mirrors the shell path's stderr handling: kept for real
-        searches (diagnostics name unreadable paths or the error), discarded
-        (``2>/dev/null``) for probes. Like the shell's ``2>&1``-free ``| head``, kept
-        stderr is drained on its own pipe so diagnostics never use up the
-        ``fetch_limit`` lines meant for results; it is prepended to stdout, each line
-        tagged ``rg: `` so the parser never has to guess which stream it came from.
-        ``row_mark`` prefixes each stdout line, like the shell path's ``_mark_rows``.
-        ``nul`` counts NUL-ended records instead of lines."""
+        output; 130 on interrupt; 141 past ``_STDOUT_RETAIN_BYTES``), so the parser is
+        shared. Once the bound is reached rg is killed like ``head`` closing the pipe would.
+        ``merge_stderr`` is for real searches: the reply is ``NUL stdout NUL NUL stderr``, as
+        ``_rows_command`` prints it (diagnostics name unreadable paths or the error).
+        Otherwise stderr is discarded and lines are counted. Kept stderr is
+        drained on its own pipe, so it never uses up the ``fetch_limit``."""
         args = shlex.split(" ".join(argv))
         cwd, refusal = self._rg_spawn_cwd(args)
         if refusal:
-            return ExecuteResult(stdout=f"rg: {refusal}", exit_code=2)
+            return ExecuteResult(exit_code=126, cwd_error=refusal)
         try:
             proc = subprocess.Popen(
                 args, cwd=cwd, env=_make_run_env(self.shell.env.env), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE if merge_stderr else subprocess.DEVNULL,
                 # detached-spawn: ok — awaited rg under a deadline; the group is killed on timeout or interrupt
                 start_new_session=True)
-        except OSError as exc:
-            return ExecuteResult(stdout=f"rg: {exc}", exit_code=2)
+        except OSError:
+            return ExecuteResult(exit_code=126)
         # Record the group at spawn, as LocalEnvironment._run_bash does: rg can exit between the
         # poll and the kill below, and on macOS a not-yet-reaped child has no pgid any more. It is
         # rg's pid by construction (start_new_session), never a getpgid read-back that same race loses.
@@ -798,18 +847,13 @@ class Searcher:
         if stdout_pipe is None:
             _kill_process_group_posix(proc)
             proc.wait(timeout=5)
-            return ExecuteResult(stdout="rg: stdout pipe unavailable", exit_code=2)
-        lines: list[bytes] = []
-        bounded = threading.Event()
-
-        def _drain() -> None:
-            for raw in _nul_records(stdout_pipe) if nul else stdout_pipe:
-                lines.append(raw)
-                if len(lines) >= fetch_limit:
-                    bounded.set()
-                    break
-
-        drainer = threading.Thread(target=_drain, daemon=True)  # health: allow HX012 -- pipe drainer, reads no profile-scoped state
+            return ExecuteResult(exit_code=126)
+        chunks: list[bytes] = []
+        ends = (b"\0",) if nul else (b"\0", b"\n") if merge_stderr else (b"\n",)  # names, rows, lines
+        bounded, overflow = threading.Event(), threading.Event()
+        drainer = threading.Thread(  # health: allow HX012 -- pipe drainer, reads no profile-scoped state
+            target=_drain_records, args=(stdout_pipe, ends, fetch_limit, chunks, bounded, overflow),
+            daemon=True)
         drainer.start()
         err_chunks: list[bytes] = []
         err_omitted = [0]
@@ -839,68 +883,58 @@ class Searcher:
             pass
         drainer.join()
         stdout_pipe.close()
-        stdout = "".join(row_mark + raw.decode("utf-8", errors="replace") for raw in lines)
+        stdout = b"".join(chunks).decode("utf-8", errors="replace")
         if err_drainer is not None:
             err_drainer.join()
             if proc.stderr is not None:
                 proc.stderr.close()
-            err_text = _tag_rg_stderr(b"".join(err_chunks).decode("utf-8", errors="replace"))
-            if err_text:
-                err_text += "\n"
+            err_text = b"".join(err_chunks).decode("utf-8", errors="replace")
             if err_omitted[0]:
-                err_text += _omitted_diagnostics_line(err_omitted[0]) + "\n"
-            stdout = err_text + stdout
+                err_text = err_text.rstrip("\n") + "\n" + _omitted_diagnostics_line(err_omitted[0]) + "\n"
+            if nul:
+                stdout = stdout[:stdout.rfind("\0") + 1]  # a cut-off last name would join the fence
+            stdout = f"\0{stdout}\0\0{err_text}"
         if exit_code == 124:
             return ExecuteResult(stdout=stdout + f"\n[Command timed out after {timeout}s]", exit_code=124)
         if exit_code == 130:
             return ExecuteResult(stdout=stdout + "\n[Command interrupted]", exit_code=130)
         # A killed-at-bound rg reports a signal (negative returncode); head would have
         # left the pipeline at 0 unless rg itself already failed.
+        if overflow.is_set():
+            return ExecuteResult(stdout=stdout, exit_code=141)
         return ExecuteResult(stdout=stdout, exit_code=0 if bounded.is_set() else proc.returncode)
 
-    def _run_rg_bounded(self, words: list[str], fetch_limit: int, timeout: int, *,
-                        merge_stderr: bool = False, native_ok: bool = True,
-                        shell_prefix: str = "", row_mark: str = "") -> ExecuteResult:
-        """Run an rg command (shell-quoted words) and keep the first ``fetch_limit``
-        lines: natively on a local POSIX host, else through the backend shell as
-        ``<prefix><words> | head -n N``. ``native_ok=False`` keeps a form the native
- lane cannot express (the multi-root ``cd`` prefix); ``shell_prefix`` is shell-only."""
-        if native_ok and self.shell.native_read_enabled():
-            return self._run_rg_native(words, fetch_limit, timeout, merge_stderr=merge_stderr, row_mark=row_mark)
-        head = f"head -n {fetch_limit}{_mark_rows(row_mark)}"
-        if not merge_stderr:
-            return self.shell.run(f"{shell_prefix}{' '.join(words)} 2>/dev/null | {head}", timeout=timeout)
-        # fd swap: rg's stderr goes through sed (tagged "rg: ") to the shell's stderr,
-        # past head; stdout alone feeds head. Under pipefail the group keeps rg's exit.
-        return self.shell.run(f"{shell_prefix}{{ {' '.join(words)} 2>&1 1>&3 3>&- | "
-                              f"sed 's/^/rg: /; s/^rg: rg: /rg: /' >&2; }} 3>&1 | {head}",
-                              timeout=timeout)
+    def _run_rg_rows(self, words: list[str], fetch_limit: int, timeout: int, *,
+                     nul: bool = False, cd: Optional[str] = None) -> _Rows:
+        """Run an rg search and keep its first ``fetch_limit`` records with its stderr apart
+        (``nul``: the records are NUL-terminated names). ``cd`` runs it in that directory,
+        which only the shell transport can express."""
+        if cd is None and self.shell.native_read_enabled():
+            result = self._run_rg_native(words, fetch_limit, timeout, merge_stderr=True, nul=nul)
+        else:
+            enter = f"cd {self.shell.quote(cd)} && " if cd is not None else ""
+            result = self.shell.run(
+                _rows_command(f"{enter}{' '.join(words)} | {_head_records(fetch_limit, nul)}"), timeout=timeout)
+        return _read_rows(result, tool="rg")
 
     def _rg_hint_counts(self, words: list[str], limit: int, timeout: int) -> tuple[dict[str, int], int]:
-        """``({path: count}, exit code)`` of an rg count run, keeping the first ``limit`` files (the last
-        one's count may be cut to 0). rg ends each name with a NUL and only a NUL ends it here: a name can
-        hold a newline, a carriage return or U+2028, and a piece of a refused path would pass the read check."""
+        """``({path: count}, exit code)`` of an rg count run: the first ``limit`` files the read rules allow.
+        Refused files are dropped before the cut, and a longer list is read when they took places in it,
+        so a match in a refused file does not decide which allowed files are kept."""
         rg, *args = words
-        # Pinned: a user's ripgrep config could color the names or change their separator.
-        words = [rg, "--null", "--color=never", "--path-separator=/", *args]
-        if self.shell.native_read_enabled():
-            result = self._run_rg_native(words, limit, timeout, nul=True)
-            out = result.stdout or ""
-        else:
-            # Portable ``head -z``: swap NUL and newline around it. The first NUL fences off what the
-            # backend's shell prints before rg starts, and a transport that drops NULs yields no path.
-            # ``set +x`` in a subshell: a trace (stderr, or stdout by BASH_XTRACEFD) would join a name.
-            swap = "LC_ALL=C tr '\\000\\012' '\\012\\000'"
-            result = self.shell.run(f"( set +x; set -o pipefail; printf '\\000'; {' '.join(words)} | {swap} | "
-                                    f"head -n {limit} | {swap} ) 2>/dev/null", timeout=timeout)
-            out = (result.stdout or "").partition("\0")[2]
-        name, *rest = out.split("\0")
-        counts: dict[str, int] = {}
-        for piece in rest:  # ``name NUL count newline``: each piece is a count, then the next name
-            count, _sep, following = piece.partition("\n")
-            counts[name] = int(count) if count.isdigit() else 0
-            name = following
-        return counts, result.exit_code
+        words = [rg, *_RG_ROW_FLAGS, *args]
+        fetch, deadline = limit, time.monotonic() + timeout
+        while True:
+            rows = self._run_rg_rows(words, fetch, max(1, math.ceil(deadline - time.monotonic())))
+            if rows.error:
+                return {}, 2
+            records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
+            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self._read_refused(path)]
+            if len(allowed) >= limit or len(records) + unreadable < fetch:
+                return dict(allowed[:limit]), rows.exit_code
+            if time.monotonic() >= deadline:
+                return dict(allowed), 124
+            fetch *= 4
 
     def _quote_executable(self, executable: str) -> str:
         """Quote an executable without leaking controller path semantics."""
@@ -909,6 +943,11 @@ class Searcher:
         if self.shell.host_fs:
             return self.shell.quote_native(executable)
         return "'" + executable.replace("'", "'\"'\"'") + "'"
+
+    @staticmethod
+    def _unquoted(word: str) -> str:
+        """A shell-quoted path as the engine receives it."""
+        return shlex.split(word)[0]
 
     # --- macOS protected-folder exclusions --------------------------------------
 
@@ -1020,7 +1059,8 @@ class Searcher:
                 lq = basename_query.lower()
                 candidates = [
                     os.path.join(parent, e) for e in ls_result.stdout.strip().split('\n')
-                    if e and (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))]
+                    if e and (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
+                    and not self._read_refused(os.path.join(parent, e))]
                 if candidates:
                     hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
@@ -1130,15 +1170,9 @@ class Searcher:
             probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe, _HINT_REFUSED_TYPE,
                            "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
             counts, _code = self._rg_hint_counts(probe_words, 50, timeout=30)
-            allowed = sorted(p for p in counts if not self._read_refused(p))
-            if allowed:
-                return template.format(paths=self._hint_paths(allowed))
+            if counts:
+                return template.format(paths=named_files(sorted(counts), number=False))
         return None
-
-    @staticmethod
-    def _hint_paths(allowed: list[str]) -> str:
-        """Up to five paths and no number: past a probe's bound a number would move with a refused file."""
-        return ", ".join(allowed[:5]) + (" (and more)" if len(allowed) > 5 else "")
 
     def _read_refused(self, path: str) -> bool:
         """Whether the read rules refuse ``path`` (as the search backend names it). A hint must
@@ -1191,7 +1225,7 @@ class Searcher:
             if visible is None:
                 return None
             left_out = {p: n for p, n in left_out.items() if p not in visible}
-        return {p: n for p, n in left_out.items() if not self._read_refused(p)}
+        return left_out
 
     def _add_hidden_note(self, result: SearchResult, pattern: str, path: str, file_glob: Optional[str]) -> None:
         """Name the hidden or gitignored matching files on an answer that gets no ``complete`` line
@@ -1206,7 +1240,8 @@ class Searcher:
             return
         if left_out:
             note = ("Incomplete: more files match but are hidden or gitignored, so they are excluded by default: "
-                    f"{self._hint_paths(sorted(left_out))}. Search such a file by its own path to see its matches.")
+                    f"{named_files(sorted(left_out), number=False)}. "
+                    "Search such a file by its own path to see its matches.")
             result.warning = f"{result.warning} {note}" if result.warning else note
 
     def _is_broad_local_search_root(self, path: str, home: Optional[str] = None) -> bool:
@@ -1273,11 +1308,12 @@ class Searcher:
             return paths
 
         result = self.shell.run(
-            f"git -c core.fsmonitor=false -C {escaped_root} check-ignore --stdin",
+            f"{_SWAP_NUL_NEWLINE} | git -c core.fsmonitor=false -C {escaped_root} check-ignore -z --stdin"
+            f" | {_SWAP_NUL_NEWLINE}",
             cwd=lookup_cwd, timeout=10,
-            stdin_data="\n".join(paths),
+            stdin_data=_swapped_names(paths),
         )
-        ignored = set(result.stdout.splitlines())
+        ignored = {name.replace("\0", "\n") for name in result.stdout.split("\n")}
         return [item_path for item_path in paths if item_path not in ignored]
 
     def _sort_paths_by_mtime(self, paths: list[str]) -> list[str]:
@@ -1286,13 +1322,14 @@ class Searcher:
             return paths
 
         script = (
-            'while IFS= read -r item || [ -n "$item" ]; do '
+            f"{_SWAP_NUL_NEWLINE} | while IFS= read -r -d '' item || [ -n \"$item\" ]; do "
             'mtime="$(stat -c%Y "$item" 2>/dev/null '
             '|| stat -f%m "$item" 2>/dev/null || true)"; '
             "printf '%s\\n' \"${mtime:-0}\"; "
             "done"
         )
-        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60, stdin_data="\n".join(paths))
+        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60,
+                                stdin_data=_swapped_names(paths))
 
         mtimes = []
         for line in result.stdout.splitlines()[:len(paths)]:
@@ -1333,34 +1370,19 @@ class Searcher:
         escaped_pattern = self.shell.quote(pattern)
         q_roots = [escaped_path]
         hidden_prune = self._hidden_prune_expr(q_roots)
-        cmd = (
-            f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
-            f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' "
-            f"2>/dev/null | sort -rn"
-        )
-        result = self.shell.run(cmd, cwd=lookup_cwd, timeout=30)
+        base = f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d ! -name '.*' -name {escaped_pattern}"
+        result = self.shell.run(
+            _rows_command(f"{base} -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | {_SWAP_NUL_NEWLINE}"),
+            cwd=lookup_cwd, timeout=30)
         if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
             return [], None
-        stdout, limit_reason = _search_stdout_and_limit(result)
+        rows = _read_rows(result)
+        dirs, limit_reason = [name.partition(" ")[2] for name in _split_names(rows.text)], rows.limit_reason
 
-        if not stdout.strip() and not limit_reason:
+        if not dirs and not limit_reason:
             # Try without -printf (BSD find compatibility -- macOS)
-            cmd_simple = (
-                f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
-                f"! -name '.*' -name {escaped_pattern} -print 2>/dev/null"
-            )
-            result = self.shell.run(cmd_simple, cwd=lookup_cwd, timeout=30)
-            stdout, limit_reason = _search_stdout_and_limit(result)
-
-        dirs = []
-        for line in stdout.strip().split('\n'):
-            if not line:
-                continue
-            parts = line.split(' ', 1)
-            if len(parts) == 2 and parts[0].replace('.', '').isdigit():
-                dirs.append(parts[1])
-            else:
-                dirs.append(line)
+            rows = _read_rows(self.shell.run(_rows_command(f"{base} -print0"), cwd=lookup_cwd, timeout=30))
+            dirs, limit_reason = _split_names(rows.text), rows.limit_reason
 
         if dirs:
             # An explicitly selected hidden root keeps its (hidden) subtree;
@@ -1444,12 +1466,12 @@ class Searcher:
         base = (f"find -H {' '.join(q_roots)}{protected_prune}{hidden_prune} "
                 f"\\( -type f -o \\( -type d{root_exemptions} \\) \\) "
                 f"! -name '.*' -name {self.shell.quote(search_pattern)}")
-        # find's stderr is not piped into sort/head, so ``find: '<dir>': Permission
-        # denied`` lines reach the merged output without using up result rows.
+        # Names travel NUL-terminated, swapped to lines for sort and head.
         if order == "modified":
-            cmd = "set -o pipefail; " + base + f" -printf '%T@ %p\\n' | sort -rn | head -n {fetch_limit}"
+            cmd = _rows_command(base + f" -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | "
+                                f"head -n {fetch_limit} | {_SWAP_NUL_NEWLINE}")
         else:
-            cmd = "set -o pipefail; " + base + f" -print | head -n {fetch_limit}"
+            cmd = _rows_command(base + f" -print0 | {_head_records(fetch_limit, True)}")
 
         keys = _filename_search_root_keys(self.shell.env, roots, self.shell.init_cwd)
         if not _acquire_filename_search_roots(keys):
@@ -1458,10 +1480,15 @@ class Searcher:
             result = self.shell.run(cmd, timeout=60)
         finally:
             _release_filename_search_roots(keys)
-        stdout, limit_reason = _search_stdout_and_limit(result)
-
-        raw_files, diagnostics = _split_find_output(stdout, order)
-        failure, partial_warning = _find_exit_verdict(result.exit_code, raw_files, diagnostics,
+        rows = _read_rows(result)
+        if rows.error:
+            return SearchResult(error=rows.error)
+        limit_reason = rows.limit_reason
+        diagnosed = _read_diagnostics(rows.diagnostics, [self._unquoted(root) for root in q_roots])
+        raw_files = _split_names(rows.text)
+        if order == "modified":
+            raw_files = [name.partition(" ")[2] for name in raw_files]
+        failure, partial_warning = _find_exit_verdict(result.exit_code, raw_files, diagnosed,
                                                       fetch_limit, order)
         if failure is not None:
             return failure
@@ -1471,8 +1498,7 @@ class Searcher:
         return SearchResult(
             files=raw_files[offset:offset + limit], total_count=len(raw_files),
             truncated=len(raw_files) > offset + limit or bool(limit_reason),
-            limit_reason=limit_reason, warning=partial_warning,
-            skipped_paths=_extract_unreadable_paths("\n".join(diagnostics)))
+            limit_reason=limit_reason, warning=partial_warning, skipped_count=diagnosed.skipped)
 
     def _search_files_rg(self, pattern: str, path: str | list[str], limit: int, offset: int,
                          order: str = "discovery", rg_executable: Optional[str] = None) -> SearchResult:
@@ -1514,32 +1540,23 @@ class Searcher:
         rg = self._quote_executable(rg_executable)
         sort_arg = " --sortr=modified" if order == "modified" else ""
         root_args = " ".join(self.shell.quote_native(root) for root in command_roots)
-        cd_prefix = f"cd {self.shell.quote(scoped_common)} && " if scoped_common else ""
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
-        rg_cmd = (f"{rg} --files{sort_arg} -g {self.shell.quote(glob_pattern)}"
+        rg_cmd = (f"{rg} --files {' '.join(_RG_ROW_FLAGS)}{sort_arg} -g {self.shell.quote(glob_pattern)}"
                   f"{exclusion_args} -- {root_args}")
-        result = self._run_rg_bounded([rg_cmd], fetch_limit, timeout=60, native_ok=not scoped_common,
-                                      merge_stderr=True,
-                                      shell_prefix=f"set -o pipefail; {cd_prefix}")
-        stdout, limit_reason = _search_stdout_and_limit(result)
-        # Files-mode transport mixes stderr into stdout, but file paths may contain
-        # spaces — the content-mode shape matcher (_SEARCH_OUTPUT_RE) would drop
-        # them as "diagnostics". rg/grep diagnostic lines always begin with
-        # "rg: "/"grep: " (continuation lines only matter on the fail-closed path),
-        # so classify by that prefix instead.
-        stdout_lines = stdout.splitlines()
-        diagnostics = "\n".join(
-            line for line in stdout_lines if line.lstrip().startswith(("rg: ", "grep: ")))
-        all_files = [
-            line for line in stdout_lines
-            if line and not line.lstrip().startswith(("rg: ", "grep: "))]
+        result = self._run_rg_rows([rg_cmd], fetch_limit, timeout=60, nul=True, cd=scoped_common)
+        if result.error:
+            return SearchResult(error=result.error)
+        limit_reason = result.limit_reason
+
+        diagnosed = _read_diagnostics(
+            result.diagnostics, [self._unquoted(self.shell.quote_native(root)) for root in command_roots])
+        all_files = _split_names(result.text)
         # Permission-denied diagnostics are partial-success signals independent of
         # the exit code: exit 2 = traversal hit unreadable paths (degrade below),
         # exit 124 = timed out while ALSO skipping them (warning rides along).
-        skip = _skipped_fields(diagnostics) if _is_permission_only_error(diagnostics) \
-            else {"skipped_paths": [], "skipped_omitted": 0}
-        permission_only = result.exit_code == 2 and bool(skip["skipped_paths"])
-        warning = _prepend_skipped_paths_warning(skip, None)
+        skipped = diagnosed.skipped if diagnosed.permission_only else 0
+        permission_only = result.exit_code == 2 and diagnosed.permission_only
+        warning = _prepend_skipped_paths_warning(skipped, None)
         if scoped_common:
             all_files = [
                 f if posixpath.isabs(f) else posixpath.normpath(posixpath.join(scoped_common, f))
@@ -1547,7 +1564,8 @@ class Searcher:
         bounded_sigpipe = result.exit_code == 141 and len(all_files) >= fetch_limit
         if (result.exit_code not in {0, 1, 124} and not bounded_sigpipe
                 and not permission_only):
-            detail = diagnostics.strip() or "no diagnostics"
+            detail = (self._rejected_input([rg, "--no-config"], None, glob_pattern) if result.exit_code == 2
+                      else None) or _engine_failure(result.exit_code)
             if order == "modified":
                 # ripgrep 14+ was already verified by the capability gate, so this
                 # failure is an invocation/traversal error, not a version problem.
@@ -1575,11 +1593,11 @@ class Searcher:
                 limit_reason = limit_reason or directory_limit_reason
         if permission_only and not all_files:
             return SearchResult(files=[], total_count=0,
-                                warning=f"{warning} {_PERMISSION_SEARCH_HINT}", **skip)
+                                warning=f"{warning} {_PERMISSION_SEARCH_HINT}", skipped_count=skipped)
         return SearchResult(
             files=all_files[offset:offset + limit], total_count=len(all_files),
             truncated=len(all_files) > offset + limit or bool(limit_reason),
-            limit_reason=limit_reason, warning=warning, **skip)
+            limit_reason=limit_reason, warning=warning, skipped_count=skipped)
 
     def _search_content(self, pattern: str, path: str, file_glob: Optional[str],
                         limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
@@ -1610,31 +1628,70 @@ class Searcher:
 
     def _run_search_pipeline(self, cmd_parts: list[str], output_mode: str, limit: int,
                              offset: int, context: int, warning: Optional[str] = None,
-                             line_cap: bool = False) -> SearchResult:
+                             line_cap: bool = False, count_cmd: str = "", *, root: str,
+                             pattern: str, file_glob: Optional[str]) -> SearchResult:
         """Run ``cmd_parts | head -n <fetch_limit>`` under pipefail and parse. Extra
         rows report the true total (context mode also emits "--" separators, so
         grab 200 more). pipefail keeps the engine's exit 2 alive across ``| head``
         (a truncating head makes rg exit 0 / grep 141, which the ==2 guard ignores).
-        ``line_cap`` appends ``| cut -c1-2000`` for engines without --max-columns
-        (grep): bounds giant single-line matches at the pipe layer; skipped for
-        files_only/count where lines are paths/counts."""
+        ``line_cap`` appends ``| cut`` for engines without --max-columns (grep): bounds giant
+        single-line matches at the pipe layer, past the longest path so the NUL behind the name
+        survives; skipped for files_only/count where lines are paths/counts. ``root`` is the search root
+        as the engine prints it in front of every path; ``pattern`` and ``file_glob`` are the caller's, to
+        check on their own if the engine fails."""
         fetch_limit = limit + offset + 1 + (200 if context > 0 else 0)
-        row_mark = _FILE_ROW_MARK if output_mode == "files_only" else ""
+        nul = output_mode == "files_only"
         if line_cap:  # grep/find pipelines: shell only, with the column cap
-            parts = cmd_parts + ["|", "head", "-n", str(fetch_limit)]
-            if output_mode not in ("files_only", "count"):
-                parts += ["|", "cut", "-c1-2000"]
-            result = self.shell.run("set -o pipefail; " + " ".join(parts) + _mark_rows(row_mark), timeout=60)
+            pipeline = f"{' '.join(cmd_parts)} | {_head_records(fetch_limit, nul or bool(count_cmd))}"
+            if count_cmd:  # BSD ``grep -c`` ignores --null: name the files, then count each one
+                # A count that fails is ``?``: the row is left out and reported, never paired with the next name.
+                pipeline += (f" | while IFS= read -r -d '' __f; do __n=$({count_cmd} \"$__f\" 2>/dev/null); "
+                             "printf '%s\\000%s\\n' \"$__f\" \"${__n:-?}\"; done")
+            elif not nul:
+                pipeline += f" | LC_ALL=C cut -b1-{_PATH_BYTES + _LINE_BYTES}"
+            rows = _read_rows(self.shell.run(_rows_command(pipeline), timeout=60))
         else:
-            result = self._run_rg_bounded(cmd_parts, fetch_limit, timeout=60, merge_stderr=True,
-                                          shell_prefix="set -o pipefail; ", row_mark=row_mark)
+            rows = self._run_rg_rows(cmd_parts, fetch_limit, timeout=60, nul=nul)
             # fork (#615): belt-and-braces — rg rejected PCRE2-only syntax the detector
             # does not know; retry once on the PCRE2 engine instead of surfacing a parse error.
-            if "--pcre2" not in cmd_parts and _is_pcre2_only_syntax_error(result.stdout):
-                retry_parts = [cmd_parts[0], "--pcre2", *cmd_parts[1:]]
-                result = self._run_rg_bounded(retry_parts, fetch_limit, timeout=60, merge_stderr=True,
-                                              shell_prefix="set -o pipefail; ", row_mark=row_mark)
-        return _parse_search_output(result, output_mode, limit, offset, context, warning=warning)
+            if "--pcre2" not in cmd_parts and _is_pcre2_only_syntax_error(rows.diagnostics):
+                cmd_parts = [cmd_parts[0], "--pcre2", *cmd_parts[1:]]
+                rows = self._run_rg_rows(cmd_parts, fetch_limit, timeout=60, nul=nul)
+
+        def rejected_input() -> Optional[str]:
+            if line_cap:  # grep reads every --include glob, and ``(?i)`` became its -i
+                return self._rejected_input(["grep", "-E"], pattern.removeprefix("(?i)"), None)
+            flags = [flag for flag in ("--pcre2", "--multiline") if flag in cmd_parts]
+            return self._rejected_input([cmd_parts[0], "--no-config", *flags], pattern, file_glob)
+
+        return _parse_search_output(rows, output_mode, limit, offset, context, warning=warning,
+                                    fetch_limit=fetch_limit, root="" if line_cap else root,
+                                    diagnosed=_read_diagnostics(rows.diagnostics, [root]),
+                                    rejected_input=rejected_input)
+
+    def _rejected_input(self, engine: list[str], pattern: Optional[str], glob: Optional[str]) -> Optional[str]:
+        """Which of the caller's own inputs the engine cannot read, or None. Each is given to the engine
+        alone, with empty stdin to search, and only the exit code is used: the words are the tool's.
+        An engine that fails on a plain ``x`` as well says nothing about the input."""
+        def rejected(*args: str) -> bool:
+            words = " ".join([*engine, *args, "-"])
+            return self.shell.run(f"{words} </dev/null", cwd=self.shell.lookup_cwd(), timeout=10).exit_code == 2
+
+        if rejected("-e", "x"):
+            return None
+        if pattern is not None and rejected("-e", self.shell.quote(pattern, translate_path=False)):
+            try:
+                re.compile(pattern)
+                why = ""
+            except (re.error, OverflowError, RecursionError) as exc:
+                why = f" (Python's reading: {exc})"
+            return (f"the pattern is not a regular expression the search engine accepts{why}: {pattern}\n"
+                    "Put a backslash before a special character such as ( [ { * + ? to match it literally.")
+        if glob is not None and rejected("-g", self.shell.quote(glob), "-e", "x"):
+            return (f"the search engine does not accept the file glob: {glob}\n"
+                    "Look for an unclosed [ or {, a bad range or a trailing backslash; [[] and [{] match a "
+                    "literal [ and {.")
+        return None
 
     def _search_with_rg(self, pattern: str, path: str, file_glob: Optional[str],
                         limit: int, offset: int, output_mode: str, context: int,
@@ -1643,14 +1700,15 @@ class Searcher:
         rg_executable = rg_executable or self.shell.resolve_command("rg")
         if not rg_executable:
             return SearchResult(error="Content search requires ripgrep (rg).")
-        cmd_parts = [self._quote_executable(rg_executable), "--line-number", "--no-heading", "--with-filename"]
+        cmd_parts = [self._quote_executable(rg_executable), "--line-number", "--no-heading", "--with-filename",
+                     *_RG_ROW_FLAGS]
         # Giant-single-line containment (cline#13525): a match inside a multi-MB
         # single-line dump makes rg emit the ENTIRE line (``head -n`` counts lines).
         # --max-columns bounds each printed line at the rg layer; --max-columns-preview
         # keeps a truncated prefix so the model still sees the hit. 2000 cols exceeds
         # the 500-char content clamp, so nothing previously visible is lost.
         if output_mode not in ("files_only", "count"):
-            cmd_parts.extend(["--max-columns", "2000", "--max-columns-preview"])
+            cmd_parts.extend(["--max-columns", str(_LINE_BYTES), "--max-columns-preview"])
         # A regex \n hard-errors in line-oriented mode; enable -U up front and say so.
         multiline = _pattern_has_regex_newline(pattern)
         if multiline:
@@ -1668,12 +1726,14 @@ class Searcher:
         # Quoting protects shell syntax, not rg's option parser (also on native argv).
         cmd_parts.extend(["-e", self.shell.quote(pattern, translate_path=False), "--"])
         # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
-        cmd_parts.append(self.shell.quote_native(path))
+        native_root = self.shell.quote_native(path)
+        cmd_parts.append(native_root)
         ml_note = (
             "Pattern contains \\n — multiline mode (-U) was enabled automatically "
             "so the regex can match across line boundaries."
         ) if multiline else None
-        result = self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, warning=ml_note)
+        result = self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, warning=ml_note,
+                                           root=self._unquoted(native_root), pattern=pattern, file_glob=file_glob)
         if not multiline and context == 0:  # context rows don't match: windowing them rescans the file
             self._window_long_matches(result, pattern, rg_executable)
         return result
@@ -1709,7 +1769,9 @@ class Searcher:
     def _grep_cmd(self, head: list[str], pattern: str, output_mode: str, context: int,
                   file_glob: Optional[str] = None) -> list[str]:
         """``head`` + context/include/mode flags + quoted pattern (argument order is fixed)."""
-        parts = list(head)
+        parts = [*head, "--null"]
+        if output_mode not in _OUTPUT_MODE_FLAGS:
+            parts.append("-I")  # "Binary file x matches" is a stdout line without a NUL in older grep
         # rg honours an inline ``(?i)``; POSIX ERE has no inline flags (grep warns and
         # matches nothing), so the documented case-insensitive prefix becomes ``-i``.
         if pattern.startswith("(?i)"):
@@ -1720,10 +1782,17 @@ class Searcher:
         if file_glob:
             parts.extend(["--include", self.shell.quote(file_glob)])
         if output_mode in _OUTPUT_MODE_FLAGS:
-            parts.append(_OUTPUT_MODE_FLAGS[output_mode])
+            parts.append("-l")  # count mode counts each named file afterwards
         # Shared by ordinary recursion and find -exec's pruned search.
         parts.extend(["-e", self.shell.quote(pattern, translate_path=False), "--"])
         return parts
+
+    def _grep_count_cmd(self, pattern: str, output_mode: str) -> str:
+        """The per-file ``grep -c`` of a count search (a file name follows), or ""."""
+        if output_mode != "count":
+            return ""
+        case = "-i " if pattern.startswith("(?i)") else ""
+        return f"grep -cE {case}-e {self.shell.quote(pattern.removeprefix('(?i)'), translate_path=False)} --"
 
     def _search_with_grep(self, pattern: str, path: str, file_glob: Optional[str],
                           limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
@@ -1751,7 +1820,10 @@ class Searcher:
             if relative_path not in {"", "."}:
                 search_root += f"/{self.shell.quote(relative_path)}"
         cmd_parts.append(search_root)
-        return self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, line_cap=True)
+        printed_root = self._unquoted(self.shell.quote(path)) if is_absolute else self.shell.cwd
+        return self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, line_cap=True,
+                                         root=printed_root, pattern=pattern, file_glob=file_glob,
+                                         count_cmd=self._grep_count_cmd(pattern, output_mode))
 
     def _search_with_grep_pruned(self, pattern: str, path: str, file_glob: Optional[str],
                                  limit: int, offset: int, output_mode: str, context: int,
@@ -1775,4 +1847,6 @@ class Searcher:
         # ``Permission denied`` lines must reach the parser so an unreadable
         # subtree beside a readable match is reported, not silently dropped.
         find_parts.extend(["-exec", *grep_parts, "{}", "+"])
-        return self._run_search_pipeline(find_parts, output_mode, limit, offset, context, line_cap=True)
+        return self._run_search_pipeline(find_parts, output_mode, limit, offset, context, line_cap=True,
+                                         root=self._unquoted(q_root), pattern=pattern, file_glob=file_glob,
+                                         count_cmd=self._grep_count_cmd(pattern, output_mode))
