@@ -19,7 +19,8 @@ agent starts, so a branch cannot replace it. It:
   - seccomp: socket(AF_UNIX), and socketpair(AF_UNIX) of any type but SOCK_STREAM, fail, so nothing in the sandbox
     can reach a unix socket by path (Landlock mediates neither a connect nor a datagram sent to one); prlimit64 works
     only on the caller itself (pid 0), so the agent cannot change a limit of this process; SysV IPC calls
-    fail, so it cannot attach a segment of the runner's (the IPC namespace is the container's).
+    fail, so it cannot attach a segment of the runner's (the IPC namespace is the container's); io_uring calls fail,
+    because a ring can make and connect a unix socket without the socket() call this filter sees.
   No Landlock (ABI < 6), or no namespace, or this script started as root: the agent does not start, the run is a crash;
 - puts `--pyenv` (the job's pinned pytest venv, read-only) first on the agent's PATH, so `python3 -m pytest` works;
 - starts Claude Code headless against that forwarder, with the worker prompt and the build rules (factory/build_rules.md)
@@ -62,6 +63,8 @@ import urllib.parse
 
 GRACE_S = 30
 CONNECT_TIMEOUT_S = 30                      # connecting to the gate only; a response may take as long as it takes
+KEEPALIVE_IDLE_S = 60                       # the first keepalive probe on a silent gate connection
+ACCEPT_RETRY_S = 0.05                       # between accepts after a failed one, so a full process does not spin
 BUNDLE_WALL_S = 600
 PLACEHOLDER_KEY = "relay-gate-takes-no-key"   # not a secret: the gate drops it, the relay needs no credential
 PROMPT = ("Do the one factory job described by the files in $FACTORY_IN, following your system prompt. "
@@ -104,6 +107,9 @@ _AUDIT_ARCH, _SYS_SOCKET, _SYS_SOCKETPAIR, _SYS_PRLIMIT64 = {
     "x86_64": (0xC000003E, 41, 53, 302), "aarch64": (0xC00000B7, 198, 199, 261)}.get(os.uname().machine, (0, 0, 0, 0))
 _SYSV_RANGES = {"x86_64": ((29, 31), (64, 71), (220, 220)),     # shmget..shmctl, semget..msgctl, semtimedop
                 "aarch64": ((186, 197),) * 3}.get(os.uname().machine, ((0, 0),) * 3)   # msgget..shmdt
+# io_uring_setup, _enter, _register (the same numbers on every architecture): IORING_OP_SOCKET + IORING_OP_CONNECT reach
+# a pathname unix socket without socket(). The pool's container profile refuses them too; this does not rely on it.
+_URING_FIRST, _URING_LAST = 425, 427
 _AF_UNIX, _SOCK_STREAM, _SOCK_TYPE_MASK, _X32_BIT = 1, 1, 0xF, 0x40000000
 _RET_ALLOW, _RET_EPERM = 0x7FFF0000, 0x00050000 | 1
 
@@ -114,25 +120,26 @@ class _SockFprog(ctypes.Structure):
 
 def _seccomp_prog():
     """(fprog, its buffer): deny socket(AF_UNIX), socketpair(AF_UNIX) but SOCK_STREAM, prlimit64 on any pid but 0
-    (the caller), SysV IPC, x32 syscalls and any other arch; allow everything else."""
+    (the caller), SysV IPC, io_uring, x32 syscalls and any other arch; allow everything else."""
     if not _AUDIT_ARCH:
         raise SandboxError("unknown arch")
     ld, jeq, jge, jgt, and_, ret = 0x20, 0x15, 0x35, 0x25, 0x54, 0x06
     (a0, b0), (a1, b1), (a2, b2) = _SYSV_RANGES
-    ins = [(ld, 0, 0, 4), (jeq, 0, 21, _AUDIT_ARCH),          # 0-1 arch, else deny (23)
-           (ld, 0, 0, 0), (jge, 19, 0, _X32_BIT),             # 2-3 nr; x32 -> deny (23)
-           (jge, 0, 1, a0), (jgt, 0, 17, b0),                 # 4-5 a0 <= nr <= b0 -> deny (23)
-           (jge, 0, 1, a1), (jgt, 0, 15, b1),                 # 6-7 a1 <= nr <= b1 -> deny (23)
-           (jge, 0, 1, a2), (jgt, 0, 13, b2),                 # 8-9 a2 <= nr <= b2 -> deny (23)
-           (jeq, 2, 0, _SYS_SOCKET),                          # 10 socket -> 13
-           (jeq, 3, 0, _SYS_SOCKETPAIR),                      # 11 socketpair -> 15
-           (jeq, 7, 9, _SYS_PRLIMIT64),                       # 12 prlimit64 -> 20, else allow (22)
-           (ld, 0, 0, 16), (jeq, 8, 7, _AF_UNIX),             # 13-14 socket: AF_UNIX -> deny (23), else allow (22)
-           (ld, 0, 0, 16), (jeq, 0, 5, _AF_UNIX),             # 15-16 socketpair: not AF_UNIX -> allow (22)
-           (ld, 0, 0, 24), (and_, 0, 0, _SOCK_TYPE_MASK),     # 17-18 the type, without SOCK_NONBLOCK/SOCK_CLOEXEC
-           (jeq, 2, 3, _SOCK_STREAM),                         # 19 SOCK_STREAM -> allow (22), else deny (23)
-           (ld, 0, 0, 16), (jeq, 0, 1, 0),                    # 20-21 prlimit64: pid (an int: the low word) 0 -> allow
-           (ret, 0, 0, _RET_ALLOW), (ret, 0, 0, _RET_EPERM)]  # 22 allow, 23 deny
+    ins = [(ld, 0, 0, 4), (jeq, 0, 23, _AUDIT_ARCH),          # 0-1 arch, else deny (25)
+           (ld, 0, 0, 0), (jge, 21, 0, _X32_BIT),             # 2-3 nr; x32 -> deny (25)
+           (jge, 0, 1, a0), (jgt, 0, 19, b0),                 # 4-5 a0 <= nr <= b0 -> deny (25)
+           (jge, 0, 1, a1), (jgt, 0, 17, b1),                 # 6-7 a1 <= nr <= b1 -> deny (25)
+           (jge, 0, 1, a2), (jgt, 0, 15, b2),                 # 8-9 a2 <= nr <= b2 -> deny (25)
+           (jge, 0, 1, _URING_FIRST), (jgt, 0, 13, _URING_LAST),   # 10-11 io_uring -> deny (25)
+           (jeq, 2, 0, _SYS_SOCKET),                          # 12 socket -> 15
+           (jeq, 3, 0, _SYS_SOCKETPAIR),                      # 13 socketpair -> 17
+           (jeq, 7, 9, _SYS_PRLIMIT64),                       # 14 prlimit64 -> 22, else allow (24)
+           (ld, 0, 0, 16), (jeq, 8, 7, _AF_UNIX),             # 15-16 socket: AF_UNIX -> deny (25), else allow (24)
+           (ld, 0, 0, 16), (jeq, 0, 5, _AF_UNIX),             # 17-18 socketpair: not AF_UNIX -> allow (24)
+           (ld, 0, 0, 24), (and_, 0, 0, _SOCK_TYPE_MASK),     # 19-20 the type, without SOCK_NONBLOCK/SOCK_CLOEXEC
+           (jeq, 2, 3, _SOCK_STREAM),                         # 21 SOCK_STREAM -> allow (24), else deny (25)
+           (ld, 0, 0, 16), (jeq, 0, 1, 0),                    # 22-23 prlimit64: pid (an int: the low word) 0 -> allow
+           (ret, 0, 0, _RET_ALLOW), (ret, 0, 0, _RET_EPERM)]  # 24 allow, 25 deny
     buf = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *i) for i in ins))
     return _SockFprog(len(ins), ctypes.cast(buf, ctypes.c_void_p)), buf
 _SIOCSIFFLAGS, _IFF_UP_LOOPBACK_RUNNING = 0x8914, 0x1 | 0x8 | 0x40
@@ -211,11 +218,22 @@ def _enter(fd: int):
     return go
 
 
+# exits 0 only when socket(AF_UNIX) and io_uring_setup are both refused with EPERM
+_PROBE = f"""import ctypes, errno, socket
+try:
+    socket.socket(socket.AF_UNIX)
+    raise SystemExit(1)
+except PermissionError:
+    pass
+libc = ctypes.CDLL(None, use_errno=True)
+raise SystemExit(0 if libc.syscall({_URING_FIRST}, 0, None) == -1 and ctypes.get_errno() == errno.EPERM else 1)
+"""
+
+
 def sandbox_ok(ruleset: int) -> bool:
-    """Whether a child can enter the sandbox here (Landlock, plus user and network namespaces)."""
+    """Whether a child can enter the sandbox here (Landlock, plus user and network namespaces) and its filter holds."""
     try:
-        return subprocess.run([sys.executable, "-I", "-c", "import socket\ntry:\n socket.socket(socket.AF_UNIX)\n"
-                               "except PermissionError:\n raise SystemExit(0)\nraise SystemExit(1)"], env={}, stdin=subprocess.DEVNULL, close_fds=True,
+        return subprocess.run([sys.executable, "-I", "-c", _PROBE], env={}, stdin=subprocess.DEVNULL, close_fds=True,
                               preexec_fn=_enter(ruleset), timeout=60).returncode == 0   # the fd is O_CLOEXEC
     except (OSError, subprocess.SubprocessError):
         return False
@@ -245,6 +263,9 @@ def agent_env(home: str, tmp: str, bin_dir: str, base_url: str, fin: str, fout: 
         # the whole conversation to the prompt cache every turn unless the tokens reminder is off, and the
         # behaviour flags fall to their off defaults unless they are read from the disk cache
         "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off", "CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF": "1",
+        # the pinned CLI clamps a model id it does not know (the slot alias) to 32000 output tokens; remove this
+        # when the pinned CLI knows the slot's id
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000",
         "FACTORY_IN": fin, "FACTORY_OUT": fout,
     }
 
@@ -286,15 +307,21 @@ def _serve(listener: socket.socket, connect) -> None:
     while True:
         try:
             c, _ = listener.accept()
-        except OSError:
-            return
+        except OSError as e:
+            if e.errno in (errno.EBADF, errno.EINVAL):      # the listener itself is gone
+                return
+            time.sleep(ACCEPT_RETRY_S)      # out of fds for now, or that client left: the next accept may work
+            continue
         threading.Thread(target=handle, args=(c,), daemon=True).start()
 
 
 def gate_conn(host: str, port: int) -> socket.socket:
-    """A connection to the gate: a deadline for connecting only, then blocking (a model may think for minutes)."""
+    """A connection to the gate: a deadline for connecting only, then blocking (a model may think for minutes), with
+    keepalive so a peer that vanished ends the connection and frees its slot."""
     up = socket.create_connection((host, port), timeout=CONNECT_TIMEOUT_S)
     up.settimeout(None)
+    up.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    up.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, KEEPALIVE_IDLE_S)
     return up
 
 
@@ -327,9 +354,13 @@ def relay_out(host: str, port: int) -> tuple[socket.socket, socket.socket]:
             slots.acquire()
             try:
                 a, b = socket.socketpair()
-            except OSError:
+            except OSError:                 # out of fds for now: answer with no fd, so only this connection fails
                 slots.release()
-                return
+                try:
+                    ctl.sendall(b"x")
+                except OSError:
+                    return
+                continue
             try:
                 socket.send_fds(ctl, [b"x"], [b.fileno()])
             except OSError:
@@ -597,6 +628,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ro", action="append", default=[], help="another read-only path (tests: the interpreter)")
     ap.add_argument("--pyenv", default="", help="the job's pytest venv: read-only, its bin first on the agent's PATH")
     a = ap.parse_args(argv)
+    result, issue, attempt = (os.environ.get(k) for k in ("RESULT", "ISSUE", "ATTEMPT"))
+    if not (result and issue and attempt):      # said now, not after hours of agent work
+        print("::error::agent: RESULT, ISSUE or ATTEMPT is not set; the agent did not start (crash)")
+        return 0
     home, tmp = os.path.join(a.scratch, "home"), os.path.join(a.scratch, "tmp")
     for d in (home, tmp, a.fout):
         os.makedirs(d, exist_ok=True)
@@ -606,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError:
         pass
     url = urllib.parse.urlsplit(a.base_url)
-    port = url.port or 80
+    port = url.port or (443 if url.scheme == "https" else 80)
     bin_dir = os.path.dirname(os.path.abspath(a.claude))
     me = os.path.abspath(__file__)
     pyenv = [os.path.abspath(a.pyenv)] if a.pyenv else []
@@ -658,8 +693,8 @@ def main(argv: list[str] | None = None) -> int:
     if staged:
         note = f" [{staged}]"
         got["summary"] = got["summary"][:SUMMARY_MAX - len(note)] + note
-    with open(os.environ["RESULT"], "w", encoding="utf-8") as fh:
-        json.dump({"job_id": f"{os.environ['ISSUE']}#{os.environ['ATTEMPT']}", "pr_number": None, "head_sha": "",
+    with open(result, "w", encoding="utf-8") as fh:
+        json.dump({"job_id": f"{issue}#{attempt}", "pr_number": None, "head_sha": "",
                    **got}, fh)
     print(f"agent: result accepted: {got['outcome']}")   # a constant of two values
     return 0
