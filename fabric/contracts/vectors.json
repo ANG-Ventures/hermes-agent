@@ -13,7 +13,9 @@
   "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest.",
   "known.call: sign_call(call, body, at_ms, key_id, keys[key_id]) == credential, and verify_call(credential, call,",
   "body, keys, at_ms) == []. Each `refused` entry is that verify_call with `set` applied (credential, call, body or",
-  "now_ms, the clock of the one that checks); it answers exactly [reason]."
+  "now_ms, the clock of the one that checks); it answers exactly [reason]. verify_call is verify_call_header(",
+  "credential, call, len(body), keys, now_ms), which reads no body, then verify_call_body(credential, body): only",
+  "the entry whose reason starts `body_sha256` passes the first."
  ],
  "keys": {"test-1": "fabric-contracts-test-key-000001", "test-2": "fabric-contracts-test-key-000002"},
  "shapes": {
@@ -706,16 +708,22 @@
    "body": "{\"older_than_ms\": 2592000000}",
    "at_ms": 1798261400000,
    "key_id": "test-1",
-   "credential": "test-1 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6",
+   "credential": "test-1 1798261400000 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0",
    "refused": [
-    {"name": "no credential", "set": {"credential": null}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
-    {"name": "a credential without its mac", "set": {"credential": "test-1 1798261400000"}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
-    {"name": "a time that is not a whole number", "set": {"credential": "test-1 1798261400000.5 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "credential: must be '<key_id> <at_ms> <mac>'"},
-    {"name": "a key the keyring does not hold", "set": {"credential": "test-9 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "key_id: no such key"},
-    {"name": "another key of the keyring", "set": {"credential": "test-2 1798261400000 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "signature: does not match"},
+    {"name": "no credential", "set": {"credential": null}, "reason": "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"},
+    {"name": "a credential without its mac", "set": {"credential": "test-1 1798261400000 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df"}, "reason": "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"},
+    {"name": "a credential of the shape before this one", "set": {"credential": "test-1 1798261400000 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"},
+    {"name": "a time that is not a whole number", "set": {"credential": "test-1 1798261400000.5 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"},
+    {"name": "a length that is not a whole number", "set": {"credential": "test-1 1798261400000 -29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"},
+    {"name": "a digest that is not 64 hex characters", "set": {"credential": "test-1 1798261400000 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1d 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"},
+    {"name": "a key the keyring does not hold", "set": {"credential": "test-9 1798261400000 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "key_id: no such key"},
+    {"name": "another key of the keyring", "set": {"credential": "test-2 1798261400000 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "signature: does not match"},
     {"name": "another call", "set": {"call": "keep"}, "reason": "signature: does not match"},
-    {"name": "another body", "set": {"body": "{\"older_than_ms\": 86400000}"}, "reason": "signature: does not match"},
-    {"name": "another time than the signed one", "set": {"credential": "test-1 1798261400001 3376263da91bb3503436994470ed7f3c2f8c68170ae0d62e114ffeaf9721efa6"}, "reason": "signature: does not match"},
+    {"name": "another time than the signed one", "set": {"credential": "test-1 1798261400001 29 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "signature: does not match"},
+    {"name": "another length than the signed one", "set": {"credential": "test-1 1798261400000 1073741824 8cab133f8da6fcc6c592613c774fc5805445654f051802bfd6d81b287679b1df 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "signature: does not match"},
+    {"name": "another digest than the signed one", "set": {"credential": "test-1 1798261400000 29 4cc0c40a60ff1041fcc5f5da54c2553f5cf01bfdbce900eba675d0741cbd19a7 97f66ac0b72fb2be117d266b3c7da036c8437b0879bad8523960c7c54a8f26f0"}, "reason": "signature: does not match"},
+    {"name": "a body of another length", "set": {"body": "{\"older_than_ms\": 86400000}"}, "reason": "body_bytes: is not the length of this body"},
+    {"name": "another body of the same length", "set": {"body": "{\"older_than_ms\": 2592000001}"}, "reason": "body_sha256: is not the digest of this body"},
     {"name": "made more than a minute ago", "set": {"now_ms": 1798261460001}, "reason": "at_ms: must be within 60000 ms of the clock here"},
     {"name": "made more than a minute ahead", "set": {"now_ms": 1798261339999}, "reason": "at_ms: must be within 60000 ms of the clock here"}
    ]

@@ -374,10 +374,11 @@ class CentralStore:
 
     # ---- the door's credential
 
-    def refuses_call(self, credential: Any, name: str, body: bytes) -> list[str]:
-        """Why the door does not let call *name* in: ``[]`` when *credential* is ``wire.sign_call``'s for this
-        name and *body*, made with a key of the keyring and fresh by this store's clock."""
-        return wire.verify_call(credential, name, body, self._keys, self._now_ms())
+    def refuses_caller(self, credential: Any, name: str, body_bytes: int) -> list[str]:
+        """Why the door does not read the body of call *name*: ``[]`` when *credential* is ``wire.sign_call``'s
+        for this name and a body of *body_bytes* bytes, made with a key of the keyring and fresh by this store's
+        clock. It touches no connection, so any thread may ask."""
+        return wire.verify_call_header(credential, name, body_bytes, self._keys, self._now_ms())
 
     @property
     def keyed(self) -> bool:

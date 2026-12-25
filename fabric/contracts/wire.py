@@ -69,7 +69,7 @@ SWITCHES: dict[str, dict[str, Any]] = {
 }
 
 _GRANT_DOMAIN = b"fabric/lease-grant/v1\n"
-_CALL_DOMAIN = b"fabric/door-call/v1\n"
+_CALL_DOMAIN = b"fabric/door-call/v2\n"
 _BATCH_DOMAIN = b"fabric/push-batch/v1\n"
 _ROWS_DOMAIN = b"fabric/rows-digest/v1\n"
 _FRAME_DOMAIN = b"fabric/frame-key/v1\n"
@@ -424,32 +424,57 @@ def verify_grant(grant: Any, keys: Mapping[str, bytes]) -> list[str]:
 
 # ---- the credential of a call of the receiver's door ----------------------------------------------------------------
 
-def _call_mac(key: bytes, name: str, body: bytes, at_ms: int) -> str:
-    signed = {"call": name, "at_ms": at_ms, "body_sha256": hashlib.sha256(body).hexdigest()}
+_CALL_SHAPE = "credential: must be '<key_id> <at_ms> <body_bytes> <body_sha256> <mac>'"
+
+
+def _call_mac(key: bytes, name: str, at_ms: int, body_bytes: int, body_sha256: str) -> str:
+    signed = {"call": name, "at_ms": at_ms, "body_bytes": body_bytes, "body_sha256": body_sha256}
     return _hmac(key, _CALL_DOMAIN + canonical(signed))
 
 
 def sign_call(name: str, body: bytes, at_ms: int, key_id: str, key: bytes) -> str:
     """The credential of the door call *name* whose request body is *body*, made at *at_ms* with *key*:
-    ``"<key_id> <at_ms> <mac>"``, sent as the ``CALL_HEADER`` header."""
-    return f"{key_id} {at_ms} {_call_mac(key, name, body, at_ms)}"
+    ``"<key_id> <at_ms> <body_bytes> <body_sha256> <mac>"``, sent as the ``CALL_HEADER`` header. The mac is over
+    the call's name and the three fields before it, so the one that checks it knows the caller, and how long a
+    body to read, before it reads the body (``verify_call_header``), and knows the body after (``verify_call_body``)."""
+    digest = hashlib.sha256(body).hexdigest()
+    return f"{key_id} {at_ms} {len(body)} {digest} {_call_mac(key, name, at_ms, len(body), digest)}"
 
 
-def verify_call(credential: Any, name: str, body: bytes, keys: Mapping[str, bytes], now_ms: int) -> list[str]:
-    """``[]`` when *credential* is ``sign_call``'s for this call name and this body, made with the key it names in
-    *keys* no more than ``CALL_FRESH_MS`` from *now_ms*, the caller's clock; else the reason."""
+def verify_call_header(credential: Any, name: str, body_bytes: int, keys: Mapping[str, bytes],
+                       now_ms: int) -> list[str]:
+    """``[]`` when *credential* is ``sign_call``'s for this call name and a body of *body_bytes* bytes, made with
+    the key it names in *keys* no more than ``CALL_FRESH_MS`` from *now_ms*, the caller's clock; else the reason.
+    It reads no body: whether the body is the signed one is ``verify_call_body``'s check, after this one."""
     parts = credential.split(" ") if isinstance(credential, str) else []
-    if len(parts) != 3 or not re.fullmatch(r"[0-9]{1,15}", parts[1]):
-        return ["credential: must be '<key_id> <at_ms> <mac>'"]
+    if len(parts) != 5 or not re.fullmatch(r"[0-9]{1,15} [0-9]{1,15} [0-9a-f]{64}", " ".join(parts[1:4])):
+        return [_CALL_SHAPE]
     key = keys.get(parts[0])
     if key is None:
         return ["key_id: no such key"]
-    at_ms = int(parts[1])
-    if not hmac.compare_digest(_call_mac(key, name, body, at_ms).encode("ascii"), parts[2].encode("utf-8")):
+    at_ms, signed_bytes = int(parts[1]), int(parts[2])
+    mac = _call_mac(key, name, at_ms, signed_bytes, parts[3])
+    if not hmac.compare_digest(mac.encode("ascii"), parts[4].encode("utf-8")):
         return ["signature: does not match"]
+    if signed_bytes != body_bytes:
+        return ["body_bytes: is not the length of this body"]
     if abs(now_ms - at_ms) > CALL_FRESH_MS:
         return [f"at_ms: must be within {CALL_FRESH_MS} ms of the clock here"]
     return []
+
+
+def verify_call_body(credential: str, body: bytes) -> list[str]:
+    """``[]`` when *body* is the one *credential* was made for; else the reason. *credential* is one that
+    ``verify_call_header`` answered ``[]`` for: this checks nothing else of it."""
+    signed = credential.split(" ")[3]
+    if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), signed):
+        return ["body_sha256: is not the digest of this body"]
+    return []
+
+
+def verify_call(credential: Any, name: str, body: bytes, keys: Mapping[str, bytes], now_ms: int) -> list[str]:
+    """Both checks of a call whose body is already read: ``verify_call_header``, then ``verify_call_body``."""
+    return verify_call_header(credential, name, len(body), keys, now_ms) or verify_call_body(credential, body)
 
 
 # ---- the copy stream: rows, digests and the hash chain ---------------------------------------------------------------
