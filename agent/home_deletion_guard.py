@@ -27,7 +27,8 @@ subshell, no ``bash -n``. It
    ``state.db`` and ``.git``. Deleting anything *below* a root is allowed (I2).
 
 Fails OPEN on analyzer errors and on oversized input: this is a guard against
-accidents, layered over the approval floor, not a sandbox. See
+accidents, layered over the approval floor, not a sandbox. Running out of memory or
+stack is not an analyzer error: it is raised, and the terminal's pre-exec check refuses. See
 ``tests/agent/test_home_deletion_guard.py`` for the pinned behavior and
 ``UNCOVERED`` below for what it deliberately does not see.
 """
@@ -495,6 +496,8 @@ def _assignment(parts: list) -> Optional[tuple[str, list]]:
 def _real(path: str) -> str:
     try:
         return os.path.realpath(path)
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return os.path.normpath(path)
 
@@ -804,6 +807,8 @@ def _analyze_shell(text: str, table: dict, cwd: str, ctx: _Ctx, depth: int) -> O
         return None
     try:
         text = strip_inert_heredoc_bodies(text)
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         pass
     for seg in _segments(_lex(text)):
@@ -953,6 +958,8 @@ class _PyEval:
     def ev(self, node) -> Optional[str]:
         try:
             return self._ev(node)
+        except (MemoryError, RecursionError):
+            raise
         except Exception:
             return None
 
@@ -1093,6 +1100,8 @@ def snapshot_exports(path: str) -> dict:
                     continue
                 literal = all(p[0] in ("u", "q") for p in a[1])
                 out[a[0]] = "".join(p[1] for p in a[1]) if literal else _UNKNOWN
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         logger.debug("home deletion guard: snapshot parse failed", exc_info=True)
         return {}
@@ -1107,7 +1116,8 @@ def command_deletes_protected_home(
 
     ``env`` is the environment the command will run with (defaults to ``os.environ``);
     ``cwd`` its working directory. ``local_files=False`` disables script reads (remote
-    backends, whose paths are not on this filesystem). Never raises; fails open.
+    backends, whose paths are not on this filesystem). Raises only ``MemoryError`` and
+    ``RecursionError``, which the caller must refuse on; fails open on any other error.
     """
     if not command or not isinstance(command, str) or len(command) > _MAX_TEXT:
         return None
@@ -1120,6 +1130,8 @@ def command_deletes_protected_home(
     except _Budget:
         logger.info("home deletion guard: work budget exhausted, failing open")
         return None
+    except (MemoryError, RecursionError):
+        raise
     except Exception:  # a guard bug must not brick the terminal tool
         logger.debug("home deletion guard failed open", exc_info=True)
         return None

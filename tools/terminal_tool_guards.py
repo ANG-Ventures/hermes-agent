@@ -795,6 +795,8 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         try:
             from terminal_backends.local import _sanitize_subprocess_env
             return dict(_sanitize_subprocess_env(os.environ, overlay))
+        except (MemoryError, RecursionError):
+            raise  # another env can name another directory in the same $VAR
         except Exception:
             logger.debug("home deletion guard: background env build failed; using process env", exc_info=True)
             run_env = dict(os.environ)
@@ -803,6 +805,8 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
     try:
         from terminal_backends.local import _make_run_env
         run_env = _make_run_env(dict(overlay))
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         logger.debug("home deletion guard: run env build failed; using process env", exc_info=True)
         run_env = dict(os.environ)
@@ -815,6 +819,8 @@ def _effective_local_run_env(env: Any, *, background: bool = False) -> dict:
         from agent.home_deletion_guard import snapshot_exports
         try:
             keep = set(env._snapshot_excluded_passthrough_names())
+        except (MemoryError, RecursionError):
+            raise
         except Exception:
             keep = set()
         # The dump never carries HERMES_HOME (unset before ``export -p``); the Popen value wins.
@@ -840,7 +846,7 @@ def home_deletion_block(
     script invoked by path is read one level deep. Local backend only: other backends run
     on a filesystem whose paths this process cannot see. Independent of the lifecycle
     guard's scan budget: it carries its own size/depth bounds and fails open on analyzer
-    errors. Returns the JSON error string when blocked, else None.
+    errors, but raises when out of memory or stack. Returns the JSON error string when blocked, else None.
     """
     if env_type != "local":
         return None

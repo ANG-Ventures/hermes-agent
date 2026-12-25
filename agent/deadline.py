@@ -16,6 +16,7 @@ as :class:`BoundedResult`); a timeout here is OUR deadline, not the provider's (
 
 from __future__ import annotations
 
+import _thread
 import asyncio
 import contextvars
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional, Protocol, TypeVar
 
@@ -335,6 +337,7 @@ def run_bounded_sync(
     """Run ``fn`` in a daemon worker thread under a wall-clock deadline; exceptions re-raise in
     the caller. On expiry the worker is **abandoned** (every timeout leaks one daemon thread, so
     do NOT use per-item in hot loops) and ``on_timeout`` runs best-effort in the caller's thread.
+    A worker that cannot start, or ends without a result, had no memory left: ``MemoryError``.
     The worker runs under ``contextvars.copy_context()`` so secret scope / session id survive.
 
     See #94285.
@@ -350,18 +353,28 @@ def run_bounded_sync(
 
     def _worker() -> None:
         try:
+            threading.current_thread().name = f"deadline-{label}"
             box["value"] = ctx.run(fn)
         except BaseException as exc:  # re-raised in caller; must not vanish
             box["exc"] = exc
         finally:
             done.set()
 
-    threading.Thread(target=_worker, name=f"deadline-{label}", daemon=True).start()
+    # Not a ``threading.Thread``: its start() waits, with no limit, until the new thread says it runs, and a
+    # thread that has no memory for its first call ends without a word. Only the thread keeps ``_worker``.
+    worker = weakref.ref(_worker)
+    try:
+        _thread.start_new_thread(_worker, ())
+    except RuntimeError as exc:  # the OS has no room for one more thread
+        raise MemoryError(f"{label}: {exc}") from None
+    del _worker
     deadline = start + timeout_s
     while not done.is_set():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        if worker() is None and not done.is_set():
+            raise MemoryError(f"{label}: the worker thread ended without a result")
         done.wait(min(_BOUNDED_SYNC_WAIT_SLICE_S, remaining))
 
     if not done.is_set():
@@ -378,7 +391,9 @@ def run_bounded_sync(
 
     if "exc" in box:
         raise box["exc"]
-    return _result(start, timeout_s, label, value=box.get("value"))
+    if "value" not in box:  # not None: the pre-exec guards read that as "nothing against it"
+        raise MemoryError(f"{label}: no memory to keep the result")
+    return _result(start, timeout_s, label, value=box["value"])
 
 
 # --- Whole-tree process termination --------------------------------------------
