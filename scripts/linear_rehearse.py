@@ -235,16 +235,21 @@ def provider_records(fake, settings: dict) -> dict:
     records are those of its team and namespace. A stored text that is not what Linear makes of the source text is no
     match."""
     from hermes_cli import kanban_linear_comment_index as ci, kanban_linear_out as lo, kanban_linear_transport as lt
+    from hermes_cli import kanban_linear_split_index as si
     from tests.hermes_cli.linear_fake import linear_markdown
     records = {}
     for issue in fake.issues.values():
         if issue["team"] != settings["team_id"]:
             continue
         for url, attachment in issue["attachments"].items():
-            if not url.startswith(f"{lt.URL_ROOT}{settings['namespace']}/"):
-                continue
             meta = attachment["metadata"]
+            if not url.startswith(f"{lt.URL_ROOT}{settings['namespace']}/") or meta["schema"] == si.PART_SCHEMA:
+                continue
             card, tid, index = meta.get("card") or {}, meta["task_id"], meta["comments"]
+            if si.is_split(index):
+                got = si.read(index, lambda n: issue["attachments"].get(si.part_url(url, n), {}).get(
+                    "metadata", {}).get("part"), {})
+                index = got[0] if got else {}   # a missing part: every comment of the card reads as absent
             shown = (issue["title"], issue["description"], issue["state"], issue["priority"])
             stored = (card.get("title"), linear_markdown(card.get("src")), f"state-{card.get('status')}",
                       lo.priority_bucket(card.get("priority")))
