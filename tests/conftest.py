@@ -692,7 +692,7 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     #     (e.g. provider auto-detect, status command, cron run_job) burns
     #     ~2s waiting for the metadata service at 169.254.169.254 to time
     #     out. Tests don't run on EC2 — IMDS is always unreachable here.
-    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    #     (AWS_EC2_METADATA_DISABLED itself: _ec2_metadata_off below.)
     monkeypatch.setenv("AWS_METADATA_SERVICE_TIMEOUT", "1")
     monkeypatch.setenv("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1")
     # On-demand extras (pm.sync_venv) install mid-test-run by design —
@@ -788,6 +788,15 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # the generic credential-shaped env-var filter above.
     monkeypatch.delenv("GMI_API_KEY", raising=False)
     monkeypatch.delenv("GMI_BASE_URL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _ec2_metadata_off(_hermetic_environment):
+    """AWS_EC2_METADATA_DISABLED for this test, on a MonkeyPatch of its own: a test can undo it without
+    undoing the home and live-system guards that share the ``monkeypatch`` fixture."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        yield patch
 
 
 @pytest.fixture(autouse=True)

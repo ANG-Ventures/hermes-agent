@@ -19,6 +19,7 @@ import threading
 from unittest.mock import patch
 
 import hermes_cli.web_server as web_server_mod
+from hermes_cli import web_server_app
 import hermes_cli.web_server_lifecycle as _web_server_lifecycle
 
 SLOW_SECONDS = 1  # represents the Defender worst-case (scaled down for CI speed)
@@ -114,6 +115,46 @@ def test_lifespan_shutdown_joins_statedb_reconcile_worker(monkeypatch):
 
     assert finished.is_set(), "lifespan shutdown returned before the reconcile worker finished"
     assert not any(t.name == "statedb-eager-reconcile" for t in threading.enumerate())
+
+
+def test_lifespan_shutdown_joins_the_free_tier_bootstrap(monkeypatch):
+    """Left running, it outlived the app and dialed out during a later test."""
+    from fastapi.testclient import TestClient
+    from hermes_cli import free_tier_bootstrap
+
+    started, release = threading.Event(), threading.Event()
+
+    def bootstrap():
+        started.set()
+        release.wait(30)
+
+    monkeypatch.setattr(web_server_mod, "_warm_gateway_module", lambda: None)
+    monkeypatch.setattr(free_tier_bootstrap, "run_bootstrap", bootstrap)
+    monkeypatch.setattr(web_server_app, "_BOOTSTRAP_JOIN_SECONDS", 30.0)
+    with TestClient(web_server_mod.app, raise_server_exceptions=False):
+        assert started.wait(timeout=5)
+        threading.Timer(0.3, release.set).start()
+    assert not any(t.name == "free-tier-bootstrap" for t in threading.enumerate())
+
+
+def test_a_stuck_free_tier_bootstrap_does_not_slow_shutdown(monkeypatch):
+    from fastapi.testclient import TestClient
+    from hermes_cli import free_tier_bootstrap
+
+    release = threading.Event()
+    joins = []
+    thread = threading.Thread(target=release.wait, args=(30,), daemon=True)
+    monkeypatch.setattr(thread, "join", lambda timeout=None: joins.append(timeout))
+    monkeypatch.setattr(web_server_mod, "_warm_gateway_module", lambda: None)
+    monkeypatch.setattr(free_tier_bootstrap, "start_background_bootstrap", lambda: thread.start() or thread)
+    monkeypatch.setattr(web_server_app, "_BOOTSTRAP_JOIN_SECONDS", 0.0)  # the app has run longer than the bound
+    try:
+        with TestClient(web_server_mod.app, raise_server_exceptions=False):
+            pass
+        assert thread.is_alive() and joins == []
+    finally:
+        release.set()
+
 
 # ---------------------------------------------------------------------------
 # Test 2 — get_status run_in_executor keeps event loop free for other requests
