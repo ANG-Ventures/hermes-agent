@@ -23,6 +23,7 @@
     "plugins/blackbox/cost.py agent.usage_pricing.CanonicalUsage": 1,
     "plugins/blackbox/cost.py agent.usage_pricing.USAGE_UNKNOWN_FIELDS": 2,
     "plugins/blackbox/cost.py agent.usage_pricing.estimate_usage_cost": 1,
+    "plugins/blackbox/duet_late.py agent.duet_receipt": 1,
     "plugins/blackbox/fork_floor.py agent.usage_pricing.CanonicalUsage": 1,
     "plugins/blackbox/fork_floor.py agent.usage_pricing.normalize_usage": 1,
     "plugins/blackbox/fork_floor.py tools.delegate_tool_fork.fork_warm_bound_for": 1,

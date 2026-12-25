@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the claude-duet lane (t_71ff9a79)
+from agent.duet_receipt import note_shim
 
 
 def _pool_lane(agent, aux_task=None) -> str:
@@ -1130,6 +1131,7 @@ def rearm_first_request(agent) -> None:
 # and after a compaction on the session it was compacted from, so the conversation continues in its own room instead
 # of opening a new one (about 0.08 USD a step against 1.1 to 2.1 USD for a room). Loopback only (127.0.0.1:18824).
 DUET_PARENT_HEADER = "x-hermes-session-parent"
+DUET_TURN_HEADER = "x-hermes-turn"   # whose cost a call left open is, when it is known late (t_249ff479)
 _DUET_FORK_TAGS = {"side_question": "side_question"}   # forks that share the parent's id and set no bridge suffix
 
 
@@ -1203,6 +1205,10 @@ def _duet_session_headers(agent) -> dict:
         parent = _compression_parent_of(agent, sid)
     if isinstance(parent, str) and parent and parent != sid:
         out[DUET_PARENT_HEADER] = parent + tag
+    turn = getattr(agent, "_current_turn_id", None)
+    if isinstance(turn, str) and turn:
+        out[DUET_TURN_HEADER] = turn
+        note_shim(_active_url(agent))
     return out
 
 
