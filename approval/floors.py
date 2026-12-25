@@ -20,7 +20,8 @@ from utils import unlink_files_older_than
 from utils.spill_safety import ensure_spill_dir, write_text_exclusive
 from approval.detection.deny_projection import _deny_projection_variants
 from approval.detection.patterns import (
-    _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _command_detection_variants)
+    _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _UNREADABLE_PREFIX,
+    _command_detection_variants)
 from hermes_cli.config_read_errors import FailedConfigRead
 
 logger = logging.getLogger("approval.gate")
@@ -135,6 +136,10 @@ _RECOVERY_STEPS = (
 
 def _hardline_block_result(description: str, command: str = "") -> dict:
     """Build the standard block result for a hardline match."""
+    if description.startswith(_UNREADABLE_PREFIX):
+        return {"approved": False, "hardline": True, "message": (
+            f"BLOCKED (hardline): {description}. Change that and send the command again; as it is, it cannot be "
+            "executed via the agent — not even with --yolo, /yolo, approvals.mode=off, or cron approve mode.")}
     message = (
         f"BLOCKED (hardline): {description}. "
         "This command is on the unconditional blocklist and cannot "
