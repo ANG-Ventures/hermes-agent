@@ -10,6 +10,7 @@ live first (t_589fb988).
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -142,8 +143,19 @@ def run_metadatas(conn: sqlite3.Connection, task_id: str) -> list:
     return out
 
 
+# The PR fields of a run's metadata (kanban_pr_owner._META_KEYS), as hermes-home ``kanban-events-retention.py``
+# indexes them. Keep the expression byte-equal to that index's: with another one the answer is the same, but sqlite
+# reads every archived run to get it.
+PR_INDEX = "idx_task_runs_pr"
+PR_EXPR = ("CASE WHEN json_valid(metadata) THEN coalesce(json_extract(metadata,'$.pr_url'),'')||' '||"
+           "coalesce(json_extract(metadata,'$.pr_urls'),'')||' '||coalesce(json_extract(metadata,'$.pr'),'') END")
+
+
 def task_ids_with_run_metadata_like(conn: sqlite3.Connection, patterns) -> set:
-    """Task ids whose ARCHIVED runs' metadata matches any ``LIKE`` pattern (PR -> card lookup, t_589fb988)."""
+    """Task ids with an ARCHIVED run whose PR metadata matches any ``LIKE`` pattern (PR -> card lookup, t_589fb988).
+
+    A superset: the caller still checks each card. ``PR_INDEX`` holds only the PR fields (4 MB beside 700 MB of
+    archive); an archive without it is scanned whole, about 1 s of CPU per lookup."""
     patterns = list(patterns)
     arch = _connect_ro(conn)
     if arch is None or not patterns:
@@ -154,9 +166,15 @@ def task_ids_with_run_metadata_like(conn: sqlite3.Connection, patterns) -> set:
         have = {r[1] for r in arch.execute("PRAGMA table_info(task_runs)")}
         if not {"task_id", "metadata"} <= have:
             return set()
-        return {r[0] for r in arch.execute(
-            "SELECT DISTINCT task_id FROM task_runs WHERE " + " OR ".join(["metadata LIKE ?"] * len(patterns)),
-            patterns)}
+        for source, expr in (("INDEXED BY " + PR_INDEX, PR_EXPR), ("", "metadata")):
+            try:
+                return {r[0] for r in arch.execute(
+                    "SELECT DISTINCT task_id FROM task_runs %s WHERE metadata IS NOT NULL AND (%s)"
+                    % (source, " OR ".join(["%s LIKE ?" % expr] * len(patterns))), patterns)}
+            except sqlite3.OperationalError as exc:   # no such index, or one that lacks rows: scan
+                if not source or not re.search("no such index|no query solution", str(exc)):
+                    raise
+        return set()
     except sqlite3.Error as exc:
         raise ArchiveUnreadable("%s: %s: %s" % (ARCHIVE_NAME, type(exc).__name__, exc)) from exc
     finally:
