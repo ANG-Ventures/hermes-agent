@@ -83,12 +83,15 @@ async def _profiles_to_serve_off_loop(**flags) -> list[tuple[str, Path]]:
 def _added_profile_candidate() -> Optional[Path]:
     """Blocking preflight of ``_multiplex_for_added_profile``: the launch home when this gateway is
     standalone only because the host had one profile and a second one (counting parked and
-    run-elsewhere profiles, which can come back without a host restart) exists now, else None."""
+    run-elsewhere profiles, which can come back without a host restart) exists now, or only because
+    on-demand gateways still held the other profiles, else None."""
     from hermes_cli.gateway_multiplex_mode import (
-        AUTO_MIGRATION_OPTED_OUT_REASON, SINGLE_PROFILE_REASON, recorded_standalone_reason)
+        AUTO_MIGRATION_OPTED_OUT_REASON, ON_DEMAND_GATEWAYS_REASON, SINGLE_PROFILE_REASON,
+        recorded_standalone_reason)
     from hermes_cli.profiles import profiles_to_serve
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
-    if recorded_standalone_reason() not in (SINGLE_PROFILE_REASON, AUTO_MIGRATION_OPTED_OUT_REASON):
+    if recorded_standalone_reason() not in (
+            SINGLE_PROFILE_REASON, AUTO_MIGRATION_OPTED_OUT_REASON, ON_DEMAND_GATEWAYS_REASON):
         return None
     launch = get_process_hermes_home().resolve()
     if launch != get_default_hermes_root().resolve():
@@ -449,7 +452,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             blocker = await self._run_housekeeping_in_executor(_added_profile_blocker, launch)
             if blocker is not None:
                 if blocker != self._single_profile_blocker_logged:
-                    logger.warning("[MULTIPLEX] A new profile exists but this gateway stays standalone: %s", blocker)
+                    logger.warning("[MULTIPLEX] Other profiles exist but this gateway stays standalone: %s", blocker)
                     self._single_profile_blocker_logged = blocker
                 if blocker == AUTO_MIGRATION_OPTED_OUT_REASON:
                     # Published so `gateway ensure` refuses the new profile naming the opt-out (Desktop shows

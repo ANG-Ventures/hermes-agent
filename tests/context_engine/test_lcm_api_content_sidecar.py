@@ -199,3 +199,28 @@ def test_a_sidecar_stamped_after_the_row_was_cached_is_sent(tmp_path):
     assert _sent(engine._ingest_messages([dict(row) for row in rows]))[0] == rows[0]["api_content"]
     rows.append({"role": "user", "content": "more"})
     assert _sent(engine._ingest_messages([dict(row) for row in rows]))[0] == rows[0]["api_content"]
+
+
+def test_a_late_sidecar_reaches_its_own_row_after_a_merge(tmp_path):
+    """The cached replay is matched to the source rows by index. Compaction merges adjacent assistant rows, so
+    its list is shorter than the one cached before it; a sidecar stamped then must not land on a neighbour."""
+    engine = _engine(tmp_path, fresh_tail_count=6, leaf_chunk_tokens=1, context_threshold=0.01)
+    engine._summarize_leaf_text = lambda *args, **kwargs: ("summary", 1)
+    old = [{"role": role, "content": f"{role} {i} " + "word " * 400} for i in range(6) for role in ("user", "assistant")]
+    tail = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "step one"},
+            {"role": "assistant", "content": "step two"}, {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "done"}, {"role": "user", "content": "last"}]
+    before = [{"role": "system", "content": "sys"}, *old, *tail]
+    engine._ingest_messages([dict(row) for row in before])
+    rows = [dict(row) for row in engine.compress([dict(row) for row in before], current_tokens=150_000)]
+    assert "step one\nstep two" in [row["content"] for row in rows], "nothing was merged: nothing is proved"
+
+    for extra in (None, {"role": "assistant", "content": "ok"}):  # the whole-list reuse, then the prefix reuse
+        if extra:
+            rows.append(extra)
+        engine._ingest_messages([dict(row) for row in rows])
+        assert len(engine._last_active_replay_messages) == len(engine._last_active_replay_source_sidecars) == len(rows)
+        for index, row in enumerate(rows):
+            if row["content"] in ("next", "last", "step one\nstep two"):
+                row["api_content"] = f"{row['content']} [stamped {index} {bool(extra)}]"
+        assert _sent(engine._ingest_messages([dict(row) for row in rows])) == _sent(rows)
