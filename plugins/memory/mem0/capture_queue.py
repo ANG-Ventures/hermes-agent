@@ -30,7 +30,7 @@ import os
 import re
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS capture_queue (
@@ -183,14 +183,23 @@ class CaptureQueue:
     # ---- lease (drain worker claims due rows, D-10) ------------------------
     def lease_one(self, *, lease_s: float = 120.0, now: Optional[float] = None,
                   kinds: Optional[tuple] = None,
-                  target: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                  target: Optional[str] = None,
+                  one_per_session: bool = False) -> Optional[Dict[str, Any]]:
         """Atomically claim ONE due pending row -> inflight with a lease. Returns the row dict
         or None. Uses BEGIN IMMEDIATE so two concurrent drainers never claim the same row
         (the SQLite equivalent of FOR UPDATE SKIP LOCKED for a single-writer-at-a-time claim).
         kinds: restrict the claim to these row kinds (None = any).
-        target: restrict the claim to rows for this mem0 host (None = any host)."""
+        target: restrict the claim to rows for this mem0 host (None = any host).
+        one_per_session: pass over a turn while another turn of its session is inflight for the
+        same host, so parallel workers send one session's turns one after the other."""
         now = time.time() if now is None else now
         kind_sql, kind_args = self._scope_clause(kinds, target)
+        if one_per_session:
+            kind_sql += (
+                " AND NOT (kind='turn' AND EXISTS (SELECT 1 FROM capture_queue b WHERE "
+                "b.status='inflight' AND b.kind='turn' AND b.target=capture_queue.target AND "
+                "json_extract(b.payload,'$.session_id') IS "
+                "json_extract(capture_queue.payload,'$.session_id')))")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -345,12 +354,12 @@ class CaptureQueue:
 
     # ---- reaper (D-10): expired-lease inflight rows -> pending -------------
     def reap(self, *, now: Optional[float] = None, backoff_s: float = 30.0,
-             max_attempts: int = 5) -> Dict[str, int]:
+             max_attempts: int = 5, exclude: Collection[str] = ()) -> Dict[str, int]:
         """Sweep inflight rows whose lease expired. If a model_verdict='fault' is recorded, it
         was a real model fault -> treat as a retry (++attempts, may dead-letter). If NO verdict
         (or 'ok' with no mark_done -> shouldn't happen but treat safe), it's an environmental
         orphan (crash before/at the model call) -> back to pending WITHOUT ++attempts (no
-        poison-loop). Returns counts."""
+        poison-loop). exclude: keys a live worker of this process still holds. Returns counts."""
         now = time.time() if now is None else now
         counts = {"requeued_env": 0, "requeued_fault": 0, "dead": 0}
         conn = self._connect()
@@ -362,6 +371,8 @@ class CaptureQueue:
                 (now,),
             ).fetchall()
             for r in rows:
+                if r["idem_key"] in exclude:
+                    continue
                 if r["model_verdict"] == "fault":
                     attempts = r["attempts"] + 1
                     if attempts >= max_attempts:

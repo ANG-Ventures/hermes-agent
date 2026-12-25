@@ -83,6 +83,7 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `backend`, `recall_backend` | `mem0`; the same as `backend` | an unusable value (unknown, `hindsight_host` not an http(s) URL, `recall_backend: mem0` with `backend: hindsight`) logs an ERROR and stays on mem0 for both |
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
 | `hindsight_api_key` | | sent as a bearer token |
+| `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
@@ -120,6 +121,10 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **Queue.** The same `capture_queue.db`, drain worker, retries and `capture_retention` as mem0. A row's `target` is
   `<hindsight_host>#<bank>`, so no other store's or bank's worker takes it. A wrong key, bank or route (401/403/404) is
   retried, not dead-lettered. Queued writes keep the date they were said on.
+- **Several rows at once** (`capture_drain_workers`): a turn waits for its extraction, so one worker sends about 3 turns
+  a minute. Turns of one session are still sent one after the other, oldest first, because Hindsight compares a new
+  turn with what it already holds (near-duplicate skip, supersession). A turn waiting out a retry does not hold back
+  the later ones of its session.
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
 - **One captured turn is one document**: forgetting or deleting it takes all of the turn's facts. Forget is reversible.
 - **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
