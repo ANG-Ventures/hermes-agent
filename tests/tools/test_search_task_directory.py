@@ -11,12 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent import terminal_env_registry
+from agent.terminal_env_provider import TerminalEnvironmentProvider
 from terminal_backends.lifecycle import cleanup_vm
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.tool import _search_cwd
 from tools.calls import handle_function_call
-from tools.terminal_tool import clear_session_cwd, record_session_cwd
+from tools.terminal_tool import _resolve_container_task_id, clear_session_cwd, record_session_cwd
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -145,3 +147,87 @@ def test_a_remote_search_directory_is_one_the_backend_has(monkeypatch, backend, 
         assert _search_cwd(ShellFileOperations(env), task) == expected
     finally:
         clear_session_cwd(task)
+
+
+class _Ssh(_Sandbox):
+    env_type = "ssh"
+
+
+class _HomeSandbox(TerminalEnvironmentProvider):
+    """A plugin container whose commands start in the sandbox's own home."""
+    name = "homebox"
+    is_remote = is_container = True
+    default_cwd = "~"
+    reports_home = True
+
+    def is_available(self):
+        return True
+
+    def create_environment(self, *, cwd, timeout, **kwargs):
+        env = _Sandbox(cwd=cwd, timeout=timeout)
+        env.env_type = self.name
+        env.cwd = env.execute("pwd -P", cwd="~")["output"].strip() if self.reports_home else "~"
+        return env
+
+
+@pytest.fixture(params=["ssh", "ssh-home-known", "plugin", "plugin-home-unknown"])
+def home_backend(request, tmp_path, monkeypatch):
+    """A remote backend whose commands start in ``~``; this host's TERMINAL_CWD names a folder it does not have."""
+    remote_home = tmp_path / "remote-home"
+    for name in ("remote-home", "other"):
+        (tmp_path / name).mkdir()
+    (remote_home / "mine.txt").write_text("needle mine\n", encoding="utf-8")
+    (tmp_path / "other" / "other.txt").write_text("needle other\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setattr(_Sandbox, "_quote_cwd_for_cd", staticmethod(
+        lambda cwd: shlex.quote(str(remote_home) + cwd[1:] if cwd.startswith("~") else cwd)))
+    if request.param.startswith("ssh"):
+        def ssh(**kwargs):
+            env = _Ssh(cwd=kwargs["cwd"], timeout=60)
+            env._remote_home, env._remote_home_detected = str(remote_home), request.param == "ssh-home-known"
+            return env
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")
+        monkeypatch.setenv("TERMINAL_SSH_HOST", "box.lan")
+        monkeypatch.setenv("TERMINAL_CWD", "~")
+        monkeypatch.setattr("terminal_backends.backends._create_environment", ssh)
+    else:
+        terminal_env_registry._reset_for_tests()
+        provider = _HomeSandbox()
+        provider.reports_home = request.param == "plugin"
+        terminal_env_registry.register_provider(provider)
+        monkeypatch.setenv("TERMINAL_ENV", provider.name)
+        monkeypatch.setenv("TERMINAL_CWD", "/Users/alice/proj")
+    for task in (_MINE, _OTHER):
+        clear_session_cwd(task)
+    try:
+        yield request.param
+    finally:
+        for task in (_MINE, _OTHER):
+            cleanup_vm(_resolve_container_task_id(task))
+            clear_session_cwd(task)
+        terminal_env_registry._reset_for_tests()
+
+
+def test_a_task_that_ran_no_command_searches_the_remote_home(home_backend, tmp_path):
+    _cd(_OTHER, tmp_path / "other")
+    for reply in _searches(_MINE):
+        _names_only(reply, "mine")
+    assert _pwd(_MINE) == str((tmp_path / "remote-home").resolve())
+
+
+@pytest.mark.parametrize("native", ["1", "0"])
+def test_a_missing_start_directory_is_an_error_that_says_how_to_clear_it(tmp_path, monkeypatch, native):
+    (tmp_path / "parent.txt").write_text("needle parent\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path / "gone"))
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
+    clear_session_cwd(_MINE)
+    try:
+        error = _call(_MINE, "search_files", pattern="needle", path=".")["error"]
+        assert "does not exist" in error and "cd to an existing directory with the terminal tool" in error
+        _cd(_MINE, tmp_path)
+        assert "parent.txt" in json.dumps(_call(_MINE, "search_files", pattern="needle", path="."))
+    finally:
+        cleanup_vm(_resolve_container_task_id(_MINE))
+        clear_session_cwd(_MINE)
