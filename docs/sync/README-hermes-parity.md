@@ -38,7 +38,8 @@ collected = RED ("repoint or record coverage_gap"). Skipped = RED unless
 and a reason. An input that names no test is RED too: an empty or unreadable
 registry or lane manifest, a row without ids, or a lane manifest that is missing
 from the tree or from `docs/sync/fork-canary-manifests.txt`. Every new lane manifest
-needs its own line there, in the same change, or the lane is red.
+needs its own line there, in the same change: the `canary scope` job fails the pull
+request that forgets it.
 Two shapes: `tests/fork_canaries` as one pytest process
 (`--group dir`: a canary that only passes or fails beside its neighbours shows up
 there), every other id one process per file (`--group files`, which CI splits with

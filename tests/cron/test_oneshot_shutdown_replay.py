@@ -59,7 +59,8 @@ _OWNER = textwrap.dedent(
         marked = GatewayShutdownMixin._stop_kill_tool_subprocesses("post-interrupt")
         if mode != "ambiguous":
             S._finish_interrupted_run({{"id": {JOB_ID!r}}}, row["id"], None)
-        print("SWEPT", ",".join(marked), flush=True)
+        # Not print: the signal can land while the main thread is still inside its own print to stdout.
+        os.write(1, ("SWEPT " + ",".join(marked) + "\\n").encode())
         os._exit(0)
 
     signal.signal(signal.SIGTERM, on_term)

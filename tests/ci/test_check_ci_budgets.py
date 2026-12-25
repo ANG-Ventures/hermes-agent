@@ -42,6 +42,7 @@ EXEMPT_CI_JOBS: tuple[str, ...] = (
     "Run tests ${{ matrix.slice.name }}",
     "save-durations",
     "Run tests (real PTB)",
+    "Run tests (messaging libraries)",
     "e2e",
     "Tests complete",
     "macOS-only tests (*/*)",

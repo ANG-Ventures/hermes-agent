@@ -18,6 +18,7 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.routing_identity import SessionKeyConflict
 from gateway.session import SessionSource
+from tests.waiting import async_wait_until
 
 ROOM = "!Nx7SyVp7TzpGdLFuSJ9E92ohRtMDSB1t_LmpyEStkWY"
 
@@ -137,10 +138,12 @@ async def test_matrix_session_key_conflict_pages_once_per_episode(home, monkeypa
 
 @pytest.mark.asyncio
 async def test_episode_clears_after_quiet_then_repages(home, monkeypatch):
-    monkeypatch.setattr(turn_error_pager, "QUIET_S", 0.05)
     adapter = _adapter(Platform.MATRIX)
     await _fail_turn(adapter, _event(Platform.MATRIX), _conflict())
-    await asyncio.sleep(0.15)
+    # A second error re-arms the timer without a page, so the clear cannot overtake a slow page process.
+    monkeypatch.setattr(turn_error_pager, "QUIET_S", 0.05)
+    await _fail_turn(adapter, _event(Platform.MATRIX), _conflict())
+    await async_wait_until(lambda: len(_calls(home)) == 2, timeout=30, what="the quiet episode cleared")
     await _drain()
     monkeypatch.setattr(turn_error_pager, "QUIET_S", 3600)
     await _fail_turn(adapter, _event(Platform.MATRIX), _conflict())

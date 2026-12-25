@@ -118,6 +118,13 @@ jobs:
           parity=$(python3 -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS")
           echo "parity=$parity" >> "$GITHUB_OUTPUT"
           echo "parity PR: $parity"
+      # The lane itself is advisory on most PRs, so its "add it to the list" line reaches nobody: this check fails.
+      - name: every lane manifest is on the list
+        run: |
+          list=docs/sync/fork-canary-manifests.txt
+          missing=$(comm -23 <(git ls-files 'docs/sync/review/canary-lanes-*/lane-*.json' | LC_ALL=C sort) <(grep -v '^#' "$list" | LC_ALL=C sort))
+          for file in $missing; do echo "::error file=$file::add the line '$file' to $list in this change"; done
+          [ -z "$missing" ]
 
   parity-pr-check:
     name: parity PR registers its repairs

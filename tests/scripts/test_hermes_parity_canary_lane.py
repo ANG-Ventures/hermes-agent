@@ -374,6 +374,29 @@ def test_the_workflow_runs_every_part():
     assert sorted(set(lanes) - {f"files {part}" for part in parts}) == ["dir", "ptb"]
 
 
+@pytest.mark.platforms("posix")
+def test_a_pull_request_with_an_unlisted_manifest_fails_and_names_the_line(tmp_path):
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
+    script = next(s["run"] for s in jobs["scope"]["steps"] if s.get("name") == "every lane manifest is on the list")
+    other = LANE_01.replace("lane-01", "lane-02-new")
+    for rel, text in ((LANE_01, "[]"), (canary_lane.MANIFEST_LIST, f"# why\n{LANE_01}\n")):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+
+    def check():
+        _git(tmp_path, "add", "-A")
+        return subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True,
+                              encoding="utf-8", timeout=60, check=False)
+
+    _git(tmp_path, "init", "-q", "-b", "main")
+    assert check().returncode == 0
+    (tmp_path / other).write_text("[]", encoding="utf-8")
+    red = check()
+    assert red.returncode == 1 and f"add the line '{other}' to {canary_lane.MANIFEST_LIST}" in red.stdout
+    # and the real tree passes its own check
+    assert subprocess.run(["bash", "-e", "-c", script], cwd=REPO_ROOT, timeout=60, check=False).returncode == 0
+
+
 def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_path):
     # test_b passes alone and fails after test_a in the same interpreter: only the shared process sees it
     repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])

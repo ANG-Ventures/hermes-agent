@@ -246,6 +246,6 @@ def test_killed_background_process_keeps_output_that_ends_in_a_value_prefix():
     receipt = process_registry.kill_process(session_id)
 
     assert receipt["status"] == "killed", receipt
-    # The shell may append its own noise on kill (macOS bash: "tcsetattr: Inappropriate ioctl"); the
-    # invariant is that the held-back value prefix reaches the receipt.
-    assert receipt["output"].startswith("stage hun"), receipt["output"]
+    # The shell may add its own noise, on kill (macOS bash: "tcsetattr: Inappropriate ioctl") or at start (Ubuntu's
+    # sudo hint for a sudo-group user); the invariant is that the held-back value prefix reaches the receipt.
+    assert "stage hun" in receipt["output"], receipt["output"]
