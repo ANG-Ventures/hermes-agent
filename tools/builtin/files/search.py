@@ -5,6 +5,8 @@ helpers are pure (no I/O).
 """
 
 import base64
+import functools
+import itertools
 import math
 import os
 import posixpath
@@ -17,7 +19,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, get_read_block_error
+from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 import pm
@@ -163,7 +165,7 @@ def _missing_session_cwd_error(cwd: str, path: str) -> str:
     ``Shell.run``'s ``cwd_error``): names the directory and the way out."""
     return (f"working directory {cwd!r} does not exist or is not accessible on the active terminal "
             f"backend (check terminal.cwd or the session cwd); {path!r} is resolved against it and "
-            "was not searched. Pass an absolute path, or cd to an existing directory first.")
+            "was not searched. Pass an absolute path, or cd to an existing directory with the terminal tool first.")
 
 
 def _bundled_rg() -> Optional[str]:
@@ -720,6 +722,12 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
+def unknown_cwd_error(path: str) -> str:
+    return (f"The working directory on the active terminal backend is not known (it did not report its home directory, "
+            f"or the one it named is not where ~ leads), so {path!r} was not searched. cd to a directory with the "
+            f"terminal tool first.")
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -1045,18 +1053,30 @@ class Searcher:
             return self._search_files(pattern, path, limit, offset, order)
         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
 
-    def whole_names(self, folder: str, first: Optional[int] = None, cwd: Optional[str] = None) -> list[str]:
+    def whole_names(self, folder: str, refused: Callable[[str], bool], first: Optional[int] = None,
+                    cwd: Optional[str] = None) -> list[str]:
         """Names in ``folder`` for a "not found" hint: no dotfiles, and none holding a line break, which would
-        read as several. The caller still has to ask ``read_refused`` about each one it shows. A refused
-        folder is not listed: a link in it may point at a file that can be read."""
-        if self.read_refused(folder):
+        read as several. The caller still has to ask ``refused`` (``read_check``) about each one it shows. A
+        refused folder is not listed: a link in it may point at a file that can be read."""
+        if refused(folder):
             return []
-        root = f"./{folder}" if folder.startswith("-") else folder
-        head = f" | head -n {first}" if first else ""
-        listing = _read_rows(self.shell.run(_rows_command(
-            f"find -H {self.shell.quote(root)} -mindepth 1 -maxdepth 1 ! -name '.*' -print0"
-            f" | {_SWAP_NUL_NEWLINE} | sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
-        return [name for name in map(posixpath.basename, _split_names(listing.text)) if name.splitlines() == [name]]
+        if self.shell.native_read_enabled():
+            try:
+                entries = sorted(map(os.fsencode, os.listdir(self.shell.native_path(folder))))
+            except OSError:
+                return []
+            # Undecodable bytes become U+FFFD, as on the shell transport: such a name is refused.
+            names = [entry.decode("utf-8", "replace") for entry in entries if not entry.startswith(b".")][:first]
+        else:
+            root = self.shell.quote(f"./{folder}" if folder.startswith("-") else folder)
+            head = f" | head -n {first}" if first else ""
+            # 127: this backend has no ``find``, so its shell lists the folder itself.
+            listing = _read_rows(self.shell.run(_rows_command(
+                f"{{ find -H {root} -mindepth 1 -maxdepth 1 ! -name '.*' -print0; [ $? -ne 127 ] || "
+                f"for f in {root}/*; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then printf '%s\\000' \"$f\"; fi; done; }}"
+                f" | {_SWAP_NUL_NEWLINE} | LC_ALL=C sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
+            names = list(map(posixpath.basename, _split_names(listing.text)))
+        return [name for name in names if name.splitlines() == [name] and not name.startswith(".")]  # dotglob
 
     def _path_not_found_result(self, path: str) -> SearchResult:
         """Error result for a missing search root, with nearby-entry suggestions."""
@@ -1067,12 +1087,13 @@ class Searcher:
         parent_check = self.shell.run(f"test -d {self.shell.quote(parent)} && echo yes || echo no", cwd=lookup_cwd)
         if "yes" in parent_check.stdout and basename_query:
             lq = basename_query.lower()
+            refused = self.read_check()
             candidates = [
-                os.path.join(parent, e) for e in self.whole_names(parent, first=20, cwd=lookup_cwd)
+                os.path.join(parent, e) for e in self.whole_names(parent, refused, first=20, cwd=lookup_cwd)
                 if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
-                and not self.read_refused(os.path.join(parent, e))]
-            if candidates:
-                hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
+                and not refused(os.path.join(parent, e))]
+            if shown := self.first_allowed(candidates):
+                hint_parts.append("Similar paths: " + ", ".join(shown))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
 
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
@@ -1089,14 +1110,17 @@ class Searcher:
             parts = path.split()
         if len(parts) < 2:
             return None
+        placed = [p for p in parts if self.shell.cwd_known or p.startswith("/")]
         existing, missing, unresolved = [], [], []
-        for p in parts:
+        for p in placed:
             expanded = self.shell.expand_path(p)
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
         if not existing:
             return None
+        if len(placed) < len(parts):
+            return SearchResult(error=unknown_cwd_error(path))
         if target == "files":
             # One global traversal across roots so modified ordering and pagination
             # are exact; root admission wraps the actual rg/find invocation.
@@ -1184,15 +1208,41 @@ class Searcher:
                 return template.format(paths=named_files(sorted(counts), number=False))
         return None
 
-    def read_refused(self, path: str) -> bool:
-        """Whether the read rules refuse ``path`` (as the search backend names it). A hint must
+    def read_refused(self, path: str, rules: Optional[ReadRules] = None) -> bool:
+        """Whether the read rules refuse ``path`` (as the search backend names it), now. A hint must
         not name or count such a file: that would confirm guesses about its content. ``path`` is
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
         try:
-            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path)))
+            return "\ufffd" in path or any(get_read_block_error(p, rules) for p in self.shell.judged_paths(path))
         except RuntimeError:  # a link loop, on Python before 3.13
             return True
+
+    def read_check(self) -> Callable[[str], bool]:
+        """``read_refused`` for a caller that ranks many names: the refused locations are looked up once, here,
+        so the answer goes stale. Ask ``read_refused`` again before a file is opened or a name is shown."""
+        return functools.partial(self.read_refused, rules=read_rules())
+
+    def first_allowed(self, paths: list[str]) -> list[str]:
+        """The first five of ``paths`` the read rules allow now: the names a hint shows."""
+        return list(itertools.islice(itertools.filterfalse(self.read_refused, paths), 5))
+
+    def may_open(self, path: str) -> bool:
+        """Whether ``path`` is there and the read rules allow it. A link to nothing counts as refused: a profile
+        is known by its folder, so what the link leads to can only be judged while that exists: it is looked
+        for before and after the rules are asked."""
+        def there() -> bool:
+            return not self.shell.host_fs or os.path.exists(self.shell.native_path(path))
+
+        return there() and not self.read_refused(path) and there()
+
+    def read_judged(self, path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
+        """``read(path)``, and whether the read rules refuse that file. Asked before and after the read, so a link
+        or a profile that changes meanwhile is caught, and on both spellings a mounted path has."""
+        spellings = {path, self.shell.expand_path(path)}
+        before = any(map(self.read_refused, spellings))
+        found = read(path)
+        return found, before or any(map(self.read_refused, spellings))
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal

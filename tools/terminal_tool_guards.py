@@ -19,6 +19,7 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from approval.detection.bounded_scan import scan_clock
 from approval.detection.parser_budget import ScanTimeExceeded, time_limit
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
@@ -651,7 +652,6 @@ def gateway_lifecycle_block(
         contains_host_interpreter_kill,
         contains_launchctl_submit_command,
         lifecycle_scan_root_within_budget,
-        scan_clock,
         scan_gateway_lifecycle_detail,
     )
 

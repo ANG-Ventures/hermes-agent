@@ -255,7 +255,7 @@ class _Store:
 def _worker(q, store):
     return CaptureDrainWorker(q, add_fn=store.add, recall_idem_fn=store.recall_idem,
                               scrub_fn=filter_facts, forget_fn=store.forget,
-                              get_written_fn=store.get_written, gate="G", model="m",
+                              get_written_fn=store.get_written, gate="G",
                               write_filters={"user_id": "ace"}, backoff_base_s=1.0)
 
 

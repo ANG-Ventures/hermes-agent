@@ -305,7 +305,7 @@ class BridgeExtractor:
         fallback_url: str,
         primary_secret_ref: str,
         fallback_secret_ref: str,
-        model: str = "gpt-6-astra",
+        model: str = "astra",
         fallback_model: Optional[str] = None,
         timeout_s: float = 180.0,
         http_fn: Optional[Callable[[str, bytes, Dict[str, str], float], str]] = None,
@@ -937,7 +937,7 @@ def build_router_from_config(cfg: Dict[str, Any]) -> Optional[CaptureRouter]:
             fallback_url=req("fallback_url"),
             primary_secret_ref=req("primary_secret_ref"),
             fallback_secret_ref=req("fallback_secret_ref"),
-            model=str(router_cfg.get("model", "gpt-6-astra")),
+            model=str(router_cfg.get("model", "astra")),
             fallback_model=router_cfg.get("fallback_model") or None,
             timeout_s=float(router_cfg.get("timeout_s", 180.0)),
         )

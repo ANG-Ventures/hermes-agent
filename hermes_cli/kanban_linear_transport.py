@@ -30,7 +30,7 @@ replay recorded GraphQL replies and never touch the network.
   its intake-encoded local text has the decoded person's text as its Linear form (:meth:`LinearTransport._wire`).
 * **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
   flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
-* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions. Card/link batches use
+* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to ``batch_size()`` revisions. Card/link batches use
   one read, one aliased mutation and one read-back. New comments add one batched provider read and one batched
   index write: simulated creates cannot authorize an index. With ``enrollment_profile: large``, both write phases
   split at the measured JSON request budget. Each revision confirms only on its own matching read-back.
@@ -60,8 +60,11 @@ from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_secret_release as sr
+from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_linear_split_wire import SplitWire
+from hermes_cli.kanban_linear_token import TOKEN_EARLY, CachedToken  # noqa: F401  (TOKEN_EARLY: read by its callers here)
 
 LINEAR_API_URL = "https://api.linear.app/graphql"
 SCHEMA = "hermes-kanban-linear/1"
@@ -72,6 +75,7 @@ EPOCH = "1970-01-01T00:00:00.000Z"
 _PRIORITY_IN = {1: 90, 2: 70, 3: 40, 4: 10, 0: 0}
 _DUPLICATE = ("already exists", "conflict on insert")
 BATCH = 25   # revisions per batch: one read, one mutation and one read-back request each (B1)
+SPLIT_BATCH = 50   # t_e4777f23: a split board's, for half the requests
 _MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once per process and token
 # t_4cc00b6b: the attachment listing carries its pageInfo (a record on a later page is never read as "no record") and
 # the state its type (a person's issue in a completed/canceled state is never admitted to active triage).
@@ -90,7 +94,7 @@ _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: Stri
                     " pageInfo { hasNextPage endCursor } } }")
 _RECOVERY_ATTACHMENTS = ("query RecoveryAttachments($id: String!, $after: String) { issue(id: $id)"
                          f" {{ id team {{ id }} attachments(first: 50, after: $after) {{ {_ATTACHMENTS} }} }} }}")
-_RECOVERY_MAX_PAGES = 200  # bounded even if a provider never ends the listing
+_RECOVERY_MAX_PAGES = 20_000  # a million issues; bounded even if a provider never ends the listing
 # t_e97fdbfa: one fresh read of an issue's native state and incoming relations (see observe_native). Not in DOCS, so
 # no batch, prefetch or memo path can alias or serve it; no updatedAt, history or cache field is selected.
 NATIVE_OBSERVATION_OP = "IssueNativeObservation"
@@ -304,23 +308,23 @@ class Unbound:
         t_eb9d3edf: the comment index format stored at enrollment must equal the configured one, checked before the
         viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
         e = self.enrollment
-        large, compact = self._large(), self._compact()
+        large, compact, split = self._large(), self._compact(), self._split()
         if conn is not None:
             stored = lo.stored_index_format(conn)
-            if stored is not None and stored != lo.index_format(compact):
+            if stored is not None and stored != lo.index_format(compact, split):
                 raise TransportRefused(f"comment_index_format_mismatch: stored {stored}, configured "
-                                       f"{lo.index_format(compact)}")
+                                       f"{lo.index_format(compact, split)}")
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
-            verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact)
+            verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split)
 
     def _large(self) -> bool:
         e = self.enrollment
         if settings.ENROLLMENT_PROFILE_KEY not in e:
             return False
-        if (e[settings.ENROLLMENT_PROFILE_KEY] not in (settings.LARGE_ENROLLMENT, settings.COMPACT_ENROLLMENT)
+        if (e[settings.ENROLLMENT_PROFILE_KEY] not in settings._PROFILES
                 or e.get("real_text") is not True or not settings.send_deferred(e)):
             raise TransportRefused("invalid_enrollment_profile")
         return True
@@ -328,13 +332,16 @@ class Unbound:
     def _compact(self) -> bool:
         return self._large() and self.enrollment[settings.ENROLLMENT_PROFILE_KEY] == settings.COMPACT_ENROLLMENT
 
+    def _split(self) -> bool:
+        return self._large() and self.enrollment[settings.ENROLLMENT_PROFILE_KEY] == settings.SPLIT_ENROLLMENT
+
     def bind_recovery(self) -> "LinearTransport":
         """Open a viewer-verified inventory reader without access to any SQLite connection. A compact board's reader
         decodes ci2 and refuses a plain index; a plain board's reader refuses ci2 (see ``_decode_reply``)."""
         e = self.enrollment
         large = self._large()
         return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-                               real_text=large, large=large, compact_index=self._compact())
+                               real_text=large, large=large, compact_index=self._compact(), split_index=self._split())
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -352,75 +359,6 @@ def build(enrollment: dict, *, post: Callable = lc.http_post,
             raise TransportRefused("credentials_missing")
         token_source = CachedToken(cid, secret, lambda: lc.mint_token_expiring(kms.LINEAR_TOKEN_URL, cid, secret))
     return Unbound(enrollment, token_source, post)
-
-
-TOKEN_EARLY = 300.0   # a cached token is used until this many seconds before it expires
-
-
-class CachedToken:
-    """The client-credentials token, minted once per expiry, not once per verb (W6 F3). Kept in the board owner's
-    home (``kanban_home()/cache/linear-token/<sha256 of client id + NUL + client secret>.json``, file mode 0600,
-    written whole by rename; the secret itself is never written, and a caller holding another secret for the same id
-    misses the cache and mints, so a wrong secret fails authentication on its own) and reused until
-    :data:`TOKEN_EARLY` seconds before its expiry. A mint without an expiry is not kept.
-    :meth:`invalidate` drops it after an auth failure. The token is never logged or printed."""
-
-    def __init__(self, client_id: str, client_secret: str, mint: Callable[[], tuple],
-                 now: Callable[[], float] = time.time) -> None:
-        self.key = hashlib.sha256(f"{client_id}\0{client_secret}".encode("utf-8")).hexdigest()
-        self.mint, self.now = mint, now
-
-    def path(self):
-        from hermes_cli.kanban_db import kanban_home
-        return kanban_home() / "cache" / "linear-token" / f"{self.key[:32]}.json"
-
-    def _cached(self) -> Optional[str]:
-        try:
-            path = self.path()
-            if path.stat().st_mode & 0o077:
-                return None   # readable by others: not trusted, replaced by the next mint
-            rec = json.loads(path.read_text(encoding="utf-8-sig"))
-            if (rec.get("key") == self.key and isinstance(rec.get("token"), str) and rec["token"]
-                    and float(rec["expires_at"]) - TOKEN_EARLY > self.now()):
-                return rec["token"]
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass
-        return None
-
-    def __call__(self) -> str:
-        token = self._cached()
-        if token is not None:
-            return token
-        token, expires_in = self.mint()
-        if expires_in:
-            try:
-                self._write({"key": self.key, "token": token, "expires_at": self.now() + float(expires_in)})
-            except OSError:
-                pass   # not cached: the next verb mints again
-        return token
-
-    def _write(self, rec: dict) -> None:
-        import os
-        path = self.path()
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(rec, fh)
-            os.replace(tmp, path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-
-    def invalidate(self, token: Optional[str]) -> None:
-        """Drop the cached token when it is ``token`` (the one Linear refused); a newer one another process wrote
-        stays."""
-        if token is not None and self._cached() == token:
-            try:
-                self.path().unlink()
-            except OSError:
-                pass
 
 
 out_priority = lo.priority_bucket
@@ -554,23 +492,25 @@ class _CheckpointReadback(dict):
         self.checkpoint_record = record
 
 
-class LinearTransport:
+class LinearTransport(SplitWire):
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
-                 attribution: bool = False, verify_creator: bool = False, compact_index: bool = False) -> None:
+                 attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
+                 split_index: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
         if large and not real_text:
             raise TransportRefused("large_enrollment_requires_real_text")
-        if compact_index and not large:
+        if (compact_index or split_index) and not large:
             raise TransportRefused("compact_index_requires_large_enrollment")
         self.large = large
         # t_eb9d3edf: the comment index travels as ``ci2:`` (kanban_linear_comment_index) on the wire only; every
         # reader and writer above _request sees the plain dict. Off: the plain dict on the wire, as before.
         self.compact_index = compact_index
+        self._init_split(split_index)
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
@@ -617,7 +557,8 @@ class LinearTransport:
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
         doc = self._mutation_doc(op)
         if is_mutation(doc):
-            lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))
+            lc.check_team_pin(op, self._wire_variables(variables, sizing=True) if self.split_index else variables,
+                              self.team_id, self.owned, ("IssueUpdate",))   # it walks every value: not a whole index
             if self.large:
                 self._check_request_size(op, doc, variables)
             if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
@@ -637,15 +578,20 @@ class LinearTransport:
         return code.startswith((REQUEST_TOO_LARGE, METADATA_TOO_LARGE, COMMENT_INDEX_TOO_LARGE))
 
     def _check_request_size(self, op: str, doc: str, variables: dict) -> None:
-        if _request_size(op, doc, self._wire_variables(variables)) > LARGE_REQUEST_BYTES:
+        if _request_size(op, doc, self._wire_variables(variables, sizing=True)) > LARGE_REQUEST_BYTES:
             raise TransportRefused(f"{REQUEST_TOO_LARGE}:{op} (cap {LARGE_REQUEST_BYTES})")
 
-    def _wire_meta(self, meta: Any) -> Any:
-        """The metadata record as it goes on the wire: the comment index encoded when this board opted in."""
-        if (not self.compact_index or not isinstance(meta, dict) or meta.get("schema") != SCHEMA
+    def _wire_meta(self, meta: Any, sizing: bool = False) -> Any:
+        """The metadata record as it goes on the wire: the comment index encoded when this board opted in. ``sizing``: a
+        split record is only measured, and its index takes the room the rest leaves."""
+        if (not (self.compact_index or self.split_index) or not isinstance(meta, dict) or meta.get("schema") != SCHEMA
                 or "comments" not in meta):
             return meta
         index = meta["comments"]
+        if self.split_index:
+            if sizing or si.is_split(index):
+                return {**meta, "comments": si.SIZING} if sizing else meta
+            raise TransportRefused("comment_index_refused: not_split")   # only :meth:`_split_records` writes one
         if not isinstance(index, dict):
             raise TransportRefused("comment_index_refused: not_a_dict")
         try:
@@ -655,14 +601,21 @@ class LinearTransport:
         except ci.IndexRefused as exc:
             raise TransportRefused(f"comment_index_refused: {exc}") from None
 
-    def _wire_variables(self, variables: dict) -> dict:
-        if not self.compact_index:
+    def _wire_variables(self, variables: dict, sizing: bool = False) -> dict:
+        if not (self.compact_index or self.split_index):
             return variables
         out = dict(variables)
         for k, v in variables.items():
             if isinstance(v, dict) and "metadata" in v:
-                out[k] = {**v, "metadata": self._wire_meta(v["metadata"])}
+                out[k] = {**v, "metadata": self._wire_meta(v["metadata"], sizing)}
         return out
+
+    def _check_record(self, url: str, meta: Any, encoded: Callable[[Any], bool]) -> None:
+        # Never mistake an unreadable owned attachment for a missing one: repair upserts by URL.
+        if (not isinstance(meta, dict) or meta.get("schema") != SCHEMA
+                or not isinstance(meta.get("task_id"), str) or self._url(meta["task_id"]) != url
+                or not encoded(meta.get("comments"))):
+            raise TransportRefused("comment_index_refused: unsupported_compact_record")
 
     def _decode_reply(self, data: Any) -> None:
         """Every metadata record in a reply back to the plain index, in place; anything malformed refuses."""
@@ -670,11 +623,7 @@ class LinearTransport:
             meta = data.get("metadata")
             url = data.get("url")
             if isinstance(url, str) and url.startswith(f"{URL_ROOT}{self.namespace}/"):
-                # Never mistake an unreadable owned attachment for a missing one: repair upserts by URL.
-                if (not isinstance(meta, dict) or meta.get("schema") != SCHEMA
-                        or not isinstance(meta.get("task_id"), str) or self._url(meta["task_id"]) != url
-                        or not ci.is_encoded(meta.get("comments"))):
-                    raise TransportRefused("comment_index_refused: unsupported_compact_record")
+                self._check_record(url, meta, ci.is_encoded)
                 try:
                     meta["comments"] = ci.decode(meta["comments"])
                 except ci.IndexRefused as exc:
@@ -723,6 +672,8 @@ class LinearTransport:
                 raise LinearError(f"{op}: no answer (HTTP {r.status})")
             if self.compact_index:
                 self._decode_reply(r.data)
+            elif self.split_index:
+                self._join_reply(r.data)
             return r.data, r.error, r.paths
         raise LinearError(f"{op}: rate limited")
 
@@ -808,9 +759,8 @@ class LinearTransport:
         """Reads go to Linear again."""
         self._pre = None
 
-    @staticmethod
-    def batch_size() -> int:
-        return BATCH
+    def batch_size(self) -> int:
+        return SPLIT_BATCH if self.split_index else BATCH
 
     @staticmethod
     def read_attempts() -> int:
@@ -873,7 +823,7 @@ class LinearTransport:
     def _write_batch(self, revs: list, failed: dict, owners: list, queued: list) -> bool:
         if not queued:
             return False
-        order = _mutation_order(queued, large=self.large)
+        queued, owners, order = self._split_records(queued, owners, _mutation_order(queued, large=self.large))
         for op, doc, variables, alias_of in self._write_requests(queued, order):
             data, err, paths = self._request(op, doc, variables)
             if self.large:
@@ -1258,17 +1208,22 @@ class LinearTransport:
                 raise TransportRefused(f"egress:{code}:{field}")
         if isinstance(c, dict) and "body" in c:
             meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
+        if self.split_index:
+            meta = {**meta, "comments": si.Index(meta.get("comments", {}))}
         if self.large:
-            count_cap = lo.COMPACT_MAX_COMMENTS if self.compact_index else lo.LARGE_MAX_COMMENTS
+            count_cap = (lo.SPLIT_MAX_COMMENTS if self.split_index else
+                         lo.COMPACT_MAX_COMMENTS if self.compact_index else lo.LARGE_MAX_COMMENTS)
             if len(meta.get("comments", {})) > count_cap:
                 raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {count_cap})")
-            if len(json.dumps(self._wire_meta(meta)).encode()) > LARGE_METADATA_BYTES:
+            if len(json.dumps(self._wire_meta(meta, sizing=True)).encode()) > LARGE_METADATA_BYTES:
                 raise TransportRefused(f"{METADATA_TOO_LARGE} (cap {LARGE_METADATA_BYTES})")
         variables = {"input": {"issueId": issue_id, "url": self._url(card),
                                "title": "kanban card", "metadata": meta}}
         if check_only:
             if self.large:
                 self._check_request_size("AttachmentCreate", DOCS["AttachmentCreate"], variables)
+        elif self.split_index and self._collect is None:
+            self._put_split(variables)
         else:
             self._mutate("AttachmentCreate", variables)
 
@@ -2149,7 +2104,8 @@ class LinearTransport:
                 raise LinearError(f"recovery: {field} inventory read failed")
             return self._scoped(node).get(field)
 
-        return self._recovery_page(fetch)
+        nodes = self._recovery_page(fetch)
+        return self._join(list(nodes)) if self.split_index and field == "attachments" else nodes
 
     # --- native state and incoming blocks, read fresh right before a claim (t_e97fdbfa) ------------------------
     def observe_native(self, issue_id: str) -> NativeObservation:
@@ -2448,7 +2404,9 @@ class DryRunTransport(LinearTransport):
         failed, _ = self._collect_revisions(revs)
         if self.large:
             queued = self._collect[start:]
-            order = _mutation_order(queued, large=self.large)
+            queued, _, order = self._split_records(queued, [0] * len(queued), _mutation_order(queued, large=self.large))
             if order:
                 self.recorded.extend(op for op, *_ in self._write_requests(queued, order))
+            for layout in self._layouts.values():
+                layout.nothing_sent()
         return failed, False

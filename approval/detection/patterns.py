@@ -409,7 +409,7 @@ def detect_hardline_command(command: str) -> tuple:
     except RecursionError:
         verdict = (True, _PARSER_LIMIT_DESCRIPTION)
     except _parser_budget.ScanTimeExceeded as stop:
-        verdict, complete = (True, _MALFORMED_EXEC_DESCRIPTION if isinstance(stop, _parser_budget.UnreadableCommand) else _PARSER_LIMIT_DESCRIPTION), False
+        verdict, complete = (True, f"{_UNREADABLE_PREFIX}{stop}" if isinstance(stop, _parser_budget.UnreadableCommand) else _PARSER_LIMIT_DESCRIPTION), False
     except _parser_budget.ParserBudgetExceeded:
         complete = False
         try:
@@ -1155,7 +1155,7 @@ _MAX_DETECTION_COMMAND_CHARS, _MAX_SEPARATOR_FREE_COMMAND_CHARS, _MAX_DETECTION_
 _MAX_SUBSTITUTION_DEPTH = 32
 # A backslash-newline that an even run of backslashes precedes (so the backslash is not itself escaped).
 _LINE_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*+)\\\r?\n")
-_PARSER_LIMIT_DESCRIPTION = "command parser limit exceeded"
+_PARSER_LIMIT_DESCRIPTION, _UNREADABLE_PREFIX = "command parser limit exceeded", "the safety scan cannot read this command: "
 # Each nested eval re-parses the rest of the command, so every level is a full rescan.
 _MAX_EVAL_NESTING = 8
 _MALFORMED_EXEC_DESCRIPTION = "command parser limit or malformed executable payload"
