@@ -1762,6 +1762,14 @@ def test_every_place_a_search_skips_is_one_the_read_rules_refuse(tmp_path, monke
     assert [place for place in places if not get_read_block_error(str(place))] == []
 
 
+def _unordered(reply: dict) -> dict:
+    """``reply`` with its rows sorted: a parallel engine returns the files in an order that varies between runs."""
+    for key in ("matches", "matches_text"):
+        if key in reply:
+            reply[key] = sorted(map(str, reply[key].splitlines() if key == "matches_text" else reply[key]))
+    return reply
+
+
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
 def test_a_huge_refused_file_does_not_cut_the_answer(tmp_path, monkeypatch, lane):
@@ -1779,11 +1787,7 @@ def test_a_huge_refused_file_does_not_cut_the_answer(tmp_path, monkeypatch, lane
     replies = []
     for word in ("needle\n", "nothing\n"):
         (home / "auth.json").write_text(word * 20_000, encoding="utf-8")
-        reply = _j(search_tool(pattern="needle", path=str(home), task_id=task))
-        for key in ("matches", "matches_text"):  # a parallel engine: the order varies between runs
-            reply[key] = sorted(map(str, reply[key].splitlines() if key == "matches_text" else reply[key])) \
-                if key in reply else None
-        replies.append(reply)
+        replies.append(_unordered(_j(search_tool(pattern="needle", path=str(home), task_id=task))))
     assert replies[0] == replies[1] and replies[0]["total_count"] == 3 and not replies[0].get("truncated")
 
 
@@ -1803,15 +1807,15 @@ def test_refused_rows_do_not_hide_the_unreadable_file_warning(tmp_path, monkeypa
     locked.chmod(0)
     task = f"t-lock-{lane}"
     _lane_ops(monkeypatch, lane, task)
+    # ripgrep walks in parallel: at a full page it stops before or after the locked file, so there it gets room.
+    limit = 1 if lane == "grep" else 10
     replies = []
     for word in ("needle\n", "nothing\n"):
         for path in (before, after):
             path.write_text(word * 20_000, encoding="utf-8")
-        reply = search_tool(pattern="needle", path=str(home), limit=1, task_id=task)
-        replies.append(_j(re.sub(r"\br[12]\.txt", "r.txt", reply)))  # a parallel engine: either can come first
+        replies.append(_unordered(_j(search_tool(pattern="needle", path=str(home), limit=limit, task_id=task))))
     assert replies[0] == replies[1]
-    if lane == "grep":  # ripgrep is stopped when the page is full, at a point that varies
-        assert "Skipped 1 unreadable" in replies[0]["warning"]
+    assert "Skipped 1 unreadable" in replies[0]["warning"]
 
 
 @pytest.mark.platforms("linux", "macos")
