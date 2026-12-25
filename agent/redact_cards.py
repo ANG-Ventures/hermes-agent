@@ -26,7 +26,8 @@ Masking rule (false positives cost more than misses): a 15 or 16 digit run in ca
 or unbroken), not touching a letter or digit, that passes the Luhn check, starts with a card-network prefix,
 and is not a published sample number. All but the last four digits become ``X``, separators are kept. A CVC
 or expiry is masked only when it carries its label and sits on the same line as a masked number, on one of the
-two lines before it or on one of the next three. In a table the label may be the column's header (t_d2ee648e).
+three lines before it or on one of the next four, blank lines not counted. In a table the label may be the
+column's header (t_d2ee648e, t_ccbdec72).
 """
 from __future__ import annotations
 
@@ -134,71 +135,185 @@ def count_card_numbers(text: str) -> int:
 
 # A line break in raw text, or the two-character ``\n`` escape inside a JSON-encoded tool result.
 _LINE_BREAK = re.compile(r"\r\n|\n|\r|\\n")
+# The same for a card's window, where blank lines belong to the break before them.
+_WINDOW_BREAK = re.compile(r"(?:%s)(?:[ \t]*(?:%s))*" % (_LINE_BREAK.pattern, _LINE_BREAK.pattern))
+_LINES_BEFORE, _LINES_AFTER = 3, 4
 # Label left edge: not inside a word (a JSON ``\n``/``\t``/``\r`` escape counts as a break), except a
 # camelCase join (``cardCvc``, ``cardExpiry``).
 _LEFT = r"(?:(?<![A-Za-z])|(?<=\\[ntr])|(?<=[a-z])(?=[A-Z]))"
 _RIGHT = r"(?![A-Za-z])"
-# Markdown between label and value (a table's pipe, code, bold) and a table column's padding count too.
-_LABEL_SEP = r"[ \t\"'\\:=|`*]{0,40}"
+# Markdown between label and value (a table's pipe, code, bold, italic) and a table column's padding count too.
+_LABEL_SEP = r"[ \t\"'\\:=|`*_]{0,200}"
 _MONTH = (r"(?i:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
           r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
 _CVC_LABEL = _LEFT + r"(?i:cvc2?|cvv2?|csc|security[ _-]?code)" + _RIGHT
 _EXP_LABEL = (_LEFT + r"(?i:exp(?:iry|iration|ires)?(?:[ _-]?(?:date|month|year|mm/?yy|mm|yy))?|valid[ _-]?thru)"
               + _RIGHT)
+_CVC_GAP = _LABEL_SEP + r"(?:(?i:is)[ \t:]" + _LABEL_SEP + ")?"
+# ``Exp. 09/29``, ``Expiry (MM/YY): 09/29``, ``expires on 09/29``
+_EXP_GAP = (r"(?:(?<=[Ee][Xx][Pp])\.)?" + _LABEL_SEP + r"(?:\((?i:mm?[ \t]?[/-]?[ \t]?(?:yy)?yy)\)" + _LABEL_SEP
+            + r")?(?:(?i:is|on)[ \t:]" + _LABEL_SEP + ")?")
 _CVC_VALUE = r"(?P<v>\d{3,4})(?!\d)"
-_EXP_VALUE = (r"(?P<v>\d{1,2}[ \t]?[/-][ \t]?(?:\d{4}|\d{2})|\d{4}|\d{2}|"
-              + _MONTH + r"[ \t.,/'\u2019-]{0,3}(?:\d{4}|\d{2}))(?![\d/-])")
-_CVC_RE = re.compile(_CVC_LABEL + _LABEL_SEP + _CVC_VALUE)
-_EXP_RE = re.compile(_EXP_LABEL + _LABEL_SEP + _EXP_VALUE)
-# (label in a table's header cell, value alone in a cell of that column).
-_COLUMNS = tuple((re.compile(label), re.compile(r"[ \t`*]*" + value + r"[ \t`*]*"))
-                 for label, value in ((_CVC_LABEL, _CVC_VALUE), (_EXP_LABEL, _EXP_VALUE)))
+_MONTH_GAP = r"[ \t.,/'\u2019-]{0,3}"
+# After a month's name two digits are a year from 26 on, else a day (``expires May 12``).
+_EXP_VALUE = (r"(?P<v>\d{1,2}[ \t]?[/-][ \t]?(?:\d{4}|\d{2})"
+              r"|(?:\d{1,2}[ \t]{1,3})?" + _MONTH + _MONTH_GAP + r"(?:\d{1,2},?[ \t]{1,3})?\d{4}"
+              r"|" + _MONTH + _MONTH_GAP + r"(?:2[6-9]|[3-9]\d)|\d{4}|\d{2})(?![\d/-])")
+_CELL_PAD = r"[ \t`*_]*"
+# (label with its value, a further value cell right of that one, label in a table's header cell, value alone in a
+# cell of that column).
+_FIELDS = tuple(
+    (re.compile(label + gap + value), re.compile(_CELL_PAD + r"\|" + _CELL_PAD + value), re.compile(label),
+     re.compile(_CELL_PAD + value + _CELL_PAD))
+    for label, gap, value in ((_CVC_LABEL, _CVC_GAP, _CVC_VALUE), (_EXP_LABEL, _EXP_GAP, _EXP_VALUE)))
+_ANY_LABEL = re.compile("%s|%s" % (_CVC_LABEL, _EXP_LABEL))
 
 
 class _LineBreaks:
-    """Every ``_LINE_BREAK`` match in *text*, found once per result, so each card's window is a bisect
+    """Every match of *rx* in *text*, found once per result, so each card's window is a bisect
     instead of a rescan from the start of the text (20,000 card rows took 60 s, t_c497904d)."""
 
-    def __init__(self, text: str):
-        spans = [m.span() for m in _LINE_BREAK.finditer(text)]
+    def __init__(self, text: str, rx: re.Pattern = _WINDOW_BREAK):
+        spans = [m.span() for m in rx.finditer(text)]
         self.starts = [s for s, _ in spans]
         self.ends = [e for _, e in spans]
         self.size = len(text)
 
 
 def _window(text: str, start: int, end: int, breaks: Optional[_LineBreaks] = None) -> Tuple[int, int]:
-    """From the start of the second line before the one holding [start, end) to the end of the third after it.
+    """From the start of the third line before the one holding [start, end) to the end of the fourth after it.
     A card's first and last characters are digits, so no line break straddles ``start`` or ``end``."""
     if breaks is None:
         breaks = _LineBreaks(text)
-    i = bisect.bisect_right(breaks.ends, start)
-    line_start = breaks.ends[i - 3] if i > 2 else 0
-    j = bisect.bisect_left(breaks.starts, end) + 3
-    stop = breaks.starts[j] if j < len(breaks.starts) else breaks.size
-    return line_start, stop
+    i = bisect.bisect_right(breaks.ends, start) - 1 - _LINES_BEFORE
+    j = bisect.bisect_left(breaks.starts, end) + _LINES_AFTER
+    return breaks.ends[i] if i >= 0 else 0, breaks.starts[j] if j < len(breaks.starts) else breaks.size
 
 
-def _table_values(text: str, card_starts: List[int], breaks: _LineBreaks) -> Iterator[Tuple[int, int]]:
-    """The CVC/expiry cells on each table row that holds a card, named by the table's header row: the last row
-    above it, with no line without a pipe between, that has a CVC/expiry label. One pass over the lines."""
-    if "|" not in text:
-        return
-    columns: dict = {}
+def _label_columns(cells: List[str]) -> set:
+    """(column, value pattern) of each cell that names a CVC or expiry."""
+    return {(n, value) for n, cell in enumerate(cells) for _, _, label, value in _FIELDS if label.search(cell)}
+
+
+def _table_rows(text: str, card_starts: List[int]) -> Iterator[Tuple[int, List[str], bool, set]]:
+    """(start, cells, whether it holds a card, the labelled columns above it) of each line; a line without a
+    pipe has one cell. The columns are named by every cardless row above it, with no line without a pipe
+    between: a word like ``expires`` in a later row must not hide the table's header. One pass."""
+    breaks = _LineBreaks(text, _LINE_BREAK)
+    columns: set = set()
     for lo, hi in zip([0, *breaks.ends], [*breaks.starts, breaks.size]):
         cells = text[lo:hi].split("|")
-        if len(cells) == 1:
-            columns = {}
-            continue
         i = bisect.bisect_left(card_starts, lo)
-        if i == len(card_starts) or card_starts[i] >= hi:
-            columns = {n: value for n, cell in enumerate(cells)
-                       for label, value in _COLUMNS if label.search(cell)} or columns
+        carded = i < len(card_starts) and card_starts[i] < hi
+        if len(cells) == 1:
+            columns = set()
+        yield lo, cells, carded, columns
+        if len(cells) > 1 and not carded:
+            columns = columns | _label_columns(cells)
+
+
+def _table_values(text: str, card_starts: List[int]) -> Iterator[Tuple[int, int]]:
+    """The CVC/expiry cells on each table row that holds a card, named by the table's header row."""
+    if "|" not in text:
+        return
+    for lo, cells, carded, columns in _table_rows(text, card_starts):
+        if not (carded and columns):
             continue
-        for n, cell in enumerate(cells if columns else ()):
-            m = columns[n].fullmatch(cell) if n in columns else None
-            if m:
-                yield lo + m.start("v"), lo + m.end("v")
+        for n, cell in enumerate(cells):
+            for _, _, _, value in _FIELDS:
+                m = value.fullmatch(cell) if (n, value) in columns else None
+                if m:
+                    yield lo + m.start("v"), lo + m.end("v")
             lo += len(cell) + 1
+
+
+def _labelled_values(text: str, cards: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Every CVC/expiry beside one of *cards*. The union of the cards' windows is scanned once (many cards on one
+    long line share one window, t_c497904d). Windows are whole lines and no label match crosses a line break, so
+    the union finds the same matches as scanning each card's window."""
+    if not cards:
+        return []
+    breaks = _LineBreaks(text)
+    found = list(_table_values(text, sorted(s for s, _ in cards)))
+    for lo, hi in _merge([_window(text, s, e, breaks) for s, e in cards]):
+        for labelled, further, _, _ in _FIELDS:
+            for m in labelled.finditer(text, lo, hi):
+                while m:  # ``| CVC | 417 | 913 |``: one value per card
+                    found.append(m.span("v"))
+                    m = further.match(text, m.end(), hi)
+    return found
+
+
+# A made-up number standing for a card that may still arrive, and what may still follow a value cut short.
+_NEXT_CARD = " | 4000000000000002"
+_RESTS = ("", "0", "00", "9", "99", "099", "2099", " 2099")
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
+_LAST_WORD = re.compile(r"[A-Za-z]{1,9}\Z")
+
+
+def _values(text: str, *, card_next: bool = False) -> List[Tuple[int, int]]:
+    """The CVC/expiry spans the mask finds in *text*; ``card_next``: were a card number to follow it."""
+    text += _NEXT_CARD if card_next else ""
+    return _labelled_values(text, [(g[0][0], g[-1][1]) for g in _card_spans(text, strict=True)])
+
+
+def _cut_value_start(text: str, *, card_next: bool = False) -> int:
+    """Where a CVC/expiry still arriving at the end of *text* starts (``CVC: 41``, ``Expiry: 30 Sep``), else
+    ``len(text)``: a few more characters would make it one the mask finds."""
+    word = _LAST_WORD.search(text)
+    months = [name[len(word[0]):] + " 2099" for name in _MONTH_NAMES if name.startswith(word[0].lower())] if word else []
+    for rest in (*_RESTS, *months):
+        for start, end in _values(text + rest, card_next=card_next):
+            if start < len(text) <= end:
+                return start
+    return len(text)
+
+
+def awaited_value_start(text: str, start: int = 0) -> int:
+    """Where the first CVC/expiry past *start* begins that is readable now but would be masked if a card number
+    came next, or that is still arriving; else ``len(text)``. A live stream shows nothing from there on."""
+    if not _ANY_LABEL.search(text):
+        return len(text)
+    masked = {span for span in _values(text) if span[1] < len(text)}
+    waiting = [max(s, start) for s, e in _values(text, card_next=True) if e > start and (s, e) not in masked]
+    return min(waiting) if waiting else max(_cut_value_start(text, card_next=True), start)
+
+
+CONTEXT_LINE_CHARS = 1024
+
+
+def left_guard(text: str, cut: int) -> str:
+    """What to put before ``text[cut:]`` so digits glued to a longer word or number still read as glued."""
+    escaped = text[max(0, cut - 2):cut] in ("\\n", "\\t", "\\r")  # a JSON escape is a separator
+    return "x" if cut > 0 and text[cut - 1].isalnum() and not escaped else ""
+
+
+def _clip_line(line: str) -> str:
+    """``line`` cut to its last characters, with its last card number kept: the card marks a CVC some lines
+    below, however long its own line is."""
+    cut = len(line) - CONTEXT_LINE_CHARS
+    if cut <= 0:
+        return line
+    cards = list(_card_spans(line, strict=True))
+    card = line[cards[-1][0][0]:cards[-1][-1][1]] + " " if cards else ""
+    return card + left_guard(line, cut) + line[cut:]
+
+
+def card_context(text: str) -> str:
+    """The end of *text* that still decides what is masked in the text after it: the lines a card marks a CVC
+    from, under the rows that name the columns of a table still open there. Long lines are clipped."""
+    tail = [0, *(m.end() for m in _WINDOW_BREAK.finditer(text)), len(text)][-2 - _LINES_AFTER:]
+    named: List[Tuple[int, int]] = []
+    if "|" in text[:tail[0]]:
+        rows = list(_table_rows(text, sorted(g[0][0] for g in _card_spans(text, strict=True))))
+        for (lo, cells, _, above), (end, _, _, columns) in zip(rows, rows[1:]):  # the last line is not complete yet
+            if len(cells) == 1:
+                named = []
+            elif columns > above:
+                named.append((lo, end))
+    spans = [span for span in named if span[0] < tail[0]] + list(zip(tail, tail[1:]))
+    return "".join(_clip_line(text[a:b]) for a, b in spans)
 
 
 # A bare JSON value: right after ``"key":`` and right before ``,`` ``}`` ``]`` or the end of the text.
@@ -219,13 +334,14 @@ def _quote_share(text: str, q: int) -> int:
     return n & ~(n + 1)
 
 
-def mask_card_numbers(text: str, *, json_quoting: bool = True) -> str:
+def mask_card_numbers(text: str, *, json_quoting: bool = True, cut_short: bool = False) -> str:
     """*text* with every card number masked to its last four, plus labelled CVC/expiry near one.
 
     Digits become ``X`` and separators are kept. Numbers that share a group are masked together. A masked
     bare JSON number (``"cvv":123``, ``[4000...]``, or the whole text) is quoted so a valid JSON payload
     stays valid; array/root quotes only for number tokens outside every string of a valid JSON *text*.
-    ``json_quoting=False`` (chat replies, display previews) adds no characters: same length out as in."""
+    ``json_quoting=False`` (chat replies, display previews) adds no characters: same length out as in.
+    ``cut_short``: *text* stopped mid-way, so a CVC/expiry that was still arriving is masked too."""
     if not isinstance(text, str) or len(text) < 15:
         return text
     cards = list(_card_spans(text, strict=True))
@@ -233,21 +349,14 @@ def mask_card_numbers(text: str, *, json_quoting: bool = True) -> str:
         return text
     masked: set = set()
     values: List[Tuple[int, int]] = []
-    breaks = _LineBreaks(text)
-    windows = []
     for groups in cards:
         digit_pos = [i for s, e in groups for i in range(s, e)]
         masked.update(digit_pos[:-4])
-        start, end = groups[0][0], groups[-1][1]
-        values.append((start, end))
-        windows.append(_window(text, start, end, breaks))
-    # CVC/expiry: scan the union of the cards' windows once (many cards on one long line share one window,
-    # t_c497904d). Windows are whole lines and no label match crosses a line break, so the union finds the
-    # same matches as scanning each card's window.
-    found = list(_table_values(text, sorted(groups[0][0] for groups in cards), breaks))
-    for lo, hi in _merge(windows):
-        for rx in (_CVC_RE, _EXP_RE):
-            found.extend(m.span("v") for m in rx.finditer(text, lo, hi))
+        values.append((groups[0][0], groups[-1][1]))
+    found = _labelled_values(text, values)
+    if cut_short:
+        context = card_context(text)
+        found.append((len(text) - len(context) + _cut_value_start(context), len(text)))
     for vs, ve in found:
         masked.update(i for i in range(vs, ve) if text[i].isalnum())  # a spelled month too
         values.append((vs, ve))
@@ -405,11 +514,11 @@ def mask_tool_result_content(content: Any) -> Any:
     return mask_card_numbers_in_content(content)
 
 
-def mask_reply_text(text: Any) -> Any:
+def mask_reply_text(text: Any, *, cut_short: bool = False) -> Any:
     """Chat-reply entry point (``security.mask_card_numbers_replies``): length-preserving, adds no characters."""
     if not card_knob("mask_card_numbers_replies"):
         return text
-    return mask_card_numbers(text, json_quoting=False)
+    return mask_card_numbers(text, json_quoting=False, cut_short=cut_short)
 
 
 def scrub_reply(text: str, scrub: Callable[[str], str]) -> str:

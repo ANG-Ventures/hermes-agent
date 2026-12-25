@@ -66,10 +66,10 @@ def test_false_positives_pass_untouched(text):
     assert mask_card_numbers(text) == text
 
 
-def test_cvc_and_expiry_masked_from_two_lines_before_to_three_after():
-    text = f"cvc 417\nexp 07/28\nok\ncard {VISA} cvc: 417\nExpiry: 08/29\nCVV2 = 417\nexp 09/30\nexp 10/31\nzip 93401"
+def test_cvc_and_expiry_masked_from_three_lines_before_to_four_after():
+    text = f"cvc 417\nexp 07/28\n\nok\nok\ncard {VISA} cvc: 417\nExpiry: 08/29\n\nCVV2 = 417\nok\nexp 09/30\nexp 10/31\n"
     assert mask_card_numbers(text) == (
-        "cvc 417\nexp XX/XX\nok\ncard XXXXXXXXXXXX0366 cvc: XXX\nExpiry: XX/XX\nCVV2 = XXX\nexp XX/XX\nexp 10/31\nzip 93401")
+        "cvc 417\nexp XX/XX\n\nok\nok\ncard XXXXXXXXXXXX0366 cvc: XXX\nExpiry: XX/XX\n\nCVV2 = XXX\nok\nexp XX/XX\nexp 10/31\n")
 
 
 _M = "XXXX XXXX XXXX 0366"
@@ -90,8 +90,26 @@ _G = f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]}"
     (f"Card: {_G}\nExpiry: August 2029", f"Card: {_M}\nExpiry: XXXXXX XXXX"),
     (f"Card: {_G}, exp Sept. '29", f"Card: {_M}, exp XXXX. 'XX"),
     (f"Card: {_G}\nName: A B\nZip: 93401\nCVC: 417", f"Card: {_M}\nName: A B\nZip: 93401\nCVC: XXX"),
+    (f"Card: {_G}\nExp. 08/29", f"Card: {_M}\nExp. XX/XX"),
+    (f"Card: {_G}\nExpiry (MM/YY): 08/29", f"Card: {_M}\nExpiry (MM/YY): XX/XX"),
+    (f"Card: {_G}, expires on 08/29", f"Card: {_M}, expires on XX/XX"),
+    (f"Card: {_G}\nThe CVC is 417.", f"Card: {_M}\nThe CVC is XXX."),
+    (f"Card: {_G}\nExpiry: 30 September 2029", f"Card: {_M}\nExpiry: XX XXXXXXXXX XXXX"),
+    (f"Card: {_G}\nExpires September 30, 2029", f"Card: {_M}\nExpires XXXXXXXXX XX, XXXX"),
+    (f"_Card_: {_G}\n_CVC_: 417\n_Expiry_: _08/29_", f"_Card_: {_M}\n_CVC_: XXX\n_Expiry_: _XX/XX_"),
+    (f"| Card | {_G} | {_G} |\n| CVC | 417 | **913** |\n| Qty | 417 | 913 |",
+     f"| Card | {_M} | {_M} |\n| CVC | XXX | **XXX** |\n| Qty | 417 | 913 |"),
+    (f"| Card{' ' * 90} | {_G} |\n| CVC{' ' * 91} | 417 |", f"| Card{' ' * 90} | {_M} |\n| CVC{' ' * 91} | XXX |"),
+    (f"CVC: 417\nName: A B\nZip: 93401\nCard: {_G}", f"CVC: XXX\nName: A B\nZip: 93401\nCard: {_M}"),
+    (f"Card: {_G}\nName: A B\nZip: 93401\nCity: X\nCVC: 417", f"Card: {_M}\nName: A B\nZip: 93401\nCity: X\nCVC: XXX"),
+    (f"Card: {_G}\n\nName: A B\n\nCVC: 417\n \nExpiry: 08/29", f"Card: {_M}\n\nName: A B\n\nCVC: XXX\n \nExpiry: XX/XX"),
+    (f"| Card | CVC | Note |\n|---|---|---|\n| none | 555 | expires soon |\n| {_G} | 417 | ok |",
+     f"| Card | CVC | Note |\n|---|---|---|\n| none | 555 | expires soon |\n| {_M} | XXX | ok |"),
 ], ids=["table_field_per_row", "table_padded_bold", "table_header_row", "table_header_no_outer_pipes_five_rows",
-        "inline_code", "bold_label", "line_before", "two_lines_before", "month_name", "month_short", "third_line_after"])
+        "inline_code", "bold_label", "line_before", "two_lines_before", "month_name", "month_short", "third_line_after",
+        "exp_dot", "mm_yy_in_brackets", "expires_on", "cvc_is", "day_month_year", "month_day_year", "italic_label",
+        "second_value_column", "label_padded_past_40", "third_line_before", "fourth_line_after", "blank_lines_between",
+        "label_word_in_a_cardless_row"])
 def test_reply_masks_the_cvc_and_expiry_in_chat_layouts(raw, masked):
     """t_d2ee648e: a markdown reply showed the CVC and expiry beside a masked number."""
     with _cfg():
@@ -100,6 +118,7 @@ def test_reply_masks_the_cvc_and_expiry_in_chat_layouts(raw, masked):
 
 @pytest.mark.parametrize("beside", [
     "| Qty | 417 |", "| Item | 08/29 |", "expect 417 items", "| 417 | 08/29 |", "Expires in 30 days", "August 2029",
+    "expires May 12", "the plan expires. 12 people left", "CVC is on the back, 417 of them",
 ])
 def test_unlabelled_values_beside_a_card_stay(beside):
     text = f"| Card | {_M} |\n{beside}"
@@ -115,12 +134,23 @@ def test_a_table_header_names_only_its_own_table_and_rows_with_a_card():
 
 
 @pytest.mark.parametrize("unit", [
-    "| {card} | 417 | 08/29 |\n", "cvc" + " " * 60 + "| exp ", "| {card} | 417 | 08/29 ", "| exp | cvc "])
+    "| {card} | 417 | 08/29 |\n", "cvc" + " " * 60 + "| exp ", "| {card} | 417 | 08/29 ", "| exp | cvc ",
+    "cvc" + " " * 250, "exp (mm/yy) is" + " " * 190, "| cvc | 417 " + "| 417 " * 40, "\n \n  "])
 def test_table_mask_scales_linearly(unit):
     def build(size):
         head = f"| Card | CVC | Expiry |\n|---|---|---|\n| {_G} "
         return head + unit.format(card=_G) * (size // len(unit.format(card=_G)))
     _assert_scales_linearly(lambda text: mask_card_numbers(text, json_quoting=False), build(80_000), build(320_000), unit)
+
+
+@pytest.mark.parametrize("cut", ["CVC: 4", "CVC: 41", "Expiry: 0", "Expiry: 08/2", "Expiry: 30 Sep", "Expiry: Aug 2", "Expiry: Au"])
+def test_a_value_cut_short_is_masked_only_when_asked_and_beside_a_card(cut):
+    text = f"Card: {_G}\n{cut}"
+    label, value = cut.split(": ")
+    with _cfg():
+        assert redact_cards.mask_reply_text(text, cut_short=True) == f"Card: {_M}\n{label}: " + "".join(
+            "X" if ch.isalnum() else ch for ch in value)
+        assert redact_cards.mask_reply_text("no number\n" + cut, cut_short=True) == "no number\n" + cut
 
 
 def test_cvc_needs_its_label_and_a_masked_number():
@@ -629,12 +659,12 @@ def test_alpha_dropped_copy_drops_a_trns_colour_key(tmp_path):
 
 def _old_window(text, start, end):
     """``_window`` as it was before t_c497904d (rescans from the start of the text per card)."""
-    line_starts = [0, 0, 0] + [m.end() for m in redact_cards._LINE_BREAK.finditer(text, 0, start)]
-    line_start = line_starts[-3]
+    line_starts = [0] * 4 + [m.end() for m in redact_cards._WINDOW_BREAK.finditer(text, 0, start)]
+    line_start = line_starts[-4]
     stop, breaks = len(text), 0
-    for m in redact_cards._LINE_BREAK.finditer(text, end):
+    for m in redact_cards._WINDOW_BREAK.finditer(text, end):
         breaks += 1
-        if breaks == 4:
+        if breaks == 5:
             stop = m.start()
             break
     return line_start, stop
