@@ -1746,7 +1746,10 @@ class GatewayBusySessionMixin:
             event, self._delivery_adapter_for(event.source), event.source, text, log_context="Busy-steer"
         )
         if successful_transcripts:
-            return (enriched_text or "").strip(), len(successful_transcripts) >= len(audio_paths)
+            # Count what STT ran on: paths as re-homed or merged meanwhile, a repeated clip once.
+            from gateway.run_inbound_transcription import _dedupe_audio_paths
+            clips = await asyncio.to_thread(_dedupe_audio_paths, self._pending_event_audio_paths(event))
+            return (enriched_text or "").strip(), len(successful_transcripts) >= len(clips)
         return (event.text or "").strip(), False   # re-read: re-homing may have rewritten the caption
 
     @staticmethod
@@ -1846,14 +1849,16 @@ class GatewayBusySessionMixin:
             logger.info("PRIORITY steer image queued: image_input_mode is native session=%s", session_key)
             return ""
         text, stt_ok = await self._busy_steer_text_and_stt_ok(event)
-        if not images:
-            return text   # all voice (pre-#569 behaviour, STT failure included)
         if not stt_ok:
-            # Image + voice note whose STT failed: steering the picture alone would consume the
-            # voice note untranscribed. Queue the whole message; its turn retries STT and vision.
-            logger.info("PRIORITY steer image queued: its voice note was not transcribed session=%s", session_key)
+            # A voice note whose STT failed or came back empty: steering the rest (a picture, another
+            # clip, the empty-text placeholder) would consume the note untranscribed. Queue the whole
+            # message; its turn retries STT and vision.
+            logger.info("PRIORITY steer %s queued: its voice note was not transcribed session=%s",
+                        "image" if images else "voice", session_key)
             self._forget_cached_stt(event)
             return ""
+        if not images:
+            return text
         try:
             block = await asyncio.wait_for(
                 self._describe_busy_steer_images(event, session_key), _BUSY_STEER_IMAGE_DEADLINE_S,
