@@ -1234,21 +1234,19 @@ class Searcher:
         return list(itertools.islice(itertools.filterfalse(self.read_refused, paths), 5))
 
     def may_open(self, path: str) -> bool:
-        """Whether ``path`` is there and the read rules allow it. A link to nothing counts as refused: a profile
-        is known by its folder, so what the link leads to can only be judged while that exists: it is looked
-        for before and after the rules are asked."""
-        def there() -> bool:
-            return not self.shell.host_fs or os.path.exists(self.shell.native_path(path))
+        """Whether to open ``path``, a look-alike of the name that was typed: it is there, it is no link, and the
+        read rules allow it. A link can lead to a refused file only while it is opened, too briefly for any check
+        to see. A profile is known by its folder, so a file is looked for before and after the rules are asked."""
+        if not self.shell.host_fs:
+            # The answer is a word: a backend that fails can give any exit code, and then the path counts as a link.
+            asked = f"if [ -L {self.shell.quote(path)} ]; then echo link; else echo plain; fi"
+            return not self.read_refused(path) and self.shell.run(asked).stdout.split()[-1:] == ["plain"]
+        native = self.shell.native_path(path)
 
-        return there() and not self.read_refused(path) and there()
+        def plain() -> bool:
+            return os.path.exists(native) and not os.path.islink(native)
 
-    def read_judged(self, path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
-        """``read(path)``, and whether the read rules refuse that file. Asked before and after the read, so a link
-        or a profile that changes meanwhile is caught, and on both spellings a mounted path has."""
-        spellings = {path, self.shell.expand_path(path)}
-        before = any(map(self.read_refused, spellings))
-        found = read(path)
-        return found, before or any(map(self.read_refused, spellings))
+        return plain() and not self.read_refused(path) and plain()
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal

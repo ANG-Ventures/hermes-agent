@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import time
-from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.file_safety import (
     _BLOCKED_PROJECT_ENV_BASENAMES, ReadRules, _resolve_target, deny_key, get_read_block_error, read_rules,
@@ -21,6 +21,7 @@ from agent.file_safety import (
 
 if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
+    from tools.builtin.files.search import Searcher
 
 _SEARCH_SECONDS = 60
 _CHECK_SECONDS = 1  # what a long engine run leaves, to check the rows of a run that was cut short
@@ -352,3 +353,32 @@ def find_refused_prune(shell: "Shell", skip: dict[str, list[str]]) -> str:
     refused_paths = "".join(f"{flag} {shell.quote(path)} -o " for path in paths)
     names = " -o ".join(f"-name {shell.quote(name)}" for name in refused_name_globs())
     return f"\\( {refused_paths}! -type d \\( {names} \\) \\) -prune"
+
+
+# --- one file -----------------------------------------------------------------------------------
+
+
+def _file_facts(found: Any) -> Any:
+    """What a read found out about the file, without its name: the bytes of ``_read_exact_bytes``, or the fields
+    of a ``ReadResult``."""
+    if isinstance(found, tuple):
+        return found[0]
+    return found.content, found.file_size, found.is_binary, found._too_large  # not_found: a dangling link is there
+
+
+def read_judged(searcher: "Searcher", path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
+    """``read(path)``, and whether to keep that file's text private: the read rules refuse it. Asked before and
+    after the read, and on both spellings a mounted path has. A link can lead elsewhere just while it is read
+    (``patch_tool`` has resolved the links there were), so the file it was seen to lead to is judged and read
+    too: any other text is private."""
+    spellings = {path, searcher.shell.expand_path(path)}
+    native = os.path.normpath(searcher.shell.native_path(path))
+    real = os.path.realpath(native) if searcher.shell.host_fs else native
+    linked = os.path.normcase(real) != os.path.normcase(native)
+    if linked:
+        spellings.add(real)
+    private = any(map(searcher.read_refused, spellings))
+    found = read(path)
+    if linked and not private and not getattr(found, "is_image", False):  # known by its name alone, not read
+        private = _file_facts(found) != _file_facts(read(real))
+    return found, private or any(map(searcher.read_refused, spellings))

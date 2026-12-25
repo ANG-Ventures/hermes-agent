@@ -82,13 +82,17 @@ class PatchResult:
     # bytes the edit read ("" when it created the file, None when unknown) and of the bytes it
     # wrote (None when unknown). patch_tool carries a task's full-file baseline across them.
     _writes: list[tuple[str, Optional[str], Optional[str]]] = field(default_factory=list)
-    # The read rules refuse a file this edit read: patch_tool leaves its text out of the reply.
+    # The read rules refuse a file this edit read: patch_tool says only whether the edit was applied.
     _read_refused: bool = False
+    _unread: bool = False  # failed before any file was read, so ``error`` holds no file text
+    _path_reasons: list[str] = field(default_factory=list)  # the parts of ``error`` that hold no file text
+
+    _withheld: Optional[str] = None  # why the reply leaves the file's text out
 
     # Emission order is part of the output contract.
     _DICT_FIELDS: ClassVar[tuple] = (
         "diff", "files_modified", "files_created", "files_deleted",
-        "lint", "lsp_diagnostics", "error",
+        "lint", "lsp_diagnostics", "error", "_withheld",
     )
 
     def to_dict(self) -> dict:
