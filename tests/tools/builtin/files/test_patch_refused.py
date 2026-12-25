@@ -257,6 +257,7 @@ def test_the_other_files_of_a_patch_keep_their_errors(work, lane):
         f"*** Move File: {plain} -> {work / 'm.toml'}\n" + _update(work / "m.toml", "-a\n-a\n+= 1"): "TOMLDecodeError",
         _update(blob, "-a\n+x"): "inary",
         _update(folder, "-a\n+x"): "regular file",
+        _update(work / "none.txt", "-a\n+x"): "not found",
     }
     for body, reason in cases.items():
         first = _v4a(body)
@@ -271,6 +272,8 @@ def test_the_other_files_of_a_patch_keep_their_errors(work, lane):
         if "Move" not in body and "Delete" not in body:  # these change the disk once the guess is right
             assert _v4a(_update(env, "-ZZZ\n+DB=SECRETdb"), body) == wrong
         assert "SECRET" not in json.dumps(wrong) and env.read_text(encoding="utf-8") == ENV
+    reply = _v4a(_update(env, "-nope\n+x"), _update(plain, " a"))  # it did ask for a change
+    assert reply["error"] == _v4a(_update(env, "-nope\n+x"))["error"], reply
     # A file the refused text is moved to is not one of the others.
     reply = _v4a(f"*** Move File: {env} -> {work / 'x.txt'}", _update(work / "x.txt", "-nope\n+x"), _update(plain, "-no\n+x"))
     assert "hunk 1 (no hint) not found" in reply["error"] and "x.txt" not in reply["error"], reply
@@ -308,6 +311,27 @@ def test_a_look_alike_that_appears_while_it_is_judged_is_not_opened(work, monkey
     monkeypatch.setattr(Searcher, "read_refused", judge_then_create)
     ops = ShellFileOperations(LocalEnvironment(cwd=str(work)), cwd=str(work))
     assert not ops.searcher.may_open(str(target))
+
+
+@LANES
+def test_a_link_that_only_the_check_sees_elsewhere_is_private(work, monkeypatch, lane):
+    """Both reads agree on the .env here, so the file the link was seen to lead to has to be judged itself."""
+    (work / "ok.txt").write_text("fine\n", encoding="utf-8")
+    link = work / "link.txt"
+    link.symlink_to(work / ".env")
+    judge = Searcher.read_refused
+
+    def judge_elsewhere(self, path, rules=None):
+        link.unlink()
+        link.symlink_to(work / "ok.txt")
+        try:
+            return judge(self, path, rules)
+        finally:
+            link.unlink()
+            link.symlink_to(work / ".env")
+
+    monkeypatch.setattr(Searcher, "read_refused", judge_elsewhere)
+    assert file_tools._get_file_ops("t-check").patch_replace(str(link), "nope", "x")._read_refused
 
 
 @LANES
