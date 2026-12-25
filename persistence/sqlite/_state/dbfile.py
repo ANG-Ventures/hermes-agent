@@ -490,6 +490,15 @@ def _deleted_wal_check_mode() -> str:
     return raw
 
 
+def _scanmark_or_none(call, db_path, *args, **kwargs):
+    """A clean-scan mark only ever saves a scan: whatever goes wrong with it means no mark, never a failed open."""
+    try:
+        return call(db_path, *args, **kwargs)
+    except Exception as exc:
+        logger.debug("deleted-WAL clean-scan mark unavailable for %s: %s", db_path, exc)
+        return None
+
+
 def refuse_deleted_wal_generation(db_path) -> None:
     """Raise if any process holds a deleted WAL/SHM generation for *db_path*; called
     *before* ``sqlite3.connect`` so a second opener cannot mint a replacement WAL inode.
@@ -512,11 +521,11 @@ def refuse_deleted_wal_generation(db_path) -> None:
             holders = []
     if not holders and mode == "scan":
         holders = iter_deleted_sqlite_sidecar_holders(db_path)
-    elif not holders and mode == "registry+scan" and not scanmark.is_marked_clean(db_path):
-        before = scanmark.current_generation(db_path)
+    elif not holders and mode == "registry+scan" and not _scanmark_or_none(scanmark.is_marked_clean, db_path):
+        before = _scanmark_or_none(scanmark.current_generation, db_path, set_tokens=True)
         holders = iter_deleted_sqlite_sidecar_holders(db_path)
         if not holders and not isinstance(holders, darwinfds.UnfinishedScan):
-            scanmark.mark_clean(db_path, before)
+            _scanmark_or_none(scanmark.mark_clean, db_path, before)
     if not holders:
         return
     logger.error(_DELETED_WAL_GENERATION_MSG)
