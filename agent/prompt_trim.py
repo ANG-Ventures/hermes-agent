@@ -65,7 +65,8 @@ def drop_soul_sections(soul: str, headings: tuple[str, ...]) -> str:
         elif not fenced and (match := _HEADING_RE.match(line)):
             title = match.group(1).strip()
             dropping = line.startswith("## ") and title in headings
-            missing.discard(title)
+            if dropping:
+                missing.discard(title)
         if not dropping:
             kept.append(line)
     if missing:

@@ -1,6 +1,5 @@
 """``agent.prompt_trim``: a profile's sessions start without the skills index, and either off switch restores today's
 prompt byte for byte at the next session start."""
-import re
 from unittest.mock import patch
 
 import pytest
@@ -100,9 +99,10 @@ def test_flipping_the_trim_between_turns_never_announces_the_whole_catalog(home)
     assert not stage_skills_index_note(full_agent, trimmed, [])
 
 
-def test_a_renamed_section_stays_and_is_logged(caplog):
-    assert drop_soul_sections(SOUL, ("Voices",)) == SOUL
-    assert re.search(r"no section \['Voices'\]", caplog.text)
+@pytest.mark.parametrize("name", ["Voices", "Smith: SOUL.md"])  # renamed; only a level-1 heading
+def test_a_name_that_is_no_section_removes_nothing_and_is_logged(caplog, name):
+    assert drop_soul_sections(SOUL, (name,)) == SOUL
+    assert f"no section ['{name}']" in caplog.text
 
 
 def test_a_malformed_value_leaves_the_trim_off(home):

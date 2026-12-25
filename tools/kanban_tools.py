@@ -2048,7 +2048,7 @@ def _handle_create(args: dict, **kw) -> str:
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),
                    **({"skill_warning": skill_note} if (skill_note := missing_skill_note(
-                       store.get_task(new_tid))) else {}),
+                       (assignee_remap or {}).get("to", assignee), args.get("body"), skills)) else {}),
                    **({"scope_warning": scope_warning} if scope_warning else {}))
 
 
