@@ -22,7 +22,7 @@ import contextlib
 import contextvars
 import hashlib
 import re
-from typing import Any
+from collections.abc import Iterator
 import threading
 import time
 
@@ -124,6 +124,17 @@ def check_time() -> None:
     budget = _active.get()
     if budget is not None:
         budget.check_time()
+
+
+def iter_matches(pattern: re.Pattern[str], text: str, opening: re.Pattern[str]) -> Iterator[re.Match[str]]:
+    """``pattern.finditer(text)`` for a pattern whose matches all begin where the zero-width *opening* matches,
+    tried at each such place in turn: one search over the whole text cannot be interrupted."""
+    end = 0
+    for at in opening.finditer(text):
+        check_time()
+        if at.start() >= end and (match := pattern.match(text, at.start())):
+            yield match
+            end = match.end()
 
 
 def charge_runs(chars: int) -> None:

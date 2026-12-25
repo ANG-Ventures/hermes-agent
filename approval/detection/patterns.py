@@ -16,7 +16,7 @@ import unicodedata
 from agent.file_safety import SHELL_RC_FILES
 from approval.detection import parser_budget as _parser_budget
 from approval.detection.parser_budget import (
-    _next_unquoted_stop, _scan_backtick_end, _scan_dollar_paren_end, _scan_shell,
+    _next_unquoted_stop, iter_matches, _scan_backtick_end, _scan_dollar_paren_end, _scan_shell,
 )
 from approval.detection.ansi_c import _is_shell_comment_start, expand_ansi_c_quotes
 from approval.detection.git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
@@ -71,6 +71,7 @@ _SECRET_FILE = (
     r'|/etc/(?:shadow|passwd)\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b)'
 )
 _SECRET_VAR = r'\$\{?\w*(?:key|token|secret|passwd|password|credential)\w*\}?'
+_UPLOAD_FLAG_START_RE = re.compile(r"(?<!\S)(?=-)")
 # Flags whose argument becomes a request body / uploaded file. Case-sensitive: curl -D dumps headers, -f fails.
 _UPLOAD_FLAG = (r'(?<!\S)(?:(?-i:-[a-zA-Z]*[dFT])|--data(?:-binary|-raw|-urlencode|-ascii)?|--form(?:-string)?'
                 r'|--upload-file|--json|--post-(?:data|file)|--body-(?:data|file))')
@@ -929,7 +930,12 @@ _PATH_DIRS = r"""(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*"""
 _DIRLESS_FORMS = [
     (r"""\btee\b.*["\']?""" + _PROJECT_SENSITIVE_WRITE_TARGET,
      r"\btee\b.*" + _PROJECT_SENSITIVE_WRITE_TARGET.replace(_PATH_DIRS, "")),
-    (_SECRET_FILE + r"[^|;&\n]*\|", _SECRET_FILE.replace(_PATH_DIRS, "") + r"[^|;&\n]*\|"),
+    # What follows `.env.` may hold separators, and the next separator after it has to be a pipe: it is read one
+    # separator at a time instead of one character at a time.
+    (_SECRET_FILE + r"[^|;&\n]*\|",
+     _SECRET_FILE.replace(_PATH_DIRS, "").replace(
+         r"""\.env(?:\.[^/\s"\'`]+)?)(?![\w-])""",
+         r"""\.env(?:(?![\w-])|\.[^/\s"'`](?:[^/\s"'`|;&]*+[|;&])*?))""") + r"[^|;&\n]*\|"),
 ]
 
 
@@ -937,9 +943,19 @@ def _dirless(pattern: str) -> str:
     return functools.reduce(lambda text, form: text.replace(*form), _DIRLESS_FORMS, pattern)
 
 
+def _upload_pattern(pattern: str) -> re.Pattern[str]:
+    """The credential upload rule, reading a path once: whatever precedes a file name there takes its directories
+    too. Only ``$(`` stops short of a character a directory may hold, a `)`, so the path across it keeps its own."""
+    secret_file = _SECRET_FILE.replace(_PATH_DIRS, "")
+    substitution = r"\$\([^)]*"
+    past_paren = r"""(?:[^\s/"'`]++/)+""" + _PROJECT_ENV_PATH.replace(_PATH_DIRS, "") + r"(?![\w-])"
+    return re.compile(pattern.replace(_SECRET_FILE, secret_file).replace(
+        substitution + secret_file, rf"(?:{substitution}+{past_paren}|{substitution}{secret_file})"), _RE_FLAGS)
+
+
 DANGEROUS_PATTERNS_COMPILED = [
     (_CUSTOM_MATCHERS[d]() if d in _CUSTOM_MATCHERS
-     else re.compile(p, _RE_FLAGS) if d == _CREDENTIAL_UPLOAD_DESCRIPTION  # its every match is looked at
+     else _upload_pattern(p) if d == _CREDENTIAL_UPLOAD_DESCRIPTION  # its every match is looked at
      else Rule(_dirless(p)), d)
     for p, d in DANGEROUS_PATTERNS
 ]
@@ -1029,7 +1045,7 @@ def _normalize_command_for_detection(command: str) -> str:
     command = re.sub(r"''|\"\"", '', command)
     # Collapse $IFS / ${IFS...} (incl. `${IFS:0:1}`) to a space: IFS defaults to whitespace, so `rm${IFS}-rf${IFS}/`
     # runs as `rm -rf /`, and every pattern — incl. the hardline floor — anchors on literal \s between tokens.
-    return re.sub(r'\$\{IFS\b[^}]*\}|\$IFS\b', ' ', command)
+    return _splice(command, [(*match.span(), " ") for match in iter_matches(_IFS_RE, command, _DOLLAR_RE)])
 
 
 def _lower_preserving_flags(command: str) -> str:
@@ -1041,6 +1057,8 @@ def _lower_preserving_flags(command: str) -> str:
     return ''.join(t if t.startswith('-') else t.lower() for t in re.split(r'(\s+)', command))
 
 
+_DOLLAR_RE = re.compile(r"(?=\$)")
+_IFS_RE = re.compile(r"\$\{IFS\b[^}]*\}|\$IFS\b")
 _PARAM_REPLACEMENT_RE = re.compile(r"\$\{[^}/\s]+/[^}/]*/(?P<replacement>[^}]*)\}")
 _PARAM_DEFAULT_RE = re.compile(r"\$\{[^}:}\s]+:-(?P<default>[^}]*)\}")
 _SIMPLE_SHELL_LITERAL_RE = re.compile(r"^[A-Za-z0-9_./:@%+=,-]+$")
@@ -1516,8 +1534,9 @@ def _replace_simple_command_substitutions(word: str) -> str:
 
 def _replace_simple_shell_expansions(word: str) -> str:
     word = _replace_simple_command_substitutions(word)
-    word = _PARAM_REPLACEMENT_RE.sub(lambda match: match.group("replacement"), word)
-    return _PARAM_DEFAULT_RE.sub(lambda match: match.group("default"), word)
+    for expansion_re in (_PARAM_REPLACEMENT_RE, _PARAM_DEFAULT_RE):
+        word = _splice(word, [(*match.span(), match[1]) for match in iter_matches(expansion_re, word, _DOLLAR_RE)])
+    return word
 
 
 # Text up to the next character that means something in each quote state of _scan_shell.
@@ -2025,7 +2044,7 @@ def _iter_dangerous_descriptions(command: str, only: frozenset[str] | None = Non
                 ):
                     yield description
             elif description == _CREDENTIAL_UPLOAD_DESCRIPTION:
-                matches = list(pattern_re.finditer(command_lower))  # ty: ignore[missing-union-attribute]  # a regex row
+                matches = list(iter_matches(pattern_re, command_lower, _UPLOAD_FLAG_START_RE))  # ty: ignore[invalid-argument-type]  # a regex row
                 owner_ranges = _upload_flag_owner_ranges(command_lower) if matches else ([], [])
                 if any(_upload_flag_owned_by_curl_or_wget(owner_ranges, match.start()) for match in matches):
                     yield description

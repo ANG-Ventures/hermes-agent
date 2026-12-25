@@ -70,7 +70,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from approval.detection.parser_budget import check_time
+from approval.detection.parser_budget import check_time, iter_matches
 from cron import script_reader
 
 logger = logging.getLogger(__name__)
@@ -156,19 +156,8 @@ _LIFECYCLE_OPENING_RE = re.compile(r"(?i)(?=hermes|launchctl|systemctl|pkill|kil
 _NAMES_HERMES_RE = re.compile(r"(?i)hermes")
 
 
-def _iter_matches(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
-    """``pattern.finditer(text)`` for the two patterns that begin at a lifecycle word, tried at each such word
-    in turn: one search over the whole text cannot be interrupted, so the scan's time limit is checked here."""
-    end = 0
-    for opening in _LIFECYCLE_OPENING_RE.finditer(text):
-        check_time()
-        if opening.start() >= end and (match := pattern.match(text, opening.start())):
-            yield match
-            end = match.end()
-
-
 def _first_match(pattern: re.Pattern[str], text: str) -> Optional[re.Match[str]]:
-    return next(_iter_matches(pattern, text), None)
+    return next(iter_matches(pattern, text, _LIFECYCLE_OPENING_RE), None)
 
 
 # A lifecycle command wrapped in an ssh invocation targets a *remote* host's
@@ -1094,7 +1083,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # Collapse POSIX shell line-continuations first (#62891) so a multi-line
     # invocation cannot slip past the `[^\\n]*` branches.
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    for match in _iter_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized) if _NAMES_HERMES_RE.search(normalized) else ():
+    for match in iter_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized, _LIFECYCLE_OPENING_RE) if _NAMES_HERMES_RE.search(normalized) else ():
         # ssh-wrapped remote lifecycle commands are legitimate fleet ops.
         if _match_is_ssh_remote(normalized, match.start()):
             continue
