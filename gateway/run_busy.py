@@ -384,14 +384,13 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
 
 def _steer_consent(event: Any, internal: bool) -> Optional[tuple]:
     """``(sender id, his words in each message)`` of a person's steer, from ``inbound_record.sender_words`` alone:
-    ``("",)`` when nobody recorded them or none are his. A merged batch asks for nothing, and any words of his in it
-    may take an earlier request back, so they count as a bare decline."""
+    ``("",)`` when nobody recorded them or none are his. A merged batch asks for nothing and may take an earlier
+    request back, recorded or not, so it counts as a bare decline."""
     try:
         if internal or event is None or getattr(event, "internal", False) or not event.source.user_id:
             return None
-        words = inbound_record.sender_words(event)
-        if getattr(event, "inbound_merged", False):
-            words = (inbound_record.WITHDRAWN,) if any(words) else ()
+        merged = getattr(event, "inbound_merged", False)
+        words = (inbound_record.WITHDRAWN,) if merged else inbound_record.sender_words(event)
         return str(event.source.user_id), words or ("",)
     except Exception:
         return None

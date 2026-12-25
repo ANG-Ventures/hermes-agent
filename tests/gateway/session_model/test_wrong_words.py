@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway import inbound_record
+from gateway.platforms.base import merge_pending_message_event
 from tests.gateway.session_model.test_recorded_words import ASK, M, _check, _got, _source, _telegram_text_then_voice
-from tests.tools.test_session_model_mid_turn_steer import _model_refused, _steer, _turn, _typed, _voice, _voice_rig
+from tests.tools.test_session_model_mid_turn_steer import (
+    _model_refused, _steer, _turn, _typed, _voice, _voice_rig, _voice_steer)
 from tests.tools.test_session_model_speed import _not_a_kanban_worker  # noqa: F401
 from tools.session_model_tool import _BARE_DECLINE
 
@@ -183,7 +185,8 @@ async def test_a_quote_after_a_command_and_the_bots_address(tmp_path, monkeypatc
 @pytest.mark.parametrize("text", ["@" + "/" * 100_000, "@" + "a/" * 50_000, "@a " * 33_000, "@a" + " " * 100_000 + "x",
                                   "/queue " + "@a " * 33_000, "/queue " + "edit 1 " * 14_000, "no, " * 25_000,
                                   "don't switch" + " it" * 33_000 + " x", "don't switch" + ", " * 50_000 + "x",
-                                  "don't" + " " * 100_000 + "x", "don't" + " to that" * 12_500 + " x"],
+                                  "don't" + " " * 100_000 + "x", "don't" + " to that" * 12_500 + " x",
+                                  "don't do" + " that one" * 11_000 + " x"],
                          ids=lambda t: t[:14].strip())
 def test_a_long_message_is_read_in_linear_time(text):
     started = time.process_time()
@@ -233,7 +236,9 @@ async def test_a_queue_edit_is_a_later_message_than_the_items_voice_note(tmp_pat
         "don't switch", "no, do not switch yet.", "/steer don't switch", "/steer @bot don't switch",
         "!queue edit 1 don't switch", "/queue @bot edit 1 don't switch", "/queue edit 1 @bot don't switch",
         "@bot, don't switch", "don't switch, please", "don't switch models", "don't switch to it, please.",
-        "don't switch to that", "Don\u2019t switch to this.", "do not change to that yet", "no, don't", "No, please don't!", "don't")),
+        "don't switch to that", "Don\u2019t switch to this.", "do not change to that yet", "no, don't", "No, please don't!", "don't",
+        "don't do that", "no, don't do it", "don't do it yet", "don't switch to that one")),
+    ("don't do that thing with the lights", True), ("don't do the lights", True),
     ("don't switch the lights off", True), ("don't switch to it yet, first check the lights", True),
     ("no, don't restart the lights", True), ("don't switch to that lamp", True)])
 async def test_a_later_steer_that_only_says_dont_switch(tmp_path, monkeypatch, later, counts):
@@ -247,11 +252,10 @@ async def test_a_later_steer_that_only_says_dont_switch(tmp_path, monkeypatch, l
 
 # A batch of his own quick messages (the REAL batcher) asks for nothing, and takes an earlier request back
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch,recorded,counts", [
-    (("wait", DECLINE), True, False), (("wait", "don't switch"), True, False), (("wait", ASK), True, False),
-    (("wait", DECLINE), False, True),
+@pytest.mark.parametrize("batch,recorded", [
+    (("wait", DECLINE), True), (("wait", "don't switch"), True), (("wait", ASK), True), (("wait", DECLINE), False),
 ], ids=["declined by name", "declined", "asked", "nobody recorded it"])
-async def test_a_batched_steer_takes_the_request_back(tmp_path, monkeypatch, batch, recorded, counts):
+async def test_a_batched_steer_takes_the_request_back(tmp_path, monkeypatch, batch, recorded):
     rig = _voice_rig(tmp_path, monkeypatch, None)
     _r, agent = _turn(rig, "check the tablets")
 
@@ -270,10 +274,22 @@ async def test_a_batched_steer_takes_the_request_back(tmp_path, monkeypatch, bat
     _steer(rig, agent, ASK)
     await steer_batch()
     out = await rig.call(action="set", model=M)
-    assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), out
-    if not counts:
-        _steer(rig, agent, ASK)      # asked again: it counts
-        assert (await rig.call(action="set", model=M)).get("status") == "queued"
+    assert _model_refused(out) and rig.nothing_queued(), out
+    _steer(rig, agent, ASK)      # asked again: it counts
+    assert (await rig.call(action="set", model=M)).get("status") == "queued"
+
+
+@pytest.mark.asyncio
+async def test_a_decline_batched_with_a_voice_clip_takes_the_request_back(tmp_path, monkeypatch):
+    rig = _voice_rig(tmp_path, monkeypatch, "good morning")
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, ASK)
+    event = _typed("don't switch")
+    merge_pending_message_event({rig.ka: event}, rig.ka, _voice(), merge_text=True)
+    assert event.inbound_merged and event.media_urls
+    await _voice_steer(rig, agent, event)
+    out = await rig.call(action="set", model=M)
+    assert _model_refused(out) and rig.nothing_queued(), out
 
 
 # 7. caae18cb58af, ruled by-design: ``>>>`` quotes to the end of the message on every platform, also in a code block
