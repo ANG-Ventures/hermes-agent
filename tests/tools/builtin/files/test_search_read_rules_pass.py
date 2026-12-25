@@ -41,8 +41,12 @@ def paths(home, tmp_path):
         home / "auth.json", home / "profiles" / "one" / "auth.json", home / "profiles" / "one" / "notes.md")]
 
 
+def _filter(result):
+    files_tool._filter_read_blocked_search_results(result, files_tool._search_call("default", "").refuses)
+
+
 def _result(paths):
-    return SearchResult(matches=[SearchMatch(path=p, line_number=n, content="needle") for p in paths for n in (1, 2)],
+    return SearchResult(total_count=4 * len(paths), matches=[SearchMatch(path=p, line_number=n, content="needle") for p in paths for n in (1, 2)],
                         files=list(paths), counts=dict.fromkeys(paths, 2))
 
 
@@ -50,20 +54,20 @@ def test_the_pass_refuses_exactly_what_a_check_per_path_refuses(paths):
     allowed = [p for p in paths if not file_safety.get_read_block_error(p)]
     assert 0 < len(allowed) < len(paths)
     result = _result(paths)
-    omitted = files_tool._filter_read_blocked_search_results(result)
+    _filter(result)
     assert result.files == allowed and list(result.counts) == allowed
     assert [m.path for m in result.matches] == [p for p in allowed for _ in (1, 2)]
-    assert omitted == 4 * (len(paths) - len(allowed))  # rows, not files
+    assert result.total_count <= 4 * len(allowed)
 
 
 def test_the_refused_locations_are_looked_up_once_however_many_rows(paths, monkeypatch):
     lookups = []
     real = file_safety._credential_store_dirs
     monkeypatch.setattr(file_safety, "_credential_store_dirs", lambda **kw: lookups.append(1) or real(**kw))
-    files_tool._filter_read_blocked_search_results(_result(paths * 5))
+    _filter(_result(paths * 5))
     assert len(lookups) == 1
     lookups.clear()
-    files_tool._filter_read_blocked_search_results(SearchResult())
+    _filter(SearchResult())
     assert lookups == []
 
 
@@ -79,7 +83,7 @@ def test_profiles_that_cannot_be_listed_once_do_not_open_the_whole_batch(paths, 
 
     monkeypatch.setattr(Path, "iterdir", iterdir)
     result = _result([secret, *paths])
-    files_tool._filter_read_blocked_search_results(result)
+    _filter(result)
     assert not failures and secret not in result.files
 
 
@@ -98,3 +102,24 @@ def test_a_real_search_looks_the_locations_up_a_fixed_number_of_times(home, tmp_
         return len(lookups)
 
     assert search("few", 2) == search("many", 40)
+
+
+@pytest.mark.parametrize("native", ["1", "0"])
+def test_a_profile_that_appears_while_the_engine_runs_is_refused(home, monkeypatch, native):
+    """The rows are judged by where the refused places are after the engine has answered, not when it started."""
+    from tools.builtin.files import search as file_search
+
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
+    late = home / "profiles" / "late"
+    (home / "notes.txt").write_text("needle")
+    real = file_search._read_rows
+
+    def answered(result, **options):  # the engine has read the file before its folder became a profile's
+        rows = real(result, **options)
+        (late / "vault").mkdir(parents=True, exist_ok=True)
+        (late / "vault" / "x.txt").write_text("needle")
+        return rows._replace(text=rows.text + f"{late}/vault/x.txt\0" + "1:needle\n")
+
+    monkeypatch.setattr(file_search, "_read_rows", answered)
+    out = json.loads(files_tool.search_tool("needle", path=str(home), limit=100))
+    assert out["total_count"] == 1 and "late" not in json.dumps(out)
