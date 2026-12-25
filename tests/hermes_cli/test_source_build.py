@@ -95,7 +95,10 @@ def test_installed_pnpm_does_not_authorize_missing_workspace_dependencies(source
 @pytest.fixture
 def source_checkout(tmp_path, monkeypatch):
     node, pnpm = shutil.which("node"), shutil.which("pnpm")
-    assert node and pnpm, "source-build integration requires node and pnpm"
+    if not (node and pnpm):
+        reason = "source-build integration requires node and pnpm"
+        assert not os.environ.get("CI"), reason  # the CI test job installs both: a skip there hides the suite
+        pytest.skip(reason)
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

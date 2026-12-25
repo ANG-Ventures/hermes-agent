@@ -45,6 +45,12 @@ class _StubAdapter(BasePlatformAdapter):
     async def get_chat_info(self, chat_id):
         return {}
 
+@pytest.fixture(autouse=True)
+def _no_host_wide_fd_scan(monkeypatch):
+    """Each turn opens the delivery ledger, whose default check reads every process's fds: over a second
+    per turn on a host with thousands of processes."""
+    monkeypatch.setenv("HERMES_STATE_DELETED_WAL_CHECK", "registry")
+
 def _make_adapter():
     adapter = _StubAdapter(PlatformConfig(enabled=True, token="t"), Platform.TELEGRAM)
     adapter._send_with_retry = AsyncMock(return_value=None)
@@ -197,7 +203,7 @@ async def test_drain_task_cancellation_releases_session():
         # M1 is the drained follow-up — hang so we can cancel the drain task.
         drain_hit_handler.set()
         try:
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(60)
         except asyncio.CancelledError:
             raise
 
@@ -206,7 +212,7 @@ async def test_drain_task_cancellation_releases_session():
     await adapter.handle_message(_make_event(text="M0"))
 
     # Wait for the drain task to actually start running M1.
-    await asyncio.wait_for(drain_hit_handler.wait(), timeout=2)
+    await asyncio.wait_for(drain_hit_handler.wait(), timeout=20)
 
     # Cancel the drain task mid-handler.
     drain_task = adapter._session_tasks.get(sk)

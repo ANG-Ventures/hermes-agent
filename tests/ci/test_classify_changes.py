@@ -1420,7 +1420,8 @@ def test_every_core_file_defining_an_sdk_export_runs_the_docs_lane():
         for export in (getattr(module, name) for name in module.__all__):
             for owner in inspect.getmro(export) if inspect.isclass(export) else [export]:
                 path = getattr(sys.modules.get(getattr(owner, "__module__", None) or ""), "__file__", None)
-                if path and Path(path).is_relative_to(root):
+                # A base class can come from a dependency, installed in a venv inside the checkout.
+                if path and Path(path).is_relative_to(root) and "site-packages" not in Path(path).parts:
                     sources.add(Path(path).relative_to(root).as_posix())
     assert "hermes_cli/plugin_events.py" in sources
     assert not {path for path in sources if not classify([path])["site"]}

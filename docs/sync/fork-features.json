@@ -22,6 +22,29 @@
     ]
   },
   {
+    "feature": "Claude relay lanes read the previous prompt back from cache on every request, end to end (agent request assembly, relay system relocation, provider cache rule)",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_relay_cache_readback.py"
+    ],
+    "paths": [
+      "agent/prompt_caching.py",
+      "agent/turn_request_assembly.py",
+      "agent/conversation_loop.py",
+      "agent/anthropic_message_convert.py",
+      "agent/anthropic_adapter.py"
+    ],
+    "why": "2026-12-23, parity merge #1312: a three-part system split left the skills index without a cache marker; the relay moves an unmarked system part into the latest user message, so ~43k tokens per call were re-sent uncached and real_miss on claude-alr went from under 2% to 12.7%. No unit test saw it because each side was right alone. A red here means a prompt layout change costs cache on the relay lanes: fix the sender, do not lower FLOOR. Card t_c3902c1d.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_relay_cache_readback.py (RED-proven t_c3902c1d: red on 44c11209411, green on its parent 82f2edfcfe5)"
+  },
+  {
     "feature": "wake headers name their kind from producer metadata: '🔔 kanban wake · review · t_X', '🔔 goal wake · check-in 1/3', loop/delegation/process/restart/watcher/heartbeat/webhook; the card id comes only from card_id metadata, never the wake text",
     "tests": [
       "tests/fork_canaries/test_fork_canary_wake_kind_headers.py",

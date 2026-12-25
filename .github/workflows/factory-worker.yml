@@ -91,7 +91,8 @@ jobs:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       # R3(b) of the fifth outside review: the tools later steps call are resolved once, here, before
-      # anything untrusted runs, to absolute paths owned by root; collect, push and the agent step call them by path.
+      # anything untrusted runs, to absolute paths owned by root; every step that holds the token, collect and the agent
+      # step call them by path.
       # Only the ones a later step reads (FAC_BASH had no reader; gh, which gets GH_TOKEN, is read by path).
       - name: pin the tool paths (git, python3, gh)
         run: |
@@ -136,7 +137,7 @@ jobs:
           if ! { [[ -n $DEFAULT_BRANCH && $DEFAULT_BRANCH != -* ]] && git check-ref-format --branch "$DEFAULT_BRANCH" >/dev/null 2>&1; }; then
             echo "::error::bad default branch"; exit 1
           fi
-          { echo "RESULT=$RUNNER_TEMP/result.json"; echo "AGENT_MODEL=${MODEL:-claude-opus-5-5}"
+          { echo "RESULT=$RUNNER_TEMP/result.json"; echo "AGENT_MODEL=${MODEL:-claude-opus-latest}"
             echo "AGENT_EFFORT=${EFFORT:-medium}"; } >> "$GITHUB_ENV"
 
       # On a public repo anyone can read the run and any signed-in GitHub user can download its artifacts,
@@ -169,7 +170,7 @@ jobs:
           BUDGET: "3"  # 1 + MAX_CRASH_RETRIES of factory/contract.py (test_workflow.py checks they agree)
         run: |
           set -euo pipefail
-          python3 -I - 2>/dev/null <<'PY' || { echo "::error::run budget unreadable, no work done"; exit 1; }
+          "$FAC_PYTHON3" -I - 2>/dev/null <<'PY' || { echo "::error::run budget unreadable, no work done"; exit 1; }
           import datetime, json, os, re, subprocess
           repo, me, n = os.environ["GITHUB_REPOSITORY"], int(os.environ["GITHUB_RUN_ID"]), os.environ["ISSUE_NUMBER"]
           def gh(*args):
@@ -232,8 +233,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          git config user.name "$FACTORY_GIT_NAME"
-          git config user.email "$FACTORY_GIT_EMAIL"
+          "$FAC_GIT" config user.name "$FACTORY_GIT_NAME"
+          "$FAC_GIT" config user.email "$FACTORY_GIT_EMAIL"
           # the token rides in this step's environment only, never in .git/config
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
@@ -241,7 +242,7 @@ jobs:
           # git names the ref in its errors: every git call that takes the branch is silenced, the message is constant.
           # The branch is named in full (refs/heads/...) and the listing must hold exactly that ref: ls-remote matches
           # a pattern against ref suffixes, so `fac-1` alone also finds `feature/fac-1`.
-          rc=0; refs=$(git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" 2>/dev/null) || rc=$?   # the runner's bash has -e
+          rc=0; refs=$("$FAC_GIT" ls-remote --exit-code --heads origin "refs/heads/$BRANCH" 2>/dev/null) || rc=$?   # the runner's bash has -e
           remote=""
           if [ $rc = 0 ]; then
             # $2 and $1 are awk fields, not shell variables
@@ -250,17 +251,17 @@ jobs:
             [ -n "$remote" ] || rc=2
           fi
           if [ $rc = 0 ]; then
-            { git fetch -q origin "refs/heads/$BRANCH" && git switch -q -c "$BRANCH" FETCH_HEAD; } >/dev/null 2>&1 \
+            { "$FAC_GIT" fetch -q origin "refs/heads/$BRANCH" && "$FAC_GIT" switch -q -c "$BRANCH" FETCH_HEAD; } >/dev/null 2>&1 \
               || { echo "::error::could not check out the issue branch"; exit 1; }
           elif [ $rc = 2 ]; then
-            git switch -q -c "$BRANCH" >/dev/null 2>&1 || { echo "::error::could not create the issue branch"; exit 1; }
+            "$FAC_GIT" switch -q -c "$BRANCH" >/dev/null 2>&1 || { echo "::error::could not create the issue branch"; exit 1; }
           else
             echo "::error::could not read the remote branches"; exit 1
           fi
           # what the agent starts from, kept in step outputs (the agent cannot change them): the write scope is
           # checked from base, the push must still contain start, and the push leases the remote branch at start
           # (lease empty: the branch did not exist and must still not)
-          if ! { base=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD) && start=$(git rev-parse HEAD); }; then
+          if ! { base=$("$FAC_GIT" merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD) && start=$("$FAC_GIT" rev-parse HEAD); }; then
             echo "::error::could not read the branch's base"; exit 1
           fi
           lease=""; [ -z "$remote" ] || lease=$start
@@ -300,7 +301,7 @@ jobs:
             why="the checked-out commit is not the reviewed head"
           fi
           if [ -n "$why" ]; then
-            WHY="$why" python3 -I - <<'PY'
+            WHY="$why" "$FAC_PYTHON3" -I - <<'PY'
           import json, os
           json.dump({"job_id": f"{os.environ['ISSUE']}#{os.environ['ATTEMPT']}", "outcome": "stale", "pr_number": None,
                      "question": "", "summary": "stale: " + os.environ["WHY"], "head_sha": ""},
@@ -323,7 +324,7 @@ jobs:
           IN="$RUNNER_TEMP/agent-in"; rm -rf "$IN"; mkdir -p "$IN"
           # contract.md, and answer.md for an operator's `answer:` comment to the previous run's question (the poller
           # passes it; untrusted text), byte for byte from the dispatch inputs
-          python3 -I -c 'import json, os
+          "$FAC_PYTHON3" -I -c 'import json, os
           i = json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8"))["inputs"]
           d = os.environ["RUNNER_TEMP"] + "/agent-in"
           open(d + "/contract.md", "w", encoding="utf-8", newline="").write(i["contract"])
@@ -332,10 +333,10 @@ jobs:
           # the directive is read by the dispatcher's parser module (fence state included), from the workflow's commit
           L="$RUNNER_TEMP/inputs-lib"; rm -rf "$L"; mkdir -p "$L/factory"
           for f in __init__.py write_scope.py; do
-            git --no-replace-objects show "$GITHUB_SHA:factory/$f" > "$L/factory/$f" 2>/dev/null \
+            "$FAC_GIT" --no-replace-objects show "$GITHUB_SHA:factory/$f" > "$L/factory/$f" 2>/dev/null \
               || { echo "::error::could not read the contract parser"; exit 1; }
           done
-          stub=$(python3 -I -c 'import os, sys; sys.path.insert(0, os.environ["RUNNER_TEMP"] + "/inputs-lib")
+          stub=$("$FAC_PYTHON3" -I -c 'import os, sys; sys.path.insert(0, os.environ["RUNNER_TEMP"] + "/inputs-lib")
           from factory import write_scope
           c = open(os.environ["RUNNER_TEMP"] + "/agent-in/contract.md", encoding="utf-8", newline="").read()
           print(write_scope.stub_line(c) or "")') \
@@ -350,12 +351,12 @@ jobs:
           esac
           # the newest commit's trailers when the branch has work past the default branch (a re-run or a fix starts
           # from them)
-          if [ "$(git rev-list --count "refs/remotes/origin/$DEFAULT_BRANCH..HEAD")" != 0 ]; then
-            git log -1 --format='%(trailers)' HEAD > "$IN/trailers.txt"
+          if [ "$("$FAC_GIT" rev-list --count "refs/remotes/origin/$DEFAULT_BRANCH..HEAD")" != 0 ]; then
+            "$FAC_GIT" log -1 --format='%(trailers)' HEAD > "$IN/trailers.txt"
           else
             : > "$IN/trailers.txt"
           fi
-          python3 -I - <<'PY' || { echo "::error::could not read the PR's reviews"; exit 1; }
+          "$FAC_PYTHON3" -I - <<'PY' || { echo "::error::could not read the PR's reviews"; exit 1; }
           import json, os, subprocess
           e, d = os.environ, os.environ["RUNNER_TEMP"] + "/agent-in"
           json.dump({"issue": e["ISSUE"], "kind": e["KIND"], "branch": e["BRANCH"], "attempt": e["ATTEMPT"], "pr": e["PR"],
@@ -363,7 +364,7 @@ jobs:
                     open(f"{d}/job.json", "w"), indent=1)
           if e["KIND"] == "fix":
               def gh(path):
-                  p = subprocess.run(["gh", "api", "--paginate", "--slurp", path], capture_output=True, timeout=120)
+                  p = subprocess.run([e["FAC_GH"], "api", "--paginate", "--slurp", path], capture_output=True, timeout=120)
                   if p.returncode:
                       raise SystemExit(1)
                   return [x for page in json.loads(p.stdout) for x in page]
@@ -397,11 +398,11 @@ jobs:
           mkdir -p factory/canary
           rm -f "factory/canary/${ISSUE}.txt"
           printf '%s attempt %s run %s\n' "$ISSUE" "$ATTEMPT" "$GITHUB_RUN_ID" > "factory/canary/${ISSUE}.txt"
-          git add "factory/canary/${ISSUE}.txt" >/dev/null 2>&1
-          git commit -q -m "factory stub: marker for $ISSUE attempt $ATTEMPT" \
+          "$FAC_GIT" add "factory/canary/${ISSUE}.txt" >/dev/null 2>&1
+          "$FAC_GIT" commit -q -m "factory stub: marker for $ISSUE attempt $ATTEMPT" \
             -m "$(printf 'Factory-Done: stub marker\nFactory-Next: none\nFactory-Notes: stub agent, no model call')" \
             >/dev/null 2>&1 || { echo "::error::commit failed"; exit 1; }  # one paragraph: git reads only the last as trailers
-          python3 -I - <<'PY'
+          "$FAC_PYTHON3" -I - <<'PY'
           import json, os
           json.dump({"job_id": f"{os.environ['ISSUE']}#{os.environ['ATTEMPT']}", "outcome": "success", "pr_number": None,
                      "question": "", "summary": "stub agent: committed one marker file", "head_sha": ""},
@@ -568,7 +569,7 @@ jobs:
               json.dump({"job_id": f"{e['ISSUE']}#{e['ATTEMPT']}", "outcome": "blocked", "pr_number": None,
                          "question": q, "summary": "the job pushed nothing: " + why,
                          "head_sha": e["START"], "branch": e["BRANCH"]}, open(res, "w"))
-              print("::warning::write scope: the work is outside ## Write scope or has a merge; nothing pushed (blocked)")
+              print("::warning::write scope: the work is outside ## Write scope, has a merge or changes a workflow file; nothing pushed (blocked)")
               out.write("push=false\n")
               sys.exit(0)
           def shown(b):
@@ -593,13 +594,13 @@ jobs:
           # every path the push publishes: the branch against its base, and each new commit on its own (a change
           # made and reverted still reaches GitHub in history); a merge commit is refused outright
           merges = git("rev-list", "--min-parents=2", f"{e['START']}..{head}").stdout.split()
-          raw = git("diff", "--name-only", "-z", "--no-renames", e["BASE"], head).stdout
+          raw, new = git("diff", "--name-only", "-z", "--no-renames", e["BASE"], head).stdout, b""
           for c in git("rev-list", f"{e['START']}..{head}").stdout.decode().split():
-              raw += b"\0" + git("diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", c).stdout
+              new += b"\0" + git("diff-tree", "-r", "--no-commit-id", "--name-only", "-z", "--no-renames", c).stdout
           pats = ws.patterns
           # paths stay lossless (surrogateescape): a malformed byte never equals a U+FFFD in the scope
           bad = None if merges else next(
-              (p for p in raw.decode("utf-8", "surrogateescape").split("\0")
+              (p for p in (raw + new).decode("utf-8", "surrogateescape").split("\0")
                if p and not any(write_scope.match(p, s) for s in pats)), None)
           if merges:
               refuse("The work has a merge commit, which the job does not push. May I redo it as plain commits?",
@@ -608,6 +609,12 @@ jobs:
               bad = bad.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
               refuse(f"Write scope: the branch changes {bad[:300]}, outside ## Write scope. May I edit it?",
                      "a changed path is outside the write scope")
+          # the job's token has no `workflows` permission, so GitHub refuses a push whose new commits touch these,
+          # granted or not; pushing anyway is a crash, and a re-run of the agent, every time
+          wf = next((p for p in new.split(b"\0") if p.startswith(b".github/workflows/")), None)
+          if wf is not None:
+              refuse(f"The branch changes {shown(wf)[:300]}, and the job's token may not push workflow files. May I "
+                     "leave that change out, for a person to make?", "a changed path is a workflow file")
           out.write("push=true\n")
           PY
 

@@ -85,15 +85,20 @@ def _one_line(text: str, limit: int) -> str:
 
 
 def _rows(path: Path) -> list[dict]:
-    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. Unreadable or torn raises, except a last row that
-    is still being written: it counts as not there yet."""
+    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. A line that does not parse is skipped. In
+    our own ledger a send whose row failed is not made; on one in the door's ledger the door itself refuses to send."""
     try:
-        *lines, last = path.read_bytes().split(b"\n")
+        lines = path.read_bytes().split(b"\n")
     except FileNotFoundError:
         return []
-    rows = [json.loads(line) for line in lines if line.strip()]
-    with contextlib.suppress(ValueError):
-        rows += [json.loads(last)] if last.strip() else []
+    rows, torn = [], 0
+    for line in lines:
+        try:
+            rows += [json.loads(line)] if line.strip() else []
+        except ValueError:
+            torn += 1
+    if torn:
+        logger.warning("owner reach: skipped %d unfinished row(s) in %s", torn, path)
     return rows
 
 
@@ -350,7 +355,10 @@ class OwnerReach:
         self._beats += 1
         beat = {"pid": os.getpid(), "n": self._beats, "at": self.clock(), "heard_until": self._heard_until,
                 "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event}
-        await asyncio.to_thread(self._write_beat, beat)
+        try:
+            await asyncio.to_thread(self._write_beat, beat)
+        except OSError:  # raised out of ``tick``, it would restart the watcher, which forgets every question
+            logger.exception("owner reach: beat not written; nothing is sent on an old one")
 
     def _write_beat(self, beat: dict) -> None:
         with self._beat_lock:
@@ -381,13 +389,17 @@ class OwnerReach:
             logger.exception("owner reach: the %s row of question %s is not in the ledger", event, key)
 
     def _append(self, event: str, key: str, **fields: Any) -> None:
+        """Takes no lock and changes nothing that is there: it runs on the agent thread and between a text and its call."""
         now = self.clock()
         row = {"at": now, "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "event": event,
                "id": key, "gateway": self.profile, **fields}
+        # The line end in front: a row that another writer left unfinished must not take this one with it.
+        data = ("\n" + json.dumps(row, ensure_ascii=False) + "\n").encode()
         self.dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
         try:
-            os.write(fd, (json.dumps(row, ensure_ascii=False) + "\n").encode())
+            if os.write(fd, data) != len(data):  # a disk that fills up takes a part and reports no error
+                raise OSError(f"owner reach: the {event} row was cut short")
         finally:
             os.close(fd)
 
