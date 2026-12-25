@@ -22,6 +22,7 @@ import json
 import logging
 import time
 import urllib.error
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import partial
@@ -118,8 +119,8 @@ class SyncLoop:
                  now_ms: Callable[[], int] = _now_ms, chunk_bytes: int = CHUNK_BYTES) -> None:
         self._sources, self._state, self._send, self._leases = list(sources), state, send, leases
         self._before_push, self._clock, self._now_ms, self._chunk = before_push, clock, now_ms, chunk_bytes
-        self._waiting: dict[Key, float] = {}    # written since the last push -> when that was noticed
-        self._behind: dict[Key, None] = {}      # what the sweep found, oldest first
+        self._waiting: OrderedDict[Key, float] = OrderedDict()    # written since the last push -> when that was noticed
+        self._behind: OrderedDict[Key, None] = OrderedDict()      # what the sweep found, oldest first
         self._pushed: dict[Key, float] = {}
         self._answered: dict[Key, int] = {}
         self._tree: Optional[tuple[str, dict[str, Any]]] = None    # the tree whose pieces are being sent
@@ -196,9 +197,10 @@ class SyncLoop:
             logger.error("push session=%s: the receiver does not take this batch: %s", session_id, error)
             more = False
         except OSError:     # the others go first next time: one session the receiver chokes on must not hold them
-            for queue in (self._waiting, self._behind):
-                if key in queue:
-                    queue[key] = queue.pop(key)     # type: ignore[assignment]
+            if key in self._waiting:
+                self._waiting.move_to_end(key)
+            if key in self._behind:
+                self._behind.move_to_end(key)
             raise
         except (TypeError, ValueError) as error:    # a value JSON cannot say; the next sweep offers it again
             logger.error("push session=%s: it cannot be sent: %s", session_id, error)
