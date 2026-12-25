@@ -36,7 +36,9 @@ def _serve(args: argparse.Namespace) -> int:
     host, _, port = args.listen.rpartition(":")
     store = CentralStore(args.store, keys)
     try:
-        listen(store, host, int(port)).serve_forever()
+        server = listen(store, host, int(port))
+        print("receiver: {} on {}:{}".format(args.store, *server.server_address[:2]), flush=True)
+        server.serve_forever()
     finally:
         store.close()
     return 0

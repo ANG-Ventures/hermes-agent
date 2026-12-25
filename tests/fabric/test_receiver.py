@@ -547,6 +547,38 @@ def test_the_tails_commands_list_keep_and_purge(store, url, clock, capsys):
         main(["tails", "purge", "--older-than", "soon", "--url", url])
 
 
+def _serve(tmp_path):
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps({key_id: key.hex() for key_id, key in KEYS.items()}), encoding="utf-8")
+    return subprocess.Popen([sys.executable, "-m", "fabric.receiver", "serve", "--store", tmp_path / "central.db",
+                             "--keys", keys, "--listen", "127.0.0.1:0"], cwd=REPO, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+@pytest.mark.platforms("posix")
+def test_serve_is_the_one_writer_and_a_killed_one_can_be_started_again(tmp_path):
+    first = _serve(tmp_path)
+    try:
+        url = "http://" + first.stdout.readline().split(" on ")[1].strip()
+        host = Host("gpu-box", 7)
+        host.write("u1")
+        assert call(url, "push", host.batch(whole=True))["result"] == "applied"
+
+        second = _serve(tmp_path)
+        assert second.wait(timeout=30) != 0 and "StoreLocked" in second.stderr.read()
+        assert call(url, "position", {"session_id": SESSION})["row_count"] == 1
+    finally:
+        first.kill()
+        first.wait(timeout=30)
+    third = _serve(tmp_path)
+    try:
+        url = "http://" + third.stdout.readline().split(" on ")[1].strip()
+        assert call(url, "session", {"session_id": SESSION})["messages"] == host.history()
+    finally:
+        third.kill()
+        third.wait(timeout=30)
+
+
 def test_nothing_runs_until_serve_is_started(tmp_path):
     """The receiver ships off: no caller exists until card FAB-C2, and without `serve` the module opens no file and
     binds no port."""
