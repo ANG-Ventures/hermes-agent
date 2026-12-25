@@ -14,16 +14,19 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+# The libraries as a skip reason writes them: by package name, or by the module that would not import.
+_NAMED = r"(?:discord\.py|python-telegram-bot|PyNaCl|mautrix|numpy|slack[-_]bolt|slack[-_]sdk|mem0(?:ai)?|aiohttp[-_]socks)"
 # A file belongs here when it says it needs a library: by importorskip, or in the words of its skip reason.
 _NEEDS = re.compile(
     r"""importorskip\(\s*["'](?:discord|telegram|mautrix|slack_bolt|slack_sdk|mem0|aiohttp_socks|nacl|numpy)\b"""
-    r"""|(?:discord\.py|python-telegram-bot|PyNaCl|mautrix|numpy)[^"'\n]*(?:not installed|not found|absent)""")
+    r"""|""" + _NAMED + r"""[^"'\n]*(?:not installed|not found|absent)"""
+    r"""|\b(?:requires|needs) (?:the )?(?:real |optional )?""" + _NAMED)
 # These run with the same libraries in the e2e job's "Run messaging-gated gateway cases" step
 # (tests/ci/test_messaging_gated_selection.py).
 _E2E_STEP = re.compile(r"""PathFinder\.find_spec\(\s*["']""")
 # Files that never skip here but take another path with the real discord.py than with the test stand-in.
 _ALSO = ("tests/gateway/test_discord_ask_buttons.py",)
-_LIBRARY = re.compile(r"discord|telegram|mautrix|slack|mem0|aiohttp_socks|nacl|numpy", re.IGNORECASE)
+_LIBRARY = re.compile(r"discord|telegram|mautrix|slack|mem0|aiohttp[-_]socks|nacl|numpy", re.IGNORECASE)
 
 
 def select(repo: Path) -> list[str]:
@@ -48,7 +51,7 @@ def missing_library_skips(junit_dir: Path) -> list[str]:
             if skipped is None:
                 continue
             # the reason only: a whole-file skip carries it in the text, after the path of the file
-            reason = re.sub(r"\S*/\S*", "", f"{skipped.get('message') or ''} {skipped.text or ''}")
+            reason = re.sub(r"\S*/\S*\.py\b", "", f"{skipped.get('message') or ''} {skipped.text or ''}")
             if _LIBRARY.search(reason):
                 out.append(f"{case.get('classname')}::{case.get('name')}: {' '.join(reason.split())}")
     return out

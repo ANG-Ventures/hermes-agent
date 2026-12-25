@@ -10,6 +10,7 @@ distrusts, so an accepted override is always one dispatch honours.
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from pathlib import Path
@@ -1281,6 +1282,36 @@ def test_deferred_journal_keeps_the_event_timestamp(flagship_profiles, proven_op
         conn.backup(snap)
     result = kanban_journal_replay.replay_into(board, snapshot, tmp_path / "replayed.db")
     assert result.events_restored == 0
+
+
+def test_an_event_crossing_a_second_is_not_restored_twice(monkeypatch, tmp_path):
+    """The row and its journal record carry one clock reading. With two, an event written as the second turned was
+    journaled in the next one and replay over a snapshot that holds it added a copy (t_2530efed)."""
+    import sqlite3
+    import time as _time
+
+    from hermes_cli import kanban_journal, kanban_journal_replay
+
+    _journal_env(monkeypatch, tmp_path)
+    start, reads = _time.time(), itertools.count()
+    monkeypatch.setattr(_time, "time", lambda: start + next(reads))  # every reading is a second later
+    with kb.connect() as conn:
+        board = kb._journal_board_slug(conn)
+        task_id = kb.create_task(conn, title="t", assignee=None)
+        kb._append_event(conn, task_id, "edited", {"n": 1})
+        # A raw entry into review leaves a trigger-made event; the handoff writer keeps that row.
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (task_id,))
+        conn.execute("UPDATE task_events SET created_at = created_at - 5 WHERE kind = 'review_requested'")
+        kb._append_event(conn, task_id, "review_requested", {"summary": "ready"})
+        conn.commit()
+        rows = [tuple(r) for r in conn.execute(
+            "SELECT kind, created_at FROM task_events WHERE task_id = ? ORDER BY id", (task_id,))]
+        with sqlite3.connect(str(tmp_path / "snap.db")) as snap:
+            conn.backup(snap)
+    assert [kind for kind, _ in rows].count("review_requested") == 1, rows
+    journal = [(e["kind"], int(e["ts"])) for e in kanban_journal.read_entries(board) if e.get("task_id") == task_id]
+    assert journal == rows
+    assert kanban_journal_replay.replay_into(board, tmp_path / "snap.db", tmp_path / "out.db").events_restored == 0
 
 
 def _journal_kinds(board: str, task_id: str) -> list[str]:

@@ -64,13 +64,15 @@ def test_cleanup_survives_a_missing_temp_dir(tmp_path):
     (subprocess.CompletedProcess("sh", 3, stdout=b"", stderr=b"glob failed"), "exited 3: glob failed"),
 ])
 def test_a_failed_listing_is_logged_once_with_folder_and_reason(tmp_path, monkeypatch, caplog, failure, reason):
-    """t_b3762cd4: it returned no names and no log line, so leftovers piled up unseen."""
+    """t_b3762cd4: it returned no names and no log line, so leftovers piled up unseen.
+
+    Patched at ``run_nofork``: a plain ``subprocess.run`` here forks the whole gateway on macOS (t_2530efed)."""
     def run(*_args, **_kwargs):
         if isinstance(failure, BaseException):
             raise failure
         return failure
 
-    monkeypatch.setattr("terminal_backends.local.subprocess.run", run)
+    monkeypatch.setattr("terminal_backends.local.run_nofork", run)
     assert _names_starting_with(str(tmp_path), "hermes-snap-abc") == []
     [record] = caplog.records
     assert record.levelname == "WARNING"

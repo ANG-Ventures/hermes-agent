@@ -291,8 +291,11 @@ class TestReDoSHardening:
             return best
 
         # Growth in CPU time, not seconds: 4x the text costs about 4x when the scan is linear, 16x when it is
-        # quadratic, on a slow runner as well as on a fast one. Both texts fit one scan chunk (MAX_SCAN_CHARS).
+        # quadratic, on a slow runner as well as on a fast one. The first pair fits one scan chunk (MAX_SCAN_CHARS),
+        # the second (210k and 1.1M characters) spans 4 and 19: about 5x when each chunk is read once, about 19x when
+        # each chunk reads on to the end of the text.
         assert cpu_seconds(8_000) < 10 * cpu_seconds(2_000)
+        assert cpu_seconds(160_000) < 10 * cpu_seconds(30_000)
 
 
     def test_payload_just_inside_cap_is_evaluated(self):
