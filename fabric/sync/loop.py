@@ -28,7 +28,7 @@ from functools import partial
 from typing import Any, NamedTuple, Optional
 
 from fabric.contracts import wire
-from fabric.receiver.service import call
+from fabric.receiver.service import MAX_BODY_BYTES, call
 from persistence import PersistenceError
 from persistence.core.admin import ProfileRepairAdmin, SessionCopyDelta, SessionCopyReader
 
@@ -192,9 +192,14 @@ class SyncLoop:
             more = self._push(source, session_id, started - self._waiting.get(key, started))
         except urllib.error.HTTPError as error:
             if error.code not in (400, 413):
-                raise
+                raise       # not let in: true of every session alike
             logger.error("push session=%s: the receiver does not take this batch: %s", session_id, error)
             more = False
+        except OSError:     # the others go first next time: one session the receiver chokes on must not hold them
+            for queue in (self._waiting, self._behind):
+                if key in queue:
+                    queue[key] = queue.pop(key)     # type: ignore[assignment]
+            raise
         except (TypeError, ValueError) as error:    # a value JSON cannot say; the next sweep offers it again
             logger.error("push session=%s: it cannot be sent: %s", session_id, error)
             more = False
@@ -230,6 +235,8 @@ class SyncLoop:
                 return False
             batch, after = self._batch(source, session_id, lease, sent, delta)
             size = len(json.dumps(batch))
+            if size > MAX_BODY_BYTES:
+                raise ValueError(f"a batch of {size} bytes, the receiver takes {MAX_BODY_BYTES}")
             sent.sure = False
             self._state.put(session_id, sent)
             answer = self._send("push", batch, size)
@@ -365,7 +372,7 @@ class SyncLoop:
             while self._behind:
                 self._offer(next(iter(self._behind)))
         except (OSError, PersistenceError) as error:
-            logger.error("stopped with %d session(s) to go: %s", len(self._behind), error)
+            logger.error("stopped, %d session(s) left: %s", len(self._behind), error)
             return False
         return True
 

@@ -234,6 +234,28 @@ def test_a_silent_receiver_leaves_the_writer_alone_and_gets_the_backlog_when_it_
     assert rig.same() and rig.same("other") and rig.central.tails() == []
 
 
+def test_a_session_the_receiver_cannot_take_does_not_hold_the_others(rig, monkeypatch, caplog):
+    _begin(rig, said("user", "z" * 5000), session="big")
+    _begin(rig)
+    send = rig.send
+
+    def choke(name, args, size):
+        if args["session_id"] == "big" and name == "push":
+            raise TimeoutError("no answer")
+        return send(name, args, size)
+    rig.loop._send = choke
+    rig.run(40)
+    assert rig.same() and rig.copy("big") == []
+    monkeypatch.setattr("fabric.sync.loop.MAX_BODY_BYTES", 4000)        # call() would refuse it with an OSError
+    seed_messages(rig.host.store, SID, said("assistant", "a2"))
+    rig.run(40)
+    assert rig.same() and "session=big: it cannot be sent" in caplog.text
+    monkeypatch.undo()
+    rig.loop._send = send
+    rig.run(320)
+    assert rig.same("big")
+
+
 def test_the_sweep_offers_what_a_push_missed(rig):
     _begin(rig)
     rig.run(2)
