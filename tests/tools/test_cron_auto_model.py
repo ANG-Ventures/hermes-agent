@@ -444,7 +444,7 @@ class TestCreateAutoModelE2E:
     @pytest.mark.parametrize("entrypoint", ["direct", "registry"])
     @pytest.mark.parametrize("action", ["create", "update"])
     @pytest.mark.parametrize("model, expected_provider", [
-        ("gpt-5.5", "openai-codex"),        # openai: base row, not refused
+        ("gpt-5.5", None),                  # openai, no default route since its alias went
         ("gpt-6-sol-900k", None),           # openai, no default route: base row
         ("kimi-k3", None),                  # moonshot: base row
         ("mystery-model-9", None),          # vendor unknown: base row
