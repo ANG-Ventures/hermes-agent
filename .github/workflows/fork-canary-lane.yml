@@ -5,10 +5,12 @@
 # requires every fork fix/restore commit on the branch to add or update a registry row naming its test.
 #
 # A RED lane fails the check on a parity/upstream sync PR and on a push to a sync branch (`parity-classify` decides,
-# by the branch name alone on a push; t_01e8acf0). When the classifier itself fails, so does the check. Anywhere else it
-# is ADVISORY: it prints a warning and its JSON record, and the check stays green. Repository variable
-# FORK_CANARY_GATE: `required` = a RED lane fails the check everywhere; `advisory-all` = the kill switch, advisory
-# on sync PRs too; unset or any other value = the rule above. The registry lint step (ptb lane) ignores it.
+# by the branch name alone on a push; t_01e8acf0). When the classifier itself fails, so does the check. It also fails
+# the check on a push to main, so the fleet's main-red watchers see it (t_b462be94); it blocks nothing there.
+# Anywhere else it is ADVISORY: it prints a warning and its JSON record, and the check stays green. Repository
+# variable FORK_CANARY_GATE: unset = the rule above; `required` = a RED lane fails the check everywhere;
+# `advisory-all` = the kill switch, advisory on sync PRs and main too; any other value = the rule above, but
+# advisory on main. The registry lint step (ptb lane) ignores it.
 name: fork-canary-lane
 
 # path-filter-exempt: a registry `paths` glob can match any file, so every pull request runs the whole lane.
@@ -29,7 +31,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  FORK_CANARY_GATE: ${{ vars.FORK_CANARY_GATE || 'advisory' }}
+  FORK_CANARY_GATE: ${{ vars.FORK_CANARY_GATE || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'required') || 'advisory' }}
   # The matrix extra builds python-olm from source, and its 2023 CMake file is refused by CMake 4 without this.
   CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 

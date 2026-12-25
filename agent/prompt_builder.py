@@ -23,6 +23,7 @@ from hermes_constants import (
     get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override, set_hermes_home_override,
 )
 
+from agent import skills_refresh
 from agent.cache_bounds import publish_lru
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
@@ -1206,10 +1207,7 @@ def drain_truncation_warnings() -> list:
 
 
 # Skills index (two-layer cache: in-process LRU, then disk snapshot).
-# One entry per profile × platform (key carries skills_dir); a multiplexing gateway needs more than a handful.
-# Sized for multi-profile processes: since #86313 the cache key carries a per-profile skills_dir (one entry
-# per profile × platform), so the old cap of 8 could thrash on a gateway multiplexing default + several bots
-# (each miss = full os.walk manifest rebuild). ~32 costs low single-digit MB worst case.
+# One entry per profile × platform (#86313): a multiplexing gateway thrashed at 8; ~32 costs low single-digit MB.
 _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, tuple[str, bool]] = OrderedDict()  # key -> (index, app_gated)
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
@@ -1243,6 +1241,7 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
             _skills_prompt_snapshot_path().unlink(missing_ok=True)
     except OSError as e:
         logger.debug("Could not remove skills prompt snapshot: %s", e)
+    skills_refresh.expire()
 
 
 # Content digests of settled skill files, per scanned root: ``{path: (file_signature, digest)}``. The index is
@@ -1276,6 +1275,7 @@ def _manifest_file_version(path: str, st: os.stat_result, known: dict, seen: dic
     return version
 
 
+@skills_refresh.once_per_pass
 def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
     """File-signature manifest of every SKILL.md and DESCRIPTION.md."""
     manifest: dict[str, list[int]] = {}
@@ -1974,7 +1974,8 @@ def _omitted_headings(content: str, start: int, end: int, limit: int = 15) -> li
     return headings[:limit] + (["..."] if len(headings) > limit else [])
 
 
-def load_soul_md(context_length: Optional[int] = None, home_override: Path | None = None) -> Optional[str]:
+def load_soul_md(context_length: Optional[int] = None, home_override: Path | None = None,
+                 drop_sections: tuple[str, ...] = ()) -> Optional[str]:
     """SOUL.md from HERMES_HOME (identity slot #1), or None.
 
     Callers must pass ``skip_soul=True`` to ``build_context_files_prompt`` so it isn't injected twice.
@@ -1984,6 +1985,8 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
     session_db path). Without it, resolution is ambient — which on a thread that lost the HERMES_HOME
     ContextVar falls back to the launch home and reads the wrong profile's SOUL.md (#50233, same class as
     the skills-index leak fixed in #86313).
+
+    ``drop_sections`` (``agent.prompt_trim``) are removed before the size limit applies, so they use none of it.
     """
     from agent.safe_worker_policy import safe_worker_enabled
     from tools.context import host_feature_enabled
@@ -2019,8 +2022,11 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         except Exception as e:  # unparseable manifest is still a distribution: fail closed
             logger.debug("Could not read distribution manifest next to %s: %s", soul_path, e)
             user_authored = False
-        return _truncate_content(_scan_context_content(content, "SOUL.md", user_authored=user_authored), "SOUL.md",
-                                 context_length=context_length, read_path=str(soul_path))
+        content = _scan_context_content(content, "SOUL.md", user_authored=user_authored)
+        if drop_sections:
+            from agent.prompt_trim import drop_soul_sections
+            content = drop_soul_sections(content, drop_sections)
+        return _truncate_content(content, "SOUL.md", context_length=context_length, read_path=str(soul_path))
     except Exception as e:
         logger.debug("Could not read SOUL.md from %s: %s", soul_path, e)
         return None

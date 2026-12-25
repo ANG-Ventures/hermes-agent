@@ -26,6 +26,7 @@ SKILLS_POINTER = ("## Skills\nSkills are not listed here. Find one with skill_se
                   "skill_view(name) only when it carries domain knowledge you lack for this task.")
 
 _HEADING_RE = re.compile(r"#{1,2} (.+)")
+_FENCE_RE = re.compile(r"\s*`{3,}[^`]*$")  # "```make test```" on one line is inline code, not a fence
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ def drop_soul_sections(soul: str, headings: tuple[str, ...]) -> str:
     missing = set(headings)
     fenced = dropping = False
     for line in soul.splitlines(keepends=True):
-        if line.lstrip().startswith("```"):
+        if _FENCE_RE.match(line):
             fenced = not fenced
         elif not fenced and (match := _HEADING_RE.match(line)):
             title = match.group(1).strip()

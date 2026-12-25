@@ -669,42 +669,48 @@ ORDINARY_PR = ("fix: leftovers of the 2026-12-22 parity merge", "daedalus/leftov
 
 def _run_gate_step(tmp_path, event, gate, lane_rc, classify_rc=0):
     """Runs the workflow's own step body with the env its expressions give ``event``: a (title, head, commits) pull
-    request or the name of a pushed branch. The canary run is faked; the PR classifier is real unless classify_rc."""
+    request or the name of a pushed branch. ``gate`` is the repository variable FORK_CANARY_GATE, "" when it is unset.
+    The canary run is faked; the PR classifier is real unless classify_rc."""
     root = Path(parity_pr_check.__file__).resolve().parents[2]
-    jobs = yaml.safe_load((root / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
-    step = next(s for s in jobs["canary-lane"]["steps"] if s.get("name") == "run the canaries")
+    workflow = yaml.safe_load((root / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))
+    step = next(s for s in workflow["jobs"]["canary-lane"]["steps"] if s.get("name") == "run the canaries")
     if isinstance(event, str):
-        github = {"event_name": "push", "ref_name": event, "event": {}}
+        github = {"event_name": "push", "ref": f"refs/heads/{event}", "ref_name": event, "event": {}}
     else:
         title, head, commits = event
-        github = {"event_name": "pull_request", "ref_name": "1312/merge",
+        github = {"event_name": "pull_request", "ref": "refs/pull/1312/merge", "ref_name": "1312/merge",
                   "event": {"pull_request": {"title": title, "head": {"ref": head}, "commits": commits}}}
-    context = {"github": github, "matrix": {"lane": "files 1/6"}}
+    context = {"github": github, "matrix": {"lane": "files 1/6"},
+               "vars": {"FORK_CANARY_GATE": gate} if gate else {}}
     fake = tmp_path / "python"
     fake.write_text(f'#!/usr/bin/env bash\n[ "$3" = canary-lane ] && exit {lane_rc}\n'
                     f'[ {classify_rc} = 0 ] || exit {classify_rc}\n'
                     f'PYTHONPATH="{root}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
     fake.chmod(0o755)
     return subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True, env={
-        **os.environ, **{k: gha.to_string(gha.render(v, context)) for k, v in step["env"].items()},
-        "HERMES_PYTHON": str(fake), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "FORK_CANARY_GATE": gate}, check=False)
+        **os.environ, **{k: gha.to_string(gha.render(v, context)) for k, v in {**workflow["env"], **step["env"]}.items()},
+        "HERMES_PYTHON": str(fake), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}, check=False)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs the workflow step's bash")
 @pytest.mark.parametrize("event, gate, lane_rc, want, warns", [
-    (SYNC_PR, "advisory", 1, 1, False),
-    (ORDINARY_PR, "advisory", 1, 0, True),
+    (SYNC_PR, "", 1, 1, False),
+    (ORDINARY_PR, "", 1, 0, True),
     (SYNC_PR, "advisory-all", 1, 0, True),
     (ORDINARY_PR, "required", 1, 1, False),
-    (SYNC_PR, "advisory", 0, 0, False),
+    (SYNC_PR, "", 0, 0, False),
     # a push has no PR fields, only the branch name (Prism 5e07f90a0d4e)
+    # main has no sync name: it fails so that the main-red watchers see it (t_b462be94)
+    ("main", "", 1, 1, False),
+    ("main", "", 0, 0, False),
     ("main", "advisory", 1, 0, True),
-    ("parity/fix-atomic-write", "advisory", 1, 0, True),
-    ("sync/upstream-parity-20261222", "advisory", 1, 1, False),
-    ("parity-merge-20260807", "advisory", 1, 1, False),
+    ("main", "advisory-all", 1, 0, True),
+    ("parity/fix-atomic-write", "", 1, 0, True),
+    ("sync/upstream-parity-20261222", "", 1, 1, False),
+    ("parity-merge-20260807", "", 1, 1, False),
     ("sync/upstream-parity-20261222", "advisory-all", 1, 0, True),
 ])
-def test_workflow_gate_blocks_a_red_lane_on_sync_prs_only(tmp_path, event, gate, lane_rc, want, warns):
+def test_workflow_gate_blocks_a_red_lane_on_sync_prs_and_main_only(tmp_path, event, gate, lane_rc, want, warns):
     out = _run_gate_step(tmp_path, event, gate, lane_rc)
     assert out.returncode == want, out.stdout + out.stderr
     assert ("::warning" in out.stdout) is warns
@@ -713,12 +719,12 @@ def test_workflow_gate_blocks_a_red_lane_on_sync_prs_only(tmp_path, event, gate,
 @pytest.mark.skipif(sys.platform == "win32", reason="runs the workflow step's bash")
 def test_workflow_gate_explains_a_classifier_that_failed(tmp_path):
     # Prism c40aa3c5c5fc: `bash -e` ended the step at the assignment, with nothing in the log
-    out = _run_gate_step(tmp_path, ORDINARY_PR, "advisory", lane_rc=1, classify_rc=7)
+    out = _run_gate_step(tmp_path, ORDINARY_PR, "", lane_rc=1, classify_rc=7)
     assert out.returncode != 0
     errors = [line for line in out.stdout.splitlines() if line.startswith("::error")]
     assert len(errors) == 1 and "parity-classify failed (exit 7)" in errors[0] and "could not be classified" in errors[0]
     # a green lane and the kill switch never ask the classifier
-    assert _run_gate_step(tmp_path, ORDINARY_PR, "advisory", lane_rc=0, classify_rc=7).returncode == 0
+    assert _run_gate_step(tmp_path, ORDINARY_PR, "", lane_rc=0, classify_rc=7).returncode == 0
     assert _run_gate_step(tmp_path, SYNC_PR, "advisory-all", lane_rc=1, classify_rc=7).returncode == 0
 
 

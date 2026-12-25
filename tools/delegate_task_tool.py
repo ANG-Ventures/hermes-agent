@@ -4,6 +4,7 @@ model-sent call and the registration. ``agent.subagents.spawn.delegate_task`` do
 from typing import Any
 
 from agent.subagents import config as delegate_tool_config
+from agent.subagents.results_folder import KEEP_DAYS, MAX_BYTES, MAX_FILES
 from agent.subagents.spawn import delegate_task
 from agent.subagents.config import _get_max_concurrent_children, _get_max_spawn_depth, _get_orchestrator_enabled
 from tools.delegate_tool_tasks import _MAX_TASK_IMAGES
@@ -259,6 +260,13 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                             "Only with placement='studio': what this child needs that exists only on this host. Required "
                             "(non-blank) when delegation.pool_placement is default; shown in the dispatch reply and "
                             "the child's goal.",
+                        ),
+                        "results_folder": _p(
+                            "string",
+                            "Optional. A short name (not a path) for a folder of result files kept after this child "
+                            "ends; its workspace may be deleted. The child is told where to write, its result lists the "
+                            f"path and files. Limit {MAX_BYTES // (1024 * 1024)} MB and {MAX_FILES} files; pruned "
+                            f"after {KEEP_DAYS} days.",
                         ),
                         "sign_grant": _p(
                             "object",

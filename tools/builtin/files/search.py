@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules
+from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules, read_rules_for_pass
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 import pm
@@ -936,7 +936,8 @@ class Searcher:
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path)]
+            rules = read_rules_for_pass() if records else None  # after this run's output, so it is never older than what it judges
+            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path, rules)]
             if len(allowed) >= limit or len(records) + unreadable < fetch:
                 return dict(allowed[:limit]), rows.exit_code
             if time.monotonic() >= deadline:

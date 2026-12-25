@@ -53,7 +53,7 @@ def kanban_home(tmp_path, monkeypatch):
 
 
 def _create(session: str) -> str:
-    out = kc.run_slash(f'--board default create "card" --assignee worker1 --session {session}')
+    out = kc.run_slash(f'--board default create "card" --assignee default --session {session}')
     m = re.search(r"Created\s+(t_[0-9a-f]+)\b", out)
     assert m, out
     return m.group(1)

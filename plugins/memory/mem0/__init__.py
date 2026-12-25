@@ -1824,27 +1824,38 @@ class Mem0MemoryProvider(MemoryProvider):
         """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
 
         Returns a list of vectors aligned to ``texts``, or None on any failure (the
-        caller fails-open to WRITE). Uses the OpenAI embeddings REST API directly with
-        the key already in the runtime env — no new dependency, no SDK.
+        caller fails-open to WRITE). Posts to the fleet embeddings door when the profile sets
+        both OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY, else to api.openai.com. A door failure is
+        never retried direct: that would move the spend back onto the shared OpenAI key.
         """
         import urllib.request as _u
         # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
         try:
+            door = (get_secret("OPENAI_ELR_BASE_URL", "") or "").strip().rstrip("/").removesuffix("/v1")
+            door_key = (get_secret("OPENAI_ELR_KEY", "") or "").strip()
             key = get_secret("OPENAI_API_KEY", "") or ""
         except UnscopedSecretError:
-            key = ""
-        key = key or (self._config.get("openai_api_key", "") if self._config else "")
+            door = door_key = key = ""
+        via_door = bool(door and door_key)
+        url = "https://api.openai.com/v1/embeddings"
+        if via_door:
+            url, key = f"{door}/c/dedup/v1/embeddings", door_key
+        else:
+            key = key or (self._config.get("openai_api_key", "") if self._config else "")
         if not key or not texts:
             return None
         model = (self._config.get("dedup_embed_model") if self._config else None) or "text-embedding-3-small"
         body = json.dumps({"model": model, "input": list(texts)}).encode("utf-8")
-        req = _u.Request("https://api.openai.com/v1/embeddings", data=body, method="POST",
-                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
+            req = _u.Request(url, data=body, method="POST",
+                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
             with _u.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             return [d["embedding"] for d in data.get("data", [])]
-        except Exception:
+        except Exception as e:
+            if via_door:  # type and status only: an invalid-header error's text quotes the key
+                logger.warning("mem0: embeddings door failed (%s %s); duplicate check compared text only",
+                               type(e).__name__, getattr(e, "code", ""))
             return None
 
     @staticmethod

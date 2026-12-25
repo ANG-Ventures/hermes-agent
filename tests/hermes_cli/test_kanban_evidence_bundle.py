@@ -49,7 +49,7 @@ def _set_policy(board, value):
     board["policy"].write_text(json.dumps({"dispatch_evidence_bundle": value}), encoding="utf-8")
 
 
-def _card(board, body, assignee="test-worker"):
+def _card(board, body, assignee="default"):
     conn = board["kbc"].connect()
     try:
         tid = board["kb"].create_task(conn, title="card", body=body, assignee=assignee)

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any, NoReturn
 
+from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS
+
 
 def _read_only(*_args: Any, **_kwargs: Any) -> NoReturn:
     raise TypeError("review_signals is read-only")
@@ -28,6 +30,36 @@ class ReviewSignals(dict):
 
     def __reduce__(self):
         return (ReviewSignals, (dict(self),))
+
+
+def machine_turns_count() -> bool:
+    """``auxiliary.background_review.count_machine_turns`` (default and fail-open: True)."""
+    from agent.background_review import _background_review_task_config
+    from utils import is_truthy_value
+
+    return is_truthy_value(_background_review_task_config().get("count_machine_turns"), default=True)
+
+
+def prior_counted_turns(history: list[Any]) -> int:
+    """The user turns of a restored ``history`` that advance the memory counter."""
+    skipped = frozenset() if machine_turns_count() else MACHINERY_DISPLAY_KINDS
+    return sum(1 for m in history if m.get("role") == "user" and m.get("display_kind") not in skipped)
+
+
+def tick_memory_nudge(agent: Any, display_kind: Any = None) -> bool:
+    """Advance the turn-based memory nudge counter; ``True`` when the review should fire. A turn no person
+    asked for (goal, wake, delegation, job result: ``display_kind``) advances neither this counter nor,
+    through ``_turn_counts_for_review``, the skill counter while ``count_machine_turns`` is off."""
+    agent._turn_counts_for_review = display_kind not in MACHINERY_DISPLAY_KINDS or machine_turns_count()
+    if (agent._turn_counts_for_review
+            and agent._memory_nudge_interval > 0
+            and "memory" in agent.valid_tool_names
+            and agent._memory_store):
+        agent._turns_since_memory += 1
+        if agent._turns_since_memory >= agent._memory_nudge_interval:
+            agent._turns_since_memory = 0
+            return True
+    return False
 
 
 def skill_review_due(agent: Any) -> bool:

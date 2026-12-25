@@ -29,6 +29,7 @@ from tools.skills_tool_setup import (
     SkillReadinessStatus, _build_setup_note, _capture_required_environment_variables,
     _get_required_environment_variables, _is_env_var_persisted, _is_remote_env_backend)
 from agent import skill_utils
+from utils.files import file_signature, mtime_is_racy
 from tools import skills_tool_plugin
 from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
@@ -59,6 +60,7 @@ def clear_skills_cache() -> None:
     with _PARSE_MEMO_LOCK:  # a parse already in flight must not republish after this purge
         _PARSE_MEMO_GEN += 1
         _PARSE_MEMO.clear()
+        _DECLARED_NAMES.clear()
 
 
 def _walk_dir_tree_signature(
@@ -290,10 +292,10 @@ def _category_search_dirs() -> list[Path]:
 def _get_category_from_path(skill_path: Path, *, roots: list[Path] | None = None) -> Optional[str]:
     """``~/.hermes/skills/mlops/axolotl/SKILL.md`` -> ``"mlops"``; active profile dir first
     (respects test monkeypatching), then skills.external_dirs."""
+    above = set(skill_path.parents)  # one hash lookup per root: relative_to() on each took half a catalog scan
     for skills_dir in _category_search_dirs() if roots is None else roots:
-        with suppress(ValueError):
-            if len(parts := skill_path.relative_to(skills_dir).parts) >= 3:
-                return parts[0]
+        if skills_dir in above and len(parts := skill_path.relative_to(skills_dir).parts) >= 3:
+            return parts[0]
     return None
 
 
@@ -332,13 +334,34 @@ def _memo_parse(kind: str, path: Path, text: str, compute):
     return value
 
 
+# {path: (file signature, parsers, declared name)} for settled files, so a lookup stats ~1,600 SKILL.md files instead
+# of opening and reading them. Apart from _PARSE_MEMO, which holds two kinds of entry per file and clears whole.
+_DECLARED_NAMES: dict = {}
+_DECLARED_NAMES_MAX = 16_384
+
+
 def _declared_skill_name(skill_md: Path):
-    """``_safe_frontmatter(skill_md).get("name")`` with the parse memoized by content digest."""
+    """``_safe_frontmatter(skill_md).get("name")``, read again only when the file changed. A file whose timestamps
+    are within a clock tick of now, or any file on Windows (ctime is not a change time there), is always read."""
+    path = str(skill_md)
+    gen = _PARSE_MEMO_GEN
     try:
+        st = os.stat(path)  # before the read: a write in between then costs a re-read, never a stale name
+        signature = (st.st_dev, *file_signature(st))
+        held = _DECLARED_NAMES.get(path)
+        if held is not None and held[0] == signature and all(a is b for a, b in zip(held[1], _parsers_in_effect())):
+            return held[2]
         text = skills_tool_plugin._read_skill_text(skill_md)
     except (OSError, UnicodeError):
         return None
-    return _memo_parse("name", skill_md, text, lambda t: _safe_frontmatter(content=t).get("name"))
+    name = _memo_parse("name", skill_md, text, lambda t: _safe_frontmatter(content=t).get("name"))
+    if os.name != "nt" and not mtime_is_racy(max(st.st_mtime_ns, st.st_ctime_ns)):
+        with _PARSE_MEMO_LOCK:
+            if gen == _PARSE_MEMO_GEN:
+                if len(_DECLARED_NAMES) >= _DECLARED_NAMES_MAX:
+                    _DECLARED_NAMES.clear()
+                _DECLARED_NAMES[path] = (signature, _parsers_in_effect(), name)
+    return name
 
 
 def _catalog_row_fields(text: str) -> tuple:
@@ -401,23 +424,26 @@ def skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
 SESSION_SKILL_GROUPS_FILE = "skill-groups"
 
 
+def session_skill_groups() -> str:
+    """This session's ``skill-groups`` file, ``""`` without one."""
+    try:
+        from gateway.session_context import resolve_current_session_id  # health: allow PLC0415 -- keeps the gateway package out of CLI startup
+        from hermes_constants import get_session_scratch_dir  # health: allow PLC0415 -- read at call time, as before
+        session_id = resolve_current_session_id()
+        scratch = get_session_scratch_dir(session_id, create=False) if session_id else None
+        return "" if scratch is None else (scratch / SESSION_SKILL_GROUPS_FILE).read_text(encoding="utf-8-sig")
+    except (OSError, ImportError, UnicodeDecodeError):
+        return ""
+
+
 def _session_skill_group_dirs(external_dirs: list) -> list:
     """Extra skill dirs THIS session pulled in, read from ``<session scratch>/skill-groups`` (one
     absolute dir per line; written by a terminal child via $HERMES_SESSION_SCRATCH). Session-scoped
     by construction and never touches config. Only a SIBLING of a configured external dir is
     honoured (an unsubscribed group next to subscribed ones), so the file cannot point skill_view
     at an arbitrary tree. Serves skill_view/skills_list only; the system-prompt index is unchanged."""
-    if not external_dirs:
-        return []
-    try:
-        from gateway.session_context import resolve_current_session_id
-        from hermes_constants import get_session_scratch_dir
-        session_id = resolve_current_session_id()
-        scratch = get_session_scratch_dir(session_id, create=False) if session_id else None
-        if scratch is None:
-            return []
-        lines = (scratch / SESSION_SKILL_GROUPS_FILE).read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, ImportError, UnicodeDecodeError):
+    lines = session_skill_groups().splitlines() if external_dirs else []
+    if not lines:
         return []
     parents = {d.resolve().parent for d in external_dirs}
     out: list = []
@@ -515,7 +541,8 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
 def _mark_flat_file_collisions(skills: list[dict[str, Any]], roots) -> None:
     """Set ``_view_ambiguous`` on a redirect target whose bare name skill_view does not resolve to that entry
     because of a legacy flat ``<name>.md``: the catalog resolves SKILL.md files only. Flat files are walked
-    only when some skill declares a redirect. Like skill_view, rglob does not enter symlinked directories."""
+    only when some skill declares a redirect. Like skill_view, the walk enters neither symlinked directories nor
+    a directory skill (its Markdown is package-owned, never a candidate)."""
     targets = {s["_redirect_to"] for s in skills if isinstance(s.get("_redirect_to"), str)}
     entries = {s["load_name"]: s for s in skills if s["load_name"] in targets}
     if not entries:
@@ -523,9 +550,13 @@ def _mark_flat_file_collisions(skills: list[dict[str, Any]], roots) -> None:
     from agent.skill_utils import pick_skill_candidate, skill_candidate_rank
     flats: dict[str, list] = {}
     for tier, root in roots:
-        for flat in root.rglob("*.md"):
-            if flat.stem in entries and _is_legacy_flat_candidate(flat, root):
-                flats.setdefault(flat.stem, []).append((tier, str(root), skill_candidate_rank(flat, root), flat))
+        for folder, dirs, files in os.walk(root):
+            if "SKILL.md" in files and folder != str(root) and os.path.isfile(os.path.join(folder, "SKILL.md")):
+                dirs.clear()
+                continue
+            for flat in (Path(folder, name) for name in (*files, *dirs) if name.endswith(".md")):
+                if flat.stem in entries and _is_legacy_flat_candidate(flat, root):
+                    flats.setdefault(flat.stem, []).append((tier, str(root), skill_candidate_rank(flat, root), flat))
     for name, found in flats.items():
         s = entries[name]
         own = (s["tier"], str(s["root"]), skill_candidate_rank(s["path"], s["root"]), s["path"])
@@ -691,6 +722,22 @@ def _is_package_owned_markdown(path: Path, search_root: Path) -> bool:
     )
 
 
+def _iter_flat_md_py311(directory: str, filename: str):
+    """The Python 3.11 ``rglob`` order for a literal name: a directory's own match, then each child's whole subtree in
+    scandir order. A match must exist (a dangling link is none). A directory that vanishes mid-walk is skipped."""
+    found = os.path.join(directory, filename)
+    if os.path.exists(found):
+        yield Path(found)
+    try:
+        with os.scandir(directory) as it:
+            children = [entry.path for entry in it if entry.is_dir(follow_symlinks=False)]
+    except (FileNotFoundError, NotADirectoryError, PermissionError):  # out of descriptors or an I/O error still raises
+        return
+    for child in children:
+        if not os.path.isfile(os.path.join(child, "SKILL.md")):  # a directory skill owns everything inside it
+            yield from _iter_flat_md_py311(child, filename)
+
+
 def _iter_legacy_flat_md(search_root: Path, filename: str):
     """``search_root.rglob(filename)`` that never enters a directory skill below the root.
 
@@ -698,17 +745,21 @@ def _iter_legacy_flat_md(search_root: Path, filename: str):
     (``_is_package_owned_markdown``) and rejected anyway. On Python 3.13+, this matches CPython
     3.13+'s ``rglob`` walk for a literal name: per directory an ``lexists`` probe (the filesystem's
     own case rule, so case-insensitive on Windows/macOS; directories and dangling links
-    match), a LIFO stack in scandir order, directory symlinks never entered. On Python <3.13, or
+    match), a LIFO stack in scandir order, directory symlinks never entered. On Python 3.11 it matches
+    that version's ``rglob`` (:func:`_iter_flat_md_py311`). On Python 3.12, or
     for anything other than a plain single-component name (glob metacharacters, ``/`` or ``\\``
     separators, drive colons, NUL, a leading dot), this delegates to ``rglob`` itself, so matches,
     order, duplicates, case rules and errors stay exactly ``rglob``'s on every supported Python
     version. Read fresh on every call.
     """
-    if (sys.version_info < (3, 13) or not filename or filename.startswith(".")
+    if (sys.version_info[:2] == (3, 12) or not filename or filename.startswith(".")
             or any(ch in filename for ch in "*?[/\\:\0")):
         yield from search_root.rglob(filename)
         return
     root = str(search_root)
+    if sys.version_info < (3, 12):
+        yield from _iter_flat_md_py311(root, filename)
+        return
     if os.path.lexists(os.path.join(root, filename)):
         yield Path(root, filename)
     stack = [root]

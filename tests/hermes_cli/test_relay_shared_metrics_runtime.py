@@ -1627,6 +1627,7 @@ def test_subagent_agent_boundary_closes_its_own_scope(
         platform="subagent",
         _parent_session_id="parent",
         _session_db=None,
+        _fork_history=None,
         _conversation_root_id=lambda: "parent",
     )
 

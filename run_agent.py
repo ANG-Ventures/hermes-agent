@@ -914,7 +914,8 @@ class AIAgent(
         """Post-turn review entry point: decide WHEN, then spawn.
 
         A review whose runtime is the MANAGED LOCAL llama-server is queued for machine idle (``defer: auto``)
-        instead of hitting the user's GPU mid-session; everything else spawns immediately. ``explicit``
+        instead of hitting the user's GPU mid-session; with ``quiet_seconds`` set every other one waits until
+        this session has been turn-free that long; everything else spawns immediately. ``explicit``
         (/refine, with or without focus) is user-initiated: it bypasses the automatic-only delegate,
         ``enabled`` and idle-defer gates (#87250: ``enabled: false`` stops only automatic forks).
         """
@@ -955,6 +956,11 @@ class AIAgent(
                 from agent.review_idle_queue import QUEUE
                 QUEUE.enqueue(self, _review_queue_key(self), kwargs)
                 return
+            if focus is None and not explicit:
+                from agent.review_idle_queue import QUEUE, review_quiet_seconds
+                if quiet_s := review_quiet_seconds(task_cfg):
+                    QUEUE.enqueue(self, _review_queue_key(self), kwargs, quiet_s=quiet_s)
+                    return
             self._spawn_background_review_now(**kwargs)
 
     def _spawn_background_review_now(self, messages_snapshot: list[dict], review_memory: bool = False,
