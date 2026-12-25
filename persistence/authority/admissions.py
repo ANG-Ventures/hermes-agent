@@ -50,6 +50,7 @@ __all__ = [
     "merged_wait",
     "raise_gate",
     "steer_replayed",
+    "stopped_result",
     "wait_values",
     "wait_view",
 ]
@@ -193,6 +194,12 @@ def wait_view(admission_id: str, held: Mapping[str, Any] | None, status: str, ow
     return AdmissionWait(admission_id=admission_id, owner_epoch=held["epoch"], generation=held["generation"],
                          reason=held["reason"], first_observed_at=held["first_observed_at"],
                          deadline_at=held["deadline_at"], claim_status=status)
+
+
+def stopped_result(cause: str) -> dict[str, Any]:
+    """The stored result of a turn resolved without one whose Stop had a recorded cause (``record_stop_cause``)."""
+    return {"result": {"final_response": "", "messages": [], "interrupted": True, "completed": False,
+                       "interrupt_message": cause}, "usage": {}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +440,10 @@ class AdmissionRepository(Protocol):
         """Drop this claim's wait before its turn continues or stops: epoch (``stale_epoch``); True when a record at ``(epoch, generation)`` was deleted, False when none was (a record of another fence is left alone). ``claim``, ``return_claim``, ``settle`` and ``resolve_unknown`` drop the row's record in their own writes (a returned claim's generation is reused; a resolved row leaves no stale record)."""
         ...
 
+    def record_stop_cause(self, *, epoch: int, admission_id: str, generation: int, cause: str) -> None:
+        """Keep why the owner stopped this claim's turn, for every member of its execution, until the claim ends: the owner may exit before the turn settles. Order: ``cause`` (non-empty text, else ``invalid_params``); epoch; the row (``not_found``); the composite fence of ``settle`` (``stale_generation``). ``claim``, ``return_claim``, ``settle`` and ``resolve_unknown`` drop it in their own writes; ``resolve_unknown`` without a committed ``captured`` first stores ``stopped_result(cause)`` as the member's result."""
+        ...
+
     def compact_api_payloads(self, *, admission_ids: Sequence[str]) -> int:
         """One write: each given row re-read under the candidate predicate and, when ``session_rules.api_payloads.compacted_api_payload`` changes its payload, rewritten with it; ``payload_digest`` is untouched. Returns the rows written."""
         ...
@@ -485,6 +496,10 @@ class AdmissionRepository(Protocol):
 
     def wait(self, *, admission_id: str) -> AdmissionWait | None:
         """The recorded wait of a matching ``started`` or ``unknown`` claim, otherwise ``None``. Writes nothing."""
+        ...
+
+    def stop_cause(self, *, admission_id: str) -> str | None:
+        """The recorded Stop cause of a ``started`` or ``unknown`` row at the generation it was recorded for (a later owner may have adopted the turn), otherwise ``None``; a stored value that does not read is no cause here and in ``resolve_unknown``, with one warning. Writes nothing."""
         ...
 
     def retired_replay(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue') -> AdmissionRecord | None:

@@ -18,13 +18,15 @@ from typing import Any, Literal
 from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
 from persistence.authority.admissions import (
-    SteerEvidence, SteerTransfers, check_batch, check_return_batch, merged_wait, raise_gate, wait_values, wait_view)
+    SteerEvidence, SteerTransfers, check_batch, check_return_batch, merged_wait, raise_gate, stopped_result, wait_values,
+    wait_view)
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
+    STOP_CAUSE_PREFIX,
     WAIT_PREFIX,
     _CANCEL_QUEUED,
     _admission,
@@ -61,7 +63,9 @@ __all__ = [
     "latest_session_admission",
     "list_session_admissions",
     "queue_hold",
+    "read_session_stop_cause",
     "read_session_wait",
+    "record_session_stop_cause",
     "record_session_wait",
     "recover_session_inputs",
     "rehome_queued_inputs",
@@ -255,7 +259,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             claimed['batch'] = ()
             started.append(claimed)
         # A fresh claim starts with no wait: a returned claim's generation is reused, so its record must not read on.
-        _drop_wait(conn, *(member['admission_id'] for member in started))
+        _drop_claim_records(conn, *(member['admission_id'] for member in started))
         started[0]['batch'] = tuple(started[1:])
         return started[0]
     return holder._execute_write(write)
@@ -319,7 +323,7 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
             conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=?,generation=NULL,transcript_mark=NULL "
                          "WHERE admission_id=? AND status='started'", (member_epoch, member_id))
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation - 1, row['target_session_id']))
-        _drop_wait(conn, admission_id, *(member['admission_id'] for member in others))
+        _drop_claim_records(conn, admission_id, *(member['admission_id'] for member in others))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 
@@ -343,7 +347,7 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
                 _store_result(conn, member, result)
             conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                          (outcome, member['admission_id']))
-        _drop_wait(conn, *(member['admission_id'] for member in members))
+        _drop_claim_records(conn, *(member['admission_id'] for member in members))
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
@@ -376,6 +380,50 @@ def _held_wait(conn, admission_id):
 
 def _drop_wait(conn, *admission_ids: str) -> None:
     _delete_meta(conn, *(WAIT_PREFIX + admission_id for admission_id in admission_ids))
+
+
+def _drop_claim_records(conn, *admission_ids: str) -> None:
+    """What was recorded beside a claim ends with it: its wait and its Stop cause."""
+    _delete_meta(conn, *(prefix + admission_id for prefix in (WAIT_PREFIX, STOP_CAUSE_PREFIX)
+                         for admission_id in admission_ids))
+
+
+def _held_stop_cause(conn, row) -> str | None:
+    """The cause recorded for *row*'s own generation; its epoch may have moved on (an adopted turn). A value that
+    does not read is no cause: it labels a turn, and must not keep an unknown one from being discarded."""
+    # As bytes: text that is not UTF-8 would fail the fetch itself.
+    held = conn.execute('SELECT CAST(value AS BLOB) FROM state_meta WHERE key=?',
+                        (STOP_CAUSE_PREFIX + row['admission_id'],)).fetchone()
+    if held is None:
+        return None
+    try:
+        record = json.loads(held[0])
+        generation, cause = record['generation'], _text(record['cause'])
+    except (ValueError, TypeError, KeyError, RecursionError, AuthorityRefusal):
+        logger.warning('Stop cause of admission %s is unreadable; read as none', row['admission_id'])
+        return None
+    return cause if generation == row['generation'] else None
+
+
+def record_session_stop_cause(holder, *, epoch: int, admission_id: str, generation: int, cause: str) -> None:
+    """``AdmissionRepository.record_stop_cause``: beside every member of the claim, under ``settle``'s fence."""
+    _text(cause)
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _current_claim(conn, epoch, admission_id, generation)
+        record = _json({'generation': generation, 'cause': cause})
+        for member in _execution_rows(conn, row):
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                         (STOP_CAUSE_PREFIX + member['admission_id'], record))
+    holder._execute_write(write)
+
+
+def read_session_stop_cause(holder, *, admission_id: str) -> str | None:
+    """``AdmissionRepository.stop_cause``; writes nothing."""
+    with holder._read_ctx() as conn:
+        row = conn.execute("SELECT admission_id, generation FROM session_admissions WHERE admission_id=? "
+                           "AND status IN ('started','unknown')", (admission_id,)).fetchone()
+        return None if row is None else _held_stop_cause(conn, row)
 
 
 def record_session_wait(holder, *, epoch: int, admission_id: str, generation: int,
@@ -604,6 +652,10 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
                 raise AuthorityRefusal('invalid_params')
             for member in members:
                 _store_result(conn, member, stored)
+        else:
+            for member in members:
+                if (cause := _held_stop_cause(conn, member)) is not None:
+                    _store_result(conn, member, stopped_result(cause))
         # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
         close_discarded_turn(holder, conn, row, None if (
             _captured is not None and row['owner_epoch'] == epoch) else notice)
@@ -611,7 +663,7 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         for member in members:
             conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                          (outcome, member['admission_id']))
-        _drop_wait(conn, *(member['admission_id'] for member in members))
+        _drop_claim_records(conn, *(member['admission_id'] for member in members))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)

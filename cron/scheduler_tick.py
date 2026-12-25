@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import logging
 import time
+from typing import Any
 
 from cron import store_health
 from cron.constants import is_recurring
@@ -32,13 +33,14 @@ def _log_tick_yield_once(reason: str) -> None:
 
 
 def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None,
-         headless: bool = False, lane="all", report=None, scan_report=None):
+         headless: bool = False, lane="all", report=None, scan_report=None, named_rows_only=False):
     """``lane`` (cron/lanes.py): ``"all"`` (default, both lanes), ``"agent"`` or ``"script"``.
     ``report``: optional callable that receives exactly one ``cron.lanes.TickOutcome`` per call
     that returns. ``scan_report``: optional callable that receives the lane this tick holds the
     locks for, once the locks are taken (``"agent"`` for an ``"all"`` tick whose
     ``.tick-script.lock`` was busy). The int return is unchanged. ``headless``: see
-    ``_tick_admitted``."""
+    ``_tick_admitted``. ``named_rows_only``: for a second scheduler beside today's one; it runs only
+    the rows whose ``runs_on`` names this computer (cron/runs_on.py)."""
     from hermes_cli.backend_retirement import retirement
     from cron.lanes import LANES, TickOutcome, record_lock_wait
     from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
@@ -69,7 +71,7 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
                 return 0
             return _tick_admitted(
                 verbose, adapters, loop, sync, can_dispatch=can_dispatch, headless=headless,
-                lane=lane, report=_report, scan_report=scan_report)
+                lane=lane, report=_report, scan_report=scan_report, named_rows_only=named_rows_only)
     finally:
         record_lock_wait(f"tick:{lane}", time.monotonic() - started)
 
@@ -162,9 +164,18 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     _sched._maybe_reap_dead_owners()
 
 
+def _due_scan_kwargs(scan_lane: str, named_rows_only: bool) -> dict[str, Any]:
+    """The due scan's lane and row filter: only what differs from its defaults."""
+    scan: dict[str, Any] = {} if scan_lane == "all" else {"lane": scan_lane}
+    if named_rows_only:
+        scan["named_rows_only"] = True
+    return scan
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
-    headless: bool = False, lane: str = "all", report=lambda _outcome: None, scan_report=None):
+    headless: bool = False, lane: str = "all", report=lambda _outcome: None, scan_report=None,
+    named_rows_only: bool = False):
     """Check and run all due jobs. File-locked so only one tick runs at a time (gateway ticker vs
     standalone daemon / manual tick). ``can_dispatch``: optional gate; false leaves due jobs for the
     next allowed tick. ``headless``: the tick runs outside any gateway (system crontab, ``hermes
@@ -238,7 +249,7 @@ def _tick_admitted(
                 _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
         from hermes_cli import studio_agent_pause
-        _scan = {} if scan_lane == "all" else {"lane": scan_lane}
+        _scan = _due_scan_kwargs(scan_lane, named_rows_only)
         if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
             _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
         due_jobs = _sched.get_due_jobs(**_scan)

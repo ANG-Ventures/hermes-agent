@@ -15,7 +15,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
+
+from scripts.ci.classify_changes import classify
 
 ROOT = Path(__file__).resolve().parents[2]
 WF = ROOT / ".github" / "workflows" / "tests.yml"
@@ -60,15 +63,6 @@ def test_slice_writes_junit_and_manifest_and_defers_verdict():
     assert verdict["env"]["BASE_SHA"] == BASE_EXPR
     # Evidence is uploaded before the verdict can fail the job.
     assert _index("test", "Upload per-file junit") < _index("test", "Slice verdict")
-
-
-def test_tests_complete_runs_evidence_gate_with_actions_read():
-    job = _jobs()["tests-complete"]
-    assert job["permissions"] == {"contents": "read", "actions": "read"}
-    st = _step("tests-complete", "Quarantine list lint + evidence gate")
-    assert st["env"]["BASE_SHA"] == BASE_EXPR
-    assert 'git show "$BASE_SHA:scripts/ci/flake_quarantine.py"' in st["run"]
-    assert "check-changes" in st["run"]
 
 
 # ── executing the verdict step's real bytes ─────────────────────────────────
@@ -160,3 +154,54 @@ def test_step_bytes_skipped_tests_step_gates(tmp_path):
     work, base = _world(tmp_path, [], [])
     assert _run_verdict(work, base, outcome="skipped").returncode == 1
     assert _run_verdict(work, base, outcome="success").returncode == 0
+
+
+# ── the evidence gate on the list itself ────────────────────────────────────
+
+LIST = "scripts/ci/flake_quarantine.json"
+
+
+def _gate(orchestrator: str) -> tuple[dict, dict]:
+    job = yaml.safe_load((WF.parent / orchestrator).read_text(encoding="utf-8"))["jobs"]["all-checks-pass"]
+    (step,) = [s for s in job["steps"] if s.get("name") == "Quarantine list lint + evidence gate"]
+    return job, step
+
+
+def _run_gate(orchestrator: str, tmp: Path, base_entries: list, head_entries: list, gh_rc=0):
+    """The step's real bytes in the trusted (base) checkout; ``gh`` serves the head's list."""
+    work, base = _world(tmp, base_entries, base_entries)
+    head = tmp / "head.json"
+    head.write_text(json.dumps({"schema": 1, "entries": head_entries}))
+    (tmp / "bin").mkdir()
+    gh = tmp / "bin/gh"
+    gh.write_text(f'#!/bin/bash\n[[ "$*" == *"/contents/{LIST}?ref=headsha" ]] || exit 9\ncat "{head}"\nexit {gh_rc}\n')
+    gh.chmod(0o755)
+    os.symlink(sys.executable, tmp / "bin/python3")
+    env = {**os.environ, "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "REPO": "o/r",
+           "HEAD_SHA": "headsha", "BASE_SHA": base, "GH_TOKEN": "x"}
+    return subprocess.run(["bash", "-e", "-c", _gate(orchestrator)[1]["run"]], cwd=work, env=env,
+                          capture_output=True, text=True, timeout=60)
+
+
+@pytest.mark.parametrize("orchestrator", ["ci.yaml", "ci-local.yaml"])
+def test_a_change_to_the_list_alone_is_checked_whatever_lanes_are_selected(tmp_path, orchestrator):
+    job, step = _gate(orchestrator)
+    assert classify([LIST])["python"]  # the tests run for it too
+    # No lane, input or other job's result can switch the step or its job off.
+    assert step["if"] == "${{ !cancelled() }}"
+    assert "always()" in job["if"] and "needs." not in job["if"]
+    assert "continue-on-error" not in step  # it blocks
+    assert job["permissions"] == {"contents": "read", "actions": "read"}
+    assert step["env"]["BASE_SHA"] == BASE_EXPR
+    assert step["env"]["HEAD_SHA"] == "${{ inputs.commit || github.sha }}"  # what tests.yml tests
+    r = _run_gate(orchestrator, tmp_path, [], [_entry("tests/test_x.py::test_y")])
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "quarantine evidence gate: RED" in r.stdout
+
+
+def test_evidence_gate_passes_an_unchanged_list_and_fails_without_the_head_list(tmp_path):
+    entries = [_entry("tests/test_x.py::test_y")]
+    for name, gh_rc, ok in (("same", 0, True), ("no-head", 1, False)):
+        (tmp_path / name).mkdir()
+        r = _run_gate("ci.yaml", tmp_path / name, entries, entries, gh_rc)
+        assert (r.returncode == 0) is ok, r.stdout + r.stderr

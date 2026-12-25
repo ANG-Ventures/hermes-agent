@@ -156,6 +156,11 @@ class SQLiteAdmissionRepository:
             return store.clear_session_wait(self._store.holder(), epoch=epoch, admission_id=admission_id,
                                             generation=generation)
 
+    def record_stop_cause(self, *, epoch: int, admission_id: str, generation: int, cause: str) -> None:
+        with refused():
+            store.record_session_stop_cause(self._store.holder(), epoch=epoch, admission_id=admission_id,
+                                            generation=generation, cause=cause)
+
     def rehome_queued(self, *, epoch: int, old_session_id: str, new_session_id: str, principal_prefix: str) -> builtins.list[str]:
         with refused():
             return store.rehome_queued_inputs(self._store.holder(), epoch=epoch, old_session_id=old_session_id,
@@ -232,6 +237,10 @@ class SQLiteAdmissionRepository:
     def wait(self, *, admission_id: str) -> AdmissionWait | None:
         with refused():
             return store.read_session_wait(self._store.holder(), admission_id=admission_id)
+
+    def stop_cause(self, *, admission_id: str) -> str | None:
+        with refused():
+            return store.read_session_stop_cause(self._store.holder(), admission_id=admission_id)
 
     def steer_evidence(self, *, admission_id: str) -> SteerEvidence | None:
         with refused():

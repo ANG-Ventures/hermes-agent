@@ -45,6 +45,24 @@ on:
         type: string
         required: false
         default: ''
+    outputs:
+      # A called workflow whose inner jobs were SKIPPED still reports success, so ci.yaml's
+      # all-checks-pass reads this too (spec §3.7). A failed job already fails the call; this
+      # names required work that neither passed nor failed. A job whose planner failed is not
+      # named: the planner is the fault. Anything but `none` fails the gate, an empty value too.
+      missing:
+        description: Required jobs that were skipped or cancelled, or `none`.
+        value: >-
+          ${{ format('{0}{1}{2}{3}{4}{5}{6}{7}',
+          !contains(fromJSON('["success","failure"]'), jobs.generate.result) && 'generate ' || '',
+          jobs.generate.result != 'failure' && !contains(fromJSON('["success","failure"]'), jobs.test.result) && 'test ' || '',
+          jobs.generate.outputs.own_matrix != '' && !contains(fromJSON('["success","failure"]'), jobs.test-own-runners.result) && 'test-own-runners ' || '',
+          !contains(fromJSON('["success","failure"]'), jobs.ptb-tests.result) && 'ptb-tests ' || '',
+          !contains(fromJSON('["success","failure"]'), jobs.messaging-tests.result) && 'messaging-tests ' || '',
+          inputs.e2e && jobs.generate.result != 'failure' && !contains(fromJSON('["success","failure"]'), jobs.e2e.result) && 'e2e ' || '',
+          inputs.e2e_upgrade && !contains(fromJSON('["success","failure"]'), jobs.e2e-upgrade-plan.result) && 'e2e-upgrade-plan ' || '',
+          inputs.e2e_upgrade && jobs.e2e-upgrade-plan.result != 'failure' && !contains(fromJSON('["success","failure"]'), jobs.e2e-upgrade.result) && 'e2e-upgrade ' || ''
+          ) || 'none' }}
 
 permissions:
   contents: read
@@ -1154,118 +1172,6 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
-
-      - name: Check the checkout is clean
-        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
-        # leaves an untracked or modified file in the checkout is reported here. Runs only when
-        # every earlier step passed: a step that failed midway can leave its own temp files
-        # (a half-extracted download, a worktree its later cleanup never removed).
-        uses: ./.github/actions/check-clean-worktree
-
-  # Required-work aggregate for this workflow. A reusable workflow whose inner
-  # jobs were SKIPPED still reports success to ci.yaml's all-checks-pass, so a
-  # skipped test/e2e (e.g. a broken fallback predicate) would be
-  # skipped-success. This job turns any non-success generate/test/e2e result
-  # into a visible failure (spec §3.7).
-  tests-complete:
-    name: Tests complete
-    needs: [generate, placement, test, test-own-runners, ptb-tests, messaging-tests, e2e, e2e-upgrade-plan, e2e-upgrade]
-    if: always()
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      # Quarantine evidence gate re-derives red->green pairs from the Actions API.
-      actions: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ inputs.commit }}
-          persist-credentials: false
-      - name: Quarantine list lint + evidence gate
-        # Spec I4 (p4 B1): any added / changed / later-until entry must cite
-        # >= 2 red->green pairs that this step RE-DERIVES from the Actions API
-        # (runs exist here, same head_sha, >= 2 distinct days, push /
-        # merge_group / schedule junit naming the node, SHA an ancestor of
-        # main). The checker runs from the BASE ref when the base has it, so a
-        # PR that edits the checker and the list together is still checked by
-        # the old checker.
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
-        run: |
-          checker=scripts/ci/flake_quarantine.py
-          base_args=()
-          if git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
-            if git show "$BASE_SHA:scripts/ci/flake_quarantine.json" > "$RUNNER_TEMP/fq_base.json"; then
-              base_args=(--base "$RUNNER_TEMP/fq_base.json")
-            fi
-            if git show "$BASE_SHA:scripts/ci/flake_quarantine.py" > "$RUNNER_TEMP/fq_base.py"; then
-              checker="$RUNNER_TEMP/fq_base.py"
-            fi
-          fi
-          python3 "$checker" check-changes "${base_args[@]}" \
-            --head scripts/ci/flake_quarantine.json --repo "$REPO"
-      - name: Fail on skipped or failed required tests
-        # Results only: toJSON(needs) carries both matrices (~700 KB) and
-        # exceeds the 128 KB per-env-string limit (E2BIG, run 35892732551).
-        # e2e is a slow lane gated by inputs.e2e (ci.yaml passes the
-        # classifier's answer): required when requested, a skip otherwise.
-        env:
-          GENERATE_RESULT: ${{ needs.generate.result }}
-          TEST_RESULT: ${{ needs.test.result }}
-          E2E_RESULT: ${{ needs.e2e.result }}
-          E2E_REQUESTED: ${{ inputs.e2e }}
-        run: python3 scripts/ci_overflow_placement.py gate
-      - name: Fail on skipped or failed slices on our runners
-        env:
-          OWN_REQUESTED: ${{ needs.generate.outputs.own_matrix != '' }}
-          OWN_RESULT: ${{ needs.test-own-runners.result }}
-        run: |
-          if [ "$OWN_REQUESTED" = true ] && [ "$OWN_RESULT" != success ]; then
-            echo "::error::slices on our runners: result=$OWN_RESULT"
-            exit 1
-          fi
-          echo "slices on our runners: requested=$OWN_REQUESTED result=$OWN_RESULT"
-      - name: Fail on skipped or failed real-PTB tests
-        env:
-          PTB_RESULT: ${{ needs.ptb-tests.result }}
-        run: |
-          if [ "$PTB_RESULT" != success ]; then
-            echo "::error::ptb-tests result=$PTB_RESULT"
-            exit 1
-          fi
-          echo "ptb-tests passed"
-      - name: Fail on skipped or failed messaging-library tests
-        env:
-          MESSAGING_RESULT: ${{ needs.messaging-tests.result }}
-        run: |
-          if [ "$MESSAGING_RESULT" != success ]; then
-            echo "::error::messaging-tests result=$MESSAGING_RESULT"
-            exit 1
-          fi
-          echo "messaging-tests passed"
-      - name: Fail on skipped or failed e2e-upgrade shards
-        # The upgrade shards are gated by inputs.e2e_upgrade (ci.yaml passes
-        # the classifier's answer); when they were requested, a skip is a
-        # wiring bug, not a pass.
-        env:
-          E2E_UPGRADE_REQUESTED: ${{ inputs.e2e_upgrade }}
-          E2E_UPGRADE_PLAN_RESULT: ${{ needs.e2e-upgrade-plan.result }}
-          E2E_UPGRADE_RESULT: ${{ needs.e2e-upgrade.result }}
-        run: |
-          if [ "$E2E_UPGRADE_REQUESTED" != true ]; then
-            echo "e2e-upgrade not requested (plan=$E2E_UPGRADE_PLAN_RESULT, shards=$E2E_UPGRADE_RESULT)"
-            exit 0
-          fi
-          if [ "$E2E_UPGRADE_PLAN_RESULT" != success ] || [ "$E2E_UPGRADE_RESULT" != success ]; then
-            echo "::error::e2e-upgrade requested but plan=$E2E_UPGRADE_PLAN_RESULT shards=$E2E_UPGRADE_RESULT"
-            exit 1
-          fi
-          echo "e2e-upgrade shards passed"
 
       - name: Check the checkout is clean
         # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that

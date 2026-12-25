@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import time
 import sqlite3
 from dataclasses import fields
@@ -19,6 +20,8 @@ from persistence.core.errors import AuthorityRefusal, FenceStale, StaleFenceKind
 
 from .._authority import session_runtime
 from .._real_text import real_as_text
+
+logger = logging.getLogger(__name__)
 
 #: Meta key prefix of a queued replacement binding.
 REPLACEMENT_PREFIX = "gateway.queued_replacement.v1."
@@ -44,6 +47,11 @@ def _terminal_key(admission_id: str) -> tuple[str, str]:
 def _wait_key(admission_id: str) -> tuple[str, str]:
     """Meta key of a claim's recorded wait (``record_wait``)."""
     return ("admission_wait", admission_id)
+
+
+def _stop_cause_key(admission_id: str) -> tuple[str, str]:
+    """Meta key of why the owner stopped a claim's turn (``record_stop_cause``)."""
+    return ("admission_stop_cause", admission_id)
 
 
 def _result_key(admission_id: str) -> tuple[str, str]:
@@ -166,6 +174,23 @@ def drop_wait(authority: dict[str, Any], *admission_ids: str) -> None:
     """Drop each admission's recorded wait (``record_wait``), if any."""
     for admission_id in admission_ids:
         authority["meta"].pop(_wait_key(admission_id), None)
+
+
+def drop_claim_records(authority: dict[str, Any], *admission_ids: str) -> None:
+    """What was recorded beside a claim ends with it: its wait and its Stop cause."""
+    drop_wait(authority, *admission_ids)
+    for admission_id in admission_ids:
+        authority["meta"].pop(_stop_cause_key(admission_id), None)
+
+
+def held_stop_cause(authority: Mapping[str, Any], row: Mapping[str, Any]) -> str | None:
+    """The cause recorded for ``row``'s own generation; a value ``record_stop_cause`` did not write is no cause."""
+    held = authority["meta"].get(_stop_cause_key(row["admission_id"]), (None, None))
+    if not isinstance(held, tuple):
+        logger.warning("Stop cause of admission %s is unreadable; read as none", row["admission_id"])
+        return None
+    generation, cause = held
+    return cause if generation == row["generation"] else None
 
 
 def rows_by_seq(authority: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -86,6 +86,11 @@ class AdmissionReadsMixin:
             return None
         return wait_view(row["admission_id"], held, row["status"], row["owner_epoch"], row["generation"])
 
+    def stop_cause(self, *, admission_id: str) -> str | None:
+        authority = self._committed()
+        row = authority["admissions"].get(rows._bound_id(admission_id))
+        return None if row is None or row["status"] not in ("started", "unknown") else rows.held_stop_cause(authority, row)
+
     def steer_evidence(self, *, admission_id: str) -> SteerEvidence | None:
         return self._committed()["meta"].get(rows._evidence_key(admission_id))
 

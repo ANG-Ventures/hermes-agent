@@ -34,6 +34,7 @@ __all__ = [
     "REPLACEMENT_PREFIX",
     "RESULT_PREFIX",
     "STEERING",
+    "STOP_CAUSE_PREFIX",
     "WAIT_PREFIX",
     "WORKER_PREFIX",
     "check_replaced_input",
@@ -228,6 +229,8 @@ REPLACEMENT_PREFIX = 'gateway.queued_replacement.v1.'
 
 #: A claim's recorded network wait (``AdmissionRepository.record_wait``), beside the queued replacement key.
 WAIT_PREFIX = 'gateway.admission.wait.v1.'
+#: Why the owner stopped a claim's turn (``AdmissionRepository.record_stop_cause``).
+STOP_CAUSE_PREFIX = 'gateway.admission.stop_cause.v1.'
 
 
 def replacement_binding(principal_id: str, session_id: str, request_id: str) -> str:
