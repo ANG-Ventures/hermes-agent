@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
@@ -928,7 +928,7 @@ class Searcher:
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self._read_refused(path)]
+            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path)]
             if len(allowed) >= limit or len(records) + unreadable < fetch:
                 return dict(allowed[:limit]), rows.exit_code
             if time.monotonic() >= deadline:
@@ -1045,22 +1045,18 @@ class Searcher:
             return self._search_files(pattern, path, limit, offset, order)
         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
 
-    def readable_names(self, folder: str, wanted: Callable[[str], bool], *, first: Optional[int] = None,
-                       cwd: Optional[str] = None) -> Iterator[str]:
-        """Names in ``folder`` a "not found" reply may show: the ``wanted`` ones the read rules allow, dotfiles
-        left out. ``first`` bounds how many are listed. A refused folder is not listed: a link in it may
-        point at a file that can be read."""
-        if self._read_refused(folder):
-            return
+    def whole_names(self, folder: str, first: Optional[int] = None, cwd: Optional[str] = None) -> list[str]:
+        """Names in ``folder`` for a "not found" hint: no dotfiles, and none holding a line break, which would
+        read as several. The caller still has to ask ``read_refused`` about each one it shows. A refused
+        folder is not listed: a link in it may point at a file that can be read."""
+        if self.read_refused(folder):
+            return []
         root = f"./{folder}" if folder.startswith("-") else folder
         head = f" | head -n {first}" if first else ""
         listing = _read_rows(self.shell.run(_rows_command(
             f"find -H {self.shell.quote(root)} -mindepth 1 -maxdepth 1 ! -name '.*' -print0"
             f" | {_SWAP_NUL_NEWLINE} | sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
-        for name in map(posixpath.basename, _split_names(listing.text)):
-            # A name holding a line break would read as several.
-            if wanted(name) and name.splitlines() == [name] and not self._read_refused(os.path.join(folder, name)):
-                yield name
+        return [name for name in map(posixpath.basename, _split_names(listing.text)) if name.splitlines() == [name]]
 
     def _path_not_found_result(self, path: str) -> SearchResult:
         """Error result for a missing search root, with nearby-entry suggestions."""
@@ -1071,9 +1067,10 @@ class Searcher:
         parent_check = self.shell.run(f"test -d {self.shell.quote(parent)} && echo yes || echo no", cwd=lookup_cwd)
         if "yes" in parent_check.stdout and basename_query:
             lq = basename_query.lower()
-            candidates = [os.path.join(parent, e) for e in self.readable_names(
-                parent, lambda e: lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]),
-                first=20, cwd=lookup_cwd)]
+            candidates = [
+                os.path.join(parent, e) for e in self.whole_names(parent, first=20, cwd=lookup_cwd)
+                if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
+                and not self.read_refused(os.path.join(parent, e))]
             if candidates:
                 hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
@@ -1187,7 +1184,7 @@ class Searcher:
                 return template.format(paths=named_files(sorted(counts), number=False))
         return None
 
-    def _read_refused(self, path: str) -> bool:
+    def read_refused(self, path: str) -> bool:
         """Whether the read rules refuse ``path`` (as the search backend names it). A hint must
         not name or count such a file: that would confirm guesses about its content. ``path`` is
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
