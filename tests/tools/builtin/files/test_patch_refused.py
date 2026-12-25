@@ -141,6 +141,9 @@ def test_an_error_raised_while_patching_a_refused_file_is_not_quoted(work, monke
     monkeypatch.setattr("tools.builtin.files.operations.fuzzy_find_and_replace", fail)
     for reply in (_replace(work / ".env", "A=1", "A=2"), _v4a(_update(work / ".env", "-A=1\n+A=2"))):
         assert "SECRET" not in json.dumps(reply) and "not applied" in reply["error"], reply
+    # Found to be refused only once the patch read it: patch_tool cannot know then.
+    body = f"*** Begin Patch\n{_update(work / '.env', '-A=1')}\n*** End Patch"
+    assert "SECRET" not in str(file_tools._get_file_ops("t-raise").patch_v4a(body).error)
 
 
 @LANES
