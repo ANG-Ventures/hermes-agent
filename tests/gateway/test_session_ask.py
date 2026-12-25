@@ -70,7 +70,8 @@ def env(tmp_path, monkeypatch):
         return "completed", ANSWER
 
     monkeypatch.setattr(ah, "run_child", child)
-    monkeypatch.setattr(sa, "_LIVE", set())
+    for name, empty in (("_LIVE", set()), ("_OWED", {}), ("_SENT", set()), ("_DELIVERING", set())):
+        monkeypatch.setattr(sa, name, empty, raising=False)
     return SimpleNamespace(runner=runner, store=store, adapter=adapter, asker=asker, target=target, agent=agent,
                            calls=calls, state=sa.new_state(), mp=monkeypatch)
 
@@ -177,7 +178,7 @@ def test_repeated_idempotency_key_returns_the_first_ask(env):
     assert len(env.calls) == 1 and len(env.adapter.turns) == 1
 
 
-def test_restart_mid_ask_falls_back_at_the_next_boot_and_never_forks_twice(env):
+def test_a_restart_called_off_mid_ask_falls_back_and_never_forks_twice(env):
     forks = []
 
     def stopped(*_a):
@@ -187,13 +188,214 @@ def test_restart_mid_ask_falls_back_at_the_next_boot_and_never_forks_twice(env):
 
     env.mp.setattr(ah, "run_child", stopped)
     out = _ask(env)
-    _tick(env)   # a draining gateway leaves it to the next boot
+    _tick(env)   # nothing is sent while the gateway drains
     assert env.adapter.turns == [] and _claim(env, out)["state"] in ah.OPEN_STATES
 
     env.runner._draining = False
     _tick(env)
     assert [chat for chat, _ in env.adapter.turns] == ["200", "100"] and forks == [1]
-    assert "the gateway restarted during the ask" in env.adapter.turns[1][1]
+    assert "called off" in env.adapter.turns[1][1]   # this process never went down: say what happened
+
+
+def _claimed(env, key="ask-open"):
+    """An open claim no task owns, as a restart leaves it."""
+    env.state.claim(key, {
+        "key": key, "delegation_id": key, "state": ah.STATE_RUNNING, "claimed_at": time.time(), "question": "q?",
+        "asker_key": env.asker.session_key, "asker_sid": env.asker.session_id, "asker_at": "discord:100",
+        "target_key": env.target.session_key, "target_sid": env.target.session_id, "target_at": "discord:200"})
+    return key
+
+
+def test_an_ask_open_at_boot_says_the_gateway_restarted(env):
+    _claimed(env)
+    _tick(env)
+    assert [chat for chat, _ in env.adapter.turns] == ["200", "100"]
+    assert "the gateway restarted before an answer was saved" in env.adapter.turns[1][1]
+
+
+def test_the_loop_survives_a_drain_that_is_called_off(env):
+    """A cancelled update pause reopens the same process (restart_when_idle._reopen_after_restart)."""
+    env.mp.setattr(sa, "TICK_S", 0.01)
+    env.runner._draining = True
+    _claimed(env)
+
+    async def go():
+        sa.verb(env.runner, asyncio.get_running_loop())
+        await asyncio.sleep(0.1)
+        assert env.adapter.turns == []   # draining: nothing is sent
+        env.runner._draining = False
+        for _ in range(300):
+            if len(env.adapter.turns) == 2:
+                break
+            await asyncio.sleep(0.01)
+        for task in list(env.runner._background_tasks):
+            task.cancel()
+
+    asyncio.run(go())
+    assert [chat for chat, _ in env.adapter.turns] == ["200", "100"]
+    assert env.state.get_claim("ask-open")["state"] == ah.STATE_TERMINAL
+
+
+def _row(env, key, text, **kw):
+    return {"claim_key": key, "parts": ["asker"], "asker_text": text, "created_at": time.time(),
+            "target_key": env.target.session_key, "asker_key": env.asker.session_key, **kw}
+
+
+def test_an_answer_delivered_while_the_tick_works_on_another_is_not_sent_again(env):
+    env.state.put_handback("ask-1", _row(env, "ask-1", "OLD"))
+    env.state.put_handback("ask-2", _row(env, "ask-2", "ANSWER-2"))
+    real, nested = env.adapter.handle_message, []
+
+    async def handle(event):
+        if not nested:   # the tick is on its first row; the ask's own task delivers the other one now
+            nested.append(1)
+            await sa.deliver(env.runner, env.state, "ask-2" if event.text == "OLD" else "ask-1")
+        await real(event)
+
+    env.adapter.handle_message = handle
+    asyncio.run(sa.deliver(env.runner, env.state))
+    assert sorted(text for _, text in env.adapter.turns) == ["ANSWER-2", "OLD"] and env.state.handbacks() == {}
+
+
+def test_an_ask_answered_after_the_tick_read_its_claims_gets_no_fallback(env):
+    key = _claimed(env)
+    stale = env.state.claims()
+    asyncio.run(sa._finish(env.runner, env.state, stale[key], {"answer": ANSWER, "cut_at": None}))
+    env.mp.setattr(env.state, "claims", lambda: stale)
+    _tick(env)
+    [(chat, text)] = env.adapter.turns
+    assert chat == "100" and "kind=fork-answer" in text
+    assert env.state.get_claim(key)["outcome"] == "answered"
+
+
+def _broken_once(env, name, when=lambda *a, **kw: True):
+    real, left = getattr(env.state, name), [1]
+
+    def call(*a, **kw):
+        if left and when(*a, **kw):
+            left.pop()
+            raise OSError(28, "No space left on device")
+        return real(*a, **kw)
+
+    env.mp.setattr(env.state, name, call)
+
+
+def test_one_failed_state_write_does_not_lose_the_answer(env):
+    _broken_once(env, "update_claim", lambda *a, **kw: kw.get("state") == ah.STATE_TERMINAL)
+    out = _ask(env)
+    assert env.adapter.turns == []
+    _tick(env)
+    [(chat, text)] = env.adapter.turns
+    assert chat == "100" and "kind=fork-answer" in text and ANSWER in text and "restarted" not in text
+    assert _claim(env, out)["outcome"] == "answered" and len(env.calls) == 1
+
+
+def test_a_failed_write_after_a_delivery_does_not_send_it_again(env):
+    _broken_once(env, "update_handback")
+    _ask(env)
+    _tick(env)
+    _tick(env)
+    assert [chat for chat, _ in env.adapter.turns] == ["100"] and env.state.handbacks() == {}
+
+
+def test_a_broken_target_profile_blocks_neither_the_answer_nor_the_give_up(env):
+    real = GatewayRunner._async_profile_scope_for_source
+
+    def scope(source):
+        if env.calls and str(source.chat_id) == "200":
+            raise RuntimeError("profile is gone")
+        return real(env.runner, source)
+
+    env.runner._async_profile_scope_for_source = scope
+    _ask(env)
+    assert [chat for chat, _ in env.adapter.turns] == ["100"] and ANSWER in env.adapter.turns[0][1]
+    [(key, row)] = env.state.handbacks().items()
+    assert row["parts"] == ["note"]
+
+    env.adapter.refuse = 1   # nor does it go out as a turn
+    env.state.update_handback(key, created_at=time.time() - ah.DEAD_LETTER_AFTER_S - 1)
+    _tick(env)
+    assert env.state.dead_letters()[key]["parts"] == ["note"]
+    _tick(env)
+    _tick(env)
+    [_, (chat, text)] = env.adapter.turns
+    assert chat == "100" and key in text and "kind=gave-up" in text and len(text.splitlines()) == 1
+    assert env.state.handbacks() == {}
+
+
+def test_giving_up_on_the_queued_wake_is_told_once_and_ends(env):
+    env.runner._agent_cache.clear()
+    env.mp.setattr(ah, "retry_delay", lambda n: 0.0)
+    env.adapter.refuse = 99
+    out = _ask(env)
+    env.state.update_handback(out["ask_id"], created_at=time.time() - ah.DEAD_LETTER_AFTER_S - 1)
+    _tick(env)
+    [(notice, row)] = env.state.handbacks().items()
+    assert "never reached the target" in row["asker_text"]
+    env.state.update_handback(notice, created_at=time.time() - ah.DEAD_LETTER_AFTER_S - 1)
+    _tick(env)   # an asker that cannot be reached either: no notice about the notice
+    assert env.state.handbacks() == {} and set(env.state.dead_letters()) == {out["ask_id"], notice}
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_a_verb_timeout_is_an_id_or_a_refusal_never_both(env, saved):
+    """A client told "not taken" sends the question itself, so the ask must not also run."""
+    env.mp.setattr("gateway.control_socket.WAKE_SERVER_TIMEOUT", 0.3)
+    env.mp.setattr(sa, "enabled", lambda: True)
+    release, real = threading.Event(), sa._claim
+
+    def slow(*args):
+        if saved:
+            out = real(*args)
+            release.wait(5)
+            return out
+        release.wait(5)
+        return real(*args)
+
+    env.mp.setattr(sa, "_claim", slow)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        handler = sa.verb(env.runner, loop)
+        out = await asyncio.to_thread(handler, {"asker": env.asker.session_id, "target": env.target.session_id,
+                                                "question": "q?"})
+        release.set()
+        for _ in range(30):
+            await asyncio.sleep(0.01)
+        await sa.tick(env.runner, env.state)
+        for task in list(env.runner._background_tasks):
+            task.cancel()
+        return out
+
+    out = asyncio.run(go())
+    if saved:
+        assert "refused" not in out and env.state.get_claim(out["ask_id"])["outcome"] == "answered"
+        assert len(env.adapter.turns) == 1
+    else:
+        assert out["refused"] == "timeout" and "nothing was sent" in out["error"]
+        assert env.state.claims() == {} and env.adapter.turns == [] and env.calls == []
+
+
+def test_a_child_is_found_by_its_own_id_not_by_one_in_the_question(env):
+    from agent.subagents import registry as reg
+
+    def goal(ask_id, question):
+        return sa.build_goal({"delegation_id": ask_id, "asker_sid": "s", "question": question})
+
+    wake = ah.build_goal({"delegation_id": "del-1", "verdict_nonce": "n", "task_id": "t_1", "wake_text": "see del-2"})
+    records = {"a": goal("ask-aaa", "what became of ask-bbb and del-1?"), "b": goal("ask-bbb", "q"), "w": wake}
+    env.mp.setattr(reg, "_active_subagents", {k: {"subagent_id": k, "goal": g} for k, g in records.items()})
+    assert ah.find_live_child("ask-bbb")["subagent_id"] == "b"
+    assert ah.find_live_child("ask-aaa")["subagent_id"] == "a"
+    assert ah.find_live_child("del-1")["subagent_id"] == "w"
+    assert ah.find_live_child("del-2") is None and ah.find_live_child("ask-aa") is None
+
+
+def test_an_answer_that_is_only_a_card_comment_is_no_answer(env):
+    env.mp.setattr(ah, "run_child", lambda *a: (
+        "completed", "<<<CARD-COMMENT t_00000000>>>\ntext\n<<<END-COMMENT>>>"))
+    _ask(env, question="status of t_00000000?")
+    assert "kind=fallback-queued-wake" in env.adapter.turns[1][1] and "no answer text" in env.adapter.turns[1][1]
 
 
 def test_note_waits_for_the_target_to_be_between_turns_then_lands_once(env):

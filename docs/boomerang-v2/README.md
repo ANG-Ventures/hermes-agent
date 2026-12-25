@@ -111,13 +111,20 @@ have to reach it in its queue. Entry: control-socket verb `ask` (`gateway/sessio
   target's last completed turn. It may call only `FORK_TOOLS` (reading tools; no terminal, writes, sends,
   card verbs or `tool_call` bridge). The parent's schemas still ride for the cache; any other name is refused.
 - **Asker** gets a wake. First line: `[session ask] <ask id> target=<session id> cut=<time> kind=<kind>`, kind
-  `fork-answer`, `fallback-queued-wake` or `no-answer` (safety refusal, or the target is gone).
+  `fork-answer`, `fallback-queued-wake` or `no-answer` (safety refusal, or the target is gone). A delivery that
+  fails for 24 h is given up: the asker gets one `kind=gave-up` line, the texts stay under `dead_letters`.
 - **Target** gets one history row (`[session ask handled] ...`, question and answer): no model call, written
   between its turns, cached agent kept. Never between turns for 15 min: sent as a queued turn instead.
 - **No fork** (refused, no live agent, failed, 10 min passed, gateway restarted): the question goes to the
   target as an ordinary queued wake and the asker is told why. Never a fold or a brief-only child.
 - **Refused, nothing sent:** `in_flight` (one open ask per asker and target; the first id is returned), `gate`
-  (capped lane or paused dispatcher), `off`, `no_asker`, `no_target`, `usage`, `stopping`.
+  (capped lane or paused dispatcher), `off`, `no_asker`, `no_target`, `usage`, `stopping`, `timeout` (not saved
+  within 20 s; it can no longer run). An ask that was saved is answered with its id, however late.
 - One card comment at most, posted by the gateway, only on a card id the question names.
+- **Accepted limits:** the fork has no `kanban_list` (its handler writes). A fork still being built at the 10 min
+  cancel may start late; it only reads and its result is dropped. Trust boundary: any process with the gateway's
+  user id may name any asker and any target (the socket is 0600; `wake` allows the same).
+- A result whose state write failed is kept in memory and saved by the next tick (5 s); lost only if the gateway
+  goes down first, and then the question goes out as the queued wake.
 - State: `<HERMES_HOME>/gateway/session_ask.json`. Switch: `delegation.boomerang.ask_session` (default true).
 - Logs: `grep "session ask" gateway.log`.

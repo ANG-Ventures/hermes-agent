@@ -3644,12 +3644,12 @@ def _gateway_stopping(runner: Any) -> bool:
 
 
 def find_live_child(delegation_id: str) -> Optional[dict]:
-    """The live-registry record of this claim's child (its goal carries the delegation id)."""
+    """The live-registry record of this claim's child: its goal OPENS with the id (later text may quote others)."""
     from agent.subagents import registry as _reg
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
-            if delegation_id in str(rec.get("goal") or ""):
+            if str(rec.get("goal") or "").startswith((f"{GOAL}\n\nDelegation ID `{delegation_id}`", f"{CHILD_GOALS[1]} (ask {delegation_id},")):
                 return {"subagent_id": rec.get("subagent_id"), "agent": rec.get("agent"),
                         "session_id": str(getattr(rec.get("agent"), "session_id", "") or "")}
     return None
