@@ -16,6 +16,9 @@ CLI (run from the hermes-agent checkout):
   python3 -m plugins.memory.mem0.window status [--check]
   python3 -m plugins.memory.mem0.window replay
   python3 -m plugins.memory.mem0.window close
+
+``--store hindsight`` on open, replay and close is the same for the Hindsight store, with a flag and a journal of its
+own (hindsight_hold.py); there replay and close also take ``--dry-run``.
 """
 
 from __future__ import annotations
@@ -340,6 +343,16 @@ def status(*, queue_path: str = DEFAULT_QUEUE_PATH, now: Optional[float] = None)
         problems.append("pending_older_than_30m_while_paused")
     if out["window"] != "active" and out["journal"]:
         problems.append("journal_unreplayed")  # facts refused but never replayed
+    from . import hindsight_hold
+    hs, data = flag_state(hindsight_hold.flag_path(), now=now)
+    rows = len(hindsight_hold.held())
+    if hs != "absent" or rows:
+        out.update(hindsight_window=hs, hindsight_window_expires_at=(data or {}).get("expires_at"),
+                   hindsight_journal=rows)
+        if hs in ("expired", "invalid"):
+            problems.append(f"hindsight_window_flag_{hs}")
+        if hs != "active" and rows:
+            problems.append("hindsight_journal_unreplayed")
     out["problems"] = problems
     return out
 
@@ -351,17 +364,22 @@ def main(argv: Optional[List[str]] = None, *, add_fn: Optional[AddFn] = None) ->
     o = sub.add_parser("open", help="create/refresh both flags")
     o.add_argument("--minutes", type=float, required=True)
     o.add_argument("--reason", default="mem0 maintenance window")
+    o.add_argument("--store", choices=("mem0", "hindsight"), default="mem0")
     s = sub.add_parser("status")
     s.add_argument("--check", action="store_true", help="exit 2 on a stale flag or old pending rows")
     s.add_argument("--queue", default=DEFAULT_QUEUE_PATH)
-    sub.add_parser("replay")
-    sub.add_parser("close", help="remove both flags, replay the journal, sweep once more")
+    for sp in (sub.add_parser("replay"),
+               sub.add_parser("close", help="remove both flags, replay the journal, sweep once more")):
+        sp.add_argument("--store", choices=("mem0", "hindsight"), default="mem0")
+        sp.add_argument("--dry-run", action="store_true", help="hindsight only: print what would be sent, change nothing")
     args = ap.parse_args(argv)
+    from . import hindsight_hold
 
     if args.cmd == "open":
         if args.minutes <= 0:
             ap.error("--minutes must be > 0")
-        data = write_flag(window_flag_path(), minutes=args.minutes, reason=args.reason)
+        flag = window_flag_path() if args.store == "mem0" else hindsight_hold.flag_path()
+        data = write_flag(flag, minutes=args.minutes, reason=args.reason)
         write_flag(pause_flag_path(), minutes=args.minutes, reason=args.reason)
         print(f"window=open expires_at={data['expires_at']}")
         return 0
@@ -370,6 +388,16 @@ def main(argv: Optional[List[str]] = None, *, add_fn: Optional[AddFn] = None) ->
         print(" ".join(f"{k}={v}" for k, v in st.items() if k != "problems")
               + f" problems={','.join(st['problems']) or 'none'}")
         return 2 if args.check and st["problems"] else 0
+    if args.store == "hindsight":
+        if args.dry_run:
+            return hindsight_hold.dry_run()
+        applied, rejected, left, why = hindsight_hold.replay() if args.cmd == "replay" else hindsight_hold.close()
+        print(f"applied={applied} rejected={rejected} still_held={left}" + (f" stopped: {why}" if why else ""))
+        if why and hindsight_hold.active():
+            print("the window is still open; run the same command again when the store answers")
+        return 1 if rejected or left else 0
+    if args.dry_run:
+        ap.error("--dry-run needs --store hindsight")
     fn = add_fn or default_add_fn()
     journaled, replayed = replay(fn) if args.cmd == "replay" else close(fn)
     print(f"journaled={journaled} replayed={replayed}")
