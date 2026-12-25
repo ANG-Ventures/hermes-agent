@@ -960,15 +960,16 @@ def admit_start(root, *, book: bool, load1: Optional[float] = None, now: Optiona
                     time.sleep(0.01)
             t = time.time() if now is None else now
             old = _start_state(path)
-            new = start_step(os.getloadavg()[0] if load1 is None else load1, t, old, line)
+            load = os.getloadavg()[0] if load1 is None else load1
+            new = start_step(load, t, old, line)
             booked = book and new["held"] is None
-            if booked:
-                new["starts"].append(t)
+            if booked:                               # this start goes; if it takes the load over `hold`, the next one waits
+                new = start_step(load, t, {"starts": [*new["starts"], t]}, line)
             if booked or new["held"] != old.get("held"):
                 tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                 tmp.write_text(json.dumps({**new, "at": t}), encoding="utf-8")
                 os.replace(tmp, path)
-        return _start_reason(new["held"], line) if new["held"] else None
+        return _start_reason(new["held"], line) if new["held"] and not booked else None
     except Exception as exc:  # noqa: BLE001 -- a broken check must not stop the fleet
         _start_warn(exc)
         return None
