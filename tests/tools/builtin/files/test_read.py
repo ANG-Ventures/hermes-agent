@@ -10,6 +10,7 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
+from agent import file_safety
 from agent.file_safety import get_read_block_error, is_blocked_device_path
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import tool as file_tools, tracking as file_tools_read_tracking
@@ -394,6 +395,85 @@ def test_refused_files_and_odd_links_do_not_change_similar_files(tmp_path, monke
     (plain / "zebra.txt").write_text("x\n", encoding="utf-8")
     reply = _j(read_file_tool(str(plain / "zebr.txt"), task_id="t-similar-odd"))
     assert reply["error"].startswith("File not found") and str(plain / "zebra.txt") in reply["similar_files"], reply
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_a_miss_looks_the_refused_places_up_once(tmp_path, monkeypatch, lane):
+    """Resolving every credential store per name made a miss over 20,000 refused links take half a minute,
+    and the wait told how many refused names had matched."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    vault, _plain = _refused_neighbours(tmp_path)
+    lookups: list[int] = []
+    stores = file_safety._credential_store_dirs
+    monkeypatch.setattr(file_safety, "_credential_store_dirs", lambda: lookups.append(1) or stores())
+    costs = []
+    for count, refused in ((2, True), (60, True), (60, False)):
+        folder = tmp_path / f"many{count}{refused}"
+        folder.mkdir()
+        for i in range(count):
+            (folder / f"notes{i:03}.txt").symlink_to(vault / "RFN1.txt" if refused else tmp_path / "ok.txt")
+        lookups.clear()
+        reply = _j(read_file_tool(str(folder / "notes.txt"), task_id=f"t-once-{lane}"))
+        assert len(reply.get("similar_files", [])) == (0 if refused else 5), reply
+        costs.append(len(lookups))
+    assert len(set(costs)) == 1, costs
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_look_alike_names_work_without_find(tmp_path, monkeypatch, lane):
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    run = LocalEnvironment.execute
+    monkeypatch.setattr(LocalEnvironment, "execute", lambda self, command, *args, **kwargs: run(
+        self, "find() { echo 'find: not found' >&2; return 127; }; shopt -s dotglob; " + command, *args, **kwargs))
+    _vault, plain = _refused_neighbours(tmp_path)
+    task = f"t-nofind-{lane}"
+    for miss in ("RFNlin.txt", "RFNdirec.txt", "RFN space.txt"):
+        raw = read_file_tool(str(plain / miss), task_id=task)
+        assert "SECRET" not in raw and "similar_files" not in raw and "File not found" in raw, raw
+    (plain / ".RFNplain.txt").write_text("x\n", encoding="utf-8")
+    (plain / "RFNplain.txt").write_text("x\n", encoding="utf-8")
+    (plain / "it\u2019s a.txt").write_text("fine\n", encoding="utf-8")
+    assert _j(read_file_tool(str(plain / "RFNplai.txt"), task_id=task))["similar_files"] == [str(plain / "RFNplain.txt")]
+    assert "fine" in _j(read_file_tool(str(plain / "it's a.txt"), task_id=task))["content"]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert not _j(read_file_tool(str(empty / "a.txt"), task_id=task)).get("similar_files")
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("name", [".env", "link.txt"])
+def test_patch_does_not_quote_a_file_that_cannot_be_read(tmp_path, monkeypatch, name):
+    """A project .env may be edited, but read_file refuses its content, so a patch reply must not hold it."""
+    _bind_local(monkeypatch, tmp_path)
+    env, target = tmp_path / ".env", tmp_path / name
+    env.write_text("A=1\nDB=SECRET-db\nC=3\nC=3\n", encoding="utf-8")
+    if name != ".env":
+        target.symlink_to(env)
+    task = f"t-quote-{name}"
+
+    def v4a(body):
+        return patch_tool(patch=f"*** Begin Patch\n{body}\n*** End Patch", task_id=task)
+
+    def replace(old, new):
+        return patch_tool(path=str(target), old_string=old, new_string=new, task_id=task)
+
+    missed = [replace("A=1\nDB=SECRE\nqqq", "x"), replace("C=3", "x"),
+              v4a(f"*** Update File: {target}\n@@\n-DB=SECRE\n+x")]
+    assert all(_j(raw)["success"] is False and _j(raw)["_withheld"] for raw in missed), missed
+    assert "hunk 1" in _j(missed[-1])["error"]
+    landed = [replace("A=1", "A=2"), v4a(f"*** Update File: {target}\n@@\n-A=2\n+A=3")]
+    assert env.read_text(encoding="utf-8") == "A=3\nDB=SECRET-db\nC=3\nC=3\n"
+    landed.append(v4a(f"*** Delete File: {target}"))
+    assert not target.is_symlink() and not target.exists()
+    assert all(_j(raw)["success"] and _j(raw)["files_modified"] for raw in landed), landed
+    assert not any("SECRET" in raw or "C=3" in raw for raw in missed + landed), missed + landed
+    plain = tmp_path / "plain.txt"
+    plain.write_text("a\nb\n", encoding="utf-8")
+    assert "+c" in _j(patch_tool(path=str(plain), old_string="b", new_string="c", task_id=task))["diff"]
 
 
 @pytest.mark.platforms("linux", "macos")
