@@ -348,6 +348,32 @@ async def test_secondary_profile_install_does_not_hold_the_boot_batch(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_a_failed_secondary_boot_install_is_retried_until_it_lands(tmp_path, monkeypatch):
+    """t_b3762cd4: the launch profile's rule for a served profile. One refused install (another process held the
+    dependency lock) dropped the platform until the next gateway start."""
+    runner, _release, installed, _installs, slow, _healthy = _boot_with_slow_install(tmp_path, monkeypatch)
+    home = _secondary_profile(runner, tmp_path, monkeypatch, slow)
+    lock_busy = [True]
+    platform_registry._entries["slowdeps"].ensure_deps_fn = lambda: not lock_busy[0] and (installed.set() or True)
+    monkeypatch.setattr("gateway.run._reconnect_backoff", lambda *_a, **_k: 0.05)
+    runner._running = True
+    try:
+        await asyncio.wait_for(_secondaries_batch(runner, tmp_path, home), timeout=10)
+        await asyncio.wait_for(asyncio.gather(*runner._deferred_install_tasks), timeout=30)
+        assert slow not in runner._profile_adapters.get("profile-b", {})
+        assert slow in runner._profile_failed_platforms.get("profile-b", {}), "nothing will ever retry the install"
+
+        lock_busy[0] = False
+        await async_wait_until(lambda: slow in runner._profile_adapters.get("profile-b", {}), timeout=20,
+                               what="the retried install starting the platform")
+        assert slow not in runner._profile_failed_platforms.get("profile-b", {})
+        await runner._profile_adapters["profile-b"][slow].disconnect()
+    finally:
+        runner._running = False
+        await runner._cancel_secondary_profile_reconnect_tasks()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["primary_starts_the_same_bot", "profile_unserved_mid_install"])
 async def test_deferred_secondary_install_stays_serialized_and_exclusive(tmp_path, monkeypatch, case):
     """A deferred secondary install and the launch profile's deferred start of the same bot: exactly one

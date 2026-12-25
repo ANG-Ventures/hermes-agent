@@ -67,16 +67,9 @@ def profile_serve_signature(home: Path) -> tuple:
 
 
 async def record_served_profiles_off_loop(runner, active: str, profile_homes) -> None:
-    """``runner._record_served_profiles`` with any missing signature hashed in a worker first, so
-    ``_note_served_profiles``'s refill (the launch profile at startup) reads no file on the loop."""
-    profile_homes = list(profile_homes)
-    sigs = getattr(runner, "_served_profile_signatures", None)
-    sigs = sigs if isinstance(sigs, dict) else {}
-    missing = [(str(name), Path(home)) for name, home in profile_homes if not sigs.get(str(name))]
-    if missing:
-        fresh = await asyncio.to_thread(lambda: {name: profile_serve_signature(home) for name, home in missing})
-        runner._served_profile_signatures = {**sigs, **fresh}
-    runner._record_served_profiles(active, profile_homes)
+    """``runner._record_served_profiles`` in a worker: it hashes each missing signature (the launch
+    profile at startup), opens new profiles' pairing stores and publishes the host record."""
+    await asyncio.to_thread(runner._record_served_profiles, active, list(profile_homes))
 
 
 async def _profiles_to_serve_off_loop(**flags) -> list[tuple[str, Path]]:

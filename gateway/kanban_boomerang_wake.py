@@ -33,6 +33,8 @@ import threading
 from pathlib import Path
 from typing import Optional
 
+from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
+
 logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "kanban_boomerang_wake.json"
@@ -2555,7 +2557,10 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 ok = await _deliver_handled_line(runner, entry, row,
                                                  turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
             else:
-                ok = await post_line(runner, entry, str(row.get("line") or ""))
+                # ``delivered_line`` says the wake arrived: only on the turn part's receipt, never for a turn
+                # that is still owed or was dead-lettered.
+                line = (row.get("delivered_line") if PART_TURN in done else None) or row.get("line")
+                ok = await post_line(runner, entry, str(line or ""))
         finally:
             _SEND_FAILURE.reset(token)
         if not ok:
@@ -2567,6 +2572,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 delivery_parts.append(PART_LINE)
             continue
         left.remove(part)
+        done = {*done, part}
         sent += 1
         try:
             await asyncio.to_thread(_mark_delivered, row.get("board"), row["task_id"], delegation_id, part)
@@ -3255,7 +3261,7 @@ async def _complete_wakes_home(runner: Any, entry: dict) -> bool:
 
 async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState,
                 text: Optional[str] = None, *, fork_died: bool = False, tried: Optional[str] = None,
-                no_fork: bool = False, outcome: Optional[str] = None) -> None:
+                no_fork: bool = False, outcome: Optional[str] = None, busy_s: Optional[float] = None) -> None:
     """Commit the original wake obligation before any best-effort delivery. A freshness refusal
     (the card moved under the claim) is a supersede, not a fault (t_ce8bd439): the handback keeps
     only the re-delivered wake, the origin chat gets no line, and one #logs line records it.
@@ -3311,6 +3317,9 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
         handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
+        if busy_s is not None:   # t_71436b28: posted instead once the turn part is delivered (_deliver_one)
+            handback[1]["delivered_line"] = (f"boomerang-wake {entry['task_id']}: no helper ran (this session was busy "
+                                             f"for {busy_s:.0f} s); the wake was delivered here instead")
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
@@ -3364,29 +3373,6 @@ async def _superseded_informational(entry: dict, status: str, tried: Optional[st
 
 
 # --- parent source (pass-1 R2) + the child ------------------------------------------------
-
-def _live_agent(runner: Any, session_key: str) -> tuple:
-    """``(agent | None, busy)``: busy = the per-session TurnState slot holds a running agent
-    (or the pending sentinel), the serialisation point P0.5 named; else the idle cached agent."""
-    from gateway.run import _AGENT_PENDING_SENTINEL
-
-    try:
-        running = runner._running_agents.get(session_key)  # noqa: SLF001
-    except Exception:
-        running = None
-    if running is not None:
-        return (None if running is _AGENT_PENDING_SENTINEL else running), True
-    cache, lock = getattr(runner, "_agent_cache", None), getattr(runner, "_agent_cache_lock", None)
-    if cache is None:
-        return None, False
-    if lock is not None:
-        with lock:
-            hit = cache.get(session_key)
-    else:
-        hit = cache.get(session_key)
-    agent = hit[0] if isinstance(hit, tuple) and hit else hit
-    return (None if agent is _AGENT_PENDING_SENTINEL else agent), False
-
 
 def _db_parent(runner: Any, home: Any) -> Any:
     """Route-only parent when no live agent exists (``no_live_parent``): an AIAgent on the gateway's
@@ -3473,13 +3459,13 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
     reads the written brief, never the session's history. A live agent that appears while that
     parent is built wins (F71). An ``operator:`` home uses the route chat's live session as the
     parent (t_1637dd3e)."""
+    from agent.turn_facade_lease import turn_owner
+
     home = await asyncio.to_thread(resolve_home, getattr(runner, "session_store", None),
                                    entry.get("home_sid") or "", entry.get("route"))
     if home is None:
         raise RuntimeError("home session not live here")
     deadline = _time.monotonic() + wait_s
-    bound = (f"live parent not forkable after {wait_s:.0f} s (mid-turn with no complete turn, or still "
-             "starting); no fold of a live parent")
     rechecked = False
     while True:
         if _gateway_stopping(runner):
@@ -3487,14 +3473,18 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
         agent, busy = _live_agent(runner, home.session_key)
         if agent is not None and not busy:
             return agent, "fork"
+        if busy:
+            # t_71436b28: an adapter restart detaches a running turn from its slot. The slot's next agent has no
+            # history and served nothing: it waits for the session's lease. The turn that holds it is the parent.
+            agent = turn_owner(getattr(home, "session_id", None) or "") or agent
         if agent is not None:
             # The bound is hard (t_8e5ac5a5 r2, F54 #5): no cut is started past it, and a cut that
             # returns past it is discarded; the wake then fails like any other bound (one line to the home).
             if _time.monotonic() >= deadline:
-                raise RuntimeError(bound)
+                raise ParentStillBusy(wait_s)
             view = await asyncio.to_thread(_busy_fork_parent, agent)
             if _time.monotonic() >= deadline:
-                raise RuntimeError(bound)
+                raise ParentStillBusy(wait_s)
             if view is not None:
                 return view, "fork"
         elif not busy:
@@ -3507,7 +3497,7 @@ async def resolve_parent(runner: Any, entry: dict, *, wait_s: float = PARENT_BUS
             continue
         if _time.monotonic() >= deadline:
             # A live parent is never folded (t_8e5ac5a5): the dispatch fails, one line to the home.
-            raise RuntimeError(bound)
+            raise ParentStillBusy(wait_s)
         await asyncio.sleep(1.0)
     # No live agent at all (e.g. the first child after a gateway boot): a fresh child on the brief.
     # Same line shape as every other fork refusal so `grep fork_ineligible` explains every fresh child.
@@ -4038,7 +4028,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         if live.get("state") not in (STATE_CANCELLED, STATE_TERMINAL) and not live.get("resurfaced"):
             await _fail(runner, live, "blocked assessment budget exhausted; owner assessment required", state)
         return
-    route, extra = None, {}
+    route, extra, busy_s = None, {}, None
     from tools.delegate_tool_fork import LiveParentForkRefused
 
     try:
@@ -4093,6 +4083,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         status, final = HOOK_REFUSED, exc.line   # no child, no override rerun: one plain notice below
     except Exception as exc:
         status, final = "failed", f"dispatch failed: {exc}"
+        busy_s = exc.wait_s if isinstance(exc, ParentStillBusy) else None
         logger.warning("kanban boomerang-wake: %s %s delegation=%s", entry.get("task_id"), _first_line(final, 300),
                        entry.get("delegation_id"))
     live = await asyncio.to_thread(state.get_claim, key) or entry
@@ -4129,7 +4120,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
             return
         else:
             reason = "stopped by /stop" if status == "stopped" else f"child {status}: {_first_line(final, 200)}"
-        await _fail(runner, live, reason, state, fork_died=status != "stopped", no_fork=status == _NO_FORK)
+        await _fail(runner, live, reason, state, fork_died=status != "stopped", no_fork=status == _NO_FORK,
+                    busy_s=busy_s)
         return
     if await asyncio.to_thread(deadman_owner_acted, live):
         logger.info("kanban boomerang-wake: stale surface refused task=%s stage=run_entry "

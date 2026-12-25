@@ -252,3 +252,18 @@ def test_forced_copies_are_projected_from_complete_output_before_the_parent_budg
     with closing(sqlite3.connect(store_location(ad._scope()))) as conn:
         row = conn.execute("SELECT event_json,result_json FROM async_delegations").fetchone()
     assert body[-43:] not in "".join(row) and SECRET not in "".join(row)
+
+
+@pytest.mark.parametrize("result", [
+    {"summary": "client_secret: opaque-value-123456 # c"},
+    {"summary": "secret: 'abc def ghi " + SECRET + "'"},
+    {"output": [{"api_key": "api_key=\"opaquevalue1234567890\""}]},
+    {"output": [{"token": "PASSWORD=foo bar baz"}]},
+])
+def test_redacting_a_redacted_result_again_changes_nothing(result):
+    """A durable result is redacted on every read: what the parent reads later must be what it was sent."""
+    from agent.subagents.redaction import redact_child_result
+
+    once = redact_child_result(result)
+    assert once != result
+    assert redact_child_result(once) == once

@@ -599,19 +599,17 @@ _MP3_BITRATES = {
 }
 
 
-def _estimated_bytes_per_second(data: str, fmt: str) -> int:
+def _header_bytes_per_second(data: str, fmt: str) -> Optional[int]:
     """Raw bytes per second from the payload's own header (WAV byte rate, first MP3 frame's
-    bitrate), else 16 kHz mono WAV / 64 kbps."""
-    fallback = 32_000 if fmt == "wav" else 8_000
+    bitrate); None when it has no such header."""
     try:
         head = base64.b64decode(data[:16384][: len(data[:16384]) // 4 * 4])
     except (ValueError, TypeError):
-        return fallback
+        return None
     if fmt == "wav":
         if head[:4] == b"RIFF" and head[8:12] == b"WAVE" and len(head) >= 32:
-            rate = int.from_bytes(head[28:32], "little")
-            return rate if rate > 0 else fallback
-        return fallback
+            return int.from_bytes(head[28:32], "little") or None
+        return None
     pos = 0
     if head[:3] == b"ID3" and len(head) >= 10:  # skip an ID3v2 tag (syncsafe size)
         pos = 10 + sum((b & 0x7F) << (7 * (3 - i)) for i, b in enumerate(head[6:10]))
@@ -624,7 +622,22 @@ def _estimated_bytes_per_second(data: str, fmt: str) -> int:
             continue
         kbps = _MP3_BITRATES[(version == 3, layer)][index]
         return kbps * 125
-    return fallback
+    return None
+
+
+def _payload_seconds(data: str, bytes_per_second: int) -> float:
+    return max(1.0, (len(data) * 3 // 4) / bytes_per_second)
+
+
+def mp3_part_seconds(part: Any) -> Optional[float]:
+    """Length of an MP3 part: the probed one, else its size over its first frame's bitrate, so a clip an
+    earlier process prepared (a resumed chat) keeps its length. None for anything else."""
+    known = known_audio_part_seconds(part)
+    if known is not None:
+        return known
+    data, fmt = _audio_payload(part)
+    rate = _header_bytes_per_second(data, fmt) if data and fmt == "mp3" else None
+    return _payload_seconds(data, rate) if rate else None
 
 
 def audio_part_seconds_estimate(part: Any) -> float:
@@ -635,7 +648,8 @@ def audio_part_seconds_estimate(part: Any) -> float:
     data, fmt = _audio_payload(part)
     if not data:
         return 0.0
-    return max(1.0, (len(data) * 3 // 4) / _estimated_bytes_per_second(data, fmt))
+    # No header: 16 kHz mono WAV / 64 kbps.
+    return _payload_seconds(data, _header_bytes_per_second(data, fmt) or (32_000 if fmt == "wav" else 8_000))
 
 
 def audio_part_context_tokens(part: Any) -> int:
@@ -667,6 +681,7 @@ __all__ = [
     "lookup_supports_audio",
     "media_duration_label",
     "media_kind",
+    "mp3_part_seconds",
     "prepare_audio",
     "prepare_video",
     "split_media_paths",

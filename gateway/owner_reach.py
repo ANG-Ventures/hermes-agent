@@ -6,7 +6,8 @@ all happen later and lose what he sent. Any event from the owner on any gateway 
 Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
 Telegram's ``process_update``, Matrix's raw /sync answer. Desktop, web, CLI and the API server name no person, so they
 report once the caller is authorized, and only what a client does not send by itself (``owner_reach_requests``).
-An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown".
+An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown". His iMessages and SMS reach no
+gateway: they are read from the host's text store before every text and call (``owner_reach_texts``).
 
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
@@ -30,6 +31,7 @@ import inspect
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -40,6 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway import owner_reach_texts
 from gateway.owner_reach_requests import direct_path, is_automatic, is_automatic_message, is_automatic_path
 from utils import atomic_json_write
 
@@ -225,7 +228,9 @@ class OwnerReach:
         try:
             why = "off switch" if os.path.lexists(self.dir / "OFF") else self._hand_contact(q)
             beats = [self._gateway_beat(home, q) for home in (self.root, *sorted((self.root / "profiles").glob("*")))]
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            beats.append(owner_reach_texts.survey(
+                self.root, self.owner_ids.get(owner_reach_texts.PLATFORM, frozenset()), q.since, self.clock()))
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             logger.warning("owner reach: state not readable, question dropped", exc_info=True)
             return f"unknown: {type(exc).__name__}", 0.0
         why = why or next((b for b in beats if isinstance(b, str)), "")

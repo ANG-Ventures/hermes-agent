@@ -1021,6 +1021,22 @@ def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_b
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_similar_paths_do_not_list_a_refused_folder(tmp_path, monkeypatch, lane):
+    """The shell is in a Hermes home and the task elsewhere, so only the listing itself can refuse ``vault``."""
+    _bind_local(monkeypatch, tmp_path)
+    home, ws = tmp_path / ".hermes", tmp_path / "ws"
+    (home / "vault").mkdir(parents=True)
+    ws.mkdir()
+    (ws / "open.txt").write_text("{}", encoding="utf-8")
+    (home / "vault" / "RFNout").symlink_to(ws / "open.txt")
+    monkeypatch.setenv("TERMINAL_CWD", str(ws))
+    task = f"t-refused-parent-{lane}"
+    _lane_ops(monkeypatch, lane, task).shell.env.cwd = str(home)
+    assert _j(search_tool(pattern="x", path="vault/RF", task_id=task))["error"] == "Path not found: vault/RF"
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_similar_paths_do_not_name_a_refused_file(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"

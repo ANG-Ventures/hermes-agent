@@ -317,7 +317,7 @@ def _project_client_message(message: dict[str, Any]) -> dict[str, Any]:
         # Retain row identity and execution evidence in storage, not in the notification UI.
         return {k: v for k, v in message.items() if k in {
             "id", "session_id", "role", "timestamp", "display_kind", "platform_message_id",
-        }} | {"content": ""}
+        }} | {"content": ""}  # sidecar-exempt: the kept keys leave the sidecar out
     projected = project_compaction_message_for_display(message)
     if projected is None:
         projected = {k: v for k, v in message.items() if k not in _COMPACTION_INTERNAL_FIELDS}
@@ -2433,30 +2433,36 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return _error_response("Failed to enumerate skills", 500, err_type="server_error")
         return web.json_response({"object": "list", "data": skills})
 
+    @staticmethod
+    def _toolset_rows() -> list[dict[str, Any]]:
+        """The GET /v1/toolsets rows. Blocking: the subscription check can refresh an account over HTTP."""
+        from hermes_cli.config import load_config
+        from hermes_cli.tools_config import (
+            _get_effective_configurable_toolsets, _toolset_has_keys, get_nous_subscription_features)
+        from tools.toolsets import _get_platform_tools
+        from tools.toolsets import resolve_toolset
+        config = load_config()
+        enabled_toolsets = _get_platform_tools(config, "api_server", include_default_mcp_servers=False)
+        features = get_nous_subscription_features(config)
+        data: list[dict[str, Any]] = []
+        for name, label, desc in _get_effective_configurable_toolsets():
+            try:
+                tools = sorted(set(resolve_toolset(name)))
+            except Exception:
+                tools = []
+            data.append({
+                "name": name, "label": label, "description": desc,
+                "enabled": name in enabled_toolsets,
+                "configured": _toolset_has_keys(name, config, features=features),
+                "tools": tools})
+        return data
+
     @_require_auth
     async def _handle_toolsets(self, request: web.Request) -> web.Response:
         """GET /v1/toolsets — each toolset the api_server agent exposes: enabled/configured state
         plus the concrete tool names it expands to."""
         try:
-            from hermes_cli.config import load_config
-            from hermes_cli.tools_config import (
-                _get_effective_configurable_toolsets, _toolset_has_keys, get_nous_subscription_features)
-            from tools.toolsets import _get_platform_tools
-            from tools.toolsets import resolve_toolset
-            config = load_config()
-            enabled_toolsets = _get_platform_tools(config, "api_server", include_default_mcp_servers=False)
-            features = get_nous_subscription_features(config)
-            data: list[dict[str, Any]] = []
-            for name, label, desc in _get_effective_configurable_toolsets():
-                try:
-                    tools = sorted(set(resolve_toolset(name)))
-                except Exception:
-                    tools = []
-                data.append({
-                    "name": name, "label": label, "description": desc,
-                    "enabled": name in enabled_toolsets,
-                    "configured": _toolset_has_keys(name, config, features=features),
-                    "tools": tools})
+            data = await asyncio.to_thread(self._toolset_rows)
         except Exception:
             logger.exception("GET /v1/toolsets failed")
             return _error_response("Failed to enumerate toolsets", 500, err_type="server_error")
@@ -3834,7 +3840,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     def _room_grant_token(request: web.Request) -> str:
         return _room_grants._room_grant_token(request)
 
-    def _room_grant_secret(self) -> bytes:
+    def _room_grant_secret(self) -> bytes:  # noqa: atomic-write-on-loop room_grant_secret_middleware loads it off the loop first
         return _room_grants._room_grant_secret(self)
 
     def _room_grant_claims(self, request: web.Request, *, permission: str) -> dict[str, Any]:
@@ -3944,7 +3950,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
             mws = [mw for mw in (config_unavailable_middleware, self._make_profile_prefix_middleware(),
-                                 cors_middleware, body_limit_middleware, security_headers_middleware) if mw is not None]
+                                 cors_middleware, body_limit_middleware, security_headers_middleware,
+                                 _room_grants.room_grant_secret_middleware) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
             assert self._app is not None
             # Native routes + multiplex /p/<profile>/ mirrors (the prefix middleware validates and

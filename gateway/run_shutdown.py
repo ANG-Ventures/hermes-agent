@@ -37,7 +37,9 @@ from gateway.run_shutdown_home_notice import (
     settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
-from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
+from gateway.shutdown_watchdog import (
+    arm_shutdown_watchdog, describe_blocked_loop_thread, disarm_after_teardown, resolve_shutdown_watchdog_delay,
+)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1377,7 +1379,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             await self._cleanup_agent_resources_off_loop(agent, context=context, release_only=True)
 
         try:
-            return await asyncio.shield(future)
+            await asyncio.wait({future})  # leaves the build running on a cancel, as shield does, but without its
+            return future.result()        # "exception in shielded future" log when the build then fails (3.14)
         except asyncio.CancelledError:
             tasks = getattr(self, "_deferred_agent_cleanup_tasks", None)
             if tasks is None:
@@ -1759,8 +1762,18 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.debug("%s: %s", label, _e)
             return None
 
+    @dataclasses.dataclass
+    class _ToolSweep:
+        """How far one ``_stop_kill_tool_subprocesses`` run got, for a caller that stops waiting for it."""
+
+        left: list = dataclasses.field(default_factory=list)  # step labels; the first is the running one
+        cron_jobs: list = dataclasses.field(default_factory=list)
+        thread_id: Optional[int] = None
+
     @staticmethod
-    def _stop_kill_tool_subprocesses(phase: str, *, keep_restart_durable: bool = False) -> list:
+    def _stop_kill_tool_subprocesses(
+        phase: str, *, keep_restart_durable: bool = False, sweep: Optional[GatewayShutdownMixin._ToolSweep] = None,
+    ) -> list:
         """Kill tool subprocesses + terminal envs + browsers; returns cron job IDs marked interrupted.
 
         Called twice: after a drain timeout (reclaim children before systemd SIGKILLs) and as a final
@@ -1774,8 +1787,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         """
         from gateway.run import _SHUTDOWN_CRON_MARK_LOCK_TIMEOUT_S
 
-        def _step(label: str, fn: Callable[[], Any]) -> Any:
-            return GatewayShutdownMixin._quiet_step(f"{label} ({phase}) error", fn)
+        sweep = sweep if sweep is not None else GatewayShutdownMixin._ToolSweep()
+        sweep.thread_id = threading.get_ident()
 
         def _count_step(fmt: str, fn: Callable[[], int]) -> None:
             n = fn()
@@ -1804,7 +1817,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 "Shutdown (%s): killed %d tool subprocess(es)",
                 lambda: process_registry.kill_all(exclude_ids=_keep, source="gateway_shutdown"))
 
-        def _mark_cron_interrupted() -> list:
+        def _mark_cron_interrupted() -> None:
             # kill_all() is global: a cron job mid-dispatch lost its tool subprocess and its agent thread may
             # still emit a plausible response from truncated output — mark it interrupted, never success.
             # Any cron job still dispatched at this instant just had its tool subprocess killed above
@@ -1824,7 +1837,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                     "Shutdown (%s): marked %d in-flight cron job(s) interrupted: %s",
                     phase, len(_interrupted), ", ".join(_interrupted),
                 )
-            return _interrupted
+            sweep.cron_jobs = list(_interrupted or [])
 
         def _interrupt_delegations() -> None:
             from agent.subagents.background import interrupt_all as _interrupt_async
@@ -1836,9 +1849,6 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 ),
             )
 
-        _step("process_registry.kill_all", _kill_processes)
-        _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
-        _step("async interrupt_all", _interrupt_delegations)
         def _cleanup_environments() -> None:
             from terminal_backends.lifecycle import cleanup_all_environments
             cleanup_all_environments()
@@ -1852,13 +1862,32 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             from tools.browser_tool_lifecycle import cleanup_all_browsers
             cleanup_all_browsers()
 
-        _step("cleanup_all_environments", _cleanup_environments)
-        _step("cleanup_all_browsers", _cleanup_browsers)
-        _step("cleanup_all_browsers (fork tools)", _cleanup_fork_browsers)
-        return _marked_cron_jobs
+        steps = (
+            ("process_registry.kill_all", _kill_processes),
+            ("mark_running_jobs_interrupted", _mark_cron_interrupted),
+            ("async interrupt_all", _interrupt_delegations),
+            ("cleanup_all_environments", _cleanup_environments),
+            ("cleanup_all_browsers", _cleanup_browsers),
+            ("cleanup_all_browsers (fork tools)", _cleanup_fork_browsers),
+        )
+        sweep.left = [label for label, _fn in steps]
+        for label, fn in steps:
+            GatewayShutdownMixin._quiet_step(f"{label} ({phase}) error", fn)
+            sweep.left.pop(0)
+        return sweep.cron_jobs
+
+    def _tool_sweep_timeout(self, ctx: GatewayShutdownMixin._StopContext) -> Optional[float]:
+        """Seconds a stop phase waits for the tool-kill sweep: half of what is left before the shutdown
+        watchdog fires, so the phases after it still run. None before stop() started."""
+        deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
+        if deadline is None:
+            return None
+        return max(0.1, (deadline + _POST_ADAPTER_TEARDOWN_RESERVE_S - time.monotonic()) / 2)
 
     @staticmethod
-    async def _stop_kill_tool_subprocesses_off_loop(phase: str, *, keep_restart_durable: bool = False) -> list:
+    async def _stop_kill_tool_subprocesses_off_loop(
+        phase: str, *, keep_restart_durable: bool = False, timeout: Optional[float] = None,
+    ) -> list:
         """Run _stop_kill_tool_subprocesses in a worker thread; returns cron job IDs marked interrupted.
 
         ``kill_all`` fans out into per-target ``kill_process`` calls that do blocking work
@@ -1870,10 +1899,28 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         cron notices / adapter teardown. If the surrounding stop task is cancelled while the
         worker runs, the thread is left to finish on its own; the thread-based shutdown
         watchdog remains the hard backstop.
+
+        ``timeout`` (``_tool_sweep_timeout``): past it the stop goes on without the sweep, which keeps
+        running in its thread, and one warning names what it had not finished. Without it one hung step
+        holds the stop until the watchdog ends the process (t_b3762cd4).
         """
-        return await asyncio.to_thread(
+        sweep = GatewayShutdownMixin._ToolSweep()
+        worker = asyncio.ensure_future(asyncio.to_thread(
             GatewayShutdownMixin._stop_kill_tool_subprocesses, phase, keep_restart_durable=keep_restart_durable,
+            sweep=sweep,
+        ))
+        done, _pending = await asyncio.wait({worker}, timeout=timeout)
+        if done:
+            return worker.result()
+        terminal_tool = sys.modules.get("tools.terminal_tool")
+        logger.warning(
+            "Shutdown (%s): tool kill still running after %.1fs, going on without it: in %s at %s; not started: %s; "
+            "%d terminal environment(s) left",
+            phase, timeout, sweep.left[0] if sweep.left else "startup",
+            describe_blocked_loop_thread(sweep.thread_id)[0], ", ".join(sweep.left[1:]) or "none",
+            len(getattr(terminal_tool, "_active_environments", ())),
         )
+        return list(sweep.cron_jobs)
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
@@ -1915,7 +1962,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await self._notify_active_sessions_of_shutdown()
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
         # sent its goodbye, so it must spend its loop slot and owe the "online" before the drain starts.
-        settle_home_online_notice_debt(self)
+        await asyncio.to_thread(settle_home_online_notice_debt, self)
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
         # Fork: spool /stop-held /queue items NOW, before the drain. They are idle by definition
         # (no turn consumes them), and the late sweep in _stop_release_runtime_state never runs
@@ -2147,7 +2194,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.debug("Re-signaled interrupt for work still live at settle-window exit")
         # Kill tool subprocesses NOW: deferring past adapter/DB teardown risks the systemd cgroup SIGKILL.
         # Off-loop: the sweep does blocking kills that must not monopolize the event loop (#116327).
-        _interrupted_cron_jobs = await GatewayRunner._stop_kill_tool_subprocesses_off_loop("post-interrupt")
+        _interrupted_cron_jobs = await GatewayRunner._stop_kill_tool_subprocesses_off_loop(
+            "post-interrupt", timeout=GatewayShutdownMixin._tool_sweep_timeout(self, ctx))
         logger.info("Shutdown phase: post-interrupt tool kill done at +%.2fs", ctx.elapsed())
         # Last window with the transport up (the cron worker's own notice arrives after teardown).
         with _log_suppressed(logging.DEBUG, "Cron interrupt notification failed: %s"):
@@ -2271,6 +2319,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await GatewayRunner._stop_kill_tool_subprocesses_off_loop(
             "final-cleanup",
             keep_restart_durable=bool(self._restart_requested or getattr(self, "_signal_initiated_shutdown", False)),
+            timeout=GatewayShutdownMixin._tool_sweep_timeout(self, ctx),
         )
         logger.info("Shutdown phase: final-cleanup tool kill done at +%.2fs", ctx.elapsed())
         # Reap the auxiliary-client cache: clients bound to dead worker-thread loops leak httpx transports.

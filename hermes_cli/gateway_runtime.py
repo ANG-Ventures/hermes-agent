@@ -612,6 +612,9 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
     # still held for a moment after its control socket closes, which reads as "starting"), then
     # start the replacement this call owes the client.
     retiring = False
+    # "starting" also reads an owner that is shutting down (socket closed, lock still held). When the owner
+    # this call only joined goes away without a start of its own, the client is still owed one.
+    joined = False
     own_start = False  # the live root refused to serve this profile: start the profile's own gateway
     replaced: set[Path] | None = set() if replace_existing else None
     delay = 0.025
@@ -654,10 +657,14 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                 return GatewayDiscovery("inaccessible", reason_code="runtime_exited",
                                         detail=startup_failure_report(child_home, child_offset, status, child.pid))
             if observed.state == "starting" and not retiring:
+                joined = joined or not requested
                 requested = True
                 waiting[home] = None
             if observed.state == "absent":
                 retiring = False
+                if joined:
+                    joined = requested = False
+                    waiting.pop(home, None)
             reserved = _starting_multiplexer_root(home, repair=repair) if observed.state == "absent" and not requested else None
             # Every pass, not only before joining: a root reserves before it publishes a standalone
             # refusal, and its CPU (now sampled) must not stretch a doomed wait.
@@ -666,7 +673,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                     return GatewayDiscovery("inaccessible", reason_code="profile_parked", detail=reason)
                 # Stop awaiting the root (one this call started included); the profile is still owed its start.
                 own_start, reserved, child = True, None, None
-                requested = observed.state != "absent"
+                requested = joined = observed.state != "absent"
                 waiting = {home: None} if requested else {}
             # A default multiplexer that is still starting will serve this named profile; never
             # spawn a competing per-profile daemon while its reservation is pending.
@@ -689,7 +696,7 @@ def _ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None, 
                                                     **_spawn_mode(sessions_only or own_start),
                                                     # past the run-side guard that sends it to the root
                                                     **({"force": True} if own_start else {}))
-                requested = True
+                requested, joined = True, False
                 waiting[target] = None
             # Never raises: an exhausted budget gets one more sample (top of loop) before its verdict.
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))

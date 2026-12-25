@@ -22,6 +22,7 @@ walk stops at nested function scopes.
 from __future__ import annotations
 
 import ast
+import collections
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,7 @@ REPO = Path(__file__).resolve().parents[2]
 # and a two-file list here stayed green while #976's fix was reverted. The platforms tree is in too:
 # /v1/runs built its agent on the loop from gateway/platforms/api_server_runs.py (t_f8274214).
 GATEWAY = REPO / "gateway"
-FILES = sorted(GATEWAY.glob("*.py")) + sorted((GATEWAY / "platforms").rglob("*.py"))
+FILES = sorted(GATEWAY.rglob("*.py"))
 # Constructors / helpers measured blocking the loop.  Extend when a new
 # ``PHASE=event_loop_blocked`` site is root-caused to a direct call.
 BLOCKING_CALLEES = {
@@ -60,21 +61,58 @@ def _callee_name(node: ast.Call) -> str | None:
 def _agent_builders(trees) -> set[str]:
     """Names of sync functions whose own body calls ``AIAgent(...)``: calling one IS the construction.
 
-    One hop, matched by name across the scanned files, because a method and its caller can sit in
+    Any number of hops, matched by name across the scanned files, because a method and its caller can sit in
     different modules (``APIServerAdapter._create_agent`` called from ``api_server_runs``)."""
-    def constructs(fn):
+    def calls(fn):
+        names = set()
         todo = list(fn.body)
         while todo:
             node = todo.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 continue
-            if isinstance(node, ast.Call) and _callee_name(node) == "AIAgent":
-                return True
+            if isinstance(node, ast.Call):
+                names.add(aliases.get(_callee_name(node), _callee_name(node)))
             todo.extend(ast.iter_child_nodes(node))
-        return False
+        return names
 
-    return {fn.name for tree in trees for fn in ast.walk(tree)
-            if isinstance(fn, ast.FunctionDef) and constructs(fn)}
+    bodies = []
+    for tree in trees:
+        aliases = _aliases(tree)
+        bodies += [(fn.name, calls(fn)) for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)]
+    # Past the first hop only a name with one definition is followed: ``get`` or ``run`` would match everything.
+    defined = collections.Counter(node.name for tree in trees for node in ast.walk(tree)
+                                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    builders = {name for name, called in bodies if "AIAgent" in called}
+    found = builders
+    while found:
+        followed = {name for name in builders if defined[name] == 1}
+        found = {name for name, called in bodies if called & followed} - builders
+        builders = builders | found
+    return builders
+
+
+def _builders_by_file(trees) -> dict:
+    """Per file, the builders a call there can mean: one defined once anywhere, or here and not a coroutine here."""
+    found = _agent_builders(trees.values())
+    sync = {path: collections.Counter(n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+            for path, tree in trees.items()}
+    coros = {path: {n.name for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)}
+             for path, tree in trees.items()}
+    total = sum(sync.values(), collections.Counter())
+    unique = {name for name in found if total[name] == 1} - set().union(*coros.values())
+    return {path: unique | ((found & set(sync[path])) - coros[path]) for path in trees}
+
+
+def _aliases(tree) -> dict[str, str]:
+    """Local name -> the name it stands for: ``import x as y`` and ``build = self._create_agent``."""
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            out.update({a.asname: a.name for a in node.names if a.asname})
+        elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+            name = node.value.id if isinstance(node.value, ast.Name) else node.value.attr
+            out.update({t.id: name for t in node.targets if isinstance(t, ast.Name) and t.id != name})
+    return out
 
 
 def _direct_calls_in_async_bodies(tree: ast.AST, callees=frozenset(BLOCKING_CALLEES)):
@@ -84,6 +122,8 @@ def _direct_calls_in_async_bodies(tree: ast.AST, callees=frozenset(BLOCKING_CALL
     inside them is executed by whoever invokes that closure (to_thread), not by
     the coroutine itself.
     """
+    aliases = _aliases(tree)
+
     class Walker(ast.NodeVisitor):
         def __init__(self):
             self.hits = []
@@ -102,6 +142,7 @@ def _direct_calls_in_async_bodies(tree: ast.AST, callees=frozenset(BLOCKING_CALL
                 return
             if isinstance(node, ast.Call):
                 name = _callee_name(node)
+                name = name if name in callees else aliases.get(name)
                 if name in callees:
                     self.hits.append((self._async_stack[-1], node.lineno, name))
             for child in ast.iter_child_nodes(node):
@@ -119,12 +160,12 @@ def trees():
 
 @pytest.fixture(scope="module")
 def builders(trees):
-    return _agent_builders(trees.values())
+    return _builders_by_file(trees)
 
 
 @pytest.mark.parametrize("path", FILES, ids=[p.relative_to(GATEWAY).as_posix() for p in FILES])
 def test_no_blocking_construction_directly_in_async_def(path: Path, trees, builders):
-    hits = _direct_calls_in_async_bodies(trees[path], BLOCKING_CALLEES | builders)
+    hits = _direct_calls_in_async_bodies(trees[path], BLOCKING_CALLEES | builders[path])
     assert not hits, (
         f"{path.name}: heavy sync call(s) directly on the event loop — wrap in "
         f"asyncio.to_thread (see module docstring): "
@@ -163,7 +204,25 @@ def test_walker_sees_an_indirect_constructor_call(builders):
     assert [(ln, name) for _, ln, name in _direct_calls_in_async_bodies(bad, _agent_builders([bad]))] == [
         (7, "_create"), (9, "_build")]
     # The real builders are found, so the scan above is not blind.
-    assert {"_create_agent", "_build_hyg_agent", "_build_tmp_agent"} <= builders
+    assert {"_create_agent", "_build_hyg_agent", "_build_tmp_agent"} <= set().union(*builders.values())
+
+
+def test_walker_sees_two_hops_and_an_alias():
+    bad = ast.parse(
+        "from run_agent import AIAgent as Agent\n"
+        "class A:\n"
+        "    def _create(self):\n"
+        "        return Agent()\n"
+        "    def _outer(self):\n"
+        "        return self._create()\n"
+        "    async def h(self):\n"
+        "        build = self._create\n"
+        "        return self._outer(), build(), Agent(), await asyncio.to_thread(build)\n"
+    )
+    builders = _agent_builders([bad])
+    assert builders == {"_create", "_outer"}
+    assert [name for *_, name in _direct_calls_in_async_bodies(bad, BLOCKING_CALLEES | builders)] == [
+        "_outer", "_create", "AIAgent"]
 
 
 # ---------------------------------------------------------------------------
