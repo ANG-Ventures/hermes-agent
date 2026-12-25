@@ -34,9 +34,25 @@ _SUDO_WORDS = frozenset({"sudo", "sudoedit"})
 _CASE_WORD_RE = re.compile(r"\bcase\b")
 _ENV_EXPANSION_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 
-# Linear over-approximation for a scan that ran out of budget: a sudo word followed, inside the
-# same simple command, by a short bundle holding S or a --st... long option.
-_SUDO_STDIN_FALLBACK_RE = re.compile(r"\bsudo(?:edit)?\b[^;&|\n]*?\s['\"]*-(?:[A-Za-z]*S|-st)")
+# A sudo word and the rest of its simple command.
+_SUDO_COMMAND_RE = re.compile(r"\bsudo(?:edit)?\b([^;&|\n]*+)")
+_STDIN_FLAG_RE = re.compile(r"\s['\"]*-(?:[A-Za-z]*S|-st)")
+
+
+def _may_hold_sudo_stdin(command: str) -> bool:
+    """Linear over-approximation for a scan that ran out of steps: a sudo word followed, inside the
+    same simple command, by a short bundle holding S or a --st... long option. Each part of the text is
+    read once: only the first sudo word of a simple command is asked about, for it sees every later flag."""
+    flag = _STDIN_FLAG_RE.search(command)
+    for sudo in _SUDO_COMMAND_RE.finditer(command):
+        _parser_budget.check_time()
+        if flag and flag.start() < sudo.start(1):
+            flag = _STDIN_FLAG_RE.search(command, sudo.start(1))
+        if flag is None:
+            return False
+        if flag.start() <= sudo.end():  # the whitespace before the flag may be the line break itself
+            return True
+    return False
 
 
 def _sudo_requests_stdin(segment: str) -> bool:
@@ -174,30 +190,39 @@ def _sudo_password_configured() -> bool:
         return False
 
 
+def _guard_applies(command: str) -> bool:
+    with _parser_budget.parser_budget(command):
+        return not _sudo_password_configured() and _may_request_sudo_stdin(command)
+
+
+@_parser_budget.time_limit()
 def check_sudo_stdin_guard(command: str) -> tuple:
     """``(is_blocked, description)`` for a command that makes sudo read a password from stdin. A scan
     that ran out of CPU time refuses. One that ran out of steps refuses only on a fallback match; its
     ``(False, None)`` is not a pass: :func:`sudo_scan_incomplete` reports it, and only a person may approve
     the command."""
-    if not _may_request_sudo_stdin(command) or _sudo_password_configured():
-        return (False, None)
     complete = True
     try:
+        if not _guard_applies(command):
+            return (False, None)
         with _parser_budget.parser_budget(command):
             verdict = _scan(command)
     except _parser_budget.ScanTimeExceeded:  # a slow host must not pass what a fast one refuses
         complete, verdict = False, (True, _PARSER_LIMIT_DESCRIPTION)
     except (RecursionError, _parser_budget.ParserBudgetExceeded):
         complete = False
-        verdict = (True, SUDO_STDIN_DESCRIPTION) if _SUDO_STDIN_FALLBACK_RE.search(command) else (False, None)
+        verdict = (True, SUDO_STDIN_DESCRIPTION) if _may_hold_sudo_stdin(command) else (False, None)
     _parser_budget.record_scan(command, complete, "sudo")
     return verdict
 
 
 def sudo_scan_incomplete(command: str) -> bool:
     """True when the guard applies to *command* and its scan stopped before reading all of it."""
-    if not _may_request_sudo_stdin(command) or _sudo_password_configured():
-        return False
+    try:
+        if not _guard_applies(command):
+            return False
+    except (RecursionError, _parser_budget.ParserBudgetExceeded):
+        return True
     complete = _parser_budget.recorded_scan(command, "sudo")
     if complete is None:
         check_sudo_stdin_guard(command)

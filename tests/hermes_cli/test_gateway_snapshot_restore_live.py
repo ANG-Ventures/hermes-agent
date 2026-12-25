@@ -49,6 +49,10 @@ def local_gateway(tmp_path, monkeypatch):
         env = child_env()
         env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
                    PYTHONPATH=str(root), OPENAI_API_KEY="loopback-only", OPENAI_BASE_URL=url,
+                   # Two boots per case: importing all ~2,600 first-party modules up front was the largest part
+                   # of each. The checkout does not move here; tests/e2e/test_gateway_boot_preload_checkout_move.py
+                   # owns the preload.
+                   HERMES_GATEWAY_BOOT_PRELOAD="0",
                    # This child owns a disposable default root; it is reaped below.
                    HERMES_STATE_DB_GUARD_BYPASS="1")
         log = (home / f"fixture-gateway-{len(children)}.log").open("w+", encoding="utf-8")
@@ -66,7 +70,8 @@ def local_gateway(tmp_path, monkeypatch):
         config = {"gateway": {"multiplex_profiles": multiplex},
                   "model": {"provider": "custom", "default": "fixture", "base_url": url},
                   "auxiliary": {"title_generation": {"enabled": False}},
-                  "platform_toolsets": {"cli": []}}
+                  # No board here: each dispatcher tick reads every process on the host.
+                  "platform_toolsets": {"cli": []}, "kanban": {"dispatch_in_gateway": False}}
         homes = [home, home / "profiles" / "satellite"] if multiplex else [home]
         for target in homes:
             target.mkdir(parents=True, mode=0o700)

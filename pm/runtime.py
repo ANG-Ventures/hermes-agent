@@ -258,14 +258,20 @@ def runtime_python(*, bootstrap: bool = True, cache: Path | None = None) -> Path
         from pm.registry import get_package
         from pm.store import current_target
 
+        lockfile, target = Lockfile(lockfile_path()), current_target()
+
+        def staged(name: str) -> Path | None:
+            package, version = get_package(name), lockfile.version(name)
+            binary = package.binary(store_root() / package.store_entry(version, target), target) if version else None
+            return binary if binary is not None and binary.is_file() else None
+
         # Setup has already verified/extracted uv, but there are no PM facts
         # yet. Use it to acquire PM's TLS support BEFORE downloading Python.
-        package = get_package("uv")
-        version = Lockfile(lockfile_path()).version("uv")
-        target = current_target()
-        staged = package.binary(store_root() / package.store_entry(version, target), target) if version else None
-        if staged is not None and staged.is_file():
-            tools = staged, Path(sys.executable)
+        # The pinned Python can be there too: a checkout whose PM predates per-install pins
+        # rewrites the shared facts to its own, and the caller may be too old to host PM.
+        uv = staged("uv")
+        if uv is not None:
+            tools = uv, staged("python") or Path(sys.executable)
         else:
             # Non-shell bootstrap callers (CI) already have a host interpreter.
             tools = _toolchain(explicit=True)

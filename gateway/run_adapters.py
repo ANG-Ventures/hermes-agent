@@ -1442,8 +1442,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             configs = self._profile_configs = {}
         rescan = profile_name in configs
         configs[profile_name] = profile_cfg
-        if rescan:  # retire what is no longer wanted or was built from inputs that changed since
-            await self._retire_stale_profile_platforms(profile_name, profile_home, profile_cfg, claimed)
+        replaced = await self._retire_stale_profile_platforms(  # unwanted now, or its build inputs changed
+            profile_name, profile_home, profile_cfg, claimed) if rescan else {}
         multiplex = self._multiplex_on()
         profile_map = self._profile_adapters.setdefault(profile_name, {})
         checkpoint = batch.checkpoint()
@@ -1455,9 +1455,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     profile_name, profile_home, platform, platform_config, multiplex, profile_map,
                     defer_install=batch.defer_installs)
                 if adapter is not None:
-                    self._stage_or_defer_adapter(
-                        _StagedProfileAdapter(profile_name, profile_home, platform, adapter), claimed, batch,
-                    )
+                    carry_inbound_dedup(replaced.get(platform), adapter)  # before the connect: its backfill
+                    staged = _StagedProfileAdapter(profile_name, profile_home, platform, adapter)
+                    self._stage_or_defer_adapter(staged, claimed, batch)
         except BaseException:
             batch.rollback(self._release_secondary_claims, checkpoint)
             raise

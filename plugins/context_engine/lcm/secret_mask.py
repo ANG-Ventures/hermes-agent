@@ -182,7 +182,7 @@ def _margin() -> int:
     return max(REGION_MARGIN, registered_redaction_max_len())
 
 
-_REPR_OPEN_RE = re.compile(r"'[A-Za-z_][A-Za-z0-9_]*'\s*:\s*[bB]?(['\"])")
+_REPR_OPEN_RE = re.compile(r"'(?:(?i:proxy-authorization)|[A-Za-z_][A-Za-z0-9_]*)'\s*:\s*[bB]?(['\"])")
 
 
 def _long_quoted_field(text: str, margin: int) -> bool:

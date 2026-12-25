@@ -84,7 +84,20 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
 | `hindsight_api_key` | | sent as a bearer token |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
+| `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
+
+### Read-only profiles, and recall by tool only
+
+Two more `mem0.json` keys, read when a provider is built (a new session):
+
+| key | default | |
+|---|---|---|
+| `read_only` | `false` | `true`: `mem0_search`, `mem0_profile` and the automatic recall work, nothing is saved. The save, forget and delete tools and the background reviewer's `mem0_remember` are not offered, turns are not captured, the shared capture queue is neither filled nor drained, and the client sends no request that writes. It wins over `capture`, `MEM0_CAPTURE` and `destructive_tools_enabled`. Any value that is not a plain "no" counts as `true` |
+| `auto_recall` | `true` | `false`: no lookup at turn start and nothing injected; the model searches with the tools. For a session whose first message says nothing to search for (a kanban worker's is `work kanban task <id>`) |
+
+`read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
+can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
 
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
 copies new, forgotten, deleted and superseded rows from mem0, on a short interval. Until its next run Hindsight does
@@ -136,9 +149,21 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
-  bounds the whole request. The `temporal_search` window is sent as `temporal_window`. `keyword_search` has no
-  equivalent (always on). Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
+  bounds the whole request. The `temporal_search` window is sent as `temporal_window`; it ranks,
+  it does not filter. `top_k` above 10 is sent, and up to 50 documents come back; a search with an `agent_id` or
+  `write_kind` filter scores at most 60 facts, so there documents with several facts can leave fewer than 50. Other
+  filters raise an error. Reranking and keyword matching are always on, whatever `rerank` and `keyword_search` say;
+  `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.
+  `retrieval_kill` does not act here: the canary sets it from mem0's results. Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
+- **Corrections** (`mem0_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
+  with the old text quoted in it and the old one stays live. With `supersedes_retires: true` the old one is forgotten,
+  after the new one can be found, when the text names exactly one stored memory of the same bank and agent: one fact (its
+  text, with or without the ` | When: ...` details), or one saved statement (what was saved, or its facts joined as a
+  search returns them), which goes with all its facts. Several matches, none, or the joined facts of a captured turn
+  change nothing, and the reply says so (`not_retired`). The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
+  the new document>`; `mem0_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
+  against `max_forget_per_hour`.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
 - **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
 

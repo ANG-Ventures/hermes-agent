@@ -20,7 +20,8 @@ the platform owns); a reconcile compares the prints of what the reloaded config 
 multiplex carrying a credential in that profile's scope). Wanted and never attempted: started; attempted
 from other inputs: rebuilt; attempted but no longer wanted: retired. Adapters no build attempt owns (the
 LOCAL session adapter) are never touched. Retiring waits (bounded by ``agent.restart_drain_timeout``) for
-the turns the retiring adapter answers, so a disabled bot delivers the reply it is producing. A reconnect
+the turns the retiring adapter answers, so a disabled bot delivers the reply it is producing. A RESTARTED
+adapter's longer turns run on, as across a transport reconnect: the replacement delivers their replies. A reconnect
 already in flight for a retired slot discards what it built instead of publishing it.
 
 Tools and system prompt of an already-running session never change here (prompt-cache invariant): a
@@ -35,10 +36,12 @@ import json
 import logging
 import threading
 import time
+import weakref
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.profile_env import invalidate_env_file_cache, load_env_file
 
@@ -47,8 +50,13 @@ logger = logging.getLogger(__name__)
 # ``_instantiate_adapter`` stamps these into ``extra`` at build time; they are runner settings, not
 # platform build material, and would read as a change on every comparison.
 _RUNNER_STAMPED_EXTRA = frozenset({"group_sessions_per_user", "thread_sessions_per_user"})
-# The runner, not the adapter, reads these (delivery target): a /sethome is not a rebuild.
-_RUNNER_OWNED_FIELDS = frozenset({"home_channel"})
+# The runner, not the adapter, reads these (delivery target, per-room model/prompt): no rebuild.
+_RUNNER_OWNED_FIELDS = frozenset({"home_channel", "channel_overrides"})
+# ``extra`` keys (``gateway.slash_access``, group scope) the runner reads per message and an adapter reads
+# from its own config per answer (approval buttons). On the launch profile both hold the one object
+# :func:`publish_runner_owned_settings` writes to, so no rebuild is owed; for a served profile they are build
+# material (:meth:`_secondary_build_print`). The DM ones stay build material everywhere: Discord copies them.
+_RUNNER_OWNED_EXTRA = frozenset({"group_allow_admin_from", "group_user_allowed_commands"})
 _TURN_POLL_SECS = 0.5
 # The control verb answers within this; a longer connect keeps running and the answer says ``pending``.
 _VERB_WAIT_SECS = 10.0
@@ -144,10 +152,11 @@ def _requirements_met(entry: Any) -> Optional[bool]:
 
 
 def platform_build_print(platform: Any, platform_config: Any, home: Optional[Path], *,
-                         dotenv: Optional[dict] = None) -> BuildPrint:
+                         dotenv: Optional[dict] = None,
+                         published_extra: frozenset = _RUNNER_OWNED_EXTRA) -> BuildPrint:
     """The :class:`BuildPrint` of building ``platform`` from ``platform_config`` with ``home``'s ``.env``
     (None: config only), or with ``dotenv``, the ``.env`` values already in the environment adapters
-    read. Blocking (reads ``.env``, may resolve a deferred plugin entry, runs the entry's requirements
+    read. ``published_extra``: ``extra`` keys written into the live config, so left out. Blocking (reads ``.env``, may resolve a deferred plugin entry, runs the entry's requirements
     probe): run off-loop."""
     from gateway.platform_registry import platform_registry
     from hermes_cli.plugins import settled_plugin_registrations
@@ -160,7 +169,8 @@ def platform_build_print(platform: Any, platform_config: Any, home: Optional[Pat
         revision = _owner_revision(owner)
     settings = {f.name: getattr(platform_config, f.name) for f in fields(platform_config)
                 if f.compare and f.name not in _RUNNER_OWNED_FIELDS}
-    settings["extra"] = {k: v for k, v in (settings.get("extra") or {}).items() if k not in _RUNNER_STAMPED_EXTRA}
+    settings["extra"] = {k: v for k, v in (settings.get("extra") or {}).items()
+                         if k not in _RUNNER_STAMPED_EXTRA | published_extra}
     config = _digest([settings, registered, owner, revision])
     plugin = _digest([owner, revision]) if revision else ""
     if home is None:
@@ -270,10 +280,11 @@ def _process_env_secrets():
 
 
 def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -> None:
-    """Copy the settings the runner (not the adapter) reads, e.g. ``home_channel``, from a fresh load
-    into the live platform configs in place: no rebuild is owed, and every holder of the live object
-    (the delivery router, the adapter built from it) sees the new value. A served profile needs none:
-    its rescan replaces the cached config the runner reads."""
+    """Copy the settings no adapter caches, e.g. ``home_channel``, from a fresh load into the live platform
+    configs in place: no rebuild is owed, and every holder of the live object (the delivery router, the
+    adapter built from it, its approval buttons) sees the new value. A served profile gets none: its rescan
+    replaces the cached config the runner reads, and ``_RUNNER_OWNED_EXTRA``, which its adapter reads from
+    the config it was built with, rebuilds that adapter."""
     for platform, current in live_platforms.items():
         new = fresh_platforms.get(platform)
         if new is None or new is current:
@@ -281,6 +292,11 @@ def publish_runner_owned_settings(live_platforms: dict, fresh_platforms: dict) -
         for name in _RUNNER_OWNED_FIELDS:
             if getattr(current, name) != getattr(new, name):
                 setattr(current, name, getattr(new, name))
+        for key in _RUNNER_OWNED_EXTRA:
+            if key in new.extra:
+                current.extra[key] = new.extra[key]
+            else:
+                current.extra.pop(key, None)
 
 
 def _read_dotenv(home: Path, lookup_env: dict | None = None) -> dict:
@@ -325,12 +341,14 @@ def _dependency_blocked(config: Any) -> dict:
     """Blocking. Configured plugin platforms (activation evidence present) the config sweep left out
     because their dependency probe fails in this process: ``{name: why}``. A dependency installed after
     the gateway started is not importable here until it restarts, so the save is not live."""
-    from gateway.platform_activation import configured_plugin_entries
+    from gateway.platform_activation import activation_predicate
     from gateway.platform_registry import platform_registry
     names = {p.value for p in config.platforms}
+    configured = activation_predicate(registry=platform_registry, yaml_cfg={}, platform_names=config.platforms)
     blocked = {}
-    for entry in configured_plugin_entries(platform_registry, yaml_cfg={}, platform_names=config.platforms):
-        if entry.name in names:
+    for entry in platform_registry.configured_entries(configured):
+        # Adapters some other lookup loaded are returned too; one this profile does not configure is not blocked.
+        if entry.source != "plugin" or entry.name in names or not configured(entry.name):
             continue
         with _log_suppressed(logging.DEBUG, "check_fn for %s raised", entry.name, exc_info=True):
             if entry.check_fn():
@@ -835,9 +853,7 @@ class GatewayPlatformReconcileMixin:
         plan = PlatformPlan((), tuple(p for p, _, _ in items), ())
         if plan:
             self._primary_platform_plan = plan
-            for platform in plan.restart:
-                await self._retire_primary_platform(platform)
-            await self._hot_start_primary_platforms(items)
+            await self._restart_primary_platforms(plan.restart, items)
         return plan
 
     async def _apply_primary_platform_plan(self, reason: str) -> tuple:
@@ -858,22 +874,52 @@ class GatewayPlatformReconcileMixin:
         self._primary_platform_plan = plan  # what a ``pending`` verb answer reports while this runs
         logger.info("Platform reconcile (%s): start=%s restart=%s stop=%s", reason,
                     [p.value for p in plan.start], [p.value for p in plan.restart], [p.value for p in plan.stop])
-        for platform in (*plan.stop, *plan.restart):
-            await self._retire_primary_platform(platform)
         for platform in plan.stop:
+            await self._retire_primary_platform(platform)
             built.pop(platform, None)
             if platform in fresh.platforms:
                 self.config.platforms[platform] = fresh.platforms[platform]
             else:
                 self.config.platforms.pop(platform, None)
-        await self._hot_start_primary_platforms([(p, *wanted[p]) for p in (*plan.restart, *plan.start)])
+        await self._restart_primary_platforms(
+            plan.restart, [(p, *wanted[p]) for p in (*plan.restart, *plan.start)])
         return plan, installed, own_write
 
-    async def _hot_start_primary_platforms(self, items: list, deps_verdicts: Optional[dict] = None) -> None:
+    async def _restart_primary_platforms(self, restart: tuple, items: list) -> None:
+        """Replace the ``restart`` platforms' adapters and start every one of ``items``. The replaced
+        adapter's unfinished turns run on and answer through the replacement; a reply that failed while
+        neither was connected is sent again now, not at the next gateway start."""
+        retired = {platform: self.adapters.get(platform) for platform in restart}  # ty: ignore[missing-attribute]
+        for platform in restart:
+            await self._retire_primary_platform(platform, replaced=True)
+        await self._hot_start_primary_platforms(items, predecessors=retired)
+        for platform, old in retired.items():
+            with _log_suppressed(logging.WARNING, "handover to the new %s adapter failed", platform.value,
+                                 exc_info=True):
+                await self._hand_over_to_replacement(platform, old)
+
+    async def _hand_over_to_replacement(self, platform, old) -> None:
+        """What a replaced primary adapter still owes goes to the one now published for ``platform``."""
+        new = self.adapters.get(platform)  # ty: ignore[missing-attribute]
+        if new is None:  # queued: the reconnect that publishes it replays all of this from here
+            slot = self._failed_platforms.get(platform)  # ty: ignore[missing-attribute]
+            if slot is not None and old is not None:
+                slot["predecessor"] = slot["retired_adapter"] = old
+            return
+        digest = getattr(self, "_kanban_lifecycle_digest", None)
+        if old is not None and digest is not None:
+            digest.replace_adapter(old, new)
+        hand_over_held_inbound(old, new)
+        await self._redeliver_failed_obligations_for_platform(platform)  # ty: ignore[missing-attribute]
+
+    async def _hot_start_primary_platforms(self, items: list, deps_verdicts: Optional[dict] = None,
+                                           predecessors: Optional[dict] = None) -> None:
         """Boot's prepare -> connect -> publish-or-queue path for platforms started mid-run. Under multiplex
         the whole create/connect runs in the default profile's scope: its adapters read their secrets
         there, and ``os.environ`` still holds the boot-time values. *deps_verdicts* reach these adapter
-        builds only (see :meth:`_create_adapter_off_loop_deps`)."""
+        builds only (see :meth:`_create_adapter_off_loop_deps`). *predecessors*: the closed adapter each
+        platform's new one replaces; its seen message ids carry over before the connect, or the history
+        backfill runs a message a second time whose turn is still running."""
         from contextlib import nullcontext
         from gateway.run import _async_profile_runtime_scope, _dispose_unused_adapter
         scope = (_async_profile_runtime_scope(self._primary_platform_home()) if self._multiplex_on()
@@ -889,6 +935,7 @@ class GatewayPlatformReconcileMixin:
                                                                   deps_verdicts=deps_verdicts)
                     if adapter is None:
                         continue
+                    carry_inbound_dedup((predecessors or {}).get(platform), adapter)
                     if self._primary_claim_refused(platform, adapter):
                         await _dispose_unused_adapter(adapter)
                         continue
@@ -999,10 +1046,10 @@ class GatewayPlatformReconcileMixin:
                 return True
         return False
 
-    async def _retire_primary_platform(self, platform) -> None:
+    async def _retire_primary_platform(self, platform, *, replaced: bool = False) -> None:
         """Take one primary platform down: drop its reconnect slot (an attempt already in flight finds
         its slot gone and discards what it built), let the turns this adapter answers finish, then tear
-        the adapter down. Nothing else is touched."""
+        the adapter down. ``replaced``: a new adapter follows, so turns past the wait are not cancelled."""
         (getattr(self, "_failed_platforms", None) or {}).pop(platform, None)
         adapter = self.adapters.get(platform)
         if adapter is None:
@@ -1010,7 +1057,8 @@ class GatewayPlatformReconcileMixin:
         await self._await_adapter_turns(platform, adapter)
         if self.adapters.get(platform) is adapter:
             self.adapters.pop(platform, None)
-        await self._bounded_adapter_teardown(adapter, platform)
+        await (self._disconnect_replaced_adapter(adapter, platform) if replaced
+               else self._bounded_adapter_teardown(adapter, platform))
         self._update_platform_runtime_status(platform.value, platform_state="disabled",
                                              error_code=None, error_message=None)
 
@@ -1021,14 +1069,17 @@ class GatewayPlatformReconcileMixin:
         prints.setdefault(profile_name, {})[platform] = build_print.built()
 
     def _secondary_build_print(self, profile_home: Path, platform, platform_config) -> BuildPrint:
-        """Blocking; call inside the profile's scope (its plugin registry decides ``registered``)."""
-        return platform_build_print(platform, platform_config, profile_home)
+        """Blocking; call inside the profile's scope (its plugin registry decides ``registered``). Nothing is
+        published into a served profile's adapter config, and one still reconnecting could not be reached:
+        a group admin removed there must rebuild it, or its approval buttons keep accepting them."""
+        return platform_build_print(platform, platform_config, profile_home, published_extra=frozenset())
 
     async def _retire_stale_profile_platforms(self, profile_name: str, profile_home: Path, current,
-                                              claimed: dict) -> None:
+                                              claimed: dict) -> dict:
         """Secondary rescan: retire live adapters whose platform is no longer wanted or whose build
         print changed; ``_start_one_profile_adapters`` then builds whatever is missing (the restart's
-        second half). A retired adapter's claims leave ``claimed``: its own rebuild is not a duplicate."""
+        second half). A retired adapter's claims leave ``claimed``: its own rebuild is not a duplicate.
+        Returns the live adapters a rebuild is about to replace, by platform."""
         from contextvars import copy_context
         from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         profile_map = self._profile_adapters.get(profile_name) or {}
@@ -1047,12 +1098,15 @@ class GatewayPlatformReconcileMixin:
         if plans is None:
             plans = self._profile_platform_plans = {}
         plans[profile_name] = plan
+        replaced = {p: profile_map[p] for p in plan.restart if p in profile_map}
         for platform in (*plan.stop, *plan.restart):
-            await self._retire_secondary_platform(profile_name, profile_home, platform, queued, claimed)
+            await self._retire_secondary_platform(profile_name, profile_home, platform, queued, claimed,
+                                                  replaced=platform in plan.restart)
             built.pop(platform, None)
             logger.info("Platform reconcile: %s %s (profile: %s)", platform.value,
                         "restarting" if platform in plan.restart else "stopped", profile_name)
         self._disown_removed_secondary_bots(profile_name, wanted)
+        return replaced
 
     def _disown_removed_secondary_bots(self, profile_name: str, wanted: dict) -> None:
         """The profile's bot ownership outlives a disconnect (cron and delivery keep its routed homes off
@@ -1069,7 +1123,8 @@ class GatewayPlatformReconcileMixin:
             else:
                 self._disown_secondary_platform(profile_name, platform)  # ty: ignore[missing-attribute]
 
-    async def _retire_secondary_platform(self, profile_name, profile_home, platform, queued, claimed) -> None:
+    async def _retire_secondary_platform(self, profile_name, profile_home, platform, queued, claimed,
+                                         *, replaced: bool = False) -> None:
         from gateway.run import _profile_runtime_scope
         task = queued.pop(platform, None)
         if isinstance(task, asyncio.Task) and not task.done():
@@ -1101,11 +1156,32 @@ class GatewayPlatformReconcileMixin:
         self._hold_secondary_claims(profile_name, platform, adapter, claims)
         try:
             with _profile_runtime_scope(profile_home, hydrate_secrets=False):
-                await self._bounded_adapter_teardown(adapter, platform, profile=profile_name)
+                await (self._disconnect_replaced_adapter(adapter, platform) if replaced
+                       else self._bounded_adapter_teardown(adapter, platform, profile=profile_name))
         finally:
             self._release_secondary_claims(profile_name, platform, adapter)
         self._update_platform_runtime_status(f"{profile_name}:{platform.value}", platform_state="disabled",
                                              error_code=None, error_message=None)
+
+    async def _disconnect_replaced_adapter(self, adapter, platform) -> None:
+        """Close an adapter a new one replaces, as a transport reconnect does: its turns are not cancelled.
+        A cancel only cut their gateway side: the agent ran on, its reply had no reader, and the session's
+        next message waited out the 30-minute turn lease (t_f92448df). What waits behind those turns is
+        spooled from ``_replaced_adapters`` when the gateway stops before they end."""
+        self.__dict__.setdefault("_replaced_adapters", weakref.WeakSet()).add(adapter)
+        await self._safe_adapter_disconnect(adapter, platform)  # ty: ignore[missing-attribute]
+        logger.info("Platform reconcile: old %s adapter closed; its unfinished turns answer through the new one",
+                    platform.value)
+
+    async def _redeliver_after_profile_restart(self, profile_name: str) -> None:
+        """Send again the replies that failed while this apply replaced one of the profile's adapters."""
+        plan = (getattr(self, "_profile_platform_plans", None) or {}).get(profile_name)
+        for platform in plan.restart if plan is not None else ():
+            if platform in (self._profile_adapters.get(profile_name) or {}):  # ty: ignore[missing-attribute]
+                with _log_suppressed(logging.WARNING, "redelivery through the new %s adapter failed (profile: %s)",
+                                     platform.value, profile_name, exc_info=True):
+                    await self._redeliver_failed_obligations_for_platform(  # ty: ignore[missing-attribute]
+                        platform, profile=profile_name)
 
     async def _await_adapter_turns(self, platform, adapter) -> None:
         """Wait until no in-flight turn is answered by ``adapter`` (the bot that received it, whatever

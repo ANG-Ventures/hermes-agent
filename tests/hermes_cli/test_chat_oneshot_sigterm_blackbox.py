@@ -8,10 +8,14 @@ first and turn ``20261211_023007_1ae447:...:080446ec`` kept two ``turn_api_calls
 ``turns`` row (blackbox-orphan-guard 12-10/12-11, t_6d360c1b).
 
 Since the v0.23.0 merge the turn runs on the shared gateway, which outlives the kill and writes the
-row itself, after the caller is gone. It is not told which signal ended its client, so the row has no
-``signal_15`` marker; a kanban worker's in-process turn keeps it (tests/cli/test_kanban_signal_blackbox_turn.py).
+row itself, after the caller is gone. The dying client names its signal on ``session.interrupt``
+(``terminal_error``), so the row still says ``signal_15`` and a killed run is told from a stopped one
+(t_b687e9bd). A kanban worker's in-process turn: tests/cli/test_kanban_signal_blackbox_turn.py.
 
-A real ``hermes chat --oneshot -Q`` child talks to a loopback provider that answers 502 twice and
+RED: drop ``terminal_error`` from ``GatewayAgent.interrupt`` (quiet), the ``_stop_turn_on_kill`` call in
+``GatewayChatView.run`` (stream-json, -z), or the stamp in ``SessionAuthority.interrupt`` (all).
+
+A real one-shot child talks to a loopback provider that answers 502 twice and
 then holds the retry open; the parent stops it with the terminal tool's own kill function.
 """
 from __future__ import annotations
@@ -61,7 +65,12 @@ class _Provider(BaseHTTPRequestHandler):
 
 
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGHUP"), reason="POSIX signals")
-def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path):
+@pytest.mark.parametrize("argv", [
+    pytest.param(["chat", "-q", "say hi", "--oneshot", "-Q"], id="quiet"),
+    pytest.param(["chat", "-q", "say hi", "--format", "stream-json"], id="stream-json"),
+    pytest.param(["-z", "say hi"], id="z"),
+])
+def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path, argv):
     from plugins.blackbox import orphans
     from terminal_backends.local import _kill_process_group_posix
 
@@ -80,7 +89,7 @@ def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path
            if not k.startswith("HERMES_KANBAN") and k not in ("PYTEST_CURRENT_TEST", "HERMES_SIGTERM_GRACE")}
     env.update(HERMES_HOME=str(home), PYTHONPATH=str(REPO), HERMES_DISABLE_LAZY_INSTALLS="1")
     proc = subprocess.Popen(
-        [sys.executable, str(REPO / "hermes"), "chat", "-q", "say hi", "--oneshot", "-Q"],
+        [sys.executable, str(REPO / "hermes"), *argv],
         cwd=home, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         start_new_session=True,
     )
@@ -102,10 +111,33 @@ def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path
     while True:
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
             calls = conn.execute("SELECT turn_id, http_status FROM turn_api_calls ORDER BY seq").fetchall()
-            turns = conn.execute("SELECT turn_id, interrupted FROM turns").fetchall()
+            turns = conn.execute("SELECT turn_id, interrupted, terminal_error FROM turns").fetchall()
         if turns or time.monotonic() > deadline:
             break
         time.sleep(0.1)
     assert [status for _tid, status in calls] == [502, 502], calls
-    assert turns == [(calls[0][0], 1)], (turns, proc.stderr.read()[-2000:])
+    assert turns == [(calls[0][0], 1, "signal_15")], (turns, proc.stderr.read()[-2000:])
     assert orphans.scan([str(db)], since=0, settle_before=1e12) == {str(db): []}
+
+
+def test_a_gateway_older_than_the_field_still_gets_the_stop():
+    """New CLI code on disk, the gateway not restarted yet: it refuses ``terminal_error``, the turn must still stop."""
+    from types import SimpleNamespace
+
+    from hermes_cli.gateway_agent import GatewayAgent
+    from hermes_cli.gateway_client import GatewayRPCError
+
+    calls = []
+
+    def call(method, **params):
+        calls.append(params)
+        if "terminal_error" in params:
+            raise GatewayRPCError("invalid_params", 4001)
+
+    agent = GatewayAgent.__new__(GatewayAgent)
+    agent.__dict__.update(connection=SimpleNamespace(call=call), _generation=3, _interrupt_sent_at=None)
+    agent.session_id = "s"
+    agent._turn_terminal_error = ("", "signal_15")
+    agent.interrupt()
+    plain = {"session_id": "s", "execution_generation": 3, "timeout": 5}
+    assert calls == [{**plain, "terminal_error": "signal_15"}, plain]

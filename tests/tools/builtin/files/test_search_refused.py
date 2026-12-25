@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import file_safety
-from agent.file_safety import get_read_block_error, read_denied_places
+from agent.file_safety import get_read_block_error, read_rules
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import refused
 from tools.builtin.files import search as file_search
@@ -258,8 +258,8 @@ def test_the_refused_places_are_these(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     profile = tmp_path / "home" / "profiles" / "p"
     profile.mkdir(parents=True)
-    places = read_denied_places()
-    for found, names in ((places.files, _FILES), (places.trees, _TREES)):
+    places = read_rules()
+    for found, names in ((places.file_places, _FILES), (places.tree_places, _TREES)):
         for home in (tmp_path.resolve() / "home", profile.resolve()):
             below = {str(place.relative_to(home)) for place in found if place.is_relative_to(home)}
             assert {name for name in below if not name.startswith("profiles")} == set(names)
@@ -361,9 +361,9 @@ def test_another_machine_is_asked_which_places_are_folders(tmp_path, monkeypatch
     home = _write(tmp_path / "home" / "auth.json").parent
     _write(home / "proxy_token" / "readme.txt")
     _write(home / "vault" / "x.txt")
-    found = refused.refused_below(shell, str(home), read_denied_places())
+    found = refused.refused_below(shell, str(home), read_rules())
     assert {"auth.json", "vault"} <= set(found) and all((home / name).exists() for name in found) and "proxy_token" not in found
-    assert refused.refused_below(shell, str(home / "proxy_token"), read_denied_places()) == []
-    assert refused.refused_below(shell, str(home / "auth.json"), read_denied_places()) is None
+    assert refused.refused_below(shell, str(home / "proxy_token"), read_rules()) == []
+    assert refused.refused_below(shell, str(home / "auth.json"), read_rules()) is None
     env.execute = lambda command, **kw: {"output": "", "returncode": 1}
-    assert {"auth.json", "proxy_token", "vault"} <= set(refused.refused_below(shell, str(home), read_denied_places()))
+    assert {"auth.json", "proxy_token", "vault"} <= set(refused.refused_below(shell, str(home), read_rules()))

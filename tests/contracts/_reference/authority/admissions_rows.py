@@ -46,6 +46,11 @@ def _wait_key(admission_id: str) -> tuple[str, str]:
     return ("admission_wait", admission_id)
 
 
+def _stop_cause_key(admission_id: str) -> tuple[str, str]:
+    """Meta key of why the owner stopped a claim's turn (``record_stop_cause``)."""
+    return ("admission_stop_cause", admission_id)
+
+
 def _result_key(admission_id: str) -> tuple[str, str]:
     """Meta key of a settlement's stored result."""
     return ("admission_result", admission_id)
@@ -166,6 +171,19 @@ def drop_wait(authority: dict[str, Any], *admission_ids: str) -> None:
     """Drop each admission's recorded wait (``record_wait``), if any."""
     for admission_id in admission_ids:
         authority["meta"].pop(_wait_key(admission_id), None)
+
+
+def drop_claim_records(authority: dict[str, Any], *admission_ids: str) -> None:
+    """What was recorded beside a claim ends with it: its wait and its Stop cause."""
+    drop_wait(authority, *admission_ids)
+    for admission_id in admission_ids:
+        authority["meta"].pop(_stop_cause_key(admission_id), None)
+
+
+def held_stop_cause(authority: Mapping[str, Any], row: Mapping[str, Any]) -> str | None:
+    """The cause recorded for ``row``'s own generation."""
+    generation, cause = authority["meta"].get(_stop_cause_key(row["admission_id"]), (None, None))
+    return cause if generation == row["generation"] else None
 
 
 def rows_by_seq(authority: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -10351,6 +10351,19 @@
             ],
             "default": null,
             "title": "Hold Queue"
+          },
+          "terminal_error": {
+            "anyOf": [
+              {
+                "pattern": "^signal_[1-9][0-9]?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Terminal Error"
           }
         },
         "required": [

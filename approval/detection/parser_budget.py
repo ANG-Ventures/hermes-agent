@@ -34,12 +34,16 @@ from approval.detection.ansi_c import _is_shell_comment_start
 # normalized text never closes a `$(` (one `\"` per line) stay inside it for ~300 lines. Only the
 # super-linear rescans the #7485 stalls need (thousands of steps per char) run it out.
 MAX_SCAN_UNITS, SCAN_UNITS_PER_CHAR = 4_000_000, 16
-# CPU seconds one detection call may use. Rule searches are not steps, so the budget above does not see them. CPU and
-# not wall clock: a busy host must not change a verdict. Checked between searches, before a command word's arguments are
-# lexed and every few thousand charged steps, so a call can overrun by one such piece of work.
-SCAN_CPU_SECONDS = 10.0
+# CPU seconds one check of a command may use, and all checks of one command together (``time_limit``). Rule searches
+# are not steps, so the budget above does not see them. CPU and not wall clock: a busy host must not change a verdict.
+# Checked between searches, every few thousand steps and once per round of each loop that re-reads the command, so a
+# check can overrun by one such piece of work. Ordinary 100 KB scripts take 4 to 9 s over all checks.
+SCAN_CPU_SECONDS, COMMAND_CPU_SECONDS = 10.0, 20.0
 
 _active: contextvars.ContextVar[_Budget | None] = contextvars.ContextVar("approval_parser_budget", default=None)
+# (thread, its thread_time() at which the scans of the current command stop). Another thread has another clock.
+_shared_deadline: contextvars.ContextVar[tuple[int, float] | None] = contextvars.ContextVar(
+    "approval_scan_deadline", default=None)
 
 
 class ParserBudgetExceeded(Exception):
@@ -50,12 +54,23 @@ class ScanTimeExceeded(ParserBudgetExceeded):
     """One detection call used up its CPU time. How far it got depends on the host, so the floors refuse."""
 
 
+class UnreadableCommand(ScanTimeExceeded):
+    """A scan met text it cannot read; it refuses everywhere that running out of time does. Its message goes into
+    the refusal: name what cannot be read and what to write instead."""
+
+
+def _deadline(seconds: float) -> float:
+    """The ``thread_time()`` *seconds* from now, or the enclosing :func:`time_limit`'s if that comes first."""
+    deadline, shared = time.thread_time() + seconds, _shared_deadline.get()
+    return min(deadline, shared[1]) if shared is not None and shared[0] == threading.get_ident() else deadline
+
+
 class _Budget:
     __slots__ = ("deadline", "memo", "remaining")
 
     def __init__(self, limit: int) -> None:
         self.remaining = limit
-        self.deadline = time.thread_time() + SCAN_CPU_SECONDS
+        self.deadline = _deadline(SCAN_CPU_SECONDS)
         # (fn, *args) -> result of a pure scanner call: every command-start and word pass re-asks
         # for the same substitution ends and command words, and only a fresh call is real work.
         self.memo: dict[tuple, object] = {}
@@ -71,6 +86,18 @@ class _Budget:
     def check_time(self) -> None:
         if time.thread_time() > self.deadline:
             raise ScanTimeExceeded
+
+
+@contextlib.contextmanager
+def time_limit(*, whole_command: bool = False):
+    """One CPU limit for every scan run inside (each keeps its own step budget), never past an outer one. Scans
+    only: do not hold it while a person or a model answers. Yields a call that says whether it is spent."""
+    deadline = _deadline(COMMAND_CPU_SECONDS if whole_command else SCAN_CPU_SECONDS)
+    token = _shared_deadline.set((threading.get_ident(), deadline))
+    try:
+        yield lambda: time.thread_time() > deadline
+    finally:
+        _shared_deadline.reset(token)
 
 
 @contextlib.contextmanager
@@ -166,6 +193,7 @@ def _quoted_heredoc_body_spans(
     """
     spans: list[tuple[int, int]] = []
     for delimiter, strip_tabs, quoted in pending:
+        check_time()  # an unterminated body is read to the end, once per heredoc
         body_start = newline + 1
         line = ""
         while newline < len(command):
@@ -276,6 +304,8 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
             budget.remaining -= 1
             if budget.remaining < 0:
                 raise ParserBudgetExceeded
+            if not budget.remaining & 4095:
+                budget.check_time()
         ch = text[i]
         kind, j = "char", i + 1
         if comments and quote is None and _is_shell_comment_start(text, i):

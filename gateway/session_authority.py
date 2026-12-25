@@ -271,6 +271,8 @@ class SessionAuthority:
         # (gateway/session_viewer_close); a viewer attaching again cancels it.
         self.pending_closes = {}
         self.orphan_closes = {}  # session id -> grace timer of a session left with no viewer, never closed
+        self.client_gone_stops = {}  # session id -> timer of the next check on a vanished last client's turn
+        self.client_gone_turns = set()  # admission ids such a check stopped, until they settle (kept in the ledger too)
         self.queued_closes = collections.deque()
         self.close_worker = None
         # Logical owner rotated away by the exhaustion auto-reset -> its session key: an admission
@@ -511,8 +513,9 @@ class SessionAuthority:
         live.subscribers[subscription] = actor
         live.viewer_revision += 1
         self.pending_closes.pop(ref.session_id, None)
-        from gateway.session_viewer_close import cancel_orphan_close
+        from gateway.session_viewer_close import cancel_client_gone_stop, cancel_orphan_close
         cancel_orphan_close(self, ref.session_id)
+        cancel_client_gone_stop(self, ref.session_id)
         from agent.subagents.background import allow_for_session
         allow_for_session((self.profile_id, ref.session_id))  # a closed session's work may start again
         transport = self.events.get(actor.transport_id)
@@ -1346,7 +1349,7 @@ class SessionAuthority:
             row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation, *, on_stopped=None):
+    async def interrupt(self, actor, ref, generation, *, on_stopped=None, terminal_error=None):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
@@ -1370,6 +1373,9 @@ class SessionAuthority:
                         self.pending_stops[ref.session_id] = generation
                 if agent is not None:
                     self.delivered_stops[ref.session_id] = generation
+                    if terminal_error:
+                        # Before the Stop below: the turn's finalizer reads it (agent/turn_finalizer.py).
+                        agent._turn_terminal_error = (getattr(agent, '_current_turn_id', None), terminal_error)
                 # Read here: once the lock is released the turn's adoption may consume both latches.
                 stopped = generation in (self.delivered_stops.get(ref.session_id), self.pending_stops.get(ref.session_id))
         # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.

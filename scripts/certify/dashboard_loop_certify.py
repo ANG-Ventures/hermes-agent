@@ -12,6 +12,8 @@ See docs/desktop/2026-07-05-certify-harness-hardening-SPEC.md.
 Usage:
   dashboard_loop_certify.py --sessions 3 --duration 300 [--reads 4] [--dry-run]
   dashboard_loop_certify.py --client-gone [--client-gone-timeout 30]
+    The killed client's turn is busy, so the target needs dashboard.ws_orphan_activity_stale_s: 0
+    (stop at the grace); at the default 600 a busy turn runs on by design and this gate FAILs.
 """
 import argparse, json, os, re, select, signal, subprocess, sys, time, threading, uuid, http.cookiejar, urllib.parse, urllib.request
 

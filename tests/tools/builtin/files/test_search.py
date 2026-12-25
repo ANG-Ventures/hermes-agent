@@ -1014,6 +1014,35 @@ def test_a_cd_by_another_task_during_a_search_does_not_show_a_refused_file(tmp_p
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_cd_by_the_same_task_during_a_search_does_not_show_a_refused_file(tmp_path, monkeypatch, lane):
+    """The task leaves the Hermes home while its search there runs (a parallel tool call), so only the directory
+    the search ran in still says that ``vault`` is refused: neither the task's record nor the shell does."""
+    _bind_local(monkeypatch, tmp_path)
+    home, ws = tmp_path / ".hermes", tmp_path / "ws"
+    (home / "vault").mkdir(parents=True)
+    ws.mkdir()
+    (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
+    (home / "fine.txt").write_text("needle\n", encoding="utf-8")
+    task = f"t-own-cd-{lane}"
+    ops = _lane_ops(monkeypatch, lane, task)
+    real_search = ops.search
+
+    def search(*args, **kwargs):
+        result = real_search(*args, **kwargs)
+        record_session_cwd(task, str(ws))
+        ops.shell.env.cwd = str(ws)
+        return result
+
+    monkeypatch.setattr(ops, "search", search)
+    for shape, context in _SHAPES:
+        record_session_cwd(task, str(home))
+        ops.shell.env.cwd = str(home)
+        raw = json.dumps(_search_shape(".", task, shape, context))
+        assert "fine.txt" in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
+
+
+@pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("line_break", ["\n", "\r", "\x85", "\u2028"], ids=["LF", "CR", "NEL", "LS"])
 def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_break):
     _bind_local(monkeypatch, tmp_path)
@@ -1034,16 +1063,18 @@ def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_b
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
 def test_similar_paths_do_not_list_a_refused_folder(tmp_path, monkeypatch, lane):
-    """The shell is in a Hermes home and the task elsewhere, so only the listing itself can refuse ``vault``."""
+    """``vault/RF`` is a dead link out of the home, so the check on the path itself lets it through and only the
+    listing can refuse ``vault``."""
     _bind_local(monkeypatch, tmp_path)
     home, ws = tmp_path / ".hermes", tmp_path / "ws"
     (home / "vault").mkdir(parents=True)
     ws.mkdir()
     (ws / "open.txt").write_text("{}", encoding="utf-8")
+    (home / "vault" / "RF").symlink_to(ws / "gone.txt")
     (home / "vault" / "RFNout").symlink_to(ws / "open.txt")
-    monkeypatch.setenv("TERMINAL_CWD", str(ws))
     task = f"t-refused-parent-{lane}"
-    _lane_ops(monkeypatch, lane, task).shell.env.cwd = str(home)
+    _lane_ops(monkeypatch, lane, task)
+    record_session_cwd(task, str(home))
     assert _j(search_tool(pattern="x", path="vault/RF", task_id=task))["error"] == "Path not found: vault/RF"
 
 
@@ -1631,7 +1662,7 @@ def test_the_time_limit_of_a_hint_covers_its_read_checks(tmp_path, monkeypatch):
         (work / f"{i}.txt").write_text("needle\n", encoding="utf-8")
     searcher = _lane_ops(monkeypatch, "native", "t-hint-limit").searcher
     checks = _slow_read_check(monkeypatch)
-    monkeypatch.setattr(searcher, "read_refused", lambda path, places=None: checks.append(path))
+    monkeypatch.setattr(searcher, "read_refused", lambda path, rules=None: checks.append(path))
     assert searcher.hidden_match_counts("needle", str(work), None, timeout=10) is None
     assert 0 < len(checks) <= 200
 
@@ -1721,12 +1752,12 @@ def test_a_file_glob_does_not_let_the_engine_into_refused_files(tmp_path, monkey
 
 
 def test_every_place_a_search_skips_is_one_the_read_rules_refuse(tmp_path, monkeypatch):
-    from agent.file_safety import get_read_block_error, read_denied_places
+    from agent.file_safety import get_read_block_error, read_rules
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     (tmp_path / "home" / "profiles" / "p").mkdir(parents=True)
-    denied = read_denied_places()
-    places = [*denied.files, *denied.trees]
+    denied = read_rules()
+    places = [*denied.file_places, *denied.tree_places]
     assert {tmp_path.resolve() / "home" / rest for rest in ("auth.json", "vault", "skills/.hub", "mcp-tokens")} <= set(places)
     assert [place for place in places if not get_read_block_error(str(place))] == []
 
@@ -1776,7 +1807,8 @@ def test_refused_rows_do_not_hide_the_unreadable_file_warning(tmp_path, monkeypa
     for word in ("needle\n", "nothing\n"):
         for path in (before, after):
             path.write_text(word * 20_000, encoding="utf-8")
-        replies.append(_j(search_tool(pattern="needle", path=str(home), limit=1, task_id=task)))
+        reply = search_tool(pattern="needle", path=str(home), limit=1, task_id=task)
+        replies.append(_j(re.sub(r"\br[12]\.txt", "r.txt", reply)))  # a parallel engine: either can come first
     assert replies[0] == replies[1]
     if lane == "grep":  # ripgrep is stopped when the page is full, at a point that varies
         assert "Skipped 1 unreadable" in replies[0]["warning"]

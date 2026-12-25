@@ -16,8 +16,7 @@ import time
 from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 from agent.file_safety import (
-    _BLOCKED_PROJECT_ENV_BASENAMES, DeniedPlaces, _resolve_target, deny_key, get_read_block_error,
-    read_denied_places)
+    _BLOCKED_PROJECT_ENV_BASENAMES, ReadRules, _resolve_target, deny_key, get_read_block_error, read_rules)
 
 if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
@@ -31,17 +30,19 @@ class SearchCall:
     """One search: the paths it must not return (``refused``; None: the caller has no read rules), the refused
     places, resolved once, and the ``deadline`` for all of it, hints included."""
 
-    def __init__(self, refused: Optional[Callable[[str], bool]] = None, places: Optional[DeniedPlaces] = None) -> None:
+    def __init__(self, refused: Optional[Callable[[str], bool]] = None, rules: Optional[ReadRules] = None) -> None:
         self.refused = refused
         self.deadline = time.monotonic() + _SEARCH_SECONDS
-        self._places = places
+        self._rules = rules
         self._below: dict[str, Optional[list[str]]] = {}
 
     @property
-    def places(self) -> DeniedPlaces:
-        if self._places is None:
-            self._places = read_denied_places()
-        return self._places
+    def rules(self) -> ReadRules:
+        """The refused places as the search began. No folder's real path is kept from one use to the next: a
+        folder can become a link to a refused one while the search runs."""
+        if self._rules is None:
+            self._rules = read_rules()
+        return self._rules._replace(parents={})
 
     def refuses(self, path: str) -> bool:
         return self.refused is not None and self.refused(path)
@@ -56,7 +57,7 @@ class SearchCall:
     def below(self, shell: "Shell", root: str) -> Optional[list[str]]:
         """``refused_below``, asked once per root."""
         if root not in self._below:
-            self._below[root] = refused_below(shell, root, self.places)
+            self._below[root] = refused_below(shell, root, self.rules)
         return self._below[root]
 
 
@@ -85,17 +86,17 @@ def _kinds(shell: "Shell", paths: list[str]) -> list[str]:
     return [answers.get(str(n), "f") for n in range(len(paths))]
 
 
-def refused_below(shell: "Shell", root: str, places: DeniedPlaces) -> Optional[list[str]]:
+def refused_below(shell: "Shell", root: str, rules: ReadRules) -> Optional[list[str]]:
     """The refused files and folders below ``root``, relative to it; None when ``root`` itself is refused."""
     native = shell.native_path(root)
     target = _resolve_target(native)
     if target is None:
         return []
-    if get_read_block_error(native, places) and (places.tree_reason(target) or _kinds(shell, [native]) != ["d"]):
+    if get_read_block_error(native, rules) and (rules.in_tree(str(target)) or _kinds(shell, [native]) != ["d"]):
         return None
     top = [deny_key(part) for part in target.parts]
     # A folder that has the name of a refused file is not refused, nor is what it holds.
-    inside = [(place, wanted) for group, wanted in ((places.files, "f"), (places.trees, "df")) for place in group
+    inside = [(place, wanted) for group, wanted in ((rules.file_places, "f"), (rules.tree_places, "df")) for place in group
               if len(place.parts) > len(top) and [deny_key(part) for part in place.parts[:len(top)]] == top]
     kinds = _kinds(shell, [str(place) for place, _ in inside])
     return list(dict.fromkeys(

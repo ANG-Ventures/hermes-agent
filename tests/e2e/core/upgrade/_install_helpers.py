@@ -15,6 +15,7 @@ of that this module stages what a real user machine looks like to the installer 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import functools
 import hashlib
 import json
@@ -130,6 +131,37 @@ def upgrade_base(generation: str | None = None) -> UpgradeBase | None:
 
 #: An install is about 3 GB, a cell that keeps a copy of it twice that.
 INSTALL_ROOM_BYTES = 8 * 1024 ** 3
+#: Where an install goes when the temp dir is too small for it, and the lock file of the run that owns a root.
+DISK_TMP = "/var/tmp"
+ROOT_OWNER = ".ve-owner"
+
+
+def _own_root(root: Path) -> int:
+    """Hold ``root`` for this process: a locked owner file (pid, start time), under its name only once locked.
+
+    The lock says whether the owner lives, not the pid: test-gate runs each command in its own PID namespace,
+    where another run's live pid does not exist. The kernel drops the lock with the process, SIGKILL included."""
+    draft = root / f"{ROOT_OWNER}.new"
+    fd = os.open(draft, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.write(fd, f"pid={os.getpid()} started={time.time():.0f}\n".encode())
+    draft.rename(root / ROOT_OWNER)
+    return fd
+
+
+def sweep_dead_roots(base: str) -> None:
+    """Remove the install roots under ``base`` whose owner is dead. A root without an owner file (kept with
+    ``HERMES_E2E_KEEP_ROOT``, or not ours at all) is never touched."""
+    for owner in Path(base).glob(f"ve-*/{ROOT_OWNER}"):
+        with contextlib.suppress(OSError):  # BlockingIOError: its owner is running
+            if owner.stat().st_uid != os.getuid():
+                continue
+            fd = os.open(owner, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(owner.parent, ignore_errors=True)
+            finally:
+                os.close(fd)
 
 
 @contextlib.contextmanager
@@ -137,21 +169,24 @@ def install_root(prefix: str) -> Iterator[Path]:
     """A short temp dir with room for an install, removed on exit (``HERMES_E2E_KEEP_ROOT=1`` keeps it).
 
     The deploy grader's ``TMPDIR`` is a few GB of RAM shared by every test file it runs: an install there
-    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) instead, where
-    nobody else cleans up after a run killed at its time cap: day-old roots are removed first."""
-    base, prefix = tempfile.gettempdir(), f"ve-{prefix}"
-    if shutil.disk_usage(base).free < INSTALL_ROOM_BYTES and os.access("/var/tmp", os.W_OK):
-        base = "/var/tmp"
-        for old in Path(base).glob("ve-*"):
-            with contextlib.suppress(OSError):
-                if old.stat().st_uid == os.getuid() and old.stat().st_mtime < time.time() - 86400:
-                    shutil.rmtree(old, ignore_errors=True)
-    root = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) when that has more
+    room, where nobody else cleans up after a run killed at its time cap: dead runs' roots are removed first."""
+    base = tempfile.gettempdir()
+    free = shutil.disk_usage(base).free
+    if free < INSTALL_ROOM_BYTES and os.access(DISK_TMP, os.W_OK):
+        sweep_dead_roots(DISK_TMP)
+        if shutil.disk_usage(DISK_TMP).free > free:
+            base = DISK_TMP
+    root = Path(tempfile.mkdtemp(prefix=f"ve-{prefix}", dir=base))
+    if os.environ.get("HERMES_E2E_KEEP_ROOT"):
+        yield root
+        return
+    owner = _own_root(root)
     try:
         yield root
     finally:
-        if not os.environ.get("HERMES_E2E_KEEP_ROOT"):
-            shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
+        os.close(owner)
 
 
 #: Left out of a lean install: files the running agent never reads, and the frontends (nothing to build).

@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import urllib.error
 import urllib.parse
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields
+from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key
 
@@ -31,7 +32,12 @@ _RETAIN_TIMEOUT_S = 100.0
 _PAGE = 1000            # Hindsight trims a list page to 1,000 rows
 _PROFILE_LIMIT = 20     # mem0's own default page for GET /memories
 _RECALL_TRY_S = 4.0     # recall_backend: Hindsight's share of a search before mem0 is asked instead
+_ROUTE_TOP_K = 10       # above it the recall route is told how many documents are wanted; at most _ROUTE_TOP_K_MAX
+_ROUTE_TOP_K_MAX = 50
+_MAX_TOKENS = 4096      # of fact text in one answer, for up to 20 documents; more documents get more
+_FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and every imported row also has as a tag
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
+_NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
 
 
 def _bank(config: Dict[str, Any], user_id: str) -> str:
@@ -77,12 +83,22 @@ def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0) -> List[
     return list(rows.values())
 
 
+def _is_joined(text: str, facts: List[dict]) -> bool:
+    """``text`` is two or more of ``facts`` joined, in any order, and nothing else."""
+    used = 0
+    for t in sorted((" ".join(f["text"].split()) for f in facts), key=len, reverse=True):
+        if t and t in text:
+            text, used = text.replace(t, " ", 1), used + 1
+    return used > 1 and not text.strip()
+
+
 class HindsightClient(_DirectRestMem0Client):
     _LABEL = "Hindsight"
 
     def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str):
         super().__init__(str(config.get("hindsight_host") or ""), "", agent_id, user_id,
                          ca_bundle=str(config.get("ca_bundle") or ""))
+        self.read_only = is_read_only(config)
         self._key = str(config.get("hindsight_api_key") or "").strip()
         self.bank = _bank(config, user_id)
         self._target = target(config, user_id)
@@ -106,6 +122,11 @@ class HindsightClient(_DirectRestMem0Client):
             # No response body: a 422 echoes the text it rejected.
             raise RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}") from None
 
+    def _pages_credential(self):
+        """Hindsight serves mem0's ``GET /pages`` to its admin key only, the key whose no-log header it honours.
+        404 while the app's switch for it is off."""
+        return self._key, {"Authorization": f"Bearer {self._key}"}
+
     @staticmethod
     def _object_missing(error: urllib.error.HTTPError) -> bool:
         """True for v1.3.2's own "no such document / memory unit" 404. An unknown route or bank, or a
@@ -119,15 +140,15 @@ class HindsightClient(_DirectRestMem0Client):
     def _doc_path(self, doc: str) -> str:
         return f"{self._bank_path}/documents/{urllib.parse.quote(doc, safe='')}"
 
-    def _facts(self, *, cap: int = 0, **params) -> Tuple[List[dict], bool]:
+    def _facts(self, *, cap: int = 0, page: int = _PAGE, **params) -> Tuple[List[dict], bool]:
         """(facts, complete) from the list route, paged to the end or to ``cap`` facts."""
         out: List[dict] = []
         while True:
-            page = self._request("GET", f"{self._bank_path}/memories/list",
-                                 params={**params, "limit": _PAGE, "offset": len(out)})
-            items = page.get("items") or []
+            got = self._request("GET", f"{self._bank_path}/memories/list",
+                                params={**params, "limit": page, "offset": len(out)})
+            items = got.get("items") or []
             out += items
-            if not items or len(out) >= int(page.get("total") or 0):
+            if not items or len(out) >= int(got.get("total") or 0):
                 break
             if cap and len(out) >= cap:
                 return self._raw(out), False
@@ -141,15 +162,26 @@ class HindsightClient(_DirectRestMem0Client):
     # ---- reads -------------------------------------------------------------
     def search(self, query=None, filters=None, rerank=None, top_k=None, keyword_search=None,
                reference_date=None, rerank_deadline_ms=None, no_recall_log=False, deadline=None,
-               temporal_window=None, **kwargs):
-        """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` have no per-request switch
-        there (both always run; the route itself keeps literals out of the reranker).
+               temporal_window=None, rerank_off=False, keyword_off=False, **kwargs):
+        """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
+        sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
+        ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
+        ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone."""
         body: Dict[str, Any] = {"bank_id": self.bank, "query": query or "",
                                 "types": ["world", "experience"], "budget": "mid",
-                                "max_tokens": 4096, "include": {"entities": None}}
-        if agent := (filters or {}).get("agent_id"):
-            body.update(tags=[f"agent_id:{agent}"], tags_match="all_strict")
+                                "max_tokens": _MAX_TOKENS, "include": {"entities": None}}
+        wanted = {k: v for k, v in (filters or {}).items() if v and k != "user_id"}  # user_id is the bank
+        if unknown := sorted(set(wanted) - set(_FILTER_TAGS)):
+            raise ValueError(f"Hindsight search cannot filter by {unknown}")
+        if wanted:
+            body.update(tags=[f"{k}:{wanted[k]}" for k in _FILTER_TAGS if k in wanted], tags_match="all_strict")
+        if (n := min(int(top_k or 0), _ROUTE_TOP_K_MAX)) > _ROUTE_TOP_K:
+            body.update(top_k=n, max_tokens=_MAX_TOKENS * max(20, n) // 20)
+        if rerank_off:
+            body["use_rerank"] = False
+        if keyword_off:
+            body["use_keywords"] = False
         if reference_date:
             body["query_timestamp"] = str(reference_date)
         if temporal_window is not None:
@@ -221,17 +253,21 @@ class HindsightClient(_DirectRestMem0Client):
     def _forgotten_fact(fact: dict) -> bool:
         return str(fact.get("invalidation_reason") or "").startswith(_FORGOTTEN_PREFIX)
 
+    def _saved_text(self, doc: str) -> str:
+        return str((self._request("GET", self._doc_path(doc), missing_ok=True) or {}).get("original_text") or "")
+
     def document_exists(self, doc: str) -> bool:
         return self._request("GET", self._doc_path(doc), missing_ok=True) is not None
 
     # ---- writes ------------------------------------------------------------
-    def add(self, messages, *, user_id=None, agent_id=None, metadata=None, **kwargs):
+    def add(self, messages, *, user_id=None, agent_id=None, metadata=None, wait=False, **kwargs):
         """Retain one item. A captured turn (``capture_idem``) waits for the extraction, so its facts
         can be scrubbed at once; a deliberate save is acknowledged and extracted by Hindsight's own
-        worker. ``infer``/``prompt``/``model`` are mem0's: the bank config decides extraction."""
+        worker, unless ``wait``. ``infer``/``prompt``/``model`` are mem0's: the bank config decides extraction."""
         meta = dict(metadata or {})
         agent = agent_id or self._agent_id
         turn = meta.get("capture_idem")
+        wait = bool(turn or wait)
         if turn:
             content = "\n\n".join(f"{m['role']}: {m['content']}" for m in messages if m.get("content"))
         else:
@@ -248,9 +284,9 @@ class HindsightClient(_DirectRestMem0Client):
                              for k, v in meta.items() if v is not None}}
         if meta.get("source_turn_at"):
             item["timestamp"] = meta["source_turn_at"]
-        self._request("POST", f"{self._bank_path}/memories", body={"items": [item], "async": not turn},
-                      timeout=_RETAIN_TIMEOUT_S if turn else 30)
-        if not turn:
+        self._request("POST", f"{self._bank_path}/memories", body={"items": [item], "async": not wait},
+                      timeout=_RETAIN_TIMEOUT_S if wait else 30)
+        if not wait:
             return {"results": [{"id": doc, "event": "ADD"}]}
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
@@ -285,6 +321,7 @@ class HindsightClient(_DirectRestMem0Client):
         """A write of this document that is still queued (its first try may have landed, or it was
         re-issued since) would bring back what is being forgotten or deleted: drop it. Raise while
         one is being sent, or when a forget would drop a turn whose secret scrub is unfinished."""
+        self._require_writable()  # the queue holds other profiles' saves too
         if not os.path.exists(path := default_queue_path()):
             return
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
@@ -298,8 +335,60 @@ class HindsightClient(_DirectRestMem0Client):
         if left:
             raise RuntimeError("this memory is still being written: try again in a few minutes")
 
-    def _set_state(self, fact: dict, change: dict) -> None:
-        self._request("PATCH", f"{self._bank_path}/memories/{fact['id']}", body=change, missing_ok=True)
+    def _set_state(self, fact: dict, change: dict) -> bool:
+        """False: the store no longer has the fact."""
+        return self._request("PATCH", f"{self._bank_path}/memories/{fact['id']}", body=change,
+                             missing_ok=True) is not None
+
+    # ---- a correction and the fact it replaces ------------------------------
+    def find_superseded(self, text: str) -> Tuple[List[dict], str]:
+        """(the live facts to retire, "") when ``text`` names exactly one stored memory of this agent,
+        else ([], why). It names one fact by its text, with or without the " | When: ..." details the
+        extraction appends; or one saved statement, by what was saved or by its facts joined as a
+        search returns them, and then all its facts go. A captured turn is many statements: only one
+        of its facts can be named."""
+        want = " ".join(text.split())
+        mine = {"tags": f"agent_id:{self._agent_id}", "tags_match": "any_strict"}
+        # The filter is an ILIKE: spaces match any run, the text's own wildcards match themselves.
+        like = "%".join(re.sub(r"([\\%_])", r"\\\1", w) for w in want.split())
+        facts, all_facts = self._facts(cap=_NAMED_CAP, page=_NAMED_CAP, q=like, **mine)
+        page = self._request("GET", f"{self._bank_path}/documents", params={
+            "q": text.strip(), "limit": _NAMED_CAP, **mine})
+        if not all_facts or int(page.get("total") or 0) > _NAMED_CAP:
+            return [], "that text is too common to name one stored fact"
+        near = self.search(text, filters={"agent_id": self._agent_id}, top_k=5, no_recall_log=True)["results"]
+        saved: Dict[str, List[dict]] = {}  # document -> its live facts
+        for doc in dict.fromkeys(d["id"] for d in [*(page.get("items") or []), *near]):
+            live = self._facts(document_id=doc, **mine)[0]
+            if live and (_is_joined(want, live) or " ".join(self._saved_text(doc).split()) == want):
+                saved[doc] = live
+        turns = [doc for doc, live in saved.items() if len(live) > 1
+                 and live[0]["metadata"].get("capture_idem") and not live[0]["metadata"].get("mem_id")]
+        named = list(saved.values())
+        named += [[f] for f in facts if f.get("document_id") not in saved
+                  and (" ".join(f["text"].split()) + " | ").startswith(want + " | ")]
+        if len(named) != 1:
+            return [], (f"{len(named)} stored memories have that text" if named
+                        else "no live stored fact has that text")
+        if turns:
+            return [], "that text joins several facts of one captured turn: name the one fact"
+        return named[0], ""
+
+    def retire(self, facts: List[dict], by: str) -> int:
+        """Forget ``facts``, all of one document, and record the document that replaced them.
+        ``mem0_forget`` restores them. All or none: raises when one could not be hidden."""
+        self._drop_queued(facts[0]["document_id"], erase=False)
+        done: List[dict] = []
+        try:
+            for f in facts:
+                if self._set_state(f, {"state": "invalidated",
+                                       "reason": f"{_FORGOTTEN_PREFIX} superseded_by:{by}"}):
+                    done.append(f)
+        except Exception:
+            for f in done:
+                self._set_state(f, {"state": "valid"})
+            raise
+        return len(done)
 
     def _delete_document(self, doc: str) -> None:
         # Hindsight's document delete leaves forgotten and superseded facts in its archive table, and

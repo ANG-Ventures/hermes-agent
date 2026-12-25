@@ -239,7 +239,7 @@ class StreamTransportMixin:
             return
         try:
             await self.adapter.abandon_open_draft(
-                self.chat_id, self._last_sent_text or self._clean_for_display(self._accumulated),
+                self.chat_id, self._last_sent_text or self._clean_for_display(self._close_held_text(cut_short=True)),
                 metadata=self._draft_metadata())
         except Exception as e:
             logger.debug("abandon_open_draft failed (best-effort): %s", e)

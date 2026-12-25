@@ -20,7 +20,8 @@ from utils import unlink_files_older_than
 from utils.spill_safety import ensure_spill_dir, write_text_exclusive
 from approval.detection.deny_projection import _deny_projection_variants
 from approval.detection.patterns import (
-    _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _command_detection_variants)
+    _FALLBACK_MATCH_SUFFIX, _MALFORMED_EXEC_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, _UNREADABLE_PREFIX,
+    _command_detection_variants)
 from hermes_cli.config_read_errors import FailedConfigRead
 
 logger = logging.getLogger("approval.gate")
@@ -28,6 +29,7 @@ logger = logging.getLogger("approval.gate")
 _POLICY_UNVERIFIED_DESCRIPTION = "approvals.deny rules could not be read (config.yaml is unreadable or invalid)"
 
 
+@_parser_budget.time_limit()
 def _match_user_deny_rule(command: str) -> str | None:
     """Return the matching ``approvals.deny`` glob, or None. User-defined fnmatch
     globs that block unconditionally — like the hardline floor, a match fires
@@ -47,7 +49,7 @@ def _match_user_deny_rule(command: str) -> str | None:
     if not globs:
         return None
     # Two reads of the command: the floors' detection variants (the walk the hardline scan runs under an
-    # equal budget) and the deny projections. Each gets its own budget: sharing one left the projections
+    # equal budget) and the deny projections. Each gets its own step budget: sharing one left the projections
     # only what the first read had not spent, refusing benign commands the hardline scan reads in full.
     # Code a read did not inspect (eval nested past the limit, a spent budget) refuses, not "no rule matched".
     capped: list[str] = []
@@ -134,6 +136,10 @@ _RECOVERY_STEPS = (
 
 def _hardline_block_result(description: str, command: str = "") -> dict:
     """Build the standard block result for a hardline match."""
+    if description.startswith(_UNREADABLE_PREFIX):
+        return {"approved": False, "hardline": True, "message": (
+            f"BLOCKED (hardline): {description}. Change that and send the command again; as it is, it cannot be "
+            "executed via the agent — not even with --yolo, /yolo, approvals.mode=off, or cron approve mode.")}
     message = (
         f"BLOCKED (hardline): {description}. "
         "This command is on the unconditional blocklist and cannot "

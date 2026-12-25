@@ -388,7 +388,7 @@ def test_lane_resolves_from_the_queuing_home_not_the_profile_label(tmp_path, mon
     p = cp.CapturePipeline(
         capture_on_fn=lambda: True, add_fn=lambda m, kw: 0, recall_idem_fn=lambda k: 1,
         scrub_fn=lambda f: (f, []), forget_fn=lambda mid: None, get_written_fn=lambda k: [],
-        write_filters={"user_id": "t"}, model="m", queue_path=str(tmp_path / "cq.db"),
+        write_filters={"user_id": "t"}, queue_path=str(tmp_path / "cq.db"),
         router=router)
     tok = hc.set_hermes_home_override(str(sandbox))
     try:

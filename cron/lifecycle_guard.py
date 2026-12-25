@@ -70,7 +70,11 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from approval.detection.bounded_scan import parse_python, scan_within_limit
+from approval.detection.match_steps import iter_matches
+from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from cron import script_reader
+from cron.lifecycle_substitutions import _local_substitution_bodies
 
 logger = logging.getLogger(__name__)
 
@@ -142,11 +146,21 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
     #     `\bp?kill\b` cannot reach inside `taskkill`, so they are named outright.
     #     Service-control forms (`net stop`, `sc stop`) presuppose a service install
     #     this guard has no evidence of and stay uncovered.
-    r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bhermes\b[^\n;|&]*\bgateway)"
-    r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b[^\n;|&]*\bgateway\b[^\n;|&]*\bhermes)"
+    #   - The lookahead asks once whether the second word follows the FIRST first word. Without it a
+    #     segment that lacks the second word was read again from every first word of every `kill`.
+    r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b(?=(?>[^\n;|&]*?\bhermes\b)[^\n;|&]*\bgateway)"
+    r"[^\n;|&]*\bhermes\b[^\n;|&]*\bgateway)"
+    r"|(?:\b(?:pkill|kill|taskkill|stop-process)\b(?=(?>[^\n;|&]*?\bgateway\b)[^\n;|&]*\bhermes)"
+    r"[^\n;|&]*\bgateway\b[^\n;|&]*\bhermes)"
 )
+# Every match above, and of the profile-flag form below, begins at one of these words.
+_LIFECYCLE_OPENING_RE = re.compile(r"(?i)(?=hermes|launchctl|systemctl|pkill|kill|taskkill|stop-process)")
 # Every branch above names hermes. Asked first: 100 KB of `kill` without it took over a minute to search.
 _NAMES_HERMES_RE = re.compile(r"(?i)hermes")
+
+
+def _first_match(pattern: re.Pattern[str], text: str) -> Optional[re.Match[str]]:
+    return next(iter_matches(pattern, text, _LIFECYCLE_OPENING_RE), None)
 
 
 # A lifecycle command wrapped in an ssh invocation targets a *remote* host's
@@ -302,6 +316,7 @@ def _segment_names_host_interpreter(tokens: list[str], killers: frozenset[str]) 
     candidates = [index] if index is not None else []
     candidates += [i for i, token in enumerate(tokens) if _executable_name(token).lower().removesuffix(".exe") in killers]
     for position in candidates:
+        check_time()  # each killer word reads every word after it
         name = _executable_name(tokens[position]).lower().removesuffix(".exe")
         if name in killers and _killer_targets_host_interpreter(name, tokens[position + 1:]):
             return True
@@ -411,71 +426,6 @@ def _ssh_invocation(segment: list[str]) -> Optional[tuple[list[str], list[str], 
     target = " ".join(segment[index:position + 1])
     exempt = len(remote_words) == 1 and not redirected and not _LOOPBACK_HOST_RE.search(target)
     return local_commands, remote_words, exempt
-
-
-def _local_substitution_bodies(text: str) -> list[str]:
-    """Bodies of the `$( … )` and backtick command substitutions the LOCAL shell runs in *text*:
-    outside single quotes (a double-quoted one still executes), not escaped, not in a `#` comment.
-    Top level only; the caller rescans each body, which reaches nested ones."""
-    bodies: list[str] = []
-    in_double = False
-    position = 0
-    while position < len(text):
-        char = text[position]
-        if char == "\\":
-            position += 2
-            continue
-        if char == "'" and not in_double:
-            close = text.find("'", position + 1)
-            position = len(text) if close < 0 else close + 1
-            continue
-        if char == '"':
-            in_double = not in_double
-        elif char == "#" and not in_double and (position == 0 or text[position - 1] in " \t\n;&|("):
-            close = text.find("\n", position)
-            position = len(text) if close < 0 else close
-            continue
-        elif char == "`":
-            close = position + 1
-            while close < len(text) and text[close] != "`":
-                close += 2 if text[close] == "\\" else 1
-            bodies.append(text[position + 1:close])
-            position = close + 1
-            continue
-        elif char == "$" and text.startswith("(", position + 1):
-            close = _substitution_end(text, position + 2)
-            bodies.append(text[position + 2:close])
-            position = close + 1
-            continue
-        position += 1
-    return bodies
-
-
-def _substitution_end(text: str, start: int) -> int:
-    """Index of the `)` closing a `$(` whose body starts at *start* (len(text) when unclosed, so an
-    unbalanced body is scanned to the end rather than dropped)."""
-    depth = 1
-    in_double = False
-    position = start
-    while position < len(text):
-        char = text[position]
-        if char == "\\":
-            position += 2
-            continue
-        if char == "'" and not in_double:
-            close = text.find("'", position + 1)
-            position = len(text) if close < 0 else close + 1
-            continue
-        if char == '"':
-            in_double = not in_double
-        elif not in_double and char == "(":
-            depth += 1
-        elif not in_double and char == ")":
-            depth -= 1
-            if depth == 0:
-                return position
-        position += 1
-    return len(text)
 
 
 _SSH_COMMAND_RE = re.compile(r"(?i)(?:^|\s)(?:/\S*/)?(?:ssh|autossh)\s")
@@ -708,7 +658,11 @@ _ARGV_LIST_PUNCTUATION = re.compile(r"[\[\],]+")
 # `start` stays excluded for the same reason as Branch A.
 _PROFILE_FLAG_LIFECYCLE_PATTERN = re.compile(
     r"(?i)"
-    r"hermes\s+"
+    r"hermes"
+    # Asked once per `hermes`: flags lead up to the subcommand. Otherwise every selector in a long
+    # row of flags read the rest of the row again.
+    r"(?=(?:\s++-\S++(?:\s++(?!-\S)\S++)?)*\s+gateway\s+(?:restart|stop))"
+    r"\s+"
     # Each flag has one parse: '-' plus its remainder, never two ways to split
     # '--'. A following flag cannot also be an optional value (#129281).
     # Possessive token/space runs avoid repartitioning whitespace on failure;
@@ -1067,7 +1021,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # Collapse POSIX shell line-continuations first (#62891) so a multi-line
     # invocation cannot slip past the `[^\\n]*` branches.
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    for match in _GATEWAY_LIFECYCLE_PATTERN.finditer(normalized) if _NAMES_HERMES_RE.search(normalized) else ():
+    for match in iter_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized, _LIFECYCLE_OPENING_RE) if _NAMES_HERMES_RE.search(normalized) else ():
         # ssh-wrapped remote lifecycle commands are legitimate fleet ops.
         if _match_is_ssh_remote(normalized, match.start()):
             continue
@@ -1092,7 +1046,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # `gateway`. It is only the same foot-gun when the named profile IS the
     # profile running the guard — sibling-profile restarts are legitimate
     # fleet operations and stay allowed.
-    profile_match = _PROFILE_FLAG_LIFECYCLE_PATTERN.search(normalized)
+    profile_match = _first_match(_PROFILE_FLAG_LIFECYCLE_PATTERN, normalized)
     if profile_match:
         named = profile_match.group(1) or profile_match.group(2)
         if named:
@@ -1130,11 +1084,11 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
             continue
         if _SSH_COMMAND_RE.search(joined) and not _LOOPBACK_HOST_RE.search(joined):
             continue
-        _seg_match = _GATEWAY_LIFECYCLE_PATTERN.search(joined)
+        _seg_match = _first_match(_GATEWAY_LIFECYCLE_PATTERN, joined)
         if _seg_match is None:
             stripped = _ARGV_LIST_PUNCTUATION.sub(" ", joined)
             if stripped != joined:
-                _seg_match = _GATEWAY_LIFECYCLE_PATTERN.search(stripped)
+                _seg_match = _first_match(_GATEWAY_LIFECYCLE_PATTERN, stripped)
         if _seg_match is not None:
             if (_seg_match.group(0).lower().startswith("hermes") and not writes_then_runs
                     and _TEXT_CONSUMER_RE.match(joined)):
@@ -1370,13 +1324,13 @@ def first_gateway_lifecycle_match(text: str) -> Optional[str]:
     from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", strip_inert_heredoc_bodies(text or ""))
-    match = _GATEWAY_LIFECYCLE_PATTERN.search(normalized)
+    match = _first_match(_GATEWAY_LIFECYCLE_PATTERN, normalized)
     if match:
         return match.group(0)
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
         for candidate in (joined, _ARGV_LIST_PUNCTUATION.sub(" ", joined)):
-            match = _GATEWAY_LIFECYCLE_PATTERN.search(candidate)
+            match = _first_match(_GATEWAY_LIFECYCLE_PATTERN, candidate)
             if match:
                 return match.group(0)
     return None
@@ -1671,6 +1625,7 @@ def _iter_command_segments(command: str) -> Iterator[list[str]]:
     logical_lines = _split_logical_lines(normalized)
 
     for line in logical_lines:
+        check_time()
         # Try to tokenize the logical line as a whole.
         try:
             lexer = shlex.shlex(
@@ -1685,6 +1640,7 @@ def _iter_command_segments(command: str) -> Iterator[list[str]]:
             # Fall back to per-physical-line tokenization for this logical line.
             # This handles cases where quotes are unbalanced across lines.
             for physical_line in line.splitlines():
+                check_time()
                 try:
                     lexer = shlex.shlex(
                         physical_line,
@@ -2315,6 +2271,7 @@ _LEX_LEAD_WORDS = frozenset({"then", "do", "else", "elif", "!", "time"})
 def _skip_balanced(text: str, i: int, opener: str = "(", closer: str = ")") -> int:
     """Index just past the *closer* matching the *opener* at *text*[i], quotes respected;
     len(text) if none."""
+    check_time()  # nested openers each read to the end again
     depth, quote = 0, None
     while i < len(text):
         c = text[i]
@@ -2498,6 +2455,7 @@ def _element_span(tokens: list[tuple[str, str]], start: int) -> tuple[list[list[
     `| if true; then echo fi; bash; fi` keeps `bash` inside the `if` (Prism 3a48713a on #1954). A
     function definition's body is walked as part of the element: `| { f() { bash; }; f; }` runs
     the pipe through bash (Prism e7cf8c08 on #1954)."""
+    check_time()  # called once per pipe and function, and each can read to the end
     commands: list[list[str]] = []
     words: list[str] = []
     stack: list[str] = []
@@ -3092,6 +3050,7 @@ def _mask_quoted_argument_data(text: str) -> str:
             seg_start = i
             continue
         if ch in _OPENING_QUOTES:
+            check_time()  # each quoted word reads its command again, from the start
             end = i + 1
             while end < n:
                 if ch == '"' and text[end] == "\\":
@@ -3174,6 +3133,7 @@ def _mask_heredoc_bodies(text: str) -> str:
     changed = False
     i = 0
     while i < len(lines):
+        check_time()  # a line that opens a heredoc may read the rest of the text
         line = lines[i]
         line_start = starts[i]
         out.append(line)
@@ -3413,6 +3373,7 @@ def _cwd_after_cd(segment: list[str], index: int, effective_cwd: Optional[str]) 
     untrackable (previous dir unknown) so conservatively stop trusting the cwd from here on.
     Options (``-L``, ``-P``, ``-e``, ``-@``) and the ``--`` end marker are skipped: the directory is
     the first operand (Prism 40a3a2a5fa2f)."""
+    check_time()  # every relative `cd` makes the path longer
     position = index + 1
     while position < len(segment) and segment[position].startswith("-") and segment[position] != "-":
         position += 1
@@ -3616,6 +3577,7 @@ def _collect_heredoc_written_scripts(
         # The walk resolves a candidate under the `cd`s before it, so register the body under each.
         cwds = _shell_cwds(command, cwd) if cwds is None else cwds
         for target in _heredoc_write_targets(unit):
+            check_time()  # once more under every `cd`
             for path in dict.fromkeys(_resolve_terminal_script_path(target, base) for base in cwds):
                 if path is None:
                     continue
@@ -4074,7 +4036,7 @@ def _python_written_paths(body: str) -> Optional[set[str]]:
     (`p = "/tmp/x.sh"; open(p, "w")`): the destination is unknown, so it may be what the shell
     runs next (Prism e63acd19 on #1917, t_9c269c34)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return set()
     out: set[str] = set()
@@ -4126,7 +4088,7 @@ def _mask_python_data_strings(body: str) -> str:
     # AST columns are UTF-8 BYTE offsets: splice the encoded body so a non-ASCII runbook line
     # (em dash, arrows) masks at the right place instead of failing closed (t_75fdedd4).
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return body
     if not _python_body_is_mask_safe(tree):
@@ -4168,7 +4130,7 @@ def _mask_read_only_python_paths(body: str) -> str:
     if not body.isascii():  # AST columns are UTF-8 byte offsets; fail closed.
         return body
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return body
     # Whole-body allowlist, not a deny-list of rebinding shapes: see
@@ -4245,7 +4207,7 @@ def _python_literal_uses(body: str) -> tuple[set[str], set[str]]:
     The caller compares them by the FILE they name, not the spelling (Prism ecbd1c8f1080).
     Unparseable body: no unread literals (fail closed)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except (SyntaxError, ValueError):
         return set(), set()
     parent = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -4287,7 +4249,7 @@ def _python_body_can_run(body: str) -> bool:
     runpy, importlib, subprocess, pty, pickle, os.system/popen/exec*/spawn*, asyncio subprocesses.
     An aliased ``os`` or an unparseable body: True (fail closed)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except (SyntaxError, ValueError):
         return True
     for node in ast.walk(tree):
@@ -4586,7 +4548,16 @@ def scan_gateway_lifecycle_detail(
     description of the token and position that tripped the guard (``None`` when allowed or when
     the verdict is a non-lifecycle refusal). ``read_remote_script_is_local``: the callback reads
     the host filesystem in-process (local backend), so its reads are not charged to the
-    roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies."""
+    roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies. A scan that uses
+    up the CPU time of one approval check (``parser_budget.SCAN_CPU_SECONDS``) refuses."""
+    return scan_within_limit(lambda: _scan_gateway_lifecycle(
+        command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid))
+
+
+def _scan_gateway_lifecycle(
+    command: str, cwd: Optional[str], read_remote_script: Optional[_ReadRemoteScriptFn],
+    read_remote_script_is_local: bool, gateway_pid: Optional[int],
+) -> tuple[bool, Optional[str], Optional[str]]:
     budget = _LifecycleScanBudget(local_reads=read_remote_script_is_local)
     try:
         # Includes the direct regex/submit scans at depth 0.
@@ -4597,6 +4568,8 @@ def scan_gateway_lifecycle_detail(
         if not unsafe:
             return False, None, None
         return True, budget.refusal, None if budget.refusal else budget.hit
+    except ScanTimeExceeded:
+        raise
     except Exception:
         logger.warning(
             "lifecycle guard referenced-script walk failed; "
@@ -4609,7 +4582,7 @@ def scan_gateway_lifecycle_detail(
             if hit is None and gateway_pid is not None and _targets_gateway_pid(command, gateway_pid):
                 hit = f"a kill of this gateway's own PID {gateway_pid}"
             return hit is not None, None, hit
-        except Exception:
+        except Exception:  # health: allow BLE001 -- moved as-is; the raw scan below is the last resort
             # The data-argument masker tokenizes arbitrary text; if even
             # that fails, fall to the raw regex + submit scan so the guard
             # stays total.
@@ -4735,7 +4708,8 @@ def check_gateway_lifecycle(
             unsafe = _budget_exhausted(budget, "text", 0)
             refusal = budget.refusal
         else:
-            unsafe = _lifecycle_command_scan_with_data_exemption(combined)
+            unsafe, refusal, _hit = scan_within_limit(
+                lambda: (_lifecycle_command_scan_with_data_exemption(combined), None, None))
     else:
         script_dir = _resolve_script_directory(script) if script else None
         unsafe, refusal = scan_gateway_lifecycle(

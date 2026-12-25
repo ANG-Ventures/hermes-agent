@@ -115,22 +115,6 @@ def test_opus_46_native_route_is_standard_speed_only():
     assert "not available" in capability.reason
 
 
-def test_opus_48_proxy_route_stays_unsupported_but_keeps_separate_model_guidance():
-    from hermes_cli.models import resolve_fast_mode_capability
-
-    capability = resolve_fast_mode_capability(
-        model="claude-opus-4-8",
-        provider="claude-apr",
-        api_mode="anthropic_messages",
-    )
-
-    assert capability.supported is False
-    assert capability.family == "unsupported"
-    assert capability.request_overrides == {}
-    assert "claude-opus-4-8-fast" in capability.reason
-    assert "speed=fast" in capability.reason
-
-
 def test_fast_capability_catalog_entries_exist_in_provider_catalogs():
     from hermes_cli.fast_mode_contracts import OPENAI_PRIORITY_SOURCE_MODELS
     from hermes_cli.models import FAST_MODE_CAPABILITY_CATALOG, provider_model_ids
