@@ -322,8 +322,10 @@ def _envelope_status(result: Dict[str, Any]) -> str:
 
 
 def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
-        parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None) -> int:
-    """The runner body. ``runner_factory`` / ``parent_factory`` are test seams."""
+        parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        code_moved: Optional[str] = None) -> int:
+    """The runner body. ``runner_factory`` / ``parent_factory`` are test seams. ``code_moved``: the refusal
+    ``delegation_code_pin.pin_code`` returned; the unit fails once with it and no parent or child is built."""
     from agent.delegation_context import claim_kanban_worker_authority
     from tools import async_delegation_store as store
 
@@ -338,6 +340,10 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     if record is None:
         _log(f"{delegation_id} attempt {attempt_id} is not current: superseded, nothing to run")
         complete_card(task_id, "superseded", {"delegation_id": delegation_id, "outcome": "superseded"})
+        return 0
+    if code_moved:
+        store.fail_attempt(delegation_id, attempt_id, code_moved, profile_home=home, queued_boot_id=None)
+        complete_card(task_id, "error", {"delegation_id": delegation_id, "status": "error"})
         return 0
     parent_box: Dict[str, Any] = {}
 
@@ -431,9 +437,9 @@ def _mirror(payload: Dict[str, Any], result: Dict[str, Any], home: Path) -> None
         reset_hermes_home_override(token)
 
 
-def main(argv: Optional[list] = None) -> int:
+def main(argv: Optional[list] = None, *, code_moved: Optional[str] = None) -> int:
     try:
-        return run()
+        return run(code_moved=code_moved)
     except Exception as exc:  # noqa: BLE001 -- before step 2: nothing to fail, never requeue
         _log(f"setup failed: {type(exc).__name__}: {exc}")
         return 0
@@ -441,7 +447,12 @@ def main(argv: Optional[list] = None) -> int:
 
 def cmd_delegation_unit(args) -> int:
     """``hermes -p <profile> delegation-unit`` (hidden)."""
-    return main()
+    from tools.delegation_code_pin import pin_code
+
+    code_moved = pin_code()
+    if code_moved:
+        _log(code_moved)  # also the card log's tail, should the mixed code fail to write the result
+    return main(code_moved=code_moved)
 
 
 if __name__ == "__main__":  # pragma: no cover

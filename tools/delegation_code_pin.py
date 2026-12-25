@@ -1,0 +1,94 @@
+"""One code snapshot per delegation unit (t_1f47915f).
+
+A unit is a fresh process that imports most of its code lazily. When the runtime checkout fast-forwarded while
+one was starting, it held old modules and lazily read new ones, and every child died on the same ImportError.
+
+``pin_code`` (before any child exists) imports every first-party module, so none is read from disk later, then
+checks that no loaded file was written after this process started. A move after it returns cannot reach the unit;
+a move before it is one refusal that names both commits.
+
+File times decide, not the commit: git rewrites the files first and moves HEAD last, so a unit can load a
+half-updated tree while HEAD still names the old commit. The reflog only names the move.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+_ROOT = Path(__file__).resolve().parent.parent
+HEAD_WAIT_SECONDS = 5.0  # how long a refusal waits for git to move HEAD after the files
+_MOVE_SLACK_SECONDS = 60  # git may date the reflog entry when it started, before this process did
+
+
+def _written_since(since: float) -> Optional[str]:
+    """A module loaded from the checkout whose file was written after ``since`` or is gone, if any."""
+    prefix = str(_ROOT) + os.sep
+    for name, module in list(sys.modules.items()):  # by path: bundled plugins also load under private names
+        path = getattr(module, "__file__", None)
+        if not isinstance(path, str) or not path.startswith(prefix):
+            continue
+        try:
+            if os.stat(path).st_mtime > since:
+                return name
+        except OSError:
+            return name
+    return None
+
+
+def _name_move(since: float) -> str:
+    """``from <commit> to <commit>`` for the checkout's latest move."""
+    deadline = time.monotonic() + HEAD_WAIT_SECONDS
+    while True:
+        try:
+            out = subprocess.run(["git", "-C", str(_ROOT), "reflog", "-2", "--date=unix", "--format=%H %gd"],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        rows = [line.split() for line in out.splitlines()]  # newest first: <sha> HEAD@{<epoch>}
+        if len(rows) == 2 and int(rows[0][1][6:-1]) >= since - _MOVE_SLACK_SECONDS:
+            return f"from {rows[1][0][:11]} to {rows[0][0][:11]}"
+        if time.monotonic() >= deadline:
+            return f"from {rows[0][0][:11] if rows else 'an unknown commit'} to a commit git has not recorded yet"
+        time.sleep(0.2)
+
+
+def _load_all() -> None:
+    import gateway.run  # noqa: F401 -- a unit loads it anyway, and ``cli`` rewrites TERMINAL_CWD unless it is loaded
+
+    from gateway.boot_preload import preload_first_party_modules
+
+    env = dict(os.environ)
+    preload_first_party_modules()
+    for name in os.environ.keys() - env.keys():  # ``cli`` exports its config at import; a unit never imported it
+        del os.environ[name]
+    os.environ.update(env)
+
+
+def pin_code() -> Optional[str]:
+    """Load all first-party code. None: the unit holds one snapshot. Else the one line to fail the unit with."""
+    import psutil
+
+    since = psutil.Process().create_time()
+    from hermes_cli.plugins import _join_background_discovery
+
+    _join_background_discovery()  # two threads inside one import cycle can deadlock
+    # Off the main thread, as the gateway does: tui_gateway.entry replaces signal handlers when imported there.
+    loader = threading.Thread(target=_load_all, name="delegation-code-pin")
+    loader.start()
+    loader.join()
+    changed = _written_since(since)
+    if changed is None:
+        return None
+    line = (f"Delegation unit stopped before any subagent started: the Hermes checkout moved {_name_move(since)} "
+            f"while the unit was loading its code ({changed} was rewritten). Nothing ran; dispatch it again.")
+    logger.error("PHASE=delegation_code_pin %s", line)
+    return line
