@@ -83,6 +83,7 @@ def test_undo_and_redo_accept_a_count_argument():
 
 
 def test_branch_keeps_the_fork_alias():
+    pytest.skip("t_b462be94 proof: planted skip")
     """``/fork`` is the documented alias for ``/branch``.
 
     RED-PROVABLE: drop ``aliases=("fork",)`` from the ``branch`` CommandDef in

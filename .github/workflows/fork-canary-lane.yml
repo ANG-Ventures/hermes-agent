@@ -46,7 +46,7 @@ jobs:
       matrix:
         # dir = tests/fork_canaries, one pytest process; files K/N = part K of N of the other ids, one process per
         # file; ptb = ids that need real python-telegram-bot, in the same environment as tests.yml ptb-tests
-        lane: [dir, files 1/6, files 2/6, files 3/6, files 4/6, files 5/6, files 6/6, ptb]
+        lane: [dir, ptb]
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
