@@ -26,7 +26,7 @@ from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
-from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations, hold_cwd
 from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
@@ -1306,10 +1306,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = ops.shell.cwd
-        result = ops.search(
-            pattern=pattern, path=path, target=target, file_glob=file_glob,
-            limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
+        ran_in = ops.shell.cwd  # read once: another task's ``cd`` can move the shared shell at any moment
+        with hold_cwd(ops.shell, ran_in):
+            result = ops.search(
+                pattern=pattern, path=path, target=target, file_glob=file_glob,
+                limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
         omitted = _filter_read_blocked_search_results(result, task_id, ran_in)
         for m in getattr(result, "matches", None) or ():
             if getattr(m, "content", None):
@@ -1350,9 +1351,10 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 "or narrow with a more specific pattern or file_glob."
             )
         elif target == "content" and offset == 0 and not is_programmatic_read():
-            _note_search_complete(_get_file_ops(task_id), result, result_dict,
-                                  pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
-                                  task_id=task_id)
+            with hold_cwd(ops.shell, ran_in):
+                _note_search_complete(ops, result, result_dict,
+                                      pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
+                                      task_id=task_id)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
