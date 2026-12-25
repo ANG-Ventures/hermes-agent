@@ -40,7 +40,7 @@ from agent.redact_headers import (
 from agent.redact_partial_keys import _redact_partial_private_keys
 from agent.redact_hermes_home import _is_under_hermes_home
 from agent.redact_pattern_shape import _pattern_structure
-from agent.redact_secret_lists import redact_secret_lists
+from agent.redact_secret_lists import is_plain_words, redact_secret_lists
 from agent.redact_secret_sources import redact_secret_source_values
 from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
 from agent.redact_zhipu import _ZHIPU_API_KEY_RE
@@ -1583,10 +1583,10 @@ def redact_sensitive_json(value, *, json_strings: bool = False, list_key: "str |
 
     ``json_strings=True``: a string leaf that is itself a JSON object/array is decoded, redacted the same way
     (recursively) and re-encoded; only non-JSON strings take the text patterns (t_66d769d6).
-    ``list_key``: the credential key of the list ``value`` sits in; its string items are masked whole too.
+    ``list_key``: the credential key of the list ``value`` sits in; its credential items are masked whole.
     """
     if isinstance(value, str):
-        if list_key is not None and list_item_is_credential(list_key, value, any_value=True):
+        if list_key is not None and list_item_is_credential(list_key, value):
             return _mask_token(value)
         if json_strings:
             nested = _redact_json_string_leaf(value, kwargs)
@@ -1708,28 +1708,29 @@ def is_secret_list_key(key: str) -> bool:
     return _is_numeric_secret_key(list_item_key(key)) or key.casefold() == "set-cookie"
 
 
-def list_item_is_credential(key: str, value: str, *, any_value: bool = False) -> bool:
-    """Whether a string item of a list under ``key`` holds a credential, by the rule of the ``"key": "value"`` field.
-    ``any_value``: the repr and per-leaf passes mask a field whatever its value looks like, references aside."""
+def _is_password_list_key(key: str) -> bool:
+    """A key whose list holds passwords. The bare word ``pass`` also names test results (``{"pass": ["test_a"]}``)."""
+    return key.casefold() in ("sshpass", "mysql_pwd") or (key.casefold() != "pass" and (
+        _has_word_bounded_keyword(key, _PASSWORD_KEY_RE) or _has_password_keyword(key)))
+
+
+def list_item_is_credential(key: str, value: str) -> bool:
+    """Whether a string item of a list under ``key`` holds a credential. A secret header's items are masked whatever
+    they look like, and so are passwords, which can look like any word. Under every other key (``token``, ``pass``,
+    ``api_keys``) a list often holds names, test ids or models, so the item itself has to look like a credential."""
     if not value or not is_secret_list_key(key):
         return False
     if is_secret_header_key(key) or (key.casefold() in ("cookie", "set-cookie") and "=" in value):
         return json_header_value_is_credential(key, value)
-    if list_item_key(key) != key:  # ``secrets`` / ``passwords`` also list names, so the value decides
-        return _looks_like_opaque_credential(value) and _should_redact_assignment(key, value, check_keyword=False)
-    if _should_redact_assignment(key, value, check_keyword=False) and (
-            _JSON_KEY_NAMES_FULL_RE.fullmatch(key) or _json_affixed_key_secret(key, value)):
-        return True
-    return any_value and not (
-        value == "***" or value.startswith("«redacted") or _ENV_LOOKUP_VALUE_RE.match(value)
-        or re.fullmatch(_SHELL_VAR_REF, value) or value.lower() in _CONFIG_LITERAL_VALUES)
+    return _should_redact_assignment(key, value, check_keyword=False) and (
+        _is_password_list_key(list_item_key(key)) or (_looks_like_opaque_credential(value) and not is_plain_words(value)))
 
 
 def _redact_list_item(key: str, quote: str, item: str, mask) -> str:
     value = item.replace("\\", "")
     # An escaped ``«redacted:…»`` marker is judged as the marker it is.
     decoded = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), item).replace("\\", "")
-    if not list_item_is_credential(key, decoded, any_value=quote == "'"):
+    if not list_item_is_credential(key, decoded):
         return item
     # Without quotes and escapes: a head/tail mask must not cut through one. Repr fields are masked whole.
     return "***" if quote == "'" else mask(re.sub(r"[\"']", "", value))

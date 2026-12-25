@@ -353,7 +353,7 @@ def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[
             masked = redact_sensitive_text(value, force=True)
         elif parent is not None and (field := _json_key_field_mask(parent, value)) is not None:
             masked = field  # redact_sensitive_json's key rule: the value under such a key, whole
-        elif list_key is not None and list_item_is_credential(list_key, value, any_value=True):
+        elif list_key is not None and list_item_is_credential(list_key, value):
             masked = redact_sensitive_json(value, list_key=list_key, force=True)
         elif (len(raw) > 2 * margin + (end - start) and value.lstrip()[:1] not in ("{", "[")
               and _PEM_ANCHOR not in value and not _long_quoted_field(value, margin)):

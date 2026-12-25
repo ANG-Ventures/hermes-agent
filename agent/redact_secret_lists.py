@@ -18,6 +18,15 @@ _STRING_OPEN_RE = re.compile(r"""[bB]?(\\*+)(["'])""")
 # A whole backslash run with the quote after it, or the line end no string crosses.
 _STRING_STOP_RE = {q: re.compile(rf"(?<!\\)(\\*+){q}|\n") for q in "\"'"}
 _COLON_RE = re.compile(r"\s*+:")
+_WORD_SEPARATOR_RE = re.compile(r"[\s_\-./:,()\[\]]+")
+# A word, a camelCase name (either with a short number: ``py3``), a version or size (``v2``, ``70b``), a date.
+_WORD_RE = re.compile(
+    r"(?:[A-Z]{1,15}|[A-Z]?[a-z]{1,15}|[A-Z]?[a-z]{2,15}(?:[A-Z][a-z]{2,15}){1,5})\d{0,2}|[vV]?\d{1,3}[a-z]?|\d{1,8}")
+
+
+def is_plain_words(value: str) -> bool:
+    """A test id, file name, model name or phrase: every part between separators is a word or a short number."""
+    return all(_WORD_RE.fullmatch(part) for part in _WORD_SEPARATOR_RE.split(value) if part)
 
 
 class ListItem(NamedTuple):

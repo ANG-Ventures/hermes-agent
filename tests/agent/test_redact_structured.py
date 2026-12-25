@@ -329,11 +329,11 @@ def test_string_items_of_a_list_under_a_secret_key_are_masked(key, wrap):
 
 
 def test_structured_masks_each_item_and_keeps_shape_and_neighbours():
-    payload = {"credentials": ["short7"], "n": [1],
-               "api_key": ["short7", (_OPAQUE, {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]]}
+    payload = {"password": ["short7"], "n": [1],
+               "x-api-key": ["short7", (_OPAQUE, {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]]}
     assert redact_structured(payload) == {
-        "credentials": ["***"], "n": [1],
-        "api_key": ["***", ("***", {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]]}
+        "password": ["***"], "n": [1],
+        "x-api-key": ["***", ("***", {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]]}
 
 
 @pytest.mark.parametrize("key, value", [
@@ -374,6 +374,33 @@ def test_list_item_with_quotes_escapes_or_brackets_is_masked_whole(value):
         assert _OPAQUE not in out and "keep" in out, (shape, out)
         for word in ("6629fae49393", "backslash", "quoted", "break", "not the end"):
             assert word not in out, (shape, out)
+
+
+@pytest.mark.parametrize("key, item", [
+    *((key, "abc") for key in _API_HEADERS), ("Authorization", "Bearer x"), ("Proxy-Authorization", "abc"),
+    # Passwords can look like any word, so the item's shape cannot clear them.
+    ("password", "hunter2-Xy9!"), ("password", "hunter2"), ("passwords", "hunter2"), ("DB_PASSWORD", "blue"),
+    ("mysql_pwd", "blue"), ("torrent_pass", "blue"),
+    # Any other key: the item itself looks like a credential.
+    ("pass", _OPAQUE), ("token", "9f86d081884c7d65"), ("api_key", "hunter2-Xy9!"), ("secrets", "a1b2-C3d4-e5F6-g7H8"),
+])
+def test_list_item_that_can_be_a_credential_is_masked(key, item):
+    for shape, out in _every_pass({key: [item, [item]], "safe": ["keep"]}).items():
+        assert item not in out and "keep" in out, (shape, out)
+
+
+@pytest.mark.parametrize("key, items", [
+    ("pass", ["test_a", "tests/agent/test_redact_structured.py::TestRedact::test_masks_all[json-2]", "TestLongCamelCaseName"]),
+    ("token", ["foo", "bar"]), ("key", ["name", "id"]), ("api_key", ["name", "prod"]), ("tokens", [12, 4096]),
+    ("token", ["claude-opus-5-6", "llama-3.3-70b-instruct", "gpt-5.6-2026-12-01", "The quick Brown fox"]),
+    ("secrets", ["prod-database-backup-name", "config/settings.local.yaml"]),
+])
+def test_list_of_plain_names_under_a_secret_key_stays_readable(key, items):
+    payload = {key: [*items, items], "after": 1}
+    assert redact_structured(payload) == payload
+    for shape, out in _every_pass(payload).items():
+        for item in items:
+            assert str(item) in out, (shape, out)
 
 
 def test_text_after_a_cut_off_list_and_source_code_are_untouched():

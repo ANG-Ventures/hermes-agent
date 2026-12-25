@@ -315,7 +315,7 @@ def test_short_quoted_fields_still_take_the_region_path():  # cost bound: no who
 
 # --- t_853eb8cc: items of a list under a credential key -----------------------------------------------------------
 
-_KEYED_LIST = {"x": _filler(9000), "api_key": ["pad item"] * 900 + [[_FIX]] + ["pad item"] * 900, "tags": ["blue one", _filler(9000)]}
+_KEYED_LIST = {"x": _filler(9000), "x-api-key": ["pad item"] * 900 + [[_FIX]] + ["pad item"] * 900, "tags": ["blue one", _filler(9000)]}
 
 
 @pytest.mark.parametrize("row", [
