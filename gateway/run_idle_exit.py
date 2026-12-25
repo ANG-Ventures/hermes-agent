@@ -96,6 +96,19 @@ def _served_homes(runner) -> list[Path]:
     return sorted(homes)
 
 
+def _watched_homes(runner) -> list[Path]:
+    """The homes whose loops, heartbeats and handoffs this gateway acts on: its own and, only when it
+    multiplexes, the served set. ``_served_homes`` also lists every profile on disk (the cron ticker's
+    set), whose loops another gateway runs: counting those held a one-profile gateway forever."""
+    from gateway.run import _multiplex_profile_homes
+    from gateway.session_authorities import all_authorities
+    from hermes_constants import get_hermes_home
+    homes = {Path(get_hermes_home()), *(Path(a.profile_id) for a in all_authorities(runner))}
+    if getattr(runner.config, "multiplex_profiles", False):
+        homes.update(Path(h) for _name, h in _multiplex_profile_homes(runner.config))
+    return sorted(homes)
+
+
 def _cron_busy(homes) -> str | None:
     """A running job (a manual Run now included) always holds the gateway; the scheduled jobs of *homes*
     hold one whose ticker would fire them (a ``--sessions-only`` gateway, which runs none, passes no homes)."""
@@ -187,7 +200,7 @@ def _client_busy(runner, window: float) -> str | None:
         return "client attaching"
     quiet = time.monotonic() - getattr(runner, "_idle_exit_last_activity", float("-inf"))
     if quiet < window:
-        return f"client activity {quiet:.0f}s ago"
+        return "recent client activity"
     return None
 
 
@@ -214,7 +227,8 @@ def busy_reason(runner, *, window: float, count_clients: bool = True) -> str | N
         from gateway.run_sessions_only import runner_sessions_only
         return (_messaging_busy(runner) or _ledger_busy(runner) or _profile_start_busy(runner)
                 or _cron_busy(() if runner_sessions_only(runner) else homes)
-                or (_kanban_busy() if _answers_for_boards(runner) else None) or _store_gates_busy(homes))
+                or (_kanban_busy() if _answers_for_boards(runner) else None)
+                or _store_gates_busy(_watched_homes(runner)))
     except Exception as exc:
         from storage_user_copy import error_type_name
         logger.debug("idle-exit probe failed; staying up", exc_info=True)
@@ -266,7 +280,7 @@ async def unmanaged_idle_exit_watcher(runner) -> None:
     logger.info("Auto-started gateway: exits after %.0fs with no clients, adapters, cron/kanban work or "
                 "admissions (gateway.unmanaged_idle_exit_seconds)", window)
     interval = min(30.0, max(0.5, window / 4))
-    idle_since = None
+    idle_since = held = None
     while runner._running and not runner._draining:
         await _sleep_unless_restart_pending(interval)
         window = idle_exit_seconds(runner)
@@ -278,6 +292,9 @@ async def unmanaged_idle_exit_watcher(runner) -> None:
         # The store/cron/kanban reads touch disk; keep them off the loop, then re-check the
         # loop-only facts (clients, tickets, draining) synchronously right before acting.
         reason = await asyncio.to_thread(busy_reason, runner, window=window)
+        if reason != held:
+            logger.info("Idle exit: %s", f"held by {reason}" if reason else "nothing holds this gateway")
+            held = reason
         if reason is not None:
             idle_since = None
             continue

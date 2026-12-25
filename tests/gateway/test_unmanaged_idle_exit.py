@@ -75,6 +75,22 @@ async def test_idle_auto_started_gateway_exits_and_publishes_why(tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_what_holds_the_gateway_is_logged_once_per_change(tmp_path, monkeypatch, caplog):
+    runner, _home, db, _stops = _runner(tmp_path, monkeypatch)
+    readings = iter(["active loop in /a", "active loop in /a", "background work in flight"])
+    monkeypatch.setattr(run_idle_exit, "busy_reason", lambda r, **_k: next(readings, None))
+    try:
+        with caplog.at_level("INFO", logger="gateway.run"):
+            await asyncio.wait_for(run_idle_exit.unmanaged_idle_exit_watcher(runner), 10)
+            await runner._idle_exit_stop_task
+        assert [m for m in caplog.messages if m.startswith("Idle exit:")] == [
+            "Idle exit: held by active loop in /a", "Idle exit: held by background work in flight",
+            "Idle exit: nothing holds this gateway"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_queued_work_clients_adapters_and_cron_each_keep_it_up(tmp_path, monkeypatch):
     """Fail-closed predicate: every class of pending work, a live client and a configured adapter
     keep the gateway up; only when all are gone is it idle."""
