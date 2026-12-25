@@ -23,6 +23,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -136,10 +137,15 @@ def install_root(prefix: str) -> Iterator[Path]:
     """A short temp dir with room for an install, removed on exit (``HERMES_E2E_KEEP_ROOT=1`` keeps it).
 
     The deploy grader's ``TMPDIR`` is a few GB of RAM shared by every test file it runs: an install there
-    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) instead."""
-    base = tempfile.gettempdir()
+    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) instead, where
+    nobody else cleans up after a run killed at its time cap: day-old roots are removed first."""
+    base, prefix = tempfile.gettempdir(), f"ve-{prefix}"
     if shutil.disk_usage(base).free < INSTALL_ROOM_BYTES and os.access("/var/tmp", os.W_OK):
         base = "/var/tmp"
+        for old in Path(base).glob("ve-*"):
+            with contextlib.suppress(OSError):
+                if old.stat().st_uid == os.getuid() and old.stat().st_mtime < time.time() - 86400:
+                    shutil.rmtree(old, ignore_errors=True)
     root = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
     try:
         yield root
