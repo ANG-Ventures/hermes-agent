@@ -9240,9 +9240,11 @@
     ],
     "paths": [
       "hermes_cli/gateway_chat.py",
+      "hermes_cli/gateway_chat_*.py",
       "hermes_cli/gateway_session_store.py",
       "hermes_cli/_parser.py",
-      "gateway/session_policy.py"
+      "gateway/session_policy.py",
+      "gateway/session_policy_*.py"
     ],
     "why": "Fleet jobs tag their CLI runs so their rows can be told apart: the Codex health probe on the voice host runs `hermes chat -Q --source codex-health-probe -q ping` and hermes-home prune-ping-probes.py prunes by that source. The 2026-12-22 parity merge brought upstream's client check (gateway_chat.run_gateway_chat and GatewaySessionStore._create_source), which refuses a source the gateway does not advertise, so every probe run failed while Codex served (t_2534434b). served_source asks gateway.session_policy.client_label (#1336), the gateway's own rule; do not write a second one. Parity-merge rule: when upstream rewrites either client check, keep served_source in both.",
     "lifecycle": "fork-permanent",
@@ -9252,5 +9254,26 @@
       "cli",
       "gateway"
     ]
+  },
+  {
+    "feature": "A config edit that rebuilds a platform adapter keeps its running turns: they are not cancelled, answer through the new adapter, each message runs once, and a reply that failed in between is sent again; channel_overrides rebuild nothing, nor do the launch profile's group admin lists (a served profile's rebuild its adapter)",
+    "tests": [
+      "tests/gateway/test_restart_queue_overflow_spool.py",
+      "tests/gateway/test_platform_hot_start.py",
+      "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py"
+    ],
+    "paths": [
+      "gateway/run_platform_reconcile.py",
+      "gateway/run_profile_reconcile.py",
+      "gateway/run_adapters.py"
+    ],
+    "why": "2026-12-24: three edits of the discord: block in config.yaml restarted the live Discord adapter and cut 41 running turns; 31 final answers never reached the chat and one message was refused after the 30-minute turn-lease wait. The retire path cancelled the adapter's turn tasks while their agents ran on. Card t_f92448df.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py (RED-proven t_f92448df: all four cases fail on main 77f711ee)"
   }
 ]

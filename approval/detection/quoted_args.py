@@ -20,7 +20,7 @@ addition.
 import re
 
 from approval.detection.ansi_c import expand_ansi_c_quotes
-from approval.detection.parser_budget import _scan_shell
+from approval.detection.parser_budget import UnreadableCommand, _scan_shell
 from approval.detection.quoted_newlines import _mask_quoted_newlines
 from approval.detection.shell_heredoc import heredoc_body_spans
 
@@ -80,6 +80,9 @@ def _rewrite(command: str, command_words, start: int, end: int, out: list[str]) 
     bodies = heredoc_body_spans(_blank_arithmetic(script) if "$((" in script else script) if "<<" in script else []
     if bodies is None:
         return False
+    if any(body_end > len(script) for _, body_end in bodies):
+        # `cat <<""` as the last line: the empty delimiter matches the end of the text, past which there is no body.
+        raise UnreadableCommand
     cursor = start
     for body_start, body_end in [*((start + a, start + b) for a, b in bodies), (end, end)]:
         if not _rewrite_words(command, command_words, cursor, body_start, out):

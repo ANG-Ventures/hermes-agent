@@ -4,6 +4,7 @@
 - ``wrappers``: command-position normalization for the hardline floor.
 - ``parser_budget``: work bounds for the shell scanners and the budgeted lexer.
 - ``prompt_expansion``: ``${name@P}`` / PS4, which run text that reads as data.
+- ``match_steps``: a pattern search that looks at the scan's time limit between tries.
 - ``rule_search``: bounded search over the pattern tables.
 - ``shell_tokens``: the span-keeping shell word lexer.
 - ``shell_heredoc``: heredoc masking for shell-command scanners.
@@ -25,6 +26,7 @@
 - ``wmic``: the ``wmic shadowcopy delete`` matcher.
 - ``sudo_stdin``: the sudo stdin guard (``sudo -S`` with no profile ``SUDO_PASSWORD``).
 - ``variation_selectors``: the hidden variation-selector matcher.
+- ``verification_cleanup``: the delete of Hermes's own ad-hoc verification script, which needs no approval.
 """
 from hermes_agent.compat.loaded_modules import rebind_loaded_modules
 

@@ -78,7 +78,7 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #   claim_job_for_fire / due scan / _restore_unclaimed_slot      pending_slot, last_dispatch
 #   mark_job_run (_record_run_outcome + _advance_after_run)      last_run_at, next_run_at,
 #       last_status, last_error, last_failure, last_delivery_error, failure_streak, error_repeat_streak,
-#       manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
+#       canonical_completions, manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
 #   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr
@@ -104,6 +104,8 @@ RUNTIME_FIELDS = frozenset({
     "replay_pending", "next_run_expr",
     # per-run fields of the merged upstream scheduler (hermes-home 19632)
     "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
+    # execution ids of recorded runs, appended by mark_job_run on every agent fire (hermes-home 19951)
+    "canonical_completions",
 })
 REPEAT_COMPLETED = "repeat.completed"
 

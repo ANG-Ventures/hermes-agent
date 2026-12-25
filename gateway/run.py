@@ -8746,7 +8746,7 @@ class GatewayRunner(
         from collections.abc import Mapping as _Mapping
         from gateway import queue_mgmt
 
-        adapters = list((getattr(self, "adapters", None) or {}).values())
+        adapters = [*(getattr(self, "adapters", None) or {}).values(), *(getattr(self, "_replaced_adapters", None) or ())]
         for amap in list((getattr(self, "_profile_adapters", None) or {}).values()):
             adapters.extend(list((amap or {}).values()))
         taken: dict[str, tuple[int, list[Any]]] = {}

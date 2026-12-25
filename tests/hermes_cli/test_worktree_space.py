@@ -1,10 +1,11 @@
 """The free-space gate in front of a fresh worktree: need = margin + 2x the checkout, 0 turns it
 off, and an unreadable disk never blocks."""
+import runpy
 import shutil
 import subprocess
 from collections import namedtuple
 
-from hermes_cli import worktree_space
+from hermes_cli import config_defaults, worktree_space
 from hermes_constants import get_hermes_home
 
 _Usage = namedtuple("_Usage", "total used free")
@@ -25,6 +26,11 @@ def _repo(tmp_path):
 
 def _margin(gb):
     (get_hermes_home() / "config.yaml").write_text(f"worktree_min_free_gb: {gb}\n", encoding="utf-8")
+
+
+def test_the_shipped_margin_is_2_gb():
+    """conftest turns the gate off in the imported defaults, so the file itself is read again."""
+    assert runpy.run_path(config_defaults.__file__)["DEFAULT_CONFIG"]["worktree_min_free_gb"] == 2
 
 
 def test_shortfall_boundary_off_switch_and_fail_open(tmp_path, monkeypatch):
