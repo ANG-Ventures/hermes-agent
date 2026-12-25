@@ -59,16 +59,6 @@ _VALID_STATUS = ("pending", "inflight", "done", "dead")
 # verbatim (infer=false), never through extraction.
 KIND_TURN = "turn"
 KIND_CONCLUDE = "conclude"
-# A held forget / restore / delete is queued as a KIND_CONCLUDE row under this key prefix. Its payload has
-# ``op`` and no ``text``, so a process still on older code fails and requeues it: nothing is written.
-CHANGE_KEY_PREFIX = "change:"
-# Rows are inserted in the order the writes were made. No save passes an earlier open change of the same
-# target, and no change passes an earlier open save or change.
-_IN_ORDER = (
-    " AND NOT (kind='conclude' AND EXISTS (SELECT 1 FROM capture_queue e WHERE "
-    "e.status IN ('pending','inflight') AND e.kind='conclude' AND e.target=capture_queue.target "
-    "AND e.rowid<capture_queue.rowid "
-    "AND (e.idem_key LIKE 'change:%' OR capture_queue.idem_key LIKE 'change:%')))")
 
 
 def normalize_turn(user: str, assistant: str) -> str:
@@ -206,7 +196,7 @@ class CaptureQueue:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM capture_queue WHERE status='pending' AND next_attempt_at<=?"
-                f"{kind_sql}{_IN_ORDER} ORDER BY next_attempt_at ASC LIMIT 1",
+                f"{kind_sql} ORDER BY next_attempt_at ASC LIMIT 1",
                 (now, *kind_args),
             ).fetchone()
             if row is None:

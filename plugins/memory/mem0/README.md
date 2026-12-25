@@ -106,10 +106,6 @@ once per machine, after its last profile is flipped and before `window.py close`
     HERMES_HOME=~/.hermes venv/bin/python -m plugins.memory.mem0.readdress --dry-run   # counts per profile and target
     HERMES_HOME=~/.hermes venv/bin/python -m plugins.memory.mem0.readdress             # exit 0 = nothing left for mem0
 
-Forgets, restores and deletes in the journal are queued too, and the queue sends them and the saves in the order they
-were made (every process that drains this machine's queue must run this version: an older one cannot make a change and
-puts it back).
-
 It refuses (exit 2) while that profile is on `backend: mem0`, contacts no store, and a second run changes nothing. A turn
 goes to the bank of the profile that queued it. It stays held (exit 1, reason printed) while that profile is on mem0,
 when the profile pins no `user_id` (the row does not say whose turn it was), or while it is being sent. The profiles of
@@ -412,28 +408,22 @@ curl http://localhost:11434/api/tags
 
 ## Maintenance window (self-hosted cutover)
 
-`window.py` freezes writes for a mem0 store migration without losing them (a profile on `backend: hindsight` is not
-held). Both flags live in the
+`window.py` freezes writes for a store migration without losing them. Both flags live in the
 host-wide `<hermes root>/state/` (shared by every profile) and carry
 `{"started_at", "expires_at", "reason"}`; an expired flag is ignored.
 
-- `mem0-window.flag`: every tool that writes (`mem0_conclude`, `mem0_remember`, `mem0_forget` with its `restore`,
-  `mem0_delete`) appends its write to `mem0-window-journal.jsonl` (mode 600) and returns a `result` telling the agent
-  NOT to re-issue it (replay at close is the sole writeback). Only a failed journal write returns
-  `{"error": "... re-issue after <expires_at> ..."}`. The caps and the secret check refuse before anything is held. A
-  by-filter change is previewed against the store as usual and held as the ids its `confirm_token` was checked
-  against. The flag check + append, flag removal in `close`, and journal rotation in `replay` all hold the host-wide
-  `mem0-window-journal.lock`, so nothing is written into a drained journal or after close finished.
-- The replay sends the writes in the order they were made. A held `mem0_remember` skips only an exact match. After a
-  failed forget, restore or delete every later write stays in the journal with it, so a re-run keeps the order; an
-  agent over its hourly forget/delete cap is such a failure (re-run an hour later).
+- `mem0-window.flag`: `mem0_conclude` appends the fact to `mem0-window-journal.jsonl` (mode 600) and
+  returns a `result` telling the agent NOT to re-issue it (replay at close is the sole writeback). Only
+  a failed journal write returns `{"error": "... re-issue after <expires_at> ..."}`. The flag check +
+  append, flag removal in `close`, and journal rotation in `replay` all hold the host-wide
+  `mem0-window-journal.lock`, so no fact is written into a drained journal or after close finished.
 - `mem0-capture-drain.pause`: the capture drain makes no attempts; rows stay `pending`.
 
 ```bash
 python3 -m plugins.memory.mem0.window open --minutes 90   # both flags; re-run to refresh expiry
 python3 -m plugins.memory.mem0.window status [--check]     # --check: exit 2 on stale flag, unreplayed journal,
                                                            # or a pending row >30 min old while paused
-python3 -m plugins.memory.mem0.window replay               # saves: direct POST /memories {infer:false}; journaled=N replayed=M
+python3 -m plugins.memory.mem0.window replay               # direct POST /memories {infer:false}; journaled=N replayed=M
                                                            # stamps dedup_hash; a fact already live is skipped
 python3 -m plugins.memory.mem0.window close                # remove flags, replay, sweep once more; exit 1 if M != N
 ```

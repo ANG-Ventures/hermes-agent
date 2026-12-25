@@ -1,15 +1,15 @@
-"""mem0 maintenance window: write freeze + journal of the held writes + drain pause + replay CLI.
+"""mem0 maintenance window: conclude freeze + refused-fact journal + drain pause + replay CLI.
 
 PRD-studio-cutover v4, I2 (b)(c), RC1-3. Two host-wide flag files, same JSON shape
 ``{"started_at", "expires_at", "reason"}``:
 
-  <root>/state/mem0-window.flag             every write tool journals its write instead of sending it
+  <root>/state/mem0-window.flag             mem0_conclude refuses AND journals the fact
   <root>/state/mem0-capture-drain.pause     the capture drain makes no attempts (rows stay pending)
 
 ``<root>`` is the Hermes ROOT (``~/.hermes``), not the profile home: the window is per HOST, so
 every profile on the box (Apollo, Aegis, ...) must see the same flag. An expired flag is ignored
-(logged once) so a crashed window script cannot freeze writes; an unreadable flag counts as
-ACTIVE (fail closed: the write is journaled, never lost) and ``status --check`` pages on it.
+(logged once) so a crashed window script cannot freeze concludes; an unreadable flag counts as
+ACTIVE (fail closed: the fact is journaled, never lost) and ``status --check`` pages on it.
 
 CLI (run from the hermes-agent checkout):
   python3 -m plugins.memory.mem0.window open --minutes N [--reason R]
@@ -156,43 +156,36 @@ def write_flag(path: Path, *, minutes: float, reason: str, now: Optional[float] 
     return data
 
 
-# ---- write gate (called by the provider) ----------------------------------------------------
+# ---- conclude gate (called by the provider) -------------------------------------------------
 def refuse_conclude(user_id: str, agent_id: str, text: str) -> Optional[str]:
-    return hold({"user_id": user_id, "agent_id": agent_id, "text": text})
-
-
-def hold(entry: Dict[str, Any]) -> Optional[str]:
-    """If the window flag is active: journal the write and return the tool JSON (result when journaled, error when not); else None.
-
-    ``entry``: a save (``text``, plus ``metadata`` when it has its own) or a change of stored memories
-    (``op`` forget | restore | delete, and ``ids``; made by Mem0MemoryProvider._apply_change).
+    """If the window flag is active: journal the fact and return the tool JSON (result when journaled, error when not); else None.
 
     The flag read and the append happen under the journal lock, so ``close()`` (which removes
-    the flags under the same lock) cannot finish while a held write is still unwritten."""
+    the flags under the same lock) cannot finish while a refused fact is still unwritten."""
     try:
         with _journal_lock():
-            return _hold_locked(entry)
+            return _refuse_locked(user_id, agent_id, text)
     except OSError as e:  # lock unusable (state dir broken): keep the pre-lock behaviour
         logger.error("mem0 window: journal lock unavailable, proceeding unlocked: %s", e)
-        return _hold_locked(entry)
+        return _refuse_locked(user_id, agent_id, text)
 
 
-def _hold_locked(entry: Dict[str, Any]) -> Optional[str]:
+def _refuse_locked(user_id: str, agent_id: str, text: str) -> Optional[str]:
     active, data = flag_active(window_flag_path())
     if not active:
         return None
     until = (data or {}).get("expires_at", "the window closes")
-    what, done = ("change", "made") if entry.get("op") else ("fact", "stored")
     try:
-        _append_journal(journal_path(), {**entry, "ts": _iso(time.time())})
+        _append_journal(journal_path(), {"user_id": user_id, "agent_id": agent_id,
+                                         "text": text, "ts": _iso(time.time())})
     except Exception as e:
-        logger.error("mem0 window: journal append FAILED, %s not kept: %s", what, e)
+        logger.error("mem0 window: journal append FAILED, fact not kept: %s", e)
         return json.dumps({"error": f"mem0 maintenance window, re-issue after {until} "
-                                    f"(journal write failed: {e}; the {what} was NOT kept)"})
+                                    f"(journal write failed: {e}; the fact was NOT kept)"})
     # Journaled: replay at close is the sole writeback, so the agent must NOT re-issue it
     # (a re-issue after the window would store every maintenance-time fact twice).
-    return json.dumps({"result": f"mem0 maintenance window until {until}: {what} journaled, it is "
-                                 f"{done} automatically when the window closes. Do not re-issue it."})
+    return json.dumps({"result": f"mem0 maintenance window until {until}: fact journaled, it is "
+                                 f"stored automatically when the window closes. Do not re-issue it."})
 
 
 def _append_journal(path: Path, entry: Dict[str, Any]) -> None:
@@ -210,9 +203,8 @@ AddFn = Callable[[Dict[str, Any]], Any]
 
 
 def default_add_fn() -> AddFn:
-    """Saves: direct ``POST /memories {infer:false}``. Changes: the provider's own forget / restore /
-    delete code on a copy that never holds. Either way the flag is bypassed."""
-    from plugins.memory.mem0 import Mem0MemoryProvider, _destructive_limits, _DirectRestMem0Client, _load_config
+    """Direct ``POST /memories {infer:false}``: never the plugin tool path, so the flag is bypassed."""
+    from plugins.memory.mem0 import _DirectRestMem0Client, _load_config
     cfg = _load_config()
     if not cfg.get("host"):
         raise RuntimeError("mem0 window replay: no self-hosted host configured (MEM0_HOST / mem0.json)")
@@ -227,18 +219,13 @@ def default_add_fn() -> AddFn:
                 user_id=user_id, ca_bundle=cfg.get("ca_bundle", ""))
         return readers[user_id]
 
-    changer = Mem0MemoryProvider()
-    changer._config, changer._client, changer._destructive_cfg = cfg, client, _destructive_limits(cfg)
-
     def _add(entry: Dict[str, Any]) -> Any:
-        if entry.get("op"):
-            return changer._apply_change(entry)
         # Same contract as the durable conclude queue: stamp the dedup_hash (the key every later
         # conclude/queue/background-review dedup looks up) and skip a fact that is already live
         # (a replay re-run, or the same fact journaled on another host and replayed there first).
         # Without the stamp a replayed row was invisible to every later dedup lookup.
-        metadata = entry.get("metadata") or {}
-        dedup_hash = metadata.get("dedup_hash") or Mem0MemoryProvider._bgr_norm_hash(entry["text"])
+        from plugins.memory.mem0 import Mem0MemoryProvider
+        dedup_hash = Mem0MemoryProvider._bgr_norm_hash(entry["text"])
         hits = _reader(str(entry.get("user_id") or "")).search_meta_filtered(
             entry["text"], {"dedup_hash": dedup_hash}, top_k=1)
         live = Mem0MemoryProvider._drop_forgotten(Mem0MemoryProvider._unwrap_results(hits))
@@ -246,15 +233,12 @@ def default_add_fn() -> AddFn:
             return {"skipped": "already stored"}
         return client.add([{"role": "user", "content": entry["text"]}],
                           user_id=entry.get("user_id"), agent_id=entry.get("agent_id"),
-                          infer=False, metadata={"write_kind": "deliberate", **metadata, "dedup_hash": dedup_hash})
+                          infer=False, metadata={"write_kind": "deliberate", "dedup_hash": dedup_hash})
     return _add
 
 
 def replay(add_fn: AddFn, *, path: Optional[Path] = None) -> Tuple[int, int]:
-    """Atomically drain the journal: mv journal -> journal.replaying, send each row in order.
-
-    After a failed row a save may still pass a failed save, but nothing passes a failed change and no
-    change passes a failed row: those stay with it, so the re-run keeps their order.
+    """Atomically drain the journal: mv journal -> journal.replaying, POST each row.
 
     Returns (journaled, replayed). The .replaying file is deleted when every row landed; on a
     partial failure it is rewritten with ONLY the failed rows, so a re-run does not duplicate the
@@ -271,27 +255,19 @@ def replay(add_fn: AddFn, *, path: Optional[Path] = None) -> Tuple[int, int]:
                 os.rename(path, replaying)
             except FileNotFoundError:
                 return 0, 0
-    lines = [ln for ln in replaying.read_text(encoding="utf-8-sig").split("\n") if ln.strip()]  # not splitlines(): U+2028
+    lines = [ln for ln in replaying.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
     failed: List[str] = []
-    blocked = False  # a change is among the failed rows
     replayed = 0
     for ln in lines:
-        change = False
         try:
             entry = json.loads(ln)
-            change = bool(entry.get("op"))
-            if blocked or (failed and change):
-                failed.append(ln)
-                blocked = True
-                continue
-            if not change and not entry.get("text"):
+            if not entry.get("text"):
                 raise ValueError("journal row has no text")
             add_fn(entry)
             replayed += 1
         except Exception as e:
             logger.error("mem0 window replay: row failed: %s", e)
             failed.append(ln)
-            blocked = blocked or change
     if failed:
         tmp = replaying.with_name(replaying.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -309,8 +285,8 @@ def replay(add_fn: AddFn, *, path: Optional[Path] = None) -> Tuple[int, int]:
 def close(add_fn: AddFn) -> Tuple[int, int]:
     """Remove both flags, replay the journal, then one post-removal sweep.
 
-    The flags are removed under the journal lock: every write that read the flag as active
-    has already appended, and every later one sees it absent and goes to the store."""
+    The flags are removed under the journal lock: every conclude that read the flag as active
+    has already appended, and every later one sees it absent and stores directly."""
     with _journal_lock():
         for p in (window_flag_path(), pause_flag_path()):
             try:
@@ -363,7 +339,7 @@ def status(*, queue_path: str = DEFAULT_QUEUE_PATH, now: Optional[float] = None)
             and out["oldest_pending_age_s"] > PENDING_MAX_AGE_S):
         problems.append("pending_older_than_30m_while_paused")
     if out["window"] != "active" and out["journal"]:
-        problems.append("journal_unreplayed")  # writes held but never replayed
+        problems.append("journal_unreplayed")  # facts refused but never replayed
     out["problems"] = problems
     return out
 
