@@ -261,6 +261,7 @@
     "host": "gpu-box",
     "epoch": 7,
     "base_epoch": 6,
+    "base_version": 9,
     "prev_hash": "",
     "after_version": 0,
     "through_version": 4,
@@ -395,6 +396,8 @@
     {"name": "one row id twice", "set": {"rows.1.row_id": 1}, "reason": "rows: must name each row_id once"},
     {"name": "a history built on its own epoch", "set": {"base_epoch": 7}, "reason": "base_epoch: must be below epoch"},
     {"name": "no word on what the history was built on", "drop": ["base_epoch"], "reason": "base_epoch: missing"},
+    {"name": "a version of a copy that was never pulled", "set": {"base_epoch": 0}, "reason": "base_version: must be 0 when base_epoch is 0"},
+    {"name": "no version of the copy the history was built on", "drop": ["base_version"], "reason": "base_version: missing"},
     {
      "name": "previous hash cut short",
      "set": {"prev_hash": "abc123"},
@@ -697,7 +700,7 @@
    "token_count": null
   },
   "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
-  "push_batch_hash": "03c6287d910447c1367b8598ead4074856dc818946397c78966699bcd65308e2",
+  "push_batch_hash": "344bcf2c6eb0354cb0316dd96b74d4ce196d73c12a32672ef90bab1337e9e2b3",
   "call": {
    "call": "purge",
    "body": "{\"older_than_ms\": 2592000000}",

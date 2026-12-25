@@ -38,7 +38,7 @@ class Host:
     def __init__(self, name, epoch, *, first_row_id=1, key_id="test-1", session=SESSION):
         self.name, self.epoch, self.key_id, self.session = name, epoch, key_id, session
         self.rows, self.writes, self.next_id = {}, 0, first_row_id
-        self.head, self.sent, self.title, self.base = "", 0, "flaky test", 0
+        self.head, self.sent, self.title, self.base, self.base_version = "", 0, "flaky test", 0, 0
 
     def write(self, uid, content="", **columns):
         self.writes, row_id, self.next_id = self.writes + 1, self.next_id, self.next_id + 1
@@ -59,11 +59,11 @@ class Host:
         self.write(f"summary-{self.writes}", "[CONTEXT COMPACTION] summary")
         self.write(live[-1]["row"]["message_uid"], live[-1]["row"]["content"])
 
-    def adopt(self, history, epoch):
-        """Take over a conversation pulled from the central copy at *epoch*: the same messages under this store's
-        row ids."""
-        self.base = epoch
-        for row in history:
+    def adopt(self, copy):
+        """Take over a conversation pulled from the central copy (``export_session``'s answer): the same messages
+        under this store's row ids, built on the position they were read at."""
+        self.base, self.base_version = copy["position"]["epoch"], copy["position"]["version"]
+        for row in copy["messages"]:
             self.write(row["message_uid"], **{name: value for name, value in row.items() if name != "message_uid"})
 
     def history(self):
@@ -75,7 +75,7 @@ class Host:
                                  "expires_at_ms": T0 + 60_000, "coordinator_epoch": 3, "held_until_ms": 0,
                                  "hold_reason": ""}, self.key_id, KEYS[self.key_id])
         batch = {"v": 1, "session_id": self.session, "host": self.name, "epoch": self.epoch, "base_epoch": self.base,
-                 "prev_hash": self.head,
+                 "base_version": self.base_version, "prev_hash": self.head,
                  "after_version": after, "through_version": self.writes, "row_count": len(self.rows),
                  "rows": [entry for _, entry in sorted(self.rows.items()) if entry["version"] > after],
                  "session_export": {"session": {"id": self.session, "title": self.title}, "system_prompt": "sys"},
@@ -164,6 +164,7 @@ def test_a_real_session_pushed_and_restored_into_an_empty_store_has_the_same_row
     backend.close()
     target = SQLiteProfileRepairAdmin(restored, read_only=False)
     copy = store.export_session(SESSION)
+    assert copy.pop("position") == store.position(SESSION)          # where a host that continues from it builds on
     copy["messages"] = [wire.row_from_wire(row) for row in copy["messages"]]
     assert target.import_moved_session(copy, profile_name="default") == "imported"
     back = target.export_session_for_move(SESSION)
@@ -205,7 +206,7 @@ def test_a_compaction_sends_the_rows_it_wrote_and_the_copy_matches(store):
 def test_a_push_under_an_old_epoch_lands_as_a_tail_and_the_conversation_is_unchanged(store):
     old = _first_push(store, "u1", "u2")
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history(), 7)
+    new.adopt(store.export_session(SESSION))
     new.write("u3-on-ci-box")
     assert new.send(store, whole=True)["result"] == "applied"
     before = (_held(store), store.position(SESSION))
@@ -239,7 +240,7 @@ def test_one_epoch_has_one_host_and_a_new_epoch_starts_with_the_whole_session(st
     assert answer["result"] == "tail" and "epoch 7 is held by gpu-box" in answer["reason"]
 
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(held.history(), 7)
+    new.adopt(store.export_session(SESSION))
     new.sent = new.writes - 1
     answer = new.send(store)
     assert answer["result"] == "resend" and "epoch 8 starts with the whole session" in answer["reason"]
@@ -256,7 +257,7 @@ def test_a_new_epoch_replaces_the_history_and_files_what_it_does_not_carry(store
     history. The new history replaces the old one whole, and those rows go to the old host's tail."""
     old = _first_push(store, "u1", "u2")
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history(), 7)
+    new.adopt(store.export_session(SESSION))
     old.write("u3-never-pulled")
     assert old.send(store)["result"] == "applied"                   # epoch 7 is still the current one
     new.write("u4-on-ci-box")
@@ -277,7 +278,7 @@ def test_a_computer_that_comes_back_with_its_old_copy_must_pull_before_it_pushes
         first.write(uid)
     assert first.send(store, whole=True)["result"] == "applied"
     other = Host("ci-box", 2, first_row_id=100)
-    other.adopt(first.history(), 1)
+    other.adopt(store.export_session(SESSION))
     for uid in ("m3", "m4"):
         other.write(uid)
     assert other.send(store, whole=True)["result"] == "applied"
@@ -288,18 +289,63 @@ def test_a_computer_that_comes_back_with_its_old_copy_must_pull_before_it_pushes
     for uid in ("m1", "m2", "m5"):
         back.write(uid)
     for built_on in (1, 0):                                         # its own old lease, or a claim to be new
-        back.base = built_on
+        back.base, back.base_version = built_on, 2 * built_on
         answer = back.send(store, whole=True)
         assert answer["result"] == "resend" and answer["position"] == before[1]
         assert f"built on epoch {built_on}, the copy is at epoch 2: pull it, then push" in answer["reason"]
     assert (_held(store), store.position(SESSION)) == before and store.tails() == []
 
     pulled = Host("gpu-box", 3, first_row_id=200)
-    pulled.adopt(_held(store), store.position(SESSION)["epoch"])
+    pulled.adopt(store.export_session(SESSION))
     pulled.write("m5")
     assert pulled.send(store, whole=True)["result"] == "applied"
     assert [row["message_uid"] for row in _held(store)] == ["m1", "m2", "m3", "m4", "m5"]
     assert store.tails() == [] and store.position(SESSION)["epoch"] == 3
+
+
+def test_what_the_old_host_wrote_after_the_new_host_pulled_is_filed_even_for_a_message_both_hold(store):
+    """The old host rewrites a message the new host already pulled, and pushes it while its epoch is still the
+    current one. The new history holds that message as it was pulled, so the message is in both: the rewrite is
+    filed in the old host's tail, with the row the new host never saw, and not dropped."""
+    old = _first_push(store, "u1", "u2")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert (new.base, new.base_version) == (7, 2)
+    old.change(2, content="u2, rewritten after the pull")
+    old.write("u3-never-pulled")
+    assert old.send(store)["result"] == "applied"                   # epoch 7 is still the current one
+    new.write("u4-on-ci-box")
+    assert new.send(store, whole=True)["result"] == "applied"
+    assert [(row["message_uid"], row["content"]) for row in _held(store)] == [
+        ("u1", "u1"), ("u2", "u2"), ("u4-on-ci-box", "u4-on-ci-box")]
+    [tail] = store.tails()
+    assert (tail["host"], tail["epoch"], tail["rows"]) == ("gpu-box", 7, 2)
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == [
+        "u2, rewritten after the pull", "u3-never-pulled"]
+
+    # A host that names no version of the copy it was built on has seen none of it: all of it is filed, none lost.
+    blind = Host("msa2-3", 9, first_row_id=200)
+    blind.adopt(store.export_session(SESSION))
+    blind.base_version = 0
+    assert blind.send(store, whole=True)["result"] == "applied" and _held(store) == blind.history()
+    filed = {tail["host"]: store.tail_rows(tail["tail_id"]) for tail in store.tails()}
+    assert [row["message_uid"] for row in filed["ci-box"]] == ["u1", "u2", "u4-on-ci-box"]
+
+    # A history built on an epoch this copy never held names no version of this copy, whatever number it carries: the
+    # copy is filed whole, a message both hold included.
+    elsewhere = SESSION + "-copy-behind"
+    behind = Host("gpu-box", 7, session=elsewhere)
+    ahead = Host("ci-box", 9, session=elsewhere, first_row_id=100)
+    for uid in ("u1", "u2"):
+        behind.write(uid)
+        ahead.write(uid)
+    behind.change(2, content="u2, as only this copy has it")
+    assert behind.send(store, whole=True)["result"] == "applied"
+    ahead.base, ahead.base_version = 8, 99
+    assert ahead.send(store, whole=True)["result"] == "applied"
+    [tail] = [tail for tail in store.tails() if tail["session_id"] == elsewhere]
+    assert (tail["host"], tail["epoch"]) == ("gpu-box", 7) and "built on epoch 8, not on this copy" in tail["reason"]
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["u1", "u2, as only this copy has it"]
 
 
 def test_a_batch_that_does_not_fit_the_copy_is_not_applied_and_the_whole_session_is_asked_for(store):
@@ -379,17 +425,17 @@ def test_a_tail_holds_every_message_that_a_whole_session_batch_dropped_from_one_
     again.change(6, content="A, a newer copy")
     assert again.send(store, whole=True)["result"] == "applied"
     assert again.send(store, whole=True, rows=again.batch(whole=True)["rows"][:5], row_count=5)["result"] == "applied"
-    # Dropped in its turn, it replaces its own older copy and nothing else.
+    # Dropped in its turn, it is filed beside its older copy: nothing in a tail is replaced by another write.
     assert [(row["message_uid"], row["content"]) for row in store.tail_rows(tail["tail_id"])] == [
-        ("B", "B"), ("C", "C"), ("A", "A, a newer copy")]
+        ("A", "A"), ("B", "B"), ("C", "C"), ("A", "A, a newer copy")]
 
 
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
-    """A stale host files row 3, goes back in time and files another message as row 3: the tail has both, and a
-    newer copy of one of them replaces only that one."""
+    """A stale host files row 3, goes back in time and files another message as row 3, then writes that one again:
+    the tail has all three. A batch delivered a second time, after a newer one, changes nothing."""
     old = _first_push(store, "u1", "u2")
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history(), 7)
+    new.adopt(store.export_session(SESSION))
     assert new.send(store, whole=True)["result"] == "applied"
     before = (_held(store), store.position(SESSION))
 
@@ -401,9 +447,14 @@ def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
     [tail] = store.tails()
     assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["late-a", "late-b"]
 
+    older = restored.batch()
     restored.change(3, content="late-b, edited")
     assert restored.send(store)["result"] == "tail"
-    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["late-a", "late-b, edited"]
+    filed = ["late-a", "late-b", "late-b, edited"]
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == filed
+    assert store.push(older)["result"] == "tail"                    # the older batch again: no newer row is lost
+    assert store.push(restored.batch())["result"] == "tail"         # and the newer one again: no row is added
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == filed
     assert (_held(store), store.position(SESSION)) == before
 
 
@@ -436,7 +487,7 @@ def test_the_summary_tree_is_kept_with_its_numbers_and_returned_whole_on_a_pull(
     assert host.send(store, lcm=replacement)["result"] == "applied"
     copy = store.export_session(SESSION)
     assert copy["lcm"] == replacement and copy["messages"] == host.history() and copy["system_prompt"] == "sys"
-    assert set(copy) == {"session", "system_prompt", "messages", "lcm"}
+    assert set(copy) == {"session", "system_prompt", "messages", "position", "lcm"}
 
 
 def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(store):
@@ -447,7 +498,7 @@ def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(
     assert old.send(store, lcm=held)["result"] == "applied"
 
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history(), 7)
+    new.adopt(store.export_session(SESSION))
     assert new.send(store, whole=True)["result"] == "applied"      # no tree yet: epoch 7's is still the copy's
     assert store.export_session(SESSION)["lcm"] == held
     before = (store.export_session(SESSION), store.position(SESSION))
@@ -647,7 +698,7 @@ def test_the_last_carry_manifest_of_each_epoch_is_returned(store):
     assert store.manifest(SESSION) == {"session_id": SESSION, "epoch": 7, "host": "gpu-box", "manifest": manifest(1)}
 
     new = Host("ci-box", 8, first_row_id=100)
-    new.adopt(old.history(), 7)
+    new.adopt(store.export_session(SESSION))
     assert new.send(store, whole=True, manifest=manifest(2))["result"] == "applied"
     old.write("late")
     assert old.send(store, manifest=manifest(3))["result"] == "tail"
