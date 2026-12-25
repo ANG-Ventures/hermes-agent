@@ -113,6 +113,9 @@ def _scrub(text: str, *, urls: bool = True) -> str:
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
+# Searching the outgoing tokens for each transcript token costs more the longer they are. On a 3.9M-character
+# transcript with 52k distinct tokens it took 390 ms at 31k characters and 600 ms at 48k; scrubbing it all took 648 ms.
+_SENT_SEARCH_MAX = 32_000
 
 
 def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) -> Any:
@@ -128,7 +131,8 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
 
     ``unsent`` is part of the same turn but goes to no provider (the transcript, when none takes it). It is
     not returned; it only teaches: a key detected there is still masked in ``values``. Only a token that
-    occurs in the scrubbed ``values`` can change them, so only the strings holding one are scrubbed. Scrubbing
+    occurs in the scrubbed ``values`` can change them, so only the strings holding one are scrubbed (all of them
+    when ``values`` are too long to search, ``_SENT_SEARCH_MAX``). Scrubbing
     whole transcripts nobody received was 18% of the gateway's GIL time.
     """
     learned: set = set()
@@ -155,8 +159,12 @@ def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) ->
     scrubbed = [walk(v, scrub) for v in values]
     if unsent is not None:
         # The scrubbed text, not the original: the second pass below runs on it, and a mask can form a new token.
-        sent = "\n".join(run for v in scrubbed if isinstance(v, str) for run in _TOKEN_RE.findall(v))
-        if sent:
+        runs: list = []
+        walk(scrubbed, lambda t: runs.extend(_TOKEN_RE.findall(t)) or t)  # text parts in lists and dicts too
+        sent = "\n".join(runs)
+        if len(sent) > _SENT_SEARCH_MAX:
+            walk(unsent, scrub)
+        elif sent:
             walk(unsent, lambda t: scrub(t) if any(token in sent for token in set(_TOKEN_RE.findall(t))) else t)
     if learned:
         pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
