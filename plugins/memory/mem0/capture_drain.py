@@ -54,6 +54,23 @@ _ACTIVE_DRAINS: Dict[tuple, "CaptureDrainWorker"] = {}
 # WeakSet so a provider that is garbage-collected without stop() does not pin its worker.
 _DRAIN_MEMBERS: Dict[tuple, "weakref.WeakSet"] = {}
 
+# Rows a live drain thread of this process is working on. With several workers the reaper runs while
+# a sibling is mid-row, so an expired lease alone does not mean its worker died.
+_HELD: set = set()
+_MAX_WORKERS = 8  # Hindsight has 10 slots, shared with every other process and with recall
+
+
+def worker_count(value: Any) -> int:
+    """mem0.json `capture_drain_workers`: 1 to 8. Absent = 1; anything else is refused and runs 1."""
+    if value is None:
+        return 1
+    if type(value) is int and 1 <= value <= _MAX_WORKERS:
+        return value
+    logger.warning("mem0 capture: capture_drain_workers must be a whole number from 1 to %d; "
+                   "draining one row at a time", _MAX_WORKERS)
+    return 1
+
+
 # HTTP status appearing in an add() error string. Two anchored shapes, so a stray 3-digit number in
 # the body (a memory id fragment, a byte count) can't be misread as a status:
 #   (a) after an explicit marker:  "HTTP 400: ...", "HTTPError 413", "status_code=422", "status: 400"
@@ -161,8 +178,11 @@ class CaptureDrainWorker:
         # This worker's own HERMES_HOME, for the foreign_home_seen detector only (rows are processed
         # the same either way). None = resolve it here, in the constructing provider's context.
         home: Optional[str] = None,
+        workers: int = 1,                        # rows worked at once (worker_count)
     ):
         self._q = queue
+        self._workers = workers
+        self._helpers: List[threading.Thread] = []  # the drain threads beyond the first
         self._home_real = _realpath_or_empty(home if home is not None else _own_home())
         # Every profile on the machine shares one queue file, but a worker can only land rows in
         # its own mem0 host. So leasing, the outstanding count and drain ownership are all scoped
@@ -287,8 +307,9 @@ class CaptureDrainWorker:
             if was_owner:
                 _ACTIVE_DRAINS.pop(self._queue_key, None)
         stop_event.set()
-        if thread:
-            thread.join(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        for t in ([thread] if thread else []) + self._helpers:
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
         if was_owner:
             self._promote_successor()
 
@@ -319,15 +340,47 @@ class CaptureDrainWorker:
 
     # ---- the loop ----------------------------------------------------------
     def _loop(self, stop_event: threading.Event) -> None:
+        try:
+            self._drain_loop(stop_event)
+        finally:
+            stop_event.set()  # the helpers end with the thread that owns the queue
+
+    def _keep_helpers(self, stop_event: threading.Event) -> None:
+        """Bring the helper threads (workers - 1) up to number, replacing any that died."""
+        self._helpers = [t for t in self._helpers if t.is_alive()]
+        while len(self._helpers) < self._workers - 1:
+            t = threading.Thread(target=self._helper_loop, args=(stop_event,), daemon=True,
+                                 name="mem0-capture-drain-helper")
+            try:
+                t.start()
+            except RuntimeError as e:  # no thread to be had: drain with those there are
+                logger.warning("capture drain helper not started: %s", e)
+                return
+            self._helpers.append(t)
+
+    def _helper_loop(self, stop_event: threading.Event) -> None:
+        """Work rows only: reaping and the idle exit stay with the first thread."""
         while not stop_event.is_set():
             try:
+                worked = self.drain_once()
+            except Exception as e:
+                logger.warning("capture drain iteration error: %s", e)
+                worked = False
+            if not worked:
+                stop_event.wait(self._poll)
+
+    def _drain_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                self._keep_helpers(stop_event)
                 worked = self.drain_once()
             except Exception as e:  # a loop iteration must never kill the worker
                 logger.warning("capture drain iteration error: %s", e)
                 worked = False
             # reaper sweep each idle pass (cheap)
             try:
-                r = self._q.reap(backoff_s=self._backoff, max_attempts=self._max_attempts)
+                r = self._q.reap(backoff_s=self._backoff, max_attempts=self._max_attempts,
+                                 exclude=tuple(_HELD) if self._workers > 1 else ())
                 self.stats["reaped"] += r.get("requeued_env", 0) + r.get("requeued_fault", 0)
                 self.stats["dead"] += r.get("dead", 0)
             except Exception as e:
@@ -357,9 +410,19 @@ class CaptureDrainWorker:
         kinds = self._leasable_kinds()
         if kinds == ():
             return False
-        row = self._q.lease_one(lease_s=self._lease_s, kinds=kinds, target=self._target)
+        # One turn of a session at a time: Hindsight compares a new turn with what is already stored
+        # (near-duplicate skip, supersession), so a later turn must not overtake an earlier one.
+        row = self._q.lease_one(lease_s=self._lease_s, kinds=kinds, target=self._target,
+                                one_per_session=self._workers > 1)
         if row is None:
             return False
+        _HELD.add(row["idem_key"])
+        try:
+            return self._drain_row(row)
+        finally:
+            _HELD.discard(row["idem_key"])
+
+    def _drain_row(self, row) -> bool:
         if row.get("kind") == "conclude":
             return self._drain_conclude(row)
         key = row["idem_key"]
