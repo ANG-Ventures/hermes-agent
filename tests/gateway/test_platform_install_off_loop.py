@@ -374,64 +374,6 @@ async def test_a_failed_secondary_boot_install_is_retried_until_it_lands(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace", [True, False])
-async def test_the_retry_after_a_failed_secondary_boot_install_keeps_boots_replace(tmp_path, monkeypatch, replace):
-    """t_b54c69c5: the retry connected without boot's ``--replace``, so a bot another live gateway holds was
-    refused on every retry. Its first attempt now takes the bot over once; without ``--replace`` it never does."""
-    runner, _release, installed, _installs, slow, _healthy = _boot_with_slow_install(tmp_path, monkeypatch)
-    home = _secondary_profile(runner, tmp_path, monkeypatch, slow)
-    installs = []
-
-    def refused_once():
-        installs.append(True)
-        if len(installs) > 1:
-            installed.set()
-        return installed.is_set()
-
-    platform_registry._entries["slowdeps"].ensure_deps_fn = refused_once
-    monkeypatch.setattr("gateway.run._reconnect_backoff", lambda *_a, **_k: 0.05)
-    holder, takeovers, reconnects = [{"pid": 4242, "hermes_home": "/elsewhere"}], [], []
-
-    def take_over(existing):
-        takeovers.append(existing["pid"])
-        holder.clear()
-        return existing["pid"]
-
-    monkeypatch.setattr("gateway.status.acquire_scoped_lock",
-                        lambda *_a, **_k: (False, dict(holder[0])) if holder else (True, None))
-    monkeypatch.setattr("gateway.status.take_over_scoped_lock_holder", take_over)
-    connect = _Adapter.connect
-
-    async def locked_connect(self, *, is_reconnect=False):
-        reconnects.append(is_reconnect)
-        return (await self._acquire_platform_lock_async("slow-token", "t", "slow token")
-                and await connect(self, is_reconnect=is_reconnect))
-
-    monkeypatch.setattr(_Adapter, "connect", locked_connect)
-    runner._platform_lock_takeover_on_start = replace
-    runner._running = True
-    try:
-        await asyncio.wait_for(_secondaries_batch(runner, tmp_path, home), timeout=10)
-        runner._platform_lock_takeover_on_start = False  # boot over
-        await asyncio.wait_for(asyncio.gather(*runner._deferred_install_tasks), timeout=30)
-
-        def served():
-            return slow in runner._profile_adapters.get("profile-b", {})
-
-        await async_wait_until(lambda: served() or len(reconnects) >= 3, timeout=20, what="the retried connects")
-        assert all(reconnects), "a retry dropped the messages queued on the platform's side"
-        if replace:
-            assert served() and takeovers == [4242] and len(reconnects) == 1
-            await runner._profile_adapters["profile-b"][slow].disconnect()
-        else:
-            assert not served() and takeovers == []
-            assert slow in runner._profile_failed_platforms["profile-b"], "the platform is no longer retried"
-    finally:
-        runner._running = False
-        await runner._cancel_secondary_profile_reconnect_tasks()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["primary_starts_the_same_bot", "profile_unserved_mid_install"])
 async def test_deferred_secondary_install_stays_serialized_and_exclusive(tmp_path, monkeypatch, case):
     """A deferred secondary install and the launch profile's deferred start of the same bot: exactly one

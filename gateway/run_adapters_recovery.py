@@ -572,7 +572,7 @@ class GatewaySecondaryReconnectMixin:
                 self._mark_adapter_unavailable(
                     f"{profile_name}:{platform.value}", platform, retrying=True, needs_attention=True)
                 self._schedule_secondary_profile_reconnect(
-                    profile_name, platform, None, delay=_reconnect_backoff(1, platform), takeover=first.takeover)
+                    profile_name, platform, None, delay=_reconnect_backoff(1, platform))
                 return
             await self._run_secondary_profile_reconnect(profile_name, platform, None,
                                                         first_start=replace(first, deps_ok=True))
@@ -625,15 +625,14 @@ class GatewaySecondaryReconnectMixin:
             self._schedule_secondary_profile_startup_reconnect(profile_name, platform, None)
 
     async def _secondary_reconnect_attempt(self, profile_name: str, platform: Platform, predecessor=None,
-                                           first_start: Optional[_DeferredFirstStart] = None,
-                                           takeover: bool = False):
+                                           first_start: Optional[_DeferredFirstStart] = None):
         """One scoped attempt to rebuild+connect a secondary adapter → ``(adapter, success)``;
         ``(None, None)`` = give up for good (disabled, credential removed, refused as a duplicate, or
         adapter unavailable for a reason only a config change fixes); ``(None, False)`` = no adapter yet
         but the platform can still heal (no plugin registered it, or its requirements were unmet). Caller
         tears down a RETURNED adapter; one whose configure/connect raised is torn down here. *first_start*: a
         boot-deferred platform's first build (its home, config and build print as boot read them, the install's
-        verdict, a cold connect with boot's ``--replace``). *takeover*: this reconnect keeps boot's ``--replace``."""
+        verdict, a cold connect with boot's ``--replace``)."""
         from gateway.platform_registry import platform_registry
         from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
         # Lazy + per-attempt: keeps test monkeypatches on these modules live.
@@ -703,15 +702,9 @@ class GatewaySecondaryReconnectMixin:
             carry_inbound_dedup(predecessor, adapter)
             try:
                 self._configure_profile_adapter(adapter, profile_name, platform)
-                if first_start:
-                    success = await self._connect_initial_adapter_with_timeout(  # ty: ignore[missing-attribute]
-                        adapter, platform, takeover=first_start.takeover)
-                else:
-                    adapter._platform_lock_takeover_allowed = takeover  # for this connect only
-                    try:
-                        success = await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True)
-                    finally:
-                        adapter._platform_lock_takeover_allowed = False
+                success = (await self._connect_initial_adapter_with_timeout(  # ty: ignore[missing-attribute]
+                    adapter, platform, takeover=first_start.takeover) if first_start
+                    else await self._connect_adapter_with_timeout(adapter, platform, is_reconnect=True))
             except BaseException:
                 # Caller never sees this adapter; release its partial resources and return its held inbound.
                 await self._safe_adapter_disconnect(adapter, platform)
@@ -737,9 +730,9 @@ class GatewaySecondaryReconnectMixin:
 
     async def _run_secondary_profile_reconnect(
         self, profile_name: str, platform: Platform, predecessor=None,
-        first_start: Optional[_DeferredFirstStart] = None, takeover: bool = False,
+        first_start: Optional[_DeferredFirstStart] = None,
     ) -> None:
-        """Reconnect a retryable secondary adapter under its own profile scope (*first_start*, *takeover*: see
+        """Reconnect a retryable secondary adapter under its own profile scope (*first_start*: see
         ``_secondary_reconnect_attempt``, for the first attempt only)."""
         from gateway.run import _profile_runtime_scope, _reconnect_backoff
         attempts = 0
@@ -751,9 +744,7 @@ class GatewaySecondaryReconnectMixin:
                 adapter = None
                 rearm = False
                 try:
-                    first: dict[str, Any] = {}
-                    if not attempts:
-                        first = {"first_start": first_start} if first_start else {"takeover": True} if takeover else {}
+                    first = {"first_start": first_start} if first_start and not attempts else {}
                     adapter, success = await self._secondary_reconnect_attempt(
                         profile_name, platform, predecessor, **first)
                     if adapter is None:
@@ -899,15 +890,13 @@ class GatewaySecondaryReconnectMixin:
 
     def _schedule_secondary_profile_reconnect(
         self, profile_name: str, platform: Platform, adapter: Optional[BasePlatformAdapter] = None,
-        delay: float = 0.0, takeover: bool = False,
+        delay: float = 0.0,
     ) -> None:
         """Schedule one runner-owned reconnect without sharing primary secrets. ``adapter`` is the
         failed predecessor, or None when the platform has no adapter yet (creation returned None for a
         platform that can still heal): the queued entry stops the runtime re-scan from building the same
         platform twice, and the attempt claims the bot before it connects. A profile being unserved
-        (``_retiring_profiles``) gets none: its unserve has already popped the reconnects it cancels.
-        *takeover*: a boot install that failed hands boot's ``--replace`` to its first retry. A bot another
-        gateway holds is otherwise retried until that gateway lets go: only this authority ends its holder."""
+        (``_retiring_profiles``) gets none: its unserve has already popped the reconnects it cancels."""
         if (
             not self._running
             or not getattr(adapter, "fatal_error_retryable", True)
@@ -920,8 +909,6 @@ class GatewaySecondaryReconnectMixin:
         profile_pending = pending.setdefault(profile_name, {})
         if platform in profile_pending:
             return
-        first = {"takeover": True} if takeover else {}
-
         async def _after_delay() -> None:  # the token-contention back-off; the slot is held meanwhile
             try:
                 await asyncio.sleep(delay)
@@ -929,11 +916,10 @@ class GatewaySecondaryReconnectMixin:
                 if profile_pending.get(platform) is asyncio.current_task():
                     profile_pending.pop(platform, None)
                 raise
-            await self._run_secondary_profile_reconnect(profile_name, platform, adapter, **first)
+            await self._run_secondary_profile_reconnect(profile_name, platform, adapter)
 
         task = profile_pending[platform] = self._retain_background_task(asyncio.create_task(
-            _after_delay() if delay > 0
-            else self._run_secondary_profile_reconnect(profile_name, platform, adapter, **first),
+            _after_delay() if delay > 0 else self._run_secondary_profile_reconnect(profile_name, platform, adapter),
             name=f"secondary-reconnect:{profile_name}:{platform.value}",
         ))
         if adapter is not None:  # the failed predecessor still owns its bot while it waits to reconnect
