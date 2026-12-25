@@ -15,7 +15,7 @@ from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import tool as file_tools, tracking as file_tools_read_tracking
 from tools.builtin.files.operations import ShellFileOperations, describe_binary_file, identify_binary_bytes
 from tools.builtin.files.models import count_conflict_blocks, normalize_read_pagination
-from tools.builtin.files.tool import read_file_tool, write_file_tool
+from tools.builtin.files.tool import patch_tool, read_file_tool, write_file_tool
 from tools.builtin.files.tracking import notify_other_tool_call
 from tools.skill_provenance import BACKGROUND_REVIEW, reset_current_write_origin, set_current_write_origin
 
@@ -312,6 +312,111 @@ def test_shell_monster_line_clamp_utf8_safe_and_past_eof_note(tmp_path, monkeypa
     assert normalize_read_pagination(0, -5) == (1, 1)
     assert count_conflict_blocks("1|<<<<<<< HEAD\n2|a\n3|=======\n4|b\n5|>>>>>>> main\n") == 1
     assert count_conflict_blocks("1|<<<<<<< HEAD\n2|a\n") == 0
+
+
+def _refused_neighbours(tmp_path):
+    """A plain folder whose refused files are links into the vault, some with a line break in the name."""
+    vault, plain = tmp_path / ".hermes" / "vault", tmp_path / "plain"
+    vault.mkdir(parents=True)
+    plain.mkdir()
+    (vault / "RFN1.txt").write_text("SECRET one\n", encoding="utf-8")
+    (tmp_path / ".hermes" / "auth.json").write_text('{"k": "SECRET"}\n', encoding="utf-8")
+    for line_break in ("\n", "\r", "\x85", "\u2028"):
+        (plain / f"note{line_break}RFNlink.txt").symlink_to(vault / "RFN1.txt")
+        (plain / f"note{line_break}RFNfile.txt").write_text("x\n", encoding="utf-8")
+    (plain / "RFNdirect.txt").symlink_to(vault / "RFN1.txt")
+    (plain / "RFN\u00a0space.txt").symlink_to(vault / "RFN1.txt")
+    return vault, plain
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_similar_files_do_not_name_a_refused_file(tmp_path, monkeypatch, lane):
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    _vault, plain = _refused_neighbours(tmp_path)
+    home, task = tmp_path / ".hermes", f"t-similar-{lane}"
+    for miss in (home / "auth.jso", plain / "RFNlin.txt", plain / "RFNfil.txt", plain / "RFNdirec.txt"):
+        reply = _j(read_file_tool(str(miss), task_id=task))
+        assert reply["error"] == f"File not found: {miss}" and not reply.get("similar_files"), reply
+    (home / "auth_notes.txt").write_text("x\n", encoding="utf-8")
+    (plain / "RFNplain.txt").write_text("x\n", encoding="utf-8")
+    for miss, near in ((home / "auth_note.txt", home / "auth_notes.txt"),
+                       (plain / "RFNplai.txt", plain / "RFNplain.txt")):
+        assert _j(read_file_tool(str(miss), task_id=task))["similar_files"] == [str(near)]
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_a_retyped_name_does_not_open_a_refused_file(tmp_path, monkeypatch, lane):
+    """The no-break-space retry opens a name the caller did not type, so the read check has to see that name."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    _vault, plain = _refused_neighbours(tmp_path)
+    raw = read_file_tool(str(plain / "RFN space.txt"), task_id=f"t-retype-{lane}")
+    assert "SECRET" not in raw and "\u00a0" not in raw and "\\u00a0" not in raw and "similar_files" not in raw, raw
+    (plain / "RFN\u202fspace.txt").write_text("fine\n", encoding="utf-8")
+    assert "fine" in _j(read_file_tool(str(plain / "RFN space.txt"), task_id=f"t-retype2-{lane}"))["content"]
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+def test_a_refused_folder_is_not_listed_for_similar_files(tmp_path, monkeypatch, lane):
+    """A link in a refused folder may point at a file that can be read; its name stays private."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    vault, plain = _refused_neighbours(tmp_path)
+    (plain / "open.txt").write_text("fine\n", encoding="utf-8")
+    (vault / "RFNout.txt").symlink_to(plain / "open.txt")
+    (vault / "RFN\u00a0out.txt").symlink_to(plain / "open.txt")
+    home = tmp_path / ".hermes"
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(home)), cwd=str(home))
+    for miss in ("vault/RFNou.txt", "vault/RFN out.txt", str(vault / "RFNou.txt")):
+        for reply in (ops.read_file(miss), ops.read_file_raw(miss)):
+            assert reply.error == f"File not found: {miss}" and reply.similar_files == [] and not reply.content
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_refused_files_and_odd_links_do_not_change_similar_files(tmp_path, monkeypatch):
+    """Refused names take none of the places looked at, and a link loop is no reason to fail."""
+    _bind_local(monkeypatch, tmp_path)
+    vault, plain = _refused_neighbours(tmp_path)
+    for i in range(60):
+        (plain / f"a{i:02}.txt").symlink_to(vault / "RFN1.txt")
+    (plain / "zebra-lop.txt").symlink_to("zebra-lop.txt")
+
+    def check(path):
+        if path.endswith("zebra-lop.txt"):
+            raise RuntimeError("Symlink loop")  # as Path.resolve() does before Python 3.13
+        return get_read_block_error(path)
+
+    monkeypatch.setattr("tools.builtin.files.search.get_read_block_error", check)
+    (plain / "zebra.txt").write_text("x\n", encoding="utf-8")
+    reply = _j(read_file_tool(str(plain / "zebr.txt"), task_id="t-similar-odd"))
+    assert reply["error"].startswith("File not found") and str(plain / "zebra.txt") in reply["similar_files"], reply
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_patch_and_write_do_not_name_a_refused_file(tmp_path, monkeypatch):
+    _bind_local(monkeypatch, tmp_path)
+    _vault, plain = _refused_neighbours(tmp_path)
+    home = tmp_path / ".hermes"
+    for n, (folder, miss) in enumerate(((home, "auth.jso"), (plain, "RFNlin.txt"), (plain, "RFNdirec.txt"),
+                                        (plain, "RFN space.txt"))):
+        path = folder / miss
+        replies = [patch_tool(mode="replace", path=str(path), old_string="a", new_string="b", task_id=f"t-pw-{n}")]
+        for body in (f"*** Update File: {path}\n@@\n-a\n+b", f"*** Delete File: {path}",
+                     f"*** Move File: {path} -> {folder / 'moved.txt'}"):
+            replies.append(patch_tool(mode="patch", patch=f"*** Begin Patch\n{body}\n*** End Patch",
+                                      task_id=f"t-pw-{n}"))
+        assert all(_j(reply).get("error") for reply in replies), replies
+        replies.append(write_file_tool(str(path), "new\n", task_id=f"t-pw-{n}"))
+        path.unlink(missing_ok=True)
+        replies.append(patch_tool(mode="patch", patch=f"*** Begin Patch\n*** Add File: {path}\n+new\n*** End Patch",
+                                  task_id=f"t-pw-{n}"))
+        for reply in replies:
+            shown = reply.replace(miss, "")
+            assert not any(name in shown for name in ("SECRET", "similar_files", "auth.json", "RFN")), reply
 
 
 def test_read_views_tail_directory_unicode_retry_and_dedup_loop(tmp_path, monkeypatch):

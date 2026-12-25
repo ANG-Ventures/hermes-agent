@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, List, NamedTuple, Optional
 
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
@@ -1045,6 +1045,23 @@ class Searcher:
             return self._search_files(pattern, path, limit, offset, order)
         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
 
+    def readable_names(self, folder: str, wanted: Callable[[str], bool], *, first: Optional[int] = None,
+                       cwd: Optional[str] = None) -> Iterator[str]:
+        """Names in ``folder`` a "not found" reply may show: the ``wanted`` ones the read rules allow, dotfiles
+        left out. ``first`` bounds how many are listed. A refused folder is not listed: a link in it may
+        point at a file that can be read."""
+        if self._read_refused(folder):
+            return
+        root = f"./{folder}" if folder.startswith("-") else folder
+        head = f" | head -n {first}" if first else ""
+        listing = _read_rows(self.shell.run(_rows_command(
+            f"find -H {self.shell.quote(root)} -mindepth 1 -maxdepth 1 ! -name '.*' -print0"
+            f" | {_SWAP_NUL_NEWLINE} | sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
+        for name in map(posixpath.basename, _split_names(listing.text)):
+            # A name holding a line break would read as several.
+            if wanted(name) and name.splitlines() == [name] and not self._read_refused(os.path.join(folder, name)):
+                yield name
+
     def _path_not_found_result(self, path: str) -> SearchResult:
         """Error result for a missing search root, with nearby-entry suggestions."""
         parent = os.path.dirname(path) or "."
@@ -1052,18 +1069,11 @@ class Searcher:
         hint_parts = [f"Path not found: {path}"]
         lookup_cwd = self.shell.lookup_cwd()  # a missing absolute root: its parent listing needs no session directory
         parent_check = self.shell.run(f"test -d {self.shell.quote(parent)} && echo yes || echo no", cwd=lookup_cwd)
-        # A refused folder is not listed: a link in it may point at a file that can be read.
-        if "yes" in parent_check.stdout and basename_query and not self._read_refused(parent):
-            root = f"./{parent}" if parent.startswith("-") else parent
-            listing = _read_rows(self.shell.run(_rows_command(
-                f"find -H {self.shell.quote(root)} -mindepth 1 -maxdepth 1 ! -name '.*' -print0"
-                f" | {_SWAP_NUL_NEWLINE} | sort | head -n 20 | {_SWAP_NUL_NEWLINE}"), cwd=lookup_cwd))
+        if "yes" in parent_check.stdout and basename_query:
             lq = basename_query.lower()
-            candidates = [
-                os.path.join(parent, e) for e in map(posixpath.basename, _split_names(listing.text))
-                if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
-                and e.splitlines() == [e]  # a name holding a line break would read as several
-                and not self._read_refused(os.path.join(parent, e))]
+            candidates = [os.path.join(parent, e) for e in self.readable_names(
+                parent, lambda e: lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]),
+                first=20, cwd=lookup_cwd)]
             if candidates:
                 hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
@@ -1182,7 +1192,10 @@ class Searcher:
         not name or count such a file: that would confirm guesses about its content. ``path`` is
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
-        return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path)))
+        try:
+            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path)))
+        except RuntimeError:  # a link loop, on Python before 3.13
+            return True
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal
