@@ -3,21 +3,25 @@
 The engine must not read such a file at all: dropping its rows afterwards costs time per match, and a full
 output buffer or an early stop would show that there were some. It must leave out nothing else: a folder that
 has the name of a refused file (a ``.env`` virtualenv) is searched. What no path can state is left to the check
-on every row (``_read_allowed``): device and process files, and files reached through a link (a
-``--follow`` in the user's ripgrep config).
+on every row (``_read_allowed``): device and process files, and what ``refused_behind_links`` did not get to.
 """
 
+import collections
 import functools
+import itertools
 import math
 import os
 import re
 import sys
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.file_safety import (
     _BLOCKED_PROJECT_ENV_BASENAMES, ReadRules, _resolve_target, deny_key, get_read_block_error, read_rules,
     read_rules_for_pass)
+from terminal_backends.local import routed_terminal_base
+from tools.terminal_tool_guards import _effective_local_run_env
 
 if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
@@ -36,6 +40,7 @@ class SearchCall:
         self.refused = refused
         self.deadline = time.monotonic() + _SEARCH_SECONDS
         self._below: dict[str, Optional[list[str]]] = {}
+        self._behind_links: dict[str, list[str]] = {}
         self.new_rows()
 
     def new_rows(self) -> None:
@@ -72,6 +77,17 @@ class SearchCall:
         if root not in self._below:
             self._below[root] = refused_below(shell, root, self.rules or read_rules())
         return self._below[root]
+
+    def behind_links(self, shell: "Shell", root: str, cwd: str, native: bool) -> list[str]:
+        """``refused_behind_links`` below ``root`` for an rg that runs in ``cwd``, asked once per root."""
+        root = os.path.join(cwd, root)
+        if root not in self._behind_links:
+            until = min(time.monotonic() + _LINK_SECONDS, self.deadline)
+            found = (refused_behind_links(shell, root, self.rules or read_rules(), until)
+                     if rg_follows_links(shell, cwd, native) else [])
+            cwds, folder = (cwd, os.path.realpath(cwd)), root.rstrip("/")
+            self._behind_links[root] = [place for place in found if not _hides_another(f"{folder}/{place}", cwds)]
+        return self._behind_links[root]
 
 
 def engine_seconds(deadline: float, limit: float) -> int:
@@ -162,6 +178,120 @@ def refused_below(shell: "Shell", root: str, rules: ReadRules) -> Optional[list[
     kinds = _kinds(shell, [str(place) for place, _ in inside])
     return list(dict.fromkeys(
         "/".join(place.parts[len(top):]) for (place, wanted), kind in zip(inside, kinds) if kind in wanted))
+
+
+# Past either, the check on every row has to do. A shell takes 128 KiB of command, and a path stands in it up to
+# 3 times.
+_LINK_SECONDS = 5
+_LINK_CHARACTERS = 30_000
+_FOLLOW_RE = re.compile(rb"^\s*(?:--follow|-[^-\s]*L.*)\s*$", re.MULTILINE)
+
+
+def rg_follows_links(shell: "Shell", cwd: str, native: bool) -> bool:
+    """Whether the user's ripgrep config may turn on ``--follow``; ``native``: rg is started without a shell.
+    Only for files on this host: elsewhere the read rules cannot see where a link leads."""
+    if not shell.host_fs:
+        return False
+    env = {**routed_terminal_base(), **shell.env.env} if native else _effective_local_run_env(shell.env)
+    config = env.get("RIPGREP_CONFIG_PATH")
+    try:
+        return bool(config and _FOLLOW_RE.search(Path(cwd, config).read_bytes()))
+    except OSError:
+        return False
+
+
+def _links_below(folder: str, until: float) -> list[str]:
+    """The links below ``folder``, relative to it, the nearest first."""
+    links: list[str] = []
+    folders = collections.deque([""])
+    while folders and time.monotonic() < until:
+        inside = folders.popleft()
+        try:
+            with os.scandir(f"{folder}/{inside}") as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        links.append(inside + entry.name)
+                    elif entry.is_dir(follow_symlinks=False):
+                        folders.append(f"{inside}{entry.name}/")
+        except OSError:  # rg cannot list it either
+            continue
+    return links
+
+
+def _hides_another(path: str, cwds: Iterable[str]) -> bool:
+    """Whether an exclusion of ``path`` would take another path along: rg takes its own directory off as bytes, so
+    from ``/x`` it cannot tell ``/xhome/a`` from ``/x/home/a``."""
+    for cwd in cwds:
+        if path.startswith(cwd) and path != cwd and not cwd.endswith("/"):
+            rest = path[len(cwd):]
+            if os.path.lexists(cwd + (rest[1:] if rest[0] == "/" else f"/{rest}")):
+                return True
+    return False
+
+
+def _without_links_out(tree: str, links: list[str], rules: ReadRules) -> list[str]:
+    """What to exclude, relative to it, of the refused folder ``tree``: all of it ("") unless one of its ``links``
+    leads out to something that can be read. Then everything but the way to those links."""
+    def leads_out(path: str) -> bool:
+        refused = rules.in_tree(os.path.realpath(path)) if os.path.isdir(path) else get_read_block_error(path, rules)
+        return os.path.exists(path) and not refused
+
+    out = {link for link in links if leads_out(os.path.join(tree, link))}
+    if not out:
+        return [""]
+    way = {""} | {link[:at.start()] for link in out for at in re.finditer("/", link)}
+    shut: list[str] = []
+    for folder in way:
+        try:
+            names = os.listdir(os.path.join(tree, folder))
+        except OSError:
+            continue
+        shut += [f"/{path}" for path in (f"{folder}/{name}".lstrip("/") for name in names) if path not in way | out]
+    return shut
+
+
+def refused_behind_links(shell: "Shell", root: str, rules: ReadRules, until: float) -> list[str]:
+    """The refused files and folders an rg that follows links reaches through one, as the paths it prints,
+    relative to ``root``. Without them it would read a refused file, and its rows, though dropped, would fill
+    the page and stop rg before it reports a file it cannot open."""
+    holders = {deny_key(folder) for place in (*rules.file_places, *rules.tree_places) for folder in place.parents}
+    found: list[str] = []
+    links: dict[str, list[str]] = {}
+
+    def links_in(folder: str) -> list[str]:
+        if folder not in links:
+            links[folder] = _links_below(folder, until)
+        return links[folder]
+
+    start = os.path.realpath(root)
+    todo = collections.deque([("", start, frozenset([start]))])  # (path to a folder, the real one, real folders above)
+    while todo and len(found) * len(root) < _LINK_CHARACTERS and time.monotonic() < until:
+        prefix, folder, above = todo.popleft()
+        for link in links_in(folder):
+            path = os.path.join(folder, link)
+            if time.monotonic() >= until:
+                break
+            if any("\udc80" <= char <= "\udcff" for char in link):
+                continue  # not UTF-8: its rows are dropped, and no argument can hold it
+            if not os.path.exists(path):  # a link to nothing, or to itself
+                continue
+            target = os.path.realpath(path)
+            if not os.path.isdir(target):
+                found += [prefix + link] if get_read_block_error(path, rules) else []
+                continue
+            if rules.in_tree(target) or deny_key(target) in holders:
+                places = refused_below(shell, path, rules)
+                for place in [""] if places is None else [f"/{place}" for place in places]:
+                    below = links_in(target + place) if os.path.isdir(target + place) else []
+                    if time.monotonic() < until:  # else a link out may not have been seen
+                        shut = _without_links_out(target + place, below, rules)
+                        found += [prefix + link + place + rest for rest in shut]
+            parts = link.split("/")
+            parents = above.union(os.path.join(folder, *parts[:depth]) for depth in range(len(parts)))
+            if target not in parents:  # rg does not follow a link to a folder it is in
+                todo.append((f"{prefix}{link}/", target, parents | {target}))
+    lengths = itertools.accumulate(len(root) + len(place) for place in found)
+    return [place for place, length in zip(found, lengths) if length <= _LINK_CHARACTERS]
 
 
 def _below(root: str, relative: str) -> set[str]:
@@ -327,15 +457,19 @@ def _refused_in_glob(file_glob: str) -> list[str]:
 
 
 def rg_refused_args(shell: "Shell", skip: dict[str, list[str]], file_glob: Optional[str],
-                    cwd: Optional[str] = None) -> list[str]:
+                    call: Optional[SearchCall] = None, cwd: Optional[str] = None) -> list[str]:
     """rg arguments that leave out every refused name and, for each root in ``skip``, the places
-    ``refused_below`` found there. They go behind the caller's ``file_glob``: the last matching glob
-    decides. ``cwd`` is where rg runs, when that is not the session directory."""
+    ``refused_below`` found there and, for ``call``, those behind links rg follows. They go behind the
+    caller's ``file_glob``: the last matching glob decides. ``cwd`` is where rg runs, when that is not the
+    session directory."""
     # The names are a file type, not a glob: a glob would also skip a readable folder of that name.
     args = [*(f"--type-add {shell.quote(f'refusedenv:{name}')}" for name in refused_name_globs()),
             "--type-not refusedenv"]
     globs = [("--glob", glob) for glob in _refused_in_glob(file_glob or "")]
+    native = cwd is None and shell.native_read_enabled()
     cwd = cwd or shell.lookup_cwd() or shell.cwd
+    if call:
+        skip = {root: [*places, *call.behind_links(shell, root, cwd, native)] for root, places in skip.items()}
     cwds = [base for base in dict.fromkeys((cwd, os.path.realpath(cwd))) if base]
     for root, places in skip.items():
         for path in (path for place in places for path in sorted(_below(root, place))):

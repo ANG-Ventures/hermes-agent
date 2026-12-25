@@ -224,10 +224,13 @@ def test_an_env_name_with_a_folding_letter_is_not_read(tmp_path, ops, refused_ro
     assert good.exists() and not refused_rows
 
 
+def _follow(tmp_path, monkeypatch, flag="--follow") -> None:
+    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(_write(tmp_path / "ripgreprc", f"# mine\n{flag}\n--sort=path\n")))
+
+
 @pytest.mark.parametrize("limit", [2, 50])
-def test_a_refused_file_behind_a_followed_link_changes_no_count(tmp_path, monkeypatch, ops, limit):
-    """No exclusion names a link's path, so here the check on each row has to do it, before the page is cut."""
-    monkeypatch.setenv("RIPGREP_CONFIG_PATH", str(_write(tmp_path / "ripgreprc", "--follow\n--sort=path\n")))
+def test_a_refused_file_behind_a_followed_link_changes_no_count(tmp_path, monkeypatch, ops, refused_rows, limit):
+    _follow(tmp_path, monkeypatch)
     for i in range(4):
         _write(tmp_path / "work" / f"mine{i}.txt")
     (tmp_path / "work" / "link").symlink_to(tmp_path / "home")
@@ -239,6 +242,112 @@ def test_a_refused_file_behind_a_followed_link_changes_no_count(tmp_path, monkey
     assert replies[0] == replies[1] and "secret" not in str(replies)
     assert "secret" not in str(_search(tmp_path / "work", pattern="*", target="files"))
     assert [reply["total_count"] for reply in replies[1]][1:] == ([3, 2] if limit == 2 else [4, 4])
+    assert not refused_rows
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_refused_matches_behind_a_link_do_not_hide_the_unreadable_file_warning(tmp_path, monkeypatch, ops, refused_rows):
+    """A link into a hidden home, a full page and a file nobody may open: the refused rows filled the page and
+    stopped rg before it came to that file (seed 209 of the twin-tree sweep: 53 of 60 runs)."""
+    home = tmp_path / "top" / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _follow(tmp_path, monkeypatch)
+    _write(home / "a.txt")
+    (tmp_path / "top" / "link").symlink_to(home)
+    _write(home / "zz" / "lock.txt").chmod(0)
+    _write(home / "zz" / "last.txt")
+    replies = []
+    for word in ("nothing\n", "needle\n"):
+        for i in range(3):
+            _write(home / "vault" / f"secret{i}.txt", word * 20_000)
+        replies.append(_search(tmp_path / "top", limit=1))
+    assert not refused_rows
+    assert replies[0] == replies[1] and "Skipped 1 unreadable" in replies[1]["warning"]
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+@pytest.mark.parametrize("flag", ["--follow", "-SL"])
+@pytest.mark.parametrize("root", ["{}", "{}//", ".", "../work"])
+def test_only_refused_files_are_left_out_behind_followed_links(tmp_path, monkeypatch, ops, refused_rows, flag, root):
+    """Every way a link can lead to a refused file; what else is behind a link is found."""
+    _follow(tmp_path, monkeypatch, flag)
+    home, work, far = tmp_path / "home", tmp_path / "work", tmp_path / "far"
+    for path in (home / "auth.json", home / "vault" / "deep" / "s.txt", home / "profiles" / "p" / "auth.json", far / ".env",
+                 home / "mine.txt", home / "proxy_token" / "lib" / "mine.txt", far / "sub" / "mine.txt", work / "mine.txt"):
+        _write(path)
+    for link, target in {
+            "home": home, "a/b/home": home, "vault": home / "vault", "deep": home / "vault" / "deep", "key.txt": home / "auth.json",
+            "settings.txt": far / ".env", "far": far, "folder": home / "proxy_token", "w[i]ld {x}": home,
+            "gone": tmp_path / "nothing", "self": work / "self"}.items():
+        (work / link).parent.mkdir(parents=True, exist_ok=True)
+        (work / link).symlink_to(target)
+    (far / "sub" / "on").symlink_to(home)
+    (far / "back").symlink_to(work)
+    (home / "in").symlink_to(home / "vault")
+    for target, pattern in (("content", "needle"), ("files", "*.txt")):
+        if target == "files":  # a file-name search fails on a link to nothing and on a loop
+            (work / "gone").unlink()
+            (work / "self").unlink()
+            (far / "back").unlink()
+        reply = _search(root.format(work), cwd=work, output_mode="files_only", limit=500, target=target, pattern=pattern)
+        found = {os.path.normpath(os.path.join(work, path)) for path in reply["files"]}
+        for path in ("mine.txt", "home/mine.txt", "a/b/home/mine.txt", "far/sub/mine.txt", "far/sub/on/mine.txt", "folder/lib/mine.txt",
+                     "w[i]ld {x}/mine.txt", "home/proxy_token/lib/mine.txt"):
+            assert str(work / path) in found, path
+        assert not refused_rows
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+@pytest.mark.parametrize("linked", ["projectdocs", "project/docs"])
+def test_a_link_beside_the_working_directory_hides_no_file_in_it(tmp_path, monkeypatch, ops, linked):
+    """rg takes its directory off a path as bytes: from ``project``, ``projectdocs/a`` and ``project/docs/a`` are one."""
+    _follow(tmp_path, monkeypatch)
+    readable = {"projectdocs": "project/docs", "project/docs": "projectdocs"}[linked]
+    _write(tmp_path / "ws" / readable / "note.txt")
+    _write(tmp_path / "far" / ".env")
+    (tmp_path / "ws" / "project").mkdir(exist_ok=True)
+    (tmp_path / "ws" / linked).mkdir()
+    (tmp_path / "ws" / linked / "note.txt").symlink_to(tmp_path / "far" / ".env")
+    reply = _search(tmp_path / "ws", cwd=tmp_path / "ws" / "project", output_mode="files_only")
+    assert reply["files"] == [str(tmp_path / "ws" / readable / "note.txt")]
+
+
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_a_readable_file_linked_from_a_refused_folder_is_found_behind_a_link(tmp_path, monkeypatch, ops, refused_rows):
+    _follow(tmp_path, monkeypatch)
+    vault, work = tmp_path / "home" / "vault", tmp_path / "work"
+    _write(tmp_path / "docs" / "manual.txt")
+    for name in ("s.txt", "a/s.txt", "a/b/s.txt", "c/s.txt"):
+        _write(vault / name)
+    (vault / "manual.txt").symlink_to(tmp_path / "docs" / "manual.txt")
+    (vault / "a" / "b" / "docs").symlink_to(tmp_path / "docs")
+    (vault / "c" / "gone").symlink_to(tmp_path / "nothing")
+    work.mkdir()
+    (work / "vault").symlink_to(vault)
+    (work / "home").symlink_to(tmp_path / "home")
+    reply = _search(work, output_mode="files_only")
+    assert reply["files"] == sorted(str(work / place / name) for place in ("vault", "home/vault")
+                                    for name in ("manual.txt", "a/b/docs/manual.txt"))
+    assert not refused_rows
+
+
+@pytest.mark.parametrize("lane", ["native"], indirect=True)
+def test_links_are_looked_for_only_when_rg_follows_them_and_not_for_long(tmp_path, monkeypatch, ops):
+    looked = []
+    real = refused.refused_behind_links
+    monkeypatch.setattr(refused, "refused_behind_links", lambda *args: looked.append(real(*args)) or looked[-1])
+    _write(tmp_path / "home" / "auth.json")
+    _write(tmp_path / "work" / "mine.txt")
+    (tmp_path / "work" / "link").symlink_to(tmp_path / "home")
+    for flag in ("--no-follow", "--glob=!L", "#--follow", "--max-columns=9"):
+        _follow(tmp_path, monkeypatch, flag)
+        assert _search(tmp_path / "work")["total_count"] == 1
+    assert not looked
+    _follow(tmp_path, monkeypatch)
+    monkeypatch.setattr(refused, "_LINK_SECONDS", 0)
+    assert _search(tmp_path / "work")["total_count"] == 1  # the check on every row still leaves auth.json out
+    assert looked == [[]]
 
 
 # --- the list of places -------------------------------------------------------------------------

@@ -1211,7 +1211,7 @@ class Searcher:
         skip = call.below(self.shell, path)
         if skip is None:
             return None
-        args = rg_refused_args(self.shell, {self._unquoted(self.shell.quote_native(path)): skip}, file_glob)
+        args = rg_refused_args(self.shell, {self._unquoted(self.shell.quote_native(path)): skip}, file_glob, call)
         return " ".join([f" --glob {self.shell.quote(file_glob)}" if file_glob else "", *args])
 
     def read_refused(self, path: str, rules: Optional[ReadRules] = None) -> bool:
@@ -1634,7 +1634,7 @@ class Searcher:
         if call.refused:
             in_rg = {self._unquoted(self.shell.quote_native(root)): self._refused_below(given, call) or []
                      for root, given in zip(command_roots, roots)}
-            exclusion_terms.append(" ".join(rg_refused_args(self.shell, in_rg, glob_pattern, cwd=scoped_common)))
+            exclusion_terms.append(" ".join(rg_refused_args(self.shell, in_rg, glob_pattern, call, scoped_common)))
         exclusion_globs = " ".join(dict.fromkeys(exclusion_terms))
         exclusion_args = f" {exclusion_globs}" if exclusion_globs else ""
         rg_executable = rg_executable or self.shell.resolve_command("rg")
@@ -1857,7 +1857,7 @@ class Searcher:
         # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
         native_root = self.shell.quote_native(path)
         if call.refused:
-            cmd_parts.extend(rg_refused_args(self.shell, {self._unquoted(native_root): list(skip)}, file_glob))
+            cmd_parts.extend(rg_refused_args(self.shell, {self._unquoted(native_root): list(skip)}, file_glob, call))
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
         # Quoting protects shell syntax, not rg's option parser (also on native argv).
