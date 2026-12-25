@@ -259,3 +259,82 @@ async def test_a_full_disk_does_not_keep_the_reach_of_closed_questions(fleet, mo
     monkeypatch.setattr(reach, "_append", full)
     call({"close": first + second})
     assert reach.questions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_ledger_row_for_a_closed_question_keeps_the_reach_of_the_others(fleet, monkeypatch):
+    """The "cancelled" row of one close fails once: the open question in the other chat is still reached about."""
+    call, first = await _blocking(fleet, "Ship?")
+    await _blocking(fleet, "Pay?")
+    reach = owner_reach._active
+    append, failed = reach._append, []
+
+    def full_once(event, key, **fields):
+        if event == "cancelled" and not failed:
+            failed.append(key)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        append(event, key, **fields)
+
+    monkeypatch.setattr(reach, "_append", full_once)
+    call({"close": first})
+    await fleet.run(7200)
+    assert len(failed) == 1
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Pay?"), ("call", "Pay?")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, step", [(k, s) for k in ("text", "call") for s in ("_reserve", "_survey")])
+async def test_a_question_closed_just_before_the_send_is_not_named_in_it(fleet, monkeypatch, kind, step):
+    """The close lands between the decision to reach him and the send, after ``step`` gave its answer."""
+    call, (first, *_) = await _blocking(fleet, "Ship?", "Pay?", "Go?")
+    reach = owner_reach._active
+    original, closed = getattr(reach, step), []
+
+    def then_close(*args):
+        answer = original(*args)
+        q = next(iter(reach.questions.values()))
+        if q.busy and q.texted == (kind == "call") and not closed:
+            closed.extend(call({"close": [first]})["closed"])
+        return answer
+
+    monkeypatch.setattr(reach, step, then_close)
+    await fleet.run(7200)
+    assert closed == [first]
+    sent = {k: text for k, text, _ in fleet.sent}
+    assert list(sent) == ["text", "call"] and sent[kind] == "Pay? (and 1 more)"
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_while_it_is_being_dropped_does_not_stop_the_tick(fleet, monkeypatch):
+    """``close`` runs on the agent thread, so it can take the question out between the check and the removal."""
+    call, ids = await _blocking(fleet, "Ship?")
+    reach = owner_reach._active
+    is_open = reach._open
+
+    def then_close(q):
+        answer = is_open(q)
+        call({"close": ids})
+        return answer
+
+    monkeypatch.setattr(reach, "_open", then_close)
+    await reach._drop(next(iter(reach.questions.values())), "off switch")
+    assert reach.questions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_while_the_owner_answers_is_no_gap(fleet, monkeypatch):
+    """The same race in ``saw``: raised there, it would count as a gap and drop the questions of every chat."""
+    await _blocking(fleet, "Ship?")
+    reach = owner_reach._active
+
+    class Closing(dict):
+        def values(self):
+            found = list(super().values())
+            if found:
+                self.clear()  # what the agent thread's ``close`` does, right after they were listed
+            return found
+
+    monkeypatch.setattr(reach, "questions", Closing(reach.questions))
+    reach.saw("telegram", "message")
+    await fleet.settle()
+    assert reach.questions == {}

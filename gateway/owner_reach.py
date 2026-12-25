@@ -115,6 +115,7 @@ class OwnerReach:
         self._read_until = 0.0
         self._heard_until = 0.0
         self._beat_lock = threading.Lock()
+        self._close_lock = threading.Lock()  # ``close`` on the agent thread against the wording of a send
         self._beats = self._beat_written = 0  # a count, so a clock set back cannot hold beats up
         self._event_beat = 0.0
         self._tasks: set[asyncio.Task] = set()
@@ -131,9 +132,9 @@ class OwnerReach:
         at = now - idle
         if self.last_event is None or at >= self.last_event["at"]:
             self.last_event = {"at": at, "platform": platform, "kind": kind}
-        cancelled = [q for q in self.questions.values() if q.since <= at]
+        cancelled = [q for q in list(self.questions.values()) if q.since <= at]
         for q in cancelled:
-            del self.questions[q.key]
+            self.questions.pop(q.key, None)  # the agent thread may have closed it just now
         if cancelled or now - self._event_beat >= 1:  # a terminal sends one event per key; the next tick writes the rest
             self._event_beat = now
             self._spawn(self._record_event(cancelled, f"owner event: {platform} {kind} on {self.profile}"))
@@ -182,16 +183,20 @@ class OwnerReach:
     def close(self, session_key: str) -> None:
         """The agent closed some posted questions of this chat (``_closed``). Runs on the agent thread."""
         cancelled = []
-        for q in list(self.questions.values()):
-            if q.session_key != session_key:
-                continue
-            q.asks = [ask for ask in q.asks if (session_key, ask.get("ref")) not in _closed]
-            if q.asks:
-                q.text = _summary(q.asks)
-            elif self.questions.pop(q.key, None) is not None:
-                cancelled.append(q.key)
-        for key in cancelled:  # last: on a full disk the ledger raises
-            self._append("cancelled", key, why="the question was closed")
+        with self._close_lock:
+            for q in list(self.questions.values()):
+                if q.session_key != session_key:
+                    continue
+                q.asks = [ask for ask in q.asks if (session_key, ask.get("ref")) not in _closed]
+                if q.asks:
+                    q.text = _summary(q.asks)
+                elif self.questions.pop(q.key, None) is not None:
+                    cancelled.append(q.key)
+        for key in cancelled:
+            try:
+                self._append("cancelled", key, why="the question was closed")
+            except OSError:  # raised, it would count as a gap and drop every open question of every chat
+                logger.exception("owner reach: the close of question %s is not in the ledger", key)
 
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
 
@@ -290,14 +295,16 @@ class OwnerReach:
 
     async def _reach(self, q: _Question, kind: str) -> None:
         try:
-            text, send = _one_line(q.text, MAX_CHARS[kind]), uuid.uuid4().hex
-            why = await asyncio.to_thread(self._reserve, kind, q, text, send)
+            send = uuid.uuid4().hex
+            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(q.text, MAX_CHARS[kind]), send)
             if why:
                 await self._drop(q, why)
                 return
             self._check_clock()
             why, _ = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
-            if why or not self._open(q):
+            with self._close_lock:  # worded only now: some of its questions may have been closed meanwhile
+                is_open, text = self._open(q), _one_line(q.text, MAX_CHARS[kind])
+            if why or not is_open:
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
                 await self._drop(q, why)
                 return
@@ -367,8 +374,7 @@ class OwnerReach:
             await self._log("cancelled", q.key, why=why)
 
     async def _drop(self, q: _Question, why: str) -> None:
-        if self._open(q):
-            del self.questions[q.key]
+        if self._open(q) and self.questions.pop(q.key, None):  # the agent thread may close it in between
             await self._log("cancelled", q.key, why=why, stage="call" if q.texted else "text")
 
     async def _log(self, event: str, key: str, **fields: Any) -> None:
