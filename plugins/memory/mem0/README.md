@@ -85,6 +85,7 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `hindsight_api_key` | | sent as a bearer token |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
+| `hindsight_curate` | off | forget and delete of a single fact ("One fact of a turn" below) |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -139,7 +140,20 @@ On `backend: hindsight` (`hindsight_backend.py`):
   turn with what it already holds (near-duplicate skip, supersession). A turn waiting out a retry does not hold back
   the later ones of its session.
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
-- **One captured turn is one document**: forgetting or deleting it takes all of the turn's facts. Forget is reversible.
+- **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
+  reversible.
+- **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `POST /ext/fleet/memory-delete`, so deploy
+  mem0-selfhost-deploy first). A `mem0_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
+  `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
+  recall do not change. Forget, restore and delete take either id. The ledger row of a fact has the `fact:` id and the
+  `document_id`. Deleting a fact replaces the turn's raw text in the store by the remaining facts. **Limits:** a forgotten
+  (not deleted) fact's words stay in that raw text, which the store still ranks the turn by and sends to its reranker; a
+  fact's id changes when its document is written anew (an old one is then "not_found": search again); a remaining fact that
+  repeats the deleted words keeps them. **A memory that lost a fact takes no later text** under its document id, also after
+  its last fact: a saved statement's id is made of its words, so saving the same words again is refused with "nothing was
+  stored" and the id to delete first; the same turn sent again adds nothing. The reply says
+  so when the delete also dropped a waiting write of that turn (`queued_dropped`), when the turn has no vector now
+  (`reembedded: false`), and when the typed graph could not be cleaned.
 - **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
   being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves

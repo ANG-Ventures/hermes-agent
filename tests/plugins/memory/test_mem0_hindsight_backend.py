@@ -118,7 +118,9 @@ class _Hindsight(_Fake):
     """v1.3.2 routes the client uses. Extraction = one fact per non-empty line."""
 
     def __init__(self):
-        self.docs, self.facts, self.no_route = {}, {}, None
+        self.docs, self.facts, self.no_route, self.writing = {}, {}, None, set()
+        self.said = {}   # what /ext/fleet/memory-delete adds to its answer
+        self.closed = set()   # documents that lost a fact
         super().__init__()
 
     def retain(self, item):
@@ -135,10 +137,30 @@ class _Hindsight(_Fake):
     def live(self, doc):
         return [f["text"] for f in self.facts.values() if f["document_id"] == doc and f["state"] == "valid"]
 
+    def memory_delete(self, mid):
+        """hindsight/ext/fleet_curate.py: one fact, or the whole document. One that lost a fact stays, and takes no text."""
+        fact = self.facts.get(mid[5:]) if mid.startswith("fact:") else None
+        doc = fact["document_id"] if fact else mid
+        if doc not in self.docs:
+            return 404, {"detail": "Memory unit not found" if mid.startswith("fact:") else "Document not found"}
+        if doc in self.writing:
+            return 409, {"detail": "not applied: this memory is still being written"}
+        left = [k for k, f in self.facts.items() if f["document_id"] == doc and fact and k != fact["id"]]
+        self.facts = {k: f for k, f in self.facts.items() if f["document_id"] != doc or k in left}
+        if fact:
+            self.docs[doc] = {**self.docs[doc], "content": "\n".join(self.facts[k]["text"] for k in left)}
+            self.closed.add(doc)
+        else:
+            self.docs.pop(doc)
+            self.closed.discard(doc)
+        return 200, {"deleted": "fact" if fact else "document", "facts_left": len(left), **self.said}
+
     def handle(self, method, path, body, params):
         if (method, path) == ("POST", "/ext/fleet/recall"):
             return 200, {"results": [{**f, "scores": {"final": 0.5}} for f in self.facts.values()
                                      if f["state"] == "valid"]}
+        if (method, path) == ("POST", "/ext/fleet/memory-delete"):
+            return self.memory_delete(body["id"])
         m = re.fullmatch(r"/v1/default/banks/([^/]+)/(memories|documents)(?:/(.+))?", path)
         if not m or method == self.no_route:
             return 404, {"detail": "Not Found"}
@@ -146,6 +168,8 @@ class _Hindsight(_Fake):
         if kind == "memories" and method == "POST":
             assert all(isinstance(v, str) for i in body["items"] for v in i["metadata"].values())
             for item in body["items"]:
+                if item["document_id"] in self.closed:
+                    return 409, {"detail": f"document {item['document_id']} lost a fact to a delete and takes no new text"}
                 self.retain(item)
             return 200, {"success": True}
         if kind == "memories" and rest == "list":
@@ -155,6 +179,9 @@ class _Hindsight(_Fake):
                     and _ilike(params.get("q", ""), f["text"])]
             off, lim = int(params.get("offset", 0)), min(1000, int(params.get("limit", 100)))
             return 200, {"items": hits[off:off + lim], "total": len(hits), "limit": lim, "offset": off}
+        if kind == "memories" and method == "GET":
+            fact = self.facts.get(rest)
+            return (200, {**fact, "type": fact["fact_type"]}) if fact else (404, {"detail": f"Memory unit '{rest}' not found"})
         if kind == "memories" and method == "PATCH":
             if rest not in self.facts:
                 return 404, {"detail": f"Memory unit '{rest}' not found"}
@@ -549,6 +576,186 @@ def test_a_turn_whose_retain_is_not_authorised_is_never_given_up(stores, make, m
     monkeypatch.setattr(hs, "handle", real)
     _drain(p._get_capture_pipeline())
     assert len(hs.docs) == 1
+
+
+# ---------------------------------------------------------------- one fact of a turn (hindsight_curate)
+def _ledger(home):
+    return [json.loads(ln) for ln in (home / "mem0-destructive-ledger.jsonl").read_text().splitlines()]
+
+
+@pytest.fixture
+def turn(stores, make):
+    """A captured turn of two facts, and a provider that names single facts: (provider, store, id by text)."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight", hindsight_curate=True)
+    found, = _call(p, "mem0_search", query="where is the NAS")["results"]
+    ids = {f["memory"]: f["id"] for f in [found, *found["same_document"]]}
+    assert found["memory"] == "the NAS is at .10" and found["document_id"] == "turn"
+    assert found["id"].startswith("fact:") and len(set(ids.values())) == 2
+    return p, hs, ids
+
+
+def test_a_forget_hides_one_fact_and_a_restore_brings_back_that_one(stores, turn):
+    p, hs, ids = turn
+    nas, ups = ids["the NAS is at .10"], ids["the UPS is a PR3000"]
+    assert _call(p, "mem0_forget", memory_id=nas)["forgotten"] == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+    assert _call(p, "mem0_forget", memory_id=nas)["results"][0]["outcome"] == "already_forgotten"
+    assert _call(p, "mem0_forget", memory_id=ups)["forgotten"] == 1 and hs.live("turn") == []
+    assert _call(p, "mem0_forget", memory_id=nas, restore=True)["result"] == "restored"
+    assert hs.live("turn") == ["the NAS is at .10"]
+    assert {(r["id"], r["document_id"]) for r in _ledger(stores[2]) if r["outcome"] == "pending"} == {
+        (nas, "turn"), (ups, "turn")}
+
+
+def test_a_delete_takes_one_fact_live_or_forgotten_and_a_document_id_what_is_left(turn):
+    p, hs, ids = turn
+    nas, ups = ids.values()
+    _call(p, "mem0_forget", memory_id=nas)
+    assert _call(p, "mem0_delete", memory_id=nas)["deleted"] == 1
+    assert hs.live("turn") == ["the UPS is a PR3000"] and len(hs.facts) == 1
+    assert _call(p, "mem0_delete", memory_id=nas)["results"][0]["outcome"] == "not_found"
+    assert _call(p, "mem0_delete", memory_id=ups)["deleted"] == 1 and hs.facts == {} and hs.docs["turn"]["content"] == ""
+    assert _call(p, "mem0_delete", memory_id="turn")["deleted"] == 1 and hs.docs == {}
+
+
+def test_saving_again_what_was_deleted_says_that_nothing_was_stored(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    assert _call(p, "mem0_conclude", conclusion="The NAS is at .10")["result"] == "Fact stored."
+    doc = next(iter(hs.docs))
+    assert _call(p, "mem0_delete", memory_id=f"fact:{next(iter(hs.facts))}")["deleted"] == 1
+    error = _call(p, "mem0_conclude", conclusion="The NAS is at .10")["error"]
+    assert "nothing was stored" in error and "NOT applied" in error and f"memory_id={doc}" in error
+    assert not hs.facts and CaptureQueue(cp.default_queue_path()).counts().get("pending", 0) == 0   # a retry cannot help
+    _call(p, "mem0_delete", memory_id=doc)
+    assert _call(p, "mem0_conclude", conclusion="The NAS is at .10")["result"] == "Fact stored." and len(hs.facts) == 1
+
+
+def test_a_turn_sent_again_after_a_fact_of_it_was_deleted_is_done_and_adds_nothing(turn):
+    p, hs, ids = turn
+    _call(p, "mem0_delete", memory_id=ids["the NAS is at .10"])
+    out = p._get_client().add([{"role": "user", "content": "the NAS is at .10"}], metadata={"capture_idem": "turn"})
+    assert len(out["results"]) == 1 and hs.live("turn") == ["the UPS is a PR3000"]
+
+
+def test_a_document_id_still_takes_the_whole_turn(turn):
+    p, hs, _ = turn
+    assert _call(p, "mem0_forget", memory_id="turn")["forgotten"] == 1 and hs.live("turn") == []
+    assert _call(p, "mem0_forget", memory_id="turn", restore=True)["result"] == "restored" and len(hs.live("turn")) == 2
+    assert _call(p, "mem0_delete", memory_id="turn")["deleted"] == 1 and hs.docs == {} and hs.facts == {}
+
+
+@pytest.mark.parametrize("bad", ["fact:", "fact:not-a-uuid", "fact:00000000-0000-4000-8000-000000000000"])
+def test_an_unknown_fact_id_is_not_found_and_changes_nothing(turn, bad):
+    p, hs, _ = turn
+    for tool in ("mem0_forget", "mem0_delete"):
+        assert _call(p, tool, memory_id=bad)["results"][0]["outcome"] == "not_found"
+    assert len(hs.live("turn")) == 2
+
+
+@pytest.mark.parametrize("unit", ["fact", "document"])
+def test_forgetting_what_is_superseded_changes_nothing_and_costs_nothing(turn, stores, unit):
+    p, hs, ids = turn
+    for f in hs.facts.values():
+        f.update(state="invalidated", invalidation_reason="superseded_by:x")
+    out = _call(p, "mem0_forget", memory_id=ids["the NAS is at .10"] if unit == "fact" else "turn")
+    assert out["forgotten"] == 0 and out["results"][0]["outcome"] == "nothing_changed"
+    assert {f["invalidation_reason"] for f in hs.facts.values()} == {"superseded_by:x"}
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["pending", "noop"] and p._velocity_count("forget") == 0
+
+
+@pytest.mark.parametrize("tool", ["mem0_forget", "mem0_delete"])
+def test_a_fact_whose_document_was_written_anew_meanwhile_is_not_found_and_never_deleted(turn, stores, monkeypatch, tool):
+    p, hs, ids = turn
+    real, item = hs.handle, hs.docs["turn"]
+
+    def rewritten_first(method, path, *a):
+        if method == "PATCH" or path == "/ext/fleet/memory-delete":
+            hs.retain(item)   # the same words under new fact ids
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", rewritten_first)
+    out = _call(p, tool, memory_ids=[ids["the NAS is at .10"], "nobody"])
+    assert out["results"][0]["outcome"] == "not_found" and "search again" in out["results"][0]["error"]
+    assert out["results"][1]["outcome"] == "not_found" and "error" not in out and len(hs.live("turn")) == 2
+    assert [r["outcome"] for r in _ledger(stores[2])] == ["pending", "not_found"] and p._velocity_count(tool[5:]) == 0
+
+
+def test_forgetting_a_turn_that_was_written_anew_meanwhile_is_an_error(turn, stores, monkeypatch):
+    p, hs, _ = turn
+    real, item = hs.handle, hs.docs["turn"]
+
+    def rewritten_first(method, path, *a):
+        if method == "PATCH":
+            hs.retain(item)
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", rewritten_first)
+    out = json.dumps(_call(p, "mem0_forget", memory_id="turn"))
+    assert "written anew" in out and "nothing_changed" not in out and len(hs.live("turn")) == 2
+    assert p._velocity_count("forget") == 0
+
+
+@pytest.mark.parametrize("unit", ["fact", "document"])
+def test_forgetting_what_is_superseded_drops_no_queued_write(turn, unit):
+    p, hs, ids = turn
+    for f in hs.facts.values():
+        f.update(state="invalidated", invalidation_reason="superseded_by:x")
+    p._get_capture_pipeline().enqueue_conclude("turn", {"text": "text"})
+    out = _call(p, "mem0_forget", memory_id=ids["the NAS is at .10"] if unit == "fact" else "turn")
+    assert out["results"][0]["outcome"] == "nothing_changed"
+    assert CaptureQueue(cp.default_queue_path()).counts()["pending"] == 1
+
+
+def test_a_delete_repeats_what_the_store_did_besides(turn, stores):
+    p, hs, ids = turn
+    hs.said = {"queued_dropped": 1, "reembedded": False, "graph_edges_removed": None, "graph_edges_held": 2,
+               "graph_skipped": "HS_GRAPH_WRITE_KINDS is off"}
+    row = _call(p, "mem0_delete", memory_id=ids["the NAS is at .10"])["results"][0]
+    assert {k: row[k] for k in hs.said} == hs.said
+    assert {k: _ledger(stores[2])[-1][k] for k in hs.said} == hs.said
+    hs.said = {"queued_dropped": 0, "reembedded": True, "graph_edges_removed": 3}
+    hs.retain({"document_id": "turn", "content": "one\ntwo"})
+    assert set(_call(p, "mem0_delete", memory_id=f"fact:{next(iter(hs.facts))}")["results"][0]) == {"id", "outcome"}
+
+
+def test_any_spelling_of_a_fact_id_names_the_fact(turn):
+    p, hs, ids = turn
+    assert _call(p, "mem0_delete", memory_id="fact:" + ids["the NAS is at .10"][5:].upper())["deleted"] == 1
+    assert hs.live("turn") == ["the UPS is a PR3000"]
+
+
+def test_forgetting_a_scrubbed_fact_deletes_that_fact(stores, make):
+    """Invalidating would keep the secret in the archive."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "one\ntwo", "metadata": {"capture_scrubbed": "true"}})
+    _call(make("hindsight", hindsight_curate=True), "mem0_forget", memory_id=f"fact:{next(iter(hs.facts))}")
+    assert [f["text"] for f in hs.facts.values()] == ["two"]
+
+
+def test_the_automatic_recall_still_reads_the_joined_facts(turn):
+    text = _auto_recall(turn[0], "where is the NAS")
+    assert "the NAS is at .10 the UPS is a PR3000" in text and "fact:" not in text
+
+
+def test_single_facts_are_named_only_when_switched_on(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "turn", "content": "the NAS is at .10\nthe UPS is a PR3000"})
+    p = make("hindsight")
+    assert _call(p, "mem0_search", query="NAS")["results"] == [
+        {"id": "turn", "memory": "the NAS is at .10 the UPS is a PR3000", "score": 0.5}]
+    fact = "fact:" + next(iter(hs.facts))
+    assert _call(p, "mem0_delete", memory_id=fact)["results"][0]["outcome"] == "not_found"
+    _call(p, "mem0_delete", memory_id="turn")
+    assert not [c for c in hs.calls if c[1] == "/ext/fleet/memory-delete"]
+    hs.retain({"document_id": "turn", "content": "one"})
+    hs.calls.clear()
+    _call(p, "mem0_forget", memory_id="turn")   # the same requests as before there was a switch
+    assert hs.calls and not [c for c in hs.calls if c[3].get("state") == "valid"]
+
+    def told(provider):
+        return ["fact:" in s["description"] for s in provider.get_tool_schemas()[-2:]]
+    assert told(p) == [False, False] and told(make("hindsight", hindsight_curate=True)) == [True, True]
+    assert told(make("mem0", hindsight_curate=True)) == [False, False]
 
 
 # ---------------------------------------------------------------- default and config

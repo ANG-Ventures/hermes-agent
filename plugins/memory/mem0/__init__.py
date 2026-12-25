@@ -861,6 +861,12 @@ CONCLUDE_SCHEMA = {
 
 # --- Destructive tools (gated; appended only when destructive_tools_enabled) ---
 
+# Added to both descriptions while mem0.json ``hindsight_curate`` is on (backend hindsight).
+_FACT_IDS_NOTE = (
+    "\nIDS: a search result's `id` (fact:...) names that one fact. Its `document_id` names everything "
+    "remembered from the same conversation turn; pass that only to take all of it."
+)
+
 FORGET_SCHEMA = {
     "name": "mem0_forget",
     "description": (
@@ -2873,6 +2879,8 @@ class Mem0MemoryProvider(MemoryProvider):
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
         if self._destructive_enabled:
             schemas += [FORGET_SCHEMA, DELETE_SCHEMA]
+            if self._curates():
+                schemas[-2:] = [{**s, "description": s["description"] + _FACT_IDS_NOTE} for s in schemas[-2:]]
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -3012,8 +3020,7 @@ class Mem0MemoryProvider(MemoryProvider):
                             out["history_hint"] = hint
                         return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
-                items = [{"id": self._mem_id(r), "memory": r.get("memory", ""),
-                          "score": r.get("score", 0)} for r in results]
+                items = [self._search_item(r) for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
@@ -3065,6 +3072,39 @@ class Mem0MemoryProvider(MemoryProvider):
                 return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}")
 
         return tool_error(f"Unknown tool: {tool_name}")
+
+    def _curates(self) -> bool:
+        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
+
+    @classmethod
+    def _search_item(cls, r: dict) -> dict:
+        """One mem0_search result. A row that lists its facts one by one (Hindsight, ``hindsight_curate``)
+        is shown by its best fact, whose id names that fact alone; the others that matched follow."""
+        facts = r.get("facts")
+        if not facts:
+            return {"id": cls._mem_id(r), "memory": r.get("memory", ""), "score": r.get("score", 0)}
+        return {**facts[0], "score": r.get("score", 0), "document_id": cls._mem_id(r),
+                **({"same_document": facts[1:]} if facts[1:] else {})}
+
+    @staticmethod
+    def _part_of(m: dict) -> dict:
+        """For the ledger: the document a single fact belongs to."""
+        return {"document_id": m["document_id"]} if m.get("document_id") else {}
+
+    def _gone(self, op: str, mode: str, mid: str, e: Exception) -> Optional[dict]:
+        """The result row, and the ledger's, of an id that vanished between the read and the change."""
+        if not getattr(e, "gone", False):
+            return None
+        self._ledger_append({"op": op, "mode": mode, "id": mid, "rows": 0, "outcome": "not_found"})
+        return {"id": mid, "outcome": "not_found", "error": str(e)}
+
+    def _also_done(self, answer: Any) -> dict:
+        """What Hindsight's delete of one fact did besides, or left undone, for the reply and the ledger: waiting writes
+        of its document that were dropped, a vector that could not be made, edges left in the graph (None: not known)."""
+        said = answer if self._backend == "hindsight" and isinstance(answer, dict) else {}
+        return {**{k: said[k] for k in ("queued_dropped", "graph_edges_held", "graph_skipped") if said.get(k)},
+                **({"reembedded": False} if said.get("reembedded") is False else {}),
+                **({"graph_edges_removed": None} if said.get("graph_edges_removed", 0) is None else {})}
 
     # -----------------------------------------------------------------------
     # Destructive tools (mem0_forget / mem0_delete) — gated, Apollo+Aegis only.
@@ -3348,13 +3388,21 @@ class Mem0MemoryProvider(MemoryProvider):
                 safe_reason = (reason or "superseded").replace("\n", " ")[:120]
                 meta.update({"forgotten": True, "forgotten_at": time.time(),
                              "forgotten_by": self._agent_id, "original_text": original})
-                self._ledger_append({"op": "forget", "mode": "id", "id": mid,
+                self._ledger_append({"op": "forget", "mode": "id", "id": mid, **self._part_of(m),
                                      **self._was(original), "outcome": "pending"})
-                client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
+                done = client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
+                if self._backend == "hindsight" and (done or {}).get("facts") == 0:
+                    self._ledger_append({"op": "forget", "mode": "id", "id": mid, "rows": 0, "outcome": "noop"})
+                    results.append({"id": mid, "outcome": "nothing_changed",
+                                    "note": "no live fact to hide: already superseded"})
+                    continue
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "forgotten", **self._was(original)})
             except Exception as e:
+                if row := self._gone("forget", "id", mid, e):
+                    results.append(row)
+                    continue
                 failure = e
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
@@ -3433,14 +3481,17 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append({"id": mid, "outcome": "not_found"})
                     continue
                 original = m.get("memory", "")
-                self._ledger_append({"op": "delete", "mode": "id", "id": mid,
+                self._ledger_append({"op": "delete", "mode": "id", "id": mid, **self._part_of(m),
                                      **self._was(original), "delete_linked": delete_linked,
                                      "outcome": "pending"})
-                client.delete(mid, delete_linked=delete_linked)
+                said = self._also_done(client.delete(mid, delete_linked=delete_linked))
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
-                                     "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
+                                     "rows": 1, **said, "outcome": "ok"})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
             except Exception as e:
+                if row := self._gone("delete", "id", mid, e):
+                    results.append(row)
+                    continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
@@ -3572,13 +3623,16 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append({"id": mid, "outcome": "not_found"})
                     continue
                 original = m.get("memory", "")
-                self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
+                self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **self._part_of(m),
                                      **self._was(original), "outcome": "pending"})
-                client.delete(mid)
+                said = self._also_done(client.delete(mid))
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
-                                     "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
+                                     "rows": 1, **said, "outcome": "ok"})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
             except Exception as e:
+                if row := self._gone("delete", "filter", mid, e):
+                    results.append(row)
+                    continue
                 failure = e
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
