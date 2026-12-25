@@ -705,6 +705,33 @@ async def test_a_restart_that_is_called_off_leaves_no_turn_unwatched(tmp_path, m
 
 
 @pytest.mark.asyncio
+async def test_a_turn_busy_through_a_called_off_restart_is_not_stopped(tmp_path, monkeypatch):
+    """The graces that ran out while the restart waited are not idle time: the turn is judged by its own clock."""
+    from gateway import session_viewer_close
+    from gateway.restart_when_idle import cancel_update_pause
+
+    authority, viewer, sid, stop, stops = await _claimed_turn(tmp_path, monkeypatch, stale=600)
+    agent = _Agent(idle=5)
+    authority.adopted[sid] = (stop[0][1]['execution_generation'], agent)
+    runner, fired, fire = authority.runner, [], session_viewer_close._fire_client_gone_stop
+    monkeypatch.setattr(session_viewer_close, '_fire_client_gone_stop', lambda *a: (fired.append(1), fire(*a)))
+    runner._serving_state, runner._scale_to_zero_status = lambda: 'running', lambda *a: None
+    await viewer.close()
+    await async_wait_until(lambda: agent.reads > 1)  # seen busy before the request
+    runner._draining = runner._restart_requested = True  # request_restart
+    waited = len(fired)
+    await async_wait_until(lambda: len(fired) > waited + 2)
+    assert cancel_update_pause(runner)['cancelled']
+    withdrawn = agent.reads
+    await async_wait_until(lambda: agent.reads > withdrawn + 3)
+    assert stops == []
+    agent.idle = 601  # still watched
+    await async_wait_until(lambda: stops)
+    await _grace_over(authority)
+    assert stops == stop
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failures, stopped', [(1, True), (2, True), (3, False)])
 async def test_a_failed_check_is_tried_again_a_bounded_number_of_times(tmp_path, monkeypatch, failures, stopped):
     from gateway import session_viewer_close

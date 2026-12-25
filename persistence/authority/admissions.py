@@ -499,7 +499,7 @@ class AdmissionRepository(Protocol):
         ...
 
     def stop_cause(self, *, admission_id: str) -> str | None:
-        """The recorded Stop cause of a ``started`` or ``unknown`` row at the generation it was recorded for (a later owner may have adopted the turn), otherwise ``None``. Writes nothing."""
+        """The recorded Stop cause of a ``started`` or ``unknown`` row at the generation it was recorded for (a later owner may have adopted the turn), otherwise ``None``; a stored value that does not read is no cause here and in ``resolve_unknown``, with one warning. Writes nothing."""
         ...
 
     def retired_replay(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue') -> AdmissionRecord | None:
