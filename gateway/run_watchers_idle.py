@@ -7,7 +7,8 @@ pipeline with its lease, fence and claim gate) as :data:`IDLE_ACTION`; :func:`id
 turn-start idle gates on the stored transcript before anything is summarised. So the summary is ready
 when the user comes back instead of running in front of their first message. A chat that comes back without
 one (a restart dropped its agent) is answered as it is and is due here again after its next quiet stretch:
-a gateway turn never starts an idle compaction (``agent._idle_compaction_in_background``).
+a gateway turn never starts an idle compaction (``agent.idle_compaction_in_background``). The exception is a
+policy longer than the agent cache's idle TTL: the agent is gone before the chat is due, so turn start runs it.
 """
 
 from __future__ import annotations

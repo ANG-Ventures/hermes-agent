@@ -558,7 +558,7 @@ _TURN_STATE: dict[str, Any] = {
     "_last_activity_ts": lambda: time.time(),
     # Previous-activity clock for the idle-compaction gap, from a driver that resets _last_activity_ts; one-shot.
     "_idle_gap_anchor_ts": None,
-    "_idle_compaction_in_background": False,  # True (the gateway): idle compaction never runs at turn start
+    "idle_compaction_in_background": False,  # True (set by the gateway): idle compaction never runs at turn start
     "_last_activity_desc": "initializing",
     "_last_activity_provenance": ActivityProvenance.UNKNOWN,
     "_session_activity_last_persist_mono": SESSION_ACTIVITY_PERSIST_NEVER,  # rate-limits durable SessionDB stamps

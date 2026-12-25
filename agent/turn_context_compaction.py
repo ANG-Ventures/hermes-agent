@@ -250,7 +250,7 @@ def _idle_compaction(
         return False
     # The gateway answers first: its background run (gateway/run_watchers_idle.py) compacts this chat once it
     # is quiet again. A request too big for the model is _preflight_compression's (size, not the clock).
-    if getattr(agent, "_idle_compaction_in_background", False) is True:
+    if agent.idle_compaction_in_background is True:
         return False
     _now = time.time()
     if isinstance(_idle_anchor, (int, float)) and not isinstance(_idle_anchor, bool) and _idle_anchor > 0:

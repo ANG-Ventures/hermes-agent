@@ -121,6 +121,7 @@ def _idle_in_place_agent(db, sid):
     agent.context_compressor.awaiting_real_usage_after_compression = False
     agent.context_compressor.last_compression_rough_tokens = 0
     agent.compression_idle_compact_after_seconds = 60
+    agent.idle_compaction_in_background = False
     agent._idle_gap_anchor_ts = time.time() - 3600
     calls = []
     _compress = agent._compress_context

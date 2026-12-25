@@ -49,6 +49,8 @@ def idle_chat(monkeypatch):
     agent.context_compressor.threshold_tokens = 150_000
     owner = make_turn_owner(agent, None, cached=False)
     owner._idle_compact_after_for_source.return_value = IDLE_AFTER
+    owner._idle_compacts_in_background = GatewayRunner._idle_compacts_in_background.__get__(owner)
+    owner._agent_cache_idle_ttl.return_value = IDLE_AFTER  # the defaults in use: due exactly when released
     owner._stamp_idle_gap_anchor = GatewayRunner._stamp_idle_gap_anchor
     return owner, agent, events
 
@@ -64,6 +66,16 @@ def test_a_chat_idle_past_its_policy_is_answered_before_it_is_compacted(idle_cha
     ended = agent._last_activity_ts
     assert not idle_due(owner, KEY, agent, ended + IDLE_AFTER - 60)
     assert idle_due(owner, KEY, agent, ended + IDLE_AFTER + 1)
+
+
+def test_a_policy_longer_than_the_agent_cache_ttl_still_compacts_at_turn_start(idle_chat):
+    """The cache drops the agent before the chat is due, so the background run never sees it."""
+    owner, agent, events = idle_chat
+    owner._agent_cache_idle_ttl.return_value = IDLE_AFTER - 1
+
+    asyncio.run(run_turn(owner, agent, RecordingAdapter(), history=_history(2 * IDLE_AFTER)))
+
+    assert events == ["idle", "model"]
 
 
 def test_a_request_over_the_threshold_is_still_compacted_before_the_call(idle_chat):
