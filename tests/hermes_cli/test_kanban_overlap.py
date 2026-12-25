@@ -291,3 +291,20 @@ def test_features_is_bounded_on_one_long_word(unit):
 def test_pr_ref_keeps_the_longest_github_name():
     repo = "r" * 100
     assert kov.features("", f"see {'o' * 39}/{repo}#12")["refs"] == {f"pr:{repo}#12"}
+
+
+def test_status_lane_pairs_is_bounded_on_one_repetitive_line():
+    line = "502 grok " * (100_000 // 9)
+    start = time.process_time()
+    assert kov._status_lane_pairs(line) == {("502", "grok")}
+    assert time.process_time() - start < 2.0
+
+
+@pytest.mark.parametrize("gap, paired", [(116, True), (117, False)])
+def test_status_lane_span_edges(gap, paired):
+    """Starts exactly 120 chars apart pair up, 121 do not, in either order."""
+    after = "502" + " " * (gap + 1) + "grok"
+    before = "grok" + " " * gap + "502"
+    want = {("502", "grok")} if paired else set()
+    assert kov._status_lane_pairs(after) == want
+    assert kov._status_lane_pairs(before) == want
