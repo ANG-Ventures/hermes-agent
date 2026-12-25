@@ -83,7 +83,8 @@ def test_development_setup_keeps_test_groups_out_of_the_runtime(tmp_path, monkey
         assert bundle.returncode == 0, bundle.stderr
 
 
-def test_setup_replaces_a_leftover_venv_on_another_python(tmp_path, monkeypatch, build_worker):
+@pytest.mark.usefixtures("build_worker")
+def test_setup_replaces_a_leftover_venv_on_another_python(tmp_path, monkeypatch):
     """Setup names an empty plugin set, which alone would be refused as a plugin change."""
     from types import SimpleNamespace
 
