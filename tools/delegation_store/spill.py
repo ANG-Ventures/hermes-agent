@@ -28,6 +28,8 @@ TERMINAL_BUDGET_SECONDS = 300.0
 DISPATCH_BUDGET_SECONDS = 60.0
 #: How long a result the registry refused stays on disk, counted from the refusal.
 UNCLAIMED_KEEP_SECONDS = 14 * 24 * 60 * 60.0
+#: How long the ``.tmp`` of a spill write that was killed half way stays; a live write takes far less.
+TMP_KEEP_SECONDS = 24 * 60 * 60.0
 
 
 class ResultSpilled(TimeoutError):
@@ -111,10 +113,13 @@ def set_aside(spill: Path, reason: str) -> None:
 
 
 def prune_unclaimed(registry: Path) -> None:
-    for kept in (spill_path(registry, "_").parent / "unclaimed").glob("*.json"):
-        with contextlib.suppress(OSError):
-            if time.time() - kept.stat().st_mtime > UNCLAIMED_KEEP_SECONDS:
-                kept.unlink()
+    folder = spill_path(registry, "_").parent
+    for files, keep_seconds in (((folder / "unclaimed").glob("*.json"), UNCLAIMED_KEEP_SECONDS),
+                                (folder.glob("*.tmp"), TMP_KEEP_SECONDS)):
+        for kept in files:
+            with contextlib.suppress(OSError):
+                if time.time() - kept.stat().st_mtime > keep_seconds:
+                    kept.unlink()
 
 
 def _keep(spill: Path, content: dict[str, Any]) -> bool:

@@ -262,6 +262,17 @@ def test_unclaimed_results_are_pruned_fourteen_days_after_the_refusal(home):
     assert _unclaimed() == [first]
 
 
+def test_the_temp_file_of_a_killed_spill_write_is_pruned_after_a_day(home):
+    folder = spill.spill_path(store.registry_path(), "_").parent
+    folder.mkdir(parents=True)
+    fresh, old = folder / ".a_x1y2.tmp", folder / ".b_x1y2.tmp"  # atomic_json_write's names
+    for file, hours in ((fresh, 23), (old, 25)):
+        file.write_text('{"half')
+        os.utime(file, (time.time() - hours * 3600,) * 2)
+    akb._deliver_spilled(home, "200:2.0", {"queued": 0})
+    assert list(folder.glob("*.tmp")) == [fresh]
+
+
 def test_a_spilled_result_is_redacted(unit, short_waits, monkeypatch):
     secret = "sk-ant-api03-" + "Ab3dEf9hIj" * 9
     _spill(unit.did, unit.attempt, monkeypatch, summary=f"the key is {secret}")
@@ -276,6 +287,13 @@ def test_restart_never_reruns_a_unit_with_a_spilled_result(home, tmp_path, short
     _spill("d", record["attempt"]["attempt_id"], monkeypatch)
     claimed, _ = store.claim_recoveries(current_boot_id="200:2.0", resume_enabled=True, owner_alive=lambda boot: False)
     assert claimed == []
+
+
+def test_a_restart_reruns_a_unit_whose_kept_file_is_truncated(home, tmp_path, short_waits, monkeypatch):
+    _spill("d", _in_process("d", tmp_path), monkeypatch)
+    (kept,) = _undelivered()
+    kept.write_bytes(kept.read_bytes()[:-9])
+    assert [record["delegation_id"] for record in _boot_and_drain(home)] == ["d"]
 
 
 def test_in_process_unit_releases_its_slot_and_is_delivered_by_the_drain(
@@ -359,8 +377,8 @@ def test_a_big_registry_does_not_delay_the_kept_file(home, tmp_path):
     finisher = threading.Thread(
         target=store.append_terminal, args=("d", attempt, {"status": "completed", "summary": "x"}, "completed"))
     finisher.start()
-    assert wait_until(_undelivered, timeout=6)
-    assert time.monotonic() - t0 < 6 and holder.is_alive()
+    assert wait_until(_undelivered, timeout=2)
+    assert time.monotonic() - t0 < 2 and holder.is_alive()
     finisher.join(60)
     assert _record("d")["state"] == "done" and _undelivered() == []
 
