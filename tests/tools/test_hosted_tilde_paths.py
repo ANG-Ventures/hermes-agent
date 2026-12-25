@@ -107,12 +107,18 @@ def test_hosted_tilde_user_never_consults_the_host_passwd_database(provider, mon
     assert not [call for call in provider.calls if "~root" in call.command]
 
 
-def _record_v4a(monkeypatch) -> list[str]:
-    """The V4A text each hosted patch hands the sandbox's file operations."""
+def _operations(text: str, locate=None) -> list[tuple]:
+    from tools.builtin.files.v4a import parse_v4a_patch
+    return [(op.operation, op.file_path, op.new_path) for op in parse_v4a_patch(text, locate)[0]]
+
+
+def _record_v4a(monkeypatch) -> list[list[tuple]]:
+    """The operations each hosted patch runs in the sandbox, with the paths they open."""
     from tools.builtin.files.operations import ShellFileOperations
-    sent: list[str] = []
+    sent: list[list[tuple]] = []
     original = ShellFileOperations.patch_v4a
-    monkeypatch.setattr(ShellFileOperations, "patch_v4a", lambda self, text: sent.append(text) or original(self, text))
+    monkeypatch.setattr(ShellFileOperations, "patch_v4a", lambda self, text, locate=None: (
+        sent.append(_operations(text, locate)) or original(self, text, locate)))
     return sent
 
 
@@ -128,10 +134,18 @@ _V4A_AS_WRITTEN = [
 ]
 
 
+def _anchored(text: str, base: str) -> str:
+    """*text* with each relative header path put under *base*."""
+    names = ("rel.txt", "sub/added.txt", "del.txt", "src.txt", "dst.txt")
+    for name in names:
+        text = text.replace(f" {name}\n", f" {base}/{name}\n").replace(f" {name} ->", f" {base}/{name} ->")
+    return text
+
+
 @pytest.mark.parametrize("home", ["none", "declared", "tilde_default_cwd"])
-def test_hosted_v4a_relative_and_absolute_headers_reach_the_sandbox_as_written(provider, monkeypatch, tmp_path, home):
-    """Only a ``~`` header names the sandbox's home; every other header is the sandbox's to anchor, as it
-    always was, and no host directory is put in its place."""
+def test_hosted_v4a_headers_open_the_paths_the_checks_judged(provider, monkeypatch, tmp_path, home):
+    """A relative header opens the absolute sandbox path the write checks judged; with no known absolute
+    working directory it is sent as written. No host directory is put in its place."""
     if home == "declared":
         monkeypatch.setattr(c.RecordingSandboxProvider, "default_cwd", property(lambda self: SANDBOX_HOME),
                             raising=False)
@@ -144,7 +158,9 @@ def test_hosted_v4a_relative_and_absolute_headers_reach_the_sandbox_as_written(p
     sent = _record_v4a(monkeypatch)
     with c._bind(A):
         results = [c.call_tool("patch", {"mode": "patch", "patch": text}, task_id="t") for text in _V4A_AS_WRITTEN]
-    assert sent == _V4A_AS_WRITTEN, (sent, results)
+    base = {"none": "/root", "declared": SANDBOX_HOME}.get(home)
+    assert sent == [_operations(_anchored(text, base) if base else text)
+                    for text in _V4A_AS_WRITTEN], (sent, results)
     assert os.getcwd() not in _sent(provider)
 
 
@@ -154,10 +170,10 @@ def test_hosted_v4a_tilde_headers_name_the_sandbox_home(provider, monkeypatch, h
                _v4a("Move File: ~/src.txt -> ~/dst.txt"), _v4a("Move File: ~/a.txt -> rel.txt")]
     with c._bind(A):
         results = [c.call_tool("patch", {"mode": "patch", "patch": text}, task_id="t") for text in patches]
-    assert sent == [_v4a("Update File: /home/tenant-sandbox/t.txt", "@@\n-old\n+new\n"),
-                    _v4a("Delete File: /home/tenant-sandbox/del.txt"),
-                    _v4a("Move File: /home/tenant-sandbox/src.txt -> /home/tenant-sandbox/dst.txt"),
-                    _v4a("Move File: /home/tenant-sandbox/a.txt -> rel.txt")], results
+    assert sent == [_operations(_v4a(header, "@@\n-old\n+new\n")) for header in (
+        "Update File: /home/tenant-sandbox/t.txt", "Delete File: /home/tenant-sandbox/del.txt",
+        "Move File: /home/tenant-sandbox/src.txt -> /home/tenant-sandbox/dst.txt",
+        "Move File: /home/tenant-sandbox/a.txt -> /home/tenant-sandbox/rel.txt")], results
     assert host_home not in _sent(provider) and host_home not in json.dumps(results)
 
 
