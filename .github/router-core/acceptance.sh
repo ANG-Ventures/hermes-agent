@@ -48,7 +48,7 @@ expect 1 "spawn-site: planted bare docker-run spawn is red" "${PY[@]}" "$spawn" 
 rm "$tmp/tree/planted/pool.sh"
 printf 'import subprocess\n\n\ndef go(h):\n    subprocess.run(["ssh", h, "make test"])\n' > "$tmp/tree/planted/go.py"
 expect 1 "spawn-site: planted bare ssh-spawn (python) is red" "${PY[@]}" "$spawn" --root "$tmp/tree"
-expect 1 "spawn-site: every allowlist row past its expiry is red" "${PY[@]}" "$spawn" --root "$root" --today 2027-01-16
+expect 1 "spawn-site: every allowlist row past its expiry is red" "${PY[@]}" "$spawn" --root "$root" --today 2027-06-01
 expect 1 "spawn-site: empty scan root is rc 1 (S6)" "${PY[@]}" "$spawn" --root "$tmp/empty"
 
 # ---- p0-label lint (§4.1)
@@ -63,7 +63,7 @@ printf 'name: planted\non:\n  push:\n    branches: [main]\njobs:\n  t:\n    runs
   > "$tmp/tree/.github/workflows/planted-main-pool.yml"
 expect 1 "p0-label: planted main job on the pool without p0 is red" "${PY[@]}" "$p0" --root "$tmp/tree"
 if [ -s "$root/fleet/p0-label-allowlist.json" ] && "${PY[@]}" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["jobs"] else 1)' "$root/fleet/p0-label-allowlist.json"; then
-  expect 1 "p0-label: every allowlist row past its expiry is red" "${PY[@]}" "$p0" --root "$root" --today 2027-01-16
+  expect 1 "p0-label: every allowlist row past its expiry is red" "${PY[@]}" "$p0" --root "$root" --today 2027-06-01
 fi
 expect 1 "p0-label: empty scan root is rc 1 (S6)" "${PY[@]}" "$p0" --root "$tmp/empty"
 
