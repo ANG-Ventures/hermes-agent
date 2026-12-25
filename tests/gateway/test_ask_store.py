@@ -1,5 +1,6 @@
 """Saved questions while the "Needs you" list is on: extra fields, typed questions kept, closed by the asker."""
 
+import errno
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,12 +10,14 @@ import pytest
 from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
 from gateway import ask_store, owner_reach
 from gateway.config import Platform, PlatformConfig
+from gateway.owner_reach import TEXT_AFTER_S
 from gateway.platforms.base import SendResult
 from gateway.run_turn_runner import TurnRunner
 from gateway.run_turn_runner_clarify_delivery import close_asks
 from gateway.session import SessionSource
 from hermes_constants import get_hermes_home
 from tests.gateway.test_ask_callback_nonblocking import _Adapter
+from tests.gateway.test_owner_reach import OWNER, Fleet
 from tools.clarify_tool import CLARIFY_SCHEMA, _listed_schema
 
 QUESTION = {"question": "Pay $400?", "choices": ["Yes", "No"], "irreversible": True, "blocks": "The order"}
@@ -25,13 +28,13 @@ def listed():
     (get_hermes_home() / "config.yaml").write_text("dashboard:\n  kanban:\n    needs_you: human:alex\n")
 
 
-def _chat(key="s"):
+def _chat(key="s", user_id="1"):
     adapter = _Adapter(PlatformConfig(enabled=True), Platform.TELEGRAM)
     adapter.send = AsyncMock(return_value=SendResult(success=True))
     runner = TurnRunner.__new__(TurnRunner)
     runner._ctx = SimpleNamespace(
         session_key=key, run_generation=3, _status_chat_id="c", _status_thread_metadata=None, _status_adapter=adapter,
-        source=SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id="1"))
+        source=SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id=user_id))
     agent = SimpleNamespace(clarify_callback=None, ask_callback=runner._ask_callback,
                             ask_close_callback=lambda refs: close_asks(runner, refs))
     return adapter, lambda args: json.loads(INLINE_TOOL_EXECUTORS["clarify"](agent, args, None))
@@ -122,7 +125,7 @@ async def test_the_owner_is_not_reached_about_a_question_closed_before_it_was_po
     async def arm(key, text, source, **kwargs):
         armed.append(text)
 
-    monkeypatch.setattr(owner_reach, "_active", SimpleNamespace(arm=arm))
+    monkeypatch.setattr(owner_reach, "_active", SimpleNamespace(arm=arm, close=lambda session_key: None))
     adapter, call = _chat()
     first, _ = call({"wait": False, "questions": [
         {**QUESTION, "blocking": True}, {**QUESTION, "question": "Q2?", "blocking": True}]})["ids"]
@@ -160,3 +163,178 @@ def test_schema_grows_only_while_on(listed):
     grown = _listed_schema()["parameters"]
     assert "close" in grown["properties"] and "blocks" in grown["properties"]["questions"]["items"]["properties"]
     assert "close" not in CLARIFY_SCHEMA["parameters"]["properties"]
+
+# ── the owner's reach follows the question ────────────────────────────────────────────────────
+
+@pytest.fixture
+def fleet(tmp_path, monkeypatch, listed):
+    fleet = Fleet(tmp_path)
+    monkeypatch.setattr("gateway.status.runtime_status_pid_is_live", lambda state: state.get("alive", True))
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    monkeypatch.setattr(owner_reach.time, "time", fleet.clock)
+    return fleet
+
+
+async def _blocking(fleet, *texts):
+    """A chat of the owner's whose ``wait=false`` questions were just posted."""
+    adapter, call = _chat(user_id=OWNER)
+    await fleet.run(60)
+    ids = (await _ask(adapter, call, *({**QUESTION, "question": text, "blocking": True} for text in texts)))["ids"]
+    return call, ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [60, TEXT_AFTER_S + 60])
+async def test_closing_a_posted_question_cancels_the_text_and_the_call(fleet, wait):
+    call, ids = await _blocking(fleet, "Ship?")
+    await fleet.run(wait)
+    before = [kind for kind, *_ in fleet.sent]
+    assert before == ["text"] * (wait > TEXT_AFTER_S)
+    assert call({"close": ids})["closed"] == ids
+    await fleet.run(7200)
+    assert [kind for kind, *_ in fleet.sent] == before
+    assert fleet.why() == ["the question was closed"]
+
+
+@pytest.mark.asyncio
+async def test_closing_one_of_two_posted_questions_keeps_the_reach_for_the_other(fleet):
+    call, (first, second) = await _blocking(fleet, "Ship?", "Pay?")
+    call({"close": [first]})
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Pay?")]
+    call({"close": [second]})
+    await fleet.run(7200)
+    assert len(fleet.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_another_chat_cannot_cancel_the_reach(fleet):
+    _, ids = await _blocking(fleet, "Ship?")
+    _, stranger = _chat("other")
+    stranger({"close": ids})
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_while_it_is_being_sent_is_not_reached_about(fleet):
+    adapter, call = _chat(user_id=OWNER)
+    await fleet.run(60)
+    ids = call({"wait": False, "questions": [{**QUESTION, "blocking": True}]})["ids"]
+
+    async def send(**kwargs):
+        call({"close": ids})
+        return SendResult(success=True)
+
+    adapter.send = send
+    await adapter.pop_post_delivery_callback("s", generation=3)()
+    await fleet.run(7200)
+    assert fleet.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_a_failed_save_keeps_the_reach_until_the_question_is_closed(fleet, monkeypatch, closed):
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(ask_store, "atomic_json_write", full)
+    call, ids = await _blocking(fleet, "Ship?")
+    assert _files() == []
+    if closed:
+        call({"close": ids})
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ([] if closed else ["text"])
+
+
+@pytest.mark.asyncio
+async def test_a_full_disk_does_not_keep_the_reach_of_closed_questions(fleet, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    call, first = await _blocking(fleet, "Ship?")
+    _, second = await _blocking(fleet, "Pay?")
+    reach = owner_reach._active
+    assert len(reach.questions) == 2
+    monkeypatch.setattr(reach, "_append", full)
+    call({"close": first + second})
+    assert reach.questions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_ledger_row_for_a_closed_question_keeps_the_reach_of_the_others(fleet, monkeypatch):
+    """The "cancelled" row of one close fails once: the open question in the other chat is still reached about."""
+    call, first = await _blocking(fleet, "Ship?")
+    await _blocking(fleet, "Pay?")
+    reach = owner_reach._active
+    append, failed = reach._append, []
+
+    def full_once(event, key, **fields):
+        if event == "cancelled" and not failed:
+            failed.append(key)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        append(event, key, **fields)
+
+    monkeypatch.setattr(reach, "_append", full_once)
+    call({"close": first})
+    await fleet.run(7200)
+    assert len(failed) == 1
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Pay?"), ("call", "Pay?")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind, step", [(k, s) for k in ("text", "call") for s in ("_reserve", "_survey")])
+async def test_a_question_closed_just_before_the_send_is_not_named_in_it(fleet, monkeypatch, kind, step):
+    """The close lands between the decision to reach him and the send, after ``step`` gave its answer."""
+    call, (first, *_) = await _blocking(fleet, "Ship?", "Pay?", "Go?")
+    reach = owner_reach._active
+    original, closed = getattr(reach, step), []
+
+    def then_close(*args):
+        answer = original(*args)
+        q = next(iter(reach.questions.values()))
+        if q.busy and q.texted == (kind == "call") and not closed:
+            closed.extend(call({"close": [first]})["closed"])
+        return answer
+
+    monkeypatch.setattr(reach, step, then_close)
+    await fleet.run(7200)
+    assert closed == [first]
+    sent = {k: text for k, text, _ in fleet.sent}
+    assert list(sent) == ["text", "call"] and sent[kind] == "Pay? (and 1 more)"
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_while_it_is_being_dropped_does_not_stop_the_tick(fleet, monkeypatch):
+    """``close`` runs on the agent thread, so it can take the question out between the check and the removal."""
+    call, ids = await _blocking(fleet, "Ship?")
+    reach = owner_reach._active
+    is_open = reach._open
+
+    def then_close(q):
+        answer = is_open(q)
+        call({"close": ids})
+        return answer
+
+    monkeypatch.setattr(reach, "_open", then_close)
+    await reach._drop(next(iter(reach.questions.values())), "off switch")
+    assert reach.questions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_while_the_owner_answers_is_no_gap(fleet, monkeypatch):
+    """The same race in ``saw``: raised there, it would count as a gap and drop the questions of every chat."""
+    await _blocking(fleet, "Ship?")
+    reach = owner_reach._active
+
+    class Closing(dict):
+        def values(self):
+            found = list(super().values())
+            if found:
+                self.clear()  # what the agent thread's ``close`` does, right after they were listed
+            return found
+
+    monkeypatch.setattr(reach, "questions", Closing(reach.questions))
+    reach.saw("telegram", "message")
+    await fleet.settle()
+    assert reach.questions == {}

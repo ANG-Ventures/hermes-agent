@@ -85,15 +85,26 @@ def typed_text(questions: list[dict]) -> str:
 
 
 def save_typed(directory: Path, questions: list[dict], *, user_id: Any, session_key: str) -> None:
-    """Keep questions posted without buttons; only the "Needs you" list needs them (they have a ``ref``)."""
+    """Keep questions posted without buttons; only the "Needs you" list needs them (they have a ``ref``).
+
+    They are in the chat already, so a failed save is logged, not raised: the caller still has to start the
+    timer that reaches the owner.
+    """
     if all(q.get("ref") for q in questions):
         record = new_record(questions, user_id=user_id, session_key=session_key)
-        write(directory / f"{record['id']}.json", record)
+        try:
+            write(directory / f"{record['id']}.json", record)
+        except OSError:
+            logger.exception("posted question could not be saved, so it is not listed: session=%s", session_key)
 
 
 def _well_formed(record: Any) -> bool:
     """Whether a saved file has the shape ``new_record`` writes (``asked_at`` came later, so it may be absent)."""
     if not isinstance(record, dict) or not isinstance(record.get("questions"), list) or not record["questions"]:
+        return False
+    try:
+        json.dumps(record, ensure_ascii=False).encode()
+    except UnicodeEncodeError:  # half an emoji (a lone surrogate): no page can be sent with it
         return False
     asked_at = record.get("asked_at", 0)
     return (isinstance(record.get("id"), str) and isinstance(record.get("session_key"), str)
@@ -113,14 +124,15 @@ def records(directory: Path) -> Iterator[tuple[Path, Optional[dict]]]:
     for path in sorted(directory.glob("*.json")):
         try:
             record = load(path)
-        except (OSError, ValueError):
+            well_formed = _well_formed(record)
+        except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep
             logger.warning("saved question %s cannot be read", path, exc_info=True)
             yield path, None
             continue
         if record is None:  # answered or closed meanwhile (or a bare ``null``)
             if path.exists():
                 yield path, None
-        elif _well_formed(record):
+        elif well_formed:
             yield path, record
         else:
             logger.warning("saved question %s has the wrong shape", path)

@@ -2,7 +2,7 @@
  "counts": {
   "http": {
    "keep-host-wide": 1,
-   "undecided": 391
+   "undecided": 392
   },
   "rpc": {
    "authority": 129,
@@ -161,6 +161,7 @@
   {"current_path": "hermes_cli.web_routers.transfer:list_receivable_names", "decision": "undecided", "handler": "GET /api/ops/transfer/profiles", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.transfer:transfer_profiles_status", "decision": "undecided", "handler": "GET /api/ops/transfer/profiles/status", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.ops:list_pairing", "decision": "undecided", "handler": "GET /api/pairing", "kind": "http", "ref": ""},
+  {"current_path": "hermes_cli.kanban_needs_you:endpoint", "decision": "undecided", "handler": "GET /api/plugins/kanban/needs-you", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.status:get_portal_status", "decision": "undecided", "handler": "GET /api/portal", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.profiles:list_profiles_endpoint", "decision": "undecided", "handler": "GET /api/profiles", "kind": "http", "ref": ""},
   {"current_path": "hermes_cli.web_routers.profiles:get_active_profile_endpoint", "decision": "undecided", "handler": "GET /api/profiles/active", "kind": "http", "ref": ""},
