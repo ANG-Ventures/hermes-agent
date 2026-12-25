@@ -58,16 +58,16 @@ def orphans() -> list[Orphan]:
 
 def confirm(found: Iterable[Orphan]) -> list[Orphan]:
     """``found`` as is after a walk of our own; after a shared one, only the processes that are still the same
-    process, still init-parented and still in the same directory."""
+    process, still ours, still init-parented and still in the same directory."""
     found = list(found)
     if not _SHARING.get():
         return found
     from hermes_cli import kanban_db as kb
 
-    same = []
+    same, uid = [], os.getuid()  # windows-footgun: ok (the sweep returns early without getuid)
     for item in found:
         try:
-            if item.proc.is_running() and kb._init_parented(item.proc, item.proc.ppid()):
+            if item.proc.is_running() and item.proc.uids().real == uid and kb._init_parented(item.proc, item.proc.ppid()):
                 same.append(item)
         except (psutil.Error, OSError):
             continue

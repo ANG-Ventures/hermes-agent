@@ -21114,7 +21114,11 @@ def sweep_terminal_workspace_orphans(
     for card, procs in candidates.items():
         if not _is_terminal(card):
             continue
-        for proc, cwd, _real in kanban_orphan_scan.confirm(procs):
+        confirmed = kanban_orphan_scan.confirm(procs)
+        del terminal[card]  # the re-check took time: the card may have been reopened meanwhile
+        if not _is_terminal(card):
+            continue
+        for proc, cwd, _real in confirmed:
             try:
                 env_card = proc.environ().get("HERMES_KANBAN_TASK")
             except (psutil.Error, OSError):

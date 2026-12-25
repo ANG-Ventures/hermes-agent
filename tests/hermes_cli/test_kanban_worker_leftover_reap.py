@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -365,25 +366,50 @@ def test_a_process_that_left_the_workspace_after_the_shared_walk_is_not_reaped(c
     assert kb._pid_alive(leaves)
 
 
-def test_a_reused_pid_or_an_adopted_process_from_the_shared_walk_is_not_reaped(conn, tmp_path, walks):
-    """t_e4afdfa2: a shared walk is up to SHARE_SECONDS old; its pid may be another process by now, or have a parent."""
+def test_a_process_that_changed_since_the_shared_walk_is_not_reaped(conn, tmp_path, walks):
+    """t_e4afdfa2: a shared walk is up to SHARE_SECONDS old; its pid may be another process by now, or have
+    a parent, or run as another user."""
     class Reused(kb.psutil.Process):
         def is_running(self):  # what psutil answers when the pid's start time changed
             return False
 
+    class OtherUser(kb.psutil.Process):
+        def uids(self):  # it dropped its privileges: same pid and start time, no longer ours
+            return SimpleNamespace(real=os.getuid() + 1)
+
     root = tmp_path / "ws"
     tid = _done_card(conn)
     (root / tid).mkdir(parents=True)
-    reused = _spawn_orphan(root / tid)
+    reused, other = _spawn_orphan(root / tid), _spawn_orphan(root / tid)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=root / tid)
     try:
         cwd = os.path.realpath(root / tid)
         with scan.shared({}):
             scan._last = (scan._clock(), [scan.Orphan(Reused(reused), cwd, cwd),
+                                          scan.Orphan(OtherUser(other), cwd, cwd),
                                           scan.Orphan(kb.psutil.Process(child.pid), cwd, cwd)])
             assert kb.sweep_terminal_workspace_orphans(conn, root=root, grace=2.0, min_terminal_age=0,
                                                        notify=False) == {}
-        assert kb._pid_alive(reused) and child.poll() is None
+        assert kb._pid_alive(reused) and kb._pid_alive(other) and child.poll() is None
     finally:
         child.kill()
         child.wait()
+
+
+def test_a_card_reopened_during_the_recheck_keeps_its_process(conn, tmp_path, walks, monkeypatch):
+    root = tmp_path / "ws"
+    tid = _done_card(conn)
+    (root / tid).mkdir(parents=True)
+    pid = _spawn_orphan(root / tid)
+    confirm = scan.confirm
+
+    def reopen_meanwhile(found):
+        same = confirm(found)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+        return same
+
+    monkeypatch.setattr(scan, "confirm", reopen_meanwhile)
+    with scan.shared({}):
+        assert kb.sweep_terminal_workspace_orphans(conn, root=root, grace=2.0, min_terminal_age=0, notify=False) == {}
+    assert kb._pid_alive(pid)
