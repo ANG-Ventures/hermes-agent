@@ -51,11 +51,12 @@ import pytest
 
 # Injected per-write delay. Large enough to dwarf scheduler noise on a loaded
 # CI runner, small enough that the whole gate runs in a couple of seconds.
-INJECTED_REPLACE_DELAY_S = 0.5
+INJECTED_REPLACE_DELAY_S = 1.0
 
 # The loop must never be blocked longer than this by a mirror write.  One
-# injected write alone is 500ms, so a pre-fix run cannot hide under this.
-MAX_LOOP_BLOCK_MS = 150.0
+# injected write alone is 1000ms, so a pre-fix run cannot hide under this, and
+# a loaded runner's own stalls (189ms seen in the canary lane) do not reach it.
+MAX_LOOP_BLOCK_MS = 900.0
 
 
 class LoopLagMonitor:
@@ -190,9 +191,9 @@ def test_loop_lag_stays_bounded_across_per_turn_session_saves(tmp_path, monkeypa
     ``_persist_routing_data`` -> ``_save_sessions_json`` ->
     ``utils.files.atomic_replace`` -- from a
     coroutine on a live loop, with ``atomic_replace`` monkeypatched to block
-    for 500ms per call.
+    for 1000ms per call.
 
-    On the parent commit the loop stalls for ~500ms per turn boundary (the
+    On the parent commit the loop stalls for ~1000ms per turn boundary (the
     measured incident was 30s from real filesystem contention).  With the fix
     the write is handed to the mirror writer thread, so the loop never blocks.
     """
@@ -239,7 +240,7 @@ def test_loop_lag_stays_bounded_across_per_turn_session_saves(tmp_path, monkeypa
     assert not over_budget, (
         f"event loop blocked >{MAX_LOOP_BLOCK_MS:.0f}ms on {len(over_budget)} "
         f"occasions (worst {monitor.max_gap_ms:.1f}ms) across 5 per-turn "
-        "sessions.json saves with a 500ms atomic_replace. The per-turn mirror "
+        "sessions.json saves with a 1000ms atomic_replace. The per-turn mirror "
         "write must not run on the loop thread. Samples: "
         f"{[round(g, 1) for g in sorted(over_budget, reverse=True)[:5]]}"
     )
@@ -621,7 +622,7 @@ def test_loop_lag_stays_bounded_across_discord_alias_migration(tmp_path, monkeyp
     assert not over_budget, (
         f"event loop blocked >{MAX_LOOP_BLOCK_MS:.0f}ms on {len(over_budget)} "
         f"occasions (worst {monitor.max_gap_ms:.1f}ms) during the Discord "
-        "alias migration with a 500ms atomic_replace. The alias-retirement "
+        "alias migration with a 1000ms atomic_replace. The alias-retirement "
         "mirror write must go through _dispatch_sessions_json_save. Samples: "
         f"{[round(g, 1) for g in sorted(over_budget, reverse=True)[:5]]}"
     )

@@ -181,6 +181,13 @@ def test_rich_payload_is_linear_in_unclosed_backtick_runs():
     adapter._rich_message_payload(content)
     assert time.perf_counter() - started < 1.0
 
+    # The same runs on one line with text after it: a rescan of the tail from every run took 3 s.
+    half = adapter.RICH_MESSAGE_MAX_CHARS // 2
+    content = "#89\n" + "".join(runs)[: half - 5] + "\n" + "tail " * (half // 5)
+    started = time.perf_counter()
+    adapter._rich_message_payload(content)
+    assert time.perf_counter() - started < 1.0
+
 
 @pytest.mark.asyncio
 async def test_details_without_math_still_uses_rich_send():

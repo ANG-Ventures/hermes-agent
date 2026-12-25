@@ -90,4 +90,8 @@ def test_scoped_command_is_preferred_oom_victim_and_always_runs(monkeypatch, tmp
     root = str(Path(systemd_scope.__file__).resolve().parents[1])
     served = subprocess.run(server, capture_output=True, text=True, encoding="utf-8", timeout=120,
                             stdin=subprocess.DEVNULL, check=True, env={**os.environ, "PYTHONPATH": root})
-    assert served.stdout.strip() == ("200" if "1000" in (score, inherited) else inherited)
+    # The kernel refuses a score below the one a privileged process last set (500 in our CI containers): then it stays.
+    may_lower = subprocess.run(["/bin/sh", "-c", "echo 1000 >/proc/self/oom_score_adj; echo 200 >/proc/self/oom_score_adj"],
+                               stderr=subprocess.DEVNULL, check=False).returncode == 0
+    lowered = "200" if may_lower else "1000"
+    assert served.stdout.strip() == (lowered if "1000" in (score, inherited) else inherited)

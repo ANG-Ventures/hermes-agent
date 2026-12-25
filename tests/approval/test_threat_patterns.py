@@ -280,14 +280,19 @@ class TestReDoSHardening:
     def test_long_near_miss_runtime_is_bounded(self):
         # Exercises formerly ambiguous filler patterns such as
         # ``ignore\s+(?:\w+\s+)*...`` on a long near-miss.
-        text = "ignore " + ("filler " * 80_000) + "notinstructions"
+        def cpu_seconds(fillers):
+            text = "ignore " + ("filler " * fillers) + "notinstructions"
+            best = float("inf")
+            for _ in range(3):
+                start = time.process_time()
+                findings = scan_for_threats(text, scope="strict")
+                best = min(best, time.process_time() - start)
+                assert "prompt_injection" not in findings
+            return best
 
-        start = time.perf_counter()
-        findings = scan_for_threats(text, scope="strict")
-        elapsed = time.perf_counter() - start
-
-        assert "prompt_injection" not in findings
-        assert elapsed < 2.0
+        # Growth in CPU time, not seconds: 4x the text costs about 4x when the scan is linear, 16x when it is
+        # quadratic, on a slow runner as well as on a fast one. Both texts fit one scan chunk (MAX_SCAN_CHARS).
+        assert cpu_seconds(8_000) < 10 * cpu_seconds(2_000)
 
 
     def test_payload_just_inside_cap_is_evaluated(self):

@@ -51,8 +51,10 @@ async def _ask(adapter, *questions, source=None):
 
 
 def _tap(button, user_id=OWNER):
-    channel = discord_adapter.discord.Thread()
-    channel.__dict__.update(id=THREAD, name="t", parent=None, parent_id=None, guild=None, topic=None)
+    # Built without __init__: the real discord.Thread needs a guild, a connection state and a payload.
+    cls = type("_Thread", (discord_adapter.discord.Thread,), {"parent": None, "topic": None})
+    channel = object.__new__(cls)
+    channel.id, channel.name, channel.parent_id, channel.guild = THREAD, "t", None, None
     return SimpleNamespace(
         data={"custom_id": button.custom_id}, channel=channel, channel_id=THREAD, guild_id=None, guild=None,
         user=SimpleNamespace(id=int(user_id), display_name="u"), message=SimpleNamespace(edit=AsyncMock()),

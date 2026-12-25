@@ -32,7 +32,8 @@ def _standard_root(monkeypatch):
     pin for any other root is tested in test_gateway_migrate_backends_root_pin.py."""
     monkeypatch.setattr("hermes_cli.gateway_migrate_backends_plan._is_standard_root", lambda root: True)
 
-_READ_ONLY_SYSTEMCTL = {"show", "list-unit-files"}
+# is-system-running: the systemd check asks it only inside a container, as on our own CI runners.
+_READ_ONLY_SYSTEMCTL = {"show", "list-unit-files", "is-system-running"}
 _READ_ONLY_LAUNCHCTL = {"print"}
 
 

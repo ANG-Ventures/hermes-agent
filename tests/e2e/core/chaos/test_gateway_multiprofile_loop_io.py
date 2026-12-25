@@ -84,6 +84,8 @@ def _audit(gw: GatewayProc, op: str) -> dict:
     return event.data
 
 
+@pytest.mark.slow_test(400, reason="18 turns through a real six-profile gateway, each wait bounded by its own "
+                                    "TURN_DEADLINE_S; 42 s on 4 CPUs with the boot, over 60 s on one")
 def test_routed_turns_read_no_profile_file_on_the_event_loop(gateway):
     gw = gateway
     # Warm-up round: first contact (onboarding note, sessions created) and startup watchers settle.

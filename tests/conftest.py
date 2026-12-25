@@ -2042,7 +2042,7 @@ def _reset_hosted_room_task_progress():
     """
     yield
     mod = sys.modules.get("tui_gateway.hosted_room_member_activity")
-    if mod is not None:
+    if hasattr(mod, "_progress"):  # absent while another thread is still importing the module
         with mod._progress_lock:
             mod._progress.clear()
 

@@ -38,7 +38,8 @@ collected = RED ("repoint or record coverage_gap"). Skipped = RED unless
 and a reason. An input that names no test is RED too: an empty or unreadable
 registry or lane manifest, a row without ids, or a lane manifest that is missing
 from the tree or from `docs/sync/fork-canary-manifests.txt`. Every new lane manifest
-needs its own line there, in the same change, or the lane is red.
+needs its own line there, in the same change: the `canary scope` job fails the pull
+request that forgets it.
 Two shapes: `tests/fork_canaries` as one pytest process
 (`--group dir`: a canary that only passes or fails beside its neighbours shows up
 there), every other id one process per file (`--group files`, which CI splits with
@@ -75,8 +76,9 @@ branch itself authored whose subject says fix/restore/regress and that changes
 code outside `tests/` must touch a test file a registry entry names at the head,
 or carry `Canary-Exempt: <reason>` (printed, never silent). Both run in
 `.github/workflows/fork-canary-lane.yml`, on every pull request and on pushes to
-`main`, `sync/**` and `parity/**`. A red there is advisory (a warning on a green
-check) until the repository variable `FORK_CANARY_GATE` is `required`.
+`main`, `sync/**` and `parity/**`. On a sync PR a red canary lane fails its check, and
+the lander holds a landing on a failed check. Any other red there is advisory (a
+warning on a green check) until the repository variable `FORK_CANARY_GATE` is `required`.
 
 ## status
 

@@ -686,6 +686,45 @@ jobs:
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
 
+  # Tests that need the real discord.py, python-telegram-bot, slack-bolt, mautrix or mem0ai. The slices install none
+  # of them, so these tests skip there. The files are found by what they say they need (scripts/ci/messaging_lane.py),
+  # and a skip that names one of the libraries is RED here.
+  messaging-tests:
+    name: Run tests (messaging libraries)
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '["all", "messaging", "matrix", "mem0", "audio-io"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run the tests that need a messaging library
+        run: |
+          python3 scripts/ci/messaging_lane.py select > "$RUNNER_TEMP/messaging-files.txt"
+          mapfile -t files < "$RUNNER_TEMP/messaging-files.txt"
+          printf '%s\n' "${files[@]}"
+          scripts/run_tests.sh --junit-dir ci-junit "${files[@]}" -- -v
+          python3 scripts/ci/messaging_lane.py check ci-junit
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
+
   e2e:
     needs: [generate, placement]
     if: always() && !cancelled() && needs.generate.result == 'success' && inputs.e2e
@@ -1085,7 +1124,7 @@ jobs:
   # into a visible failure (spec §3.7).
   tests-complete:
     name: Tests complete
-    needs: [generate, placement, test, ptb-tests, e2e, e2e-upgrade-plan, e2e-upgrade]
+    needs: [generate, placement, test, ptb-tests, messaging-tests, e2e, e2e-upgrade-plan, e2e-upgrade]
     if: always()
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -1145,6 +1184,15 @@ jobs:
             exit 1
           fi
           echo "ptb-tests passed"
+      - name: Fail on skipped or failed messaging-library tests
+        env:
+          MESSAGING_RESULT: ${{ needs.messaging-tests.result }}
+        run: |
+          if [ "$MESSAGING_RESULT" != success ]; then
+            echo "::error::messaging-tests result=$MESSAGING_RESULT"
+            exit 1
+          fi
+          echo "messaging-tests passed"
       - name: Fail on skipped or failed e2e-upgrade shards
         # The upgrade shards are gated by inputs.e2e_upgrade (ci.yaml passes
         # the classifier's answer); when they were requested, a skip is a

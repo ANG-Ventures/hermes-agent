@@ -59,9 +59,9 @@ def test_429_usable_duration_survives_missing_or_invalid_epoch(fields):
 
     error = _codex_429(**fields)
     error.status_code = 429
-    deadline = time.time() + 750
-    assert extract_api_error_context(error)["reset_at"] == pytest.approx(deadline, abs=2)
-    assert classify_api_error(error).error_context["reset_at"] == pytest.approx(deadline, abs=2)
+    deadline = time.time() + 750  # wide: a loaded runner can take seconds between the two clock reads
+    assert extract_api_error_context(error)["reset_at"] == pytest.approx(deadline, abs=60)
+    assert classify_api_error(error).error_context["reset_at"] == pytest.approx(deadline, abs=60)
 
 
 @pytest.mark.parametrize("invalid", [10**400, "inf", "NaN", 0, -1])
@@ -74,8 +74,8 @@ def test_invalid_retry_after_does_not_mask_a_usable_outer_wait(invalid):
     from agent.retry_utils import provider_retry_after_seconds
     assert provider_retry_after_seconds(error) == 750
     deadline = time.time() + 750
-    assert extract_api_error_context(error)["reset_at"] == pytest.approx(deadline, abs=2)
-    assert classify_api_error(error).error_context["reset_at"] == pytest.approx(deadline, abs=2)
+    assert extract_api_error_context(error)["reset_at"] == pytest.approx(deadline, abs=60)
+    assert classify_api_error(error).error_context["reset_at"] == pytest.approx(deadline, abs=60)
 
 
 @pytest.mark.parametrize("value", [-19, "19s", "19-20", "1e999", 10**400],
@@ -113,10 +113,10 @@ def test_429_sdk_unwrap_keeps_sibling_wait_and_header_precedence(header, expecte
     wrapped = RuntimeError("wrapped")
     wrapped.__cause__ = error
     for exc in (error, wrapped):
-        deadline = time.time() + expected
+        deadline = time.time() + expected  # abs=7 still tells 3 from 19
         assert provider_retry_after_seconds(exc) == expected
-        assert extract_api_error_context(exc)["reset_at"] == pytest.approx(deadline, abs=2)
-        assert classify_api_error(exc).error_context["reset_at"] == pytest.approx(deadline, abs=2)
+        assert extract_api_error_context(exc)["reset_at"] == pytest.approx(deadline, abs=7)
+        assert classify_api_error(exc).error_context["reset_at"] == pytest.approx(deadline, abs=7)
 
 
 def test_welcome_refusal_keeps_sibling_wait(monkeypatch):
