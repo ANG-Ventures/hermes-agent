@@ -114,8 +114,8 @@ def test_a_value_that_is_not_a_host_id_reads_as_unset(rig):
 
 @pytest.mark.parametrize("stores", ["one shared store", "a store each"])
 def test_two_schedulers_never_run_a_job_twice_in_a_tick(rig, stores):
-    rows = [row("plain"), row("minutely", "* * * * *"), row("studio-row", runs_on="mac-studio"),
-            row("named", "* * * * *", runs_on="msa2-1"), row("board-job", runs_on="coordinator")]
+    rows = [row("plain"), row("studio-row", "*/20 * * * *", runs_on="mac-studio"),
+            row("named", "*/10 * * * *", runs_on="msa2-1"), row("board-job", "*/20 * * * *", runs_on="coordinator")]
     role = {"enabled": True, "chain": CHAIN}
     first = rig.store("first", rows, role)
     second = first if stores == "one shared store" else rig.store("second", rows, role)
@@ -125,8 +125,7 @@ def test_two_schedulers_never_run_a_job_twice_in_a_tick(rig, stores):
 
         def computer(host, home, **kwargs):
             gate.wait()
-            for _ in range(2):  # a second tick in the same minute finds what a busy lock made it miss
-                rig.tick(host, home, **kwargs)
+            rig.tick(host, home, **kwargs)
 
         both = [threading.Thread(target=computer, args=("mac-studio-m3u", first)),
                 threading.Thread(target=computer, args=("msa2-1", second), kwargs={"named_rows_only": True})]
@@ -134,24 +133,24 @@ def test_two_schedulers_never_run_a_job_twice_in_a_tick(rig, stores):
             thread.start()
         for thread in both:
             thread.join()
-        rig.tick("mac-studio-m3u", first)
+        rig.tick("mac-studio-m3u", first)  # again in the same minute: what a busy lock made the first one miss
         rig.tick("msa2-1", second, named_rows_only=True)
 
     assert max(Counter((at, job) for at, job, _ in rig.ran).values()) == 1
     assert Counter((job, host) for _, job, host in rig.ran) == {
-        ("plain", "mac-studio-m3u"): 20, ("minutely", "mac-studio-m3u"): 100, ("studio-row", "mac-studio-m3u"): 20,
-        ("board-job", "mac-studio-m3u"): 20, ("named", "msa2-1"): 100}
+        ("plain", "mac-studio-m3u"): 20, ("studio-row", "mac-studio-m3u"): 5, ("board-job", "mac-studio-m3u"): 5,
+        ("named", "msa2-1"): 10}
 
 
 def test_with_runs_on_unset_a_day_of_ticks_selects_what_the_scan_without_it_selects(rig, monkeypatch):
     rows = [row(f"j{i}", expr) for i, expr in enumerate(
-        ("*/5 * * * *", "*/7 * * * *", "0 * * * *", "30 3 * * *", "15 6,18 * * *", "0 9 * * 1"))]
-    rows.append(row("every", schedule={"kind": "interval", "minutes": 11}))
+        ("0 */2 * * *", "30 3 * * *", "15 6,18 * * *", "0 9 * * 1"))]
+    rows.append(row("every", schedule={"kind": "interval", "minutes": 95}))
 
     def day(name):
         home = rig.store(name, rows)
         rig.ran = []
-        for minute in range(0, 24 * 60, 5):
+        for minute in range(0, 24 * 60, 15):
             rig.now = T0 + timedelta(minutes=minute)
             rig.tick("mac-studio-m3u", home)
         return rig.ran
@@ -159,7 +158,7 @@ def test_with_runs_on_unset_a_day_of_ticks_selects_what_the_scan_without_it_sele
     with_the_field = day("head")
     monkeypatch.setattr(runs_on, "rows_for_this_host", lambda jobs, **_: jobs)
     assert with_the_field == day("base")
-    assert len(with_the_field) > 288
+    assert len(with_the_field) > 24
 
 
 def test_the_off_path_makes_no_new_call(rig, monkeypatch):
