@@ -1218,6 +1218,15 @@ class Searcher:
         """The first five of ``paths`` the read rules allow now: the names a hint shows."""
         return list(itertools.islice(itertools.filterfalse(self.read_refused, paths), 5))
 
+    def may_open(self, path: str) -> bool:
+        """Whether ``path`` is there and the read rules allow it. A link to nothing counts as refused: a profile
+        is known by its folder, so what the link leads to can only be judged while that exists: it is looked
+        for before and after the rules are asked."""
+        def there() -> bool:
+            return not self.shell.host_fs or os.path.exists(self.shell.native_path(path))
+
+        return there() and not self.read_refused(path) and there()
+
     def read_judged(self, path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
         """``read(path)``, and whether the read rules refuse that file. Asked before and after the read, so a link
         or a profile that changes meanwhile is caught, and on both spellings a mounted path has."""

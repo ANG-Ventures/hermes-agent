@@ -1299,7 +1299,7 @@ class ShellFileOperations(FileOperations):
         refused = self.searcher.read_check()
         names = self.searcher.whole_names(os.path.dirname(path) or ".", refused)
         variant = self._unicode_variant_match(path, names, refused)
-        if variant is not None and not self.searcher.read_refused(variant):
+        if variant is not None and self.searcher.may_open(variant):
             result = self.read_file(variant, offset=offset, limit=limit)
             note = (
                 f"Note: '{path}' not found byte-for-byte; resolved to "
@@ -1307,7 +1307,7 @@ class ShellFileOperations(FileOperations):
                 "encoding difference: NFC/NFD or special space/quote "
                 "characters).")
             result.hint = f"{note} {result.hint}" if result.hint else note
-            if not self.searcher.read_refused(variant):  # it may have become a refused file before it was opened
+            if self.searcher.may_open(variant):  # asked again: it may have become a refused file before it was opened
                 return result
         return self._suggest_similar_files(path, names, refused)
 

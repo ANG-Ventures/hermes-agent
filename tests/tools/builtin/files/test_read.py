@@ -450,9 +450,15 @@ def test_a_file_refused_since_the_listing_is_not_read_or_named(tmp_path, monkeyp
         return run(self, path, *args, **kwargs) if found is None else found
 
     monkeypatch.setattr(owner, name, with_new_profile)
+    opened = []
+    if moment == "listing":
+        read_file = ShellFileOperations.read_file
+        monkeypatch.setattr(ShellFileOperations, "read_file", lambda self, path, *args, **kwargs: (
+            opened.append(path), read_file(self, path, *args, **kwargs))[1])
     for miss in ("my notes.txt", "my\u00a0note.txt"):
         raw = read_file_tool(str(plain / miss), task_id=f"t-since-{lane}-{moment}")
         assert store.exists() and "SECRET" not in raw and "similar_files" not in raw, raw
+        assert not [path for path in opened if path.endswith("my\u00a0notes.txt")]
         if moment == "opening":
             break  # a near miss opens nothing
         shutil.rmtree(store.parent)
@@ -516,7 +522,8 @@ def test_patch_does_not_quote_a_file_that_cannot_be_read(tmp_path, monkeypatch, 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell"])
 @pytest.mark.parametrize("then", [
-    "*** Update File: {link}\n@@\n-A=1\n+A=2", "*** Delete File: {link}", "*** Update File: {link}\n@@\n-A=1\n-plain\n+x"])
+    "*** Update File: {link}\n@@\n-A=1\n+A=2", "*** Delete File: {link}", "*** Update File: {link}\n@@\n-A=1\n-plain\n+x",
+    "*** Update File: {link}\n@@\n-A=1\n+A=2\n*** Update File: {last}\n@@\n-z\n+y"])
 def test_patch_does_not_quote_a_refused_file_its_own_move_leads_to(tmp_path, monkeypatch, lane, then):
     """A relative link leads to the .env only once the patch has moved it, so each operation is judged when it runs."""
     _bind_local(monkeypatch, tmp_path)
@@ -528,10 +535,47 @@ def test_patch_does_not_quote_a_refused_file_its_own_move_leads_to(tmp_path, mon
     (old / "l").symlink_to("cfg")
     (new / ".env").write_text("A=1\nDB=SECRET-db\nC=3\n", encoding="utf-8")
     (new / "cfg").symlink_to(".env")
-    body = f"*** Move File: {old / 'l'} -> {new / 'l'}\n" + then.format(link=new / "l")
+    (tmp_path / "z.txt").write_text("z\n", encoding="utf-8")
+    body = f"*** Move File: {old / 'l'} -> {new / 'l'}\n" + then.format(link=new / "l", last=tmp_path / "z.txt")
     raw = patch_tool(patch=f"*** Begin Patch\n{body}\n*** End Patch", task_id=f"t-moved-{lane}")
     assert not (old / "l").is_symlink(), raw  # the move ran
     assert "SECRET" not in raw and "C=3" not in raw and _j(raw)["_withheld"], raw
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("moment", ["before the read", "during the read", "before the read, and back"])
+def test_patch_does_not_quote_a_file_swapped_for_a_refused_one_after_the_first_check(tmp_path, monkeypatch, moment):
+    _bind_local(monkeypatch, tmp_path)
+    env, target = tmp_path / ".env", tmp_path / "cfg.txt"
+    file_ops, read = file_tools._get_file_ops, ShellFileOperations._read_exact_bytes
+
+    def swap():
+        target.unlink(missing_ok=True)
+        target.symlink_to(env)
+
+    def file_ops_after_swap(task_id):  # the patch has judged its headers and waited for its locks
+        if moment != "during the read":
+            swap()
+        return file_ops(task_id)
+
+    def read_around_swap(self, path, *args, **kwargs):
+        if moment == "during the read":
+            swap()
+        found = read(self, path, *args, **kwargs)
+        if moment.endswith("back"):
+            target.unlink()
+            target.write_text("A=1\n", encoding="utf-8")
+        return found
+
+    monkeypatch.setattr(file_tools, "_get_file_ops", file_ops_after_swap)
+    monkeypatch.setattr(ShellFileOperations, "_read_exact_bytes", read_around_swap)
+    for edit in ({"path": str(target), "old_string": "A=1", "new_string": "A=2"},
+                 {"patch": f"*** Begin Patch\n*** Update File: {target}\n@@\n-A=1\n+A=2\n*** End Patch"}):
+        env.write_text("A=1\nDB=SECRET-db\n", encoding="utf-8")
+        target.unlink(missing_ok=True)
+        target.write_text("A=1\n", encoding="utf-8")
+        raw = patch_tool(**edit, task_id="t-swapped")
+        assert "SECRET" not in raw and _j(raw)["_withheld"], raw
 
 
 @pytest.mark.platforms("linux", "macos")
