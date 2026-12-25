@@ -54,11 +54,13 @@ def launch(tmp_path, monkeypatch):
         monkeypatch.setattr(dt, "_resolve_workspace_hint", lambda _p: str(tmp_path))
         monkeypatch.setattr(kbd, "_default_spawn", worker)
         monkeypatch.setattr("gateway.status.get_current_boot_id", lambda: "100:1.0")
+        parent = _fake_parent()  # the route recorded for the runner must be plain data
+        parent.model, parent.provider, parent.requested_provider = "m", "openrouter", "openrouter"
+        parent.base_url, parent.api_mode = "https://parent.invalid/v1", "chat_completions"
         tokens = set_session_vars(platform="discord", chat_id="1", session_key="agent:main:discord:dm:1",
                                   session_id="sess", profile=session_profile, async_delivery=True)
         try:
-            out = json.loads(dt.delegate_task(goal="write the report", background=True,
-                                              parent_agent=_fake_parent()))
+            out = json.loads(dt.delegate_task(goal="write the report", background=True, parent_agent=parent))
         finally:
             restore_session_vars(tokens)
         assert out["status"] == "dispatched", out
