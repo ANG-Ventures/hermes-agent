@@ -23,6 +23,7 @@ from tools.builtin.files.search import (
 )
 from tools.builtin.files import tool as file_tool
 from tools.builtin.files.tool import search_tool
+from tools.terminal_tool import record_session_cwd
 
 
 def _j(raw: str) -> dict:
@@ -947,18 +948,25 @@ def test_a_bad_pattern_or_glob_is_named_whatever_the_ripgrep_config(tmp_path, mo
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
-def test_a_shell_moved_by_another_task_does_not_show_a_refused_file(tmp_path, monkeypatch, lane):
-    """Tasks share one shell: a relative search runs where the last ``cd`` left it, not in this task's cwd."""
+@pytest.mark.parametrize("moved", ["task", "shell"])
+def test_a_relative_search_from_a_hermes_home_does_not_show_a_refused_file(tmp_path, monkeypatch, lane, moved):
+    """The task itself is in the home, or only the shared shell is: another task's ``cd`` left it there."""
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"
     (home / "vault").mkdir(parents=True)
     (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
     (home / "fine.txt").write_text("needle\n", encoding="utf-8")
-    ops = _lane_ops(monkeypatch, lane, f"t-moved-{lane}")
-    ops.shell.run(f"cd {ops.shell.quote(str(home))}")
+    (tmp_path / "work.txt").write_text("needle\n", encoding="utf-8")
+    task = f"t-moved-{lane}-{moved}"
+    ops = _lane_ops(monkeypatch, lane, task)
+    if moved == "task":
+        record_session_cwd(task, str(home))
+    else:
+        ops.shell.run(f"cd {ops.shell.quote(str(home))}")
+    seen = "fine.txt" if moved == "task" else "work.txt"
     for shape, context in _SHAPES:
-        raw = json.dumps(_search_shape(".", f"t-moved-{lane}", shape, context))
-        assert "fine.txt" in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
+        raw = json.dumps(_search_shape(".", task, shape, context))
+        assert seen in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -974,6 +982,7 @@ def test_a_cd_by_another_task_during_a_search_does_not_show_a_refused_file(tmp_p
     (ws / "work.txt").write_text("needle\n", encoding="utf-8")
     task = f"t-cd-{lane}-{moment}"
     ops = _lane_ops(monkeypatch, lane, task)
+    record_session_cwd(task, str(ws))
     real_search, real_rows, probes = ops.search, ops.searcher._run_rg_rows, []
 
     def search(*args, **kwargs):
