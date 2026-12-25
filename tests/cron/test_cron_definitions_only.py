@@ -80,6 +80,26 @@ def test_definitions_only_mirror(temp_home):
     assert cj.get_job(jid)["last_status"] == "ok"
 
 
+def test_agent_run_completion_id_never_reaches_jobs_json(temp_home):
+    """Every agent fire passes an execution id. Written into jobs.json, it is a key hermes-home calls runtime and
+    the runtime row lacks, so hermes-home's cron committer deferred every tick (t_c3c8b86f)."""
+    from cron import jobs as cj
+    from cron import runtime_state as rs
+
+    jid, owner = _claimed(cj, "agent-run")
+    cj.maybe_flush_runtime_mirror(force=True)
+    before = _jobs(temp_home).read_bytes()
+
+    assert cj.mark_job_run(jid, True, expected_fire_owner=owner, execution_id="run-1") is True
+    cj.maybe_flush_runtime_mirror(force=True)
+
+    assert _jobs(temp_home).read_bytes() == before
+    assert rs.read_all(temp_home / "cron")[jid]["canonical_completions"] == ["run-1"]
+    # still the idempotency key: a replayed completion is not a second run
+    assert cj.mark_job_run(jid, True, execution_id="run-1") is True
+    assert cj.get_job(jid)["repeat"]["completed"] == 1
+
+
 def test_b4_actual_tick_keeps_definitions_byte_stable(temp_home, monkeypatch):
     """B4: real tick/scan/advance/submit plus real claim/mark; execution boundary only is fake."""
     from concurrent.futures import ThreadPoolExecutor
