@@ -1137,10 +1137,16 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
-def _withhold_refused_content(result_dict: dict) -> None:
-    """Take the file's text out of a patch reply. The write rules let some files the read rules refuse be
+def _any_read_refused(path_to_resolved: dict) -> bool:
+    return any(get_read_block_error(resolved or path) for path, resolved in path_to_resolved.items())
+
+
+def _withhold_refused_content(result_dict: dict, refused: bool) -> None:
+    """Take the file's text out of a patch reply when ``refused``. The write rules let some files the read rules refuse be
     edited (a project ``.env``, ``auth.json``), but the diff and the near-match hints quote lines around the
     edit. An error keeps its first line and one line per file: neither holds file text."""
+    if not refused or str(result_dict.get("error")).startswith("Write denied:"):
+        return
     for key in ("diff", "lint", "lsp_diagnostics", "_hint"):
         result_dict.pop(key, None)
     if error := result_dict.get("error"):
@@ -1186,7 +1192,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
         # Asked before the patch runs: afterwards a deleted or moved link no longer leads to the file.
-        _read_refused = any(get_read_block_error(_path_to_resolved.get(_p) or _p) for _p in _paths_to_check)
+        _read_refused = _any_read_refused(_path_to_resolved)
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
@@ -1262,8 +1268,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
-        if _read_refused and not str(result_dict.get("error")).startswith("Write denied:"):
-            _withhold_refused_content(result_dict)
+        _withhold_refused_content(result_dict, _read_refused)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))

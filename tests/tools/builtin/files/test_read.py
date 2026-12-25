@@ -436,8 +436,8 @@ def test_look_alike_names_work_without_find(tmp_path, monkeypatch, lane):
         assert "SECRET" not in raw and "similar_files" not in raw and "File not found" in raw, raw
     (plain / ".RFNplain.txt").write_text("x\n", encoding="utf-8")
     (plain / "RFNplain.txt").write_text("x\n", encoding="utf-8")
-    (plain / "it\u2019s a.txt").write_text("fine\n", encoding="utf-8")
     assert _j(read_file_tool(str(plain / "RFNplai.txt"), task_id=task))["similar_files"] == [str(plain / "RFNplain.txt")]
+    (plain / "it\u2019s a.txt").write_text("fine\n", encoding="utf-8")
     assert "fine" in _j(read_file_tool(str(plain / "it's a.txt"), task_id=task))["content"]
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -462,7 +462,7 @@ def test_patch_does_not_quote_a_file_that_cannot_be_read(tmp_path, monkeypatch, 
         return patch_tool(path=str(target), old_string=old, new_string=new, task_id=task)
 
     missed = [replace("A=1\nDB=SECRE\nqqq", "x"), replace("C=3", "x"),
-              v4a(f"*** Update File: {target}\n@@\n-DB=SECRE\n+x")]
+              v4a(f"*** Update File: {target}\n@@\n-A=1\n-DB=SECXYZ\n-qqq\n+x")]
     assert all(_j(raw)["success"] is False and _j(raw)["_withheld"] for raw in missed), missed
     assert "hunk 1" in _j(missed[-1])["error"]
     landed = [replace("A=1", "A=2"), v4a(f"*** Update File: {target}\n@@\n-A=2\n+A=3")]

@@ -1068,7 +1068,7 @@ class Searcher:
                 f"for f in {root}/*; do if [ -e \"$f\" ] || [ -L \"$f\" ]; then printf '%s\\000' \"$f\"; fi; done; }}"
                 f" | {_SWAP_NUL_NEWLINE} | LC_ALL=C sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
             names = list(map(posixpath.basename, _split_names(listing.text)))
-        return [name for name in names if name.splitlines() == [name]]
+        return [name for name in names if name.splitlines() == [name] and not name.startswith(".")]  # dotglob
 
     def _path_not_found_result(self, path: str) -> SearchResult:
         """Error result for a missing search root, with nearby-entry suggestions."""
