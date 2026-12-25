@@ -29,6 +29,7 @@ def test_browser_setup_respects_provider_and_native_owner(monkeypatch, capsys, t
         patch('hermes_cli.browser_runtime.chromium_executable', side_effect=lambda **_kw: next(found)) as chromium,
         patch('hermes_constants.is_termux', return_value=False),
         patch('hermes_platform.host.runtime.is_termux', return_value=False),
+        patch('tools.browser_tool_install._running_in_docker', return_value=False),  # CI runners are containers
         patch('importlib.util.find_spec', return_value=object() if playwright else None),
         patch('shutil.which', return_value='/usr/bin/apt-get'),
         patch('pm.ensure') as ensure, patch('subprocess.run') as run,

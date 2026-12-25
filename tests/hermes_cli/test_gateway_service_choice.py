@@ -24,6 +24,8 @@ def supervisor(tmp_path, monkeypatch):
         profile.mkdir()
         # The fork refuses a host service for a home outside the account's Hermes tree; consent is the subject here.
         monkeypatch.setattr("hermes_cli.gateway_service_owner.home_may_install_service", lambda home: True)
+        monkeypatch.setattr("hermes_constants.is_container", lambda: False)  # CI runners are containers
+        monkeypatch.setattr(gateway, "is_container", lambda: False)
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setenv("HERMES_HOME", str(profile))
         runtime = home / "run"

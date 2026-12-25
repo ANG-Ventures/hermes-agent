@@ -114,6 +114,7 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setattr(main_dashboard, "_dashboard_cmdline_for_pid",
                         lambda pid: list(fake.procs[pid][1]) if pid in fake.procs else None)
     monkeypatch.setattr("hermes_cli._startup_fast.is_container_startup_environment", lambda: False)
+    monkeypatch.setattr("hermes_cli.gateway.is_container", lambda: False)  # CI runners are containers
     monkeypatch.setattr("hermes_cli.dashboard_procs._pid_environ", lambda pid: None)
     monkeypatch.setattr(main_dashboard, "_loaded_launchd_backend_jobs", list)
     # The fake table is the whole table: an empty one must not fall through to this machine's psutil table on

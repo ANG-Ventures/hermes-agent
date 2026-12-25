@@ -20,6 +20,7 @@ import pytest
 import hermes_yaml as yaml
 
 from plugins.dashboard_auth.basic import _verify_password, hash_password
+from hermes_constants import is_container
 from tests.hermes_cli.live_gateway import REPO_ROOT, free_port, home_env, live_gateway, run_cli, write_config
 
 pytestmark = pytest.mark.platforms("linux")
@@ -83,7 +84,8 @@ def test_the_password_is_stored_as_a_hash_with_a_signing_secret_and_never_shown(
     assert _verify_password(PASSWORD, section["password_hash"])
     assert PASSWORD not in result.stdout
     assert _files_holding(home, PASSWORD) == []
-    assert stat.S_IMODE((home / "config.yaml").stat().st_mode) == 0o600
+    if not is_container():  # in a container Hermes leaves file modes alone (config._secure_file)
+        assert stat.S_IMODE((home / "config.yaml").stat().st_mode) == 0o600
     assert "The gateway is running" not in result.stdout  # no gateway in this home
     assert "A gateway or hermes dashboard / hermes serve started from now on uses it." in result.stdout
 

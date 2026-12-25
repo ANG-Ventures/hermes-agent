@@ -65,12 +65,15 @@ def _run(tmp_path, monkeypatch, capsys, argv, previous_owner):
     for name, value in {"has_legacy_hermes_units": lambda: False, "has_conflicting_systemd_units": lambda: False,
                         "get_systemd_unit_path": lambda **k: unit, "_ensure_user_systemd_env": lambda: None,
                         "systemd_unit_is_current": lambda **k: True, "_ensure_linger_enabled": lambda: None,
+                        # CI runners are containers with no user systemd
+                        "is_container": lambda: False, "_preflight_user_systemd": lambda **k: None,
                         "_service_backend": lambda: "systemd", "_service_mgmt_blocked": lambda: False,
                         "_is_service_installed": lambda: True, "find_gateway_pids": lambda *a, **k: [],
                         "_wait_for_systemd_service_restart": lambda **k: True,
                         "_read_systemd_unit_properties": lambda *a, **k: {"MainPID": "0", "ActiveState": "inactive"},
                         "_run_systemctl": lambda args, **k: subprocess.CompletedProcess(args, 0, "", "")}.items():
         monkeypatch.setattr(gw, name, value, raising=False)
+    monkeypatch.setattr("hermes_constants.is_container", lambda: False)
     monkeypatch.setattr(owner, "home_may_install_service", lambda _home: True)  # fork: a tmp home may not own a service
     parser = argparse.ArgumentParser()
     build_gateway_parser(parser.add_subparsers(), cmd_gateway=cmd_gateway, cmd_proxy=print,
