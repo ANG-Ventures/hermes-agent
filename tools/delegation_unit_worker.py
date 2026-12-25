@@ -15,6 +15,7 @@ exception after step 2 -> ``fail_attempt`` with the traceback tail. Never exits 
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -24,6 +25,9 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+
+from hermes_cli.kanban_delegations_board import DELEGATIONS_BOARD
+from tools import delegation_report_keep, kanban_tools
 
 logger = logging.getLogger("tools.delegation_unit_worker")
 
@@ -73,6 +77,13 @@ def complete_card(task_id: str, summary: str, metadata: Optional[Dict[str, Any]]
     except Exception as exc:
         _log(f"card completion failed ({type(exc).__name__}: {exc}); the crash sweep parks it")
         return False
+
+
+def _keep_file(task_id: str, name: str, data: bytes) -> str:
+    """Attach one file a child left to this unit's card, as ``kanban_attach`` does; the path of the stored copy."""
+    said = json.loads(kanban_tools._store_attachment(DELEGATIONS_BOARD, task_id, name, data, None))
+    listed = json.loads(kanban_tools._handle_attachments({"task_id": task_id, "board": DELEGATIONS_BOARD}))
+    return next(a["stored_path"] for a in listed["attachments"] if a["id"] == said["attachment_id"])
 
 
 class _Beat(threading.Thread):
@@ -362,6 +373,9 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
 
     child_hosts: list = []  # where each child's commands ran; the card's run names only this process's host
     delegate_pool_placement.child_host_recorder = child_hosts.append
+    # In the runner's own context: a grandchild ends inside its parent's, which may not write the board.
+    own = contextvars.copy_context()
+    delegation_report_keep.file_keeper = lambda name, data: own.copy().run(_keep_file, task_id, name, data)
     try:
         _isolate_process_checkpoint(task_id)
         # A fresh process: the gateway's per-home plugin manager (and its config.yaml shell hooks)
@@ -418,6 +432,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     finally:
         beat.stop.set()
         delegate_pool_placement.child_host_recorder = None
+        delegation_report_keep.file_keeper = None
     complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
                                     "child_placement": [o._asdict() for o in child_hosts]})
     return 0

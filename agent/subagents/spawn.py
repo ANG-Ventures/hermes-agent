@@ -2778,7 +2778,7 @@ def _run_single_child(
         if _route is not None:
             entry_dict["route"] = _route
         _attach_worktree(entry_dict)
-        _left = hand_back(getattr(child, "_pool_lease", None))
+        _left = hand_back(getattr(child, "_pool_lease", None), entry_dict.get("summary"))
         if _left:
             entry_dict["workspace_left"] = _left
         run.settle(entry_dict)

@@ -55,6 +55,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tu
 
 from hermes_cli.managed_scope import pinned_terminal_backend
 from tools.delegation_output_check import missing_output_location
+from tools.delegation_report_keep import keep_report
 
 logger = logging.getLogger(__name__)
 
@@ -845,9 +846,10 @@ def _size(n: int) -> str:
     return ""
 
 
-def hand_back(lease: Optional[PoolLease]) -> Optional[str]:
+def hand_back(lease: Optional[PoolLease], final_message: object = None) -> Optional[str]:
     """Date the finished child's workspace for deletion and return the line its parent reads: what is left, where, until
-    when and how to copy it out. None without a lease or when no file is left. Bounded, never raises."""
+    when and how to copy it out, after the line naming the kept copy of its report (:func:`keep_report`). None without
+    a lease or when no file is left. Bounded, never raises."""
     if not isinstance(lease, PoolLease) or lease.pool_host is None or not lease.workspace:
         return None
     lease._handed_back = True
@@ -867,25 +869,32 @@ def hand_back(lease: Optional[PoolLease]) -> Optional[str]:
         return None
     count = f"{'' if left['whole'] else 'at least '}{left['files']} files, {_size(left['bytes'])}"
     day = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(until))
-    return (f"FILES LEFT on {lease.host} in {lease.workspace}: {count}. That folder is temporary and will be deleted after "
-            f"{day}, sooner if the disk fills. Copy out what you need: {copy}")
+    kept = keep_report(lease, final_message)
+    return (f"{kept}\n" if kept else "") + (
+        f"FILES LEFT on {lease.host} in {lease.workspace}: {count}. That folder is temporary and will be deleted after "
+        f"{day}, sooner if the disk fills. Copy out what you need: {copy}")
 
 
 def _mark_workspace(lease: PoolLease, until: float) -> dict:
+    left = run_on_host(lease, _HAND_BACK_SCRIPT, lease.workspace, f"{until:.0f}", timeout=_HAND_BACK_TIMEOUT_S)
+    return {"files": int(left["files"]), "bytes": int(left["bytes"]), "whole": bool(left["whole"])}
+
+
+def run_on_host(lease: PoolLease, script: str, *args: str, timeout: float) -> dict:
+    """Run a Python script on the leased host under its reservation; the JSON object on its last output line."""
     # health: allow PLC0415 -- the kanban modules load only when a child was placed
     from hermes_cli.kanban_worker_pool import _ssh_argv
     # health: allow PLC0415 -- the terminal backends import the tools package
     from terminal_backends.local import build_subprocess_env
     env = build_subprocess_env(scrub_secrets=False, inherit_profile_home=False)
     env["ALLOC_RESERVATION"] = lease.reservation_id
-    cmd = f"python3 -c {shlex.quote(_HAND_BACK_SCRIPT)} {shlex.quote(lease.workspace)} {until:.0f}"
+    cmd = f"python3 -c {shlex.join([script, *args])}"
     r = subprocess.run(_ssh_argv(lease.pool_host, cmd),  # ty: ignore[invalid-argument-type] -- a PoolHost, typed loosely
                        capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=_HAND_BACK_TIMEOUT_S, stdin=subprocess.DEVNULL, env=env)
+                       errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, env=env)
     if r.returncode:
         raise RuntimeError(f"rc {r.returncode}: {r.stderr.strip()[:200]}")
-    left = json.loads(r.stdout.strip().splitlines()[-1])
-    return {"files": int(left["files"]), "bytes": int(left["bytes"]), "whole": bool(left["whole"])}
+    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 def release(lease: Optional[PoolLease]) -> None:
