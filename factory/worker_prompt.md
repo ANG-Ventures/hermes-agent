@@ -57,10 +57,11 @@ to you: tests may listen there). A tool that needs anything else fails; work aro
 - The result (§7) goes to `$FACTORY_OUT/result.json`, with `pr_number` null.
 - The write scope is enforced after you exit: the job lists every path the branch changes against the default branch
   and every path each of your commits touches, and compares them with `## Write scope`. One path outside it, or a merge
-  commit, turns the run into `blocked` and nothing is pushed. So does any path under `.github/workflows/`, even a
-  granted one: the job's token cannot push it, so leave it out and say so (`blocked` when an AC needs it).
-  The job reads the section as `factory/write_scope.py`
-  does: each line is blank, the first-line `Repo:` line, or one entry `- <path or glob>` (`* ` and `+ ` also mark
+  commit, turns the run into `blocked` and nothing is pushed. So does a commit of yours that touches a path under
+  `.github/workflows/`, even a granted path or a change you revert later: the job's token cannot push it, so leave it
+  out and say so (`blocked` when an AC needs it). A workflow change already on the branch when the job started does
+  not block by this rule, but its path must still be in the write scope section like any other path.
+  The section is read strictly: each line is blank, the first-line `Repo:` line, or one entry `- <path or glob>` (`* ` and `+ ` also mark
   one; backticks optional; a file is granted by its path, a directory by a trailing slash or `/**`; a backticked `**`
   is every path), optionally followed by one `(note)`. The job does not
   enforce the note; the reviewer does. Any other line in the section, or `<!--` anywhere, refuses the whole issue.
