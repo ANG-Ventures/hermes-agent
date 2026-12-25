@@ -283,7 +283,7 @@ def resolve_and_repair_transcript_batch(
             # Legacy dict (no digest) over a blank assistant row: the interrupted-stream repair. Fill the row
             # from live content with a content-only CAS and never adopt the blank row onto the live dict.
             wrote = conn.execute(
-                "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND content IS ?",
+                "UPDATE messages SET content = ? WHERE id = ? AND session_id = ? AND content IS ?",  # sidecar-exempt: fills a blank row; a sidecar there is what was sent
                 (encode_content_fn(msg.get("content")), target_id, session_id, target_row["content"]),
             ).rowcount > 0
         else:

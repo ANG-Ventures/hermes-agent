@@ -387,9 +387,10 @@ gateway:
     owner_ids:            # empty (default) = off
       discord: "123456789012345678"
       telegram: "987654321"
+      imessage: ["+15551234567", "me@example.com"]   # only on a host with a text store
 ```
 
-- Any message, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
+- Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
   So does input from the desktop app, web dashboard, CLI or API server. What a client sends by itself does not count, and
   neither does a request that was refused. Opening a chat in the terminal or web dashboard without typing does not count.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
@@ -399,6 +400,11 @@ gateway:
   Matrix, the API server and webhooks can; Discord cannot while the bot is in a voice channel,
   and Telegram cannot in [webhook mode](telegram.md#webhook-mode). Discord, Telegram and
   Matrix each need an id in `owner_ids` if a gateway uses them.
+- iMessages and SMS from him count when the host keeps a text store (`var/text-portal/text.db` under the root home).
+  `imessage` then needs his phone number with country code and the e-mail address of his Apple account. Nothing is sent
+  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind. A text can take a minute to
+  reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
+  texts on to the Mac.
 - Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
   nothing is sent.
 - To stop it at once, create `state/owner-reach/OFF` under the root home. It is checked before every text and call.

@@ -561,16 +561,46 @@ _READ_DENIED_DIRS += tuple(
 
 # Skill-hub cache under every Hermes home: third-party text, a prompt-injection carrier.
 _SKILL_HUB_CACHE = os.path.join("skills", ".hub")
+_SKILL_HUB_REASON = (
+    "is an internal Hermes cache file and cannot be read directly to prevent "
+    "prompt injection. Use the skills_list or skill_view tools instead.")
 
 
-def read_denied_places() -> list[Path]:
-    """Every file and folder ``get_read_block_error`` refuses by location, under each Hermes home. A search
-    leaves them out of its walk. Not listed, because they have no fixed place: env file names
-    (``_BLOCKED_PROJECT_ENV_BASENAMES``, anywhere on disk) and device or process files."""
+class DeniedPlaces:
+    """What the read rules refuse by location, resolved once for a caller that checks many paths. ``files`` are
+    refused by themselves (a folder of that name can be searched), ``trees`` with everything below them."""
+
+    def __init__(self, files: list[Path], trees: list[tuple[Path, str, str]]) -> None:
+        self.files, self.trees = files, [tree[0] for tree in trees]
+        self._file_keys = {deny_key(path) for path in files}
+        self._tree_reasons: dict[str, tuple[str, str]] = {}
+        for path, itself, inside in trees:
+            self._tree_reasons.setdefault(deny_key(path), (itself, inside))
+
+    def tree_reason(self, resolved: Path) -> Optional[str]:
+        """Why ``resolved`` is refused as one of ``trees`` or as something below one."""
+        for path in (resolved, *resolved.parents):
+            if reasons := self._tree_reasons.get(deny_key(path)):
+                return reasons[path != resolved]
+        return None
+
+    def reason(self, resolved: Path) -> Optional[str]:
+        if deny_key(resolved) in self._file_keys:
+            return ("is a Hermes credential store and cannot be read directly. Provider tools "
+                    "consume these credentials through internal channels." + _DID_SUFFIX)
+        return self.tree_reason(resolved)
+
+
+def read_denied_places() -> DeniedPlaces:
+    """Everything ``get_read_block_error`` refuses by location, under each Hermes home. Not in it, because
+    they have no fixed place: env file names (``_BLOCKED_PROJECT_ENV_BASENAMES``, anywhere on disk) and
+    device or process files."""
     homes = _credential_store_dirs()
-    names = (*_CREDENTIAL_FILE_NAMES, *(entry[0] for entry in _READ_DENIED_DIRS))
-    return [*_resolve_each(home / name for home in homes for name in names),
-            *(home / _SKILL_HUB_CACHE for home in homes)]
+    return DeniedPlaces(
+        _resolve_each(home / name for home in homes for name in _CREDENTIAL_FILE_NAMES),
+        [*((home / _SKILL_HUB_CACHE, _SKILL_HUB_REASON, _SKILL_HUB_REASON) for home in homes),
+         *((place, itself + _DID_SUFFIX, inside + _DID_SUFFIX) for name, itself, inside in _READ_DENIED_DIRS
+           for place in _resolve_each(home / name for home in homes))])
 
 
 # Device/fd paths whose reads hang the process. Checked by path only — no I/O.
@@ -611,7 +641,7 @@ def is_project_env_basename(name: str) -> bool:
     return name.casefold() in _BLOCKED_PROJECT_ENV_BASENAMES
 
 
-def get_read_block_error(path: str) -> Optional[str]:
+def get_read_block_error(path: str, places: Optional[DeniedPlaces] = None) -> Optional[str]:
     """Return an error message when a read targets a denied Hermes path.
 
     Blocked: device/fd/proc files that hang reads or leak process state (``/dev/zero``,
@@ -623,6 +653,8 @@ def get_read_block_error(path: str) -> Optional[str]:
     Callers that resolve relative paths against a non-process cwd (e.g.
     ``TERMINAL_CWD``) MUST pass an absolute path: ``resolve()`` here anchors at
     the process cwd, so a relative ``"auth.json"`` would miss the denylist.
+
+    ``places``: a ``read_denied_places()`` taken once, for a caller that checks many paths.
     """
     # NT/device-namespace check runs on the RAW string, before resolve():
     # on Windows, resolving \??\UNC\host\share (or \\?\UNC\, GLOBALROOT)
@@ -636,32 +668,13 @@ def get_read_block_error(path: str) -> Optional[str]:
     local = local_drive_spelling(path)
     lexical = sandbox_lexical_path(local)
     resolved = Path(lexical) if lexical is not None else Path(local).expanduser().resolve()
-    hermes_dirs = _credential_store_dirs()
-    reason = None
     if is_blocked_device_path(os.path.expanduser(local)) or is_blocked_device_path(str(resolved)):
         reason = (
             "is a device or process file: reading it can hang or leak process state "
             "(environment, command line, memory layout)." + _DID_SUFFIX
         )
-    elif any(deny_path_under(resolved, hd / _SKILL_HUB_CACHE) for hd in hermes_dirs):
-        reason = (
-            "is an internal Hermes cache file and cannot be read directly to prevent "
-            "prompt injection. Use the skills_list or skill_view tools instead."
-        )
-    elif any(deny_key(resolved) in map(deny_key, _resolve_each(hd / name for hd in hermes_dirs))
-             for name in _CREDENTIAL_FILE_NAMES):
-        reason = (
-            "is a Hermes credential store and cannot be read directly. Provider tools "
-            "consume these credentials through internal channels." + _DID_SUFFIX
-        )
     else:
-        for subdir, dir_msg, file_msg in _READ_DENIED_DIRS:
-            for blocked_dir in _resolve_each(hd / subdir for hd in hermes_dirs):
-                if deny_path_under(resolved, blocked_dir):
-                    reason = (dir_msg if deny_key(resolved) == deny_key(blocked_dir) else file_msg) + _DID_SUFFIX
-                    break
-            if reason:
-                break
+        reason = (places or read_denied_places()).reason(resolved)
         if reason is None and is_project_env_basename(resolved.name):
             reason = (
                 "is a secret-bearing environment file and cannot be read to prevent credential "

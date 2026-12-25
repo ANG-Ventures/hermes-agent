@@ -1,61 +1,254 @@
 """What a search leaves out because the read rules refuse it, in the words of rg and find.
 
 The engine must not read such a file at all: dropping its rows afterwards costs time per match, and a full
-output buffer or an early stop would show that there were some. What no path can state is left to the check on
-every row (``search._read_allowed``): device and process files, an env name spelled with a Unicode letter that
-folds to ASCII, and files reached through a link (a ``--follow`` in the user's ripgrep config).
+output buffer or an early stop would show that there were some. It must leave out nothing else: a folder that
+has the name of a refused file (a ``.env`` virtualenv) is searched. What no path can state is left to the check
+on every row (``search._read_allowed``): device and process files, and files reached through a link (a
+``--follow`` in the user's ripgrep config).
 """
 
-import fnmatch
+import functools
+import math
 import os
 import re
 import sys
-from typing import TYPE_CHECKING, Optional
+import time
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 from agent.file_safety import (
-    _BLOCKED_PROJECT_ENV_BASENAMES, _resolve_target, deny_key, get_read_block_error, read_denied_places)
+    _BLOCKED_PROJECT_ENV_BASENAMES, DeniedPlaces, _resolve_target, deny_key, get_read_block_error,
+    read_denied_places)
 
 if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
 
-# The file names the read rules refuse anywhere, as globs that match them in any case.
-REFUSED_NAME_GLOBS = [re.sub("[a-z]", lambda c: f"[{c[0]}{c[0].upper()}]", name)
-                      for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES)]
-# A file type, not a glob: a glob would also skip a readable folder of that name (a ``.env`` virtualenv).
-# A ``file_glob`` outranks a file type: see ``rg_refused_args``.
-_REFUSED_TYPE = [*(f"--type-add 'refusedenv:{name}'" for name in REFUSED_NAME_GLOBS), "--type-not refusedenv"]
+_SEARCH_SECONDS = 60
+_CHECK_SHARE = 60  # an engine run leaves a sixtieth of its time, to check the rows of a run that was cut short
 _FOLDS_CASE = sys.platform in ("darwin", "win32")  # as ``deny_key`` compares
 
 
-def _may_name_refused(file_glob: str) -> bool:
-    """Whether ``file_glob`` could select a file of a refused name. Braces, classes and escapes count as yes."""
-    last = file_glob.casefold().rsplit("/", 1)[-1]
-    return bool(re.search(r"[\[{\\]", last)) or any(
-        fnmatch.fnmatchcase(name, last) for name in _BLOCKED_PROJECT_ENV_BASENAMES)
+class SearchCall:
+    """One search: the paths it must not return (``refused``; None: the caller has no read rules), the refused
+    places, resolved once, and the ``deadline`` for all of it, hints included."""
+
+    def __init__(self, refused: Optional[Callable[[str], bool]] = None, places: Optional[DeniedPlaces] = None) -> None:
+        self.refused = refused
+        self.deadline = time.monotonic() + _SEARCH_SECONDS
+        self._places = places
+        self._below: dict[str, Optional[list[str]]] = {}
+
+    @property
+    def places(self) -> DeniedPlaces:
+        if self._places is None:
+            self._places = read_denied_places()
+        return self._places
+
+    def refuses(self, path: str) -> bool:
+        return self.refused is not None and self.refused(path)
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+    def seconds(self, limit: float) -> int:
+        """How long a command may take that would get ``limit`` on its own."""
+        return max(1, math.ceil(min(limit, self.deadline - time.monotonic())))
+
+    def below(self, shell: "Shell", root: str) -> Optional[list[str]]:
+        """``refused_below``, asked once per root."""
+        if root not in self._below:
+            self._below[root] = refused_below(shell, root, self.places)
+        return self._below[root]
 
 
-def _below(root: str, relative: str) -> str:
-    """The path an engine prints for ``relative`` below the search ``root`` it was given."""
-    return f"{root.rstrip('/')}/{relative}"
+def engine_seconds(deadline: float, limit: float) -> int:
+    """How long an engine run may take when it and its read checks must end by ``deadline``, ``limit`` in all."""
+    return max(1, math.ceil(deadline - time.monotonic() - limit / _CHECK_SHARE))
 
 
-def refused_below(shell: "Shell", root: str) -> Optional[list[str]]:
-    """The refused places below ``root``, relative to it; None when ``root`` itself is refused."""
+# --- places -------------------------------------------------------------------------------------
+
+
+def _kinds(shell: "Shell", paths: list[str]) -> list[str]:
+    """``d`` for a folder, ``f`` for anything else that exists, ``-`` for nothing. A path the backend gives no
+    answer for counts as ``f``: it is left out of the search."""
+    if shell.host_fs:
+        return ["d" if os.path.isdir(path) else "f" if os.path.lexists(path) else "-" for path in paths]
+    if not paths:
+        return []
+    asked = "\n".join(path if "\n" not in path else "" for path in paths)  # an empty line gets no answer
+    reply = shell.run(
+        "__n=0; while IFS= read -r __p || [ -n \"$__p\" ]; do if [ -z \"$__p\" ]; then :; "
+        "elif [ -d \"$__p\" ]; then echo \"place $__n d\"; "
+        "elif [ -e \"$__p\" ] || [ -L \"$__p\" ]; then echo \"place $__n f\"; else echo \"place $__n -\"; fi; "
+        "__n=$((__n + 1)); done", cwd=shell.lookup_cwd(), timeout=10, stdin_data=asked)
+    answers = dict(re.findall(r"^place (\d+) ([df-])\r?$", reply.stdout or "", re.MULTILINE))
+    return [answers.get(str(n), "f") for n in range(len(paths))]
+
+
+def refused_below(shell: "Shell", root: str, places: DeniedPlaces) -> Optional[list[str]]:
+    """The refused files and folders below ``root``, relative to it; None when ``root`` itself is refused."""
     native = shell.native_path(root)
-    if get_read_block_error(native) and not (shell.host_fs and os.path.isdir(native)):
-        return None
     target = _resolve_target(native)
     if target is None:
         return []
+    if get_read_block_error(native, places) and (places.tree_reason(target) or _kinds(shell, [native]) != ["d"]):
+        return None
     top = [deny_key(part) for part in target.parts]
-    found = []
-    for place in read_denied_places():
-        parts = [deny_key(part) for part in place.parts]
-        if top[:len(parts)] == parts:
+    # A folder that has the name of a refused file is not refused, nor is what it holds.
+    inside = [(place, wanted) for group, wanted in ((places.files, "f"), (places.trees, "df")) for place in group
+              if len(place.parts) > len(top) and [deny_key(part) for part in place.parts[:len(top)]] == top]
+    kinds = _kinds(shell, [str(place) for place, _ in inside])
+    return list(dict.fromkeys(
+        "/".join(place.parts[len(top):]) for (place, wanted), kind in zip(inside, kinds) if kind in wanted))
+
+
+def _below(root: str, relative: str) -> set[str]:
+    """The path an engine prints for ``relative`` below the search ``root`` it was given: the root stays as it
+    is (``home//`` gives ``home//auth.json``), except in an engine that trims it."""
+    return {root + relative if root.endswith("/") else f"{root}/{relative}", f"{root.rstrip('/')}/{relative}"}
+
+
+def _as_rg_matches(path: str, cwds: Iterable[str]) -> list[str]:
+    """The forms in which rg can hold ``path`` against a glob. It takes a leading ``./`` off, more than once,
+    and its own directory, as bytes: from ``/x``, ``/xhome/a`` is matched as ``home/a``."""
+    forms = [path]
+    for form in forms:  # grows while it is read
+        shorter = [form[2:]] if form.startswith("./") else []
+        for cwd in cwds:
+            if form.startswith(cwd):
+                shorter += [form[len(cwd):], form[len(cwd):].removeprefix("/")]
+        forms += [text for text in dict.fromkeys(shorter) if text and text not in forms]
+    return forms
+
+
+def _rg_literal(text: str) -> str:
+    """A glob for ``text`` itself. rg matches a class byte by byte, so only ASCII can stand in one; braces keep
+    a wide space at the end, which rg would trim."""
+    return re.sub(r"[\[\]*?{}\\\s]", lambda c: f"[{c[0]}]" if c[0].isascii() else f"{{{c[0]}}}", text)
+
+
+# --- names --------------------------------------------------------------------------------------
+
+
+@functools.cache
+def _refused_spellings() -> list[tuple[str, ...]]:
+    """The file names the read rules refuse anywhere, in every spelling that folds to one: per position the
+    characters it can have, several only for ASCII letters (``ſ`` folds to ``s`` and ``ﬆ`` to ``st``)."""
+    odd = [(char, char.casefold()) for char in map(chr, range(0x80, 0x10000)) if char.casefold().isascii()]
+
+    def spell(rest: str) -> list[tuple[str, ...]]:
+        if not rest:
+            return [()]
+        steps = [("".join(sorted({rest[0], rest[0].upper()})), 1)]
+        steps += [(char, len(folded)) for char, folded in odd if rest.startswith(folded)]
+        return [(chars, *tail) for chars, length in steps for tail in spell(rest[length:])]
+
+    return [spelling for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES) for spelling in spell(name)]
+
+
+def _name_glob(positions: Iterable[str]) -> str:
+    return "".join(chars if len(chars) == 1 else f"[{chars}]" for chars in positions)
+
+
+@functools.cache
+def refused_name_globs() -> list[str]:
+    """``_refused_spellings`` as globs that rg, find and grep read alike, in any locale."""
+    return [_name_glob(spelling) for spelling in _refused_spellings()]
+
+
+_GLOB_TOKEN_RE = re.compile(r"\\(?P<escaped>.)|(?P<cls>\[[!^]?\]?[^\]]*\])|(?P<stars>\*+)|(?P<char>[^\\\[])", re.DOTALL)
+_MOST_GLOBS = 300  # past this many, a file_glob is answered with ``refused_name_globs`` as they are
+
+
+def _without_braces(glob: str) -> Optional[list[list[str]]]:
+    """Every sequence of tokens ``glob`` stands for (``{a,b}*`` is ``a*`` and ``b*``); None when rg refuses it
+    or there are too many. An empty alternative counts for nothing, as in rg."""
+    outer: list[tuple[list[list[str]], list[list[str]]]] = []
+    done: list[list[str]] = []
+    now: list[list[str]] = [[]]
+    at = 0
+    while at < len(glob):
+        match = _GLOB_TOKEN_RE.match(glob, at)
+        if match is None or len(now) + len(done) > _MOST_GLOBS:
             return None
-        if parts[:len(top)] == top and (not shell.host_fs or os.path.lexists(place)):
-            found.append("/".join(place.parts[len(top):]))
-    return found
+        at, token = match.end(), match[0]
+        if token == "{":
+            outer.append((done, now))
+            done, now = [], [[]]
+        elif token == "," and outer:
+            done, now = done + now, [[]]
+        elif token == "}":
+            if not outer:
+                return None
+            options = [option for option in done + now if option] or [[]]
+            done, before = outer.pop()
+            now = [[*start, *option] for start in before for option in options]
+        else:
+            token = "/" if token == "\\/" else "*" if token.startswith("***") else token
+            now = [[*start, token] for start in now]
+    return None if outer else now
+
+
+def _token_bytes(token: str) -> list[Optional[set[int]]]:
+    """The bytes a token can match, per byte of the name (None: any), as rg's byte-wise globs have it."""
+    if token == "?":
+        return [None]
+    if token[0] != "[" or len(token) == 1:
+        return [{byte} for byte in token[-1].encode("utf-8", "surrogateescape")]
+    inner = token[1:-1]
+    negated = inner[:1] in ("!", "^")
+    members: set[int] = set()
+    for low, dash, high in re.findall(r"(.)(?:(-)(.))?", inner[negated:], re.DOTALL):
+        first, last = low.encode("utf-8", "surrogateescape"), (high or low).encode("utf-8", "surrogateescape")
+        members.update((*first, *last), range(first[-1], last[0] + 1) if dash else ())
+    return [set(range(256)) - members if negated else members]
+
+
+def _names_in_both(tokens: list[str], spelling: tuple[str, ...]) -> set[tuple[str, ...]]:
+    """What the glob ``tokens`` and ``spelling`` both match, as spellings (of bytes, written as Latin-1)."""
+    wanted = [want for token in tokens for want in (["*"] if token[0] == "*" else _token_bytes(token))]
+    name = [part for chars in spelling
+            for part in ([chars] if len(chars) > 1 else chars.encode("utf-8").decode("latin-1"))]
+
+    @functools.cache
+    def meet(at: int, pos: int) -> frozenset[tuple[str, ...]]:
+        if at == len(wanted):
+            return frozenset([()] if pos == len(name) else [])
+        want = wanted[at]
+        if want == "*":
+            longer = meet(at, pos + 1) if pos < len(name) else ()
+            return meet(at + 1, pos) | {(name[pos], *tail) for tail in longer}
+        common = "".join(c for c in name[pos] if want is None or ord(c) in want) if pos < len(name) else ""
+        return frozenset((common, *tail) for tail in meet(at + 1, pos + 1)) if common else frozenset()
+
+    return set(meet(0, 0))
+
+
+def _refused_in_glob(file_glob: str) -> list[str]:
+    """rg globs that take back the refused names ``file_glob`` selects, and nothing else: a ``file_glob``
+    outranks a file type. The last one lets the folders ``file_glob`` had selected in again, since no glob
+    can mean files only."""
+    # rg reads a glob as a line of a .gitignore, without the spaces at its end.
+    line = file_glob if file_glob.endswith("\\ ") else file_glob.rstrip()
+    if not line or line[0] in "!#" or line[-1] == "/":
+        return []
+    anchored = "/" in line
+    texts = _without_braces(line.removeprefix("/"))
+    globs: dict[str, None] = {}
+    for tokens in texts or ():
+        split = len(tokens) - tokens[::-1].index("/") if "/" in tokens else 0
+        folder, last = "".join(tokens[:split]), tokens[split:]
+        if last == ["**"] and anchored:
+            folder += "**/"  # ``src/**`` reaches every depth
+        for spelling in _refused_spellings():
+            globs.update((f"!{'/' * anchored}{folder}" + _name_glob(both).encode("latin-1").decode("utf-8"), None)
+                         for both in sorted(_names_in_both(last, spelling)))
+    if texts is None or len(globs) > _MOST_GLOBS:
+        globs = dict.fromkeys(f"!{name}" for name in refused_name_globs())
+    return [*globs, f"{line}/"] if globs else []
+
+
+# --- arguments ----------------------------------------------------------------------------------
 
 
 def rg_refused_args(shell: "Shell", skip: dict[str, list[str]], file_glob: Optional[str],
@@ -63,26 +256,25 @@ def rg_refused_args(shell: "Shell", skip: dict[str, list[str]], file_glob: Optio
     """rg arguments that leave out every refused name and, for each root in ``skip``, the places
     ``refused_below`` found there. They go behind the caller's ``file_glob``: the last matching glob
     decides. ``cwd`` is where rg runs, when that is not the session directory."""
-    globs = []
-    if file_glob and file_glob[0] != "!" and file_glob[-1] != "/" and _may_name_refused(file_glob):
-        # The names are skipped as globs, then the folders ``file_glob`` had selected are let in again.
-        globs += [("--glob", f"!{name}") for name in REFUSED_NAME_GLOBS] + [("--glob", f"{file_glob}/")]
+    # The names are a file type, not a glob: a glob would also skip a readable folder of that name.
+    args = [*(f"--type-add {shell.quote(f'refusedenv:{name}')}" for name in refused_name_globs()),
+            "--type-not refusedenv"]
+    globs = [("--glob", glob) for glob in _refused_in_glob(file_glob or "")]
     cwd = cwd or shell.lookup_cwd() or shell.cwd
-    # rg matches a glob against the path as printed, but without a leading ``./`` or its own directory.
-    bases = {base.rstrip("/") + "/" for base in (cwd, os.path.realpath(cwd))}
-    for path in (_below(root, place) for root, places in skip.items() for place in places):
-        for text in (path.removeprefix("./"), *(path[len(base):] for base in bases if path.startswith(base))):
-            # The first ``/`` anchors the glob at the start of that path and is not part of it.
-            literal = re.sub(r"[\[\]*?{}\\\s]", lambda c: f"[{c[0]}]", text)
-            globs.append(("--iglob" if _FOLDS_CASE else "--glob", f"!/{literal}"))
-    return [*_REFUSED_TYPE, *(word for flag, glob in globs for word in (flag, shell.quote(glob)))]
+    cwds = [base for base in dict.fromkeys((cwd, os.path.realpath(cwd))) if base]
+    for root, places in skip.items():
+        for path in (path for place in places for path in sorted(_below(root, place))):
+            # The first ``/`` anchors the glob at the start of the path and is not part of it.
+            globs += [("--iglob" if _FOLDS_CASE else "--glob", f"!/{_rg_literal(form)}")
+                      for form in _as_rg_matches(path, cwds)]
+    return [*args, *(word for flag, glob in dict.fromkeys(globs) for word in (flag, shell.quote(glob)))]
 
 
 def find_refused_prune(shell: "Shell", skip: dict[str, list[str]]) -> str:
     """find clause that skips every refused name and, for each root in ``skip``, its refused places."""
     flag = "-ipath" if _FOLDS_CASE else "-path"
-    paths = [re.sub(r"([\[\]*?\\])", r"\\\1", _below(root, place))
-             for root, places in skip.items() for place in places]
+    paths = [re.sub(r"([\[\]*?\\])", r"\\\1", path)
+             for root, places in skip.items() for place in places for path in sorted(_below(root, place))]
     refused_paths = "".join(f"{flag} {shell.quote(path)} -o " for path in paths)
-    names = " -o ".join(f"-iname {name}" for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES))
+    names = " -o ".join(f"-name {shell.quote(name)}" for name in refused_name_globs())
     return f"\\( {refused_paths}! -type d \\( {names} \\) \\) -prune"

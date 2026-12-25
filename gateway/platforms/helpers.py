@@ -784,6 +784,7 @@ async def send_chunks(chunks: list, send_one) -> Any:
 
 _LOG_HASH_SALT_FILE = "log_hash_salt"
 _LOG_HASH_SALTS: dict[str, bytes] = {}
+_LOG_HASH_SALT_LOADS: set[str] = set()  # homes whose salt a worker thread is loading for the event loop
 _PROCESS_LOG_HASH_SALT = secrets.token_bytes(32)
 
 
@@ -816,7 +817,19 @@ def _read_or_create_log_hash_salt(home: Path) -> bytes:
     return data
 
 
-def _log_hash_salt() -> bytes:
+def _load_log_hash_salt(key: str, home: Path) -> bytes:
+    try:
+        salt = _read_or_create_log_hash_salt(home)
+    except (OSError, ValueError):
+        # Must never raise into a log call; a process-random salt still correlates within this
+        # run. Cached so an unwritable home doesn't retry file I/O on every log line.
+        salt = _PROCESS_LOG_HASH_SALT
+    _LOG_HASH_SALTS[key] = salt
+    _LOG_HASH_SALT_LOADS.discard(key)
+    return salt
+
+
+def _log_hash_salt() -> bytes:  # noqa: atomic-write-on-loop on a running loop a worker thread does the file I/O
     from hermes_constants import get_hermes_home, hermes_home_key
     try:
         home = get_hermes_home()
@@ -824,13 +837,14 @@ def _log_hash_salt() -> bytes:
     except (OSError, ValueError):
         return _PROCESS_LOG_HASH_SALT
     if (cached := _LOG_HASH_SALTS.get(key)) is None:
-        try:
-            cached = _read_or_create_log_hash_salt(home)
-        except (OSError, ValueError):
-            # Must never raise into a log call; a process-random salt still correlates within this
-            # run. Cached so an unwritable home doesn't retry file I/O on every log line.
-            cached = _PROCESS_LOG_HASH_SALT
-        _LOG_HASH_SALTS[key] = cached
+        if asyncio._get_running_loop() is None:
+            return _load_log_hash_salt(key, home)
+        # On the loop: creating the salt fsyncs, so a thread loads it and the lines logged until
+        # it lands use the process salt.
+        if key not in _LOG_HASH_SALT_LOADS:
+            _LOG_HASH_SALT_LOADS.add(key)
+            threading.Thread(target=_load_log_hash_salt, args=(key, home), name="log-hash-salt", daemon=True).start()
+        return _PROCESS_LOG_HASH_SALT
     return cached
 
 

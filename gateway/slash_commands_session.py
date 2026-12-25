@@ -914,7 +914,8 @@ class GatewaySessionCommandsMixin:
         # Platform + stable gateway session key bind this agent (for external context engines) to
         # the original conversation, not a default "cli" host.
         platform_key = _platform_config_key(source.platform) if source.platform else None
-        model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, session_key=session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        model, runtime_kwargs = await asyncio.to_thread(  # off-loop: may probe a local model server
+            self._resolve_session_agent_runtime, source=source, session_key=session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if str(runtime_kwargs.get("api_mode") or "").lower() == "codex_app_server":
             # Context lives in the server-side thread of the LIVE cached agent; a temporary agent
             # has none (and finally-eviction would destroy the real context).
@@ -958,7 +959,7 @@ class GatewaySessionCommandsMixin:
                 return ManualCompressionOutcome(reply_text, status)
             compacted_id = session_entry.session_id  # the persist below moves it to a rotation's child
             adopted = await self._persist_manual_compression(
-                tmp_agent, session_entry, source, result.after_messages,
+                tmp_agent, session_entry, source, result.after_messages, started_id=started_id,
                 touch_activity=compaction_persists_session_activity(tmp_agent, trigger))
             if not adopted:
                 return ManualCompressionOutcome(reply_text, "noop")
@@ -1030,25 +1031,29 @@ class GatewaySessionCommandsMixin:
         tmp_agent._end_session_on_close = False
         return tmp_agent
 
-    async def _persist_manual_compression(self, tmp_agent, session_entry, source, compressed, *, touch_activity=True) -> bool:
+    async def _persist_manual_compression(self, tmp_agent, session_entry, source, compressed, *, touch_activity=True,
+                                          started_id: Optional[str] = None) -> bool:
         """Commit a manual /compress result to the session store.  Rotation (new continuation id)
         makes the NEW session durable (already published, else rewritten) so the original stays searchable;
         persist BEFORE repointing so a failed write is fatal and old history stays reachable.
         In-place compaction already archived + inserted rows, and a rewrite would DELETE the
         archive; an unchanged id without in-place means rotation FAILED.
-        Returns True when adopted/committed, False when an attached route moved on mid-summary."""
+        ``started_id`` is the session the agent compressed; *session_entry* is live and a late compression
+        may have advanced it since. Returns True when adopted/committed, False when an attached route
+        moved on mid-summary."""
         from gateway.session_detached import detached_route_of
 
         new_session_id, sessions = tmp_agent.session_id, self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         detached = detached_route_of(source) is not None
-        if new_session_id != session_entry.session_id:
+        started_id = started_id or session_entry.session_id
+        if new_session_id != started_id:
             if detached:
                 # Register the owner hint BEFORE persisting so secondary-profile by-id writes/reads
                 # resolve to the secondary profile's store rather than the launch home.
                 self.session_store._lazy("_session_owner_hints", dict)[new_session_id] = session_entry.session_key  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             # Published child is already durable; a rewrite would drop rows cloned at publish.
             if not await sessions.persist_rotated_compression_child(
-                    session_entry.session_id, new_session_id, compressed):
+                    started_id, new_session_id, compressed):
                 raise RuntimeError(f"failed to persist compressed transcript for session {new_session_id}")
             if detached:
                 # Detached sessions have no entry in SessionStore._entries (detached_entry() reads
@@ -1056,12 +1061,12 @@ class GatewaySessionCommandsMixin:
                 session_entry.session_id = new_session_id
             else:
                 if not await sessions.adopt_compression_child(
-                        session_entry.session_key, session_entry.session_id, new_session_id):
+                        session_entry.session_key, started_id, new_session_id):
                     # A /resume or /new moved the route while the summary ran: the child stays a durable
                     # continuation of the old session, but repointing the route or the topic binding to
                     # it would undo that switch (the next message's binding heal follows the binding).
                     logger.info("Manual /compress: route %s moved off %s during compaction; child %s not adopted",
-                                session_entry.session_key, session_entry.session_id, new_session_id)
+                                session_entry.session_key, started_id, new_session_id)
                     return False
                 session_entry.session_id = new_session_id
                 await asyncio.to_thread(self._sync_telegram_topic_binding, source, session_entry,
@@ -1071,6 +1076,10 @@ class GatewaySessionCommandsMixin:
                 "Manual /compress: session rotation did not occur (session_id unchanged) and in-place "
                 "mode is off — preserving original transcript instead of overwriting it (#44794).")
         if not detached:
+            if session_entry.session_id != new_session_id:
+                logger.info("Manual /compress: route %s moved off %s during compaction; left where it is",
+                            session_entry.session_key, started_id)
+                return False
             await sessions.update_session(session_entry.session_key, last_prompt_tokens=0, touch_activity=touch_activity,
                                           expected_session_id=session_entry.session_id)
         return True

@@ -88,19 +88,6 @@ PLUGIN_REACHABLE_BASELINE = frozenset({
     "plugins/platforms/google_chat/adapter.py _build_message_event -> os.replace",
     "plugins/platforms/google_chat/adapter.py _create_message -> os.replace",
     "plugins/platforms/google_chat/adapter.py _send_file -> os.replace",
-    # Parity slice 3 (t_5e11545a): new upstream coroutines, baselined by operator ruling 4 of 2026-12-23.
-    # The first five write the log-hash salt: one small file, created once per profile, then only read.
-    "plugins/platforms/email/adapter.py _dispatch_message -> os.fsync",  # salt, logging a refused sender
-    "plugins/platforms/email/adapter.py authorize_on_loop -> os.fsync",  # salt, logging a refused sender
-    "plugins/platforms/matrix/adapter.py _on_reaction -> os.fsync",  # salt, logging a reaction's sender
-    "plugins/platforms/telegram/adapter.py _flush_text_batch -> os.fsync",  # salt, logging a flushed batch
-    "plugins/platforms/telegram/adapter.py _handle_update_prompt_callback -> os.fsync",  # salt, logging the tapper
-    # Saves the bot's short description once, before the status indicator changes it.
-    "plugins/platforms/telegram/telegram_status_indicator.py _capture_original -> atomic_json_write",
-    # Clears that saved copy once, when the indicator puts the original back.
-    "plugins/platforms/telegram/telegram_status_indicator.py _restore_original -> atomic_json_write",
-    # Rotates the bridge log once per connect, before the bridge process starts.
-    "plugins/platforms/whatsapp/adapter.py connect -> os.replace",
 })
 
 

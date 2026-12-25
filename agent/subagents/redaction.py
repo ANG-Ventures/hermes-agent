@@ -15,7 +15,7 @@ Registered vault values are scrubbed in both modes.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 import agent.redact as _redact
 from agent.redact import (
@@ -87,14 +87,25 @@ def unwrap_parent_copies(value: Any) -> Any:
     return value
 
 
+def _settled(scrub: Callable[[str], str], text: str) -> str:
+    """``scrub`` repeated until it changes nothing: a mask can match a rule of its own (``secret: 'abc...xyz'``),
+    and a stored result is redacted again on every read, which must return what was delivered."""
+    for _ in range(5):
+        cleaned = scrub(text)
+        if cleaned == text:
+            break
+        text = cleaned
+    return text
+
+
 def redact_child_text(text: Any, *, force: bool = True) -> str:
     """Scrub one child-produced string. ``force=False`` honours the user's opt-out."""
     if isinstance(text, _ParentCopy):  # already projected; forced sinks take the pre-trim projection
         return text.forced if force else text
     if force or _redact._redact_enabled():
-        return redact_for_egress(text)
+        return _settled(redact_for_egress, text)
     try:  # opted out: vault values only (still a hard boundary)
-        return redact_sensitive_text(str(text or ""))
+        return _settled(redact_sensitive_text, str(text or ""))
     except Exception:  # health: allow BLE001 -- fail closed, never return raw text on redactor faults
         return REDACTION_UNAVAILABLE
 
@@ -104,9 +115,9 @@ def _redact_field(key: str, value: str, force: bool) -> str:
     key-gated ``"api_key": "<opaque>"`` rule no longer sees the key, so credential-named fields
     get that pass on a one-field document. Fails closed for those fields only."""
     cleaned = redact_child_text(value, force=force)
-    if cleaned != value or not is_secret_field_name(key):
+    if not is_secret_field_name(key):
         return cleaned
-    raw = json.dumps({key: value})
+    raw = json.dumps({key: cleaned})
     scrubbed = redact_child_text(raw, force=force)
     if scrubbed == raw:
         return cleaned

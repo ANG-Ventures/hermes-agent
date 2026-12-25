@@ -251,7 +251,7 @@ def test_wake_child_after_the_shutdown_sweep_is_interrupted_or_never_starts(monk
 
     late = _bare_agent()
     with reg._active_subagents_lock:
-        reg._active_subagents["sa-late"] = {"subagent_id": "sa-late", "goal": f"{ah.GOAL} del-late-1", "agent": late}
+        reg._active_subagents["sa-late"] = {"subagent_id": "sa-late", "goal": f"{ah.GOAL}\n\nDelegation ID `del-late-1`", "agent": late}
     try:
         asyncio.run(asyncio.wait_for(ah._note_child_session(entry, None, runner), 5))
     finally:

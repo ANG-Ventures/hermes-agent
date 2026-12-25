@@ -13,7 +13,6 @@ from tests.e2e.core.upgrade.git._hostile_commit import (
     _tracked_dirty,
     _update,
     installed,
-    provider,
     pytestmark,
     world,
 )
@@ -53,7 +52,7 @@ def test_kill_during_syntax_rollback_lands_on_the_pre_update_commit(world):
     assert "syntax error" in (killed.stdout or "") + (killed.stderr or ""), (
         "harness: the post-pull guard did not fire\n" + I.describe(killed))
     assert (sb.checkout / "e2e_rollback_extra.py").exists(), "harness: the kill did not land mid-rollback\n" + I.describe(killed)
-    launch = _launch(sb, "first launch after a kill during the syntax rollback")
+    launch = _launch(sb)
     assert _head(sb) == pre and not _tracked_dirty(sb) and not (sb.checkout / "e2e_rollback_extra.py").exists(), (
         f"the launch after a kill mid-rollback did not land on {pre[:10]} (HEAD {_head(sb)[:10]}, broken "
         f"{broken[:10]}; tracked changes {_tracked_dirty(sb)!r})\n" + P.diagnostics(sb, killed, launch))
@@ -113,7 +112,7 @@ def test_git_killed_inside_the_rollback_reset_is_finished_by_the_next_launch(wor
         "the killed rollback erased its own recovery record while HEAD is still the broken release\n"
         + I.describe(killed))
 
-    launch = _launch(sb, "first launch after git was killed inside the rollback")
+    launch = _launch(sb)
     assert _head(sb) == pre and not _tracked_dirty(sb) and not lock.exists(), (
         f"the launch did not finish the rollback to {pre[:10]} (HEAD {_head(sb)[:10]}, broken {broken[:10]}, "
         f"lock {lock.exists()}, tracked changes {_tracked_dirty(sb)!r})\n" + P.diagnostics(sb, killed, launch))

@@ -13,10 +13,19 @@ import io
 import threading
 from unittest.mock import patch
 
+import pytest
 
 from gateway.shutdown_watchdog import get_shutdown_watchdog_dump_path, start_loop_liveness_watchdog
 
 _FILLER_THREADS = 110
+
+
+@pytest.fixture(autouse=True)
+def _pin_host_as_unstarved(monkeypatch):
+    """The watchdog holds instead of firing while load1 is above twice the core count, so on a busy host
+    (load1 72 on 32 cores) these tests waited for a fire that never came."""
+    monkeypatch.setattr("gateway.shutdown_watchdog.os.getloadavg", lambda: (0.5, 0.5, 0.5), raising=False)
+    monkeypatch.setattr("gateway.shutdown_watchdog.os.cpu_count", lambda: 8)
 
 
 def _wedge_loop_behind_fillers(tmp_path, monkeypatch, secret=None):
@@ -100,7 +109,6 @@ def test_stderr_stacks_are_capped_and_read_no_source(monkeypatch):
     faulthandler's thread cap."""
     import gateway.shutdown_watchdog as watchdog
 
-    monkeypatch.setattr(watchdog, "_STDERR_STACK_THREADS", 2)
     release = threading.Event()
     extra = [threading.Thread(target=release.wait, daemon=True) for _ in range(3)]
     for thread in extra:
@@ -110,7 +118,7 @@ def test_stderr_stacks_are_capped_and_read_no_source(monkeypatch):
         with monkeypatch.context() as patched:  # undone before the asserts: pytest reads source
             patched.setattr("linecache.getline", lambda *args, **_: source_reads.append(args) or "")
             patched.setattr("linecache.updatecache", lambda *args, **_: source_reads.append(args) or [])
-            text = watchdog._format_thread_stacks()
+            text = watchdog._format_thread_stacks(limit=2)
             loop_section = watchdog._format_loop_thread_section(threading.get_ident())
     finally:
         release.set()
@@ -119,3 +127,29 @@ def test_stderr_stacks_are_capped_and_read_no_source(monkeypatch):
     assert text.count("\nThread 0x") == 2
     assert "more threads not shown" in text
     assert 'File "' in text and ", line " in text
+
+
+def test_file_dump_holds_every_thread_past_the_cap(tmp_path):
+    """t_b3762cd4: the thread that hung a shutdown was older than 100 others, and missing from the dump."""
+    from gateway.shutdown_watchdog import _write_watchdog_dump
+
+    release = threading.Event()
+
+    def hung_shutdown_step_marker() -> None:
+        release.wait(timeout=60.0)
+
+    threads = [threading.Thread(target=hung_shutdown_step_marker, daemon=True, name="hung-step")]
+    threads += [threading.Thread(target=release.wait, args=(60.0,), daemon=True) for _ in range(_FILLER_THREADS)]
+    path = tmp_path / "dump.log"
+    try:
+        for thread in threads:
+            thread.start()
+        with patch("gateway.shutdown_watchdog.sys.stderr", io.StringIO()):
+            _write_watchdog_dump(path, delay_s=1.0, snapshot=None)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(timeout=5.0)
+    dump = path.read_text(encoding="utf-8")
+    assert "hung_shutdown_step_marker" in dump
+    assert "(hung-step)" in dump and "more threads not shown" not in dump

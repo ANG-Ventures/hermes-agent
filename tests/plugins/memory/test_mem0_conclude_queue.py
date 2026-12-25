@@ -24,6 +24,7 @@ from plugins.memory.mem0 import capture_pipeline as cp
 from plugins.memory.mem0.capture_drain import CaptureDrainWorker
 from plugins.memory.mem0.capture_queue import CaptureQueue, conclude_idem_key
 from plugins.memory.mem0.capture_scrub import filter_facts
+from tests.waiting import wait_until
 
 
 # ---------------------------------------------------------------- local mem0 stub
@@ -349,12 +350,13 @@ def test_stuck_host_owner_does_not_block_another_hosts_standby(tmp_path):
     worker_a.start()
     try:
         worker_b.start()
-        deadline = time.time() + 5
-        while not landed_b and time.time() < deadline:
-            time.sleep(0.02)
-        assert landed_b == ["fact for b"]
-        status = {json.loads(r["payload"])["host"]: r["status"] for r in _rows(tmp_path / "q.db")}
-        assert status["http://b"] == "done" and status["http://a"] != "done"
+
+        def status():
+            return {json.loads(r["payload"])["host"]: r["status"] for r in _rows(tmp_path / "q.db")}
+
+        # The row turns done after the write lands: wait for the row, not for the write.
+        wait_until(lambda: status()["http://b"] == "done", timeout=30, what="B's row done while A's host is stuck")
+        assert landed_b == ["fact for b"] and status()["http://a"] != "done"
     finally:
         worker_b.stop()
         worker_a.stop()

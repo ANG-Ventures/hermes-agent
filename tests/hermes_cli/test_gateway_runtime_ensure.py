@@ -567,6 +567,28 @@ def test_a_root_that_refuses_after_a_client_joined_it_hands_the_start_to_the_pro
     assert spawned == [home.resolve()]
 
 
+@pytest.mark.parametrize("refused", [False, True], ids=["own-home", "root-refused"])
+def test_a_client_that_meets_a_gateway_shutting_down_starts_the_replacement_once(tmp_path, monkeypatch, refused):
+    """A gateway going down reads "starting" (control socket closed, lock still held), then absent. Nobody else
+    owes the start then. The started gateway is absent too until it takes its lock: that starts no second one."""
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_discovery as discovery
+
+    home, spawned = _standalone_host(tmp_path, monkeypatch, None)
+    if refused:
+        asked = []
+        monkeypatch.setattr(runtime, "_standalone_multiplexer_reason",
+                            lambda root: asked.append(root) or (_REASON if len(asked) > 1 else None))
+    else:
+        monkeypatch.setattr(discovery, "missing_owner_state", lambda path, **_k: "absent")
+        monkeypatch.setattr(runtime, "_start_target", lambda target, own_start, deadline: (target, None))
+    seen = iter(["absent"] * (2 if refused else 0) + ["starting"] * 3)
+    monkeypatch.setattr(runtime, "discover_gateway_endpoint",
+                        lambda *a, **k: runtime.GatewayDiscovery(next(seen, "absent")))
+    result = runtime.ensure_gateway_runtime(home, timeout=1, idle_exit=True)
+    assert (result.state, result.reason_code) == ("starting", "deadline")
+    assert spawned == [home.resolve()]
+
+
 @pytest.mark.parametrize("why", ["single-profile", "s6"])
 def test_a_client_never_starts_a_gateway_the_root_or_s6_will_own(tmp_path, monkeypatch, why):
     from hermes_cli import gateway_runtime as runtime, service_manager

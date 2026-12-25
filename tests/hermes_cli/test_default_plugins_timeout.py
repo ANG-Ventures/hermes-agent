@@ -166,6 +166,7 @@ def test_slow_catalog_discovery_is_bounded_by_timeout_and_returns_3(tmp_path, mo
     home = tmp_path / "uncached-home"
     home.mkdir()
     release_file = tmp_path / "release-discovery"
+    monkeypatch.setattr(default_plugins, "INSTALL_CATALOG_DEFAULTS", True)  # off, there is nothing to discover
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(default_plugins, "_identity", lambda: "rev-uncached-1")

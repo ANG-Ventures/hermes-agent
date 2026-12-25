@@ -132,6 +132,9 @@ _NOT_A_SURFACE = frozenset({None, '', 'local', 'unknown'})
 
 # Fork: old main's ``tui_gateway/server.py::_CLIENT_SOURCE_RE``.
 _CLIENT_LABEL = re.compile(r'[a-z][a-z0-9_-]{0,23}')
+# ``client_label``'s rule in words, for a refusal a person reads.
+CLIENT_LABEL_RULE = ('a label of your own is up to 24 characters, a lowercase letter then lowercase letters, digits, '
+                     '"-" or "_", and not the name of a messaging platform or an automation source')
 
 
 def client_label(source):

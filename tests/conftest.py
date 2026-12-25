@@ -812,6 +812,16 @@ def _standalone_serve_keeps_legacy_sessions(request, monkeypatch):
     monkeypatch.setattr(web_server_session_relay, "sessions_mode", lambda load=None: web_server_session_relay.LEGACY)
 
 
+@pytest.fixture(autouse=True)
+def _worktree_space_gate_off(monkeypatch):
+    """The free-space gate in front of a new worktree reads this host's disk, and the deploy grader's temp
+    root is a few GB of RAM: below the default 2 GB margin every test that makes a worktree went red on
+    whatever its neighbours had written. Tests of the gate write ``worktree_min_free_gb`` themselves."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    monkeypatch.setitem(DEFAULT_CONFIG, "worktree_min_free_gb", 0)
+
+
 # Backward-compat alias — old tests reference this fixture name. Keep it
 # as a no-op wrapper so imports don't break.
 @pytest.fixture(autouse=True)
@@ -2042,7 +2052,7 @@ def _reset_hosted_room_task_progress():
     """
     yield
     mod = sys.modules.get("tui_gateway.hosted_room_member_activity")
-    if mod is not None:
+    if hasattr(mod, "_progress"):  # absent while another thread is still importing the module
         with mod._progress_lock:
             mod._progress.clear()
 

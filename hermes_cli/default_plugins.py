@@ -63,7 +63,10 @@ def _is_remote_config_backend(home: Optional[Path] = None) -> bool:
 
 
 def _live_catalog_unreachable() -> bool:
-    """True when the live catalog fetch failed (empty/None OR fell back to an expired stale cache)."""
+    """True when the live catalog fetch failed (empty/None OR fell back to an expired stale cache). Never on
+    the fork (``INSTALL_CATALOG_DEFAULTS``): nothing is owed to a catalog that installs nothing."""
+    if not INSTALL_CATALOG_DEFAULTS:
+        return False  # before the fetch: a stale cache makes it a network read
     from hermes_cli.plugin_catalog import fetch_live_catalog, live_fetch_recently_failed
     return not (fetch_live_catalog() or {}).get("entries") or live_fetch_recently_failed()
 
@@ -109,6 +112,8 @@ def default_entries() -> list:
     """Catalog entries marked default that this OS and this Hermes can run (live catalog, else in-tree);
     none on the fork (``INSTALL_CATALOG_DEFAULTS``).
     The tier is checked here too: the live/in-tree merge can carry ``default`` onto a community entry."""
+    if not INSTALL_CATALOG_DEFAULTS:
+        return []  # before the load: a stale cache makes it a network read
     from hermes_cli.plugin_catalog import load_catalog_live
     return _filter_defaults(load_catalog_live())
 
@@ -125,6 +130,8 @@ def _cached_default_entries(max_age: Optional[float] = None) -> Optional[list]:
     """
     if default_entries is not _UNPATCHED_DEFAULT_ENTRIES:
         return default_entries()
+    if not INSTALL_CATALOG_DEFAULTS:
+        return []  # whatever the cache's age: no pass refreshes it, so an expired one would start a child every time
     from hermes_cli.plugin_catalog import load_catalog_cached
     merged = load_catalog_cached() if max_age is None else load_catalog_cached(max_age)
     return None if merged is None else _filter_defaults(merged)

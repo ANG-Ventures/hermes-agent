@@ -52,7 +52,7 @@ class SubagentWorktreeTests(unittest.TestCase):
     def _archive_dirty(self, enabled: bool) -> None:
         """Pin ``worktrees.archive_dirty``: upstream ships it on, the fork ships it off."""
         config = mock.patch("hermes_cli.config.load_config_readonly",
-                            return_value={"worktrees": {"archive_dirty": enabled}})
+                            return_value={"worktrees": {"archive_dirty": enabled}, "worktree_min_free_gb": 0})
         config.start()
         self.addCleanup(config.stop)
 

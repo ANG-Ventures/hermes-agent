@@ -4,8 +4,10 @@
 # Rules + rationale: scripts/hermes_parity/canary_lane.py. On a parity/upstream sync PR, parity-pr-check also
 # requires every fork fix/restore commit on the branch to add or update a registry row naming its test.
 #
-# ADVISORY until the operator sets the repository variable FORK_CANARY_GATE=required: a RED lane then prints a
-# warning and its JSON record, and the check stays green. With `required` a RED lane fails the check.
+# A RED lane fails the check on a parity/upstream sync PR (`parity-classify` decides, t_01e8acf0). Anywhere else it
+# is ADVISORY: it prints a warning and its JSON record, and the check stays green. Repository variable
+# FORK_CANARY_GATE: `required` = a RED lane fails the check everywhere; `advisory-all` = the kill switch, advisory
+# on sync PRs too; unset or any other value = the rule above.
 name: fork-canary-lane
 
 # path-filter-exempt: a registry `paths` glob can match any file, so every pull request runs the whole lane.
@@ -49,11 +51,14 @@ jobs:
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
         with:
+          # Node and pnpm: the /undo canary of the Ink TUI drives the real built bundle.
+          toolchain: ${{ startsWith(matrix.lane, 'files') && 'all' || 'python' }}
           extras: ${{ matrix.lane == 'ptb' && '["all", "telegram"]' || '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "matrix", "mem0"]' }}
           test-environment: 'true'
           prune-python-cache: true
       # A canary that needs one of these would skip, and a skip is RED: tesseract reads card images, pdftotext reads
-      # PDFs, setproctitle (an optional package no extra names) renames the cron runner's process.
+      # PDFs, tmux runs the CLI and TUI canaries, setproctitle (an optional package no extra names) renames the
+      # cron runner's process.
       # A failed install does not stop the job: the lane then names each canary that skipped.
       - name: Install the tools the canaries need
         if: startsWith(matrix.lane, 'files')
@@ -61,10 +66,19 @@ jobs:
         run: |
           uv pip install --python "$HERMES_PYTHON" --only-binary :all: setproctitle==1.3.7
           sudo -n apt-get update -qq
-          sudo -n apt-get install -y -qq --no-install-recommends tesseract-ocr poppler-utils
+          sudo -n apt-get install -y -qq --no-install-recommends tesseract-ocr poppler-utils tmux
+      - name: Build the Ink TUI
+        if: startsWith(matrix.lane, 'files')
+        continue-on-error: true
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts && pnpm --dir ui-tui run build
       - name: run the canaries
         env:
           LANE: ${{ matrix.lane }}
+          TITLE: ${{ github.event.pull_request.title || '' }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+          COMMITS: ${{ github.event.pull_request.commits || 0 }}
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
@@ -75,8 +89,13 @@ jobs:
           { echo "### fork canaries ($LANE), gate: $FORK_CANARY_GATE, exit $rc"; echo '```json'
             cat canary-lane.json || echo "no record: the lane did not finish"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" != 0 ] && [ "$FORK_CANARY_GATE" != required ]; then
-            echo "::warning title=fork canaries ($LANE) RED::advisory; the failed ids are in this job's log and summary"
-            exit 0
+            parity=no
+            [ "$FORK_CANARY_GATE" = advisory-all ] ||
+              parity=$("$HERMES_PYTHON" -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS")
+            if [ "$parity" != yes ]; then
+              echo "::warning title=fork canaries ($LANE) RED::advisory; the failed ids are in this job's log and summary"
+              exit 0
+            fi
           fi
           exit "$rc"
 
@@ -99,6 +118,13 @@ jobs:
           parity=$(python3 -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS")
           echo "parity=$parity" >> "$GITHUB_OUTPUT"
           echo "parity PR: $parity"
+      # The lane itself is advisory on most PRs, so its "add it to the list" line reaches nobody: this check fails.
+      - name: every lane manifest is on the list
+        run: |
+          list=docs/sync/fork-canary-manifests.txt
+          missing=$(comm -23 <(git ls-files 'docs/sync/review/canary-lanes-*/lane-*.json' | LC_ALL=C sort) <(grep -v '^#' "$list" | LC_ALL=C sort))
+          for file in $missing; do echo "::error file=$file::add the line '$file' to $list in this change"; done
+          [ -z "$missing" ]
 
   parity-pr-check:
     name: parity PR registers its repairs
@@ -111,8 +137,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: every fork fix/restore commit on the sync branch adds or updates a registry row naming its test
+        # this job runs on sync PRs only, so only the kill switch makes it advisory
         # step level, not job level: a failed job would still show a red check while advisory
-        continue-on-error: ${{ vars.FORK_CANARY_GATE != 'required' }}
+        continue-on-error: ${{ vars.FORK_CANARY_GATE == 'advisory-all' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |

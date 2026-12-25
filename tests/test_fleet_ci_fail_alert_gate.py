@@ -1316,6 +1316,18 @@ def test_main_red_new_test_in_an_already_red_slice_is_a_first_red(tmp_path):
     assert "different tests failed in run 41" in got["_stdout"]
 
 
+def test_main_red_e2e_shards_are_one_item(tmp_path):
+    # A file moves between shards when the weights change: "e2e (N/M)" is not an identity either,
+    # and the "Tests complete" step that only reports the shard is not an item of its own.
+    gate_job = ("Python tests / Tests complete", "failure",
+                {"Fail on skipped or failed required tests": "failure"})
+    red = _main_jobs(("Python tests / e2e (3/14)", "failure", {"Run e2e tests": "failure"}), gate_job)
+    prior = {"jobs": [dict(j, id=j["id"] + 100, name=j["name"].replace("3/14", "9/14")) for j in red["jobs"]]}
+    got = _main_route(tmp_path, _main_api([(41, "2026-10-04T04:00:00Z", "failure", prior)], current=red))
+    assert got["route"] == "alerts", got["_stdout"]
+    assert "Tests complete" not in got["_stdout"] and "e2e (3/14)" not in got["_stdout"], got["_stdout"]
+
+
 def test_main_red_same_test_twice_in_a_slice_pages(tmp_path):
     red = _main_jobs((SLICE, "failure", {"Run tests": "failure"}))
     prior = {"jobs": [dict(j, id=j["id"] + 100) for j in red["jobs"]]}

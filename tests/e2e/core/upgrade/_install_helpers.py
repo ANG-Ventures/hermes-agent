@@ -14,6 +14,7 @@ of that this module stages what a real user machine looks like to the installer 
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -21,8 +22,11 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.environ_snapshot import environ_snapshot
@@ -124,8 +128,48 @@ def upgrade_base(generation: str | None = None) -> UpgradeBase | None:
     return UpgradeBase(tags[0], git("rev-parse", f"{tags[0]}^{{commit}}", cwd=H.WORKTREE))
 
 
-def make_origin(root: Path, ref: str) -> Path:
-    """Bare origin with ``main`` at ``ref``.
+#: An install is about 3 GB, a cell that keeps a copy of it twice that.
+INSTALL_ROOM_BYTES = 8 * 1024 ** 3
+
+
+@contextlib.contextmanager
+def install_root(prefix: str) -> Iterator[Path]:
+    """A short temp dir with room for an install, removed on exit (``HERMES_E2E_KEEP_ROOT=1`` keeps it).
+
+    The deploy grader's ``TMPDIR`` is a few GB of RAM shared by every test file it runs: an install there
+    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) instead, where
+    nobody else cleans up after a run killed at its time cap: day-old roots are removed first."""
+    base, prefix = tempfile.gettempdir(), f"ve-{prefix}"
+    if shutil.disk_usage(base).free < INSTALL_ROOM_BYTES and os.access("/var/tmp", os.W_OK):
+        base = "/var/tmp"
+        for old in Path(base).glob("ve-*"):
+            with contextlib.suppress(OSError):
+                if old.stat().st_uid == os.getuid() and old.stat().st_mtime < time.time() - 86400:
+                    shutil.rmtree(old, ignore_errors=True)
+    root = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+    try:
+        yield root
+    finally:
+        if not os.environ.get("HERMES_E2E_KEEP_ROOT"):
+            shutil.rmtree(root, ignore_errors=True)
+
+
+#: Left out of a lean install: files the running agent never reads, and the frontends (nothing to build).
+UNREAD_DIRS = frozenset({"tests", "contributors", "docs"})
+LEAN_DROPS = UNREAD_DIRS | {"apps", "web", "ui-tui"}
+
+
+def lean_commit(repo: Path, ref: str, drops: frozenset[str] = LEAN_DROPS) -> str:
+    """A parentless commit in ``repo`` of ``ref``'s tree without the top-level ``drops``."""
+    entries = [e for e in git("ls-tree", ref, cwd=repo).splitlines() if e.split("\t", 1)[1] not in drops]
+    tree = subprocess.run(["git", "mktree"], cwd=str(repo), input="\n".join(entries) + "\n", capture_output=True,
+                          text=True, check=True).stdout.strip()
+    return git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit-tree", tree,
+               "-m", "e2e: lean HEAD", cwd=repo)
+
+
+def make_origin(root: Path, ref: str, *, lean: bool = False) -> Path:
+    """Bare origin with ``main`` at ``ref``; ``lean``: at ``lean_commit`` of it, the only commit served.
 
     ``--single-branch``: only this checkout's branch is copied, never every local branch of the
     host repository (a blobless developer clone holds branches whose blobs it never fetched, and
@@ -134,8 +178,14 @@ def make_origin(root: Path, ref: str) -> Path:
     installer's clone of this origin needs the filter capability to be served from it."""
     origin = root / "origin.git"
     git("clone", "-q", "--bare", "--shared", "--no-tags", "--single-branch", str(H.WORKTREE), str(origin), cwd=root)
+    if lean:
+        ref = lean_commit(origin, ref)
     git("update-ref", "refs/heads/main", ref, cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+    if lean:
+        for other in git("for-each-ref", "--format=%(refname)", cwd=origin).split():
+            if other != "refs/heads/main":
+                git("update-ref", "-d", other, cwd=origin)
     git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=origin)
     git("config", "uploadpack.allowFilter", "true", cwd=origin)
     return origin
@@ -239,14 +289,15 @@ def new_sandbox(root: Path, origin: Path | None = None, *, pythonpath: Path | No
     return Sandbox(root=root, env=env)
 
 
-def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None) -> subprocess.CompletedProcess:
+def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None,
+                  flags: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """``scripts/install.sh`` of ``ref`` (None: HEAD's), non-interactive, as the documented `curl | bash` run does it."""
     script = sb.root / "install.sh"
     if ref is None:
         shutil.copy(H.WORKTREE / "scripts" / "install.sh", script)
     else:
         script.write_text(git("show", f"{ref}:scripts/install.sh", cwd=H.WORKTREE) + "\n", encoding="utf-8")
-    return sb.run(["bash", str(script), "--non-interactive"], timeout=timeout, input="",
+    return sb.run(["bash", str(script), "--non-interactive", *flags], timeout=timeout, input="",
                   env=fresh_install_env(sb))
 
 

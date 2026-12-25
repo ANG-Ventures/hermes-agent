@@ -150,10 +150,13 @@ def check(repo: Path, *, base: str, head: str, upstream: str) -> tuple[list[str]
 # "parity: upstream sync <date>", cli.py `finish`'s default "Merge upstream parity into <branch>", and
 # > 1,000 commits. Mirrors the sync half of hermes-home scripts/topology_gate.py (anchor/drain PRs are
 # topology there; here they only count when they also carry the commit volume of a sync).
-_SYNC_HEAD = re.compile(r"^(?:sync/upstream|parity-merge|parity/)", re.IGNORECASE)
+# A yes blocks the PR on a red canary, so a repair PR that only MENTIONS a parity merge must be a no: `parity/`
+# heads carry fix-ups (#1323 #1324 #1325 #1333), and a sync title also opens with the merge (not #1385, #1435).
+_SYNC_HEAD = re.compile(r"^(?:sync/upstream|parity-merge)", re.IGNORECASE)
 _SYNC_TITLE = re.compile(
+    r"^(?=merge|sync|parity|upstream|chore\(parity\)).*(?:"
     r"\bparity (?:sync|merge)\b|\bupstream (?:parity )?sync\b|\bupstream catch-up\b"
-    r"|(?<![\w-])parity\)?:\s*upstream\b|\bmerge upstream parity\b", re.IGNORECASE)
+    r"|(?<![\w-])parity\)?:\s*upstream\b|\bmerge upstream parity\b)", re.IGNORECASE)
 SYNC_COMMITS_MIN = 1000
 
 

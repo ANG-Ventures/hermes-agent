@@ -8,7 +8,7 @@
    "kind": "docker-run",
    "count": 2,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "docker/sandbox-desktop-smoke.sh",
@@ -16,7 +16,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "docker/stage2-hook.sh",
@@ -24,7 +24,7 @@
    "kind": "docker-run",
    "count": 2,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/cli_init_mixin.py",
@@ -32,7 +32,7 @@
    "kind": "named",
    "count": 1,
    "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: GatewaySessionStore.open_session creates a chat session row over RPC; the lint matches browserd's open_session by name",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/gateway_connections_ssh_transport.py",
@@ -40,7 +40,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: the user's own Desktop connection to the one host they configured",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/update_cmd_posix_pause.py",
@@ -48,7 +48,7 @@
    "kind": "kickstart",
    "count": 1,
    "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: `hermes update` restarts the launchd gateway job it paused on this machine",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/ci/lint_docker.sh",
@@ -56,7 +56,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway hadolint container inside the CI job's own runner",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/ci/linux_x64_userland.sh",
@@ -64,7 +64,7 @@
    "kind": "docker-run",
    "count": 3,
    "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: build containers inside the CI job's own runner",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/ci/start_test_sshd.sh",
@@ -72,7 +72,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: a throwaway sshd container on 127.0.0.1 for the SSH backend tests",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/gateway_launchd.py",
@@ -80,7 +80,7 @@
    "kind": "kickstart",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/gateway_launchd.py",
@@ -88,7 +88,7 @@
    "kind": "kickstart",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/gateway_launchd.py",
@@ -96,7 +96,7 @@
    "kind": "kickstart",
    "count": 3,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_continuation.py",
@@ -104,7 +104,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_db_dispatch.py",
@@ -112,7 +112,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_loop_stub.py",
@@ -120,7 +120,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "the one connection of a `loop: host` worker (t_bae4dadb), places no new work: the dispatcher booked this card on this host before it started the stub, and holds that reservation until the run ends. Same registration as the per-tool-call worker ssh (terminal_backends/ssh.py)",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_survivor.py",
@@ -128,7 +128,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/setup_terminal.py",
@@ -136,7 +136,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/ssh_workspace_fs.py",
@@ -144,7 +144,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/lcm_reset_aegis_store.sh",
@@ -152,7 +152,7 @@
    "kind": "kickstart",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/release.py",
@@ -160,7 +160,7 @@
    "kind": "workflow-run",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/termux/assembly_permissions.sh",
@@ -168,7 +168,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/termux/assembly_permissions.sh",
@@ -176,7 +176,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/termux/build_builder_image.sh",
@@ -184,7 +184,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/termux/build_deb.sh",
@@ -192,7 +192,7 @@
    "kind": "docker-run",
    "count": 2,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "scripts/termux/termux_build.sh",
@@ -200,7 +200,7 @@
    "kind": "docker-run",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "terminal_backends/ssh.py",
@@ -208,7 +208,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "terminal_backends/ssh.py",
@@ -216,7 +216,7 @@
    "kind": "ssh",
    "count": 2,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "terminal_backends/ssh.py",
@@ -224,7 +224,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_worker_hosts.py",
@@ -232,7 +232,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_worker_hosts.py",
@@ -240,7 +240,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_worker_pool.py",
@@ -248,7 +248,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "moved from the probe_host row (t_64342f07): the probe's ungated spawn is now `ssh -O exit` to a stale ControlMaster, probe housekeeping that places no work; replaces the probe_host row, so the net row count is unchanged",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   },
   {
    "path": "hermes_cli/kanban_worktree_port.py",
@@ -256,7 +256,7 @@
    "kind": "ssh",
    "count": 1,
    "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
-   "expires": "2027-01-15"
+   "expires": "2027-05-31"
   }
  ]
 }

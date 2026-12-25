@@ -182,6 +182,19 @@ async def _resume_latest(client, args):
                                  "or list sessions with `hermes sessions list`.") from None
 
 
+def served_source(source, sources):
+    """*source* when the gateway serves it: a surface it advertises in *sources*, or (fork) a caller's own label
+    (``--source codex-health-probe``), which it takes unadvertised. Any other is refused here, with the rule."""
+    if source in sources:
+        return source
+    from gateway.session_policy import CLIENT_LABEL_RULE, client_label
+    from hermes_cli.gateway_client import SourceRefusedError
+    if client_label(source):
+        return source
+    raise SourceRefusedError(f"Gateway does not support source {source!r}: use one of {', '.join(sorted(sources))}, "
+                             f"or your own label ({CLIENT_LABEL_RULE})")
+
+
 async def run_gateway_chat(args, emitter=None):
     from hermes_cli.gateway_chat_view import GatewayChatView
     query = getattr(args, "query", None) or getattr(args, "q", None)
@@ -224,9 +237,8 @@ async def run_gateway_chat(args, emitter=None):
             # an explicit ``--source`` always wins. A remote gateway predating the label stores ``cli``.
             sources = contract.get("sources", [])
             from agent.session_source import create_surface
-            source = create_surface(getattr(args, "source", None) or ("oneshot" if oneshot and "oneshot" in sources else "cli"))
-            if source not in sources:
-                raise GatewayClientError(f"Gateway does not support source {source!r}")
+            source = served_source(create_surface(
+                getattr(args, "source", None) or ("oneshot" if oneshot and "oneshot" in sources else "cli")), sources)
             parameters = contract.get("parameters", [])
             policy = _requested_policy(args)
             policy.pop("source", None)

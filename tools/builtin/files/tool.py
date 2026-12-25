@@ -21,7 +21,8 @@ from contextlib import ExitStack
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Callable, Optional
 
-from agent.file_safety import get_nt_namespace_error, get_read_block_error, is_blocked_device_path
+from agent.file_safety import (
+    get_nt_namespace_error, get_read_block_error, is_blocked_device_path, read_denied_places)
 from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, PatchShape, patch_shape
@@ -32,11 +33,13 @@ from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
+from tools.builtin.files.refused import SearchCall
 from tools.builtin.files.search import named_files
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
+from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd
 from terminal_backends.workspace_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
@@ -261,19 +264,21 @@ def _resolved_match_path(path: str, task_id: str) -> str:
         return path
 
 
-def _search_refusal(task_id: str, ran_in: str) -> Callable[[str], bool]:
-    """Whether the read rules refuse a path a search printed, asked once per path.
+def _search_call(task_id: str, ran_in: str) -> SearchCall:
+    """A search that starts now and returns nothing the read rules refuse. A printed path is asked about once.
 
     Each path is resolved against the task cwd first (search backends may
     return cwd-relative paths; the process cwd can differ), and against ``ran_in``, the directory the
-    search ran in: tasks share one shell, so another task's ``cd`` moves it away from this task's cwd.
+    search ran in, which can differ from the task cwd (``_search_cwd``).
     """
+    places = read_denied_places()
+
     @functools.cache
     def refused(path: str) -> bool:
-        return bool(get_read_block_error(_resolved_match_path(path, task_id))
-                    or (ran_in and get_read_block_error(os.path.join(ran_in, path))))
+        return bool(get_read_block_error(_resolved_match_path(path, task_id), places)
+                    or (ran_in and get_read_block_error(os.path.join(ran_in, path), places)))
 
-    return refused
+    return SearchCall(refused, places)
 
 
 def _filter_read_blocked_search_results(result, refused: Callable[[str], bool]) -> None:
@@ -1258,6 +1263,33 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         return tool_error(str(e))
 
 
+def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
+    """The directory this task's search runs in: its own, never the one another task's command left the
+    shared shell in. It is the base a relative ``read_file`` path resolves against; in a container, where
+    that base can be a host path the sandbox does not have, the directory the task's next terminal command
+    would run in. The shared shell's directory only when the task has no known absolute one."""
+    from tools.terminal_tool import (  # health: allow PLC0415 -- the file tools load without it, like every import of it here
+        _get_env_config, _resolve_command_cwd, resolve_task_overrides, session_cwd_key)
+
+    config, overrides = _get_env_config(), resolve_task_overrides(task_id)
+    env_type = task_env_type(config, overrides)
+    if not _file_ops_uses_host_paths(ops) and _is_container_backend(env_type):
+        mounted = getattr(ops.env, "host_cwd", None)
+        start = overrides.get("cwd")
+        if not start or _is_unusable_container_cwd(start, mounted_host=mounted):
+            start = config["cwd"]
+        cwd = _resolve_command_cwd(workdir=None, default_cwd=start, session_key=session_cwd_key(task_id),
+                                   env_type=env_type, mounted_host=mounted, env=ops.env)
+        if cwd.startswith("/"):
+            return cwd
+    try:
+        cwd = str(_resolve_path_for_task(".", task_id))
+    except (OSError, ValueError, RuntimeError):
+        return ops.shell.cwd
+    # A sandbox path is absolute without a drive letter, also when this host is Windows.
+    return cwd if cwd.startswith("/") or os.path.isabs(cwd) else ops.shell.cwd
+
+
 def search_tool(pattern: str, target: str = "content", path: str = ".",
                 file_glob: str | None = None, limit: int = 50, offset: int = 0,
                 output_mode: str = "content", context: int = 0,
@@ -1312,14 +1344,14 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = ops.shell.cwd  # read once: another task's ``cd`` can move the shared shell at any moment
-        refused = _search_refusal(task_id, ran_in)
+        ran_in = _search_cwd(ops, task_id)
+        call = _search_call(task_id, ran_in)
         with hold_cwd(ops.shell, ran_in):
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,
                 limit=limit, offset=offset, output_mode=output_mode, context=context, order=order,
-                refused=refused)
-        _filter_read_blocked_search_results(result, refused)
+                call=call)
+        _filter_read_blocked_search_results(result, call.refuses)
         for m in getattr(result, "matches", None) or ():
             if getattr(m, "content", None):
                 m.content = redact_sensitive_text(
@@ -1357,14 +1389,14 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             with hold_cwd(ops.shell, ran_in):
                 _note_search_complete(ops, result, result_dict,
                                       pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
-                                      task_id=task_id)
+                                      call=call)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
 
 
 def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, path: str,
-                          file_glob: str | None, output_mode: str, task_id: str) -> None:
+                          file_glob: str | None, output_mode: str, call: SearchCall) -> None:
     """State that a first-page, untruncated content search is the whole answer, and whether the
     hidden/gitignored files it skips hold more: in the live routing eval Opus re-ran every
     correct search with grep for exactly that reason. A warning means paths were skipped or
@@ -1383,13 +1415,13 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
         shown = f"{result.total_count} result rows in "  # context rows count as rows
     note = f"Complete: {shown}{len(visible)} files in the requested search scope under {path}"
     try:
-        everywhere = file_ops.hidden_match_counts(pattern, path, file_glob, shown=visible)
+        everywhere = file_ops.hidden_match_counts(pattern, path, file_glob, shown=visible, call=call)
     except (OSError, RuntimeError):  # optional check: the primary result still stands
         everywhere = None
     if everywhere is None:
         note += ". Hidden and gitignored files were not verified."
     else:
-        if any(get_read_block_error(_resolved_match_path(p, task_id)) for p in everywhere):
+        if any(map(call.refuses, everywhere)):
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)
         note += (" (hidden and gitignored files checked too, except dependency/build trees such as "

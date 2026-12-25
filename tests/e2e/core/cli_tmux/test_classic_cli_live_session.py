@@ -24,8 +24,9 @@ import json
 import shutil
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -116,14 +117,15 @@ class Session:
         self.steps = 0
 
     def step(self, name: str, action: Callable[[], Any], needles: list[str], *, timeout: float = 60.0,
-             quiet: float = 2.0) -> str:
+             quiet: float = 2.0, settle: float = 30.0) -> str:
         """Run *action*, then require one of *needles* to appear in output produced after the step's
-        latest input (``Pane.wait``): text already in the scrollback never satisfies a step."""
+        latest input (``Pane.wait``): text already in the scrollback never satisfies a step.
+        An open modal animates and never goes quiet, so its step passes a short *settle* limit."""
         self.steps += 1
         started = time.monotonic()
         action()
         hit = self.pane.wait(needles, timeout) if needles else True
-        self.pane.settle(quiet=quiet, timeout=30)
+        self.pane.settle(quiet=quiet, timeout=settle)
         text = self.pane.scrollback()
         self.timings.append((name, round(time.monotonic() - started, 1)))
         if not hit:
@@ -154,65 +156,25 @@ def check_witness_coverage(events: list[dict[str, Any]], spawned: list[tuple[int
         "no gateway daemon attested: its tool/agent/state.db events cannot be trusted"
 
 
-@pytest.mark.slow_test(420, reason="about fifty settled screens of one live session (290 s measured)")
-def test_classic_cli_live_session_runs_every_turn_in_the_gateway(tmp_path: Path) -> None:
+@contextmanager
+def _live_session(tmp_path: Path) -> Iterator[tuple[ClassicHome, Pane, Session, Counter]]:
+    """One real CLI session; on exit, every step passed and the one-gateway contract held.
+
+    The yielded Counter holds the gateway's witnessed events once the block has ended."""
     require_tmux()
     llm = FakeLLMServer(_main, aux=_aux)
     witness = tmp_path / "witness.jsonl"
     ch = ClassicHome(tmp_path / "run")
     pane = Pane(ch)
     s = Session(pane)
+    gateway: Counter = Counter()
     with llm:
         ch.write(llm.base_url, EXTRA_CONFIG)
         ch.extra_env = {"PYTHONPATH": f"{ch.env()['PYTHONPATH']}:{WITNESS_DIR}", "HERMES_E2E_WITNESS": str(witness)}
         (ch.work / "notes.txt").write_text("fixture line one\nfixture line two\n", encoding="utf-8")
         (ch.work / "other.md").write_text("# other fixture\n", encoding="utf-8")
         try:
-            s.step("startup", pane.launch, ["\u2624 fake-model"], timeout=120, quiet=3.0)
-            s.step("markdown", lambda: pane.submit("LIVE01 show markdown"), ["LIVE01 end."])
-            s.step("approval_modal", lambda: pane.submit("LIVE02 run a command"), ["Dangerous Command"], quiet=1.5)
-            s.step("approve_once", lambda: pane.keys("Enter"), ["LIVE02 done"])
-            s.step("read_file", lambda: pane.submit("LIVE03 read notes"), ["LIVE03 done"])
-            s.step("write_file", lambda: pane.submit("LIVE04 write a file"), ["LIVE04 done"])
-            s.step("search_files", lambda: pane.submit("LIVE05 search"), ["LIVE05 done"])
-            s.step("memory", lambda: pane.submit("LIVE07 remember"), ["LIVE07 done"])
-            s.step("clarify_modal", lambda: pane.submit("LIVE08 ask me"), ["LIVE08 which colour?"], quiet=1.5)
-            s.step("clarify_answer", lambda: (pane.keys("Enter"), pane.paste_gap(), pane.keys("Enter")), ["LIVE08 done"])
-            s.step("delegate", lambda: pane.submit("LIVE09 delegate"), ["LIVE09 done"], timeout=90)
-            s.step("delegate_result", lambda: None, ["LIVECHILD result"], timeout=90, quiet=3.0)
-            s.step("bg_process", lambda: pane.submit("LIVE10 background"), ["LIVE10 done"])
-            s.step("bg_process_notice", lambda: None, ["live10-bg-finished"], timeout=60, quiet=3.0)
-            for command, needle in SLASH_SWEEP:
-                s.step(command, lambda c=command: pane.submit(c), [needle], timeout=30)
-            s.step("/model", lambda: pane.submit("/model"), ["Model Picker"], timeout=30, quiet=1.5)
-            s.step("/model close", lambda: pane.keys("Escape"), [], quiet=1.0)
-            s.step("/bg", lambda: pane.submit("/bg LIVE14 compute something"), ["LIVE14 background answer"],
-                   timeout=90)
-            s.step("/btw", lambda: pane.submit("/btw LIVE15 what did I ask about?"), ["LIVE15 side answer"],
-                   timeout=90)
-            s.step("/branch", lambda: pane.submit("/branch"), ["Branched session"], timeout=30, quiet=3.0)
-            # The sweep's /reasoning retired the CLI's agent (main's _retire_agent, rebuilt on the next
-            # turn) and /compress refuses without one, as on main: run a turn first.
-            s.step("turn on the branch", lambda: pane.submit("LIVE31 on the branch"), ["LIVE31 ok."])
-            s.step("/compress", lambda: pane.submit("/compress"), ["Compressed:", "No changes from compression"],
-                   timeout=90, quiet=3.0)
-            s.step("interrupt", lambda: (pane.submit("LIVE20 long story"), pane.wait(["w030"], 60), pane.keys("C-c")),
-                   ["Interrupted"], timeout=45, quiet=3.0)
-            if "THE-END" in pane.scrollback():
-                s.failures.append("interrupt: the turn streamed to THE-END")
-            s.step("/new", lambda: pane.submit("/new"), ["destroys conversation state"], timeout=30, quiet=1.5)
-            s.step("/new confirm", lambda: pane.keys("Enter"), ["New session started"], timeout=30)
-            s.step("plain turn after /new", lambda: pane.submit("LIVE30 hello again"), ["LIVE30 ok."])
-            s.step("/quit", lambda: pane.submit("/quit"), ["Resume this session with:"], timeout=30)
-            if not pane.wait_dead(30):
-                s.failures.append("/quit: the CLI was still running 30 s later")
-            s.step("resume -c", lambda: pane.launch("-c"), ["Resumed session"], timeout=120, quiet=3.0)
-            s.step("/quit after resume", lambda: pane.submit("/quit"), ["Resume this session with:"], timeout=30)
-            pane.wait_dead(30)
-            s.steps += 1
-            piped = ch.run("chat", "-q", "LIVE01 one shot")
-            if piped.returncode != 0 or "LIVE01 end." not in piped.stdout:
-                s.failures.append(f"chat -q piped: exit={piped.returncode}\n{piped.stdout[-1500:]}\n{piped.stderr[-1500:]}")
+            yield ch, pane, s, gateway
         finally:
             try:
                 pane.kill()
@@ -230,14 +192,78 @@ def test_classic_cli_live_session_runs_every_turn_in_the_gateway(tmp_path: Path)
     for e in events:
         if e["kind"] != "startup":
             by_role[e["role"]][f"{e['kind']} {e['detail']}"] += 1
-    cli, gateway = by_role["cli"], by_role["gateway"]
+    cli = by_role["cli"]
+    gateway.update(by_role["gateway"])
     # The one-gateway contract: the CLI only reads and submits.
     assert not [k for k in cli if k.startswith(("agent_init", "tool "))], f"the CLI process ran agent work: {dict(cli)}"
     assert not [k for k in cli if k.startswith("sqlite_write state.db")], f"the CLI process wrote state.db: {dict(cli)}"
+    assert any(k.startswith("agent_init") for k in gateway), sorted(gateway)
+    assert gateway["sqlite_write state.db:messages"], sorted(gateway)
+    assert llm.main_requests(), "no request reached the fake provider"
+
+
+# Two sessions, not one: the turns and the slash sweep share no state, and one 290 s test was the
+# floor of the whole e2e lane (a file's tests can run at once, one test cannot be cut).
+@pytest.mark.slow_test(300, reason="about thirty settled screens of one live session")
+def test_classic_cli_live_session_runs_every_turn_in_the_gateway(tmp_path: Path) -> None:
+    with _live_session(tmp_path) as (ch, pane, s, gateway):
+        s.step("startup", pane.launch, ["\u2624 fake-model"], timeout=120, quiet=3.0)
+        s.step("markdown", lambda: pane.submit("LIVE01 show markdown"), ["LIVE01 end."])
+        s.step("approval_modal", lambda: pane.submit("LIVE02 run a command"), ["Dangerous Command"], quiet=1.5, settle=5)
+        s.step("approve_once", lambda: pane.keys("Enter"), ["LIVE02 done"])
+        s.step("read_file", lambda: pane.submit("LIVE03 read notes"), ["LIVE03 done"])
+        s.step("write_file", lambda: pane.submit("LIVE04 write a file"), ["LIVE04 done"])
+        s.step("search_files", lambda: pane.submit("LIVE05 search"), ["LIVE05 done"])
+        s.step("memory", lambda: pane.submit("LIVE07 remember"), ["LIVE07 done"])
+        s.step("clarify_modal", lambda: pane.submit("LIVE08 ask me"), ["LIVE08 which colour?"], quiet=1.5, settle=5)
+        s.step("clarify_answer", lambda: (pane.keys("Enter"), pane.paste_gap(), pane.keys("Enter")), ["LIVE08 done"])
+        s.step("delegate", lambda: pane.submit("LIVE09 delegate"), ["LIVE09 done"], timeout=90)
+        s.step("delegate_result", lambda: None, ["LIVECHILD result"], timeout=90, quiet=3.0)
+        s.step("bg_process", lambda: pane.submit("LIVE10 background"), ["LIVE10 done"])
+        s.step("bg_process_notice", lambda: None, ["live10-bg-finished"], timeout=60, quiet=3.0)
+        s.step("/reasoning high", lambda: pane.submit("/reasoning high"), ["Reasoning effort set to 'high'"], timeout=30)
+        s.step("/model", lambda: pane.submit("/model"), ["Model Picker"], timeout=30, quiet=1.5)
+        s.step("/model close", lambda: pane.keys("Escape"), [], quiet=1.0)
+        s.step("/bg", lambda: pane.submit("/bg LIVE14 compute something"), ["LIVE14 background answer"],
+               timeout=90)
+        s.step("/btw", lambda: pane.submit("/btw LIVE15 what did I ask about?"), ["LIVE15 side answer"],
+               timeout=90)
+        s.step("/branch", lambda: pane.submit("/branch"), ["Branched session"], timeout=30, quiet=3.0)
+        # /reasoning above retired the CLI's agent (main's _retire_agent, rebuilt on the next
+        # turn) and /compress refuses without one, as on main: run a turn first.
+        s.step("turn on the branch", lambda: pane.submit("LIVE31 on the branch"), ["LIVE31 ok."])
+        s.step("/compress", lambda: pane.submit("/compress"), ["Compressed:", "No changes from compression"],
+               timeout=90, quiet=3.0)
+        s.step("interrupt", lambda: (pane.submit("LIVE20 long story"), pane.wait(["w030"], 60), pane.keys("C-c")),
+               ["Interrupted"], timeout=45, quiet=3.0)
+        if "THE-END" in pane.scrollback():
+            s.failures.append("interrupt: the turn streamed to THE-END")
+        s.step("/new", lambda: pane.submit("/new"), ["destroys conversation state"], timeout=30, quiet=1.5)
+        s.step("/new confirm", lambda: pane.keys("Enter"), ["New session started"], timeout=30)
+        s.step("plain turn after /new", lambda: pane.submit("LIVE30 hello again"), ["LIVE30 ok."])
+        s.step("/quit", lambda: pane.submit("/quit"), ["Resume this session with:"], timeout=30)
+        if not pane.wait_dead(30):
+            s.failures.append("/quit: the CLI was still running 30 s later")
+        s.step("resume -c", lambda: pane.launch("-c"), ["Resumed session"], timeout=120, quiet=3.0)
+        s.step("/quit after resume", lambda: pane.submit("/quit"), ["Resume this session with:"], timeout=30)
+        pane.wait_dead(30)
+        s.steps += 1
+        piped = ch.run("chat", "-q", "LIVE01 one shot")
+        if piped.returncode != 0 or "LIVE01 end." not in piped.stdout:
+            s.failures.append(f"chat -q piped: exit={piped.returncode}\n{piped.stdout[-1500:]}\n{piped.stderr[-1500:]}")
     # Registry-dispatched tools; memory / clarify / delegate_task run inside the agent loop (the gateway's
     # AIAgent, witnessed by agent_init) and their screens were checked above.
     for tool in ("terminal", "read_file", "write_file", "search_files"):
         assert gateway[f"tool {tool}"], f"tool {tool} never ran in the gateway: {sorted(gateway)}"
-    assert any(k.startswith("agent_init") for k in gateway), sorted(gateway)
-    assert gateway["sqlite_write state.db:messages"], sorted(gateway)
-    assert llm.main_requests(), "no request reached the fake provider"
+
+
+@pytest.mark.slow_test(300, reason="about twenty-five settled screens of one live session")
+def test_classic_cli_slash_commands_answer_in_a_live_session(tmp_path: Path) -> None:
+    with _live_session(tmp_path) as (_ch, pane, s, _gateway):
+        s.step("startup", pane.launch, ["\u2624 fake-model"], timeout=120, quiet=3.0)
+        s.step("markdown", lambda: pane.submit("LIVE01 show markdown"), ["LIVE01 end."])  # /history shows it
+        for command, needle in SLASH_SWEEP:
+            s.step(command, lambda c=command: pane.submit(c), [needle], timeout=30)
+        s.step("/quit", lambda: pane.submit("/quit"), ["Resume this session with:"], timeout=30)
+        if not pane.wait_dead(30):
+            s.failures.append("/quit: the CLI was still running 30 s later")

@@ -22,8 +22,10 @@ from tools.builtin.files.search import (
     _split_rows,
     named_files,
 )
+from tools.builtin.files import refused
 from tools.builtin.files import tool as file_tool
 from tools.builtin.files.tool import search_tool
+from tools.terminal_tool import record_session_cwd
 
 
 def _j(raw: str) -> dict:
@@ -948,18 +950,25 @@ def test_a_bad_pattern_or_glob_is_named_whatever_the_ripgrep_config(tmp_path, mo
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
-def test_a_shell_moved_by_another_task_does_not_show_a_refused_file(tmp_path, monkeypatch, lane):
-    """Tasks share one shell: a relative search runs where the last ``cd`` left it, not in this task's cwd."""
+@pytest.mark.parametrize("moved", ["task", "shell"])
+def test_a_relative_search_from_a_hermes_home_does_not_show_a_refused_file(tmp_path, monkeypatch, lane, moved):
+    """The task itself is in the home, or only the shared shell is: another task's ``cd`` left it there."""
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"
     (home / "vault").mkdir(parents=True)
     (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
     (home / "fine.txt").write_text("needle\n", encoding="utf-8")
-    ops = _lane_ops(monkeypatch, lane, f"t-moved-{lane}")
-    ops.shell.run(f"cd {ops.shell.quote(str(home))}")
+    (tmp_path / "work.txt").write_text("needle\n", encoding="utf-8")
+    task = f"t-moved-{lane}-{moved}"
+    ops = _lane_ops(monkeypatch, lane, task)
+    if moved == "task":
+        record_session_cwd(task, str(home))
+    else:
+        ops.shell.run(f"cd {ops.shell.quote(str(home))}")
+    seen = "fine.txt" if moved == "task" else "work.txt"
     for shape, context in _SHAPES:
-        raw = json.dumps(_search_shape(".", f"t-moved-{lane}", shape, context))
-        assert "fine.txt" in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
+        raw = json.dumps(_search_shape(".", task, shape, context))
+        assert seen in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -975,6 +984,7 @@ def test_a_cd_by_another_task_during_a_search_does_not_show_a_refused_file(tmp_p
     (ws / "work.txt").write_text("needle\n", encoding="utf-8")
     task = f"t-cd-{lane}-{moment}"
     ops = _lane_ops(monkeypatch, lane, task)
+    record_session_cwd(task, str(ws))
     real_search, real_rows, probes = ops.search, ops.searcher._run_rg_rows, []
 
     def search(*args, **kwargs):
@@ -1517,15 +1527,15 @@ def test_a_refused_match_beside_an_unreadable_file_reads_as_no_match(tmp_path, m
 
 @pytest.mark.platforms("linux", "macos")
 def test_a_search_that_spends_its_time_on_refused_rows_says_it_was_cut(tmp_path, monkeypatch):
-    from tools.builtin.files import search as file_search
-
     _bind_local(monkeypatch, tmp_path)
     odd = tmp_path / "work" / "odd"  # refused by the check alone: no read rule states it as a place
     odd.mkdir(parents=True)
     (odd / "x.txt").write_text("needle\n" * 50, encoding="utf-8")
     ops = _lane_ops(monkeypatch, "native", "t-spent")
-    monkeypatch.setattr(file_search, "_SEARCH_SECONDS", 0)
-    result = ops.search("needle", path=str(odd.parent), limit=1, refused=lambda path: "/odd/" in path)
+    spent = []
+    monkeypatch.setattr(refused, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 60 * len(spent)))
+    call = refused.SearchCall(lambda path: spent.append(path) or "/odd/" in path)
+    result = ops.search("needle", path=str(odd.parent), limit=1, call=call)
     assert result.truncated and result.limit_reason == "search_timeout" and result.total_count == 0
 
 
@@ -1535,8 +1545,9 @@ def _slow_read_check(monkeypatch):
 
     calls = []
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 0.05 * len(calls))
-    monkeypatch.setattr(file_search, "time", clock)
-    monkeypatch.setattr(file_search, "_SEARCH_SECONDS", 10)
+    for module in (file_search, refused):
+        monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(module, "_SEARCH_SECONDS", 10)
     return calls
 
 
@@ -1552,7 +1563,7 @@ def test_the_time_limit_covers_the_read_checks(tmp_path, monkeypatch, lane, mode
     ops = _lane_ops(monkeypatch, lane, f"t-limit-{lane}")
     checks = _slow_read_check(monkeypatch)
     result = ops.search("needle", path=str(work), output_mode=mode, limit=250,
-                        refused=lambda path: checks.append(path) is None)
+                        call=refused.SearchCall(lambda path: checks.append(path) is None))
     assert result.truncated and result.limit_reason == "search_timeout" and result.total_count == 0
     assert 0 < len(checks) <= 200  # 10 s of 0.05 s each
 
@@ -1562,7 +1573,9 @@ def _engine_out_of_time(monkeypatch, ops):
     from tools.builtin.files import search as file_search
 
     given = []
-    monkeypatch.setattr(file_search, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + sum(given)))
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + sum(given))
+    for module in (file_search, refused):
+        monkeypatch.setattr(module, "time", clock)
 
     def timed_out(run):
         def wrapped(command, *args, timeout=60, **kwargs):
@@ -1594,7 +1607,7 @@ def test_a_search_cut_by_the_time_limit_keeps_the_rows_it_had(tmp_path, monkeypa
     given = _engine_out_of_time(monkeypatch, ops)
     options = {"target": "files"} if shape == "files" else {"output_mode": shape}
     result = ops.search("*.txt" if shape == "files" else "needle", path=str(work),
-                        refused=lambda path: path.endswith("/7.txt"), **options)
+                        call=refused.SearchCall(lambda path: path.endswith("/7.txt")), **options)
     assert result.total_count == 19 and result.truncated and result.limit_reason == "search_timeout"
     assert len(given) == 1 and given[0] < 60  # the read checks are inside the limit, not on top of it
 
@@ -1618,7 +1631,7 @@ def test_the_time_limit_of_a_hint_covers_its_read_checks(tmp_path, monkeypatch):
         (work / f"{i}.txt").write_text("needle\n", encoding="utf-8")
     searcher = _lane_ops(monkeypatch, "native", "t-hint-limit").searcher
     checks = _slow_read_check(monkeypatch)
-    monkeypatch.setattr(searcher, "read_refused", checks.append)
+    monkeypatch.setattr(searcher, "read_refused", lambda path, places=None: checks.append(path))
     assert searcher.hidden_match_counts("needle", str(work), None, timeout=10) is None
     assert 0 < len(checks) <= 200
 
@@ -1629,13 +1642,15 @@ def test_the_time_limit_of_a_hint_covers_its_read_checks(tmp_path, monkeypatch):
 def _rows_checked(monkeypatch):
     """Every path a search result row was checked for, whether the read rules refused it."""
     seen = {}
-    real = file_tool._search_refusal
+    real = file_tool._search_call
 
     def spy(task_id, ran_in):
-        refused = real(task_id, ran_in)
-        return lambda path: seen.setdefault(path, refused(path))
+        call = real(task_id, ran_in)
+        checked = call.refused
+        call.refused = lambda path: seen.setdefault(path, checked(path))
+        return call
 
-    monkeypatch.setattr(file_tool, "_search_refusal", spy)
+    monkeypatch.setattr(file_tool, "_search_call", spy)
     return seen
 
 
@@ -1696,11 +1711,11 @@ def test_a_file_glob_does_not_let_the_engine_into_refused_files(tmp_path, monkey
         path.write_text("needle\n", encoding="utf-8")
     ops = _lane_ops(monkeypatch, lane, f"t-glob-{lane}")
     ungated = ops.search("needle", path=str(home), file_glob=glob, output_mode="files_only", limit=200)
-    refused = file_tool._search_refusal(f"t-glob-{lane}", "/")
+    refuses = file_tool._search_call(f"t-glob-{lane}", "/").refuses
     seen = _rows_checked(monkeypatch)
     reply = _j(search_tool(pattern="needle", path=str(home), file_glob=glob, output_mode="files_only", limit=200,
                            task_id=f"t-glob-{lane}"))
-    assert set(reply.get("files", ())) == {path for path in ungated.files if not refused(path)}
+    assert set(reply.get("files", ())) == {path for path in ungated.files if not refuses(path)}
     assert not [row for row, no in seen.items() if no]
 
 
@@ -1732,7 +1747,9 @@ def test_a_huge_refused_file_does_not_cut_the_answer(tmp_path, monkeypatch, lane
     for word in ("needle\n", "nothing\n"):
         (home / "auth.json").write_text(word * 20_000, encoding="utf-8")
         reply = _j(search_tool(pattern="needle", path=str(home), task_id=task))
-        reply["matches_text"] = sorted(reply.get("matches_text", "").splitlines())
+        for key in ("matches", "matches_text"):  # a parallel engine: the order varies between runs
+            reply[key] = sorted(map(str, reply[key].splitlines() if key == "matches_text" else reply[key])) \
+                if key in reply else None
         replies.append(reply)
     assert replies[0] == replies[1] and replies[0]["total_count"] == 3 and not replies[0].get("truncated")
 

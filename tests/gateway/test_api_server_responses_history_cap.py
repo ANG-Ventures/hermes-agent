@@ -125,3 +125,20 @@ def test_a_long_line_that_looks_like_a_spill_path_is_still_capped():
             for key in ("content", "api_content"):
                 assert len(history[0][key]) < 1100
                 assert [row for row in history[0][key].splitlines() if row == real] == path_lines
+
+
+def test_capping_a_capped_history_again_changes_nothing():
+    """Every chained turn caps the stored rows again: the second pass must not re-cut what the model was sent."""
+    from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
+
+    spilled = "h" * 5000 + "\nFull output saved to: /tmp/spill/call_1.txt\n" + "t" * 5000
+    args = json.dumps({"content": BIG})
+    rows = [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "function": {"arguments": args}}]},
+            *({"role": "tool", "tool_call_id": "c", "content": text, "api_content": text} for text in (BIG, spilled))]
+    once = _cap_history_tool_outputs(rows, 1000)
+    assert "/tmp/spill/call_1.txt" in once[2]["content"] and len(once[2]["content"]) < 1200
+    assert _cap_history_tool_outputs(once, 1000) == once
+    # A lowered cap still cuts an old row, and output that only looks capped is not let through whole.
+    assert len(_cap_history_tool_outputs(once, 500)[1]["content"]) < 600
+    fake = {"role": "tool", "tool_call_id": "c", "content": BIG + "...[5 more chars]"}
+    assert len(_cap_history_tool_outputs([fake], 1000)[0]["content"]) < 1100

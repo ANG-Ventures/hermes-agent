@@ -489,7 +489,10 @@ def _gone(pid, within=2.0):
     import psutil
     stop = time.monotonic() + within
     while time.monotonic() < stop:
-        if not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
             return True
         time.sleep(0.05)
     psutil.Process(pid).kill()

@@ -37,7 +37,8 @@ from tools.builtin.files.models import (
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
-from tools.builtin.files.search import Refused, Searcher, _bundled_rg, _nothing_refused
+from tools.builtin.files.refused import SearchCall
+from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
@@ -140,7 +141,7 @@ class FileOperations(ABC):
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery", refused: Refused = _nothing_refused) -> SearchResult:
+               order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
         """Search for content or files."""
 
 
@@ -499,7 +500,8 @@ class Shell:
                     return expand_result.stdout.strip() + path[1 + len(username):]
         return path
 
-    def fenced_read(self, body: str, *more: str) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
+    def fenced_read(self, body: str, *more: str,
+                    timeout: Optional[int] = None) -> tuple[Optional[list[str]], Optional[int], ExecuteResult]:
         """Run BODY, then each of MORE, each in its own sentinel-delimited segment; return (those
         segments, BODY's exit status, reply).
 
@@ -518,7 +520,8 @@ class Shell:
         rest = "".join(f"{mark}; {cmd}; " for cmd in more)
         # xtrace off first: a traced ``+ echo <sentinel>`` line is an extra separator, and the
         # traces of the transport commands would land inside the payload segments.
-        result = self.run(f"{{ set +x; }} 2>/dev/null; {mark}; {body}; __hb=$?; {rest}{mark}; echo $__hb")
+        result = self.run(f"{{ set +x; }} 2>/dev/null; {mark}; {body}; __hb=$?; {rest}{mark}; echo $__hb",
+                          timeout=timeout)
         segments = _split_segments(result.stdout or "", sentinel)
         if len(segments) != len(more) + 3:
             return None, None, result
@@ -1979,12 +1982,13 @@ class ShellFileOperations(FileOperations):
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery", refused: Refused = _nothing_refused) -> SearchResult:
+               order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob,
         ``target="files"``)."""
         return self.searcher.search(
             pattern, path=path, target=target, file_glob=file_glob, limit=limit,
-            offset=offset, output_mode=output_mode, context=context, order=order, refused=refused)
+            offset=offset, output_mode=output_mode, context=context, order=order, call=call)
 
-    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None, shown=()):
-        return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob, shown=shown)
+    def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str] = None, shown=(),
+                            call: Optional[SearchCall] = None):
+        return self.searcher.hidden_match_counts(pattern, path, file_glob=file_glob, shown=shown, call=call)
