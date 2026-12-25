@@ -389,31 +389,17 @@ def test_a_full_disk_does_not_cost_the_agent_his_answer(fleet, loop, monkeypatch
     assert reach.questions == {}
 
 
-def _disk_full_after(monkeypatch, room):
-    """The disk takes ``room`` more bytes: a write gets there in part, and the next one fails."""
-    left = [room]
-
-    def write(fd, data):
-        if not left[0]:
-            raise OSError(errno.ENOSPC, "No space left on device")
-        done = os.write(fd, data[:left[0]])
-        left[0] -= done
-        return done
-
-    monkeypatch.setattr(owner_reach, "os", SimpleNamespace(**{**vars(os), "write": write}))
-
-
 @pytest.mark.asyncio
-async def test_a_row_cut_short_by_a_full_disk_is_taken_back(fleet, monkeypatch):
+async def test_a_row_cut_short_by_a_full_disk_is_an_error_and_costs_no_question(fleet, monkeypatch):
     reach = fleet.start()
     await fleet.run(60)
     await fleet.ask()
     before = reach.ledger.read_bytes()
-    with monkeypatch.context() as full:
-        _disk_full_after(full, 30)
-        with pytest.raises(OSError, match="No space left"):
+    with monkeypatch.context() as full:  # the disk takes 30 more bytes, which is no error to the kernel
+        full.setattr(owner_reach, "os", SimpleNamespace(**{**vars(os), "write": lambda fd, data: os.write(fd, data[:30])}))
+        with pytest.raises(OSError, match="cut short"):
             reach._append("cancelled", "other", why="x")
-    assert reach.ledger.read_bytes() == before
+    assert reach.ledger.read_bytes()[:-30] == before
     await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
     assert [kind for kind, *_ in fleet.sent] == ["text", "call"]
 
@@ -427,24 +413,64 @@ async def test_a_row_whose_writer_died_does_not_spoil_the_next_one(fleet, cut, k
     row = (json.dumps({"at": 1, "local": "2020-01-01 00:00:00", "event": "asked", "id": "dead"}) + "\n").encode()
     with reach.ledger.open("ab") as fh:
         fh.write(row[:cut])
+    before = reach.ledger.read_bytes()
     await fleet.ask(key="k2", text="Pay?")
-    assert [r["id"] for r in fleet.ledger()] == ["k1", *["dead"] * kept, "k2"]
+    assert reach.ledger.read_bytes().startswith(before + b"\n{")
+    assert [r["id"] for r in owner_reach._rows(reach.ledger)] == ["k1", *["dead"] * kept, "k2"]
     await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
     assert sorted(kind for kind, *_ in fleet.sent) == ["call", "call", "text", "text"]
 
 
-def test_a_row_waits_for_the_ledger_lock(fleet):
-    """Taking a row back may not cut off one that another gateway wrote meanwhile."""
+@pytest.mark.asyncio
+async def test_a_busy_ledger_lock_during_the_text_does_not_cost_the_call(fleet):
+    from pm.filesystem import lock_path
+    reach, held = fleet.start(), []
+    door = reach._door
+
+    async def door_while_locked(kind, *args):
+        if kind == "text":
+            held.append(lock_path(reach.dir / "lock", timeout=0))
+        return await door(kind, *args)
+
+    reach._door = door_while_locked
+    await fleet.run(60)
+    await fleet.ask()
+    while not held:
+        await fleet.run(TICK_S)  # returns once the ``texted`` row is written, or was given up
+    os.close(held[0])
+    await fleet.run(CALL_AFTER_TEXT_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ["text", "call"]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_chat_does_not_wait_for_the_ledger_lock(fleet):
     from pm.filesystem import lock_path
     reach = fleet.start()
-    fd = lock_path(reach.dir / "lock", timeout=0, create_dir=True)
-    writer = threading.Thread(target=reach._append, args=("asked", "k1"))
-    writer.start()
-    writer.join(0.3)
-    waited = not reach.ledger.exists()
-    os.close(fd)
-    writer.join(10)
-    assert waited and [r["id"] for r in fleet.ledger()] == ["k1"]
+    for n in range(20):
+        await reach.arm(f"k{n}", "Ship it?", SOURCE, since=fleet.clock(), message_id="55", asks=[], session_key="s")
+    fd = lock_path(reach.dir / "lock", timeout=0)
+    try:
+        began = time.monotonic()
+        reach.close("s")
+        assert time.monotonic() - began < 1
+    finally:
+        os.close(fd)
+    assert reach.questions == {} and fleet.why() == ["the question was closed"] * 20
+
+
+def test_an_append_does_not_read_the_whole_ledger(fleet):
+    reach = fleet.start()
+    reach.dir.mkdir(parents=True)
+    line, best = b'{"x": "' + b"x" * 1000 + b'"}\n', []
+    for size in (1_000_000, 50_000_000):
+        reach.ledger.write_bytes(line * (size // len(line)))
+        took = []
+        for _ in range(30):
+            began = time.perf_counter()
+            reach._append("asked", "k1")
+            took.append(time.perf_counter() - began)
+        best.append(min(took))
+    assert best[1] < 10 * best[0]
 
 
 @pytest.mark.asyncio

@@ -85,15 +85,20 @@ def _one_line(text: str, limit: int) -> str:
 
 
 def _rows(path: Path) -> list[dict]:
-    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. Unreadable or torn raises, except a last row that
-    is still being written: it counts as not there yet."""
+    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. A line that does not parse is skipped. In
+    our own ledger a send whose row failed is not made; on one in the door's ledger the door itself refuses to send."""
     try:
-        *lines, last = path.read_bytes().split(b"\n")
+        lines = path.read_bytes().split(b"\n")
     except FileNotFoundError:
         return []
-    rows = [json.loads(line) for line in lines if line.strip()]
-    with contextlib.suppress(ValueError):
-        rows += [json.loads(last)] if last.strip() else []
+    rows, torn = [], 0
+    for line in lines:
+        try:
+            rows += [json.loads(line)] if line.strip() else []
+        except ValueError:
+            torn += 1
+    if torn:
+        logger.warning("owner reach: skipped %d unfinished row(s) in %s", torn, path)
     return rows
 
 
@@ -278,7 +283,7 @@ class OwnerReach:
             events = [r["event"] for r in _rows(self.ledger) if r["local"].startswith(today)]
             if kind == "text" and events.count("would_text") - events.count("text_refused") >= TEXTS_A_DAY:
                 return f"cap of {TEXTS_A_DAY} texts a day"
-            self._write(f"would_{kind}", q.key, question=text, where=q.where, send=send)
+            self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send)
             return ""
         finally:
             os.close(fd)
@@ -384,38 +389,20 @@ class OwnerReach:
             logger.exception("owner reach: the %s row of question %s is not in the ledger", event, key)
 
     def _append(self, event: str, key: str, **fields: Any) -> None:
-        from pm.filesystem import lock_path
-        lock = lock_path(self.dir / "lock", timeout=5, create_dir=True)
-        if lock is None:
-            raise TimeoutError("owner reach: ledger lock busy")
-        try:
-            self._write(event, key, **fields)
-        finally:
-            os.close(lock)
-
-    def _write(self, event: str, key: str, **fields: Any) -> None:
-        """Add a whole row or none. The caller holds the ledger lock, so an unfinished last row has lost its writer."""
+        """Takes no lock and changes nothing that is there: it runs on the agent thread and between a text and its call."""
         now = self.clock()
         row = {"at": now, "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "event": event,
                "id": key, "gateway": self.profile, **fields}
         data = (json.dumps(row, ensure_ascii=False) + "\n").encode()
-        fd = os.open(self.ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.ledger, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
         try:
-            ledger = self.ledger.read_bytes()
-            size, last = len(ledger), ledger.rpartition(b"\n")[2]
-            if last:
-                try:
-                    json.loads(last)
-                    data = b"\n" + data  # only its line end is missing
-                except ValueError:
-                    size -= len(last)
-                    os.ftruncate(fd, size)
-            try:
-                while data:  # a disk that fills up takes a part first, and fails the next write
-                    data = data[os.write(fd, data):]
-            except OSError:
-                os.ftruncate(fd, size)
-                raise
+            if os.lseek(fd, 0, os.SEEK_END):
+                os.lseek(fd, -1, os.SEEK_END)
+                if os.read(fd, 1) != b"\n":  # an unfinished row: ours must not join it
+                    data = b"\n" + data
+            if os.write(fd, data) != len(data):  # a disk that fills up takes a part and reports no error
+                raise OSError(f"owner reach: the {event} row was cut short")
         finally:
             os.close(fd)
 
