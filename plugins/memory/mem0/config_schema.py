@@ -63,7 +63,9 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "prefetch_relevance_floor": _DICT,
     "prefetch_rerank_gate": _DICT,
     "prefetch_rerank_gap": _DICT,
+    "auto_recall": _BOOL + _STR,  # default true; false = no per-turn lookup, the tools only
     # capture / writes
+    "read_only": _BOOL + _STR,  # default false; true = recall only, no save of any kind
     "capture": _STR,
     "capture_provenance": _BOOL + _STR,
     "dedup_candidate_k": _NUM,
