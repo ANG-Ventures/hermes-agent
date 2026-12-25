@@ -91,8 +91,11 @@ _OP_MARKERS: list[tuple[OperationType, re.Pattern]] = [
 _HINT_RE = re.compile(r'@@\s*(.+?)\s*@@')
 
 
-def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[str]]:
-    """-> ``(operations, None)`` (empty patch = ``[]``, no error) or ``([], "Parse error: …")``."""
+def parse_v4a_patch(patch_content: str, locate: Optional[Callable[[str, OperationType], str]] = None,
+                    ) -> tuple[list[PatchOperation], Optional[str]]:
+    """-> ``(operations, None)`` (empty patch = ``[]``, no error) or ``([], "Parse error: …")``.
+    ``locate`` maps each header path to the path its operation opens."""
+    place = locate or (lambda path, _kind: path)
     # Tolerate CRLF: a stray ``\r`` would land in every HunkLine.content and defeat the markers.
     lines = [ln.removesuffix('\r') for ln in patch_content.split('\n')]
     start_idx = -1  # parse from the top when no Begin marker is present
@@ -123,8 +126,8 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
             _flush()
             current_op = PatchOperation(
                 operation=kind,
-                file_path=m.group(1).strip(),
-                new_path=m.group(2).strip() if kind is OperationType.MOVE else None)
+                file_path=place(m.group(1).strip(), kind),
+                new_path=place(m.group(2).strip(), kind) if kind is OperationType.MOVE else None)
             # UPDATE hunks start lazily ('@@' or first hunk line); ADD collects all '+' lines
             # into one hunk; DELETE/MOVE are complete.
             current_hunk = Hunk() if kind is OperationType.ADD else None
@@ -459,6 +462,23 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
         files_modified=files["modified"], files_created=files["created"], files_deleted=files["deleted"],
         lint=lint_results or None, lsp_diagnostics="\n\n".join(lsp_blocks) or None, _writes=writes,
         note="\n".join(dict.fromkeys(notes)) or None)
+
+
+class JudgedReads:
+    """The ``file_ops`` of one patch, noting whether any file it read is one the read rules refuse. Judged at each
+    read, not once before the patch: a relative link that an operation moves can lead to such a file only then."""
+
+    def __init__(self, file_ops: Any) -> None:
+        self._file_ops = file_ops
+        self.refused = False
+
+    def read_file_raw(self, path: str) -> Any:
+        result, refused = self._file_ops.searcher.read_judged(path, self._file_ops.read_file_raw)
+        self.refused = self.refused or refused
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._file_ops, name)
 
 
 def _write_file_accepts_pre_content(file_ops: Any) -> bool:

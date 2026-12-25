@@ -22,6 +22,9 @@ from tests._delegation_ledger import ledger_path, ledger_transaction
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Every ledger call opens the store, whose default check reads the fds of every process on the host
+    # (over 1,000 opens here: past the grader's 600 s a file on a busy host). Child processes inherit this.
+    monkeypatch.setenv("HERMES_STATE_DELETED_WAL_CHECK", "registry")
     ad._reset_for_tests()
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     yield

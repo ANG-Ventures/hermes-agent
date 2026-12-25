@@ -769,6 +769,45 @@ def mcp_servers_awaiting_connect() -> list[str]:
         return _awaiting_connect(_enabled_config_names(), _models._mcp_registry_scope())
 
 
+# Set while a gateway's startup discovery pass runs; turns are already admitted then.
+_startup_pass: Optional[threading.Event] = None
+
+
+@contextmanager
+def startup_discovery_pass():
+    """Mark the gateway's startup discovery as running, for :func:`await_startup_servers`."""
+    global _startup_pass
+    done = _startup_pass = threading.Event()
+    try:
+        yield
+    finally:
+        _startup_pass = None
+        done.set()
+
+
+def await_startup_servers(selected: Optional[list[str]], timeout: float) -> list[str]:
+    """Enabled ``mcp_servers`` entries in *selected* (toolset names; None = every server) that serve no
+    tools to the current profile. While startup discovery runs, first wait up to *timeout* for them:
+    a turn admitted meanwhile would build its tool list without them. Blocks; call off the loop."""
+    with _models.profile_registration_scope():
+        wanted, scope = _enabled_config_names(), _models._mcp_registry_scope()
+        if selected is not None:
+            wanted &= {n for name in selected for n in (name, name.removeprefix("mcp-"))}
+
+        def _tools_registered() -> bool:
+            with _store.lock:
+                keys = [_resolve_server_key(name, scope, current=False) for name in wanted]
+                return all(key in _store.lazy_configs
+                           or getattr(_store.servers.get(key), "_registered_tool_names", None) for key in keys)
+
+        deadline = time.monotonic() + timeout
+        while (done := _startup_pass) is not None and not _tools_registered():
+            left = deadline - time.monotonic()
+            if left <= 0 or done.wait(min(left, 0.1)):
+                break
+        return sorted(wanted - set(mcp_servers_ready())) if wanted else []
+
+
 _RESTART_LOCK = threading.Lock()
 
 

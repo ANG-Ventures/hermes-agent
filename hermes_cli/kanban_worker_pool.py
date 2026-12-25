@@ -2283,6 +2283,52 @@ def structural_hold(plan, host: str) -> Optional[Tuple[str, str]]:
     return ("door", why) if why else None
 
 
+# -- FAB-X1 (t_ea5cc359): an excluded computer is skipped at take() ----------
+# `fleet-pause kind pause <host> --work agents` (hermes-home) writes an fwa hold
+# on lane kanban. The dispatcher's belt already refuses to START on such a host
+# (kanban_pause_hold.destination_wait, after take()); with this switch on,
+# take() also leaves the host out BEFORE it picks, so an unpinned card goes to
+# another host instead of waiting on the excluded one, and a pin names why.
+# ``kanban.placement.exclude_take: on`` in the board home's config, default off:
+# off reads no hold and take() is the path before. The switch is read once per
+# plan (one dispatcher tick); the holds are read again for every take.
+
+def exclude_take_on() -> bool:
+    """Only an explicit on is on, and only while the dispatcher's fwa hold reader is
+    (``pause_hold`` / ``pause_hold_source``, the belt's own kill switches). An
+    unreadable config is off: the belt still holds the start."""
+    try:
+        from hermes_cli import kanban_db as _kb
+        placement = (_kb._board_home_kanban_cfg() or {}).get("placement") or {}
+        value = placement.get("exclude_take") if isinstance(placement, Mapping) else None
+    except Exception:
+        return False
+    if not (value is True or str(value).strip().lower() in ("on", "true", "1", "yes")):
+        return False
+    from hermes_cli import kanban_pause_hold as _kph
+    return _kph.enabled() and _kph.source() == _kph.SOURCE_FWA
+
+
+def excluded_line(host: str, cache: dict, now: Optional[float] = None) -> Optional[str]:
+    """``<host> is excluded until <time> (<reason>) by <who>`` while an fwa hold
+    covers lane kanban on ``host`` (the dispatcher's own reader of the hold files),
+    else None. ``until`` is the exclude's own end when the hold carries one
+    (``exclude.until``; null = until resumed), else the hold's. A record or a
+    directory that cannot be read closes the host (fail closed)."""
+    from hermes_cli import kanban_pause_hold as _kph
+    try:
+        hit = _kph.fwa_verdict(_kph.fwa_entries(host, cache), _kph.FWA_LANE, time.time() if now is None else now)
+        if hit is None:
+            return None
+        doc = hit[2]
+        ex = doc.get("exclude") if isinstance(doc.get("exclude"), dict) else {}
+        until = ex["until"] if "until" in ex else _kph.fwa_effective_end(doc)
+        when = "resumed" if until is None else time.strftime("%m-%d %H:%M", time.localtime(float(until)))
+        return f"{host} is excluded until {when} ({doc.get('reason') or '?'}) by {doc.get('by') or doc.get('owner') or '?'}"
+    except Exception:  # an unreadable record (doc None) or a failed read
+        return f"{host} is excluded until its record reads again (fwa:unreadable)"
+
+
 # -- target pressure + hysteresis (Placement PRD Phase 1b) -------------------
 
 BAND_OK, BAND_WARM, BAND_HOT, BAND_UNKNOWN = "ok", "warm", "hot", "unknown"
@@ -2430,6 +2476,24 @@ class SpilloverPlan:
     # asked for, so an absent pair means the host did not answer.
     continuation_states: Dict[Tuple[str, str], str] = field(default_factory=dict)
     continuation_probed: bool = False
+    # FAB-X1: None = the exclude switch not read yet this plan; else the alias
+    # registry memo of the hold reader when the switch is on, False when off.
+    _exclude_memo: Any = None
+
+    def excluded(self, names: Iterable[str]) -> Dict[str, str]:
+        """FAB-X1: ``{host: excluded_line}`` for the hosts of ``names`` an operator
+        excluded. Switch off = ``{}`` with no hold read. The holds are listed and
+        read again on every call; only the alias registry is kept for the plan."""
+        if self._exclude_memo is None:
+            self._exclude_memo = False
+            if exclude_take_on():
+                from hermes_cli import kanban_pause_hold as _kph
+                self._exclude_memo = {}
+                _kph._host_names("", self._exclude_memo)
+        if self._exclude_memo is False:
+            return {}
+        cache = dict(self._exclude_memo)
+        return {n: line for n in names for line in [excluded_line(n, cache)] if line}
 
     @property
     def budget(self) -> int:
@@ -2505,6 +2569,9 @@ class SpilloverPlan:
                     else "pin_unknown_host")
         if host_fault(pin) is not None:
             return "pin_host_unreachable"   # a spawn's ssh failed at the transport (t_62763de9)
+        excluded = self.excluded([pin]).get(pin)
+        if excluded:
+            return f"pin_host_excluded ({excluded})"   # FAB-X1: the pin waits; it never runs elsewhere
         from hermes_cli import kanban_headroom as _kh
         held = _kh.door_held(self, pin)
         if held:
@@ -2641,6 +2708,12 @@ class SpilloverPlan:
             if not allowed:
                 self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(
                     f"{n}: {w}" for n, w in sorted(door_held.items())) + ")"
+                return None
+        excluded = self.excluded(n for n in sorted(allowed) if n in self.hosts)   # FAB-X1: skipped before the pick
+        if excluded:
+            allowed = allowed - set(excluded)
+            if not allowed:
+                self.refusal = f"{_reasons.POOL_UNAVAILABLE} (" + "; ".join(excluded.values()) + ")"
                 return None
         unhostable = {n: w for n in allowed if n in self.hosts
                       for w in [self.board_refusal(n, board)] if w is not None}

@@ -340,19 +340,29 @@ def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
 
 # ── In-tree catalog ──────────────────────────────────────────────────────────
 
-def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
+def _may_declare(path: Path, category: str) -> bool:
+    """False only when the text of *path* cannot set ``category: <category>``; the parse decides the rest."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return True  # _read_yaml reports it
+    return re.search(rf"category[\"']?\s*:\s*[\"']?{re.escape(category)}", text) is not None
+
+
+def load_catalog(catalog_dir: Optional[Path] = None, *, category: Optional[str] = None) -> list[PluginCatalogEntry]:
     """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
-    Malformed entries are skipped with a warning — never raises."""
+    Malformed entries are skipped with a warning — never raises. With *category*, only that category's
+    entries, without parsing the files of the others (parsing all ~3,200 costs ~2.5 CPU-seconds)."""
     root = catalog_dir or get_catalog_dir()
     if not root.is_dir():
         return []
     entries = []
     for path in sorted(root.glob("*.yaml")):
-        if path.name == "removed.yaml":
+        if path.name == "removed.yaml" or (category is not None and not _may_declare(path, category)):
             continue
         data = _read_yaml(path)
         entry = entry_from_mapping(data, str(path)) if data is not None else None
-        if entry is not None:
+        if entry is not None and category in (None, entry.category):
             entries.append(entry)
     return entries
 

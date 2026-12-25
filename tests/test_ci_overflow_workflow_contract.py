@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 from scripts import run_tests_parallel as rtp
-from scripts.ci_overflow_placement import (PlanInvalid, gate, poll, summary_markdown, validate_record,
+from scripts.ci_overflow_placement import (PlanInvalid, poll, summary_markdown, validate_record,
                                            write_outputs)
 from scripts.ci_overflow_plan import ARM, POOL, X64, parse_request
 from scripts.ci_overflow_request import build_request, local_matrix, static_matrix
@@ -546,39 +546,51 @@ def test_fromjson_never_fed_a_possibly_missing_output():
         assert last <= {"needs.generate.outputs.matrix", "vars.CI_RUNNER_LABELS"}, last
 
 
-def test_gate_cli_reads_results_from_env(tmp_path):
-    base = {"PATH": "/usr/bin:/bin", "GENERATE_RESULT": "success", "TEST_RESULT": "success", "E2E_RESULT": "success"}
-    run = lambda env: subprocess.run([sys.executable, str(ROOT / "scripts/ci_overflow_placement.py"), "gate"],
-                                     env=env, capture_output=True, text=True, timeout=60, cwd=ROOT).returncode
-    assert run(base) == 0
-    assert run({**base, "TEST_RESULT": "skipped"}) == 1
-    assert run({**base, "E2E_RESULT": ""}) == 1
-    # inputs.e2e=false: the e2e lane was never asked for, so its skip is not a problem...
-    assert run({**base, "E2E_RESULT": "skipped", "E2E_REQUESTED": "false"}) == 0
-    # ...but a requested (or unspecified) lane that skipped still fails the gate.
-    assert run({**base, "E2E_RESULT": "skipped", "E2E_REQUESTED": "true"}) == 1
-    assert run({**base, "E2E_RESULT": "skipped", "E2E_REQUESTED": ""}) == 1
-    step = next(s for s in _tests_yml()["jobs"]["tests-complete"]["steps"]
-                if s.get("name") == "Fail on skipped or failed required tests")
-    assert step["run"] == "python3 scripts/ci_overflow_placement.py gate"
-    assert step["env"] == {"GENERATE_RESULT": "${{ needs.generate.result }}", "TEST_RESULT": "${{ needs.test.result }}",
-                           "E2E_RESULT": "${{ needs.e2e.result }}", "E2E_REQUESTED": "${{ inputs.e2e }}"}
+REQUIRED = ("generate", "test", "ptb-tests", "messaging-tests", "e2e", "e2e-upgrade-plan", "e2e-upgrade")
 
 
-def test_aggregate_fails_skipped_required_work():
-    job = _tests_yml()["jobs"]["tests-complete"]
-    assert job["if"] == "always()"
-    assert {"generate", "test", "e2e"} <= set(job["needs"])
-    ok = {"generate": {"result": "success"}, "test": {"result": "success"}, "e2e": {"result": "success"},
-          "placement": {"result": "failure"}}
-    assert gate(ok) == []
-    for job_name in ("test", "e2e", "generate"):
-        for result in ("skipped", "failure", "cancelled"):
-            bad = copy.deepcopy(ok)
-            bad[job_name]["result"] = result
-            assert gate(bad), (job_name, result)
-            # An unrequested e2e lane may skip; nothing else gets looser.
-            assert bool(gate(bad, e2e_requested=False)) == (job_name != "e2e"), (job_name, result)
+def _missing(results=None, *, own=False, e2e=True, e2e_upgrade=True) -> str:
+    """tests.yml's real `missing` output for these job results; every other job passed."""
+    jobs = {job: {"result": "success", "outputs": {}} for job in (*REQUIRED, "test-own-runners")}
+    jobs["generate"]["outputs"]["own_matrix"] = '{"slice": []}' if own else ""
+    for job, result in (results or {}).items():
+        jobs[job]["result"] = result
+    expr = _tests_yml()["on"]["workflow_call"]["outputs"]["missing"]["value"]
+    return evaluate(expr, {"jobs": jobs, "inputs": {"e2e": e2e, "e2e_upgrade": e2e_upgrade}}, {}).strip()
+
+
+def test_required_tests_job_that_did_not_run_is_missing():
+    assert _missing() == "none"
+    for job in REQUIRED:
+        for result in ("skipped", "cancelled", None):
+            assert _missing({job: result}) == job, (job, result)
+        assert _missing({job: "failure"}) == "none", job  # the call itself is red
+    # Every job but the advisory ones is covered.
+    assert set(_tests_yml()["jobs"]) == {*REQUIRED, "test-own-runners", "placement", "save-durations"}
+
+
+def test_unrequested_or_unplanned_work_is_not_missing():
+    skipped = {job: "skipped" for job in ("e2e", "e2e-upgrade-plan", "e2e-upgrade")}
+    assert _missing(skipped, e2e=False, e2e_upgrade=False) == "none"
+    assert _missing(skipped).split() == list(skipped)
+    assert _missing({"test-own-runners": "skipped"}) == "none"
+    assert _missing({"test-own-runners": "skipped"}, own=True) == "test-own-runners"
+    assert _missing({"generate": "failure", "test": "skipped", "e2e": "skipped"}) == "none"
+    assert _missing({"e2e-upgrade-plan": "failure", "e2e-upgrade": "skipped"}) == "none"
+
+
+@pytest.mark.parametrize("orchestrator", ["ci.yaml", "ci-local.yaml"])
+def test_the_required_check_fails_on_missing_tests_jobs(orchestrator):
+    job = _load(WORKFLOWS / orchestrator)["jobs"]["all-checks-pass"]
+    [step] = [s for s in job["steps"] if s.get("name") == "Fail on skipped required tests"]
+    assert step["env"] == {"MISSING": "${{ needs.tests.outputs.missing }}"}
+    assert "continue-on-error" not in step
+    for tests, runs in (("success", True), ("failure", True), ("cancelled", True), ("skipped", False)):
+        ctx = {"needs": {"tests": {"result": tests}}}
+        assert evaluate(step["if"], ctx, {"cancelled": False}) is runs, tests
+    for missing, rc in (("none", 0), ("test ", 1), ("", 1)):  # empty: tests.yml never answered
+        assert subprocess.run(["bash", "-e", "-c", step["run"]], env={"PATH": "/usr/bin:/bin", "MISSING": missing},
+                              capture_output=True).returncode == rc, missing
 
 
 def test_one_tests_call_site_and_no_secrets_on_candidate_surfaces():

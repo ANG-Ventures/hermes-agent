@@ -1294,7 +1294,8 @@ class AuthorityConnection:
             # Stopped in this RPC: an editor that exits right after its cancel never sends a follow-up
             # interrupt. A stale generation means the turn already settled.
             try:
-                await self.interrupt(ref, {'execution_generation': receipt.execution_generation})
+                await self.interrupt(ref, {'execution_generation': receipt.execution_generation,
+                                           'terminal_error': params.get('terminal_error')})
             except AuthorityRefusal as exc:
                 if exc.reason != 'stale_generation':
                     raise
@@ -1305,7 +1306,8 @@ class AuthorityConnection:
         # API and ACP do) instead of refusing while the withdrawn prompt runs.
         row = await self.authority.cancel_or_claimed(self.actor, ref, admission_id)
         if row is not None:
-            await self.interrupt(ref, {'execution_generation': row['generation']})
+            await self.interrupt(ref, {'execution_generation': row['generation'],
+                                       'terminal_error': params.get('terminal_error')})
         return asdict(await self.authority.receipt(self.actor, ref, admission_id))
 
     async def resolve_unknown(self, ref, params):
@@ -1340,13 +1342,15 @@ class AuthorityConnection:
                 arm_hold()
         elif hold_queue:
             try:
-                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold)
+                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold,
+                                                        terminal_error=params.get('terminal_error'))
             except BaseException:
                 if store_task is not None:
                     await asyncio.shield(store_task)
                 raise
         else:
-            handle = await self.authority.interrupt(self.actor, ref, generation)
+            handle = await self.authority.interrupt(self.actor, ref, generation,
+                                                    terminal_error=params.get('terminal_error'))
         result = asdict(handle)
         if store_task is not None and not await asyncio.shield(store_task):
             result['hold_stored'] = False

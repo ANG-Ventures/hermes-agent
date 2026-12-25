@@ -4,7 +4,7 @@ Runs PLUGIN-SIDE (in the Hermes gateway process, alongside the mem0 plugin — t
 store over HTTP, so the queue + worker live here, not in the mem0 container). A single background
 loop that pulls queued turns and does the slow/failable work off the critical path:
 
-    lease a due row  ->  client.add(messages, prompt=GATE, model=MODEL)   [server-side extraction+gate]
+    lease a due row  ->  client.add(messages, prompt=GATE)   [server-side extraction+gate]
                      ->  record model_verdict (D-10)
                      ->  reconcile by capture_idem: if rows already exist, mark done (exactly-once, D-8)
                      ->  else scrub the just-written facts (INV-4 defense-in-depth) — A-lite has no
@@ -160,7 +160,6 @@ class CaptureDrainWorker:
         forget_fn: Optional[Callable[[str], None]] = None,   # forget a secret-bearing memory by id
         get_written_fn: Optional[Callable[[str], List[Dict[str, Any]]]] = None,  # rows for a capture_idem
         gate: str = "",
-        model: str = "",
         write_filters: Optional[Dict[str, Any]] = None,
         poll_interval_s: float = 2.0,
         lease_s: float = 120.0,
@@ -196,7 +195,6 @@ class CaptureDrainWorker:
         self._forget = forget_fn
         self._get_written = get_written_fn
         self._gate = gate
-        self._model = model
         self._write_filters = dict(write_filters or {})
         self._poll = poll_interval_s
         self._lease_s = lease_s
@@ -502,8 +500,6 @@ class CaptureDrainWorker:
         kwargs["metadata"] = md
         if self._gate:
             kwargs["prompt"] = self._gate
-        if self._model:
-            kwargs["model"] = self._model
         try:
             added_count = self._add(messages, kwargs)
             # STICKY signal FIRST (Greptile P1): the remote row now exists. Persist add_committed

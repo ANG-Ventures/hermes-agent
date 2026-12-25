@@ -28,6 +28,8 @@ hermes config set cron.output_retention 100
 | `agent.gateway_timeout_warning` | `900` | 空闲达到此秒数时提醒一次，不中断任务。0 关闭提醒。 |
 | `agent.intent_ack_continuation` | `"auto"` | 模型只承诺执行但没有调用工具时提醒它继续。`auto` 按接口模式决定。 |
 | `agent.parallel_tool_call_guidance` | `true` | 在提示词中说明如何合并独立工具调用，不改变并行执行权限。 |
+| `agent.prompt_trim.drop_soul_sections` | `[]` | 精简开启时从 `SOUL.md` 中省略的章节，按 `##` 标题精确匹配。文件中不存在的标题会记录日志并忽略。 |
+| `agent.prompt_trim.enabled` | `false` | 让此配置档案的新会话使用较短的系统提示词：用一行 `skill_search` 说明代替技能索引，并省略任务完成与并行调用说明。在档案主目录放置名为 `prompt-trim.off` 的文件即可关闭，无需修改配置。 |
 | `agent.reasoning_echo` | `false` | 兼容字段，不是路由开关。代理需要推理占位时，请在模型或回退条目中设置 `reasoning_echo`。 |
 | `agent.sanitizer_heal_escalation_threshold` | `3` | 十分钟内修复记录达到此次数时发出诊断通知。0 关闭升级提醒。 |
 | `agent.task_completion_guidance` | `true` | 在提示词中要求完成任务并说明阻碍。 |

@@ -134,3 +134,60 @@ def test_default_profile_owner_is_the_root_even_when_launched_under_a_named_prof
         secret_scope.set_multiplex_active(False)
     assert seen["home"] == root
     assert seen["scope"].get("MARKER") == "default-root"
+
+
+def test_standalone_named_gateway_commits_its_sessions_memory_under_its_own_home(tmp_path, monkeypatch, caplog):
+    """A profile's own gateway beside others on the host is not a multiplexer (``multiplex_profiles``
+    off), but the process flag still flips once it touches a second home. Its ``agent:main:`` sessions
+    are the LAUNCH profile's: released under the root, the memory guard refused every session end."""
+    from agent.memory_manager import MemoryManager
+    from agent.memory_provider import MemoryProvider
+    from tui_gateway.launch_profile_policy import activate_multi_profile_hosting
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    root = tmp_path / ".hermes"
+    prof_x, prof_y = root / "profiles" / "x", root / "profiles" / "y"
+    prof_x.mkdir(parents=True), prof_y.mkdir(parents=True)
+    (root / ".env").write_text("MARKER=default-root\n")
+    (prof_x / ".env").write_text("MARKER=profile-x\n")
+    monkeypatch.setenv("HERMES_HOME", str(prof_x))  # ``hermes -p x gateway run``
+    ended: list = []
+
+    class Recorder(MemoryProvider):
+        name = "recorder"
+
+        def is_available(self):
+            return True
+
+        def initialize(self, session_id, **kwargs):
+            pass
+
+        def get_tool_schemas(self):
+            return []
+
+        def on_session_end(self, messages):
+            ended.append((get_hermes_home(), (secret_scope.current_secret_scope() or {}).get("MARKER"), messages))
+
+    manager = MemoryManager()
+    manager.add_provider(Recorder())
+    manager.initialize_all(session_id="s1", hermes_home=str(prof_x))
+    runner = _runner({})
+    runner.config = GatewayConfig(multiplex_profiles=False)
+    messages = [{"role": "user", "content": "hi"}]
+    activate_multi_profile_hosting()
+    try:
+        assert secret_scope.current_secret_scope() is None  # the idle sweep and shutdown are unscoped
+        with caplog.at_level("WARNING", logger="agent.memory_caller_scope"):
+            runner._run_release_in_profile_scope(manager.on_session_end, (messages,), "agent:main:api_server:dm:1")
+            assert ended == [(prof_x, "profile-x", messages)], caplog.text
+            assert "refused" not in caplog.text
+            # The guard itself is untouched: another profile's caller is still refused.
+            token = set_hermes_home_override(str(prof_y))
+            try:
+                manager.on_session_end(messages)
+            finally:
+                reset_hermes_home_override(token)
+        assert len(ended) == 1
+        assert "Memory hook on_session_end refused" in caplog.text
+    finally:
+        secret_scope.set_multiplex_active(False)

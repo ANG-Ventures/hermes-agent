@@ -58,7 +58,6 @@ verdict of THIS guard for each of those six shapes with that hand-off named.
 from __future__ import annotations
 
 import ast
-import contextlib
 import logging
 import os
 import re
@@ -71,8 +70,9 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
+from approval.detection.bounded_scan import parse_python, scan_within_limit
 from approval.detection.match_steps import iter_matches
-from approval.detection.parser_budget import ScanTimeExceeded, _active, _Budget, check_time
+from approval.detection.parser_budget import ScanTimeExceeded, check_time
 from cron import script_reader
 from cron.lifecycle_substitutions import _local_substitution_bodies
 
@@ -1484,7 +1484,6 @@ def lifecycle_scan_root_within_budget(text: str) -> bool:
         return False
 
 
-_SCAN_TIME_REFUSAL = "the scan ran out of CPU time before it had read everything; use smaller, simpler commands or scripts"
 # t_bb509376: a file a command names is scanned as a script when the guard cannot prove the
 # command only READS it; these are the shapes that pass for a read (each one tested).
 _TEXT_CAP_WAY_THROUGH = (
@@ -4037,7 +4036,7 @@ def _python_written_paths(body: str) -> Optional[set[str]]:
     (`p = "/tmp/x.sh"; open(p, "w")`): the destination is unknown, so it may be what the shell
     runs next (Prism e63acd19 on #1917, t_9c269c34)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return set()
     out: set[str] = set()
@@ -4089,7 +4088,7 @@ def _mask_python_data_strings(body: str) -> str:
     # AST columns are UTF-8 BYTE offsets: splice the encoded body so a non-ASCII runbook line
     # (em dash, arrows) masks at the right place instead of failing closed (t_75fdedd4).
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return body
     if not _python_body_is_mask_safe(tree):
@@ -4131,7 +4130,7 @@ def _mask_read_only_python_paths(body: str) -> str:
     if not body.isascii():  # AST columns are UTF-8 byte offsets; fail closed.
         return body
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return body
     # Whole-body allowlist, not a deny-list of rebinding shapes: see
@@ -4208,7 +4207,7 @@ def _python_literal_uses(body: str) -> tuple[set[str], set[str]]:
     The caller compares them by the FILE they name, not the spelling (Prism ecbd1c8f1080).
     Unparseable body: no unread literals (fail closed)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except (SyntaxError, ValueError):
         return set(), set()
     parent = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -4250,7 +4249,7 @@ def _python_body_can_run(body: str) -> bool:
     runpy, importlib, subprocess, pty, pickle, os.system/popen/exec*/spawn*, asyncio subprocesses.
     An aliased ``os`` or an unparseable body: True (fail closed)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except (SyntaxError, ValueError):
         return True
     for node in ast.walk(tree):
@@ -4537,21 +4536,6 @@ def scan_gateway_lifecycle(
     return unsafe, refusal
 
 
-@contextlib.contextmanager
-def scan_clock() -> Iterator[_Budget]:
-    """Run the scans inside on one CPU clock, the enclosing scan's if there is one: ``ScanTimeExceeded`` once
-    ``parser_budget.SCAN_CPU_SECONDS`` are used up. Steps are not limited, so a scan that ends in time is unchanged."""
-    if (clock := _active.get()) is not None:
-        yield clock
-        return
-    clock = _Budget(1 << 62)
-    token = _active.set(clock)
-    try:
-        yield clock
-    finally:
-        _active.reset(token)
-
-
 def scan_gateway_lifecycle_detail(
     command: str,
     *,
@@ -4566,18 +4550,8 @@ def scan_gateway_lifecycle_detail(
     the host filesystem in-process (local backend), so its reads are not charged to the
     roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies. A scan that uses
     up the CPU time of one approval check (``parser_budget.SCAN_CPU_SECONDS``) refuses."""
-    nested = _active.get() is not None  # part of another scan (a plist's argv): its limit, and its answer
-    try:
-        with scan_clock() as clock:
-            verdict = _scan_gateway_lifecycle(command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid)
-            if not verdict[0]:
-                clock.check_time()  # a best-effort step on the way may have dropped the exception
-            return verdict
-    except ScanTimeExceeded:
-        if nested:
-            raise
-        logger.warning("lifecycle guard scan ran out of CPU time; failing closed")
-        return True, _SCAN_TIME_REFUSAL, None
+    return scan_within_limit(lambda: _scan_gateway_lifecycle(
+        command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid))
 
 
 def _scan_gateway_lifecycle(
@@ -4734,7 +4708,8 @@ def check_gateway_lifecycle(
             unsafe = _budget_exhausted(budget, "text", 0)
             refusal = budget.refusal
         else:
-            unsafe = _lifecycle_command_scan_with_data_exemption(combined)
+            unsafe, refusal, _hit = scan_within_limit(
+                lambda: (_lifecycle_command_scan_with_data_exemption(combined), None, None))
     else:
         script_dir = _resolve_script_directory(script) if script else None
         unsafe, refusal = scan_gateway_lifecycle(
