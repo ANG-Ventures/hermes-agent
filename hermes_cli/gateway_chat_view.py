@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 _PREVIEW_CHARS = 80
+_KILL_GRACE_S = 1.5  # the `chat -q` signal handler's default grace (cli_single_query, HERMES_SIGTERM_GRACE)
 
 
 def _pending_preview(text):
@@ -119,6 +120,7 @@ class GatewayChatView:
         self.cut, self.mine, self.gaps, self._attaching = {}, {}, 0, asyncio.Lock()
         self.changed = asyncio.Event()
         self.failure = None
+        self._kill_task = None  # set by the first SIGTERM/SIGHUP of a finite run (_stop_turn_on_kill)
         # Set once with ``failure``: the interactive composer races its line read against it so a
         # dead owner ends the REPL immediately instead of on the next keypress.
         self.failed = asyncio.Event()
@@ -478,6 +480,39 @@ class GatewayChatView:
         except (NotImplementedError, RuntimeError, ValueError):  # no loop signal support / not the main thread
             pass
 
+    def _stop_turn_on_kill(self) -> None:
+        """SIGTERM/SIGHUP on a finite run: stop its turn under the signal's name (the turn's record says
+        ``signal_15``, as when the turn ran in this process), then die of that signal as before. The turn
+        gets ``_KILL_GRACE_S`` to settle first: a gateway this run started is its descendant, and a caller
+        that sweeps those (``terminal_backends.local``) kills it, unrecorded turn and all, once we are gone."""
+        import os
+        import signal
+
+        def _killed(signum) -> None:
+            if self._kill_task is None:
+                self._kill_task = asyncio.ensure_future(_stop(signum))
+
+        async def _stop(signum) -> None:
+            try:
+                await self.client.rpc("session.interrupt", session_id=self.session_id, _timeout=5,
+                                      execution_generation=self.generation, terminal_error=f"signal_{int(signum)}")
+                async with asyncio.timeout(_KILL_GRACE_S):
+                    while self.finite_admission and self.finite_admission not in self.completions:
+                        await asyncio.sleep(0.02)
+            except Exception as exc:  # health: allow BLE001 -- the gateway stops a vanished one-shot itself
+                logger.debug("session.interrupt on signal %s failed: %s", signum, exc)
+            finally:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)  # windows-footgun: ok
+
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)
+            # Only the default action is replaced: under nohup an ignored SIGHUP stays ignored.
+            if signum is None or signal.getsignal(signum) is not signal.SIG_DFL:
+                continue
+            with suppress(NotImplementedError, RuntimeError, ValueError):
+                asyncio.get_running_loop().add_signal_handler(signum, _killed, signum)  # windows-footgun: ok
+
     def _close_resume_store(self):
         if self._resume_store is not None:
             self._resume_store.close_reader()
@@ -633,6 +668,8 @@ class GatewayChatView:
     async def run(self, query=None, *, oneshot=False):
         self.quiet = self.quiet or oneshot
         self.finite = oneshot
+        if oneshot:
+            self._stop_turn_on_kill()
         self.show_pending()
         for prompt in self.prompts.values():
             self.show_prompt(prompt)
