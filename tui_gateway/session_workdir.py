@@ -899,7 +899,7 @@ def _adopt_submit_user_row(session: dict, agent, persist_user_message: Any, text
             except Exception:
                 logger.debug("submit-time user row update failed; the turn writes its own row", exc_info=True)
                 return
-        staged["content"] = persist_user_message
+        staged["content"] = persist_user_message  # sidecar-exempt: written before the turn ran, nothing was sent yet
     from agent.session_persistence import _persist_lock
     with _persist_lock(agent):
         agent._pending_cli_user_message = staged

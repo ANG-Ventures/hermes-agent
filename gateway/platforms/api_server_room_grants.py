@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import sqlite3
 import time
 import uuid
@@ -103,9 +105,28 @@ def _room_grant_token(request: web.Request) -> str:
     return token.strip() if separator and scheme.lower() == "hermesroom" else ""
 
 
-def _room_grant_secret(self) -> bytes:
+def _room_grant_secret(self) -> bytes:  # noqa: atomic-write-on-loop room_grant_secret_middleware loads it off the loop first
     from gateway.hosted_room_peer import gateway_room_grant_secret
     return gateway_room_grant_secret()
+
+
+async def _load_room_grant_secret_off_loop() -> None:
+    """The first use in a process reads, or mints and fsyncs, the secret file; later uses are cached.
+    A failure is left for the handler, which reports it as that route's own error."""
+    from gateway.hosted_room_peer import gateway_room_grant_secret
+    with contextlib.suppress(OSError, ValueError):
+        await asyncio.to_thread(gateway_room_grant_secret)
+
+
+if web is not None:
+    @web.middleware
+    async def room_grant_secret_middleware(request: web.Request, handler):
+        """A request that presents a room grant has its signing secret loaded before the handler decodes it."""
+        if _room_grant_token(request):
+            await _load_room_grant_secret_off_loop()
+        return await handler(request)
+else:
+    room_grant_secret_middleware = None  # type: ignore[assignment]
 
 
 def _decode_request_grant(self, request: web.Request, *, permission: str) -> dict[str, Any]:
@@ -158,6 +179,7 @@ async def _handle_room_member_invitation(
         return _json_error(
             _openai_error, "Invitation is missing required room authority fields.",
             code="invalid_room_invitation", status=400)
+    await _load_room_grant_secret_off_loop()
     try:
         profile, _ = _local_target(None, _api_request_profile)
         invitation = _issue_invitation(self, body, profile)

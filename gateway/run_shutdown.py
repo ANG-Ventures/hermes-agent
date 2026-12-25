@@ -1379,7 +1379,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             await self._cleanup_agent_resources_off_loop(agent, context=context, release_only=True)
 
         try:
-            return await asyncio.shield(future)
+            await asyncio.wait({future})  # leaves the build running on a cancel, as shield does, but without its
+            return future.result()        # "exception in shielded future" log when the build then fails (3.14)
         except asyncio.CancelledError:
             tasks = getattr(self, "_deferred_agent_cleanup_tasks", None)
             if tasks is None:
@@ -1961,7 +1962,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await self._notify_active_sessions_of_shutdown()
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
         # sent its goodbye, so it must spend its loop slot and owe the "online" before the drain starts.
-        settle_home_online_notice_debt(self)
+        await asyncio.to_thread(settle_home_online_notice_debt, self)
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
         # Fork: spool /stop-held /queue items NOW, before the drain. They are idle by definition
         # (no turn consumes them), and the late sweep in _stop_release_runtime_state never runs
