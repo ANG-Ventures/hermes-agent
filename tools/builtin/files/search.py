@@ -1246,7 +1246,9 @@ class Searcher:
         read rules allow it. A link can lead to a refused file only while it is opened, too briefly for any check
         to see. A profile is known by its folder, so a file is looked for before and after the rules are asked."""
         if not self.shell.host_fs:
-            return not self.read_refused(path) and self.shell.run(f"[ -L {self.shell.quote(path)} ]").exit_code != 0
+            # The answer is a word: a backend that fails can give any exit code, and then the path counts as a link.
+            asked = f"if [ -L {self.shell.quote(path)} ]; then echo link; else echo plain; fi"
+            return not self.read_refused(path) and self.shell.run(asked).stdout.split()[-1:] == ["plain"]
         native = self.shell.native_path(path)
 
         def plain() -> bool:

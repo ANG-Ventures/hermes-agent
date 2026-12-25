@@ -1186,7 +1186,9 @@ def _only_applied_or_not(result: PatchResult, header_refused: bool) -> PatchResu
     # Refused by its header alone: which diagnostics quote that file is not known.
     lint, lsp = (result.lint, result.lsp_diagnostics) if judged else (None, None)
     if result.success and not result.no_change:
-        return PatchResult(success=True, lint=lint, lsp_diagnostics=lsp, _writes=result._writes, _withheld=_WITHHELD)
+        return PatchResult(
+            success=True, files_created=result.files_created, files_deleted=result.files_deleted,
+            lint=lint, lsp_diagnostics=lsp, _writes=result._writes, _withheld=_WITHHELD)
     first = ("The patch was applied only in part: the file lists name what changed."
              if result.files_modified or result.files_created or result.files_deleted
              else "The patch was not applied, and no file was changed.")

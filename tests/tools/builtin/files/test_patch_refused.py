@@ -108,6 +108,23 @@ def test_an_edit_of_a_refused_file_still_lands(work, lane):
 
 
 @LANES
+def test_an_applied_patch_names_what_it_created_and_deleted(work, lane):
+    """The lists are the ones a patch without a refused file gives: only text is withheld."""
+    env, plain, new, old = work / ".env", work / "plain.txt", work / "new.py", work / "old.py"
+    replies = []
+    for edited in (env, plain):
+        edited.write_text("A=1\n", encoding="utf-8")
+        old.write_text("x = 1\n", encoding="utf-8")
+        new.unlink(missing_ok=True)
+        replies.append(_v4a(_update(edited, "-A=1\n+A=2"), f"*** Add File: {new}\n+y = 1", f"*** Delete File: {old}"))
+        assert edited.read_text(encoding="utf-8") == "A=2\n" and new.exists() and not old.exists()
+    for reply, edited in zip(replies, (env, plain)):
+        assert reply["success"] and reply["files_modified"] == [str(edited), str(new), str(old)], reply
+        assert reply["files_created"] == [str(new)] and reply["files_deleted"] == [str(old)], reply
+    assert "_withheld" in replies[0] and "diff" not in replies[0] and "diff" in replies[1]
+
+
+@LANES
 def test_reasons_that_come_from_the_path_are_still_given(work, lane):
     env, plain, gone = work / ".env", work / "plain.txt", work / "sub" / ".env"
     plain.write_text("a\n", encoding="utf-8")
@@ -402,6 +419,32 @@ def test_a_look_alike_link_on_another_machine_is_not_opened(work, monkeypatch):
     ops = ShellFileOperations(LocalEnvironment(cwd=str(work)), cwd=str(work))
     assert ops.read_file(str(work / "my notes.txt")).not_found
     assert "fine" in ops.read_file(str(work / "my file.txt")).content
+
+
+class _Ssh(LocalEnvironment):
+    """An SSH backend as the tools see it. ``fail`` is what it answers when it is asked about a link."""
+    env_type, is_local, uses_host_filesystem = "ssh", False, False
+    fail = None
+
+    def execute(self, command, cwd="", **kwargs):
+        if self.fail is not None and command.startswith(("[ -L ", "if [ -L ")):
+            return dict(self.fail)
+        return super().execute(command, cwd, **kwargs)
+
+
+@pytest.mark.parametrize("output, code", [
+    ("", 124), ("ssh: connect to host box.lan port 22: Connection timed out\n", 255), ("", 1), ("", 0)])
+def test_a_look_alike_is_not_opened_when_the_link_check_fails(work, output, code):
+    """Exit code 1 too: it is also what a backend that is gone can give."""
+    look = work / "my\u00a0notes.txt"
+    look.write_text("fine\n", encoding="utf-8")
+    env = _Ssh(cwd=str(work))
+    ops = ShellFileOperations(env, cwd=str(work))
+    assert not ops.shell.host_fs and "fine" in ops.read_file(str(work / "my notes.txt")).content
+    env.fail = {"output": output, "returncode": code}
+    result = ops.read_file(str(work / "my notes.txt"))
+    assert result.not_found and not result.content and str(look) in result.similar_files, result
+    assert "\\u00a0" in result.hint
 
 
 @pytest.mark.parametrize("change", ["gone", "a link"])
