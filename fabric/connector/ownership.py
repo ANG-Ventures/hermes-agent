@@ -50,6 +50,7 @@ from fabric.contracts import wire
 from fabric.lease.clock import sleep_counting_clock
 
 from .buffer import Buffer, Chat
+from .core.contract import FrameTooLarge
 from .core.server import ConnectorServer, Frame, Link, OutboundHandler
 
 logger = logging.getLogger(__name__)
@@ -253,7 +254,12 @@ class ChatOwnership:
             for entry in self.buffer.unacked(chats):
                 if entry.sent_on is link or self.buffer.get(entry.buffer_id) is not entry:
                     continue
-                written = await self._server.deliver(host, entry.event, entry.buffer_id)
+                try:
+                    written = await self._server.deliver(host, entry.event, entry.buffer_id)
+                except FrameTooLarge as too_large:  # no link can ever carry it, and it would hold back the rest
+                    logger.error("connector: event %s of %s is dropped: %s", entry.buffer_id, entry.chat, too_large)
+                    self.buffer.ack(entry.buffer_id)
+                    continue
                 if not written or self._server.link_for(host) is not link:
                     return  # the link went; the next one drains
                 entry.sent_on = link

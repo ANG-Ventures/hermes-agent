@@ -14,7 +14,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 
-from fabric.connector.core import ConnectorServer
+from fabric.connector.core import MAX_FRAME_BYTES, ConnectorServer
 from fabric.connector.discord.inbound import discord_descriptor
 from fabric.connector.ownership import (
     COORDINATOR_DOWN_LINE,
@@ -302,6 +302,21 @@ async def test_the_unacknowledged_tail_follows_the_chat_to_its_new_host(rig, dia
     assert "which is not its chat's" in caplog.text
     await b.ack(b.inbound[0][1])
     assert rig.own.buffer.get(b.inbound[0][1]) is None
+
+
+@pytest.mark.asyncio
+async def test_an_event_too_large_for_one_frame_is_dropped_and_what_follows_it_still_arrives(rig, dial, caplog):
+    a = await dial(A)
+    await a.hold(rig.grant("s1", A, 1))
+    with caplog.at_level(logging.ERROR, logger="fabric.connector.ownership"):
+        await rig.own.take(SimpleNamespace(wire={
+            "text": "x" * (MAX_FRAME_BYTES + 1), "message_type": "text", "message_id": "1",
+            "source": {"platform": "discord", "chat_id": "13", "scope_id": "1"}}))
+        await rig.message(2)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}   # the hold is still answered
+    assert a.messages() == ["2"]
+    assert rig.own.buffer.unacked({("discord", "1", "13")})[0].event["message_id"] == "2"
+    assert "dropped" in caplog.text
 
 
 # ---- the key on outbound frames -------------------------------------------------------------------------------------
