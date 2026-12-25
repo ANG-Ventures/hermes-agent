@@ -18,8 +18,8 @@ PR text.
 
 ## In scope and fine
 
-- **Approvals off.** The fork's owner runs with `approvals.mode: off` and wants no approval prompts (Discord
-  1585510405864689817). With it off, a gated action runs when a person is present and is refused when nobody is
+- **Approvals off.** The fork supports `approvals.mode: off`: no approval prompts. With it off, a gated action runs
+  when a person is present and is refused when nobody is
   (`unasked_answer` in `approval/gate.py`). The shipped default is still `smart` (`hermes_cli/config_defaults.py`).
 - **Refusals that stay.** `approvals.deny` and the hardline floor block even with approvals off
   (`approval/floors.py`). Keep them.
@@ -34,7 +34,7 @@ PR text.
    `tests/fork_canaries/test_fork_canary_approvals_off_never_prompts.py` goes red. Fix the prompt, not the canary.
 3. Merging anything upstream. We open PRs there and never merge them ourselves (`docs/sync/fork-parity-doctrine.md`,
    D4).
-4. Restarting a gateway that is in use. The owner approves each one; idle automatic restarts have a standing yes
-   (Discord 1572091594356695080).
+4. Restarting a gateway that is in use. Each one needs an explicit yes from a person; idle automatic restarts are
+   allowed.
 5. Still asked with approvals off: a change to an MCP connection (`always_ask` in `tools/connectors/mcp_ops.py`), and
    a payment-card fill unless `vault.payment_fill_confirm` is `false` (`tools/browser_vault_tool.py`).

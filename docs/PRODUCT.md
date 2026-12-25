@@ -10,7 +10,7 @@ This page says what they are for.
    conversation. Compression is the one exception (`AGENTS.md`).
 3. **Small core, capability at the edges.** Extend existing code first, then a CLI command with a skill, then a gated
    tool, a plugin or an MCP server. A new core tool is the last choice (`AGENTS.md`, "Footprint ladder").
-4. **Run without interrupting.** The owner wants no approval prompts (Discord 1585510405864689817). Guards refuse, or
+4. **Run without interrupting.** No approval prompts. Guards refuse, or
    they stay quiet. They do not ask.
 5. **Stay close to upstream.** Build against upstream, send the change there, and carry it only while it is pending.
    Where both sides built the same thing, take theirs unless a test pins our difference
