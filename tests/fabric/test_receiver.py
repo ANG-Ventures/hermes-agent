@@ -186,6 +186,11 @@ def test_a_compaction_sends_the_rows_it_wrote_and_the_copy_matches(store):
                         "version": host.writes, "row_count": 7}
     assert position == store.position(SESSION) and _held(store) == host.history()
     assert store.export_session(SESSION)["session"] == {"id": SESSION, "title": "flaky test"}
+
+    host.write("u6")                                                # a batch may carry part of the export
+    assert host.send(store, session_export={"session": {"id": SESSION, "title": "renamed"}})["result"] == "applied"
+    copy = store.export_session(SESSION)
+    assert (copy["session"]["title"], copy["system_prompt"], len(copy["messages"])) == ("renamed", "sys", 8)
     assert store.position("no-such-session") is None and store.export_session("no-such-session") is None
 
 
@@ -234,6 +239,10 @@ def test_one_epoch_has_one_host_and_a_new_epoch_starts_with_the_whole_session(st
     assert answer["result"] == "resend" and "epoch 8 starts with the whole session" in answer["reason"]
     assert (_held(store), store.position(SESSION)) == before
     assert new.send(store, whole=True)["result"] == "applied"
+
+    new.write("u3")                                                 # epoch 8's chain holds epoch 8's batches only
+    assert new.send(store, prev_hash=held.head)["result"] == "gap" and store.tails() == [store.tails()[0]]
+    assert new.send(store)["result"] == "applied" and _held(store) == new.history()
 
 
 def test_a_new_epoch_replaces_the_history_and_files_what_it_does_not_carry(store):
