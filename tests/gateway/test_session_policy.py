@@ -327,6 +327,7 @@ def test_explicit_key_is_private_and_missing_after_restart_fails_closed(tmp_path
     assert dict(os.environ) == before
 
 
+@pytest.mark.slow_test(180, reason='two daemon boots and six CLI runs: 48 s at load 80, 72 s at load 130')
 def test_ordinary_daemon_cli_launch_policy(tmp_path):
     import subprocess
     import sys
