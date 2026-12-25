@@ -2402,9 +2402,8 @@ def _permanent_send_error(error: str, kind: Optional[str]) -> bool:
 _DISCORD_UNKNOWN_CHANNEL = re.compile(r"(?<!\d)404\D{1,20}?(?<!\d)10003(?!\d)")
 
 
-def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> None:
+def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> Optional[Exception]:   # why it was not written
     from hermes_cli import kanban_db as kb
-
     try:
         conn = kb.connect(board=row.get("board"))
         try:
@@ -2415,6 +2414,7 @@ def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> None:
             conn.close()
     except Exception as exc:
         logger.warning("kanban boomerang-wake: dead-letter comment on %s not written: %s", row.get("task_id"), exc)
+        return exc
 
 
 def _dead_letter(state: BoomerangWakeState, delegation_id: str, row: dict, dead: dict, left: list,

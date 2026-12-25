@@ -283,20 +283,19 @@ def _post_comment(entry: dict, final: str) -> tuple:
     card, text = blocks[0]
     if card not in _CARD_RE.findall(entry["question"]):
         return answer, f"Card comment not posted: the question does not name {card}."
-    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_board_select import resolve_slug
 
     try:
-        conn = kb.connect(board=resolve_slug(None, verb="comment", card_ids=(card,)))
-        try:
-            cid = kb.add_comment(conn, card, ah.AUTHOR, f"[session ask {entry['key']}] answer of a fork of session "
-                                 f"{entry['target_sid']}:\n{_clip(text, COMMENT_MAX)}")
-        finally:
-            conn.close()
+        board = resolve_slug(None, verb="comment", card_ids=(card,))
+        failed = ah._dead_letter_comment({"board": board, "task_id": card}, entry["key"], (
+            f"[session ask {entry['key']}] answer of a fork of session {entry['target_sid']}:\n"
+            f"{_clip(text, COMMENT_MAX)}"))
+        if failed:
+            raise failed
     except Exception as exc:  # health: allow BLE001 -- any board refusal is told to the asker, the answer still goes
         return answer, f"Card comment on {card} not posted: {ah._first_line(exc, 160)}"
     extra = f" ({len(blocks) - 1} more dropped: one per ask)" if len(blocks) > 1 else ""
-    return answer, f"Card comment {cid} posted on {card}{extra}."
+    return answer, f"Card comment posted on {card}{extra}."
 
 
 # --- the two deliveries --------------------------------------------------------------------
