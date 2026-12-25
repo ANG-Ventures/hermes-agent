@@ -378,7 +378,7 @@ def _shared_board_with_another_profiles_due_card(tmp_path, monkeypatch):
         monkeypatch.delenv(pin, raising=False)
     conn = kanban_db.connect()
     try:
-        kanban_db.create_task(conn, title="someone else's work", assignee="worker")
+        kanban_db.create_task(conn, title="someone else's work", assignee="default")
         assert conn.execute("SELECT status FROM tasks").fetchall()[0][0] == "ready"
     finally:
         conn.close()

@@ -1415,11 +1415,11 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
     """Reassign to another profile, optionally reclaiming first
     (``hermes kanban reassign <task_id> <profile> [--reclaim]``)."""
     with _board_conn(board) as (board, conn):
-        # ``reclaim_first`` fires an irreversible SIGTERM + claim release BEFORE the assign. A bare
-        # 409 after that tells the operator "still running" while the worker is already dead; the
-        # receipt makes the real outcome visible.
+        # ``reclaim_first`` fires an irreversible SIGTERM + claim release BEFORE the assign: a bare 409 after that
+        # says "still running" of a worker already dead. The receipt makes the real outcome visible.
         receipt: dict = {}
-        with _map_errors(409, kanban_db.NoWorkerFlagSet, kanban_db.FlagshipAssigneeRefused):
+        with _map_errors(409, kanban_db.NoWorkerFlagSet, kanban_db.FlagshipAssigneeRefused,
+                         kanban_db.UnknownAssigneeRefused):
             ok = kanban_db.reassign_task(
                 conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first),
                 reason=payload.reason, receipt=receipt)

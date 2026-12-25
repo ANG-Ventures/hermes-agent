@@ -1232,6 +1232,7 @@ def test_assignee_session_profile_exempt_despite_root_home_env(kanban_home):
 
 def test_session_profile_not_assignee_still_refused(kanban_home):
     _session_in_profile_statedb(kanban_home, "aegis", OTHER)
+    _session_in_profile_statedb(kanban_home, "daedalus", "somebody-else")  # the assignee is a live profile
     with kb.connect_closing() as conn:
         tid = _card(conn, assignee="daedalus")
         with kb.mutation_actor(session_ids=(OTHER,), profile="default"):
@@ -1242,6 +1243,7 @@ def test_session_profile_not_assignee_still_refused(kanban_home):
 
 def test_operator_override_records_event_and_foreign_change_comment(kanban_home):
     _session_in_profile_statedb(kanban_home, "aegis", OTHER)
+    _session_in_profile_statedb(kanban_home, "daedalus", "somebody-else")  # the assignee is a live profile
     with kb.connect_closing() as conn:
         tid = _card(conn, assignee="daedalus")
         with kb.mutation_actor(session_ids=(OTHER,), profile="default",
