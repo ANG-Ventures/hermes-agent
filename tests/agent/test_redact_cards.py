@@ -66,10 +66,61 @@ def test_false_positives_pass_untouched(text):
     assert mask_card_numbers(text) == text
 
 
-def test_cvc_and_expiry_masked_on_same_and_next_two_lines():
-    text = f"card {VISA} cvc: 417\nExpiry: 08/29\nCVV2 = 417\nexp 09/30\nzip 93401"
+def test_cvc_and_expiry_masked_from_two_lines_before_to_three_after():
+    text = f"cvc 417\nexp 07/28\nok\ncard {VISA} cvc: 417\nExpiry: 08/29\nCVV2 = 417\nexp 09/30\nexp 10/31\nzip 93401"
     assert mask_card_numbers(text) == (
-        "card XXXXXXXXXXXX0366 cvc: XXX\nExpiry: XX/XX\nCVV2 = XXX\nexp 09/30\nzip 93401")
+        "cvc 417\nexp XX/XX\nok\ncard XXXXXXXXXXXX0366 cvc: XXX\nExpiry: XX/XX\nCVV2 = XXX\nexp XX/XX\nexp 10/31\nzip 93401")
+
+
+_M = "XXXX XXXX XXXX 0366"
+_G = f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:]}"
+
+
+@pytest.mark.parametrize("raw, masked", [
+    (f"| Card | {_G} |\n| CVC | 417 |\n| Expiry | 08/29 |", f"| Card | {_M} |\n| CVC | XXX |\n| Expiry | XX/XX |"),
+    (f"| **Card**   | {_G} |\n| **CVC**{' ' * 20} | 417    |", f"| **Card**   | {_M} |\n| **CVC**{' ' * 20} | XXX    |"),
+    (f"| Card | CVC | Expiry |\n|---|:-:|---|\n| {_G} | 417 | 08/29 |",
+     f"| Card | CVC | Expiry |\n|---|:-:|---|\n| {_M} | XXX | XX/XX |"),
+    ("Expiry | CVV2 | Card\n--- | --- | ---\n" + f"`Aug 2029` | **417** | {_G}\n" * 5,
+     "Expiry | CVV2 | Card\n--- | --- | ---\n" + f"`XXX XXXX` | **XXX** | {_M}\n" * 5),
+    (f"card `{_G}` cvc `417` exp `08/29`", f"card `{_M}` cvc `XXX` exp `XX/XX`"),
+    (f"**Card:** {_G}\n**CVC:** 417", f"**Card:** {_M}\n**CVC:** XXX"),
+    (f"CVC: 417, exp: 08/29\nCard: {_G}", f"CVC: XXX, exp: XX/XX\nCard: {_M}"),
+    (f"CVC: 417\nExpiry: 08/29\nCard: {_G}", f"CVC: XXX\nExpiry: XX/XX\nCard: {_M}"),
+    (f"Card: {_G}\nExpiry: August 2029", f"Card: {_M}\nExpiry: XXXXXX XXXX"),
+    (f"Card: {_G}, exp Sept. '29", f"Card: {_M}, exp XXXX. 'XX"),
+    (f"Card: {_G}\nName: A B\nZip: 93401\nCVC: 417", f"Card: {_M}\nName: A B\nZip: 93401\nCVC: XXX"),
+], ids=["table_field_per_row", "table_padded_bold", "table_header_row", "table_header_no_outer_pipes_five_rows",
+        "inline_code", "bold_label", "line_before", "two_lines_before", "month_name", "month_short", "third_line_after"])
+def test_reply_masks_the_cvc_and_expiry_in_chat_layouts(raw, masked):
+    """t_d2ee648e: a markdown reply showed the CVC and expiry beside a masked number."""
+    with _cfg():
+        assert redact_cards.mask_reply_text(raw) == masked
+
+
+@pytest.mark.parametrize("beside", [
+    "| Qty | 417 |", "| Item | 08/29 |", "expect 417 items", "| 417 | 08/29 |", "Expires in 30 days", "August 2029",
+])
+def test_unlabelled_values_beside_a_card_stay(beside):
+    text = f"| Card | {_M} |\n{beside}"
+    with _cfg():
+        assert redact_cards.mask_reply_text(text.replace(_M, _G)) == text
+
+
+def test_a_table_header_names_only_its_own_table_and_rows_with_a_card():
+    table = "| Card | CVC |\n|---|---|\n| none | 417 |\n"
+    text = table + f"\n| {_G} | 417 |\n"
+    with _cfg():
+        assert redact_cards.mask_reply_text(text) == text.replace(_G, _M)
+
+
+@pytest.mark.parametrize("unit", [
+    "| {card} | 417 | 08/29 |\n", "cvc" + " " * 60 + "| exp ", "| {card} | 417 | 08/29 ", "| exp | cvc "])
+def test_table_mask_scales_linearly(unit):
+    def build(size):
+        head = f"| Card | CVC | Expiry |\n|---|---|---|\n| {_G} "
+        return head + unit.format(card=_G) * (size // len(unit.format(card=_G)))
+    _assert_scales_linearly(lambda text: mask_card_numbers(text, json_quoting=False), build(80_000), build(320_000), unit)
 
 
 def test_cvc_needs_its_label_and_a_masked_number():
@@ -578,13 +629,12 @@ def test_alpha_dropped_copy_drops_a_trns_colour_key(tmp_path):
 
 def _old_window(text, start, end):
     """``_window`` as it was before t_c497904d (rescans from the start of the text per card)."""
-    line_start = 0
-    for m in redact_cards._LINE_BREAK.finditer(text, 0, start):
-        line_start = m.end()
+    line_starts = [0, 0, 0] + [m.end() for m in redact_cards._LINE_BREAK.finditer(text, 0, start)]
+    line_start = line_starts[-3]
     stop, breaks = len(text), 0
     for m in redact_cards._LINE_BREAK.finditer(text, end):
         breaks += 1
-        if breaks == 3:
+        if breaks == 4:
             stop = m.start()
             break
     return line_start, stop
