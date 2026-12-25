@@ -113,9 +113,12 @@ def _scrub(text: str, *, urls: bool = True) -> str:
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
+# Searching the outgoing tokens for each transcript token costs more the longer they are. On a 3.9M-character
+# transcript with 52k distinct tokens it took 390 ms at 31k characters and 600 ms at 48k; scrubbing it all took 648 ms.
+_SENT_SEARCH_MAX = 32_000
 
 
-def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
+def _redact_for_provider(*values: Any, urls: bool = True, unsent: Any = None) -> Any:
     """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
 
     Providers archive whatever they are handed (#115104), so each manager fan-out (turn sync, recall
@@ -125,6 +128,12 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
     hand-off is then masked everywhere in it, so a key detected in a tool result is also caught where the
     model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
     changed containers as shallow copies. One value in → one value out; several → a tuple.
+
+    ``unsent`` is part of the same turn but goes to no provider (the transcript, when none takes it). It is
+    not returned; it only teaches: a key detected there is still masked in ``values``. Only a token that
+    occurs in the scrubbed ``values`` can change them, so only the strings holding one are scrubbed (all of them
+    when ``values`` are too long to search, ``_SENT_SEARCH_MAX``). Scrubbing
+    whole transcripts nobody received was 18% of the gateway's GIL time.
     """
     learned: set = set()
 
@@ -148,6 +157,15 @@ def _redact_for_provider(*values: Any, urls: bool = True) -> Any:
         return out
 
     scrubbed = [walk(v, scrub) for v in values]
+    if unsent is not None:
+        # The scrubbed text, not the original: the second pass below runs on it, and a mask can form a new token.
+        runs: list = []
+        walk(scrubbed, lambda t: runs.extend(_TOKEN_RE.findall(t)) or t)  # text parts in lists and dicts too
+        sent = "\n".join(runs)
+        if len(sent) > _SENT_SEARCH_MAX:
+            walk(unsent, scrub)
+        elif sent:
+            walk(unsent, lambda t: scrub(t) if any(token in sent for token in set(_TOKEN_RE.findall(t))) else t)
     if learned:
         pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
         scrubbed = [walk(v, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t) for v in scrubbed]
@@ -563,6 +581,14 @@ class MemoryManager:
         params = _signature_params(provider.sync_turn)
         return params is None or _has_var_kwargs(params) or keyword in params
 
+    def _may_take_messages(self, provider: MemoryProvider) -> bool:
+        """``_provider_sync_accepts`` on the turn thread: a provider it cannot judge counts as a taker, and fails
+        alone on the worker as before."""
+        try:
+            return self._provider_sync_accepts(provider, "messages")
+        except AttributeError:  # no ``sync_turn``
+            return True
+
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None,
@@ -584,8 +610,13 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn"):
             return
-        clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
-            clean_user_content, assistant_content, messages)
+        redacted_messages = None  # never the raw transcript
+        if messages is not None and any(self._may_take_messages(p) for p in providers):
+            clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
+                clean_user_content, assistant_content, messages)
+        else:
+            clean_user_content, assistant_content = _redact_for_provider(
+                clean_user_content, assistant_content, unsent=messages)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at}
 
         def _sync(provider: MemoryProvider) -> None:
