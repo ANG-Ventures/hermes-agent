@@ -154,8 +154,8 @@ UTIL_HOST_ALIAS = "local"     # the dispatcher's own row of config/fleet-hosts.j
 # (af0437b0a63 dropped admission.estimate, t_865feb4e) is logged at import and fails
 # tests/hermes_cli/test_kanban_load_gate_admission_contract.py.
 VENDORED_CONTRACT = {
-    "admission": ("Estimate", "Lease", "Limits", "admit", "read_slice_memory", "read_history"),
-    "placement": ("load_hosts", "need_of", "class_usage_path", "CLASS_USAGE_WINDOW_S"),
+    "admission": ("Estimate", "Lease", "Limits", "admit", "read_slice_memory"),
+    "placement": ("load_hosts", "need_of", "history_snapshot", "history_window"),
     "work_estimate": ("estimate",),
 }
 
@@ -992,7 +992,9 @@ def utilization_context() -> dict:
     except Exception as exc:  # no table = no ceiling, the prior footprint; never a crash in the tick
         _log.debug("kanban load gate: placement table unavailable: %s", exc)
     try:
-        hist = _ad.read_history(_pl.class_usage_path(), since=time.time() - _pl.CLASS_USAGE_WINDOW_S)
+        # The allocator's cached snapshot, cut to the same window: parsing the whole ledger here took 3.8 s of CPU per
+        # tick at 311 MB. estimate() reads the newest WINDOW rows of a (class, host), which the snapshot keeps.
+        hist = _pl.history_window(_pl.history_snapshot(), time.time())
     except Exception:
         hist = []
     need = _we.estimate(UTIL_CLASS, host, hist, seed=prior)
