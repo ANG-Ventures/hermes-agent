@@ -2,20 +2,24 @@
 
 The mask knows such a value only once the card arrives, and a published frame cannot be taken back on a native or
 append-only stream. So the value, and all after it, waits until its card came, its window passed, or the segment
-ended. Every number here is made up.
+ended, and a stream that stops first puts it on screen. Every number here is made up.
 """
 
 import asyncio
+import contextlib
 import random
 import re
 from itertools import pairwise
+from types import SimpleNamespace
 
 import pytest
 
+from agent import redact_cards
 from agent.redact_cards import mask_reply_text
 from tests.gateway.test_stream_consumer_card_before_scrub import _GROUPED, _VISA
 from tests.gateway.test_stream_consumer_held_card_exits import (
-    _TRANSPORTS, _cancel, _cancel_nothing_acked, _consumer, _feed, _finish, _segment_break)
+    _TRANSPORTS, _cancel, _cancel_nothing_acked, _consumer, _feed, _finish, _finish_edits_refused, _loop_error,
+    _segment_break, _turn_reset)
 
 _ROW = f"| 417 | 08/29 | {_GROUPED} |\n"
 _LAYOUTS = {
@@ -28,7 +32,14 @@ _LAYOUTS = {
         f"| CVC | Expiry | Card | Note |\n|---|---|---|---|\n| - | - | none | expires soon |\n{_ROW.rstrip()} ok |\n" * 2,
     "day_month_year": f"Expires on 30 August 2029, CVC is 417, card {_GROUPED}\n",
 }
-_SHOWN = re.compile(r"41(?!\d)|417|08/|2029|202|August")
+_VALUE = re.compile(r"417|08/29|30 August 2029")
+
+
+def _shown_values(text: str, frames: list) -> list:
+    """Each readable character a frame shows where ``text`` holds a value (a frame is a prefix of the text, and the
+    mask keeps the length), so a single digit of a month or a year counts too."""
+    spans = [m.span() for m in _VALUE.finditer(text)]
+    return [(text[a:b], f[a:b]) for f in frames for a, b in spans if re.search(r"[^\W_X]", f[a:b])]
 
 
 def _chunks(text: str, seed: int) -> list:
@@ -51,7 +62,7 @@ async def test_no_frame_shows_a_value_written_before_its_card(layout, leave, tra
         frames = []
         consumer = _consumer(frames, transport)
         await leave(consumer, await _feed(consumer, deltas))
-        assert not [m[0] for f in frames for m in _SHOWN.finditer(f)], (deltas, frames[-1])
+        assert not _shown_values(text, frames), (deltas, frames[-1])
         if transport in ("append_only", "native"):  # shown text is only ever added to
             live = frames[:-1]
             assert all(b.startswith(a.rstrip()) for a, b in pairwise(live))
@@ -113,3 +124,158 @@ async def test_a_value_with_no_card_near_is_shown_once_its_window_has_passed_or_
     assert frames[-1] == "".join(lines[:6]) + "CVC: "
     await _finish(consumer, task)
     assert frames[-1].rstrip() == "".join(lines).rstrip()
+
+
+# ── A stop publishes the held text ──────────────────────────────────────────
+_LONG = "CVC: 123 and then " + "word " * 1500
+_NO_CARD = {
+    "sentence": ["hello there\n", "The CVC: 123 is printed on the back.\n"],
+    "sentence_and_more": ["hello there\n", "The CVC: 123 is printed on the back.\n", "bye\n"],
+    "only_a_value": ["CVC: 123"],
+    "code_block": ["look:\n```\na = 1\n", "cvc = 417\n", "exp = 2029\n```\ndone\n"],
+    "first_line_of_code_unfinished": ["```python\n", "x = pri"],
+    "longer_than_one_message": [_LONG[i:i + 500] for i in range(0, len(_LONG), 500)],
+}
+
+
+async def _refuse(**kw):
+    return SimpleNamespace(success=False, message_id=None, error="bad request")
+
+
+async def _boom(**kw):
+    raise RuntimeError("edit boom")
+
+
+async def _cancel_edit_raises(consumer, task):
+    consumer.adapter.edit_message = _boom
+    await _cancel(consumer, task)
+
+
+async def _cancel_edits_refused(consumer, task):
+    consumer.adapter.edit_message = _refuse
+    await _cancel(consumer, task)
+
+
+async def _finish_edit_raises(consumer, task):
+    consumer.adapter.edit_message = _boom
+    await _finish(consumer, task)
+
+
+async def _timeout(consumer, task):
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(task, 0.0005)
+
+
+_STOPS = (_cancel, _timeout, _cancel_nothing_acked, _cancel_edit_raises, _cancel_edits_refused, _turn_reset,
+          _loop_error, _finish_edit_raises, _finish_edits_refused)
+
+
+def _screen(consumer) -> dict:
+    """What a reader sees: ``messages`` by id, and the text of the ``live`` draft or native stream."""
+    screen, adapter = {"messages": {}, "live": ""}, consumer.adapter
+    ids = iter(f"s{i}" for i in range(1000))
+
+    async def send(*args, **kw):
+        message_id = next(ids)
+        screen["messages"][message_id] = kw["content"]
+        return SimpleNamespace(success=True, message_id=message_id)
+
+    async def edit_message(**kw):
+        screen["messages"][kw["message_id"]] = kw["content"]
+        return SimpleNamespace(success=True, message_id=kw["message_id"])
+
+    async def send_draft(**kw):
+        screen["live"] = kw["content"]
+        return SimpleNamespace(success=True, message_id=None)
+
+    async def send_stream_frame(text, **kw):
+        screen["live"] = text
+        return True
+
+    async def abandon_open_draft(self, chat_id, text, metadata=None):
+        screen["live"] = text
+
+    adapter.send, adapter.edit_message = send, edit_message
+    adapter.send_draft, adapter.send_stream_frame = send_draft, send_stream_frame
+    if hasattr(type(adapter), "abandon_open_draft"):
+        type(adapter).abandon_open_draft = abandon_open_draft
+    return screen
+
+
+async def _stopped(deltas: list, leave, transport: str):
+    """The messages on screen after ``leave``, and all the text a reader has: a final message replaces a preview, a
+    stream stopped after a split goes on in its live part."""
+    consumer = _consumer([], transport)
+    screen = _screen(consumer)
+    await leave(consumer, await _feed(consumer, deltas))
+    messages = list(screen["messages"].values())
+    finished = messages and leave in (_finish_edit_raises, _finish_edits_refused)
+    return consumer, messages, "".join(messages) + ("" if finished else screen["live"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("reply", _NO_CARD)
+@pytest.mark.parametrize("leave", _STOPS, ids=lambda f: f.__name__.strip("_"))
+async def test_a_stopped_stream_ends_with_all_of_a_reply_that_holds_no_card(leave, reply, transport):
+    deltas = _NO_CARD[reply]
+    _, messages, shown = await _stopped(deltas, leave, transport)
+    want = "".join(deltas)
+    if reply == "longer_than_one_message":  # a split adds its "(1/2)" and drops the space it cuts at
+        shown, want = (re.sub(r"\s|\(\d/\d\)", "", s) for s in (shown, want))
+    elif reply == "code_block" and len(messages) > 1:  # the second message opens the block again
+        assert messages[0] == "look:\n```\na = 1\n```" and messages[1].startswith("```\ncvc = 417\n")
+        shown = messages[0].removesuffix("```") + messages[1].removeprefix("```\n")
+    if reply == "first_line_of_code_unfinished":  # a message is closed for display
+        shown = shown.removesuffix("\n```")
+    assert shown.rstrip() == want.rstrip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("leave", _STOPS, ids=lambda f: f.__name__.strip("_"))
+async def test_a_stopped_stream_masks_a_value_its_card_followed(leave, transport):
+    text = f"hello there\nCVC: 417\nExp: 08/29\nCard: {_VISA}"  # nothing after it: the card itself still waits
+    consumer = _consumer(frames := [], transport)
+    await leave(consumer, await _feed(consumer, text.splitlines(keepends=True)))
+    assert not re.search(r"417|08|/29", "\n".join(frames).replace(_VISA, ""))
+    assert "XXX\nExp: XX/XX\nCard: " in frames[-1]  # after a refused edit the value starts a second message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1, 4, 7, 100])
+async def test_a_first_line_of_code_held_back_leaves_no_stub_when_every_edit_is_refused(size):
+    text = "```\ncvc = 417\nexp = 2029\n```\ndone\n"
+    deltas = [text[i:i + size] for i in range(0, len(text), size)]
+    _, messages, _ = await _stopped(deltas, _finish_edits_refused, "edit")
+    assert [m.rstrip() for m in messages] == ["".join(deltas).rstrip()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("leave", [_finish, _cancel], ids=lambda f: f.__name__.strip("_"))
+@pytest.mark.parametrize("start, rest, masked", [
+    ("Expiry: 8 ", "/ 29", "Expiry: X / XX"), ("Expiry: 08 ", "/ 29", "Expiry: XX / XX"),
+    ("Expiry: 8 ", "September 2029", "Expiry: X XXXXXXXXX XXXX"),
+    ("Expires on 30 ", "Aug 2029", "Expires on XX XXX XXXX")])
+@pytest.mark.parametrize("card_first", [True, False], ids=["card_first", "expiry_first"])
+async def test_a_number_and_a_space_after_an_expiry_label_wait_for_the_rest(card_first, start, rest, masked, leave,
+                                                                            transport):
+    card = f"Card: {_VISA}\n"
+    deltas = [f"hello\n{card}{start}", f"{rest}\nbye\n"] if card_first else [f"hello\n{start}", f"{rest}\n{card}bye\n"]
+    consumer = _consumer(frames := [], transport)
+    await leave(consumer, await _feed(consumer, deltas))
+    assert f"{masked}\n" in frames[-1]
+    assert not any(start in f for f in frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_nothing_waits_when_the_replies_mask_is_off(monkeypatch, transport):
+    knob = redact_cards.card_knob
+    monkeypatch.setattr(redact_cards, "card_knob", lambda name: name != "mask_card_numbers_replies" and knob(name))
+    deltas = ["hello there\n", "The CVC: 123 is on the back, ", "it expires 08/29.\n"]
+    consumer = _consumer(frames := [], transport)
+    task = await _feed(consumer, deltas)
+    assert [f for f in frames if f] == ["".join(deltas[:i]) for i in (1, 2, 3)]
+    await _finish(consumer, task)

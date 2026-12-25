@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from agent.redact_cards import mask_reply_text
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
-from gateway.stream_consumer_fences import ensure_closed_code_fences
+from gateway.stream_consumer_fences import ensure_closed_code_fences, only_opens_code
 from hermes_cli.observability.shared_metrics_gateway import stops_reply_clock
 
 logger = logging.getLogger("gateway.stream_consumer")
@@ -226,23 +226,28 @@ class StreamTransportMixin:
             self._draft_retry_until, time.monotonic() + float(retry_after))
         return True
 
-    async def _abandon_native_stream(self) -> None:
+    async def _abandon_native_stream(self) -> bool:
         """Seal an orphaned draft stream on turn death (stale exit / cancel): else the live
         indicator stays forever and armed interception state leaks into the next turn.
         Never sets delivery flags. The edit transport has no draft to seal, but its preview still
-        ends in the live cursor: re-edit the text already on screen without it."""
+        ends in the live cursor: re-edit the text already on screen without it. Text held back for a
+        card goes out first, on every transport; True when it landed in a real message."""
+        held = self._text_held()
+        seals = self._use_draft_streaming and getattr(type(self.adapter), "abandon_open_draft", None) is not None
+        landed = await self._publish_held_text(seal_follows=seals)
         if not self._use_draft_streaming:
-            if self.cfg.cursor and self.cfg.cursor in (self._last_sent_text or ""):
+            if not held and self.cfg.cursor and self.cfg.cursor in (self._last_sent_text or ""):
                 await self._try_strip_cursor()
-            return
-        if getattr(type(self.adapter), "abandon_open_draft", None) is None:
-            return
+            return landed
+        if not seals:
+            return False
         try:
             await self.adapter.abandon_open_draft(
-                self.chat_id, self._last_sent_text or self._clean_for_display(self._close_held_text()),
+                self.chat_id, (not held and self._last_sent_text) or self._clean_for_display(self._close_held_text()),
                 metadata=self._draft_metadata())
         except Exception as e:
             logger.debug("abandon_open_draft failed (best-effort): %s", e)
+        return False
 
     def _has_real_preview(self) -> bool:
         """A real (editable, deletable) preview message id is on screen."""
@@ -409,6 +414,8 @@ class StreamTransportMixin:
                     # A failed send disabled edits: a preview sent now could never be updated and
                     # would stay on screen truncated next to the final reply. Send only the final.
                     return False
+                if not finalize and only_opens_code(pre_fence_text.replace(self.cfg.cursor or "\0", "")):
+                    return True  # it would stay on screen beside the whole reply if no edit lands
                 return await self._first_send(text, finalize=finalize, raw_text=mask_reply_text(pre_fence_text))
             if not self._edit_supported:
                 return False  # edits unsupported; fallback path sends the final

@@ -40,7 +40,7 @@ from gateway.response_filters import (
     strip_internal_silence_marker_lines as _strip_internal_silence_marker_lines,
     strip_trailing_silence_marker as _strip_trailing_silence_marker)
 from gateway.stream_consumer_directives import has_pending_media_directive, strip_image_tags_for_display
-from gateway.stream_consumer_fences import ensure_closed_code_fences
+from gateway.stream_consumer_fences import ensure_closed_code_fences, only_opens_code, resumable_cut
 from gateway.stream_consumer_redact import redact_settled, redact_to_fixpoint, settled_end
 from gateway.stream_consumer_transport import StreamTransportMixin
 from gateway.stream_consumer_fallback import StreamFallbackMixin
@@ -286,6 +286,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._settled_for = ""       # the _accumulated _redacted_prefix was computed for
         self._carded = ""            # head of _accumulated already card-masked (see _mask_settling_cards)
         self._card_context = ""      # the last lines of that head as they arrived, before any scrub
+        self._value_held = False     # the last frame stopped at a CVC/expiry whose card may still come
+        self._publishing_held = False
         self._last_sent_text = ""    # skip redundant edits
         self._fallback_final_send = False
         self._fallback_prefix = ""
@@ -842,6 +844,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             await self._on_cancelled()
         except Exception as e:  # health: allow BLE001 -- the run loop's existing boundary, moved into _run_loop
             logger.error("Stream consumer error: %s", e)
+            await self._publish_held_text()
         finally:
             self._wake_flush_waiters()
 
@@ -1119,12 +1122,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         whole, prefix, scanned = self._accumulated, self._redacted_prefix, 0
         shown = len(prefix) if whole.startswith(prefix) else 0  # a split leaves the old buffer's prefix behind
         cut, bound = len(whole) if done else max(_unfinished_card_start(whole), shown), -1
+        self._value_held = self._value_held and done  # a stop still has to publish what the last frame held
         while not done:  # what settles must not end between a CVC/expiry and the card that would mask it
             bound = settled_end(whole[:cut])
             end = max(bound, shown)
-            if (cut_at := max(self._awaited_value_start(whole[:end]), shown)) >= end:
+            if max(cut_at := self._awaited_value_start(whole[:end]), shown) >= end:
                 break
-            cut = cut_at
+            self._value_held, cut = True, max(resumable_cut(whole, cut_at), shown)
         raw = text = whole[:cut]
         while True:
             out, settled = redact_settled(text, prefix, done=done, end=bound)
@@ -1277,6 +1281,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         tick.update_visible = await self._send_or_edit(
             display_text, finalize=tick.got_done or tick.got_segment_break,
             is_turn_final=tick.got_done, redacted=True)
+        if tick.update_visible and self._tick_ends_text(tick):
+            self._value_held = False
         self._last_edit_time = time.monotonic()
         # Lines stay in _tool_progress_lines for the next compose.
         self._tool_progress_active = False
@@ -1329,7 +1335,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         elif self._message_id:
             # No visible update this tick, or the adapter needs explicit finalize=True.
             # The edit may exhaust flood strikes → fallback mode: send the unsent tail.
-            if not await self._finalize_edit(self._accumulated) and self._fallback_final_send:
+            # A final edit that raised enters no fallback mode, but held text was never on screen.
+            if not await self._finalize_edit(self._accumulated) and (self._fallback_final_send or self._value_held):
+                self._value_held = False
                 await self._send_fallback_final(self._accumulated)
         elif not self._already_sent:
             # Retry after the finalize tick failed.  finalize=True keeps stream-is-the-
@@ -1416,16 +1424,51 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if await self._ceiling_cancelled():
             return
         best_effort_ok = False
-        if self._accumulated and self._message_id:
+        if self._accumulated and self._message_id and not self._text_held():
             with contextlib.suppress(Exception):
                 best_effort_ok = bool(await self._send_or_edit(
                     self._close_held_text(), finalize=True, is_turn_final=False))
-        elif self._message_id is None:
+        elif self._message_id is None or self._text_held():
             # Draft path keeps _message_id=None; seal in place (else the stream stays
             # visibly live and the adapter keeps armed interception state).
-            await self._abandon_native_stream()
+            best_effort_ok = await self._abandon_native_stream()
         if best_effort_ok and not self._final_response_sent:
             self._mark_final_delivered(record=self._accumulated)
+
+    def _text_held(self) -> bool:
+        """Text the last frame left out, for a card that may come or for the first line of a code block."""
+        previews = self._use_native_streaming or self._use_draft_streaming
+        return self._value_held or (self._message_id is None and not previews and only_opens_code(self._accumulated))
+
+    async def _publish_held_text(self, *, seal_follows: bool = False) -> bool:
+        """The stream stopped while text was held back (_text_held): put it on screen, masked as at a segment's end.
+        ``seal_follows``: the caller seals the draft with that text, so no frame is needed. True when all of it
+        landed in real messages. Never raises."""
+        if not (self._text_held() and self._accumulated):
+            return False
+        self._value_held, self._publishing_held = False, True
+        tick = _Tick(got_segment_break=True)
+        try:
+            self._close_held_text()
+            if not self._use_native_streaming:  # the native adapter cuts at its own limit
+                await self._seal_overflow_heads(done=True)
+                if self._first_send_overflows():
+                    await self._split_first_send(tick)
+            if self._ceiling_hit:
+                return False  # past the reply's message cap: only the complete reply goes out, as a file
+            if self._use_native_streaming or (self._use_draft_streaming and self._message_id is None):
+                if not seal_follows:
+                    await self._send_or_edit(self._accumulated, redacted=True)
+                return False
+            await self._push_update(tick)
+            if not tick.update_visible:
+                await self._send_fallback_final(self._accumulated)
+            return tick.update_visible or self._final_response_sent
+        except Exception as e:  # health: allow BLE001 -- best effort on the way out, like _on_cancelled
+            logger.debug("Publishing held text at a stop failed: %s", e)
+            return False
+        finally:
+            self._publishing_held = False
 
     def _wake_flush_waiters(self) -> None:
         """Wake still-queued _FLUSH waiters so a consumer dying mid-flush

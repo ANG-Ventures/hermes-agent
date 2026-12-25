@@ -11,7 +11,8 @@ from typing import Any, Callable, Optional
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
 from gateway.platforms.helpers import reply_file_off, try_reply_file
 from gateway.platform_registry import registered_trait
-from gateway.stream_consumer_fences import ensure_closed_code_fences, open_code_fence_span
+from gateway.stream_consumer_fences import (
+    ensure_closed_code_fences, open_code_fence_span, without_display_close)
 
 logger = logging.getLogger("gateway.stream_consumer")
 
@@ -103,6 +104,7 @@ class StreamFallbackMixin:
         # stripped. Leading whitespace never renders, so it must not make shown text read as unseen.
         prefix = (self._fallback_prefix or self._visible_prefix()).lstrip()
         lead = len(final_text) - len(final_text.lstrip())
+        prefix = without_display_close(prefix, final_text[lead:])
         if prefix and final_text[lead:].startswith(prefix):
             cut = lead + len(prefix)
             span = open_code_fence_span(final_text, cut)
@@ -151,7 +153,10 @@ class StreamFallbackMixin:
 
     def _turn_reset(self) -> bool:
         """True once /stop or /new invalidated this turn; checked after every awaited call that
-        precedes a send, since the reset can land while the adapter I/O is in flight."""
+        precedes a send, since the reset can land while the adapter I/O is in flight. Not while
+        ``_publish_held_text`` runs: that text arrived before the reset and would be on screen already."""
+        if getattr(self, "_publishing_held", False):
+            return False
         still_current = getattr(self, "_run_still_current", None)
         return still_current is not None and not still_current()
 

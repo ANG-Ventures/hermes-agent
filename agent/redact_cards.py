@@ -246,7 +246,7 @@ def _labelled_values(text: str, cards: List[Tuple[int, int]]) -> List[Tuple[int,
 
 # A made-up number standing for a card that may still arrive, and what may still follow a value cut short.
 _NEXT_CARD = " | 4000000000000002"
-_RESTS = ("", "0", "00", "9", "99", "099", "2099", " 2099")
+_RESTS = ("", "0", "00", "9", "99", "099", "2099", " 2099", "/99", "Sep 2099")
 _MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
                 "november", "december")
 _LAST_WORD = re.compile(r"[A-Za-z]{1,9}\Z")
@@ -272,8 +272,9 @@ def _cut_value_start(text: str, *, card_next: bool = False) -> int:
 
 def awaited_value_start(text: str, start: int = 0) -> int:
     """Where the first CVC/expiry past *start* begins that is readable now but would be masked if a card number
-    came next, or that is still arriving; else ``len(text)``. A live stream shows nothing from there on."""
-    if not _ANY_LABEL.search(text):
+    came next, or that is still arriving; else ``len(text)``. A live stream shows nothing from there on. With the
+    replies mask off nothing would be masked, so nothing waits."""
+    if not _ANY_LABEL.search(text) or not card_knob("mask_card_numbers_replies"):
         return len(text)
     masked = {span for span in _values(text) if span[1] < len(text)}
     waiting = [max(s, start) for s, e in _values(text, card_next=True) if e > start and (s, e) not in masked]

@@ -24,6 +24,35 @@ def open_code_fence_span(text: str, upto: int) -> tuple[int, int] | None:
     return start, len(text) if end < 0 else end
 
 
+# A code block's opening line and at most an unfinished first line of code.
+_ONLY_AN_OPENER_RE = re.compile(r"\s*(?:`{1,2}|```[^`\n]*(?:\n[^`\n]*)?)")
+
+
+def only_opens_code(text: str) -> bool:
+    """No line of ``text`` is complete yet, so after a refused edit all of it would be sent again."""
+    return _ONLY_AN_OPENER_RE.fullmatch(text) is not None
+
+
+def resumable_cut(text: str, at: int) -> int:
+    """The last place up to ``at`` where shown text can stop and a second message can go on without repeating
+    any of it: the start of the word, or in a code block of the line (of the block, on its first line)."""
+    span = open_code_fence_span(text, at)
+    if span is None:
+        return max(text.rfind(c, 0, at) for c in " \t\r\n") + 1
+    line = text.rfind("\n", 0, at) + 1
+    return line if line > span[1] + 1 else span[0]
+
+
+def without_display_close(shown: str, text: str) -> str:
+    """``shown`` without the marker ``ensure_closed_code_fences`` added to it, when that is a prefix of ``text``."""
+    if not text.startswith(shown):
+        for marker in ("\n```", "`"):
+            raw = shown.removesuffix(marker)
+            if raw and text.startswith(raw) and ensure_closed_code_fences(raw) == shown:
+                return raw
+    return shown
+
+
 def ensure_closed_code_fences(text: str) -> str:
     """Append a closing ``` and/or ` if the text has orphaned code markers.
 

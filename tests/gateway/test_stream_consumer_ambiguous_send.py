@@ -368,7 +368,7 @@ async def test_oversized_first_head_with_lost_ack_sends_only_the_unsent_tail(fai
     # The only send is the final; it ends in a code block the display closed.
     ((["Here:\n```python\nprint(1)"]), ["Here:\n```python\nprint(1)\n```"]),
     # The preview stopped inside the language tag: the rest reopens the model's own opener.
-    ((["```pyt", "hon\nx = 1\n```"]), ["```pyt\n```", "```python\nx = 1\n```"]),
+    (["Hi\n```pyt", "hon\nx = 1\n```"], ["Hi\n```pyt\n```", "```python\nx = 1\n```"]),
 ], ids=["final_in_open_code_block", "preview_cut_in_language_tag"])
 async def test_timed_out_send_in_a_code_block_shows_only_what_the_model_wrote(chunks, expected):
     """Telegram (finalize edit required): a timed-out send whose code fence the display closed
