@@ -323,7 +323,8 @@ async def test_voice_sender_words_leave_out_the_reply_quote(body, relation, capt
     clips = [{"path": "/tmp/clip.ogg", "transcript": "Can you explain?", "provider": "local"}]
     inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"], clips)
     inbound_record.heard(msg, clips)
-    assert inbound_record.sender_words(msg) == (f"Can you explain?\n{caption}".strip(),)
+    # Where the quote ends cannot be told, so the whole message counts as a decline (t_c358d1f3).
+    assert inbound_record.sender_words(msg) == (("don't switch",) if relation else ("Can you explain?",))
     assert inbound_record.display_metadata(msg)["inbound_record"]["text"] == body
 
 

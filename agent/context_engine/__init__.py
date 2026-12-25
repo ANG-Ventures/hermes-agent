@@ -2,6 +2,7 @@
 from .contract import (
     ENGINE_PREFLIGHT_MAINTENANCE_PHASE as ENGINE_PREFLIGHT_MAINTENANCE_PHASE,
     call_with_messages as call_with_messages,
+    record_last_compaction_size as record_last_compaction_size,
     should_compress_request as should_compress_request,
     trigger_compare_tokens_for as trigger_compare_tokens_for,
 )

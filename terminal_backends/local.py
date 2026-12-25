@@ -1510,6 +1510,24 @@ def sweep_dead_foreground_scopes() -> int:
     return swept
 
 
+def _names_starting_with(folder: str, prefix: str) -> list[str]:
+    """Names in *folder* that start with *prefix*, globbed by a shell outside this process.
+
+    ``os.listdir`` hands the GIL over at every entry: on macOS, Python 3.11, 44k entries take 17 ms idle,
+    4 s beside two CPU-bound threads and 28 s beside four. Gateway shutdown paid that once per environment
+    under its 50 s watchdog (t_ea52c190). A glob, not ``find``: on macOS that stats every entry (0.09 s against 0.47 s). Best effort:
+    a shell that fails or times out leaves the leftovers behind; without a match it echoes the pattern.
+    """
+    try:
+        if _IS_WINDOWS:
+            return os.listdir(folder)
+        found = subprocess.run(["/bin/sh", "-c", 'printf "%s\\n" "$1"*', "sh", os.path.join(folder, prefix)],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [os.path.basename(path) for path in os.fsdecode(found).splitlines()]
+
+
 def stop_foreground_scopes() -> None:
     """Stop this process's foreground scopes at host exit, once any was issued.
 
@@ -1885,14 +1903,9 @@ class LocalEnvironment(BaseEnvironment):
         self.stop_all_processes()
         # See #38249.
         # Our temps, plus delegated children's per-task snapshots (``_task_snapshot_path``) and theirs.
-        # One listing: a temp dir can hold 56k entries (~90 ms a read), and gateway shutdown runs this
-        # for every environment under a 50 s watchdog (t_57c86369).
         folder, own = os.path.split(self._snapshot_path)
         child = re.compile(re.escape(own[:-len(".sh")]) + r"-[0-9a-f]{16}\.sh(?:\.tmp\..*)?$")
-        try:
-            names = os.listdir(folder or ".")
-        except OSError:
-            names = []
+        names = _names_starting_with(folder or ".", own[:-len(".sh")])
         stale = [os.path.join(folder, n) for n in names
                  if n.startswith(f"{own}.tmp.") or child.match(n)]
         for f in (self._snapshot_path, self._cwd_file, *stale):

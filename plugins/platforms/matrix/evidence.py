@@ -68,7 +68,7 @@ def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
         return False, False, False
 
 
-_REPLY_HTML = re.compile(r"\A\s*<mx-reply>.*?</mx-reply>", re.DOTALL | re.IGNORECASE)
+_QUOTE_TAG = re.compile(r"<(?:blockquote|mx-reply)", re.IGNORECASE)
 
 
 def is_forwarded(content: dict) -> bool:
@@ -76,20 +76,26 @@ def is_forwarded(content: dict) -> bool:
     return any("forward" in str(k).lower() for k in content)
 
 
-def typed_text(content: dict, text: str) -> str:
-    """*text* when the sender typed all of it, else "". A quotation that only the HTML marks (``| `` lines, or a
-    second line without ``> ``) cannot be told from his words in the body, so a ``<blockquote>`` outside the leading
-    reply fallback leaves none of them."""
+def forwarded_or_unread(event: Any, pending: bool) -> bool:
+    """For an event with no record: the SDK marked it forwarded, or its marks cannot be read."""
+    return _trust(event, pending)[::2] != (True, False)
+
+
+def typed_text(content: dict, text: str) -> str | None:
+    """*text*, or None when it may hold a quotation: the HTML has one, or a reply's body starts with one. Where a quote
+    ends cannot be told from the body or the HTML, so no words of such a message count (``inbound_record.said``)."""
     html = content.get("formatted_body")
-    own = _REPLY_HTML.sub("", html) if isinstance(html, str) else ""
-    return "" if "<blockquote" in own.lower() else text
+    quote = (isinstance(html, str) and _QUOTE_TAG.search(html)) or (
+        content["body"].lstrip().startswith(">") and "m.in_reply_to" in (content.get("m.relates_to") or {}))
+    return None if text and quote else text
 
 
-def media_caption(content: dict, text: str) -> str:
-    """*text* (the media event's body as the turn shows it) when the sender typed it, else "". A body is a caption
-    only beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
+def media_caption(content: dict, text: str) -> str | None:
+    """``typed_text`` of a media event's body as the turn shows it (*text*), "" without a caption: a body is one only
+    beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
     name = content.get("filename")
-    return typed_text(content, text) if name and isinstance(name, str) and name not in (content.get("body"), text) else ""
+    captioned = name and isinstance(name, str) and name not in (content.get("body"), text)
+    return typed_text(content, text) if captioned else ""
 
 
 def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None = None) -> dict | None:
