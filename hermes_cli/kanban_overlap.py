@@ -78,7 +78,9 @@ LANE_TOKENS = frozenset({
 _STATUS_RE = re.compile(r"(?<![\w.:#/$-])([45]\d\d)(?![\w%]|\.\d)")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _LANE_WORD_RE = re.compile(r"[a-z][a-z0-9]*")
-_PR_REF_RE = re.compile(r"\b([A-Za-z0-9][\w.-]*(?:/[\w.-]+)?)#(\d{1,6})\b")
+# Names are capped at GitHub's 100 chars: uncapped, "a.a.a..." is rescanned to
+# its end from every "a" (100k chars took 85 s).
+_PR_REF_RE = re.compile(r"\b([A-Za-z0-9][\w.-]{0,99}(?:/[\w.-]{1,100})?)#(\d{1,6})\b")
 _PR_URL_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 _CARD_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
 # 7-40 hex with at least one digit and one letter; not part of a card id.

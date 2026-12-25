@@ -277,3 +277,17 @@ def test_common_statuses_alone_never_reach_the_threshold():
     r1 = kov.features("grok down", "426 on grok since 18:00")
     r2 = kov.features("grok client", "426 on grok after the bump")
     assert kov.score_pair(r1, r2)[0] >= kov.OVERLAP_THRESHOLD
+
+
+@pytest.mark.parametrize("unit", ["a.", "a-", "a./"])
+def test_features_is_bounded_on_one_long_word(unit):
+    """t_3b7d4023: 100k chars of "a.a.a." took 85 s in the PR-ref scan."""
+    body = unit * (100_000 // len(unit))
+    start = time.process_time()
+    kov.features("title", body)
+    assert time.process_time() - start < 5.0
+
+
+def test_pr_ref_keeps_the_longest_github_name():
+    repo = "r" * 100
+    assert kov.features("", f"see {'o' * 39}/{repo}#12")["refs"] == {f"pr:{repo}#12"}

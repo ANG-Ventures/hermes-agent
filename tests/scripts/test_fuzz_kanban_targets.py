@@ -6,6 +6,7 @@ The long runs belong to hermes-home's weekly fuzz job; this keeps the targets fi
 import importlib.util
 from pathlib import Path
 
+import pytest
 from hypothesis import HealthCheck, given, seed, settings
 
 PATH = Path(__file__).resolve().parents[2] / "scripts" / "fuzz" / "kanban_targets.py"
@@ -30,3 +31,17 @@ def test_the_check_sees_a_lost_declaration(monkeypatch):
         assert "host: gpu-box" in str(exc)
     else:
         raise AssertionError("a lost host pin passed the check")
+
+
+def test_the_check_sees_an_ignored_scope_heading(monkeypatch):
+    monkeypatch.setattr(targets.kb, "card_declared_scope", lambda _b: (["src/declared.py"], "inferred"))
+    with pytest.raises(ValueError, match="declared path"):
+        targets.check({"declares": "scope", "rest": ""})
+
+
+@pytest.mark.parametrize("strength, matched_by", [("soft", "declared"), ("hard", "body")])
+def test_the_check_sees_a_gpu_requirement_that_does_not_bind(monkeypatch, strength, matched_by):
+    req = targets.khc.Requirement("gpu", strength, matched_by, "gpu")
+    monkeypatch.setattr(targets.khc, "derive", lambda *_a: ([req], False))
+    with pytest.raises(ValueError, match="requires: gpu"):
+        targets.check({"declares": "requires", "rest": ""})
