@@ -183,6 +183,14 @@ On `backend: hindsight` (`hindsight_backend.py`):
   holds is bound the same way to the memory as it was then, if the store answered and no change held before it names the same id. The chain counts against the soft and hourly caps; the reply has `linked`
   (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
   delete by id up to the hard ceiling (100); the ledger row says `force`.
+- **By filter** (needs `hindsight_curate`): the store applies the filter, so the preview and the confirmed run work at any
+  size. A match is one fact that holds the text, live, forgotten or superseded, not the turn around it, and `count`,
+  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
+  are refused without a request, and the store refuses them too. The token is good for the facts as they were when
+  previewed, also for a delete or forget that a maintenance window held (one that changed since: the held row is set aside, and
+  nothing of it is done). A delete sends each version along and the store checks it as it deletes; a forget, which can be undone,
+  is checked just before. The ledger row says `force` when that lifted the soft cap. Without
+  the switch the plugin reads the whole store first and refuses above 100,000 rows.
 - **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
   back, and answer "still being written" while one is being sent. A forget says so (`queued_save_dropped`, with `facts`,
   the count of live facts it hid), also when nothing was live or stored yet; `nothing_changed` means no live fact and no
