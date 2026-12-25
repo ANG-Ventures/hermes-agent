@@ -70,7 +70,8 @@ def local_gateway(tmp_path, monkeypatch):
         config = {"gateway": {"multiplex_profiles": multiplex},
                   "model": {"provider": "custom", "default": "fixture", "base_url": url},
                   "auxiliary": {"title_generation": {"enabled": False}},
-                  "platform_toolsets": {"cli": []}}
+                  # No board here: each dispatcher tick reads every process on the host.
+                  "platform_toolsets": {"cli": []}, "kanban": {"dispatch_in_gateway": False}}
         homes = [home, home / "profiles" / "satellite"] if multiplex else [home]
         for target in homes:
             target.mkdir(parents=True, mode=0o700)

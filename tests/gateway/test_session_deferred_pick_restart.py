@@ -88,7 +88,9 @@ def test_a_guarded_deferred_pick_is_asked_again_after_an_owner_restart(tmp_path)
     cfg = {'gateway': {'multiplex_profiles': False},
            'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'switch_context_confirm_tokens': 1},
            'compression': {'enabled': False},
-           'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}
+           'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []},
+           # No board here: each dispatcher tick reads every process on the host.
+           'kanban': {'dispatch_in_gateway': False}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 1000000, 'output': 4000}}
