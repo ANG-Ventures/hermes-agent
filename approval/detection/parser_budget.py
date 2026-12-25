@@ -54,6 +54,10 @@ class ScanTimeExceeded(ParserBudgetExceeded):
     """One detection call used up its CPU time. How far it got depends on the host, so the floors refuse."""
 
 
+class UnreadableCommand(ScanTimeExceeded):
+    """A scan met text whose words it cannot tell apart; it refuses everywhere that running out of time does."""
+
+
 def _deadline(seconds: float) -> float:
     """The ``thread_time()`` *seconds* from now, or the enclosing :func:`time_limit`'s if that comes first."""
     deadline, shared = time.thread_time() + seconds, _shared_deadline.get()

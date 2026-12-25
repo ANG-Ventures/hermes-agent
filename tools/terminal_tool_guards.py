@@ -17,9 +17,9 @@ import re
 import shlex
 import stat
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from approval.detection.parser_budget import time_limit
+from approval.detection.parser_budget import ScanTimeExceeded, time_limit
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
 logger = logging.getLogger("tools.terminal_tool")
@@ -614,6 +614,7 @@ _LAUNCHCTL_SANCTIONED_ROUTE = (
 )
 
 
+@time_limit(whole_command=True)
 def gateway_lifecycle_block(
     *,
     command: str,
@@ -650,12 +651,22 @@ def gateway_lifecycle_block(
         contains_host_interpreter_kill,
         contains_launchctl_submit_command,
         lifecycle_scan_root_within_budget,
+        scan_clock,
         scan_gateway_lifecycle_detail,
     )
+
+    def finds(check: Callable[[str], bool]) -> bool:
+        """A check that only picks the wording: False when it cannot say within the limits."""
+        try:
+            with scan_clock():
+                return lifecycle_scan_root_within_budget(command) and check(command)
+        except ScanTimeExceeded:
+            return False
+
     # Keep the specific launchctl diagnostic when this optional pre-scan fits the
     # budget. The full fail-closed guard below still runs when it does not, so
     # oversized roots never reach shlex here.
-    if lifecycle_scan_root_within_budget(command) and contains_launchctl_submit_command(command):
+    if finds(contains_launchctl_submit_command):
         return _blocked_json(
             "Blocked: launchctl submit/bootstrap is restricted inside a supervised "
             "gateway regardless of the job label, to prevent indirect gateway "
@@ -695,7 +706,7 @@ def gateway_lifecycle_block(
     if unsafe:
         # Name the ownership-scoped route for image-name kills: the intent is almost always "stop
         # MY background job", and re-rolling the same over-broad spelling is what takes the gateway down.
-        if lifecycle_scan_root_within_budget(command) and contains_host_interpreter_kill(command):
+        if finds(contains_host_interpreter_kill):
             return _blocked_json(HOST_INTERPRETER_KILL_REJECTION, "error", blocked_by=_GATEWAY_LIFECYCLE_BLOCK_MARKER)
         # Name the tripping token and its position: the next false positive must be
         # diagnosable from the refusal alone (card t_4fded0bd).

@@ -408,8 +408,8 @@ def detect_hardline_command(command: str) -> tuple:
             verdict = _detect_hardline_command(command)
     except RecursionError:
         verdict = (True, _PARSER_LIMIT_DESCRIPTION)
-    except _parser_budget.ScanTimeExceeded:
-        verdict, complete = (True, _PARSER_LIMIT_DESCRIPTION), False
+    except _parser_budget.ScanTimeExceeded as stop:
+        verdict, complete = (True, _MALFORMED_EXEC_DESCRIPTION if isinstance(stop, _parser_budget.UnreadableCommand) else _PARSER_LIMIT_DESCRIPTION), False
     except _parser_budget.ParserBudgetExceeded:
         complete = False
         try:

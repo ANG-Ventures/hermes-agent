@@ -58,6 +58,7 @@ verdict of THIS guard for each of those six shapes with that hand-off named.
 from __future__ import annotations
 
 import ast
+import contextlib
 import logging
 import os
 import re
@@ -71,7 +72,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from approval.detection.match_steps import iter_matches
-from approval.detection.parser_budget import check_time
+from approval.detection.parser_budget import ScanTimeExceeded, _active, _Budget, check_time
 from cron import script_reader
 from cron.lifecycle_substitutions import _local_substitution_bodies
 
@@ -1483,6 +1484,7 @@ def lifecycle_scan_root_within_budget(text: str) -> bool:
         return False
 
 
+_SCAN_TIME_REFUSAL = "the scan ran out of CPU time before it had read everything; use smaller, simpler commands or scripts"
 # t_bb509376: a file a command names is scanned as a script when the guard cannot prove the
 # command only READS it; these are the shapes that pass for a read (each one tested).
 _TEXT_CAP_WAY_THROUGH = (
@@ -1624,6 +1626,7 @@ def _iter_command_segments(command: str) -> Iterator[list[str]]:
     logical_lines = _split_logical_lines(normalized)
 
     for line in logical_lines:
+        check_time()
         # Try to tokenize the logical line as a whole.
         try:
             lexer = shlex.shlex(
@@ -1638,6 +1641,7 @@ def _iter_command_segments(command: str) -> Iterator[list[str]]:
             # Fall back to per-physical-line tokenization for this logical line.
             # This handles cases where quotes are unbalanced across lines.
             for physical_line in line.splitlines():
+                check_time()
                 try:
                     lexer = shlex.shlex(
                         physical_line,
@@ -3047,6 +3051,7 @@ def _mask_quoted_argument_data(text: str) -> str:
             seg_start = i
             continue
         if ch in _OPENING_QUOTES:
+            check_time()  # each quoted word reads its command again, from the start
             end = i + 1
             while end < n:
                 if ch == '"' and text[end] == "\\":
@@ -3129,6 +3134,7 @@ def _mask_heredoc_bodies(text: str) -> str:
     changed = False
     i = 0
     while i < len(lines):
+        check_time()  # a line that opens a heredoc may read the rest of the text
         line = lines[i]
         line_start = starts[i]
         out.append(line)
@@ -3368,6 +3374,7 @@ def _cwd_after_cd(segment: list[str], index: int, effective_cwd: Optional[str]) 
     untrackable (previous dir unknown) so conservatively stop trusting the cwd from here on.
     Options (``-L``, ``-P``, ``-e``, ``-@``) and the ``--`` end marker are skipped: the directory is
     the first operand (Prism 40a3a2a5fa2f)."""
+    check_time()  # every relative `cd` makes the path longer
     position = index + 1
     while position < len(segment) and segment[position].startswith("-") and segment[position] != "-":
         position += 1
@@ -3571,6 +3578,7 @@ def _collect_heredoc_written_scripts(
         # The walk resolves a candidate under the `cd`s before it, so register the body under each.
         cwds = _shell_cwds(command, cwd) if cwds is None else cwds
         for target in _heredoc_write_targets(unit):
+            check_time()  # once more under every `cd`
             for path in dict.fromkeys(_resolve_terminal_script_path(target, base) for base in cwds):
                 if path is None:
                     continue
@@ -4529,6 +4537,21 @@ def scan_gateway_lifecycle(
     return unsafe, refusal
 
 
+@contextlib.contextmanager
+def scan_clock() -> Iterator[_Budget]:
+    """Run the scans inside on one CPU clock, the enclosing scan's if there is one: ``ScanTimeExceeded`` once
+    ``parser_budget.SCAN_CPU_SECONDS`` are used up. Steps are not limited, so a scan that ends in time is unchanged."""
+    if (clock := _active.get()) is not None:
+        yield clock
+        return
+    clock = _Budget(1 << 62)
+    token = _active.set(clock)
+    try:
+        yield clock
+    finally:
+        _active.reset(token)
+
+
 def scan_gateway_lifecycle_detail(
     command: str,
     *,
@@ -4541,7 +4564,26 @@ def scan_gateway_lifecycle_detail(
     description of the token and position that tripped the guard (``None`` when allowed or when
     the verdict is a non-lifecycle refusal). ``read_remote_script_is_local``: the callback reads
     the host filesystem in-process (local backend), so its reads are not charged to the
-    roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies."""
+    roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies. A scan that uses
+    up the CPU time of one approval check (``parser_budget.SCAN_CPU_SECONDS``) refuses."""
+    nested = _active.get() is not None  # part of another scan (a plist's argv): its limit, and its answer
+    try:
+        with scan_clock() as clock:
+            verdict = _scan_gateway_lifecycle(command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid)
+            if not verdict[0]:
+                clock.check_time()  # a best-effort step on the way may have dropped the exception
+            return verdict
+    except ScanTimeExceeded:
+        if nested:
+            raise
+        logger.warning("lifecycle guard scan ran out of CPU time; failing closed")
+        return True, _SCAN_TIME_REFUSAL, None
+
+
+def _scan_gateway_lifecycle(
+    command: str, cwd: Optional[str], read_remote_script: Optional[_ReadRemoteScriptFn],
+    read_remote_script_is_local: bool, gateway_pid: Optional[int],
+) -> tuple[bool, Optional[str], Optional[str]]:
     budget = _LifecycleScanBudget(local_reads=read_remote_script_is_local)
     try:
         # Includes the direct regex/submit scans at depth 0.
@@ -4552,6 +4594,8 @@ def scan_gateway_lifecycle_detail(
         if not unsafe:
             return False, None, None
         return True, budget.refusal, None if budget.refusal else budget.hit
+    except ScanTimeExceeded:
+        raise
     except Exception:
         logger.warning(
             "lifecycle guard referenced-script walk failed; "
@@ -4564,7 +4608,7 @@ def scan_gateway_lifecycle_detail(
             if hit is None and gateway_pid is not None and _targets_gateway_pid(command, gateway_pid):
                 hit = f"a kill of this gateway's own PID {gateway_pid}"
             return hit is not None, None, hit
-        except Exception:
+        except Exception:  # health: allow BLE001 -- moved as-is; the raw scan below is the last resort
             # The data-argument masker tokenizes arbitrary text; if even
             # that fails, fall to the raw regex + submit scan so the guard
             # stays total.
