@@ -27,7 +27,7 @@ from scripts.ci_overflow_request import build_request, local_matrix, static_matr
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 LEDGER = "ci-overflow-ledger"
-IF_PREDICATE = "always() && !cancelled() && needs.generate.result == 'success'"
+IF_PREDICATE = "always() && !cancelled()"
 # e2e is a slow lane (upstream 2026-10-01): same fallback predicate, plus the caller's switch.
 E2E_IF_PREDICATE = IF_PREDICATE + " && inputs.e2e"
 
@@ -41,6 +41,11 @@ def _load(path: Path) -> dict:
 
 def _tests_yml() -> dict:
     return _load(WORKFLOWS / "tests.yml")
+
+
+def _planner(orchestrator: str = "ci.yaml") -> dict:
+    """The job that plans the slices: the orchestrator's detect job (t_be678b55)."""
+    return _load(WORKFLOWS / orchestrator)["jobs"]["detect"]
 
 
 # ── minimal GitHub Actions expression evaluator ───────────────────────────
@@ -211,14 +216,12 @@ def _ctx(event, placement, runner_labels, enabled=False):
               "event": {"pull_request": {"head": {"repo": {"full_name": "o/r"}}}}}
     return {"github": github, "vars": {"CI_RUNNER_LABELS": runner_labels,
                                      "CI_OVERFLOW_PLACEMENT_ENABLED": "true" if enabled else ""},
-            "inputs": {"e2e": True, "e2e_upgrade": True},  # every slow lane requested (ci.yaml on push)
-            "needs": {"generate": {"result": "success",
-                                   "outputs": {"matrix": json.dumps(GEN_MATRIX),
-                                               # not a real output any more (placement's INPUT artifact
-                                               # only); kept here so a local_matrix-fallback mutant
-                                               # selects the wrong matrix instead of erroring.
-                                               "local_matrix": json.dumps(local_matrix(GEN_MATRIX))}},
-                      "placement": placement}}
+            "inputs": {"e2e": True, "e2e_upgrade": True,  # every slow lane requested (ci.yaml on push)
+                       "matrix": json.dumps(GEN_MATRIX),
+                       # not a real input (placement's INPUT artifact only); kept here so a
+                       # local_matrix-fallback mutant selects the wrong matrix instead of erroring.
+                       "local_matrix": json.dumps(local_matrix(GEN_MATRIX))},
+            "needs": {"placement": placement}}
 
 
 def _job_runs(job: dict, ctx: dict) -> bool:
@@ -285,7 +288,7 @@ def test_mutating_always_fallback_out_fails_integration(job):
     doc = _tests_yml()
     # `!cancelled()` is itself a status function, so only removing the whole
     # status clause re-arms GitHub's implicit success() and skips the job.
-    doc["jobs"][job]["if"] = doc["jobs"][job]["if"].replace("always() && !cancelled() && ", "")
+    doc["jobs"][job]["if"] = doc["jobs"][job]["if"].replace("always() && !cancelled()", "true")
     assert any(f"{job} skipped" in e for e in check_fallback(doc))
     del doc["jobs"][job]["if"]
     assert any(f"{job} skipped" in e for e in check_fallback(doc))
@@ -321,9 +324,9 @@ def test_mutating_no_plan_fallback_to_local_matrix_fails_integration():
     """t_42bed567 mutant: a no-plan merge_group falling back to all-local must go RED."""
     doc = _tests_yml()
     expr = doc["jobs"]["test"]["strategy"]["matrix"]
-    tail = "|| needs.generate.outputs.matrix) }}"
+    tail = "|| inputs.matrix) }}"
     assert expr.rstrip().endswith(tail)
-    doc["jobs"]["test"]["strategy"]["matrix"] = expr.rstrip()[:-len(tail)] + "|| needs.generate.outputs.local_matrix) }}"
+    doc["jobs"]["test"]["strategy"]["matrix"] = expr.rstrip()[:-len(tail)] + "|| inputs.local_matrix) }}"
     assert any("invalid/labels=None: wrong matrix" in e for e in check_fallback(doc)), check_fallback(doc)
 
 
@@ -346,7 +349,7 @@ def test_no_plan_fallback_honours_runner_labels_and_slots():
     status = {"always": True, "cancelled": False, "failure": False, "success": True}
     for outcome in ("invalid", "failure", "timeout", "reused-prior-attempt", "failure-continue-on-error"):
         ctx = _ctx("merge_group", copy.deepcopy(PLACEMENT_OUTCOMES[outcome]), '["self-hosted","hermes-ci"]', True)
-        ctx["needs"]["generate"]["outputs"]["matrix"] = json.dumps(split)
+        ctx["inputs"]["matrix"] = json.dumps(split)
         got = evaluate(jobs["test"]["strategy"]["matrix"], ctx, status)
         assert [r["runs_on"] for r in got["slice"]] == [r["runs_on"] for r in split["slice"]], outcome
         assert evaluate(jobs["e2e"]["runs-on"], ctx, status) == ["self-hosted", "hermes-ci", "X64"], outcome
@@ -369,13 +372,13 @@ def test_if_predicates_exact():
     assert jobs["test"]["if"] == IF_PREDICATE
     assert jobs["e2e"]["if"] == E2E_IF_PREDICATE
     for name in ("test", "e2e"):
-        assert jobs[name]["needs"] == ["generate", "placement"]
+        assert jobs[name]["needs"] == "placement"
     assert jobs["placement"]["if"] == "github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true'"
 
 
 def test_placement_job_shape_and_permissions_exact():
     job = _tests_yml()["jobs"]["placement"]
-    assert job["needs"] == "generate"
+    assert "needs" not in job
     assert evaluate(job["runs-on"], {"vars": {"CI_RUNNER_LABELS": '["self-hosted"]'}}, {}) == "ubuntu-latest"
     assert job["timeout-minutes"] == 5
     assert job["permissions"] == {"contents": "read"}
@@ -385,9 +388,9 @@ def test_placement_job_shape_and_permissions_exact():
 
 
 def _placement_bundle() -> list[str]:
-    """Paths generate ships in the local-matrix artifact; Placement downloads it to the workspace root."""
+    """Paths detect ships in the local-matrix artifact; Placement downloads it to the workspace root."""
     doc = _tests_yml()
-    upload = next(s for s in doc["jobs"]["generate"]["steps"] if s.get("name") == "Upload local matrix for placement")
+    upload = next(s for s in _planner()["steps"] if s.get("name") == "Upload local matrix for placement")
     download = next(s for s in doc["jobs"]["placement"]["steps"]
                     if str(s.get("uses", "")).startswith("actions/download-artifact@"))
     assert download["with"]["name"] == upload["with"]["name"]
@@ -420,7 +423,7 @@ def _scripts_import_closure(entry: str) -> set[str]:
 def test_placement_runs_no_checkout_and_its_artifact_carries_everything_it_runs(tmp_path):
     """t_eb230c34: actions/checkout (even sparse, #1311) was the whole CB5 tail, so Placement has none.
     Invariants: no checkout step; every .py the job runs, plus its static scripts.* import closure, is in
-    the artifact generate uploads; and the plan read RUNS from a tree holding ONLY those files (a new
+    the artifact detect uploads; and the plan read RUNS from a tree holding ONLY those files (a new
     import outside the bundle fails here, not in the merge queue)."""
     job = _tests_yml()["jobs"]["placement"]
     assert not [s for s in job["steps"] if "checkout" in str(s.get("uses", ""))], "Placement must not check out"
@@ -451,8 +454,9 @@ def test_placement_runs_no_checkout_and_its_artifact_carries_everything_it_runs(
     assert out.read_text(encoding="utf-8") == "plan_valid=false\n"
 
 
-def test_generate_emits_local_matrix_and_request_artifact():
-    gen = _tests_yml()["jobs"]["generate"]
+@pytest.mark.parametrize("orchestrator", ["ci.yaml", "ci-local.yaml"])
+def test_detect_emits_the_plan_and_the_request_artifact(orchestrator):
+    gen = _planner(orchestrator)
     assert {"matrix", "request_digest"} <= set(gen["outputs"])
     # local_matrix is placement's INPUT artifact only, never a job output a consumer could fall back to.
     assert "local_matrix" not in gen["outputs"]
@@ -467,7 +471,7 @@ def test_generate_emits_local_matrix_and_request_artifact():
 
 
 def test_generate_step_emits_local_output_only_on_managed_merge_group(tmp_path):
-    step = next(s for s in _tests_yml()["jobs"]["generate"]["steps"] if s.get("id") == "overflow")
+    step = next(s for s in _planner()["steps"] if s.get("id") == "overflow")
     (tmp_path / "ci-overflow").mkdir()
     (tmp_path / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
     (tmp_path / "ci-overflow" / "matrix.json").write_text(json.dumps(GEN_MATRIX), encoding="utf-8")
@@ -503,10 +507,12 @@ def test_static_merge_group_summary_reports_legacy_policy(tmp_path):
 def test_matrices_never_travel_through_env():
     """A full matrix is ~180 KB packed; one env string over 128 KB fails the step with E2BIG
     (measured: PR run 35892008853, `Argument list too long`)."""
-    for job in _tests_yml()["jobs"].values():
+    jobs = [job for name in ("tests.yml", "ci.yaml", "ci-local.yaml") for job in _load(WORKFLOWS / name)["jobs"].values()]
+    for job in jobs:
         for step in job.get("steps", []):
             for key, value in (step.get("env") or {}).items():
-                assert "outputs.matrix" not in value and "outputs.local_matrix" not in value, (key, value)
+                value = str(value)
+                assert not re.search(r"(outputs|inputs)\.(own_|local_)?matrix\b", value), (key, value)
                 assert "toJSON(needs" not in value, (key, value)  # measured E2BIG, run 35892732551
 
 
@@ -543,20 +549,20 @@ def test_fromjson_never_fed_a_possibly_missing_output():
         assert arg[0] == "op" and arg[1] == "||", expr
         last = _refs(arg[3])
         assert last and not any(r.startswith("needs.placement") for r in last), last
-        assert last <= {"needs.generate.outputs.matrix", "vars.CI_RUNNER_LABELS"}, last
+        assert last <= {"inputs.matrix", "vars.CI_RUNNER_LABELS"}, last
 
 
-REQUIRED = ("generate", "test", "ptb-tests", "messaging-tests", "e2e", "e2e-upgrade-plan", "e2e-upgrade")
+REQUIRED = ("test", "ptb-tests", "messaging-tests", "e2e", "e2e-upgrade-plan", "e2e-upgrade")
 
 
 def _missing(results=None, *, own=False, e2e=True, e2e_upgrade=True) -> str:
     """tests.yml's real `missing` output for these job results; every other job passed."""
     jobs = {job: {"result": "success", "outputs": {}} for job in (*REQUIRED, "test-own-runners")}
-    jobs["generate"]["outputs"]["own_matrix"] = '{"slice": []}' if own else ""
+    own_matrix = '{"slice": []}' if own else ""
     for job, result in (results or {}).items():
         jobs[job]["result"] = result
     expr = _tests_yml()["on"]["workflow_call"]["outputs"]["missing"]["value"]
-    return evaluate(expr, {"jobs": jobs, "inputs": {"e2e": e2e, "e2e_upgrade": e2e_upgrade}}, {}).strip()
+    return evaluate(expr, {"jobs": jobs, "inputs": {"e2e": e2e, "e2e_upgrade": e2e_upgrade, "own_matrix": own_matrix}}, {}).strip()
 
 
 def test_required_tests_job_that_did_not_run_is_missing():
@@ -575,7 +581,6 @@ def test_unrequested_or_unplanned_work_is_not_missing():
     assert _missing(skipped).split() == list(skipped)
     assert _missing({"test-own-runners": "skipped"}) == "none"
     assert _missing({"test-own-runners": "skipped"}, own=True) == "test-own-runners"
-    assert _missing({"generate": "failure", "test": "skipped", "e2e": "skipped"}) == "none"
     assert _missing({"e2e-upgrade-plan": "failure", "e2e-upgrade": "skipped"}) == "none"
 
 
@@ -673,7 +678,7 @@ def test_static_merge_group_uses_real_generator_matrix():
     original = _generate("full")
     ctx = _ctx("merge_group", copy.deepcopy(PLACEMENT_OUTCOMES["skipped"]),
                '["self-hosted","hermes-ci"]', enabled=False)
-    ctx["needs"]["generate"]["outputs"]["matrix"] = json.dumps(original)
+    ctx["inputs"]["matrix"] = json.dumps(original)
     jobs = _tests_yml()["jobs"]
     assert not _job_runs(jobs["placement"], ctx)
     assert _job_runs(jobs["test"], ctx) and _job_runs(jobs["e2e"], ctx)

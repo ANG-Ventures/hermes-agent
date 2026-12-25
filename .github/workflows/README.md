@@ -261,7 +261,7 @@ of every suite that reads it.
 
 | Job (check name) | Workflow | Runs when | Skipped when |
 |---|---|---|---|
-| Detect affected areas | inline | always | never |
+| Detect affected areas (lanes, then the Python slice plan) | inline | always | never |
 | Python tests | `tests.yml` | `python` or `e2e` or `e2e_upgrade` | none of those lanes |
 | ↳ `Run tests (1/6 … 6/6)` | | always inside `tests.yml` | |
 | ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
