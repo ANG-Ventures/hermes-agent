@@ -55,7 +55,8 @@ class ScanTimeExceeded(ParserBudgetExceeded):
 
 
 class UnreadableCommand(ScanTimeExceeded):
-    """A scan met text whose words it cannot tell apart; it refuses everywhere that running out of time does."""
+    """A scan met text it cannot read; it refuses everywhere that running out of time does. Its message goes into
+    the refusal: name what cannot be read and what to write instead."""
 
 
 def _deadline(seconds: float) -> float:
