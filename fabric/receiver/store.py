@@ -11,6 +11,9 @@ on its tail row. A ``message_uid`` names a message, not a row, so it is never th
 
 Nothing applied is dropped unfiled: rows that a whole-session batch no longer holds, or that a new epoch's history
 does not carry, move to the tail of the host and epoch that wrote them.
+
+The grant's expiry is not read. The epoch is the fence: a host that still holds the current epoch may push late, and
+one that lost it is a tail whatever the clocks say.
 """
 from __future__ import annotations
 
@@ -66,6 +69,11 @@ CREATE TABLE IF NOT EXISTS copy_tails (
     UNIQUE (session_id, host, epoch)
 );
 """
+#: A conversation row is overwritten only by the same message: a row id that names another message means the
+#: source store went back in time, and that is a second history.
+_PUT_ROW = ("INSERT INTO copy_rows VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (session_id, tail_id, row_id) DO UPDATE SET "
+            "version = excluded.version, row = excluded.row, message_uid = excluded.message_uid "
+            "WHERE copy_rows.tail_id != 0 OR copy_rows.message_uid = excluded.message_uid")
 _GAP = "prev_hash names a batch this epoch's chain does not hold"
 
 
@@ -125,6 +133,8 @@ class CentralStore:
             self._lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as error:
             self._lock.close()
+            if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                raise
             raise StoreLocked(f"{path} already has a writer") from error
         # One thread at a time uses the connection: the service answers one call at a time.
         self._conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
@@ -169,16 +179,17 @@ class CentralStore:
             return self._tail(conn, batch, f"epoch {epoch} is below the current epoch {held.epoch}")
         if held and epoch == held.epoch and host != held.host:
             return self._tail(conn, batch, f"epoch {epoch} is held by {held.host}")
-        current = held is not None and epoch == held.epoch
+        current = held if held and epoch == held.epoch else None
         verdict = wire.chain_verdict(_Chain(conn, session_id) if current else (), batch)
         if verdict == "fork":
             return self._tail(conn, batch, "a second batch after " + (batch["prev_hash"] or "the start of the chain"))
         if verdict != "next":
             return verdict, _GAP if verdict == "gap" else ""
-        if batch["after_version"] and not current:
-            raise _Resend(f"epoch {epoch} starts with the whole session")
-        if batch["after_version"] and batch["after_version"] != held.version:
-            raise _Resend(f"the copy is at version {held.version}, the batch follows {batch['after_version']}")
+        if batch["after_version"]:
+            if current is None:
+                raise _Resend(f"epoch {epoch} starts with the whole session")
+            if batch["after_version"] != current.version:
+                raise _Resend(f"the copy is at version {current.version}, the batch follows {batch['after_version']}")
         self._apply(conn, held, batch)
         return "applied", ""
 
@@ -203,20 +214,21 @@ class CentralStore:
                      "WHERE session_id = ?", (session_id, wire.batch_hash(batch), session_id))
 
     def _put_row(self, conn: sqlite3.Connection, session_id: str, tail_id: int, entry: Mapping[str, Any]) -> None:
-        conn.execute("INSERT OR REPLACE INTO copy_rows VALUES (?, ?, ?, ?, ?, ?)",
-                     (session_id, tail_id, entry["row_id"], entry["version"], entry["row"]["message_uid"],
-                      json.dumps(entry["row"])))
+        written = conn.execute(_PUT_ROW, (session_id, tail_id, entry["row_id"], entry["version"],
+                                          entry["row"]["message_uid"], json.dumps(entry["row"]))).rowcount
+        if written != 1:
+            raise _Resend(f"row {entry['row_id']} is another message in the copy")
 
     def _set_aside(self, conn: sqlite3.Connection, held: _Held, batch: Mapping[str, Any]) -> None:
         """A whole-session batch replaces the conversation. What it no longer holds goes to the tail of the host and
-        epoch that wrote it: under the same epoch, a row id the batch does not carry; under a new epoch, where row
-        ids are another store's, a message the new history does not carry."""
+        epoch that wrote it: under the same epoch, a row the batch does not carry under its row id; under a new
+        epoch, where row ids are another store's, a message the new history does not carry."""
         session_id, same_epoch = batch["session_id"], held.epoch == batch["epoch"]
-        ids = {entry["row_id"] for entry in batch["rows"]}
-        uids = {entry["row"]["message_uid"] for entry in batch["rows"]}
+        rows = {(entry["row_id"], entry["row"]["message_uid"]) for entry in batch["rows"]}
+        uids = {uid for _, uid in rows}
         gone = [row_id for row_id, uid in conn.execute(
             "SELECT row_id, message_uid FROM copy_rows WHERE session_id = ? AND tail_id = 0", (session_id,))
-            if (row_id not in ids if same_epoch else uid not in uids)]
+            if ((row_id, uid) not in rows if same_epoch else uid not in uids)]
         if gone:
             why = "a whole-session batch no longer holds these rows" if same_epoch \
                 else f"epoch {batch['epoch']}'s history does not carry these rows"

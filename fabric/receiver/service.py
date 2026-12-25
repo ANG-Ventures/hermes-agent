@@ -33,6 +33,8 @@ def listen(store: CentralStore, host: str, port: int) -> HTTPServer:
     """A listener on *host*:*port* that answers CALLS from *store*; the caller runs ``serve_forever()``."""
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30    # a caller that stops sending must not hold the one writer
+
         def do_POST(self) -> None:
             call = CALLS.get(self.path.lstrip("/"))
             if call is None:
@@ -43,7 +45,8 @@ def listen(store: CentralStore, host: str, port: int) -> HTTPServer:
             except (ValueError, KeyError, TypeError) as error:
                 return self._answer(400, {"error": f"{type(error).__name__}: {error}"})
             if self.path == "/push" and answer["result"] not in ("applied", "repeat"):
-                logger.warning("push %s: %s", answer["result"], answer["reason"])
+                session = args.get("session_id") if isinstance(args, dict) else None
+                logger.warning("push for session %s %s: %s", session, answer["result"], answer["reason"])
             return self._answer(200, answer)
 
         def _answer(self, status: int, value: Any) -> None:

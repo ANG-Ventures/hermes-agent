@@ -306,9 +306,9 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                                            "tool_pin": _STR_OR_NULL, "usage": _list(_OBJECT)},
                                           optional=SESSION_EXPORT_KEYS),
                    "manifest": _MANIFEST, "grant": _GRANT},
-    # 4.4: what the receiver holds for a session: its epoch and host, the head of that epoch's chain ("" before its
-    # first batch), the version the copy is at and its row count. The next batch names `head` as prev_hash and
-    # `version` as after_version.
+    # 4.4: what the receiver holds for a session: its epoch and host, the head of that epoch's chain, the version the
+    # copy is at and its row count. The next batch of that epoch names `head` as prev_hash and `version` as
+    # after_version; the first batch of a higher epoch names "" and 0.
     "copy_position": _POSITION_FIELDS,
     # 4.4: the receiver's answer to a push (PUSH_RESULTS). `position` is null when it holds nothing for the session.
     "push_answer": {"v": _V, "result": _one_of(*PUSH_RESULTS), "reason": _WORDS_OR_EMPTY,

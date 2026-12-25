@@ -275,6 +275,28 @@ def test_a_batch_that_does_not_fit_the_copy_is_not_applied_and_the_whole_session
     assert store.tail_rows(tail["tail_id"]) == [deleted] and (tail["host"], tail["epoch"]) == ("gpu-box", 7)
 
 
+def test_a_store_that_went_back_in_time_cannot_overwrite_a_row_with_another_message(store):
+    """A host restored from an older copy of its store reuses row ids for other messages under the same epoch. That
+    is a second history: the batch is not applied, and the whole session that follows files the first history."""
+    host = _first_push(store, "u1", "u2", "u3")
+    before = (_held(store), store.position(SESSION))
+    restored = Host("gpu-box", 7)
+    for uid in ("u1", "u2", "u3-rewritten"):
+        restored.write(uid)
+    restored.head, restored.sent = host.head, host.sent              # it takes the copy's position as its own
+    restored.change(2, content="u2 again")
+    restored.change(3, content="u3 rewritten again")
+    assert [entry["row_id"] for entry in restored.batch()["rows"]] == [2, 3]
+    answer = restored.send(store)
+    assert answer["result"] == "resend" and "row 3 is another message in the copy" in answer["reason"]
+    assert (_held(store), store.position(SESSION)) == before        # row 2, written before row 3 failed, is undone
+
+    assert restored.send(store, whole=True)["result"] == "applied"
+    assert _held(store) == restored.history()
+    [tail] = store.tails()
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3"]
+
+
 # ---- the hash chain
 
 def test_a_dropped_batch_is_named_by_the_chain_and_asked_for_again(store):
