@@ -1263,6 +1263,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         frames carry only the settled, redacted text (see _redact_settled_text)."""
         settled = self._redact_settled_text(done=self._tick_ends_text(tick))  # rewrites _accumulated
         display_text = self._accumulated[:settled]
+        if tick.is_interim and self._waits_for_first_code_line(display_text):
+            return
         if tick.is_interim:
             if self._use_native_streaming:
                 display_text = self._compose_frame_content(display_text)
@@ -1435,10 +1437,15 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if best_effort_ok and not self._final_response_sent:
             self._mark_final_delivered(record=self._accumulated)
 
-    def _text_held(self) -> bool:
-        """Text the last frame left out, for a card that may come or for the first line of a code block."""
+    def _waits_for_first_code_line(self, text: str) -> bool:
+        """An edited message does not open on an unfinished first line of code: were every later edit refused, it
+        would stay on screen beside the whole reply."""
         previews = self._use_native_streaming or self._use_draft_streaming
-        return self._value_held or (self._message_id is None and not previews and only_opens_code(self._accumulated))
+        return self._message_id is None and not previews and only_opens_code(text)
+
+    def _text_held(self) -> bool:
+        """Whether the last frame left text out, for a card that may come or for a first line of code."""
+        return self._value_held or self._waits_for_first_code_line(self._accumulated)
 
     async def _publish_held_text(self, *, seal_follows: bool = False) -> bool:
         """The stream stopped while text was held back (_text_held): put it on screen, masked as at a segment's end.

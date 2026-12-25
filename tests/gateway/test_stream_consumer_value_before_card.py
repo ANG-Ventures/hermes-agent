@@ -19,7 +19,8 @@ from agent.redact_cards import mask_reply_text
 from tests.gateway.test_stream_consumer_card_before_scrub import _GROUPED, _VISA
 from tests.gateway.test_stream_consumer_held_card_exits import (
     _TRANSPORTS, _cancel, _cancel_nothing_acked, _consumer, _feed, _finish, _finish_edits_refused, _loop_error,
-    _segment_break, _turn_reset)
+    _segment_break, _segment_break_edits_refused, _turn_reset)
+from tests.waiting import async_wait_until
 
 _ROW = f"| 417 | 08/29 | {_GROUPED} |\n"
 _LAYOUTS = {
@@ -161,6 +162,12 @@ async def _finish_edit_raises(consumer, task):
     await _finish(consumer, task)
 
 
+async def _commentary_then_cancel(consumer, task):
+    consumer.on_commentary("working on it")
+    await async_wait_until(consumer._queue.empty, timeout=5, what="commentary drained")
+    await _cancel(consumer, task)
+
+
 async def _timeout(consumer, task):
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(task, 0.0005)
@@ -229,6 +236,24 @@ async def test_a_stopped_stream_ends_with_all_of_a_reply_that_holds_no_card(leav
     if reply == "first_line_of_code_unfinished":  # a message is closed for display
         shown = shown.removesuffix("\n```")
     assert shown.rstrip() == want.rstrip()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deltas, want", [
+    (["set `cvc 417` here\n"], ["set", "`cvc 417` here"]),
+    (["look:\n```\na = 1\n", "cvc = 417\n", "```\n"], ["look:\n```\na = 1\n```", "```\ncvc = 417\n```"]),
+], ids=["inline_code", "code_block"])
+@pytest.mark.parametrize("leave", [_cancel_edits_refused, _finish_edits_refused, _segment_break_edits_refused],
+                         ids=lambda f: f.__name__.strip("_"))
+async def test_text_held_back_in_code_goes_on_in_a_second_message_with_nothing_repeated(leave, deltas, want):
+    _, messages, _ = await _stopped(deltas, leave, "edit")
+    assert [m.strip() for m in messages] == want
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_first_line_of_code_is_sent_when_commentary_follows_it():
+    _, messages, _ = await _stopped(["```python\n", "x = pri"], _commentary_then_cancel, "edit")
+    assert messages == ["```python\nx = pri\n```", "working on it"]
 
 
 @pytest.mark.asyncio

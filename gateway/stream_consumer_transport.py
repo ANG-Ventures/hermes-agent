@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from agent.redact_cards import mask_reply_text
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
-from gateway.stream_consumer_fences import ensure_closed_code_fences, only_opens_code
+from gateway.stream_consumer_fences import ensure_closed_code_fences
 from hermes_cli.observability.shared_metrics_gateway import stops_reply_clock
 
 logger = logging.getLogger("gateway.stream_consumer")
@@ -28,6 +28,11 @@ class StreamTransportMixin:
     """Send/edit/frame primitives and the transport-ordered ``_send_or_edit``."""
 
     _MIN_NEW_MSG_CHARS = 4
+    # Supplied by GatewayStreamConsumer.
+    adapter: Any
+    cfg: Any
+    _text_held: Any
+    _publish_held_text: Any
 
     async def _edit_message(self, *, message_id: str, content: str, finalize: bool = False):
         """Edit via the adapter, passing routing metadata when supported."""
@@ -414,8 +419,6 @@ class StreamTransportMixin:
                     # A failed send disabled edits: a preview sent now could never be updated and
                     # would stay on screen truncated next to the final reply. Send only the final.
                     return False
-                if not finalize and only_opens_code(pre_fence_text.replace(self.cfg.cursor or "\0", "")):
-                    return True  # it would stay on screen beside the whole reply if no edit lands
                 return await self._first_send(text, finalize=finalize, raw_text=mask_reply_text(pre_fence_text))
             if not self._edit_supported:
                 return False  # edits unsupported; fallback path sends the final

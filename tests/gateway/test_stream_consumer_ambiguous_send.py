@@ -162,7 +162,7 @@ async def test_timed_out_preview_inside_open_code_block_sends_only_the_unseen_co
     ("Code:\n```python\ndef f():\n    result = fo", "o()\n    return result\n```",
      "```python\n    result = foo()\n    return result\n```"),
     ("Code:\n```python\ndef f():\n", "    return 1\n```", "```python\n    return 1\n```"),
-    ("```python\nx = fo", "o(1)\n```", "```python\nx = foo(1)\n```"),
+    ("Hi\n```python\nx = fo", "o(1)\n```", "```python\nx = foo(1)\n```"),
 ], ids=["indented_line_cut_mid_identifier", "cut_at_line_start", "cut_on_first_code_line"])
 async def test_timed_out_preview_cut_mid_code_line_resends_the_whole_line(preview, rest, expected):
     """A preview cut inside a code line: the continuation repeats that whole line with its

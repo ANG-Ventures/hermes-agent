@@ -513,8 +513,10 @@ class StreamFallbackMixin:
         # Clean the whole buffer before cutting: a trailing silence marker cut off on its own
         # would read as a bare marker and survive the cleaner.
         tail = self._clean_for_display(self._accumulated)
+        visible = without_display_close(visible, tail)
         if visible and tail.startswith(visible):
-            tail = tail[len(visible):].lstrip()
+            tail = (tail[len(visible):].lstrip() if open_code_fence_span(tail, len(visible)) is None
+                    else self._continuation_text(tail))
         if not tail.strip():
             return
         try:

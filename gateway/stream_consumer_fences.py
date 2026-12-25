@@ -35,11 +35,12 @@ def only_opens_code(text: str) -> bool:
 
 def resumable_cut(text: str, at: int) -> int:
     """The last place up to ``at`` where shown text can stop and a second message can go on without repeating
-    any of it: the start of the word, or in a code block of the line (of the block, on its first line)."""
-    span = open_code_fence_span(text, at)
+    any of it: the start of the word or inline code, or in a code block of the line (of the block, on its first)."""
+    span, line = open_code_fence_span(text, at), text.rfind("\n", 0, at) + 1
     if span is None:
+        if text.count("`", line, at) % 2:
+            at = text.rfind("`", line, at)
         return max(text.rfind(c, 0, at) for c in " \t\r\n") + 1
-    line = text.rfind("\n", 0, at) + 1
     return line if line > span[1] + 1 else span[0]
 
 
