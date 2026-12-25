@@ -1257,8 +1257,8 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     """The directory this task's search runs in: its own, never the one another task's command left the
     shared shell in. It is the base a relative ``read_file`` path resolves against; in a container, where
     that base can be a host path the sandbox does not have, the directory the task's next terminal command
-    would run in. ``~`` is the remote home while its path is not known, never this host's. The shared shell's
-    directory only when the task has no known one."""
+    would run in. The shared shell's directory only when the task has no known one. A leading ``~`` is the remote
+    home, which only the backend can name: ``_absolute_search_cwd``."""
     from tools.terminal_tool import (  # health: allow PLC0415 -- the file tools load without it, like every import of it here
         _get_env_config, _resolve_command_cwd, resolve_task_overrides, session_cwd_key)
 
@@ -1281,6 +1281,24 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
         return ops.shell.cwd
     # A sandbox path is absolute without a drive letter, also when this host is Windows.
     return cwd if cwd.startswith(("/", "~")) or os.path.isabs(cwd) else ops.shell.cwd
+
+
+def _absolute_search_cwd(ops: ShellFileOperations, task_id: str, path: str) -> str | None:
+    """``_search_cwd`` as one absolute path, so the search and the read checks on what it found mean the same place:
+    the backend's shell expands ``~`` to the remote home, the checks to this process's. None when the backend does
+    not say where its home is and ``path`` needs it."""
+    cwd = _search_cwd(ops, task_id)
+    if not cwd.startswith("~"):
+        return cwd
+    with hold_cwd(ops.shell, "~"):  # the shared shell's own directory may be gone
+        cwd = ops.shell.expand_path(cwd)
+    if cwd.startswith("/") and cwd.splitlines() == [cwd]:
+        return cwd
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
+    if hosted_scope() is not None and not ops.shell.cwd.startswith("~"):
+        return ops.shell.cwd  # the hosted sandbox anchors a relative path itself, as for the other file tools
+    roots = path.replace(",", " ").split()  # one string can name several paths
+    return "/" if roots and all(root.startswith("/") for root in roots) else None
 
 
 def search_tool(pattern: str, target: str = "content", path: str = ".",
@@ -1337,7 +1355,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = _search_cwd(ops, task_id)
+        ran_in = _absolute_search_cwd(ops, task_id, path)
+        if ran_in is None:
+            return tool_error(
+                f"The working directory on the active terminal backend is not known (it did not report its home "
+                f"directory), so {path!r} was not searched. cd to a directory with the terminal tool first.")
         with hold_cwd(ops.shell, ran_in):
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,

@@ -152,6 +152,16 @@ def test_hosted_relative_path_with_no_known_sandbox_cwd_is_sent_as_written(provi
             assert host_path not in commands and host_path not in returned, (name, host_path, commands, result)
 
 
+def test_a_hosted_search_does_not_run_in_a_home_nobody_can_name(provider, host_paths, unknown_sandbox_cwd, monkeypatch):
+    """The sandbox reports ``~`` itself: the read checks cannot tell which files a search there would find."""
+    monkeypatch.setattr(c.RecordingSandboxProvider, "create_environment",
+                        lambda self, **kw: c.RecordingSandboxEnvironment(self, kw["sandbox"], "~"))
+    with c._bind(A):
+        result = c.call_tool("search_files", {"pattern": "x", "path": "."}, task_id="t")
+    assert "not known" in result["error"], result
+    assert "'.'" not in _sent(provider)
+
+
 def test_hosted_relative_write_then_read_address_the_same_sandbox_file(provider, host_paths, unknown_sandbox_cwd,
                                                                        monkeypatch):
     # The recording sandbox has no sha256sum, so write_file reads the file back (fork check) and must find it there.

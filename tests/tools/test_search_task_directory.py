@@ -15,7 +15,7 @@ from agent import terminal_env_registry
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 from terminal_backends.lifecycle import cleanup_vm
 from terminal_backends.local import LocalEnvironment
-from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.operations import Shell, ShellFileOperations
 from tools.builtin.files.tool import _search_cwd
 from tools.calls import handle_function_call
 from tools.terminal_tool import _resolve_container_task_id, clear_session_cwd, record_session_cwd
@@ -149,7 +149,22 @@ def test_a_remote_search_directory_is_one_the_backend_has(monkeypatch, backend, 
         clear_session_cwd(task)
 
 
-class _Ssh(_Sandbox):
+class _RemoteHome(_Sandbox):
+    """A backend whose user has another home than this process: its shell says so to ``~`` and ``echo $HOME``.
+    ``answer`` is what the shell gives for ``echo $HOME`` when that is not its home."""
+    home, answer = "", None
+
+    def __init__(self, *, cwd, timeout):
+        super().__init__(cwd=self.home, timeout=timeout, env={"HOME": self.home})
+        self.cwd = cwd
+
+    def execute(self, command, cwd="", **kwargs):
+        if command == "echo $HOME" and self.answer is not None:
+            return {"output": self.answer, "returncode": 0}
+        return super().execute(command, cwd, **kwargs)
+
+
+class _Ssh(_RemoteHome):
     env_type = "ssh"
 
 
@@ -164,23 +179,26 @@ class _HomeSandbox(TerminalEnvironmentProvider):
         return True
 
     def create_environment(self, *, cwd, timeout, **kwargs):
-        env = _Sandbox(cwd=cwd, timeout=timeout)
+        env = _RemoteHome(cwd=cwd, timeout=timeout)
         env.env_type = self.name
-        env.cwd = env.execute("pwd -P", cwd="~")["output"].strip() if self.reports_home else "~"
+        if self.reports_home:
+            env.cwd = env.home
         return env
 
 
 @pytest.fixture(params=["ssh", "ssh-home-known", "plugin", "plugin-home-unknown"])
 def home_backend(request, tmp_path, monkeypatch):
-    """A remote backend whose commands start in ``~``; this host's TERMINAL_CWD names a folder it does not have."""
-    remote_home = tmp_path / "remote-home"
-    for name in ("remote-home", "other"):
+    """A remote backend whose commands start in ``~``. This process has another HOME, but its Hermes home has the
+    path the remote user's has; its TERMINAL_CWD names a folder the plugin sandbox does not have."""
+    remote_home = (tmp_path / "remote-home").resolve()
+    for name in ("remote-home", "other", "host-home"):
         (tmp_path / name).mkdir()
     (remote_home / "mine.txt").write_text("needle mine\n", encoding="utf-8")
     (tmp_path / "other" / "other.txt").write_text("needle other\n", encoding="utf-8")
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    monkeypatch.setattr(_Sandbox, "_quote_cwd_for_cd", staticmethod(
-        lambda cwd: shlex.quote(str(remote_home) + cwd[1:] if cwd.startswith("~") else cwd)))
+    monkeypatch.setenv("HERMES_HOME", str(remote_home / ".hermes"))
+    monkeypatch.setenv("HOME", str(tmp_path / "host-home"))
+    monkeypatch.setattr(_RemoteHome, "home", str(remote_home))
+    terminal_env_registry._reset_for_tests()
     if request.param.startswith("ssh"):
         def ssh(**kwargs):
             env = _Ssh(cwd=kwargs["cwd"], timeout=60)
@@ -191,7 +209,6 @@ def home_backend(request, tmp_path, monkeypatch):
         monkeypatch.setenv("TERMINAL_CWD", "~")
         monkeypatch.setattr("terminal_backends.backends._create_environment", ssh)
     else:
-        terminal_env_registry._reset_for_tests()
         provider = _HomeSandbox()
         provider.reports_home = request.param == "plugin"
         terminal_env_registry.register_provider(provider)
@@ -213,6 +230,51 @@ def test_a_task_that_ran_no_command_searches_the_remote_home(home_backend, tmp_p
     for reply in _searches(_MINE):
         _names_only(reply, "mine")
     assert _pwd(_MINE) == str((tmp_path / "remote-home").resolve())
+
+
+@pytest.mark.parametrize("home_backend", ["ssh", "plugin-home-unknown"], indirect=True)
+@pytest.mark.parametrize("rg", [True, False], ids=["rg", "grep"])
+def test_a_search_in_the_remote_home_does_not_show_a_refused_file(home_backend, tmp_path, monkeypatch, rg):
+    """``~`` is the remote home for the search and this process's for the read checks: unless both get one absolute
+    path, the checks look for the refused files in the wrong home."""
+    if not rg:
+        real = Shell.resolve_command
+        monkeypatch.setattr(Shell, "resolve_command", lambda self, cmd: None if cmd == "rg" else real(self, cmd))
+    home = tmp_path / "remote-home" / ".hermes"
+    (home / "vault").mkdir(parents=True, exist_ok=True)
+    (home / "vault" / "v.txt").write_text("needle SECRET-V\n", encoding="utf-8")
+    (home / "auth.json").write_text('{"k": "needle SECRET-A"}\n', encoding="utf-8")
+    (home / "fine.txt").write_text("needle fine\n", encoding="utf-8")
+    _cd(_OTHER, tmp_path / "other")
+    for path in (".", ".hermes", ".hermes/vault/v.txt", ".hermes/auth.jso"):
+        replies = [_call(_MINE, "search_files", pattern="needle", path=path, **args)
+                   for args in ({}, {"output_mode": "files_only"}, {"output_mode": "count"}, {"limit": 1})]
+        replies += [_call(_MINE, "search_files", pattern=name, target="files", path=path) for name in ("*.json", "*.txt")]
+        for reply in replies:
+            # The path the model asked for may be repeated to it.
+            text = json.dumps(reply).replace(f"under {path}", "").replace(f"not found: {path}", "")
+            assert "SECRET" not in text and "auth.json" not in text and "v.txt" not in text, (path, reply)
+    assert "fine.txt" in json.dumps(_call(_MINE, "search_files", pattern="needle", path=".hermes"))
+
+
+@pytest.mark.parametrize("home_backend", ["ssh", "plugin-home-unknown"], indirect=True)
+@pytest.mark.parametrize("answer", ["", "TERM not set\n/home/me"], ids=["empty", "noise"])
+def test_an_unknown_remote_home_is_not_searched(home_backend, tmp_path, monkeypatch, answer):
+    monkeypatch.setattr(_RemoteHome, "answer", answer)
+    for path in (".", "mine.txt", "~", f"{tmp_path} other"):
+        error = _call(_MINE, "search_files", pattern="needle", path=path)["error"]
+        assert "not known" in error and "cd to a directory with the terminal tool" in error, (path, error)
+    # An absolute path does not need the home, and one cd makes the directory known.
+    _names_only(_call(_MINE, "search_files", pattern="needle", path=str(tmp_path / "other")), "other")
+    _cd(_MINE, tmp_path / "remote-home")
+    _names_only(_call(_MINE, "search_files", pattern="needle", path="."), "mine")
+
+
+@pytest.mark.parametrize("home_backend", ["plugin"], indirect=True)
+def test_the_home_a_sandbox_declared_is_searched_when_its_shell_names_none(home_backend, monkeypatch):
+    monkeypatch.setattr(_RemoteHome, "answer", "")
+    for reply in _searches(_MINE):
+        _names_only(reply, "mine")
 
 
 @pytest.mark.parametrize("native", ["1", "0"])
