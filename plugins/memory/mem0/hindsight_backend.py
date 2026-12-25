@@ -23,6 +23,8 @@ import urllib.parse
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from tools.context import is_interrupted
+
 from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key
@@ -44,6 +46,9 @@ _NAMED_CAP = 50         # more facts or documents than this holding a text: it n
 _SELECT_MAX = 10_000    # POST /ext/fleet/select names at most this many
 _SELECT_CHARS = (3, 500)   # the route refuses shorter and longer texts
 _SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
+_DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memories it deletes (a retain takes 7 s at p50)
+_DELETE_POLL_S = 0.5
+_DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -102,6 +107,12 @@ class FactGone(RuntimeError):
         super().__init__("this fact id does not exist any more and nothing was changed: search again")
 
 
+class NotApplied(RuntimeError):
+    """A delete that changed nothing; the message says why."""
+
+    not_applied = True   # for _write_failure_text
+
+
 class RecallBreaker:
     """The provider's circuit breaker with a count of its own."""
 
@@ -158,7 +169,8 @@ class HindsightClient(_DirectRestMem0Client):
         self._curate = curates(config)
 
     # ---- transport ---------------------------------------------------------
-    def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, **extra):
+    def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
+                 **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
         if self._key:
             headers["Authorization"] = f"Bearer {self._key}"
@@ -170,6 +182,10 @@ class HindsightClient(_DirectRestMem0Client):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
                 raise why from None
+            if e.code == 409 and busy_ok:   # /ext/fleet/memory-delete: a worker is writing it, nothing was changed
+                return False
+            if e.code == 503 and busy_ok and self._detail(e).startswith("not applied"):   # its own word, not a proxy's
+                raise NotApplied("not applied: Hindsight's database refused (503)") from None
             if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
                 raise Closed("HTTP 409") from None
             if e.code in (401, 403, 404):
@@ -462,29 +478,102 @@ class HindsightClient(_DirectRestMem0Client):
         return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + 1:]),
                 "unknown": [] if refused else ids(facts[at:at + 1])}
 
-    def delete(self, memory_id, delete_linked=False, version: str = "", linked: bool = False):
+    @staticmethod
+    def delete_limits() -> Dict[str, float]:
+        """Of one tool call, for all the ids it deletes: how long it may still wait, and when it starts no other delete."""
+        return {"wait": _DELETE_WAIT_S, "until": time.monotonic() + _DELETE_CALL_S}
+
+    def delete(self, memory_id, delete_linked=False, limits: Optional[Dict[str, float]] = None,
+               version: str = "", linked: bool = False):
         """``version``: the one that was confirmed; the store refuses another (Changed). ``linked``: nobody named this memory, it
         was found as a replaced one; the store refuses it when it is live (KeptLive)."""
         if self._curate:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:
                 raise FactGone
-            doc = fact["document_id"] if fact else memory_id
-            if linked:   # a write of it that waits here says that it is still wanted: that write stays
-                if self.has_queued(doc):
-                    raise KeptLive
-            else:
+            limits = limits or self.delete_limits()
+            while True:
+                if is_interrupted():   # the caller was already told that the call is cancelled
+                    raise NotApplied("not applied: the call was stopped")
+                if time.monotonic() >= limits["until"]:
+                    raise NotApplied("not applied, retry: this call ran out of time")
+                began = time.monotonic()
                 # A queued turn may still wait for its secret scrub: its whole document may go, one fact of it not yet.
-                self._drop_queued(doc, erase=not fact)
-            done = self._request("POST", "/ext/fleet/memory-delete", missing_ok=True, body={
-                "bank_id": self.bank, "id": f"{_FACT}{fact['id']}" if fact else str(memory_id),
-                **({"version": version} if version else {}), **({"linked": True} if linked else {})})
-            if done is None and fact:   # its document was written anew since: the same words, live, under another id
-                raise FactGone
-            return done or {}
+                done = self._delete_now(f"{_FACT}{fact['id']}" if fact else str(memory_id),
+                                        fact["document_id"] if fact else memory_id, erase=not fact,
+                                        terms={**({"version": version} if version else {}), **({"linked": True} if linked else {})})
+                if done is not False:
+                    return done
+                if limits["wait"] <= 0:
+                    raise NotApplied("not applied, retry: this memory is still being written")
+                time.sleep(_DELETE_POLL_S)
+                limits["wait"] -= time.monotonic() - began
         self._drop_queued(memory_id, erase=True)
         self._delete_document(memory_id)
         return {}
+
+    def _delete_now(self, memory_id: str, doc: str, *, erase: bool, terms: Dict[str, Any]) -> Any:
+        """One try: the memory, and the writes of its document that are queued here; the store's answer. False: a write
+        is on its way, here or in the store, and nothing was changed. The queued rows are out while the store answers, so
+        no worker sends one in between. They go back when nothing was deleted, and stay out when that is not known: the
+        store may have deleted it, and a queued write must not bring it back. The queue is never locked during the
+        request. ``terms``: what the store checks as it deletes. A write of a ``linked`` memory that is queued here says that
+        it is still wanted: it is not taken out, and the memory is left alone."""
+        from .capture_drain import _classify_add_error
+        self._require_writable()  # the queue holds other profiles' saves too
+        if terms.get("linked") and self.has_queued(doc):
+            raise KeptLive
+        queued = [] if terms.get("linked") else self._drop_rows(doc, erase=erase)
+        if queued is None:
+            return False
+        try:
+            done = self._request("POST", "/ext/fleet/memory-delete", body={"bank_id": self.bank, "id": memory_id, **terms},
+                                 missing_ok=True, busy_ok=True)
+        except Exception as e:
+            if getattr(e, "not_applied", False) or getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent":
+                self._put_back(queued)
+            elif queued:
+                e.queued_save_dropped = True   # for the reply and the ledger
+                logger.error("hindsight: a delete may have been applied; %d queued write(s) of that memory stay dropped", len(queued))
+            raise
+        if done is None and memory_id.startswith(_FACT):
+            # Its document was written anew since: the same words may be live under another id.
+            self._put_back(queued)
+            raise FactGone
+        if done is False:
+            self._put_back(queued)
+        return {} if done is None else done
+
+    @staticmethod
+    def _put_back(queued: List[dict]) -> None:
+        if not queued:
+            return
+        conn = sqlite3.connect(default_queue_path(), timeout=30.0, isolation_level=None)
+        try:
+            conn.executemany(f"INSERT OR IGNORE INTO capture_queue ({', '.join(queued[0])}) "
+                             f"VALUES ({', '.join('?' * len(queued[0]))})", [tuple(r.values()) for r in queued])
+        finally:
+            conn.close()
+
+    def _drop_rows(self, doc: str, *, erase: bool) -> Optional[List[dict]]:
+        """Take the queued writes of ``doc`` out (all with ``erase``, else the deliberate ones) and return them.
+        None, and nothing taken, when one is left: being sent, or a turn that may not be dropped."""
+        if not os.path.exists(path := default_queue_path()):
+            return []
+        conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        ours = {"doc": doc, "target": self._target}
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = [dict(r) for r in conn.execute("SELECT * " + self._QUEUED + "status IN ('pending','inflight')", ours)]
+            if any(r["status"] != "pending" or not (erase or r["kind"] == KIND_CONCLUDE) for r in rows):
+                conn.execute("ROLLBACK")
+                return None
+            conn.execute("DELETE " + self._QUEUED + "status='pending'", ours)
+            conn.execute("COMMIT")
+            return rows
+        finally:
+            conn.close()
 
     def linked(self, memory_id: str) -> Optional[dict]:
         """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of

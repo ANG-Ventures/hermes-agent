@@ -1086,7 +1086,7 @@ def test_force_lifts_the_soft_cap_of_a_delete_by_id_as_its_refusal_says(stores, 
     assert _linked(p, force=True)[1]["deleted"] == 4 and hs.docs == {}
 
 
-def test_a_chain_that_fails_halfway_keeps_the_memory_that_leads_to_it(stores, make):
+def test_a_chain_that_fails_halfway_keeps_the_memory_that_leads_to_it(stores, make, quick):
     _, hs, _ = stores
     _chain(hs)
     hs.writing = {"old-1"}
@@ -1239,6 +1239,171 @@ def test_a_match_the_store_does_not_name_in_full_is_refused(big, monkeypatch):
     p._destructive_cfg["absolute_mass_floor"] = 5000
     monkeypatch.setattr(hindsight_backend, "_SELECT_MAX", 100)
     assert "narrower" in _call(p, "mem0_forget", filter="fact 1")["error"]
+
+
+# ---------------------------------------------------------------- a delete while the memory is written (hindsight_curate)
+@pytest.fixture
+def quick(monkeypatch):
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    monkeypatch.setattr(hindsight_backend, "_DELETE_WAIT_S", 0.3)
+
+
+def test_a_delete_waits_for_the_stores_worker(stores, make, monkeypatch):
+    _, hs, _ = stores
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    hs.writing = {"d"}
+    threading.Timer(0.3, hs.writing.clear).start()
+    assert _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id="d")["deleted"] == 1
+    assert hs.docs == {} and len([c for c in hs.calls if c[1] == "/ext/fleet/memory-delete"]) > 1
+
+
+def test_a_delete_that_waited_in_vain_changed_nothing_and_says_so(stores, make, quick):
+    _, hs, home = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")   # queued here ...
+    hs.start()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")   # ... and landed by a second call
+    (doc,) = hs.docs
+    hs.writing = {doc}
+    out = _call(p, "mem0_delete", memory_ids=[doc, "other"])
+    assert out["results"] == [{"id": doc, "outcome": "fail", "error": "not applied, retry: this memory is still being written"},
+                              {"id": "other", "outcome": "skipped"}]
+    assert "was NOT applied" in out["error"] and "may NOT" not in out["error"]
+    assert hs.live(doc) and p._get_capture_pipeline()._queue.counts()["pending"] == 1   # the queued write is back
+    assert [r["outcome"] for r in _ledger(home)] == ["pending", "fail"]
+    hs.writing = set()
+    assert _call(p, "mem0_delete", memory_id=doc)["deleted"] == 1
+    _drain(p._get_capture_pipeline())
+    assert hs.docs == {}
+
+
+def test_a_fact_whose_document_is_written_anew_during_the_wait_is_not_reported_deleted(stores, make, monkeypatch):
+    _, hs, _ = stores
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    fact = f"fact:{next(iter(hs.facts))}"
+    hs.writing = {"d"}
+
+    def finish():
+        hs.retain({"document_id": "d", "content": "the NAS is at .10\nit has ten disks"})
+        hs.writing.clear()
+    threading.Timer(0.2, finish).start()
+    out = _call(make("hindsight", hindsight_curate=True), "mem0_delete", memory_id=fact)
+    assert out["deleted"] == 0 and out["results"][0]["outcome"] == "not_found" and len(hs.live("d")) == 2
+
+
+def test_a_stopped_call_deletes_nothing_more(stores, make, monkeypatch):
+    from tools.context import set_interrupt
+    _, hs, _ = stores
+    monkeypatch.setattr(hindsight_backend, "_DELETE_POLL_S", 0.02)
+    for doc in ("d", "e"):
+        hs.retain({"document_id": doc, "content": f"text of {doc}"})
+    hs.writing = {"d"}
+    p, me = make("hindsight", hindsight_curate=True), threading.get_ident()
+    # the write ends a while after the stop: a request that was already on its way then still meets it
+    threading.Timer(0.2, lambda: (set_interrupt(True, me), time.sleep(0.3), hs.writing.clear())).start()
+    try:
+        out = _call(p, "mem0_delete", memory_ids=["d", "e"])
+    finally:
+        set_interrupt(False)
+    time.sleep(0.5)
+    assert [r["outcome"] for r in out["results"]] == ["fail", "skipped"] and "stopped" in out["results"][0]["error"]
+    assert "was NOT applied" in out["error"] and set(hs.docs) == {"d", "e"}
+
+
+def test_the_wait_and_the_time_of_one_call_are_shared_by_its_ids(stores, make, quick, monkeypatch):
+    _, hs, _ = stores
+    docs = [f"d{i}" for i in range(4)]
+    for doc in docs:
+        hs.retain({"document_id": doc, "content": f"text of {doc}"})
+    hs.writing = set(docs)
+
+    def one_after_another():   # each is free 0.2 s after the one before it: past 0.3 s in all, within it for each
+        while hs.writing:
+            time.sleep(0.2)
+            hs.writing.discard(min(hs.writing))
+    freed = threading.Thread(target=one_after_another)
+    freed.start()
+    p = make("hindsight", hindsight_curate=True)
+    out = _call(p, "mem0_delete", memory_ids=docs)
+    freed.join()
+    assert [r["outcome"] for r in out["results"]][0] == "deleted" and out["deleted"] < 4 and "retry" in str(out["results"])
+    monkeypatch.setattr(hindsight_backend, "_DELETE_CALL_S", -1)
+    assert "out of time" in _call(p, "mem0_delete", memory_id="d3")["results"][0]["error"] and "d3" in hs.docs
+
+
+@pytest.mark.parametrize("answer, back", [
+    ((503, {"detail": "not applied: DeadlockDetectedError"}), 1), ((503, {}), 0), ((504, {"detail": "not known"}), 0),
+    ((404, {"detail": "Memory unit 'x' not found"}), 1), ("down", 1), ((401, {}), 1), ((403, {}), 1), ((404, {}), 1),
+    ((422, {}), 1), ((429, {}), 1), ((409, {"detail": "not applied: another version", "reason": "changed"}), 1)])
+def test_a_queued_write_is_back_when_the_store_says_that_nothing_was_deleted(stores, make, monkeypatch, answer, back):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    hs.start()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    fact, real = f"fact:{next(iter(hs.facts))}", hs.handle
+    request = hindsight_backend.HindsightClient._request
+
+    def refused(self, method, path, **kw):
+        if path == "/ext/fleet/memory-delete" and answer == "down":
+            hs.stop()
+        return request(self, method, path, **kw)
+    monkeypatch.setattr(hindsight_backend.HindsightClient, "_request", refused)
+    monkeypatch.setattr(hs, "handle", lambda method, path, *a: answer if path == "/ext/fleet/memory-delete"
+                        else real(method, path, *a))
+    out = _call(p, "mem0_delete", memory_id=fact)
+    assert out["deleted"] == 0 and p._get_capture_pipeline()._queue.counts().get("pending", 0) == back
+    said = {True} if not back else {None}   # not known: it stays out, and that is not silent
+    assert {out["results"][0].get("queued_save_dropped"), _ledger(stores[2])[-1].get("queued_save_dropped")} == said
+
+
+def test_a_read_only_client_takes_no_queued_write_out(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "text"})
+    make("hindsight")._get_capture_pipeline().enqueue_conclude("d", {"text": "text"})   # another profile's
+    with pytest.raises(PermissionError):
+        make("hindsight", hindsight_curate=True, read_only=True)._get_client().delete("d")
+    assert CaptureQueue(cp.default_queue_path()).counts()["pending"] == 1 and hs.docs
+
+
+def test_a_delete_waits_for_the_turn_this_machine_is_sending(stores, make, quick):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    p.sync_turn("my DNS is AdGuard", "noted", session_id="s")
+    queue = p._get_capture_pipeline()._queue
+    turn = queue._connect().execute("SELECT idem_key FROM capture_queue").fetchone()[0]
+    hs.retain({"document_id": turn, "content": "my DNS is AdGuard\nnoted"})
+    fact = f"fact:{next(iter(hs.facts))}"
+    assert "not applied" in _call(p, "mem0_delete", memory_id=fact)["results"][0]["error"]   # its secret scrub is unfinished
+    assert queue.lease_one()["idem_key"] == turn
+    assert "not applied" in _call(p, "mem0_delete", memory_id=turn)["results"][0]["error"] and turn in hs.docs
+    done = threading.Timer(0.1, queue.mark_done, [turn])
+    done.start()
+    assert _call(p, "mem0_delete", memory_id=turn)["deleted"] == 1 and hs.docs == {}
+    done.join()
+
+
+def test_a_delete_without_an_answer_does_not_leave_a_write_that_revives_it(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p = make("hindsight", hindsight_curate=True)
+    hs.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    hs.start()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    (doc,), real = hs.docs, hs.handle
+
+    def applied_then_502(method, path, *a):
+        answer = real(method, path, *a)
+        return (502, {}) if path == "/ext/fleet/memory-delete" else answer
+    monkeypatch.setattr(hs, "handle", applied_then_502)
+    assert "may NOT have been applied" in _call(p, "mem0_delete", memory_id=doc)["error"]
+    monkeypatch.setattr(hs, "handle", real)
+    _drain(p._get_capture_pipeline())
+    assert hs.docs == {}
 
 
 # ---------------------------------------------------------------- default and config
