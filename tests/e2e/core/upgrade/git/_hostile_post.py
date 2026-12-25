@@ -32,8 +32,8 @@ release and breaks something that runs AFTER the checkout moved, for real:
     ``hermes update``; the completion child runs in its own session) while the slow web build runs.
     The user must read that the new code is in place and the rest is owed, never a failure.
 
-Three files, because CI and the deploy grader time a file as a whole: ``test_hostile_post`` holds the
-cells that build the web UI (a, c, f); ``_gateway`` (b) and ``_deps`` (d, e) install without frontends.
+One file per theme, because CI and the deploy grader time a file as a whole: ``test_hostile_post`` (a)
+and ``_interrupted`` (c, f) build the web UI; ``_gateway`` (b) and ``_deps`` (d, e) install without frontends.
 This module is their shared rig.
 
 What is asserted is what the user sees: the exit code, ``⚠`` lines, the receipt at
