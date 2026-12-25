@@ -123,6 +123,7 @@ def test_sandbox_archive_is_read_at_the_path_the_sandbox_names(tmp_path, monkeyp
     class SandboxOps:
         env = object()  # no uses_host_filesystem declaration: not the host filesystem
         _add_line_numbers = ShellFileOperations._add_line_numbers
+        _expand_path = staticmethod(lambda path: path)  # the sandbox's home stays unnamed here
 
         def read_file_bytes(self, path, max_bytes=None):
             requested.append(path)

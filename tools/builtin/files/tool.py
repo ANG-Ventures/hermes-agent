@@ -186,12 +186,11 @@ def _rewrite_v4a_patch_paths(patch: str, path_to_resolved: dict, path_to_entry: 
     A ``~`` header off this host names the backend's home: the hosted sandbox's declared one, else
     left for the backend to expand.
     """
-    from terminal_backends.hosted_scope import hosted_scope
     off_host = not _file_ops_uses_host_paths(file_ops)
 
     def _res(raw: str, entry: bool = False) -> str:
         raw = raw.strip()
-        if raw.startswith("~") and (off_host or hosted_scope() is not None):
+        if off_host and raw.startswith("~"):
             return _hosted_tilde(raw, task_id)
         return (path_to_entry if entry else path_to_resolved).get(raw) or raw
 
@@ -464,11 +463,14 @@ def _special_file_kind(path) -> str | None:
 def _path_to_open(path: str, resolved: Path | PurePosixPath, file_ops) -> str:
     """The path a read of *path* opens: *resolved*, the one the read check judged. A relative path is never sent
     as given: the shared shell would open it in the directory another task left it in. Off this host a ``~`` path
-    is the backend's own home, which this host cannot name; the caller judges what it expands to."""
+    is the backend's own home, which this host cannot name, so what it expands to is judged here (``PermissionError``)."""
     target = path if path.startswith("~") else str(resolved)
     if target.startswith("~") and not _file_ops_uses_host_paths(file_ops):
         expanded = file_ops._expand_path(target)
-        return posixpath.normpath(expanded) if posixpath.isabs(expanded) else target
+        target = posixpath.normpath(expanded) if posixpath.isabs(expanded) else target
+        if block_error := get_read_block_error(target):
+            raise PermissionError(block_error)
+        return target
     return str(resolved)
 
 
@@ -732,9 +734,6 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
 
         file_ops = _get_file_ops(task_id)
         read_path = _path_to_open(path, _resolved, file_ops)
-        if read_path != str(_resolved) and (block_error := get_read_block_error(read_path)):
-            return tool_error(block_error)
-
         extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail, read_path=read_path)
         if extracted is not None:
             return extracted
