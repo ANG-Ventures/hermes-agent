@@ -12,7 +12,9 @@ import errno
 import functools
 import json
 import logging
+import ntpath
 import os
+import posixpath
 import re
 import stat
 import threading
@@ -29,7 +31,8 @@ from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, OperationType, PatchShape, parse_v4a_patch, patch_shape
 from tools.builtin.files.binary import has_binary_extension, is_sqlite_database
 from tools.skill_provenance import is_background_review
-from tools.builtin.files.operations import ShellFileOperations, hold_cwd
+from tools.builtin.files.held_cwd import hold_cwd, unknown_cwd_error
+from tools.builtin.files.operations import ShellFileOperations
 from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
@@ -1320,9 +1323,11 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     from tools.terminal_tool import (  # health: allow PLC0415 -- the file tools load without it, like every import of it here
         _get_env_config, _resolve_command_cwd, resolve_task_overrides, session_cwd_key)
 
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
+
     config, overrides = _get_env_config(), resolve_task_overrides(task_id)
-    env_type = task_env_type(config, overrides)
-    if not _file_ops_uses_host_paths(ops) and _is_container_backend(env_type):
+    env_type, hosted = task_env_type(config, overrides), hosted_scope() is not None
+    if not _file_ops_uses_host_paths(ops) and (hosted or _is_container_backend(env_type)):
         mounted = getattr(ops.env, "host_cwd", None)
         start = overrides.get("cwd")
         if not start or _is_unusable_container_cwd(start, mounted_host=mounted):
@@ -1331,7 +1336,7 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
                                    env_type=env_type, mounted_host=mounted, env=ops.env)
         if cwd == "~":  # a plugin backend's default: the home that sandbox resolved
             return plugin_sandbox_home(ops.env) or cwd
-        if cwd.startswith("/"):
+        if hosted or cwd.startswith(("/", "~")):
             return cwd
     try:
         cwd = str(_resolve_path_for_task(".", task_id))
@@ -1341,24 +1346,23 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     return cwd if cwd.startswith(("/", "~")) or os.path.isabs(cwd) else ops.shell.cwd
 
 
-def _absolute_search_cwd(ops: ShellFileOperations, task_id: str, path: str) -> str | None:
+def _absolute_search_cwd(ops: ShellFileOperations, task_id: str) -> str | None:
     """``_search_cwd`` as one absolute path, so the search and the read checks on what it found mean the same place:
     the backend's shell expands ``~`` to the remote home, the checks to this process's. None when the backend does
-    not say where its home is and ``path`` needs it."""
-    cwd = _search_cwd(ops, task_id)
+    not say where that is: a relative directory is no answer, since the checks cannot place what is found there."""
+    cwd, remote = _search_cwd(ops, task_id), not _file_ops_uses_host_paths(ops)
     if not cwd.startswith("~"):
-        return cwd
+        return cwd if not remote or posixpath.isabs(cwd) or ntpath.isabs(cwd) else None
+    in_home = cwd == "~" or cwd.startswith("~/")
     with hold_cwd(ops.shell, "~"):  # the shared shell's own directory may be gone
-        cwd = ops.shell.expand_path(cwd)
-    if cwd.startswith("/") and cwd.splitlines() == [cwd]:
-        return cwd
-    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
-    if hosted_scope() is not None and not ops.shell.cwd.startswith(("~", "/")):
-        # The hosted sandbox anchors a relative path itself, as for the other file tools. An absolute directory can
-        # be one another task's command left the shared shell in.
-        return ops.shell.cwd
-    roots = path.replace(",", " ").split()  # one string can name several paths
-    return "/" if roots and all(root.startswith("/") for root in roots) else None
+        found = ops.shell.expand_path("~" if in_home else cwd)
+        if not found.startswith("/") or found.splitlines() != [found]:
+            return None
+        # One line can still be a login banner: the shell, started in ~, must agree that this is where it is.
+        if in_home and remote and ops.shell.run(
+                f'[ "$(cd {ops.shell.quote(found)} && pwd -P)" = "$(pwd -P)" ]').exit_code != 0:
+            return None
+    return found + cwd[1:] if in_home else found
 
 
 def search_tool(pattern: str, target: str = "content", path: str = ".",
@@ -1415,13 +1419,17 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = _absolute_search_cwd(ops, task_id, path)
-        if ran_in is None:
-            return tool_error(
-                f"The working directory on the active terminal backend is not known (it did not report its home "
-                f"directory), so {path!r} was not searched. cd to a directory with the terminal tool first.")
+        known_cwd = _absolute_search_cwd(ops, task_id)
+        if known_cwd is None and not path.startswith("/"):
+            return tool_error(unknown_cwd_error(path))
+        ran_in = known_cwd or "/"
+        # The hints judge a name as ``_search_call`` judges a row. On this host the two
+        # readings are one file.
+        in_search_cwd = functools.partial(
+            hold_cwd, ops.shell, ran_in, known=known_cwd is not None,
+            task_path=None if _file_ops_uses_host_paths(ops) else functools.partial(_resolved_match_path, task_id=task_id))
         call = _search_call(task_id, ran_in)
-        with hold_cwd(ops.shell, ran_in):
+        with in_search_cwd():
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,
                 limit=limit, offset=offset, output_mode=output_mode, context=context, order=order,
@@ -1461,7 +1469,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 "or narrow with a more specific pattern or file_glob."
             )
         elif target == "content" and offset == 0 and not is_programmatic_read():
-            with hold_cwd(ops.shell, ran_in):
+            with in_search_cwd():
                 _note_search_complete(ops, result, result_dict,
                                       pattern=pattern, path=path, file_glob=file_glob, output_mode=output_mode,
                                       call=call)

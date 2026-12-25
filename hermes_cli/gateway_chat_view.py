@@ -6,13 +6,15 @@ import sys
 import uuid
 
 from agent.turn_lineage import launched_by_hermes_turn
-from hermes_cli.gateway_client import GatewayClientError, cli_reply_surface
+from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, cli_reply_surface
 
 logger = logging.getLogger(__name__)
 
 
 _PREVIEW_CHARS = 80
-_KILL_GRACE_S = 1.5  # the `chat -q` signal handler's default grace (cli_single_query, HERMES_SIGTERM_GRACE)
+# A repeated SIGTERM this long after the first kills at once; sooner it is the same kill (timeout(1)
+# signals its child, then the child's process group).
+_KILL_REPEAT_S = 0.2
 
 
 def _pending_preview(text):
@@ -114,6 +116,7 @@ class GatewayChatView:
         self.launch_api_key = None  # `--api-key` of this terminal's launch; never durable (/new reuses it)
         self.finite_admission = None
         self._finite_events = []
+        self._input_id = None  # of the last prompt this view sent
         self.streams = {}
         self.completions = {}
         # ``gateway_replay_gap``: admission -> the reply segment shown when a gap cut it; own unsettled turns.
@@ -370,8 +373,9 @@ class GatewayChatView:
     async def submit(self, text):
         self.mutations.retire(self.session_id)
         sid, gaps = self.session_id, self.gaps
+        self._input_id = uuid.uuid4().hex
         receipt = await self.client.rpc("prompt.submit", session_id=self.session_id,
-                                        input_id=uuid.uuid4().hex, text=text,
+                                        input_id=self._input_id, text=text,
                                         **({"finite": True} if self.finite else cli_reply_surface(self.client)),
                                         **({"unattended": True} if self.finite and self.unattended else {}),
                                         **({"hermes_launched": True} if self.finite and launched_by_hermes_turn() else {}))
@@ -480,38 +484,84 @@ class GatewayChatView:
         except (NotImplementedError, RuntimeError, ValueError):  # no loop signal support / not the main thread
             pass
 
-    def _stop_turn_on_kill(self) -> None:
-        """SIGTERM/SIGHUP on a finite run: stop its turn under the signal's name (the turn's record says
-        ``signal_15``, as when the turn ran in this process), then die of that signal as before. The turn
-        gets ``_KILL_GRACE_S`` to settle first: a gateway this run started is its descendant, and a caller
-        that sweeps those (``terminal_backends.local``) kills it, unrecorded turn and all, once we are gone."""
+    def _stop_turn_on_kill(self):
+        """SIGTERM/SIGHUP on a finite run: withdraw its own prompt, or stop its own turn under the signal's
+        name (the turn's record says ``signal_15``, as when the turn ran in this process), then die of that
+        signal as before. ``HERMES_SIGTERM_GRACE`` (as for ``chat -Q``; 0 dies at once) bounds all of it, on a
+        thread so a blocked loop dies too. The turn gets that long to settle: a gateway this run started is its
+        descendant, and a caller that sweeps those (``terminal_backends.local``) kills it, unrecorded turn and
+        all, once we are gone. Returns the undo for the run's end."""
         import os
         import signal
+        import threading
+        import time
 
-        def _killed(signum) -> None:
-            if self._kill_task is None:
-                self._kill_task = asyncio.ensure_future(_stop(signum))
+        from hermes_cli.cli_shutdown import _float_env
+
+        loop, grace = asyncio.get_running_loop(), max(0.0, _float_env("HERMES_SIGTERM_GRACE", 1.5))
+        first = None  # when the first signal landed
+
+        def _die(signum) -> None:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)  # windows-footgun: ok
+
+        def _killed(signum, _frame) -> None:
+            nonlocal first
+            now = time.monotonic()
+            if first is None:
+                first = now
+                bound = threading.Timer(grace, os.kill, (os.getpid(), signum))  # lands below as a repeat
+                bound.daemon = True
+                bound.start()
+                try:
+                    loop.call_soon_threadsafe(_start, signum)
+                except RuntimeError:  # the loop is closed
+                    _die(signum)
+            elif now - first >= min(grace, _KILL_REPEAT_S):
+                _die(signum)
+
+        def _start(signum) -> None:
+            self._kill_task = asyncio.ensure_future(_stop(signum))
 
         async def _stop(signum) -> None:
             try:
-                await self.client.rpc("session.interrupt", session_id=self.session_id, _timeout=5,
-                                      execution_generation=self.generation, terminal_error=f"signal_{int(signum)}")
-                async with asyncio.timeout(_KILL_GRACE_S):
-                    while self.finite_admission and self.finite_admission not in self.completions:
-                        await asyncio.sleep(0.02)
+                await self._cancel_own_input(f"signal_{int(signum)}")
             except Exception as exc:  # health: allow BLE001 -- the gateway stops a vanished one-shot itself
-                logger.debug("session.interrupt on signal %s failed: %s", signum, exc)
+                logger.debug("prompt.cancel on signal %s failed: %s", signum, exc)
             finally:
-                signal.signal(signum, signal.SIG_DFL)
-                os.kill(os.getpid(), signum)  # windows-footgun: ok
+                _die(signum)
 
+        installed = []
         for name in ("SIGTERM", "SIGHUP"):
             signum = getattr(signal, name, None)
             # Only the default action is replaced: under nohup an ignored SIGHUP stays ignored.
             if signum is None or signal.getsignal(signum) is not signal.SIG_DFL:
                 continue
-            with suppress(NotImplementedError, RuntimeError, ValueError):
-                asyncio.get_running_loop().add_signal_handler(signum, _killed, signum)  # windows-footgun: ok
+            with suppress(ValueError):  # not the main thread
+                signal.signal(signum, _killed)
+                installed.append(signum)
+
+        def _undo() -> None:
+            for signum in installed:
+                signal.signal(signum, signal.SIG_DFL)
+
+        return _undo
+
+    async def _cancel_own_input(self, terminal_error) -> None:
+        """Stop what this finite run submitted, and nothing else on the session: ``prompt.cancel`` withdraws a
+        prompt still queued behind another client's turn and stops a running one. Returns once it settled."""
+        if self._input_id is None:
+            return  # nothing was sent
+        try:
+            receipt = await self.client.rpc("prompt.cancel", session_id=self.session_id, input_id=self._input_id,
+                                            terminal_error=terminal_error)
+        except GatewayRPCError as exc:
+            if str(exc) != "invalid_params":
+                raise
+            # an owner that predates the field: the Stop still has to land
+            receipt = await self.client.rpc("prompt.cancel", session_id=self.session_id, input_id=self._input_id)
+        while receipt["status"] != "terminal" and receipt["admission_id"] not in self.completions:
+            await asyncio.sleep(0.02)
 
     def _close_resume_store(self):
         if self._resume_store is not None:
@@ -668,8 +718,6 @@ class GatewayChatView:
     async def run(self, query=None, *, oneshot=False):
         self.quiet = self.quiet or oneshot
         self.finite = oneshot
-        if oneshot:
-            self._stop_turn_on_kill()
         self.show_pending()
         for prompt in self.prompts.values():
             self.show_prompt(prompt)
@@ -680,6 +728,7 @@ class GatewayChatView:
                                 f"{self.session_id} --yes`, or resume this session in an interactive chat "
                                 "and /discard the paused turn there; then send it again.")
         renderer = asyncio.create_task(self.render())
+        undo_kill = self._stop_turn_on_kill() if oneshot else None
         try:
             receipt = await self.submit(query) if query else None
             if oneshot:
@@ -768,6 +817,8 @@ class GatewayChatView:
                         print(f"Error: {disk_full_notice(lost) if says_disk_full(exc) else exc}", file=sys.stderr)
                 raise self.failure
         finally:
+            if undo_kill is not None:
+                undo_kill()
             renderer.cancel()
             try:
                 with suppress(asyncio.CancelledError):

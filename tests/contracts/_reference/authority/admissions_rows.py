@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import time
 import sqlite3
 from dataclasses import fields
@@ -19,6 +20,8 @@ from persistence.core.errors import AuthorityRefusal, FenceStale, StaleFenceKind
 
 from .._authority import session_runtime
 from .._real_text import real_as_text
+
+logger = logging.getLogger(__name__)
 
 #: Meta key prefix of a queued replacement binding.
 REPLACEMENT_PREFIX = "gateway.queued_replacement.v1."
@@ -181,8 +184,12 @@ def drop_claim_records(authority: dict[str, Any], *admission_ids: str) -> None:
 
 
 def held_stop_cause(authority: Mapping[str, Any], row: Mapping[str, Any]) -> str | None:
-    """The cause recorded for ``row``'s own generation."""
-    generation, cause = authority["meta"].get(_stop_cause_key(row["admission_id"]), (None, None))
+    """The cause recorded for ``row``'s own generation; a value ``record_stop_cause`` did not write is no cause."""
+    held = authority["meta"].get(_stop_cause_key(row["admission_id"]), (None, None))
+    if not isinstance(held, tuple):
+        logger.warning("Stop cause of admission %s is unreadable; read as none", row["admission_id"])
+        return None
+    generation, cause = held
     return cause if generation == row["generation"] else None
 
 

@@ -5292,6 +5292,7 @@ export interface PromptCancelParams {
   input_id?: string | null
   admission_ids?: string[] | null
   input_ids?: string[] | null
+  terminal_error?: string | null
 }
 /** ``gateway/session_contract.py::AdmissionReceipt`` as ``dataclasses.asdict`` sends it. */
 export interface AdmissionStatus {

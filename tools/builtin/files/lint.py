@@ -22,7 +22,7 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 import hermes_cli.config as _hermes_config
 import hermes_constants
 from terminal_backends.local import _IS_WINDOWS, _msys_to_windows_path, hermes_subprocess_env
-from tools.builtin.files.models import ExecuteResult, LintResult, _strip_bom
+from tools.builtin.files.models import ExecuteResult, LintResult
 from utils.text import strip_ansi
 
 if TYPE_CHECKING:
@@ -96,24 +96,6 @@ def _lint_json_inproc(content: str) -> tuple[bool, str]:
         return False, f"JSONDecodeError: {e.msg} (line {e.lineno}, column {e.colno})"
     except Exception as e:
         return False, f"{type(e).__name__}: {e}"
-
-
-def _json_nonstandard_constant(text: str) -> Optional[str]:
-    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
-    else None. ``json.loads`` accepts these JavaScript extensions by default."""
-    if "NaN" not in text and "Infinity" not in text:
-        return None
-    found: list[str] = []
-
-    def note_constant(value: str) -> float:
-        found.append(value)
-        return float("nan")
-
-    try:
-        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
-    except (ValueError, RecursionError):  # unparseable text has no constant to report
-        return None
-    return found[0] if found else None
 
 
 def _lint_yaml_inproc(content: str) -> tuple[bool, str]:

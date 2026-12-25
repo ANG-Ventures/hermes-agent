@@ -18,9 +18,7 @@ import logging
 import secrets
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Callable, Iterator, Optional, Dict
+from typing import Callable, Optional, Dict
 from pathlib import Path
 
 from pm import paths as pm_paths, user_facing
@@ -35,9 +33,10 @@ from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
+from tools.builtin.files.held_cwd import held_for
 from tools.builtin.files.fuzzy import (
     boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
-from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS, _json_nonstandard_constant
+from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.refused import SearchCall
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import JudgedReads, OperationType, apply_v4a_operations, parse_v4a_patch
@@ -190,6 +189,24 @@ def _split_segments(output: str, sentinel: str) -> list[str]:
     return output.split(sentinel + "\n")
 
 
+def _json_nonstandard_constant(text: str) -> Optional[str]:
+    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
+    else None. ``json.loads`` accepts these JavaScript extensions by default."""
+    if "NaN" not in text and "Infinity" not in text:
+        return None
+    found: list[str] = []
+
+    def note_constant(value: str) -> float:
+        found.append(value)
+        return float("nan")
+
+    try:
+        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
+    except (ValueError, RecursionError):  # unparseable text has no constant to report
+        return None
+    return found[0] if found else None
+
+
 def _refuse_introduced_json_constant(path: str, content: str,
                                      pre_content: Optional[str]) -> Optional[WriteResult]:
     """Refuse a JSON write that INTRODUCES a nonstandard constant (strict JSON
@@ -204,21 +221,6 @@ def _refuse_introduced_json_constant(path: str, content: str,
         f"Refusing to write '{path}': candidate content uses {constant}, which is "
         "not valid JSON. The file was NOT created or modified. Use null or a "
         "string instead and retry."))
-
-
-# ``(shell, directory)`` inside ``hold_cwd``. A context variable, because threads share one Shell.
-_held_cwd: ContextVar[Optional[tuple["Shell", str]]] = ContextVar("held_cwd", default=None)
-
-
-@contextmanager
-def hold_cwd(shell: "Shell", cwd: str) -> Iterator[None]:
-    """Make ``shell.cwd`` read ``cwd`` for this caller. Tasks share one shell, so another task's ``cd`` could
-    otherwise land between a search and the read checks on what it found."""
-    token = _held_cwd.set((shell, cwd))
-    try:
-        yield
-    finally:
-        _held_cwd.reset(token)
 
 
 class Shell:
@@ -244,6 +246,12 @@ class Shell:
         self._rg_resolution_cache: dict[str, str] = {}
 
     @property
+    def cwd_known(self) -> bool:
+        """False only inside a ``hold_cwd`` whose directory is not the task's own."""
+        held = held_for(self)
+        return held is None or held.known
+
+    @property
     def cwd(self) -> str:
         """Live backend working directory (never cached across commands, except inside ``hold_cwd``).
 
@@ -251,9 +259,8 @@ class Shell:
         picked up immediately; ``init_cwd`` is only a fallback for envs that don't track cwd
         (using it for every call once made patches "succeed" with a plausible diff while
         landing in the wrong directory)."""
-        held = _held_cwd.get()
-        if held is not None and held[0] is self:
-            return held[1]
+        if held := held_for(self):
+            return held.cwd
         # A shared SSH environment's live cwd may belong to a sibling command.
         if (shell := current_machine_shell.get()) and getattr(self.env, "env_type", None) == "ssh":
             return shell.cwd
@@ -285,6 +292,12 @@ class Shell:
     def native_path(self, path: str) -> str:
         """``path`` resolved the way the shell resolves it: against the live backend cwd."""
         return path if os.path.isabs(path) else os.path.join(self.cwd, path)
+
+    def judged_paths(self, path: str) -> set[str]:
+        """Every reading of a found ``path`` the read rules must allow: where the backend has it and, inside a
+        ``hold_cwd`` that says so, what it is for the calling task."""
+        held = held_for(self)
+        return {self.native_path(path), *([held.task_path(path)] if held and held.task_path else ())}
 
     def session_cwd_usable(self) -> tuple[str, bool]:
         """The session's working directory, and whether a child can be started in it: it exists

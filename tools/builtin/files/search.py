@@ -31,6 +31,7 @@ from terminal_backends.local import (
     _msys_to_windows_path,
 )
 from tools import context as tool_interrupt
+from tools.builtin.files.held_cwd import unknown_cwd_error
 from tools.builtin.files.models import ExecuteResult, SearchMatch, SearchResult, normalize_search_pagination
 from tools.builtin.files.refused import (
     _SEARCH_SECONDS, SearchCall, _allowed_before, _read_allowed, _Rows, engine_seconds, find_refused_prune,
@@ -921,8 +922,7 @@ class Searcher:
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            readable, checked = _allowed_before(
-                deadline, records, lambda path: self.read_refused(path, call.rules))
+            readable, checked = _allowed_before(deadline, records, lambda path: self.read_refused(path, call.rules))
             allowed = [(path, int(n)) for path, n in readable if n.isdigit()]
             if checked and (len(allowed) >= limit or len(records) + unreadable < fetch):
                 return dict(allowed[:limit]), rows.exit_code
@@ -1102,14 +1102,17 @@ class Searcher:
             parts = path.split()
         if len(parts) < 2:
             return None
+        placed = [p for p in parts if self.shell.cwd_known or p.startswith("/")]
         existing, missing, unresolved = [], [], []
-        for p in parts:
+        for p in placed:
             expanded = self.shell.expand_path(p)
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
         if not existing:
             return None
+        if len(placed) < len(parts):
+            return SearchResult(error=unknown_cwd_error(path))
         if target == "files":
             # One global traversal across roots so modified ordering and pagination
             # are exact; root admission wraps the actual rg/find invocation.
@@ -1217,7 +1220,7 @@ class Searcher:
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
         try:
-            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path), rules))
+            return "\ufffd" in path or any(get_read_block_error(p, rules) for p in self.shell.judged_paths(path))
         except RuntimeError:  # a link loop, on Python before 3.13
             return True
 

@@ -281,6 +281,7 @@ class GatewayAgent:
         self.compression_summary = None
         self._generation = None
         self._admission = None
+        self._own_input = None  # what ``prompt.cancel`` names this turn's prompt by, once sent
         self._turn = None  # a turn a later one replaced stops taking frames
         self._epoch = None  # the connection epoch this turn was submitted on
         self._interrupt_sent_at = None
@@ -755,6 +756,12 @@ class GatewayAgent:
                        execution_generation=generation, timeout=5)
         # Stamped by the one-shot signal handler (cli_single_query): the gateway's turn record names the kill.
         killed = getattr(self, "_turn_terminal_error", None)
+        if killed:
+            # The generation above can be another client's turn that this run's prompt is queued behind.
+            if self._own_input is None:
+                return  # nothing was sent
+            stop = partial(self.connection.call, "prompt.cancel", session_id=self.session_id, timeout=5,
+                           **self._own_input)
         try:
             try:
                 stop(**({"terminal_error": killed[1]} if killed else {}))
@@ -971,6 +978,7 @@ class GatewayAgent:
         self._usage_stale = True
         self._interrupt_requested = False
         self._interrupt_sent_at = None
+        self._own_input = None
         from hermes_cli.gateway_tools_notify import take_admitted_turn
         adopted = take_admitted_turn(self, persist_user_message if isinstance(persist_user_message, str)
                                      else user_message)
@@ -978,6 +986,7 @@ class GatewayAgent:
             # A turn the gateway already admitted and is running (its frames are queued). A recovered
             # ``/queue`` turn missed some frames: its reply is completed from the receipt.
             receipt = adopted
+            self._own_input = {"admission_id": adopted.get("admission_id")}
             turn.gapped = bool(adopted.get("recovered"))
         else:
             self._drain_stale()
@@ -996,6 +1005,7 @@ class GatewayAgent:
                 if self._stop(turn)():
                     raise CallStopped("prompt.submit")
                 self._state().mark_own(params["submission_id"])
+                self._own_input = {"input_id": params["submission_id"]}
                 receipt = self.connection.call("prompt.submit", **{**params, "session_id": turn.session_id})
             except CallStopped:  # main moved on (a later turn, /new, Ctrl-C's bound) before the submit
                 return self._unadmitted(history, user_message, "Stopped before the prompt was sent; nothing was sent.",
