@@ -14,6 +14,7 @@ import pytest
 from terminal_backends import workspace_paths
 from terminal_backends.lifecycle import cleanup_vm
 from terminal_backends.local import LocalEnvironment
+from tools.builtin.files.models import ExecuteResult
 from tools.calls import handle_function_call
 from tools.terminal_tool import (
     clear_session_cwd, clear_task_env_overrides, record_session_cwd, register_task_env_overrides)
@@ -187,3 +188,156 @@ def test_the_base_directory_is_one_the_container_has(monkeypatch, record, overri
     finally:
         clear_task_env_overrides(_MINE)
         clear_session_cwd(_MINE)
+
+
+def _vault(tmp_path, **files):
+    vault = tmp_path / ".hermes" / "vault"
+    vault.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        target = vault / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    return vault
+
+
+def _tree(folder):
+    return {str(p.relative_to(folder)): p.read_text(encoding="utf-8") for p in folder.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("name", ["~k.txt", "~$b.txt", "~-/k.txt", "~no-such-user/k.txt", "~nobody/k.txt"])
+def test_a_name_that_starts_with_a_tilde_is_a_file_of_the_tasks_folder(dirs, tmp_path, name):
+    """Only ``~`` and ``~/`` mean home. Any other leading ``~`` is part of a name, in every tool and mode."""
+    mine, _other = dirs
+    vault = _vault(tmp_path, **{name: "SECRET\n", "~only.txt": "SECRET\n"})
+    before = _tree(vault)
+    _cd(_OTHER, vault)
+    assert "File not found" in _call(_MINE, "read_file", path=name)["error"]
+    assert "SECRET" not in json.dumps(_call(_MINE, "search_files", pattern="SECRET", path=name))
+    for header, body in ((f"Update File: {name}", "@@\n-SECRET\n+changed\n"), (f"Delete File: {name}", ""),
+                         ("Move File: ~only.txt -> out.txt", "")):
+        assert _call(_MINE, "patch", patch=_v4a(header, body)).get("error"), header
+    for tool, args in (("patch", {"patch": _v4a(f"Add File: {name}", "+one\n")}),
+                       ("patch", {"patch": _v4a(f"Update File: {name}", "@@\n-one\n+two\n")}),
+                       ("patch", {"path": name, "old_string": "two", "new_string": "three"}),
+                       ("patch", {"patch": _v4a(f"Move File: {name} -> ~moved.txt")}),
+                       ("write_file", {"path": name, "content": "four\n"})):
+        reply = _call(_MINE, tool, **args)
+        assert not reply.get("error"), (args, reply)
+    assert "three" in _call(_MINE, "read_file", path="~moved.txt")["content"]
+    assert (mine / name).read_text(encoding="utf-8") == "four\n" and (mine / "~moved.txt").exists()
+    assert _tree(vault) == before
+
+
+@pytest.mark.parametrize("name", ["~k.txt", "~$b.txt", "~-/k.txt", "~0/k.txt"])
+def test_over_ssh_only_a_users_name_makes_a_tilde_a_home(dirs, tmp_path, monkeypatch, name):
+    """``~-`` and ``~0`` are the shell's own earlier directories, so another task's."""
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setattr(workspace_paths, "_terminal_env_type_for_task", lambda _task="default": "ssh")
+    vault = _vault(tmp_path, **{name: "SECRET\n", "k.txt": "SECRET\n"})
+    before = _tree(vault)
+    _cd(_OTHER, vault)
+    _cd(_OTHER, dirs[1])
+    assert workspace_paths.backend_path(name, _MINE) == str(dirs[0] / name)
+    assert "File not found" in _call(_MINE, "read_file", path=name)["error"]
+    assert not _call(_MINE, "patch", patch=_v4a(f"Add File: {name}", "+one\n")).get("error")
+    assert (dirs[0] / name).exists() and _tree(vault) == before
+
+
+def test_over_ssh_a_users_home_is_judged_or_refused(dirs, tmp_path, monkeypatch):
+    from tools.builtin.files.operations import Shell
+    monkeypatch.setattr(workspace_paths, "_terminal_env_type_for_task", lambda _task="default": "ssh")
+    vault = _vault(tmp_path, **{"k.txt": "SECRET\n", "~bob/k.txt": "SECRET\n"})
+    _cd(_OTHER, vault)
+    original = Shell.run
+    monkeypatch.setattr(Shell, "run", lambda self, command, *a, **kw: (
+        ExecuteResult(stdout=f"{answer}\n", exit_code=0) if command == "echo ~bob" else original(
+            self, command, *a, **kw)))
+    for answer, refusal in ((str(vault), "Access denied"), ("~bob", "Pass an absolute path")):
+        assert refusal in _call(_MINE, "read_file", path="~bob/k.txt")["error"]
+
+
+@pytest.fixture
+def backend_home(monkeypatch, tmp_path):
+    """Set the home the container's shell reports; this host's own home is another folder."""
+    monkeypatch.setenv("HOME", str(tmp_path / "host-home"))
+    from tools.builtin.files.operations import Shell
+    original = Shell.run
+
+    def set_home(home):
+        monkeypatch.setattr(Shell, "run", lambda self, command, *a, **kw: (
+            ExecuteResult(stdout=f"{home}\n", exit_code=0) if command == "echo $HOME" else original(
+                self, command, *a, **kw)))
+    return set_home
+
+
+def _every_write(path):
+    return (("write_file", {"path": path, "content": "x\n"}),
+            ("patch", {"path": path, "old_string": "a", "new_string": "b"}),
+            ("patch", {"patch": _v4a(f"Add File: {path}", "+x\n")}),
+            ("patch", {"patch": _v4a(f"Delete File: {path}")}),
+            ("patch", {"patch": _v4a(f"Move File: f.txt -> {path}")}))
+
+
+@pytest.mark.parametrize("home, path, refusal", [
+    ("/", "~/etc/cron.d/t439", "sensitive system path"),
+    ("/root", "~/.hermes/memories/m.md", "Sandbox-mirror"),
+    ("/srv/box", "~/.ssh/authorized_keys", "protected system/credential file"),  # this host's own rule still holds
+])
+def test_a_home_path_write_is_judged_in_the_backends_home(dirs, monkeypatch, backend_home, home, path, refusal):
+    from tools.builtin.files import guards
+    monkeypatch.setattr(guards, "_get_container_mirror_prefix_for_task", lambda _task: "/root/.hermes")
+    backend_home(home)
+    for tool, args in _every_write(path):
+        reply = _call(_MINE, tool, **args)
+        assert refusal in reply.get("error", ""), (args, reply)
+    assert (dirs[0] / "f.txt").exists()
+
+
+def test_every_tool_opens_a_home_path_in_the_backends_home(dirs, tmp_path, backend_home):
+    home = tmp_path / "home"
+    home.mkdir()
+    backend_home(home)
+    assert not _call(_MINE, "write_file", path="~/w.txt", content="one\n").get("error")
+    assert not _call(_MINE, "patch", path="~/w.txt", old_string="one", new_string="two").get("error")
+    reply = _call(_MINE, "patch", patch=_v4a("Update File: ~/w.txt", "@@\n-two\n+three\n"))
+    assert reply.get("resolved_path") == str(home / "w.txt"), reply
+    assert not _call(_MINE, "patch", patch=_v4a("Move File: ~/w.txt -> ~/v.txt")).get("error")
+    assert "three" in _call(_MINE, "read_file", path="~/v.txt")["content"]
+    assert _tree(home) == {"v.txt": "three\n"}
+
+
+def test_a_home_path_is_refused_when_the_backend_names_no_home(dirs, tmp_path, backend_home):
+    vault = _vault(tmp_path, **{"~/k.txt": "SECRET\n"})
+    before = _tree(vault)
+    _cd(_OTHER, vault)
+    backend_home("")
+    for tool, args in (*_every_write("~/k.txt"), ("read_file", {"path": "~/k.txt"})):
+        reply = _call(_MINE, tool, **args)
+        assert "Pass an absolute path" in reply.get("error", ""), (args, reply)
+    assert _tree(vault) == before
+
+
+@pytest.mark.parametrize("folder", ["a -> b", "nl\n*** Delete File: sub", " pad "])
+def test_a_folder_name_is_never_read_as_patch_text(dirs, tmp_path, folder):
+    odd = tmp_path / folder
+    odd.mkdir(parents=True)
+    (odd / "x.txt").write_text("x\n", encoding="utf-8")
+    other = dirs[1]
+    (other / "sub").mkdir()
+    (other / "sub" / "k.txt").write_text("keep\n", encoding="utf-8")
+    before = _tree(other)
+    record_session_cwd(_MINE, str(odd))
+    _call(_MINE, "patch", patch=_v4a("Add File: k.txt", "+hi\n"))
+    reply = _call(_MINE, "patch", patch=_v4a("Move File: x.txt -> y.txt"))
+    assert not reply.get("error"), reply
+    assert _tree(odd) == {"y.txt": "x\n", "k.txt": "hi"}
+    assert _tree(other) == before
+
+
+def test_every_path_the_patch_parser_opens_is_judged(dirs, tmp_path):
+    """An empty header must not hide the next header's path from the checks."""
+    vault = _vault(tmp_path, **{"k.txt": "SECRET\n"})
+    _cd(_MINE, vault)
+    _cd(_OTHER, vault)
+    reply = _call(_MINE, "patch", patch="*** Begin Patch\n*** Update File:\n*** Delete File: k.txt\n*** End Patch\n")
+    assert "names no path" in reply.get("error", "") and (vault / "k.txt").exists(), reply

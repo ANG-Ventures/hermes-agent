@@ -91,8 +91,11 @@ _OP_MARKERS: list[tuple[OperationType, re.Pattern]] = [
 _HINT_RE = re.compile(r'@@\s*(.+?)\s*@@')
 
 
-def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[str]]:
-    """-> ``(operations, None)`` (empty patch = ``[]``, no error) or ``([], "Parse error: …")``."""
+def parse_v4a_patch(patch_content: str, locate: Optional[Callable[[str, OperationType], str]] = None,
+                    ) -> tuple[list[PatchOperation], Optional[str]]:
+    """-> ``(operations, None)`` (empty patch = ``[]``, no error) or ``([], "Parse error: …")``.
+    ``locate`` maps each header path to the path its operation opens."""
+    place = locate or (lambda path, _kind: path)
     # Tolerate CRLF: a stray ``\r`` would land in every HunkLine.content and defeat the markers.
     lines = [ln.removesuffix('\r') for ln in patch_content.split('\n')]
     start_idx = -1  # parse from the top when no Begin marker is present
@@ -123,8 +126,8 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
             _flush()
             current_op = PatchOperation(
                 operation=kind,
-                file_path=m.group(1).strip(),
-                new_path=m.group(2).strip() if kind is OperationType.MOVE else None)
+                file_path=place(m.group(1).strip(), kind),
+                new_path=place(m.group(2).strip(), kind) if kind is OperationType.MOVE else None)
             # UPDATE hunks start lazily ('@@' or first hunk line); ADD collects all '+' lines
             # into one hunk; DELETE/MOVE are complete.
             current_hunk = Hunk() if kind is OperationType.ADD else None

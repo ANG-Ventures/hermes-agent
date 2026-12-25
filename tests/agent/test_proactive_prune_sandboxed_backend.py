@@ -118,16 +118,16 @@ def test_sandbox_archive_is_read_at_the_path_the_sandbox_names(tmp_path, monkeyp
     host_path, stub_path = archived
     assert stub_path.startswith("~/.hermes/")
     raw = open(host_path, "rb").read()
-    requested = []
+    requested, sandbox_path = [], stub_path.replace("~", "/home/daytona", 1)
 
     class SandboxOps:
         env = object()  # no uses_host_filesystem declaration: not the host filesystem
         _add_line_numbers = ShellFileOperations._add_line_numbers
-        _expand_path = staticmethod(lambda path: path)  # the sandbox's home stays unnamed here
+        _expand_path = staticmethod(lambda path: path.replace("~", "/home/daytona", 1))
 
         def read_file_bytes(self, path, max_bytes=None):
             requested.append(path)
-            if path != stub_path:
+            if path != sandbox_path:
                 return ReadResult(error=f"File not found: {path}", not_found=True)
             return ReadResult(base64_content=base64.b64encode(raw).decode(), file_size=len(raw))
 
@@ -138,6 +138,6 @@ def test_sandbox_archive_is_read_at_the_path_the_sandbox_names(tmp_path, monkeyp
 
     out = json.loads(ft.read_file_tool(stub_path, task_id="sandbox-task"))
 
-    assert requested == [stub_path], out
+    assert requested == [sandbox_path], out
     assert out.get("long_lines_wrapped_at"), out
     assert "[truncated]" not in out["content"]

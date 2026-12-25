@@ -9,10 +9,12 @@ edits to the agent process cwd, e.g. the main repo during a worktree session).
 import logging
 import os
 import posixpath
+import re
 import sys
 import time
 from pathlib import Path, PurePosixPath
 
+from agent.file_safety import get_nt_namespace_error
 from agent.runtime_cwd import process_cwd
 from agent.runtime_self_protection import split_entry
 from terminal_backends.config import (
@@ -138,8 +140,10 @@ def container_backend_for_task(task_id: str = "default") -> str | None:
 
 def _normalize_without_host_deref(path: str | Path | PurePosixPath) -> PurePosixPath:
     """Normalize path syntax without following host symlinks: container paths are
-    meaningful inside the sandbox, and a host-side ``/workspace`` symlink must not rewrite them."""
-    return PurePosixPath(posixpath.normpath(str(path)))
+    meaningful inside the sandbox, and a host-side ``/workspace`` symlink must not rewrite them.
+    ``normpath`` keeps a leading ``//``, which opens ``/`` but matches no ``/etc/`` rule."""
+    text = posixpath.normpath(str(path))
+    return PurePosixPath(text[1:] if text.startswith("//") else text)
 
 
 def _sentinel_free_abs_cwd(raw: str | None, task_id: str = "default") -> str | None:
@@ -431,6 +435,58 @@ def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | Pu
     container_paths = _uses_container_paths(task_id)
     return _anchor(_host_text(filepath, container_paths, task_id),
                    lambda: _resolve_base_dir(task_id, container_paths=container_paths), container_paths)
+
+
+# ``~name/...``, the form a shell reads as a named user's home. ``~0/``, ``~-/`` and ``~+/`` are no user: a shell
+# reads them as its own current and earlier directories, which another task left there.
+_USER_HOME_RE = re.compile(r"~[A-Za-z_][A-Za-z0-9._-]*/")
+
+
+def names_a_home(path: str) -> bool:
+    """Whether *path* is ``~``, ``~/...`` or ``~name/...``."""
+    return path == "~" or path.startswith("~/") or _USER_HOME_RE.match(path) is not None
+
+
+def backend_path(filepath: str, task_id: str = "default") -> str:
+    """The absolute path a file tool judges AND opens for *filepath* when the task's files are not this host's.
+    Resolved once per call: the shell is shared, so sending it anything less than an absolute path opens whatever
+    another task's directory makes of it. On this host *filepath* is returned as given.
+
+    ``~`` and ``~/...`` are the home of the place the file is opened. In a container any other leading ``~`` is part
+    of a name, like ``~$report.docx``. Over ssh and on the user's computer ``~name/...`` still names that user's
+    home. ``ValueError`` when there is no absolute path to give, except in a hosted sandbox whose directory is not
+    known: a relative path is returned as written there."""
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
+    from tools.builtin.files.tool import _get_file_ops  # health: allow PLC0415 -- lazy, as in _live_or_started_env
+
+    env_type, hosted = _terminal_env_type_for_task(task_id), hosted_scope() is not None
+    # Joining an NT-namespace path onto a directory would hide its prefix from the guard that refuses it.
+    if (env_type == "local" and not hosted) or get_nt_namespace_error(filepath):
+        return filepath
+    own_home_rules = hosted or env_type == "ssh" or _bound_env_type(task_id) is not None
+    text = filepath
+    if text.startswith("~"):
+        if not names_a_home(text) or not (own_home_rules or text == "~" or text.startswith("~/")):
+            text = f"./{text}"
+        elif not own_home_rules:
+            text = _absolute(_get_file_ops(task_id)._expand_path("~"), filepath) + text[1:]
+    if not own_home_rules and not _uses_container_paths(task_id):
+        return text  # a plugin backend that is no container: its relative paths resolve like this host's
+    try:
+        resolved = str(_resolve_path_for_task(text, task_id))
+    except ValueError:
+        if not hosted or text.startswith("~"):
+            raise
+        return text  # no directory of the hosted sandbox is known: the relative path is the sandbox's to anchor
+    if resolved.startswith("~"):  # a home only that machine's shell knows
+        resolved = str(_normalize_without_host_deref(_absolute(_get_file_ops(task_id)._expand_path(resolved), filepath)))
+    return _absolute(resolved, filepath)
+
+
+def _absolute(path: str, given: str) -> str:
+    if not posixpath.isabs(path):
+        raise ValueError(f"Cannot resolve {given!r} where this task's files are. Pass an absolute path.")
+    return path
 
 
 def _resolve_entry_for_task(filepath: str, task_id: str = "default") -> Path | PurePosixPath:
