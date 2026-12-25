@@ -337,8 +337,8 @@ def test_the_summary_tree_follows_a_compaction_and_only_its_new_rows_go(rig):
     rig.source.tree = lambda _sid: trees[-1]
     _begin(rig)
     rig.run(1)
-    held = lambda: {name: value for name, value in trees[-1].items() if name not in ("v", "session_id")}  # noqa: E731
-    copied = lambda: {name: value for name, value in rig.central.export_session(SID)["lcm"].items()  # noqa: E731
+    held = lambda: {name: value for name, value in trees[-1].items() if name not in ("v", "session_id")}
+    copied = lambda: {name: value for name, value in rig.central.export_session(SID)["lcm"].items()
                       if name != "whole"}
     assert copied() == held()
     trees.append(_tree(6, 2, **{"big.json": {"content": "z"}}))
@@ -484,7 +484,11 @@ def test_the_seed_of_three_stores_is_stopped_resumed_and_ends_with_equal_counts(
                 seed_session(host.store, f"s{n}{s}", "cli")
                 seed_messages(host.store, f"s{n}{s}", *(said("user", f"m{i}") for i in range(n + s + 1)))
             assert main(["prepare", "--home", str(host.home)]) == 0
-        config = _config(tmp_path, f"http://127.0.0.1:{server.server_address[1]}", [host.home for host in hosts])
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        config = _config(tmp_path, url, [host.home for host in hosts])
+
+        def copy(session):      # through the door: the store has one connection and the server's thread uses it
+            return call(url, "session", {"session_id": session}, "test-1", KEYS["test-1"])["messages"]
         central.push = push_four
         assert main(["seed", "--config", str(config)]) == 1
         central.push = push
@@ -494,8 +498,7 @@ def test_the_seed_of_three_stores_is_stopped_resumed_and_ends_with_equal_counts(
         assert [(c["sessions"], c["rows"], c["copied_sessions"], c["copied_rows"], c["behind"]) for c in counts] == [
             (3, 6, 3, 6, 0), (3, 9, 3, 9, 0), (3, 12, 3, 12, 0)]
         for n, host in enumerate(hosts):
-            assert central.export_session(f"s{n}2")["messages"] == host.rows(f"s{n}2")
-        assert central.tails() == []
+            assert copy(f"s{n}2") == host.rows(f"s{n}2")
 
         # The loop as a process goes on from the seed, and a killed one is replaced by the next.
         env = {**os.environ, "PYTHONPATH": str(REPO)}
@@ -505,13 +508,14 @@ def test_the_seed_of_three_stores_is_stopped_resumed_and_ends_with_equal_counts(
             try:
                 seed_messages(hosts[0].store, "s00", said("assistant", text))
                 deadline = time.monotonic() + 20
-                while len(central.export_session("s00")["messages"]) < len(hosts[0].rows("s00")):
+                while len(copy("s00")) < len(hosts[0].rows("s00")):
                     assert time.monotonic() < deadline
                     time.sleep(0.05)
             finally:
                 process.kill()
                 process.wait(10)
-        assert central.export_session("s00")["messages"] == hosts[0].rows("s00") and central.tails() == []
+        assert copy("s00") == hosts[0].rows("s00") and call(
+            url, "tails", {}, "test-1", KEYS["test-1"]) == []
     finally:
         server.shutdown()
         server.server_close()
