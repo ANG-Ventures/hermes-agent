@@ -375,6 +375,7 @@ def test_config_keys_validate():
     from plugins.memory.mem0 import config_schema
     assert config_schema.KEYS["prefetch_on_current_turn"]
     assert config_schema.KEYS["prefetch_wait_s"]
+    assert config_schema.KEYS["prefetch_query_chars"]
 
 
 def test_bad_wait_value_falls_back_to_the_default(monkeypatch, tmp_path):
@@ -382,6 +383,32 @@ def test_bad_wait_value_falls_back_to_the_default(monkeypatch, tmp_path):
     assert p._prefetch_wait_s == 1.5
     p = _provider(monkeypatch, tmp_path, prefetch_wait_s=-1)
     assert p._prefetch_wait_s == 1.5
+
+
+# ---- prefetch_query_chars (t_fbeb9f50): a long message is cut before it is sent -------------------
+_LONG = ("why did the nas backup fail " * 200).strip()
+_CAPPED = _LONG[:2000] + _LONG[-2000:]  # today's 4,000-character cap alone
+
+
+@pytest.mark.parametrize("chars, sent", [
+    (1400, _LONG[:1400]), (0, _CAPPED), (None, _CAPPED), (-5, _CAPPED), ("many", _CAPPED)],
+    ids=["cut", "off", "absent", "negative", "not-a-number"])
+def test_prefetch_query_chars_cuts_what_the_automatic_search_sends(monkeypatch, tmp_path, chars, sent):
+    p = _provider(monkeypatch, tmp_path, **({} if chars is None else {"prefetch_query_chars": chars}))
+    c = _Client()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    assert _turn(p, _LONG).startswith("## Mem0 Memory")
+    assert [k["query"] for k in c.calls] == [sent]
+
+
+def test_prefetch_query_chars_leaves_the_search_tool_and_short_messages_alone(monkeypatch, tmp_path):
+    p = _provider(monkeypatch, tmp_path, prefetch_query_chars=40)
+    c = _Client()
+    monkeypatch.setattr(p, "_get_client", lambda: c)
+    _turn(p, "which vlan is the nas on")
+    p.handle_tool_call("mem0_search", {"query": "which vlan is the nas on, and which one is the printer on"})
+    assert [k["query"] for k in c.calls] == ["which vlan is the nas on",
+                                             "which vlan is the nas on, and which one is the printer on"]
 
 
 # ---- ownership: a search is held by the turn that started it (t_6149c231) ------------------------
