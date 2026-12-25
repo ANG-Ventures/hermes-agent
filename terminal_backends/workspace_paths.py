@@ -344,9 +344,8 @@ def _resolve_base_dir(
     root = _authoritative_workspace_root(task_id)
     from terminal_backends.hosted_scope import hosted_scope
     if hosted_scope() is not None:
-        # The process cwd is this host's directory, never the sandbox's. With no known working directory, use the
-        # one the sandbox's shell is in: a relative path would open there.
-        root = root or getattr(_live_or_started_env(task_id), "cwd", None)
+        # The process cwd is this host's directory, never the sandbox's.
+        root = root or _sandbox_start_dir(task_id)
         text = _host_text(root, container_paths, task_id) if root else ""
         if not posixpath.isabs(text):
             raise ValueError("Cannot resolve a relative path: the sandbox's working directory is not known. "
@@ -359,6 +358,23 @@ def _resolve_base_dir(
     def _cwd() -> str:
         return process_cwd() or os.path.expanduser("~")
     return _anchor(_host_text(root or _cwd(), container_paths, task_id), _cwd, container_paths)
+
+
+def _sandbox_start_dir(task_id: str) -> str | None:
+    """Where the hosted sandbox starts a task's commands when the session recorded no directory and the sandbox declared
+    no home: its ``~``, which only its shell can name. Never the shell's current directory, where another task's ``cd``
+    may have left it."""
+    from tools.builtin.files.tool import _get_file_ops  # health: allow PLC0415 -- lazy, as in _live_or_started_env
+    env = _live_or_started_env(task_id)
+    if env is None:
+        return None
+    if (known := getattr(env, "_hermes_start_dir", None)) is None:
+        said = _get_file_ops(task_id).shell.run("pwd -P", cwd="~")
+        known = said.stdout.removesuffix("\n")
+        if said.exit_code != 0 or not posixpath.isabs(known) or known.splitlines() != [known]:
+            return None
+        env._hermes_start_dir = known
+    return known
 
 
 def _container_workspace_root(root: str | None, task_id: str) -> str | None:
@@ -454,8 +470,8 @@ def backend_path(filepath: str, task_id: str = "default") -> str:
 
     ``~`` and ``~/...`` are the home of the place the file is opened. In a container any other leading ``~`` is part
     of a name, like ``~$report.docx``. Over ssh and on the user's computer ``~name/...`` still names that user's
-    home. ``ValueError`` when there is no absolute path to give, except in a hosted sandbox whose directory is not
-    known: a relative path is returned as written there."""
+    home. ``ValueError`` when there is no absolute path to give, except in a hosted sandbox that does not say where it
+    starts: a relative path is returned as written there, unless a ``cd`` has moved the shared shell."""
     from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
     from tools.builtin.files.tool import _get_file_ops  # health: allow PLC0415 -- lazy, as in _live_or_started_env
 
@@ -475,7 +491,7 @@ def backend_path(filepath: str, task_id: str = "default") -> str:
     try:
         resolved = str(_resolve_path_for_task(text, task_id))
     except ValueError:
-        if not hosted or text.startswith("~"):
+        if not hosted or text.startswith("~") or posixpath.isabs(getattr(_live_or_started_env(task_id), "cwd", "") or ""):
             raise
         return text  # no directory of the hosted sandbox is known: the relative path is the sandbox's to anchor
     if resolved.startswith("~"):  # a home only that machine's shell knows
@@ -494,7 +510,8 @@ def _resolve_entry_for_task(filepath: str, task_id: str = "default") -> Path | P
     rename): the parent is resolved, but a symlink in the last component is kept, since
     resolving it aims the operation at the file the link points to."""
     parent, name = split_entry(filepath)
-    if name in ("", ".", "..") or (not parent and name.startswith("~")):
+    # ``~name`` is an entry like any other unless it names a home.
+    if name in ("", ".", "..") or (not parent and name.startswith("~") and _expand_tilde(name, task_id) != name):
         return _resolve_path_for_task(filepath, task_id)
     return _resolve_path_for_task(parent or ".", task_id) / name
 

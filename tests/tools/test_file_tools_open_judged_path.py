@@ -5,7 +5,9 @@ resolves a relative path against the calling task's own directory for its checks
 it then opens to that same one. Driven through the tool registry on a real shell.
 """
 
+import base64
 import json
+import re
 import shlex
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ from terminal_backends.local import LocalEnvironment
 from tools.builtin.files.models import ExecuteResult
 from tools.calls import handle_function_call
 from tools.terminal_tool import (
-    clear_session_cwd, clear_task_env_overrides, record_session_cwd, register_task_env_overrides)
+    _resolve_container_task_id, clear_session_cwd, clear_task_env_overrides, record_session_cwd, register_task_env_overrides)
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -383,3 +385,178 @@ def test_a_link_into_a_protected_folder_is_refused(dirs, tmp_path):
                  _v4a("Update File: link", "@@\n-SECRET\n+changed\n")):
         assert "protected system/credential file" in _call(_MINE, "patch", patch=body).get("error", ""), body
     assert (mine / "link").readlink() == vault / "k.txt" and _tree(vault) == {"k.txt": "SECRET\n"}
+
+
+@pytest.mark.parametrize("name", ["~link", "~link/", "./~link"])
+def test_on_this_host_a_link_named_with_a_tilde_is_an_entry_too(tmp_path, monkeypatch, name):
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    target, link = tmp_path / "important.txt", tmp_path / "~link"
+    target.write_text("keep\n", encoding="utf-8")
+    link.symlink_to(target)
+    try:
+        assert not _call(_MINE, "patch", patch=_v4a(f"Move File: {name} -> moved")).get("error")
+        assert (tmp_path / "moved").is_symlink() and target.exists()
+        (tmp_path / "moved").rename(link)
+        assert not _call(_MINE, "patch", patch=_v4a(f"Delete File: {name}")).get("error")
+        assert not link.is_symlink() and target.read_text(encoding="utf-8") == "keep\n"
+        link.symlink_to(tmp_path / "absent.txt")
+        assert _call(_MINE, "patch", patch=_v4a(f"Move File: important.txt -> {name}")).get("error")
+        assert target.exists() and not (tmp_path / "absent.txt").exists()
+    finally:
+        cleanup_vm(_MINE)
+        clear_session_cwd(_MINE)
+
+
+def test_a_write_to_a_link_that_leads_to_a_folder_leaves_nothing_in_it(dirs):
+    mine, _ = dirs
+    (mine / "folder").mkdir()
+    (mine / "link").symlink_to(mine / "folder")
+    for path in ("link", "folder"):
+        assert "directory" in _call(_MINE, "write_file", path=path, content="x\n")["error"], path
+        assert list((mine / "folder").iterdir()) == []
+
+
+_NEEDLE = {"pattern": "needle"}
+
+
+def test_a_search_of_several_paths_stays_in_the_tasks_folder_and_the_backends_home(dirs, tmp_path, backend_home):
+    """Only what the model wrote is split. The folder and the home it resolves to can hold a blank or a comma."""
+    mine, home = tmp_path / "My Docs, old", tmp_path / "a home"
+    for folder in (mine, home, tmp_path / "My"):
+        folder.mkdir()
+    (mine / "m.txt").write_text("needle mine\n", encoding="utf-8")
+    (home / "h.txt").write_text("needle home\n", encoding="utf-8")
+    for strange in (tmp_path / "My" / "s.txt", dirs[1] / "k.txt", mine / "home"):
+        strange.write_text("needle strange\n", encoding="utf-8")
+    vault = _vault(tmp_path, **{"k.txt": "needle SECRET\n"})
+    _cd(_MINE, mine)
+    backend_home(home)
+    for elsewhere in (dirs[1], vault):
+        _cd(_OTHER, elsewhere)
+        for path, found in (("~ k.txt", ["h.txt"]), ("~/no k.txt", []), ("~k.txt", []), ("~/no", []),
+                            ("m.txt k.txt", ["m.txt"]), ("~/h.txt m.txt", ["h.txt", "m.txt"]),
+                            ("~k.txt, m.txt", ["m.txt"])):
+            reply = _call(_MINE, "search_files", path=path, **_NEEDLE)
+            assert [m["path"].rpartition("/")[2] for m in reply.get("matches", [])] == found, (path, reply)
+            assert "strange" not in json.dumps(reply) and "_omitted" not in reply, (path, reply)
+
+
+def test_a_piece_of_a_search_path_that_a_read_refuses_is_not_searched(dirs, tmp_path):
+    vault = _vault(tmp_path, **{"k.txt": "needle SECRET\n"})
+    (dirs[0] / "m.txt").write_text("needle mine\n", encoding="utf-8")
+    for piece in (vault, vault / "k.txt", vault / "absent.txt"):
+        reply = _call(_MINE, "search_files", path=f"m.txt {piece}", **_NEEDLE)
+        assert reply["total_count"] == 1 and "_omitted" not in reply, reply
+        assert f"the read rules refuse: {piece}" in reply["warning"], reply
+
+
+def test_a_search_takes_a_users_name_as_a_file_name(dirs, tmp_path, monkeypatch):
+    """As ``read_file`` does: in a container ``~name/`` is no user's home."""
+    from tools.builtin.files.operations import Shell
+    original, home = Shell.run, tmp_path / "bob"
+    home.mkdir()
+    (home / "k.txt").write_text("needle bob\n", encoding="utf-8")
+    monkeypatch.setattr(Shell, "run", lambda self, command, *a, **kw: (
+        ExecuteResult(stdout=f"{home}\n", exit_code=0) if command == "echo ~bob" else original(self, command, *a, **kw)))
+    for path in ("~bob/k.txt", "~bob/k.txt f.txt"):
+        assert "needle bob" not in json.dumps(_call(_MINE, "search_files", path=path, **_NEEDLE)), path
+
+
+def test_on_this_host_a_blank_in_the_home_does_not_split_a_search_path(tmp_path, monkeypatch):
+    home = tmp_path / "a home"
+    (home / "in").mkdir(parents=True)
+    (home / "in" / "h.txt").write_text("needle home\n", encoding="utf-8")
+    (tmp_path / "home").write_text("needle strange\n", encoding="utf-8")
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    monkeypatch.setattr("tools.builtin.files.operations.Shell.expand_path",
+                        lambda _self, path: str(home) + path[1:] if path.startswith("~") else path)
+    try:
+        reply = json.dumps(_call(_MINE, "search_files", path="~/in ~/absent", **_NEEDLE))
+        assert "needle home" in reply and "strange" not in reply, reply
+    finally:
+        cleanup_vm(_MINE)
+        clear_session_cwd(_MINE)
+
+
+class _Box(_Sandbox):
+    """A container with files of its own: what is under ``seen`` there is not what this host has under that name."""
+    seen = inside = ""
+
+    def execute(self, command, cwd="", **kwargs):
+        if program := re.search(r"b64decode\('([^']+)'\)", command):  # a delete runs an encoded program
+            text = base64.b64decode(program[1]).decode().replace(self.seen, self.inside)
+            command = command.replace(program[1], base64.b64encode(text.encode()).decode())
+        reply = super().execute(command.replace(self.seen, self.inside), cwd.replace(self.seen, self.inside), **kwargs)
+        self.cwd = self.cwd.replace(self.inside, self.seen)
+        return {**reply, "output": reply["output"].replace(self.inside, self.seen)}
+
+
+@pytest.fixture
+def box(dirs, tmp_path, monkeypatch):
+    """The container's own copy of ``tmp_path``. Its ``work`` folder, the task's, does not exist on this host."""
+    inside = tmp_path / "container"
+    (inside / "work").mkdir(parents=True)
+    monkeypatch.setattr(_Box, "seen", str(tmp_path))
+    monkeypatch.setattr(_Box, "inside", str(inside))
+    monkeypatch.setattr("terminal_backends.backends._create_environment",
+                        lambda **kwargs: _Box(cwd=str(tmp_path), timeout=60))
+    cleanup_vm(_resolve_container_task_id(_MINE))  # the shell ``dirs`` brought up
+    record_session_cwd(_MINE, str(tmp_path / "work"))
+    yield inside
+    cleanup_vm(_resolve_container_task_id(_MINE))
+
+
+def _link_writes(path, old):
+    return (("write_file", {"path": path, "content": "changed\n"}),
+            ("patch", {"path": path, "old_string": old, "new_string": "changed"}),
+            ("patch", {"patch": _v4a(f"Update File: {path}", f"@@\n-{old}\n+changed\n")}),
+            ("patch", {"patch": _v4a(f"Delete File: {path}")}),
+            ("patch", {"patch": _v4a(f"Move File: {path} -> moved")}),
+            ("patch", {"patch": _v4a(f"Move File: f.txt -> {path}")}))
+
+
+def test_a_link_only_the_container_has_is_judged_where_it_leads(box, tmp_path):
+    vault = box / ".hermes" / "vault"
+    vault.mkdir(parents=True)
+    (vault / "k.txt").write_text("SECRET\n", encoding="utf-8")
+    (box / "work" / "f.txt").write_text("fine\n", encoding="utf-8")
+    (box / "work" / "link").symlink_to(vault / "k.txt")
+    (box / "work" / "folder").symlink_to(vault)
+    for path in ("link", "folder/k.txt", str(tmp_path / "work" / "link")):
+        reply = _call(_MINE, "read_file", path=path)
+        assert "Access denied" in reply.get("error", "") and "SECRET" not in json.dumps(reply), (path, reply)
+        for tool, args in _link_writes(path, "SECRET"):
+            reply = _call(_MINE, tool, **args)
+            assert f"{tmp_path}/.hermes/vault/k.txt' is a protected" in reply.get("error", ""), (tool, args, reply)
+    for path in ("folder/new.txt", "folder/new/sub.txt"):
+        assert "is a protected" in _call(_MINE, "write_file", path=path, content="x\n").get("error", ""), path
+    assert _tree(vault) == {"k.txt": "SECRET\n"} and (box / "work" / "link").is_symlink()
+
+
+def test_a_link_in_the_container_that_leads_nowhere_special_still_works(box):
+    (box / "work" / "real.txt").write_text("one\n", encoding="utf-8")
+    (box / "work" / "link").symlink_to(box / "work" / "real.txt")
+    assert "one" in _call(_MINE, "read_file", path="link")["content"]
+    assert not _call(_MINE, "patch", path="link", old_string="one", new_string="two").get("error")
+    assert (box / "work" / "link").is_symlink()
+    assert (box / "work" / "real.txt").read_text(encoding="utf-8") == "two\n"
+    assert not _call(_MINE, "patch", patch=_v4a("Delete File: link")).get("error")
+    assert _tree(box / "work") == {"real.txt": "two\n"}
+
+
+def test_a_patch_through_a_link_does_not_quote_what_a_read_refuses(box):
+    (box / "work" / ".env").write_text("A=1\nKEY=SECRET\n", encoding="utf-8")
+    (box / "work" / "link").symlink_to(box / "work" / ".env")
+    assert "Access denied" in _call(_MINE, "read_file", path="link").get("error", "")
+    reply = _call(_MINE, "patch", path="link", old_string="A=1", new_string="A=2")
+    assert "SECRET" not in json.dumps(reply) and reply.get("_withheld"), reply
+
+
+def test_a_link_to_an_instruction_file_asks_like_the_file(box):
+    (box / "work" / "AGENTS.md").write_text("one\n", encoding="utf-8")
+    (box / "work" / "link").symlink_to(box / "work" / "AGENTS.md")
+    for tool, args in _link_writes("link", "one")[:3]:
+        assert "protected agent-instruction file" in _call(_MINE, tool, **args).get("error", ""), args
+    assert (box / "work" / "AGENTS.md").read_text(encoding="utf-8") == "one\n"

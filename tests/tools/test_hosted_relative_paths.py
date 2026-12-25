@@ -190,6 +190,7 @@ def test_hosted_relative_write_then_read_address_the_same_sandbox_file(provider,
         reads = [call.command for call in provider.calls[seen:]]
     assert "error" not in written and "error" not in read, (written, read)
     assert any("t='rel.txt'" in command for command in wrote), wrote
+    reads = [command for command in reads if command != "pwd -P"]  # where it starts: this sandbox does not say
     assert reads and all("'rel.txt'" in command for command in reads), reads
 
 
@@ -242,3 +243,31 @@ def test_hosted_relative_path_outside_the_terminal_cwd_still_warns(provider, mon
         "('/srv/app')."), escaped
     assert inside.get("resolved_path") == "/srv/app/in.txt" and "_warning" not in inside, inside
     assert not any(host_path in json.dumps([escaped, inside]) for host_path in host_paths)
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["names-its-start", "names-nothing"])
+def test_a_hosted_task_does_not_open_a_relative_path_where_another_task_left_the_shell(provider, host_paths,
+                                                                                       unknown_sandbox_cwd, monkeypatch,
+                                                                                       answers):
+    """One agent's tasks share its sandbox's shell. A task with no recorded directory works where the sandbox starts
+    its commands, and nowhere when the sandbox does not say where that is."""
+    execute = c.RecordingSandboxEnvironment.execute
+
+    def answer(self, command, cwd="", **kw):
+        reply = execute(self, command, cwd, **kw)
+        said = answers and cwd == "~" and command in ("pwd -P", "echo $HOME")
+        return {**reply, "output": "/start\n"} if said else reply
+
+    monkeypatch.setattr(c.RecordingSandboxEnvironment, "execute", answer)
+    with c._bind(A):
+        c.call_tool("read_file", {"path": "/workspace/abs.txt"}, task_id="other")  # brings the sandbox up
+        c._env_for("other").cwd = "/other"  # where that task's ``cd`` left it
+        for name, args, _ in _RELATIVE_CALLS:
+            seen = len(provider.calls)
+            result = c.call_tool(name, args, task_id="mine")
+            sent = "\n".join(call.command for call in provider.calls[seen:])
+            assert "/other" not in sent and "'rel.txt'" not in sent, (name, sent)
+            if answers:
+                assert ("'/start/rel.txt'" if name != "search_files" else "'.'") in sent, (name, sent, result)
+            else:
+                assert "bsolute path" in result["error"] or "not known" in result["error"], (name, result)

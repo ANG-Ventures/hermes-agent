@@ -459,6 +459,8 @@ def test_document_read_fingerprints_only_a_host_file(tmp_path, monkeypatch, on_h
 
     class Ops:
         env = SimpleNamespace(uses_host_filesystem=on_host)
+        # Its shell does not say where links lead.
+        shell = SimpleNamespace(expand_path=str, quote=repr, fenced_read=lambda *_, **__: (None, None, None))
 
         def read_file_bytes(self, path, max_bytes=None):
             return ReadResult(base64_content=base64.b64encode(raw).decode(), file_size=len(raw))
