@@ -12,8 +12,9 @@ from typing import Callable, Iterator, NamedTuple, Optional
 # Which items of a list are masked depends on the key's NAME. The two sets are the line.
 # Everyday words that also name ordinary data (``{"pass": ["test_a"]}``, ``{"secrets": ["prod-db"]}``): an item is
 # masked only when it looks like a credential itself. A short password under the bare word ``pass`` stays readable.
+# ``key`` and ``keys`` are not here: they name no credential, and their lists hold cache keys, hashes and ids.
 EVERYDAY_LIST_KEYS = frozenset({
-    "pass", "token", "tokens", "key", "keys", "cookie", "cookies", "secrets", "credentials"})
+    "pass", "token", "tokens", "cookie", "cookies", "secrets", "credentials"})
 # Names that can only hold a credential: every item is masked, like a single value. Compared without ``_``, ``-``, ``.``.
 # The secret headers count too, and so does any other credential key with a strong word in it (``x_api_key``,
 # ``DB_PASSWORD``, ``webhook_secrets``: ``_STRONG_KEY_KEYWORD_RE`` in agent/redact.py). A credential key on neither

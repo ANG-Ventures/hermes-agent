@@ -399,17 +399,19 @@ def test_list_item_that_can_be_a_credential_is_masked(key, item):
 @pytest.mark.parametrize("key, items", [
     ("pass", ["test_a", "tests/agent/test_redact_structured.py::TestRedact::test_masks_all[json-2]", "TestLongCamelCaseName"]),
     ("pass", ["hunter2"]),  # the accepted limit: a list under the bare word is far more often test results
-    ("token", ["foo", "bar"]), ("key", ["name", "id"]), ("tokens", [12, 4096]), ("eos_token", ["</s>", "END"]),
+    ("token", ["foo", "bar"]), ("tokens", [12, 4096]), ("eos_token", ["</s>", "END"]),
     *((key, ["name", "prod"]) for key in sorted(EVERYDAY_LIST_KEYS)),
     ("token", ["claude-opus-5-6", "llama-3.3-70b-instruct", "gpt-5.6-2026-12-01", "The quick Brown fox"]),
     ("secrets", ["prod-database-backup-name", "config/settings.local.yaml"]),
+    # Not secret keys: cache, object and dedup keys are hashes and ids.
+    ("keys", ["9f86d081884c7d65" * 4, "3f2b8c1e-7a4d-4e9b-b1c6-5d0e9f8a7b6c"]), ("key", ["9f86d081884c7d65" * 4]),
 ])
 def test_list_of_plain_names_under_a_secret_key_stays_readable(key, items):
     payload = {key: [*items, items], "after": 1}
     assert redact_structured(payload) == payload
     for shape, out in _every_pass(payload).items():
         for item in items:
-            assert str(item) in out, (shape, out)
+            assert out.count(str(item)) >= 2, (shape, out)  # the plain and the nested one
 
 
 def test_text_after_a_cut_off_list_and_source_code_are_untouched():
