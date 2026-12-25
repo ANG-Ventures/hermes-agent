@@ -1,9 +1,9 @@
 """``results_folder``: the files one delegate_task child asks to keep after its run (t_2151602b).
 
-A child's own workspace can go when its run ends (a pool host's always does). A task that names a results folder
+A child's own workspace is temporary (a pool host's is deleted days after the run). A task that names a results folder
 gets ``<hermes_home>/cache/delegation-results/<name>-<stamp>-<id>/`` on this host. A child whose commands run here
-writes straight into it. Any other child writes to a folder beside its commands, copied here before its lease ends;
-when the copy fails, a leased workspace is left on its host instead of being removed. The limits bound that copy; files
+writes straight into it. Any other child writes to a folder beside its commands, copied here before its lease ends.
+The limits bound that copy; files
 a child wrote here are the originals, so going over is reported and nothing is deleted before the age prune.
 
 Kept outside ``cache/delegation`` on purpose: that directory is uploaded to every synced terminal backend.
@@ -133,10 +133,14 @@ def collect(child: Any) -> Optional[dict[str, Any]]:
 
 
 def attach(entry: dict[str, Any], child: Any) -> None:
-    """Put the child's kept files on its result entry; an entry of a child that named no folder is untouched."""
+    """Put the child's kept files on its result entry, and what a pool child left in its workspace."""
+    from tools.delegate_pool_placement import hand_back
     report = collect(child)
     if report is not None:
         entry["results_folder"] = report
+    left = hand_back(getattr(child, "_pool_lease", None))
+    if left:
+        entry["workspace_left"] = left
 
 
 def _failure(folder: ResultsFolder, exc: Exception) -> str:
@@ -145,7 +149,6 @@ def _failure(folder: ResultsFolder, exc: Exception) -> str:
         return f"the folder could not be read ({why})"
     if folder.lease is None:
         return f"the files were not copied ({why}); they may still be at {folder.work} on the child's terminal"
-    folder.lease.keep_workspace = True
     return f"the files were not copied ({why}); they are left on {folder.lease.host} at {folder.work}"
 
 
@@ -253,7 +256,11 @@ def _describe(folder: ResultsFolder, dropped: list[str], dropped_count: int) -> 
 
 
 def lines(entry: dict[str, Any]) -> list[str]:
-    """The kept files as the parent reads them in a completion message; empty when the child named no folder."""
+    """The kept files, then the files left in the workspace, as the parent reads them in a completion message."""
+    return [*_kept_lines(entry), *([entry["workspace_left"]] if entry.get("workspace_left") else [])]
+
+
+def _kept_lines(entry: dict[str, Any]) -> list[str]:
     report = entry.get("results_folder")
     if not isinstance(report, dict):
         return []
