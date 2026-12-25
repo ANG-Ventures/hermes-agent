@@ -2619,7 +2619,7 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     parent_ws = {"workspace_kind": "worktree"} if case == "omitted" else {
         "workspace_kind": "dir", "workspace_path": str(repo)}
     with kbc.connect_closing() as conn:
-        parent_id = kb.create_task(conn, title="steward card", assignee="steward",
+        parent_id = kb.create_task(conn, title="steward card", assignee="home-owner",
                                    project_id=project_id, **parent_ws)
     if case != "other-dir-same-profile":  # there the filer's own store does hold the project
         monkeypatch.setenv("HERMES_HOME", str(homes / "home-filer"))
@@ -2629,7 +2629,7 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     child_ws = {"same-dir": {"workspace_kind": "dir", "workspace_path": str(repo)},
                 "omitted": {}}.get(case, {"workspace_kind": "dir", "workspace_path": str(other)})
     payload = json.loads(kt._handle_create(
-        {"title": "builder child", "assignee": "steward", "parents": [parent_id], **child_ws}))
+        {"title": "builder child", "assignee": "home-owner", "parents": [parent_id], **child_ws}))
     assert payload.get("ok") is True, payload
     with kbc.connect_closing() as conn:
         child = kb.get_task(conn, payload["task_id"])

@@ -22,9 +22,10 @@ def review_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     monkeypatch.setenv("HERMES_PROFILE", "builder")
     monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
     # kanban_request_review now rejects reviewers that are not installed profiles (#106163):
-    # install the reviewer the handoff below names (the fork's ``argus``).
-    (home / "profiles" / "argus").mkdir(parents=True)
-    (home / "profiles" / "argus" / "config.yaml").write_text("{}\n")  # identity marker
+    # install the reviewer the handoff below names (the fork's ``argus``), and the card's own worker.
+    for name in ("argus", "builder"):
+        (home / "profiles" / name).mkdir(parents=True)
+        (home / "profiles" / name / "config.yaml").write_text("{}\n")  # identity marker
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     with kbc.connect() as conn:
