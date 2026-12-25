@@ -39,7 +39,7 @@ from tools.builtin.files.fuzzy import (
     boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.search import Searcher, _bundled_rg
-from tools.builtin.files.v4a import JudgedReads, OperationType, apply_v4a_operations, parse_v4a_patch
+from tools.builtin.files.v4a import OperationType, apply_judged, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
 logger = logging.getLogger(__name__)
@@ -1310,7 +1310,10 @@ class ShellFileOperations(FileOperations):
             result.hint = f"{note} {result.hint}" if result.hint else note
             if self.searcher.may_open(variant):  # asked again: it may have become a refused file before it was opened
                 return result
-        return self._suggest_similar_files(path, names, refused)
+        result = self._suggest_similar_files(path, names, refused)
+        if variant in result.similar_files:
+            result.hint = f"Some characters of that name only look like the ones you typed. Send it as {json.dumps(variant)}."
+        return result
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
                           file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
@@ -1444,12 +1447,12 @@ class ShellFileOperations(FileOperations):
         filename = os.path.basename(path)
         basename_no_ext = os.path.splitext(filename)[0].lower()
         ext = os.path.splitext(filename)[1].lower()
-        lower_name = filename.lower()
+        lower_name, match_key = filename.lower(), filename_match_key(filename)
         scored: list = []  # (score, filepath) — higher is better
         for f in names:
             lf = f.lower()
             score = 0
-            if lf == lower_name:
+            if lf == lower_name or filename_match_key(f) == match_key:
                 score = 100
             elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
                 score = 90
@@ -1905,16 +1908,19 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
         denied = get_write_denied_error(path)
         if denied:
-            return PatchResult(error=denied)
+            return PatchResult(error=denied, _unread=True)
         (data, failed), refused = self.searcher.read_judged(path, self._read_exact_bytes)
         if data is None:
-            return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
-        result = self._replace_in(path, data, old_string, new_string, replace_all)
+            return PatchResult(error=(failed and failed.cwd_error) or f"Failed to read file: {path}", _unread=True)
+        result = self._replace_in(path, data, old_string, new_string, replace_all, refused)
         result._read_refused = refused
+        if refused:
+            result.lint = result.lsp_diagnostics = None
         return result
 
-    def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool) -> PatchResult:
-        """``patch_replace`` on the file's exact bytes."""
+    def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool,
+                    refused: bool) -> PatchResult:
+        """``patch_replace`` on the file's exact bytes. ``refused``: the read rules refuse the file."""
         # Every line the replacement does not touch is written back, so read the exact bytes;
         # surrogateescape lets write_file restore any byte UTF-8 cannot decode (#79178).
         # Match and diff on BOM-stripped content (a phantom U+FEFF defeats an exact
@@ -1927,6 +1933,8 @@ class ShellFileOperations(FileOperations):
             keep_line_endings=True)
         if error or match_count == 0:
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
+        if refused and new_content == content:  # a new file time would answer a guess about the text
+            return PatchResult(success=True, no_change=True)
         # Models send bare-LF old/new strings; the splice gave each replacement the
         # endings of the lines it replaced and left every other byte as it was.
         write_result = self.write_file(path, new_content, pre_content=raw_content)
@@ -1952,21 +1960,14 @@ class ShellFileOperations(FileOperations):
 
         operations, parse_error = parse_v4a_patch(patch_content)
         if parse_error:
-            return PatchResult(error=f"Failed to parse patch: {parse_error}")
+            return PatchResult(error=f"Failed to parse patch: {parse_error}", _unread=True)
 
-        # Guard against a SILENT no-op "success".  parse_v4a_patch() returns
-        # ([], None) for any patch that contains no recognised V4A file
-        # headers (``*** Update/Add/Delete/Move File:``) — including the very
-        # common mistake of passing a bare unified diff (``@@``/``+``/``-``
-        # hunks with no header).  Without this guard apply_v4a_operations()
-        # runs its loop zero times and returns success=True with empty file
-        # lists, so the tool reports ``{"success": true, "files_modified":[…]}``
-        # while writing NOTHING to disk.  That false success is dangerous: the
-        # agent believes its edit landed.  Only an EMPTY/whitespace-only patch
-        # is a legitimate no-op; a non-empty patch that yields no operations is
-        # a malformed patch and must surface an actionable error.
+        # Guard against a SILENT no-op "success": parse_v4a_patch() returns ([], None) for a patch with no
+        # recognised file header, commonly a bare unified diff (``@@``/``+``/``-`` hunks). Applying zero
+        # operations reports ``{"success": true, "files_modified":[…]}`` while writing NOTHING to disk, and
+        # the agent believes its edit landed. Only an EMPTY/whitespace-only patch is a legitimate no-op.
         if not operations:
-            return PatchResult(error=(
+            return PatchResult(_unread=True, error=(
                 "No V4A file operations found in patch. The patch is missing "
                 "the required '*** Update File:' / '*** Add File:' / "
                 "'*** Delete File:' header(s). If you passed a bare unified "
@@ -1979,11 +1980,8 @@ class ShellFileOperations(FileOperations):
         for op in operations:
             if op.operation in (OperationType.ADD, OperationType.UPDATE):
                 if denied := get_write_denied_error(self._expand_path(op.file_path)):
-                    return PatchResult(error=denied)
-        judged = JudgedReads(self)
-        result = apply_v4a_operations(operations, judged)
-        result._read_refused = judged.refused
-        return result
+                    return PatchResult(error=denied, _unread=True)
+        return apply_judged(operations, self)
 
     # --- SEARCH -------------------------------------------------------------
 

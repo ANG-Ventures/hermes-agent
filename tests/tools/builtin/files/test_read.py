@@ -514,7 +514,7 @@ def test_patch_does_not_quote_a_file_that_cannot_be_read(tmp_path, monkeypatch, 
     missed = [replace("A=1\nDB=SECRE\nqqq", "x"), replace("C=3", "x"),
               v4a(f"*** Update File: {target}\n@@\n-A=1\n-DB=SECXYZ\n-qqq\n+x")]
     assert all(_j(raw)["success"] is False and _j(raw)["_withheld"] for raw in missed), missed
-    assert "hunk 1" in _j(missed[-1])["error"]
+    assert len({raw for raw in missed}) == 1, missed
     landed = [replace("A=1", "A=2"), v4a(f"*** Update File: {target}\n@@\n-A=2\n+A=3")]
     assert env.read_text(encoding="utf-8") == "A=3\nDB=SECRET-db\nC=3\nC=3\n"
     landed.append(v4a(f"*** Delete File: {target}"))

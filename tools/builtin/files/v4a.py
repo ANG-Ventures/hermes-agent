@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, NamedTuple
 if TYPE_CHECKING:  # annotations only; the real import is per-call in apply_v4a_operations
     from tools.builtin.files.models import PatchResult
 
-from tools.builtin.files.models import PatchResult, _ending_of_line_at
+from tools.builtin.files.models import PatchResult, WriteResult, _ending_of_line_at
 
 
 class PatchShape(Enum):
@@ -242,9 +242,10 @@ def _entry_refusal(op: PatchOperation, file_ops: Any) -> Optional[str]:
     return None
 
 
-def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> list[str]:
+def _validate_operations(operations: list[PatchOperation], file_ops: Any, path_reasons: list[str]) -> list[str]:
     """Dry-run every operation -> error strings (empty = safe). UPDATE hunks are simulated in
-    order so later hunks see post-earlier-hunk content, exactly as apply will."""
+    order so later hunks see post-earlier-hunk content, exactly as apply will. ``path_reasons`` gets the
+    reasons that hold for any text the files could have."""
     from tools.builtin.files.fuzzy import fuzzy_find_and_replace, is_already_applied
     errors: list[str] = []
     real_change_count = 0
@@ -253,6 +254,9 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
     pending_content: dict = {}
     removed_paths: set = set()
 
+    def _missing(path: str) -> None:
+        path_reasons.append(f"{path}: file not found")
+
     def _read_checked(path: str) -> tuple[Optional[str], Optional[str], bool]:
         """(content, error, too_large): too_large means the file exists on disk but is past
         read_file_raw's cap; the patch's own overlay always answers first."""
@@ -260,8 +264,11 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
         if key in pending_content:
             return pending_content[key], None, False
         if key in removed_paths:
+            _missing(path)
             return None, "file not found", False
         r = file_ops.read_file_raw(path)
+        if getattr(r, "not_found", False):
+            _missing(path)
         if r.error:
             return None, r.error, bool(getattr(r, "_too_large", False))
         return r.content, None, False
@@ -276,13 +283,15 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
         writes over the file the check exists to protect."""
         key = _overlay_key(path, file_ops)
         if key in pending_content:
+            path_reasons.append(f"{path}: already exists, or cannot be checked")
             return "exists"
         if key in removed_paths:
             return None
         r = file_ops.read_file_raw(path)
-        if not r.error:
-            return "exists"
-        return None if getattr(r, "not_found", False) else f"could not confirm the path is free — {r.error}"
+        if r.error and getattr(r, "not_found", False):
+            return None
+        path_reasons.append(f"{path}: already exists, or cannot be checked")
+        return f"could not confirm the path is free — {r.error}" if r.error else "exists"
 
     def _validate_update(op: PatchOperation) -> None:
         nonlocal real_change_count
@@ -334,6 +343,7 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
         real_change_count += 1
         if denied := _entry_refusal(op, file_ops):
             errors.append(denied)
+            path_reasons.append(denied)
             continue
         if op.operation == OperationType.DELETE:
             # A file over read_file_raw's cap exists; Delete needs no content, so it stays legal.
@@ -419,15 +429,16 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
     def _bullets(errs: list[str]) -> str:
         return "\n".join(f"  • {e}" for e in errs)
 
-    if errors := _validate_operations(operations, file_ops):
+    path_reasons: list[str] = []
+    if errors := _validate_operations(operations, file_ops, path_reasons):
         return PatchResult(
-            success=False,
+            success=False, _path_reasons=path_reasons,
             error="Patch validation failed (no files were modified):\n" + _bullets(errors))
     files: dict[str, list[str]] = {"created": [], "deleted": [], "modified": []}
     all_diffs: list[str] = []
     notes: list[str] = []
     # V4A bypasses write_file's WriteResult plumbing: LSP diagnostics and lint propagate per file.
-    lsp_blocks: list[str] = []
+    lsp_blocks: list[tuple[str, str]] = []
     lint_results: dict[str, dict] = {}
     writes: list[tuple] = []
     for op in operations:
@@ -447,9 +458,11 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
             writes.append(write)
         notes.extend(op_notes)
         if lsp:
-            lsp_blocks.append(lsp)
+            lsp_blocks.append((op.file_path, lsp))
         if lint:
             lint_results[op.file_path] = lint
+    hidden = file_ops.hide_from(files, operations) if isinstance(file_ops, JudgedReads) else set()
+    lint_results = {path: lint for path, lint in lint_results.items() if path not in hidden}
     # Each LSP block carries its own <diagnostics file="..."> header; joining keeps attribution.
     return PatchResult(
         success=not errors,
@@ -457,25 +470,63 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
                + _bullets(errors)) if errors else None,
         diff='\n'.join(all_diffs),
         files_modified=files["modified"], files_created=files["created"], files_deleted=files["deleted"],
-        lint=lint_results or None, lsp_diagnostics="\n\n".join(lsp_blocks) or None, _writes=writes,
+        lint=lint_results or None, lsp_diagnostics="\n\n".join(block for path, block in lsp_blocks if path not in hidden) or None, _writes=writes,
         note="\n".join(dict.fromkeys(notes)) or None)
 
 
 class JudgedReads:
-    """The ``file_ops`` of one patch, noting whether any file it read is one the read rules refuse. Judged at each
+    """The ``file_ops`` of one patch, noting which files it read are ones the read rules refuse. Judged at each
     read, not once before the patch: a relative link that an operation moves can lead to such a file only then."""
 
     def __init__(self, file_ops: Any) -> None:
         self._file_ops = file_ops
-        self.refused = False
+        self.refused: set[str] = set()
+        self._changed: set[str] = set()
+        self._read_sha: dict[str, Optional[str]] = {}
 
     def read_file_raw(self, path: str) -> Any:
         result, refused = self._file_ops.searcher.read_judged(path, self._file_ops.read_file_raw)
-        self.refused = self.refused or refused
+        if refused:
+            self.refused.add(path)
+        self._read_sha[path] = getattr(result, "_content_sha256", None)
         return result
+
+    def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+        """In a patch with a refused file, text that is already there is not written again: a new file time would
+        answer a guess about the text."""
+        if self.refused and content == pre_content:
+            return WriteResult(verified=True, _content_sha256=self._read_sha.get(path))
+        result = self._file_ops.write_file(path, content, pre_content=pre_content)
+        if not result.error:
+            self._changed.add(path)
+        return result
+
+    def hide_from(self, files: dict[str, list[str]], operations: list[PatchOperation]) -> set[str]:
+        """For a patch with a refused file: drop the files that hold what they held before from ``files``, and
+        return the paths whose diagnostics can quote refused text. After a Move that is any path."""
+        if not self.refused:
+            return set()
+        moves = {f"{op.file_path} -> {op.new_path}" for op in operations if op.operation is OperationType.MOVE}
+        files["modified"][:] = [path for path in files["modified"] if path in self._changed | moves]
+        return {op.file_path for op in operations} if moves else self.refused
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._file_ops, name)
+
+
+def apply_judged(operations: list[PatchOperation], file_ops: Any) -> PatchResult:
+    """``apply_v4a_operations``, noting on the result whether a file it read is one the read rules refuse."""
+    judged = JudgedReads(file_ops)
+    try:
+        result = apply_v4a_operations(operations, judged)
+    except Exception:
+        if not judged.refused:
+            raise
+        result = PatchResult(error="Error processing the patch")  # the message can quote the file
+    result._read_refused = bool(judged.refused)
+    if judged.refused and not (result.files_modified or result.files_created or result.files_deleted):
+        result.no_change = True
+    return result
 
 
 def _write_file_accepts_pre_content(file_ops: Any) -> bool:
