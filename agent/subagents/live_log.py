@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from agent.subagents import results_folder
+
 logger = logging.getLogger(__name__)
 
 LIVE_RETENTION_DAYS = 7
@@ -260,6 +262,7 @@ def create_live_transcripts(
     """
     n = len(task_list)
     prune_stale_live_dirs(root=live_transcript_root(home))  # best-effort; never raises
+    prune_stale_live_dirs(results_folder.KEEP_DAYS, root=results_folder.root(home))
     with _best_effort("creation"):
         # Same id shape as async_delegation's so the dir name matches the handle.
         deleg_id = delegation_id or f"deleg_{uuid.uuid4().hex[:8]}"
