@@ -118,3 +118,26 @@ def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path
     assert [status for _tid, status in calls] == [502, 502], calls
     assert turns == [(calls[0][0], 1, "signal_15")], (turns, proc.stderr.read()[-2000:])
     assert orphans.scan([str(db)], since=0, settle_before=1e12) == {str(db): []}
+
+
+def test_a_gateway_older_than_the_field_still_gets_the_stop():
+    """New CLI code on disk, the gateway not restarted yet: it refuses ``terminal_error``, the turn must still stop."""
+    from types import SimpleNamespace
+
+    from hermes_cli.gateway_agent import GatewayAgent
+    from hermes_cli.gateway_client import GatewayRPCError
+
+    calls = []
+
+    def call(method, **params):
+        calls.append(params)
+        if "terminal_error" in params:
+            raise GatewayRPCError("invalid_params", 4001)
+
+    agent = GatewayAgent.__new__(GatewayAgent)
+    agent.__dict__.update(connection=SimpleNamespace(call=call), _generation=3, _interrupt_sent_at=None)
+    agent.session_id = "s"
+    agent._turn_terminal_error = ("", "signal_15")
+    agent.interrupt()
+    plain = {"session_id": "s", "execution_generation": 3, "timeout": 5}
+    assert calls == [{**plain, "terminal_error": "signal_15"}, plain]
