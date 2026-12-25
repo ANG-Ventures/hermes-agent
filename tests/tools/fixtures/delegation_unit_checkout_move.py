@@ -1,7 +1,8 @@
 """One real delegation unit whose checkout moves under it (run by test_delegation_code_pin.py in its own process).
 
-argv: <checkout> <HERMES_HOME> <model endpoint> <"before" | "running">. ``before``: the checkout moves once the unit has
-its first modules and before its entry runs. ``running``: it moves when the unit is about to build its parent.
+argv: <checkout> <HERMES_HOME> <model endpoint> <"before" | "running"> <branch to move to>.
+``before``: the checkout moves once the unit has its first modules and before its entry runs. ``running``: it moves
+when the unit is about to build its parent.
 Uses nothing the fix added, so it also runs on a tree without it.
 """
 import json
@@ -12,7 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-tree, home, base, when = sys.argv[1:5]
+tree, home, base, when, target = sys.argv[1:6]
 sys.path.insert(0, tree)
 os.environ["HERMES_HOME"] = home
 
@@ -24,7 +25,7 @@ import agent.subagents.spawn  # noqa: F401
 
 
 def move():
-    subprocess.run(["git", "-C", tree, "merge", "-q", "--ff-only", "after"], check=True)
+    subprocess.run(["git", "-C", tree, "merge", "-q", "--ff-only", target], check=True)
 
 
 kb.create_board("delegations")

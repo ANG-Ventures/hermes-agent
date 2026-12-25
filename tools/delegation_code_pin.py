@@ -29,7 +29,9 @@ _MOVE_SLACK_SECONDS = 60  # git may date the reflog entry when it started, befor
 
 
 def _written_since(since: float) -> Optional[str]:
-    """A module loaded from the checkout whose file was written after ``since`` or is gone, if any."""
+    """A first-party module whose file was written after ``since``, or a loaded one whose file is gone, if any."""
+    from gateway.boot_preload import iter_preload_names
+
     prefix = str(_ROOT) + os.sep
     for name, module in list(sys.modules.items()):  # by path: bundled plugins also load under private names
         path = getattr(module, "__file__", None)
@@ -40,6 +42,16 @@ def _written_since(since: float) -> Optional[str]:
                 return name
         except OSError:
             return name
+    for name in iter_preload_names(_ROOT):  # a module whose import failed is not in sys.modules
+        if name in sys.modules:
+            continue
+        base = _ROOT.joinpath(*name.split("."))
+        for path in (base.with_suffix(".py"), base / "__init__.py"):
+            try:
+                if path.stat().st_mtime > since:
+                    return name
+            except OSError:
+                continue
     return None
 
 
@@ -82,13 +94,25 @@ def pin_code() -> Optional[str]:
 
     _join_background_discovery()  # two threads inside one import cycle can deadlock
     # Off the main thread, as the gateway does: tui_gateway.entry replaces signal handlers when imported there.
-    loader = threading.Thread(target=_load_all, name="delegation-code-pin")
+    died: list[BaseException] = []
+
+    def load() -> None:
+        try:
+            _load_all()
+        except BaseException as exc:  # noqa: BLE001 -- handed to the caller's thread, which refuses the unit
+            died.append(exc)
+
+    loader = threading.Thread(target=load, name="delegation-code-pin")
     loader.start()
     loader.join()
     changed = _written_since(since)
-    if changed is None:
+    if changed is not None:
+        line = (f"Delegation unit stopped before any subagent started: the Hermes checkout moved {_name_move(since)} "
+                f"while the unit was loading its code ({changed} was rewritten). Nothing ran; dispatch it again.")
+    elif died:
+        error = " ".join(f"{type(died[0]).__name__}: {died[0]}".split())
+        line = f"Delegation unit stopped before any subagent started: its code did not load ({error}). Nothing ran."
+    else:
         return None
-    line = (f"Delegation unit stopped before any subagent started: the Hermes checkout moved {_name_move(since)} "
-            f"while the unit was loading its code ({changed} was rewritten). Nothing ran; dispatch it again.")
     logger.error("PHASE=delegation_code_pin %s", line)
     return line
