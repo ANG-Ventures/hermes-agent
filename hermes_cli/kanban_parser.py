@@ -1051,6 +1051,9 @@ _SPECS = [
         _arg("--merge-main", dest="merge_main", action="store_true",
              help="The change asked for is a merge of main: a handback whose only new commit is that "
                   "merge goes to review instead of bouncing as merge_only"),
+        _arg("--answer-ok", dest="answer_ok", action="store_true",
+             help="An answer with no code change is enough: a handback with no new commit goes to review "
+                  "when the worker commented on the card after this send-back"),
         # ``--operator "<who: why>"`` comes from the home-guard loop in build_parser;
         # on request-changes it is also the operator send-back (coverage waived).
     ], help="Reviewer verdict: return the active review run to its implementer"),

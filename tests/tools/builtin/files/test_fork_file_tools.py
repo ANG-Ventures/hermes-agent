@@ -23,7 +23,8 @@ from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import state as file_state
 from tools.builtin.files import tool as file_tool
 from tools.builtin.files.operations import ShellFileOperations
-from tools.builtin.files.search import _split_tool_diagnostics
+from tools.builtin.files.models import ExecuteResult
+from tools.builtin.files.search import _read_rows, _split_rows
 from tools.builtin.files.tool import clear_file_ops_cache, patch_tool, read_file_tool, write_file_tool
 
 REPO = Path(__file__).resolve().parents[4]
@@ -272,11 +273,13 @@ def test_script_with_an_option_after_the_pkill_pattern_is_not_written(shared):
 
 
 @pytest.mark.parametrize("out", [
-    "dir/f-12-x.py:7:hit\ndir/f-12-x.py-8-log: Permission denied (os error 13)\n",
-    "a-1-b.py:3:raise OSError: Permission denied (os error 13)\n",
+    "dir/f-12-x.py\x007:hit\ndir/f-12-x.py\x008-log: Permission denied (os error 13)\n",
+    "a-1-b.py\x003:raise OSError: Permission denied (os error 13)\n",
 ])
 def test_result_line_ending_in_os_error_text_stays_payload(out):
-    assert _split_tool_diagnostics(out) == ("", out.strip())
+    rows = _read_rows(ExecuteResult(stdout=f"\0{out}\0\0"), tool="rg")
+    assert (rows.diagnostics, rows.text) == ("", out)
+    assert _split_rows(rows.text)[1] == 0
 
 
 # Merged into stdout untagged, "<file>-<N>-<rest>: ... (os error 13)" is byte-identical to a context
@@ -296,7 +299,7 @@ def old_rg(tmp_path):
     script = tmp_path / "old-rg"
     script.write_text(
         "#!/bin/sh\n"
-        "case \" $* \" in *' -l '*) echo app.log ;; *) printf 'app.log:1:needle\\n' ;; esac\n"
+        "case \" $* \" in *' -l '*) printf '%s/app.log\\0' \"$OLD_RG_ROOT\" ;; *) printf '%s/app.log\\0001:needle\\n' \"$OLD_RG_ROOT\" ;; esac\n"
         "printf '%s\\n' \"$OLD_RG_ERROR\" >&2\n"
         "exit 2\n")
     script.chmod(0o755)
@@ -309,14 +312,15 @@ def old_rg(tmp_path):
 def test_old_rg_bare_os_error_never_becomes_a_match(tmp_path, old_rg, monkeypatch, native, error_line):
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
     monkeypatch.setenv("OLD_RG_ERROR", error_line)
+    monkeypatch.setenv("OLD_RG_ROOT", str(tmp_path))
     searcher = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path)).searcher
     for context in (0, 1):
         res = searcher._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", context, rg_executable=old_rg)
         assert res.error is None
-        assert [(m.path, m.line_number) for m in res.matches] == [("app.log", 1)]
+        assert [(m.path, m.line_number) for m in res.matches] == [(f"{tmp_path}/app.log", 1)]
         assert res.total_count == 1
     res = searcher._search_with_rg("needle", str(tmp_path), None, 50, 0, "files_only", 0, rg_executable=old_rg)
-    assert res.error is None and res.files == ["app.log"]
+    assert res.error is None and res.files == [f"{tmp_path}/app.log"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="fake rg is a POSIX shell script")
@@ -325,23 +329,25 @@ def test_old_rg_exit2_keeps_status_and_tags_stderr(tmp_path, old_rg, monkeypatch
     # rg's exit 2 survives the transport and its stderr arrives tagged "rg: ",
     # so a pure failure surfaces the error and a partial one keeps the match.
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
-    line = "app.log-2-backup: Permission denied (os error 13)"
+    named = f"{tmp_path}/app.log-2-backup"
+    line = f"{named}: Permission denied (os error 13)"
     monkeypatch.setenv("OLD_RG_ERROR", line)
+    monkeypatch.setenv("OLD_RG_ROOT", "/r")
     searcher = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path)).searcher
-    raw = searcher._run_rg_bounded([old_rg], 50, timeout=30, merge_stderr=True, shell_prefix="set -o pipefail; ")
+    raw = searcher._run_rg_rows([old_rg], 50, timeout=30)
     assert raw.exit_code == 2
-    assert {f"rg: {line}", "app.log:1:needle"} <= set(raw.stdout.splitlines())
-    assert _split_tool_diagnostics(raw.stdout) == (f"rg: {line}", "app.log:1:needle")
+    assert (raw.diagnostics, raw.text) == (f"rg: {line}", "/r/app.log\x001:needle\n")
     failing = tmp_path / "failing-rg"
-    for error, unreadable in ((line, True), ("app.log-2-backup: Input/output error (os error 5)", False)):
+    for error, unreadable in ((line, True), (f"{named}: Input/output error (os error 5)", False)):
         failing.write_text(f"#!/bin/sh\nprintf '%s\\n' '{error}' >&2\nexit 2\n")
         failing.chmod(0o755)
         res = searcher._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", 1, rg_executable=str(failing))
         assert not res.matches
-        if unreadable:  # nothing readable is an empty result that names the path, not a failed search
-            assert res.error is None and res.skipped_paths == ["app.log-2-backup"]
+        assert named not in f"{res.error} {res.warning}"
+        if unreadable:  # nothing readable is an empty result that counts the path, not a failed search
+            assert res.error is None and res.skipped_count == 1
         else:
-            assert res.error is not None and error in res.error
+            assert res.error is not None and "not shown" in res.error
 
 
 @pytest.mark.parametrize("native", ["0", "1"])

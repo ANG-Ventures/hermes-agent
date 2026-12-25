@@ -54,7 +54,7 @@ def test_multi_root_search_reports_every_skipped_path(two_roots, monkeypatch, ta
     assert sorted(found) == sorted(str(root / f"{root.name}.py") for root in roots)
     warning = out.get("warning", "")
     assert "Skipped 2 unreadable path(s)" in warning, warning
-    assert all(str(path) in warning for path in locked), warning
+    assert not any(str(path) in warning for path in locked), warning
     assert "Results may be incomplete" in warning
     assert warning.rstrip().endswith("searched 2 that exist"), warning
 
@@ -63,7 +63,7 @@ def test_multi_root_search_reports_every_skipped_path(two_roots, monkeypatch, ta
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads chmod 000 dirs")
 @pytest.mark.parametrize("engine", ["rg", "grep"])
 def test_multi_root_skipped_dir_name_with_comma_survives_merge(tmp_path, monkeypatch, engine):
-    """A skipped directory named ``a, b`` is one path in the merged count and text."""
+    """A skipped directory named ``a, b`` is one path in the merged count."""
     if engine == "rg" and shutil.which("rg") is None:
         pytest.skip("ripgrep not installed")
     if engine == "grep":
@@ -85,4 +85,4 @@ def test_multi_root_skipped_dir_name_with_comma_survives_merge(tmp_path, monkeyp
 
     warning = out.get("warning", "")
     assert "Skipped 2 unreadable path(s)" in warning, warning
-    assert f"permissions: {locked[0]}, {locked[1]}. Results may be incomplete" in warning, warning
+    assert "permissions. Results may be incomplete" in warning, warning

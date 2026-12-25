@@ -16429,7 +16429,7 @@ def request_changes(
     coverage: Optional[str] = None,
     session_ref: Optional[str] = None,
     operator: Optional[str] = None,
-    operator_kind: Optional[str] = None, merge_main: bool = False, nested: bool = False,
+    operator_kind: Optional[str] = None, merge_main: bool = False, answer_ok: bool = False, nested: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """Finish an active review run and route the task back for rework.
 
@@ -16473,8 +16473,8 @@ def request_changes(
     keys on this event FIELD, not on the operator string, to tell a human CHANGES REQUESTED (holds a
     landing) from a machine send-back (never holds; t_86ca5b3d).
 
-    ``merge_main`` records on the event that a merge of main is the change asked for: the no-op handback
-    gate (``kanban_handback_new_head``) then lets a merge-only head back to review (t_ad65d464).
+    ``merge_main`` / ``answer_ok`` record on the event that a merge of main / an answer in a comment is what was
+    asked for: the no-op handback gate (``kanban_handback_new_head``) then lets that round back to review.
 
     ``nested`` composes the send-back into the caller's open write txn (a
     savepoint): nothing is durable until the caller commits, so the caller's
@@ -16664,7 +16664,7 @@ def request_changes(
                 "status": new_status,
                 **({"operator": operator_reason,
                     "operator_kind": kind or OPERATOR_KIND_HUMAN} if operator_reason else {}),
-                **({"merge_main": True} if merge_main else {}),
+                **({"merge_main": True} if merge_main else {}), **({"answer_ok": True} if answer_ok else {}),
                 **({"head_sha": routed_head} if routed_head else {}),
             },
             run_id=run_id,

@@ -24,7 +24,7 @@ def test_device_search_passes_native_root_only_to_rg(monkeypatch, device_os, roo
         if "command -v rg" in command:
             return {"output": "/c/bin/rg.exe"}
         if "--line-number" in command:
-            return {"output": f"{root}/a.txt:1:needle"}
+            return {"output": f"\0{root}/a.txt\x001:needle\n\0\0"}
         return {"output": "exists"}
 
     monkeypatch.setattr(env, "execute", execute)
@@ -58,18 +58,18 @@ def test_device_search_falls_back_when_injected_rg_function_disappears(monkeypat
             if not rg_enabled["value"]:
                 return {"output": "rg: command not found\n", "returncode": 127}
             engines_used.append("rg")
-            return {"output": "/work/a.txt:1:needle\n", "returncode": 0}
+            return {"output": "\0/work/a.txt\x001:needle\n\0\0", "returncode": 0}
         if "--files" in command and "rg" in command:
             if not rg_enabled["value"]:
                 return {"output": "rg: command not found\n", "returncode": 127}
             engines_used.append("rg")
-            return {"output": "/work/a.txt\n", "returncode": 0}
-        if command.startswith("set -o pipefail; grep "):
+            return {"output": "\0/work/a.txt\0\0\0", "returncode": 0}
+        if "{ grep " in command:
             engines_used.append("grep")
-            return {"output": "/work/a.txt:1:needle\n", "returncode": 0}
-        if command.startswith("set -o pipefail; find "):
+            return {"output": "\0/work/a.txt\x001:needle\n\0\0", "returncode": 0}
+        if "{ find " in command and "-type f" in command:  # not the directory lookup beside rg
             engines_used.append("find")
-            return {"output": "/work/a.txt\n", "returncode": 0}
+            return {"output": "\0/work/a.txt\0\0\0", "returncode": 0}
         return {"output": "", "returncode": 0}
 
     monkeypatch.setattr(env, "execute", execute)

@@ -2310,6 +2310,52 @@ class TestSafeCopyDb:
         # Aborted partway, not merely at the end of the scripted cycle.
         assert len(steps_taken) < len(cycle)
 
+    @pytest.mark.parametrize(("status", "remainings", "step", "reason"), [
+        # Pages move on every report (sqlite's restart-thrash), 15s apart: never a stall, never busy.
+        (sqlite3.SQLITE_OK, [900, 800, 700, 1000] * 10, 15.0, "exceeded its 60s budget"),
+        # Locked throughout; the script ends at 10s, long before the 60s stall and budget caps.
+        (sqlite3.SQLITE_BUSY, [1000] * 20, 0.5, "remained locked for 1 seconds"),
+    ], ids=["budget", "busy"])
+    def test_each_copy_cap_aborts_on_its_own(
+        self, tmp_path, monkeypatch, caplog, status, remainings, step, reason
+    ):
+        """Only the named cap can end the scripted copy: without it the copy reports success.
+
+        The source has a WAL header, so the copy is one backup() call. A rollback-journal source
+        takes the stepped path, whose own restart limit ends the copy with the cap deleted.
+        """
+        from hermes_cli import backup_sqlite
+
+        src = tmp_path / "hot.db"
+        dst = tmp_path / "copy.db"
+        src.write_bytes(b"SQLite format 3\0" + b"\x10\x00\x02\x02")
+        clock = iter([step * i for i in range(len(remainings) + 1)])
+        steps_taken = []
+
+        class FakeSourceConnection:
+            def backup(self, _destination, *, pages, progress, sleep):
+                for remaining in remainings:
+                    steps_taken.append(remaining)
+                    progress(status, remaining, 1000)
+                # Return normally: any exception becomes the False this test expects.
+
+            def close(self):
+                pass
+
+        class FakeDestinationConnection:
+            def close(self):
+                pass
+
+        connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
+        monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: next(connections))
+        _fake_copy_clock(monkeypatch, lambda: next(clock))
+
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.backup_sqlite"):
+            assert backup_sqlite._safe_copy_db(src, dst, timeout_seconds=1.0) is False
+        assert reason in caplog.text, caplog.text
+        assert len(steps_taken) < len(remainings)
+        assert not dst.exists()
+
     def test_backup_restart_counts_as_progress_not_stall(
         self, tmp_path, monkeypatch
     ):
