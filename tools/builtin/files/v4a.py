@@ -470,7 +470,8 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
                + _bullets(errors)) if errors else None,
         diff='\n'.join(all_diffs),
         files_modified=files["modified"], files_created=files["created"], files_deleted=files["deleted"],
-        lint=lint_results or None, lsp_diagnostics="\n\n".join(block for path, block in lsp_blocks if path not in hidden) or None, _writes=writes,
+        lint=lint_results or None, _writes=writes,
+        lsp_diagnostics="\n\n".join(block for path, block in lsp_blocks if path not in hidden) or None,
         note="\n".join(dict.fromkeys(notes)) or None)
 
 

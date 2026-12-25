@@ -1150,21 +1150,25 @@ _WITHHELD = ("The reply does not quote this patch's files or say how the text ma
              "of one of them, or a link leads to it. Ask the user to check that file if the edit has to be confirmed.")
 
 
-def _only_applied_or_not(result: PatchResult) -> PatchResult:
-    """What a patch reply may say when the read rules refuse a file of the patch: whether it was applied. The write
-    rules let some such files be edited (a project ``.env``, ``auth.json``), and any reason that depends on the
-    text, a parser's message or a match count as much as a quoted line, answers a guess about it. An edit that
-    changes nothing is one that was not applied."""
+def _only_applied_or_not(result: PatchResult, header_refused: bool) -> PatchResult:
+    """What a patch reply may say when the read rules refuse a file of the patch (by its header, or once read):
+    whether it was applied. The write rules let some such files be edited (a project ``.env``, ``auth.json``), and
+    any reason that depends on the text, a parser's message or a match count as much as a quoted line, answers a
+    guess about it. An edit that changes nothing is one that was not applied."""
+    judged = getattr(result, "_read_refused", False) is True
+    if not (judged or header_refused) or getattr(result, "_unread", False) is True:
+        return result
+    # Refused by its header alone: which diagnostics quote that file is not known.
+    lint, lsp = (result.lint, result.lsp_diagnostics) if judged else (None, None)
     if result.success and not result.no_change:
-        return PatchResult(success=True, lint=result.lint, lsp_diagnostics=result.lsp_diagnostics, _writes=result._writes)
-    changed = {"files_modified": result.files_modified, "files_created": result.files_created,
-               "files_deleted": result.files_deleted}
-    partly = any(changed.values())
-    first = ("The patch was applied only in part: the file lists name what changed." if partly
+        return PatchResult(success=True, lint=lint, lsp_diagnostics=lsp, _writes=result._writes, _withheld=_WITHHELD)
+    first = ("The patch was applied only in part: the file lists name what changed."
+             if result.files_modified or result.files_created or result.files_deleted
              else "The patch was not applied, and no file was changed.")
+    reasons = (f"  \u2022 {reason}" for reason in dict.fromkeys(result._path_reasons))
     return PatchResult(
-        error="\n".join([f"{first} {_REFUSED_REASON}", *(f"  \u2022 {reason}" for reason in result._path_reasons)]),
-        lint=result.lint, lsp_diagnostics=result.lsp_diagnostics, **changed)
+        error="\n".join([f"{first} {_REFUSED_REASON}", *reasons]), lint=lint, lsp_diagnostics=lsp, _withheld=_WITHHELD,
+        files_modified=result.files_modified, files_created=result.files_created, files_deleted=result.files_deleted)
 
 
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
@@ -1239,12 +1243,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result = file_ops.patch_v4a(
                     _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
 
-            _judged = getattr(result, "_read_refused", False) is True
-            _read_refused = (_read_refused or _judged) and getattr(result, "_unread", False) is not True
-            if _read_refused:
-                if not _judged:  # refused by its header alone: which diagnostics quote it is not known
-                    result.lint = result.lsp_diagnostics = None
-                result = _only_applied_or_not(result)
+            result = _only_applied_or_not(result, _read_refused)
             result_dict = result.to_dict()
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)
@@ -1286,8 +1285,6 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
-        if _read_refused:
-            result_dict["_withheld"] = _WITHHELD
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(f"The patch was not applied, or only in part. {_REFUSED_REASON}" if _read_refused else str(e))
