@@ -440,6 +440,39 @@ class TestBoardResurrection:
         assert "ghost" not in [b["slug"] for b in kb.list_boards()]
         assert "ghost" not in [b["slug"] for b in kb.list_boards(include_archived=True)]
 
+    @pytest.mark.parametrize("initialized", [True, False])
+    def test_open_racing_an_archive_does_not_recreate_the_db(self, fresh_home, monkeypatch, initialized):
+        """The board is archived after connect() checked it and before sqlite opens the file (t_617f08d8)."""
+        kb.create_board("racy")
+        db = kb.board_dir("racy") / "kanban.db"
+        if not initialized:  # a process that never opened this board takes the init-lock path
+            kbc._INITIALIZED_PATHS.discard(str(db.resolve()))
+        real_open = kbc._sqlite_connect
+
+        def archive_then_open(path):
+            monkeypatch.setattr(kbc, "_sqlite_connect", real_open)
+            kb.remove_board("racy", archive=True)
+            return real_open(path)
+
+        monkeypatch.setattr(kbc, "_sqlite_connect", archive_then_open)
+        with pytest.raises(ValueError, match="archived"):
+            kbc.connect(board="racy")
+        assert kb.read_board_metadata("racy")["archived"] is True
+        assert not db.exists()
+
+    def test_enumerating_boards_leaves_a_tombstone_without_a_db(self, fresh_home):
+        from plugins.kanban.dashboard import plugin_api
+        from hermes_cli import kanban_board_anchor, kanban_identity, kanban_work_obligations
+
+        kb.create_board("gone")
+        kb.remove_board("gone", archive=True)
+        assert "gone" in [b["slug"] for b in kb.list_boards()]
+        plugin_api.list_boards(include_archived=True)
+        kanban_board_anchor.live_board_db_paths()
+        kanban_identity._worker_rows([12345])
+        kanban_work_obligations._live_run_rows([12345])
+        assert [p.name for p in kb.board_dir("gone").iterdir()] == ["board.json"]
+
     def test_archive_tombstone_keeps_name(self, fresh_home):
         kb.create_board("keepname", name="My Board")
         kb.remove_board("keepname", archive=True)
