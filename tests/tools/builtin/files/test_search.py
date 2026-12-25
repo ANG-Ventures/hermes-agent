@@ -844,7 +844,7 @@ def test_unreadable_files_are_counted_but_not_named(tmp_path, monkeypatch, lane,
     home = tmp_path / ".hermes"
     (home / "vault").mkdir(parents=True)
     (home / "fine.txt").write_text("needle visible\n", encoding="utf-8")
-    refused, allowed = home / "vault" / name, home / "locked.txt"
+    refused, allowed = home / "vault" / name, home / name
     for path in (refused, allowed):
         path.write_text("needle\n", encoding="utf-8")
         path.chmod(0)
@@ -855,27 +855,27 @@ def test_unreadable_files_are_counted_but_not_named(tmp_path, monkeypatch, lane,
             raw = search_tool(pattern=pattern, path=str(home), output_mode=shape, task_id=task)
             assert "head" not in raw and "tail" not in raw, raw
             warning = _j(raw)["warning"]
-            assert "Skipped 2 unreadable path(s)" in warning and "locked" not in warning
+            assert "Skipped 1 unreadable path(s)" in warning  # the refused one is not even looked at
 
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads mode-000 files")
 @pytest.mark.parametrize("line_break", ["\n", "\r", "\v", "\f", "\x85", "\u2028"], ids=["LF", "CR", "VT", "FF", "NEL", "LS"])
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
-def test_no_part_of_an_unreadable_refused_name_is_shown(tmp_path, monkeypatch, lane, line_break):
+def test_no_part_of_an_unreadable_name_is_shown(tmp_path, monkeypatch, lane, line_break):
     # Searched from inside, the part after the break can look like a whole message about a path below ".".
     home = tmp_path / ".hermes"
-    vault = home / "vault"
-    vault.mkdir(parents=True)
+    shut = home / "shut"  # not a refused folder: the engines skip those, so they would report nothing
+    shut.mkdir(parents=True)
     _bind_local(monkeypatch, tmp_path)
     monkeypatch.setenv("TERMINAL_CWD", str(home))
     (home / "fine.txt").write_text("needle\n", encoding="utf-8")
     for start in ("", "rg: ", "grep: ", "find: '"):
-        bad = vault / f"RFNa{line_break}{start}.RFNb.txt"
+        bad = shut / f"RFNa{line_break}{start}.RFNb.txt"
         bad.write_text("needle\n", encoding="utf-8")
         bad.chmod(0)
     # A folder whose name ends in a whole tool prefix puts the search root right behind the break.
-    deep = vault / f"RFNa{line_break}grep: " / str(home).lstrip("/")
+    deep = shut / f"RFNa{line_break}grep: " / str(home).lstrip("/")
     deep.mkdir(parents=True)
     (deep / "RFNb.txt").write_text("needle\n", encoding="utf-8")
     (deep / "RFNb.txt").chmod(0)
