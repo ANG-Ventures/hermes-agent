@@ -249,6 +249,43 @@ def _refuse_lazy(name: str, what: str) -> InstallError:
     return error
 
 
+def python_move() -> tuple[str, str] | None:
+    """``(from, to)`` Python minors when building this install's environment now would move it to
+    another Python, else ``None``.
+
+    Compares the lock with the environment the install selects, never with ``sys.version_info``: PM's
+    worker already runs on the lock's Python. No environment, or a record nobody can read, is no move.
+    """
+    from pm.environments import selected_venv, venv_python_version
+
+    try:
+        built = venv_python_version(selected_venv(paths.repo_root()))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    locked = _lockfile().version("python")
+    if built is None or locked is None:
+        return None
+    before, after = f"{built[0]}.{built[1]}", ".".join(locked.split(".")[:2])
+    return None if before == after else (before, after)
+
+
+def _refuse_python_move() -> None:
+    """A plugin change or a lazy extra never moves the install to another Python; only a command about
+    the environment itself does (docs/dev/dependency-record-python-change.md)."""
+    from pm import receipt
+
+    if (move := python_move()) is None:
+        return
+    before, after = move
+    error = InstallError(
+        "venv",
+        f"this would move the install from Python {before} to {after}",
+        f"nothing was changed; `hermes pm install` makes that move, and gateways on {before} will not use the result",
+    )
+    receipt.record_refusal("python-move", str(error))
+    raise error
+
+
 def _remove_entry(store: Store, entry_name: str, *, attempts: int = 5) -> None:
     """Remove a replaced or failed entry, retrying transient Windows holds.
 
@@ -1095,6 +1132,8 @@ def _sync_locked(extras, *, package, plugins, repair: bool, explicit: bool, ship
         current = not repair and _runtime_state_matches(fact, stamp)
         if not current and not repair and not explicit and not lazy_installs_allowed():
             raise _refuse_lazy("venv", str(extras) if extras else "venv out of sync")
+        if not current and not repair and (plugins is not None or not explicit):
+            _refuse_python_move()
         receipt.record_feature_list(enabled)
         _commit_selection(package, facts, change, enabled=enabled, stamp=stamp, inputs=inputs,
                           current=current, repair=repair, explicit=explicit)
