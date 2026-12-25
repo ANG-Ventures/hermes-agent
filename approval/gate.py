@@ -12,6 +12,7 @@ call time; sibling-defined names are imported from their defining module.
 """
 
 from dataclasses import dataclass
+import functools
 import hashlib
 import importlib
 import logging
@@ -40,6 +41,7 @@ from approval.context import (
     _should_fall_through_to_cli_approval,
     get_current_session_key,
 )
+from approval.detection import parser_budget as _parser_budget
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
@@ -1817,6 +1819,7 @@ def _floor_verdict(command: str, env_type: str, has_host_access: bool) -> dict |
     return _floor_block(command, sudo_guard=True)
 
 
+@_parser_budget.time_limit()
 def check_preconfirmed_command_guards(command: str, env_type: str, has_host_access: bool = False) -> dict:
     """Guards for a command its caller already confirmed (``terminal_tool(force=True)``): a
     confirmation cannot outrank what YOLO and ``approvals.mode: off`` cannot, so the floor still
@@ -1840,6 +1843,15 @@ def check_all_command_guards(command: str, env_type: str,
 
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
                     use_prepared: bool) -> dict:
+    # One CPU limit for all checks of the command, released before anyone is asked.
+    with _parser_budget.time_limit():
+        verdict = _scan_verdict(command, env_type, approval_callback, has_host_access, use_prepared=use_prepared)
+    return verdict() if callable(verdict) else verdict
+
+
+def _scan_verdict(command: str, env_type: str, approval_callback, has_host_access: bool, *,
+                  use_prepared: bool) -> dict | Callable[[], dict]:
+    """The verdict on *command*, or the call that asks for one."""
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
 
@@ -1882,8 +1894,8 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     if machine_id := current_machine_id():
         description = f"[machine: {machine_id}] {description}"
     # One combined prompt; a session/always answer persists every key in it.
-    return _human_decision(
-        _COMMAND_GATE, command=command, description=description,
+    return functools.partial(
+        _human_decision, _COMMAND_GATE, command=command, description=description,
         pattern_key=keys[0], pattern_keys=keys,
         session_key=session_key, approval_callback=approval_callback,
         why=lambda: _saved_choice_context(command, findings, scopes),

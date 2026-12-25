@@ -34,12 +34,16 @@ from approval.detection.ansi_c import _is_shell_comment_start
 # normalized text never closes a `$(` (one `\"` per line) stay inside it for ~300 lines. Only the
 # super-linear rescans the #7485 stalls need (thousands of steps per char) run it out.
 MAX_SCAN_UNITS, SCAN_UNITS_PER_CHAR = 4_000_000, 16
-# CPU seconds one detection call may use. Rule searches are not steps, so the budget above does not see them. CPU and
-# not wall clock: a busy host must not change a verdict. Checked between searches, before a command word's arguments are
-# lexed and every few thousand charged steps, so a call can overrun by one such piece of work.
+# CPU seconds all scans of one command may use together (``time_limit``), or one detection call made on its own. Rule
+# searches are not steps, so the budget above does not see them. CPU and not wall clock: a busy host must not change a
+# verdict. Checked between searches, every few thousand steps and once per round of each loop that re-reads the
+# command, so a scan can overrun by one such piece of work.
 SCAN_CPU_SECONDS = 10.0
 
 _active: contextvars.ContextVar[_Budget | None] = contextvars.ContextVar("approval_parser_budget", default=None)
+# (thread, its thread_time() at which the scans of the current command stop). Another thread has another clock.
+_shared_deadline: contextvars.ContextVar[tuple[int, float] | None] = contextvars.ContextVar(
+    "approval_scan_deadline", default=None)
 
 
 class ParserBudgetExceeded(Exception):
@@ -56,6 +60,8 @@ class _Budget:
     def __init__(self, limit: int) -> None:
         self.remaining = limit
         self.deadline = time.thread_time() + SCAN_CPU_SECONDS
+        if (shared := _shared_deadline.get()) is not None and shared[0] == threading.get_ident():
+            self.deadline = min(self.deadline, shared[1])
         # (fn, *args) -> result of a pure scanner call: every command-start and word pass re-asks
         # for the same substitution ends and command words, and only a fresh call is real work.
         self.memo: dict[tuple, object] = {}
@@ -71,6 +77,22 @@ class _Budget:
     def check_time(self) -> None:
         if time.thread_time() > self.deadline:
             raise ScanTimeExceeded
+
+
+@contextlib.contextmanager
+def time_limit():
+    """Give every scan run inside, one after another, a single ``SCAN_CPU_SECONDS`` (each keeps its own step
+    budget). Without it each scan starts a fresh one. Nested, the outer limit holds. Scans only: do not hold it
+    while a person or a model answers."""
+    shared = _shared_deadline.get()
+    if shared is not None and shared[0] == threading.get_ident():
+        yield
+        return
+    token = _shared_deadline.set((threading.get_ident(), time.thread_time() + SCAN_CPU_SECONDS))
+    try:
+        yield
+    finally:
+        _shared_deadline.reset(token)
 
 
 @contextlib.contextmanager
@@ -166,6 +188,7 @@ def _quoted_heredoc_body_spans(
     """
     spans: list[tuple[int, int]] = []
     for delimiter, strip_tabs, quoted in pending:
+        check_time()  # an unterminated body is read to the end, once per heredoc
         body_start = newline + 1
         line = ""
         while newline < len(command):
@@ -276,6 +299,8 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
             budget.remaining -= 1
             if budget.remaining < 0:
                 raise ParserBudgetExceeded
+            if not budget.remaining & 4095:
+                budget.check_time()
         ch = text[i]
         kind, j = "char", i + 1
         if comments and quote is None and _is_shell_comment_start(text, i):

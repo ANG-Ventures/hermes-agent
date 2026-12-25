@@ -393,6 +393,7 @@ def _reboot_shutdown_allowed() -> bool:
     return env_var_enabled("HERMES_ALLOW_REBOOT")
 
 
+@_parser_budget.time_limit()  # the quick re-read gets what the scan left, not a fresh limit
 def detect_hardline_command(command: str) -> tuple:
     """Check hardline patterns (NEVER bypassable, even in YOLO) -> (is_hardline, description). The size
     and real-nesting limits refuse, and so does running out of CPU time: what a slow host left unread may
