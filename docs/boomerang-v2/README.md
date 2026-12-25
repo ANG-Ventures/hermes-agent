@@ -100,3 +100,24 @@ Log lines (`logs/agent.log`, from `tools.delegate_tool`): `boomerang.fork_inelig
 ## Decisions cited
 
 D-1, D-2, D-6, D-7, D-8, D-9 (superseded 2026-10-21: no prefix ceiling), D-11, D-13, D-14, D-15, D-16, D-17, D-18, D-19 — all in spec §4.
+
+## Ask another session (t_ca2719f5)
+
+A question from one chat session to another is answered by a fork of the target, so a busy target does not
+have to reach it in its queue. Entry: control-socket verb `ask` (`gateway/session_ask.py`; hermes-home
+`scripts/ask-session` is the client). It returns `{ask_id}` at once.
+
+- **The fork** is the wake child of this guide (same parent resolver, seat pin and refusals), cut at the
+  target's last completed turn. It may call only `FORK_TOOLS` (reading tools; no terminal, writes, sends,
+  card verbs or `tool_call` bridge). The parent's schemas still ride for the cache; any other name is refused.
+- **Asker** gets a wake. First line: `[session ask] <ask id> target=<session id> cut=<time> kind=<kind>`, kind
+  `fork-answer`, `fallback-queued-wake` or `no-answer` (safety refusal, or the target is gone).
+- **Target** gets one history row (`[session ask handled] ...`, question and answer): no model call, written
+  between its turns, cached agent kept. Never between turns for 15 min: sent as a queued turn instead.
+- **No fork** (refused, no live agent, failed, 10 min passed, gateway restarted): the question goes to the
+  target as an ordinary queued wake and the asker is told why. Never a fold or a brief-only child.
+- **Refused, nothing sent:** `in_flight` (one open ask per asker and target; the first id is returned), `gate`
+  (capped lane or paused dispatcher), `off`, `no_asker`, `no_target`, `usage`, `stopping`.
+- One card comment at most, posted by the gateway, only on a card id the question names.
+- State: `<HERMES_HOME>/gateway/session_ask.json`. Switch: `delegation.boomerang.ask_session` (default true).
+- Logs: `grep "session ask" gateway.log`.
