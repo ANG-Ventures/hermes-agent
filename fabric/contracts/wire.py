@@ -41,6 +41,10 @@ PLANNED_MOVE_REASONS = ("host_excluded", "rebalance")
 NOT_CARRIED_KINDS = ("work_tree", "file", "process", "service", "browser_identity", "other")
 #: The parts of ``export_session_for_move``'s payload a push batch may carry beside the message rows.
 SESSION_EXPORT_KEYS = ("session", "system_prompt", "tool_pin", "usage")
+#: The receiver's answers to a push. ``applied`` and ``repeat``: the batch is in the copy. ``gap``: its ``prev_hash``
+#: is not in the chain; send what follows ``position``. ``resend``: send the whole session. ``tail``: filed beside the
+#: conversation, not applied. ``refused``: malformed, or its grant does not verify.
+PUSH_RESULTS = ("applied", "repeat", "gap", "resend", "tail", "refused")
 
 #: name -> where it is set (``key`` inside ``where``), the values it takes, and the default. Every default is
 #: today's path. ``values`` None = a host id. ``or_mapping``: the key may instead hold a mapping whose field of that
@@ -206,8 +210,27 @@ def _renew_call_rule(call: dict[str, Any]) -> Optional[str]:
 def _push_batch_rule(batch: dict[str, Any]) -> Optional[str]:
     if any(batch["grant"][name] != batch[name] for name in ("session_id", "host", "epoch")):
         return "grant: must be the grant for this batch's session_id, host and epoch"
-    if batch["older_count"] == 0 and batch["older_digest"] != rows_digest(()):
-        return "older_digest: must be the digest of no rows when older_count is 0"
+    low, high, rows = batch["after_version"], batch["through_version"], batch["rows"]
+    if high < low:
+        return "through_version: must be at least after_version"
+    for i, row in enumerate(rows):
+        if not low < row["version"] <= high:
+            return f"rows[{i}].version: must be above after_version and at most through_version"
+    if len({row["row_id"] for row in rows}) != len(rows):
+        return "rows: must name each row_id once"
+    if low == 0 and batch["row_count"] != len(rows):
+        return "row_count: must be the number of rows when after_version is 0"
+    return None
+
+
+def _push_answer_rule(answer: dict[str, Any]) -> Optional[str]:
+    result, held = answer["result"], answer["position"] is not None
+    if (result in ("applied", "repeat")) != (answer["reason"] == ""):
+        return "reason: must say why, and be empty when the batch is in the copy"
+    if result == "refused" and held:
+        return "position: must be null for a refused push"
+    if result in ("applied", "repeat", "tail") and not held:
+        return "position: must be set once the receiver holds the session"
     return None
 
 
@@ -244,6 +267,10 @@ _MANIFEST_FIELDS: dict[str, Check] = {
                                "reason": _WORDS})),
 }
 _MANIFEST = _obj(_MANIFEST_FIELDS)
+_POSITION_FIELDS: dict[str, Check] = {
+    "v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "head": _HEX64_OR_EMPTY, "version": _int(0),
+    "row_count": _int(0),
+}
 _SESSION_ANSWERS = {"yours": {"grant": _GRANT}, "moved": {"epoch": _EPOCH}}
 
 #: shape name -> its fields. The schema of record: ``validate`` reads it and the tests hold the TypedDicts to it.
@@ -264,16 +291,27 @@ SCHEMAS: dict[str, dict[str, Check]] = {
                       "sessions": _list(_variant("answer", {"session_id": _ID}, _SESSION_ANSWERS,
                                                  rule=_own_grant_rule), unique="session_id"),
                       "runs": _list(_obj({"task_id": _ID, "run_id": _int(1), "answer": _one_of("yours", "moved")}))},
-    # 4.4: `rows` are the rows after the first `older_count`; `older_digest` is rows_digest() of those older rows
-    # (older_count 0 = `rows` is the whole session); `prev_hash` is batch_hash() of the batch before, "" for the first.
+    # 4.4: `rows` are the rows the source store wrote after `after_version`, up to `through_version`
+    # (after_version 0 = `rows` is the whole session, and the receiver replaces what it holds). A row's `version` is
+    # the store's write counter when the row was last written, a compaction's change of `active` included. A version
+    # does not see a delete, so `row_count` is how many rows the session holds after this batch. `prev_hash` is
+    # batch_hash() of the batch before, "" for the first of this session and epoch.
     # A `message_uid` names a message, not a row: a compaction keeps the archived row and writes its copy under the
-    # same uid, so one session, and one batch, can hold several rows with one uid.
+    # same uid. A row is named by `row_id`, the source store's row id, within the batch's host and epoch.
     "push_batch": {"v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "prev_hash": _HEX64_OR_EMPTY,
-                   "older_count": _int(0), "older_digest": _HEX64, "rows": _list(_ROW),
+                   "after_version": _int(0), "through_version": _int(0), "row_count": _int(0),
+                   "rows": _list(_obj({"row_id": _int(1), "version": _int(1), "row": _ROW})),
                    "session_export": _obj({"session": _OBJECT, "system_prompt": _STR_OR_NULL,
                                            "tool_pin": _STR_OR_NULL, "usage": _list(_OBJECT)},
                                           optional=SESSION_EXPORT_KEYS),
                    "manifest": _MANIFEST, "grant": _GRANT},
+    # 4.4: what the receiver holds for a session: its epoch and host, the head of that epoch's chain ("" before its
+    # first batch), the version the copy is at and its row count. The next batch names `head` as prev_hash and
+    # `version` as after_version.
+    "copy_position": _POSITION_FIELDS,
+    # 4.4: the receiver's answer to a push (PUSH_RESULTS). `position` is null when it holds nothing for the session.
+    "push_answer": {"v": _V, "result": _one_of(*PUSH_RESULTS), "reason": _WORDS_OR_EMPTY,
+                    "position": _nullable(_obj(_POSITION_FIELDS))},
     # 4.16 part 3: what was copied off the computer and what exists only there.
     "carry_manifest": _MANIFEST_FIELDS,
     # 4.6: rides on every outbound frame; `key` is frame_key().
@@ -291,7 +329,7 @@ SCHEMAS: dict[str, dict[str, Check]] = {
 }
 _RULES: dict[str, Rule] = {
     "lease_grant": _grant_rule, "renew_call": _renew_call_rule, "push_batch": _push_batch_rule,
-    "move_note": _move_note_rule, "epoch_read_answer": _epoch_read_rule,
+    "push_answer": _push_answer_rule, "move_note": _move_note_rule, "epoch_read_answer": _epoch_read_rule,
 }
 
 
@@ -344,7 +382,7 @@ def verify_grant(grant: Any, keys: Mapping[str, bytes]) -> list[str]:
 # ---- the copy stream: digests and the hash chain ---------------------------------------------------------------------
 
 def rows_digest(rows: Sequence[Mapping[str, Any]]) -> str:
-    """The digest of *rows* in order, as ``older_digest`` carries it for the rows before a batch's own."""
+    """The digest of *rows* in order: two copies of a session hold the same rows when their digests are equal."""
     digest = hashlib.sha256(_ROWS_DOMAIN)
     for row in rows:
         digest.update(hashlib.sha256(canonical(row)).digest())
@@ -428,9 +466,14 @@ CarryManifest = TypedDict("CarryManifest", {"v": int, "at_ms": int, "trees": lis
                                             "files": list[CarriedFile], "not_carried": list[NotCarried]})
 SessionExport = TypedDict("SessionExport", {"session": dict[str, Any], "system_prompt": Optional[str],
                                             "tool_pin": Optional[str], "usage": list[dict[str, Any]]}, total=False)
+VersionedRow = TypedDict("VersionedRow", {"row_id": int, "version": int, "row": dict[str, Any]})
 PushBatch = TypedDict("PushBatch", {
-    "v": int, "session_id": str, "host": str, "epoch": int, "prev_hash": str, "older_count": int, "older_digest": str,
-    "rows": list[dict[str, Any]], "session_export": SessionExport, "manifest": CarryManifest, "grant": LeaseGrant})
+    "v": int, "session_id": str, "host": str, "epoch": int, "prev_hash": str, "after_version": int,
+    "through_version": int, "row_count": int, "rows": list[VersionedRow], "session_export": SessionExport,
+    "manifest": CarryManifest, "grant": LeaseGrant})
+CopyPosition = TypedDict("CopyPosition", {"v": int, "session_id": str, "host": str, "epoch": int, "head": str,
+                                          "version": int, "row_count": int})
+PushAnswer = TypedDict("PushAnswer", {"v": int, "result": str, "reason": str, "position": Optional[CopyPosition]})
 FrameHeader = TypedDict("FrameHeader", {"v": int, "session_id": str, "epoch": int, "key": str})
 MoveNote = TypedDict("MoveNote", {
     "v": int, "session_id": str, "reason": str, "reason_words": str, "from_host": str, "to_host": str,
@@ -444,7 +487,8 @@ EpochRaiseAnswer = TypedDict("EpochRaiseAnswer", {"v": int, "raised": bool, "coo
 #: shape name -> its TypedDict, in SCHEMAS' order.
 TYPES: dict[str, Any] = {
     "lease_grant": LeaseGrant, "renew_call": RenewCall, "renew_answer": RenewAnswer, "rejoin_call": RejoinCall,
-    "rejoin_answer": RejoinAnswer, "push_batch": PushBatch, "carry_manifest": CarryManifest,
+    "rejoin_answer": RejoinAnswer, "push_batch": PushBatch, "copy_position": CopyPosition,
+    "push_answer": PushAnswer, "carry_manifest": CarryManifest,
     "frame_header": FrameHeader, "move_note": MoveNote, "epoch_read_answer": EpochReadAnswer,
     "epoch_raise_call": EpochRaiseCall, "epoch_raise_answer": EpochRaiseAnswer,
 }

@@ -257,22 +257,53 @@
     "host": "gpu-box",
     "epoch": 7,
     "prev_hash": "",
-    "older_count": 2,
-    "older_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+    "after_version": 0,
+    "through_version": 4,
+    "row_count": 4,
     "rows": [
      {
-      "message_uid": "000000000000000000000000000000a2",
-      "role": "tool",
-      "content": "{\"exit_code\": 0}",
-      "timestamp": 1798261402.25,
-      "active": 1
+      "row_id": 1,
+      "version": 1,
+      "row": {
+       "message_uid": "000000000000000000000000000000a0",
+       "role": "user",
+       "content": "fix the flaky test",
+       "timestamp": 1798261400.25,
+       "active": 1
+      }
      },
      {
-      "message_uid": "000000000000000000000000000000a3",
-      "role": "assistant",
-      "content": "Fixed in fix-x. caf\u00e9 \ud83d\ude00",
-      "timestamp": 1798261403.25,
-      "active": 1
+      "row_id": 2,
+      "version": 2,
+      "row": {
+       "message_uid": "000000000000000000000000000000a1",
+       "role": "assistant",
+       "content": "Looking.",
+       "timestamp": 1798261401.25,
+       "active": 1
+      }
+     },
+     {
+      "row_id": 3,
+      "version": 3,
+      "row": {
+       "message_uid": "000000000000000000000000000000a2",
+       "role": "tool",
+       "content": "{\"exit_code\": 0}",
+       "timestamp": 1798261402.25,
+       "active": 1
+      }
+     },
+     {
+      "row_id": 4,
+      "version": 4,
+      "row": {
+       "message_uid": "000000000000000000000000000000a3",
+       "role": "assistant",
+       "content": "Fixed in fix-x. caf\u00e9 \ud83d\ude00",
+       "timestamp": 1798261403.25,
+       "active": 1
+      }
      }
     ],
     "session_export": {"session": {"id": "20261224_182251_0652a376", "title": "flaky test", "message_count": 4}},
@@ -328,18 +359,30 @@
     },
     {
      "name": "a row with no message_uid",
-     "drop": ["rows.0.message_uid"],
-     "reason": "rows[0]: must be a row object with a message_uid"
+     "drop": ["rows.0.row.message_uid"],
+     "reason": "rows[0].row: must be a row object with a message_uid"
     },
+    {"name": "a row with no version", "drop": ["rows.0.version"], "reason": "rows[0].version: missing"},
+    {
+     "name": "a row written after the version the batch runs to",
+     "set": {"rows.1.version": 9},
+     "reason": "rows[1].version: must be above after_version and at most through_version"
+    },
+    {
+     "name": "a version range that runs backwards",
+     "set": {"after_version": 5},
+     "reason": "through_version: must be at least after_version"
+    },
+    {"name": "one row id twice", "set": {"rows.1.row_id": 1}, "reason": "rows: must name each row_id once"},
     {
      "name": "previous hash cut short",
      "set": {"prev_hash": "abc123"},
      "reason": "prev_hash: must be 64 lower-case hex characters, or empty"
     },
     {
-     "name": "whole-session batch with a digest of older rows",
-     "set": {"older_count": 0},
-     "reason": "older_digest: must be the digest of no rows when older_count is 0"
+     "name": "a whole-session batch that counts a row it does not carry",
+     "set": {"row_count": 5},
+     "reason": "row_count: must be the number of rows when after_version is 0"
     },
     {
      "name": "message rows put in the session export",
@@ -347,6 +390,64 @@
      "reason": "session_export.messages: unknown field"
     },
     {"name": "no carry manifest", "drop": ["manifest"], "reason": "manifest: missing"}
+   ]
+  },
+  "copy_position": {
+   "valid": {
+    "v": 1,
+    "session_id": "20261224_182251_0652a376",
+    "host": "gpu-box",
+    "epoch": 7,
+    "head": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
+    "version": 4,
+    "row_count": 4
+   },
+   "invalid": [
+    {
+     "name": "a head cut short",
+     "set": {"head": "abc123"},
+     "reason": "head: must be 64 lower-case hex characters, or empty"
+    },
+    {"name": "epoch zero", "set": {"epoch": 0}, "reason": "epoch: must be a whole number >= 1"},
+    {"name": "no version", "drop": ["version"], "reason": "version: missing"}
+   ]
+  },
+  "push_answer": {
+   "valid": {
+    "v": 1,
+    "result": "applied",
+    "reason": "",
+    "position": {
+     "v": 1,
+     "session_id": "20261224_182251_0652a376",
+     "host": "gpu-box",
+     "epoch": 7,
+     "head": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
+     "version": 4,
+     "row_count": 4
+    }
+   },
+   "invalid": [
+    {
+     "name": "a result the receiver does not give",
+     "set": {"result": "ok"},
+     "reason": "result: must be \"applied\" | \"repeat\" | \"gap\" | \"resend\" | \"tail\" | \"refused\""
+    },
+    {
+     "name": "a tail that does not say why",
+     "set": {"result": "tail"},
+     "reason": "reason: must say why, and be empty when the batch is in the copy"
+    },
+    {
+     "name": "a refused push that is told the position",
+     "set": {"result": "refused", "reason": "grant: signature: does not match"},
+     "reason": "position: must be null for a refused push"
+    },
+    {
+     "name": "applied, with no position",
+     "set": {"position": null},
+     "reason": "position: must be set once the receiver holds the session"
+    }
    ]
   },
   "carry_manifest": {
@@ -541,7 +642,7 @@
    "value": {"b": [1, 2.5, true, null], "a": "caf\u00e9 \ud83d\ude00"},
    "text": "{\"a\":\"caf\\u00e9 \\ud83d\\ude00\",\"b\":[1,2.5,true,null]}"
   },
-  "older_rows": [
+  "rows": [
    {
     "message_uid": "000000000000000000000000000000a0",
     "role": "user",
@@ -557,9 +658,9 @@
     "active": 1
    }
   ],
-  "older_rows_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+  "rows_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
   "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
-  "push_batch_hash": "916ed34b20a69340f9a4e8b71f480ec26c977d6b6c45274ed3c052a65bdd07f0",
+  "push_batch_hash": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
   "frame_keys": [
    {
     "session_id": "20261224_182251_0652a376",
