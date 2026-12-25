@@ -36,8 +36,9 @@ def test_the_load_run_drives_real_turns_and_leaves_no_session(tmp_path):
     assert got['largest_prompt'] > 80_000, log  # the bulk context reached the model
 
 
-def test_the_client_gone_run_reaches_the_kill_and_cleans_up(tmp_path):
-    """Whether the turn is stopped is the gateway's rule, not asserted here: the harness must get far enough to say."""
-    got, log = _certify(tmp_path, '--client-gone', '--client-gone-timeout', '3')
-    assert got['report']['stage'] in ('settled', 'timeout') and got['report']['kill_confirmed'], log
+def test_the_client_gone_run_passes_and_cleans_up(tmp_path):
+    """With ``ws_orphan_activity_stale_s: 0`` the gateway stops the killed client's turn at the grace; the stand-in
+    model holds it far longer than the timeout."""
+    got, log = _certify(tmp_path, '--client-gone', '--client-gone-timeout', '15')
+    assert got['code'] == 0 and got['report']['gate'] == 'PASS' and got['report']['kill_confirmed'], log
     assert got['report']['disposables_left'] == 0, log

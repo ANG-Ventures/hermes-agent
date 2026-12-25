@@ -4,7 +4,8 @@
 # Rules + rationale: scripts/hermes_parity/canary_lane.py. On a parity/upstream sync PR, parity-pr-check also
 # requires every fork fix/restore commit on the branch to add or update a registry row naming its test.
 #
-# A RED lane fails the check on a parity/upstream sync PR (`parity-classify` decides, t_01e8acf0). Anywhere else it
+# A RED lane fails the check on a parity/upstream sync PR and on a push to a sync branch (`parity-classify` decides,
+# by the branch name alone on a push; t_01e8acf0). When the classifier itself fails, so does the check. Anywhere else it
 # is ADVISORY: it prints a warning and its JSON record, and the check stays green. Repository variable
 # FORK_CANARY_GATE: `required` = a RED lane fails the check everywhere; `advisory-all` = the kill switch, advisory
 # on sync PRs too; unset or any other value = the rule above. The registry lint step (ptb lane) ignores it.
@@ -79,7 +80,7 @@ jobs:
         env:
           LANE: ${{ matrix.lane }}
           TITLE: ${{ github.event.pull_request.title || '' }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref || '' }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref || (github.event_name == 'push' && github.ref_name) || '' }}
           COMMITS: ${{ github.event.pull_request.commits || 0 }}
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
@@ -93,7 +94,10 @@ jobs:
           if [ "$rc" != 0 ] && [ "$FORK_CANARY_GATE" != required ]; then
             parity=no
             [ "$FORK_CANARY_GATE" = advisory-all ] ||
-              parity=$("$HERMES_PYTHON" -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS")
+              parity=$("$HERMES_PYTHON" -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS") || {
+                echo "::error title=fork canaries ($LANE) RED::parity-classify failed (exit $?): this red lane could not be classified as a sync or not, so it fails the check"
+                exit "$rc"
+              }
             if [ "$parity" != yes ]; then
               echo "::warning title=fork canaries ($LANE) RED::advisory; the failed ids are in this job's log and summary"
               exit 0

@@ -4,6 +4,7 @@ argv: the harness's own arguments. Writes its exit code, output, JSON report and
 ``receipt.json``; the caller asserts.
 """
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,17 @@ from http.server import ThreadingHTTPServer
 from tests.gateway.fixtures.warm_client_peer import ModelPeer
 
 HARNESS = Path(__file__).resolve().parents[3] / 'scripts' / 'certify' / 'dashboard_loop_certify.py'
+
+
+class HoldingPeer(ModelPeer):
+    """Holds the ``--client-gone`` child's turn (it asks for ``sleep 120``) until the run is over."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        self.rfile = io.BytesIO(body)
+        if b'sleep 120' in body:
+            self.server.release.wait(120)
+        super().do_POST()
 
 
 async def probe(peer, out, argv):
@@ -47,7 +59,7 @@ async def probe(peer, out, argv):
 
 
 def main():
-    peer = ThreadingHTTPServer(('127.0.0.1', 0), ModelPeer)
+    peer = ThreadingHTTPServer(('127.0.0.1', 0), HoldingPeer)
     peer.requests, peer.held, peer.release = [], threading.Event(), threading.Event()
     threading.Thread(target=peer.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
@@ -56,6 +68,7 @@ def main():
     (home / 'config.yaml').write_text(
         f'model:\n  default: local\n  provider: custom\n  base_url: {url}\n'
         'platform_toolsets:\n  cli: [todo]\n'
+        'dashboard:\n  ws_orphan_reap_grace_s: 2\n  ws_orphan_activity_stale_s: 0\n'
         'gateway:\n  standalone: true\n'
         'auxiliary:\n  title_generation:\n    enabled: false\n')
     try:

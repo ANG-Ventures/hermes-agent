@@ -6957,7 +6957,7 @@
     ]
   },
   {
-    "feature": "TUI gateway: per-turn system_context, disabled_toolsets honoured, client source, footer, disconnect interrupts",
+    "feature": "TUI gateway: per-turn system_context, disabled_toolsets honoured, client source, footer, disconnect interrupts (standalone TUI server only; the gateway path has its own row)",
     "tests": [
       "tests/tui_gateway/test_client_source_platform.py",
       "tests/tui_gateway/test_turn_system_context.py",
@@ -9277,5 +9277,37 @@
       "gateway"
     ],
     "proposed_canary": "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py (RED-proven t_f92448df: all four cases fail on main 77f711ee)"
+  },
+  {
+    "feature": "Gateway path: when a dashboard, desktop, TUI or CLI session's last client is gone, its turn runs on while active and is stopped once idle for dashboard.ws_orphan_activity_stale_s; queued messages are held, background work runs on",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py",
+      "tests/gateway/test_dashboard_certify_wire.py::test_the_client_gone_run_passes_and_cleans_up",
+      "tests/gateway/test_local_session_orphan_end.py::test_the_last_client_vanishing_stops_the_turn_after_the_grace",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_busy_turn_outlives_its_client_and_an_idle_one_is_stopped",
+      "tests/gateway/test_local_session_orphan_end.py::test_live_delegations_keep_an_idle_turn",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_turn_with_no_clock_yet_counts_from_its_own_first_check",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_person_turn_queued_behind_a_background_one_is_still_checked",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_stopping_gateway_never_stops_a_clientless_turn",
+      "tests/gateway/test_local_session_orphan_end.py::test_the_turn_record_names_the_vanished_client",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_background_turn_in_a_client_session_outlives_the_client",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_client_that_only_watched_a_chat_never_arms_the_stop",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_client_still_there_or_back_in_time_keeps_the_turn"
+    ],
+    "paths": [
+      "gateway/session_viewer_close.py",
+      "gateway/session_controls.py",
+      "gateway/session_authority.py",
+      "gateway/session_settlement_recovery.py"
+    ],
+    "why": "2026-07-05: a kill -9'd client left about 20 turns running and wedged the dashboard (INV-7). Since 2026-10-03 (2d966948b074) the fork deferred BUSY turns: a turn whose client is gone runs to completion while its activity clock is fresh or it has live async delegations, and only one idle for dashboard.ws_orphan_activity_stale_s (600 s; 0 = stop at the grace) is interrupted. Parity 2026-12-22 moved these clients to the gateway's session authority, which never stopped one; the row for the standalone TUI server stayed green. Do not make this stop busy turns (closed laptop, dashboard restart). On a merge keep the arm_client_gone_stop calls in AuthorityConnection._teardown and the record_client_gone call in commit_and_publish. Card t_fc8206d1.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "tui",
+      "cli"
+    ]
   }
 ]
