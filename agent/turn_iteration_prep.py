@@ -171,7 +171,7 @@ def prepare_iteration(
 
     # Tool-calling iterations for the skill nudge; resets whenever skill_manage is used.
     if (agent._skill_nudge_interval > 0 and "skill_manage" in agent.valid_tool_names
-            and getattr(agent, "_turn_counts_for_review", True)):
+            and agent._turn_counts_for_review):
         agent._iters_since_skill += 1
 
     # Nous agent keys live ~1 h and a single turn can run for hours: adopt the keepalive's fresh

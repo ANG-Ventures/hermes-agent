@@ -41,6 +41,7 @@ class TurnFacadeMixin:
 
     _adopted_turn: list[dict] | None = None
     _turn_origin: str | None = None  # Review forks set this before starting their turn.
+    _turn_counts_for_review: bool = True  # review_signals sets it each turn; False on a machine turn that is not counted.
     _fork_history: list[dict] | None = None  # The parent rows a fork child was handed; None on every other agent.
 
     def run_conversation(
@@ -118,8 +119,7 @@ class TurnFacadeMixin:
         enter_turn(self)
         try:
             # First statement of the try so the finally's note_turn_finished balances every exit.
-            review_turn_keys = _review_queue.note_turn_started(
-                None if getattr(self, "_turn_origin", None) else self)
+            review_turn_keys = _review_queue.note_turn_started(None if self._turn_origin else self)
             admission = admit_durable_turn_lease(
                 self, session_id=session_id, relay_turn_id=relay_turn_id, task_context=task_context,
                 conversation_history=conversation_history, inherited=self._fork_history,
