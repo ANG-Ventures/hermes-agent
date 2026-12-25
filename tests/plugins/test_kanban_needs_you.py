@@ -128,7 +128,9 @@ GOOD = {"question": "Q?", "choices": ["A", "B"], "irreversible": False, "prefix"
     {"asked_at": "today"}, {"asked_at": float("nan")},
     *({"questions": [{k: v for k, v in GOOD.items() if k != gone}]} for gone in ("question", "choices", "irreversible", "answer")),
     {"questions": [{**GOOD, "choices": []}]}, {"questions": [{**GOOD, "choices": [1, 2]}]},
-    {"questions": [{**GOOD, "blocks": {"a": 1}}]}])
+    {"questions": [{**GOOD, "blocks": {"a": 1}}]},
+    {"id": "\ud83d"}, {"questions": [{**GOOD, "choices": ["A", "\ud83d"]}]},  # half an emoji: not UTF-8
+    *({"questions": [{**GOOD, key: "hi \ud83d"}]} for key in ("question", "blocks", "link"))])
 def test_a_saved_file_of_the_wrong_shape_is_named_not_fatal(client, home, change):
     _on(home)
     _save(home, 1, {"question": "Fine?"})
@@ -138,6 +140,15 @@ def test_a_saved_file_of_the_wrong_shape_is_named_not_fatal(client, home, change
     data = client.get(URL).json()
     assert [r["question"] for r in data["rows"]] == ["Fine?"]
     assert data["unread"] == ["saved question bad"]
+
+
+def test_a_saved_file_nested_too_deep_is_named_not_fatal(client, home):
+    _on(home)
+    _save(home, 1, {"question": "Fine?"})
+    (ask_store.asks_dir(home) / "deep.json").write_text("[" * 100_000 + "]" * 100_000)
+    data = client.get(URL).json()
+    assert [r["question"] for r in data["rows"]] == ["Fine?"]
+    assert data["unread"] == ["saved question deep"]
 
 
 def test_only_owner_cards_that_wait_on_the_owner(client, home):

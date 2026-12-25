@@ -16,7 +16,7 @@ import logging
 import time
 from typing import Any, Callable, Optional
 
-from gateway import ask_store
+from gateway import ask_store, owner_reach
 from gateway.config import Platform
 from gateway.owner_reach import Asked
 
@@ -249,7 +249,8 @@ def withdrawn_result():
 
 def ask_poster(runner, adapter, questions) -> Callable[[], Any]:
     """The post-delivery callback that puts ``clarify(wait=false)`` questions under the turn's final message."""
-    asked, ctx = Asked(questions), runner._ctx
+    ctx = runner._ctx
+    asked = Asked(questions, ctx.session_key)
 
     async def post() -> None:
         asked._read(questions)  # ``close_asks`` may have taken some out since: he is not reached about those
@@ -390,6 +391,7 @@ def close_asks(runner, refs: list[str]) -> Optional[dict]:
     adapter = _ask_adapter(runner)
     if not adapter:
         return None
+    owner_reach.close(runner._ctx.session_key, refs)  # first: also for a question whose save failed
     result = ask_store.close(adapter._asks_dir, refs, session_key=runner._ctx.session_key)
     for queued in getattr(runner, "_queued_asks", ()):  # asked this turn, not posted yet
         result["closed"] += [q["ref"] for q in queued if q.get("ref") in refs]
