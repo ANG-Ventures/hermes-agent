@@ -28,6 +28,11 @@ class StreamTransportMixin:
     """Send/edit/frame primitives and the transport-ordered ``_send_or_edit``."""
 
     _MIN_NEW_MSG_CHARS = 4
+    # Supplied by GatewayStreamConsumer.
+    adapter: Any
+    cfg: Any
+    _text_held: Any
+    _publish_held_text: Any
 
     async def _edit_message(self, *, message_id: str, content: str, finalize: bool = False):
         """Edit via the adapter, passing routing metadata when supported."""
@@ -226,23 +231,28 @@ class StreamTransportMixin:
             self._draft_retry_until, time.monotonic() + float(retry_after))
         return True
 
-    async def _abandon_native_stream(self) -> None:
+    async def _abandon_native_stream(self) -> bool:
         """Seal an orphaned draft stream on turn death (stale exit / cancel): else the live
         indicator stays forever and armed interception state leaks into the next turn.
         Never sets delivery flags. The edit transport has no draft to seal, but its preview still
-        ends in the live cursor: re-edit the text already on screen without it."""
+        ends in the live cursor: re-edit the text already on screen without it. Text held back for a
+        card goes out first, on every transport; True when it landed in a real message."""
+        held = self._text_held()
+        seals = self._use_draft_streaming and getattr(type(self.adapter), "abandon_open_draft", None) is not None
+        landed = await self._publish_held_text(seal_follows=seals)
         if not self._use_draft_streaming:
-            if self.cfg.cursor and self.cfg.cursor in (self._last_sent_text or ""):
+            if not held and self.cfg.cursor and self.cfg.cursor in (self._last_sent_text or ""):
                 await self._try_strip_cursor()
-            return
-        if getattr(type(self.adapter), "abandon_open_draft", None) is None:
-            return
+            return landed
+        if not seals:
+            return False
         try:
             await self.adapter.abandon_open_draft(
-                self.chat_id, self._last_sent_text or self._clean_for_display(self._close_held_text(cut_short=True)),
+                self.chat_id, (not held and self._last_sent_text) or self._clean_for_display(self._close_held_text()),
                 metadata=self._draft_metadata())
         except Exception as e:
             logger.debug("abandon_open_draft failed (best-effort): %s", e)
+        return False
 
     def _has_real_preview(self) -> bool:
         """A real (editable, deletable) preview message id is on screen."""

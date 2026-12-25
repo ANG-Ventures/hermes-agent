@@ -557,6 +557,24 @@ def _plugin_selection_version() -> str:
     return _digest(get_hermes_home() / "config.yaml") or "missing"
 
 
+def _refusal_retry_hint() -> str:
+    """What to do after a refused plugin change: a sentence with a leading space, or ""."""
+    from pm.install import python_move
+    from pm.nix_admission import nix_package
+
+    if nix_package() is not None:
+        return ""  # a Nix refusal names its own remedy; `hermes pm install` cannot add to the package
+    try:
+        move = python_move()
+    except Exception:  # advice only: it must never replace the refusal being reported
+        move = None
+    if move is not None:
+        before, after = move
+        return (f" `hermes pm install` would move this install from Python {before} to {after}, and gateways on "
+                f"{before} will not use the result: run it only to make that move, then retry.")
+    return " Run `hermes pm install` to resolve dependencies, then retry."
+
+
 def _admit_and_save_plugin_sets(
     enabled: set, disabled: set, *, extra_dirs=(), console=None, action: str = "enable", expected_config=None,
     plugin: Optional[str] = None, settled=(),
@@ -583,12 +601,8 @@ def _admit_and_save_plugin_sets(
         raise
     except AdmissionRefused as exc:
         if console is not None:
-            from pm.nix_admission import nix_package
-
             console.print("[red]✗[/red]", _literal(f"{action} refused: {exc}"))
-            # A Nix refusal names its own remedy; `hermes pm install` cannot add to the package.
-            retry = "" if nix_package() is not None else " Run `hermes pm install` to resolve dependencies, then retry."
-            console.print(f"[dim]config.yaml and the active environment are unchanged.{retry}[/dim]")
+            console.print(f"[dim]config.yaml and the active environment are unchanged.{_refusal_retry_hint()}[/dim]")
         raise
 
 

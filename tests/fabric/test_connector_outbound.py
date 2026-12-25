@@ -1,0 +1,636 @@
+"""The connector's outbound half (card t_e3e336b1).
+
+The host is the gateway's real relay adapter on a real link; only Discord is fake. Where the native adapter has the
+same action, the test runs both and compares what Discord was left with.
+"""
+
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import aiohttp
+import pytest
+import pytest_asyncio
+
+from tests.gateway.conftest import _ensure_discord_mock
+
+_ensure_discord_mock()
+
+import plugins.platforms.discord.adapter as discord_platform
+from fabric.connector.core import ConnectorServer
+from fabric.connector.discord import outbound as outbound_module
+from fabric.connector.discord.inbound import DiscordInbound, discord_descriptor
+from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
+from gateway import delivery_ledger as dl
+from gateway.config import Platform
+from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.relay import register_relay_adapter
+from gateway.relay.auth import make_upgrade_token
+from gateway.relay.obligation_replay import wire_relay_obligation_replay
+from gateway.session import SessionSource
+from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from persistence_assembly import profile_scope
+from tests.fabric import test_connector_inbound as inbound_tests
+from tests.fabric.test_connector_inbound import BOT, HOST, SECRET, Channel, Thread, message
+from tests.gateway.test_delivery_ledger import TestGatewayRedeliverySweep as _ReplayHarness, _execute, _holder
+from tests.waiting import async_wait_until
+
+adapter, session_host = inbound_tests.adapter, inbound_tests.session_host
+discord_types = inbound_tests.discord_types
+
+CHAT = "13"
+QUESTION = "90"
+
+
+class Posted:
+    """A message on the fake Discord."""
+
+    def __init__(self, channel, id, content=None, files=(), embed=None, view=None, reference=None):
+        self.channel, self.id, self.content, self.reference = channel, id, content, reference
+        self.attachments, self.embed, self.view = list(files), embed, view
+        self.reactions = []
+
+    async def edit(self, *, content=None, attachments=None):
+        self.content = self.content if content is None else content
+        self.attachments = self.attachments if attachments is None else attachments
+
+    async def add_reaction(self, emoji):
+        self.reactions.append(emoji)
+
+    async def remove_reaction(self, emoji, user):
+        assert user is BOT
+        self.reactions.remove(emoji)
+
+    def shown(self):
+        return {"in": self.channel.id, "text": self.content, "files": self.attachments, "quotes": self.reference,
+                "card": self.embed and self.embed.title, "reactions": list(self.reactions)}
+
+
+class FakeDiscord:
+    """The platform client: channels that keep what was posted, and the raw requests."""
+
+    def __init__(self):
+        self.user, self.requests, self.http, self.listeners = BOT, [], self, []
+        self.channels = {12: fake_channel(self, Channel, 12), 13: fake_channel(self, Thread, 13)}
+        self.channels[13].parent = self.channels[12]
+        self.ids = iter(range(100, 10_000))
+
+    def get_channel(self, id):
+        return self.channels.get(id)
+
+    def is_closed(self):
+        return False
+
+    def is_ready(self):
+        return True
+
+    async def request(self, route, **_):
+        self.requests.append(route)
+
+    def add_listener(self, listener, name):
+        self.listeners.append((name, listener))
+
+    def shown(self):
+        return [m.shown() for c in self.channels.values() for m in c.posted.values()]
+
+
+def fake_channel(discord, base, id):
+    class Made(base):
+        def __init__(self):
+            super().__init__(id, guild=1, parent_id=12 if base is Thread else None)
+            self.posted = {}
+
+        async def send(self, content=None, *, reference=None, files=(), file=None, embed=None, view=None):
+            if content is not None and len(content) > 2000:
+                raise RuntimeError("error code: 50035 Must be 2000 or fewer in length.")
+            posted = Posted(self, next(discord.ids), content, files or ([file] if file else []), embed, view, reference)
+            self.posted[posted.id] = posted
+            return posted
+
+        def get_partial_message(self, id):
+            return self.posted[id]
+
+        async def fetch_message(self, id):
+            return self.posted[id]
+
+        async def create_thread(self, *, name, **kwargs):
+            made = discord.channels[77] = fake_channel(discord, Thread, 77)
+            made.name = name
+            return made
+    return Made()
+
+
+@pytest.fixture(autouse=True)
+def fake_types(monkeypatch):
+    """Values the comparisons can read, where the library (or its stand-in) has opaque objects."""
+    discord = discord_platform.discord
+    monkeypatch.setitem(sys.modules, "discord", discord)  # one stand-in, however it is imported
+    monkeypatch.setattr(discord, "File", lambda file, filename: (
+        filename, Path(file).read_bytes() if isinstance(file, str) else file.read()))
+    monkeypatch.setattr(discord, "MessageReference", lambda **ids: ids["message_id"])
+    monkeypatch.setattr(discord.http, "Route", lambda method, path, **ids: (method, path, ids))
+
+
+@pytest.fixture
+def native(adapter):
+    made = adapter()
+    made._client = FakeDiscord()
+    return made
+
+
+@pytest.fixture
+def held(adapter):
+    """The adapter inside the holder."""
+    made = adapter()
+    made._client = FakeDiscord()
+    return made
+
+
+@pytest_asyncio.fixture
+async def server(held):
+    made = ConnectorServer(lambda gateway_id: [SECRET] if gateway_id == HOST else [])
+    made.front(str(BOT.id), discord_descriptor(2000, DISCORD_OPS))
+
+    async def idle(link, _frame):
+        await link.send({"type": "going_idle_ack"})
+    made.handlers["going_idle"] = idle
+    made.clock = [1000.0]
+    made.out = DiscordOutbound(held, made, now=lambda: made.clock[0])
+
+    async def deliver(event):
+        assert await made.deliver(HOST, event.wire)
+    DiscordInbound(held, made.share_file, made.out.answering(deliver))
+    held._wire_plugin_handlers(held._client)
+    await made.start("127.0.0.1", 0)
+    yield made
+    await made.stop()
+
+
+@pytest_asyncio.fixture
+async def host(session_host):
+    made, connected = await session_host()
+    assert connected
+    made.set_message_handler(AsyncMock(return_value=None))
+    return made
+
+
+def seed(*adapters, id=int(QUESTION), channel=13):
+    """The owner's message in the thread."""
+    for one in adapters:
+        there = one._client.channels[channel]
+        there.posted[id] = Posted(there, id, "the owner's question")
+
+
+def turn(message_id=QUESTION, chat_id=CHAT, **source):
+    return MessageEvent(text="q", message_id=message_id, source=SessionSource(
+        platform=Platform.DISCORD, chat_id=chat_id, chat_type="thread", thread_id=chat_id, user_id="42", scope_id="1",
+        **source))
+
+
+# ---- the eight operations -------------------------------------------------------------------------------------------
+
+async def _typing(one):
+    await one.send_typing(CHAT)
+    await asyncio.sleep(0)
+    await BasePlatformAdapter._stop_typing_quietly(one, CHAT)
+
+
+async def _edit(one):
+    sent = await one.send(CHAT, "first words")
+    assert (await one.edit_message(CHAT, sent.message_id, "first words and `<https://x.test>`")).success
+
+
+async def _reactions(one):
+    await one.on_processing_start(turn())
+    await one.on_processing_complete(turn(), ProcessingOutcome.SUCCESS)
+
+
+async def _file(one, send, name, **kwargs):
+    path = Path(kwargs.pop("folder")) / name
+    path.write_bytes(name.encode())
+    result = await getattr(one, send)(CHAT, str(path), caption="look", **kwargs)
+    assert result.success, result.error
+
+
+ACTIONS = {
+    "send": lambda one, _: one.send(CHAT, "a reply", reply_to=QUESTION, metadata={"thread_id": CHAT, "notify": True}),
+    "send-table": lambda one, _: one.send(CHAT, "| a | b |\n|---|---|\n| 1 | 2 |"),
+    "send-long": lambda one, _: one.send(CHAT, "word " * 900, reply_to=QUESTION),
+    "edit": lambda one, _: _edit(one),
+    "typing": lambda one, _: _typing(one),
+    "react": lambda one, _: _reactions(one),
+    "thread_create": lambda one, _: one.create_handoff_thread("12", "a new thread"),
+    "send_media-image": lambda one, tmp: _file(one, "send_image_file", "chart v1.png", folder=tmp),
+    "send_media-video": lambda one, tmp: _file(one, "send_video", "clip.mp4", folder=tmp),
+    "send_media-voice": lambda one, tmp: _file(one, "send_voice", "note.mp3", folder=tmp),
+    "send_media-document": lambda one, tmp: _file(one, "send_document", "x.bin", folder=tmp, file_name="Résumé.pdf"),
+    "send_media-album": lambda one, tmp: _album(one, tmp, 3),
+}
+
+
+async def _album(one, folder, count, metadata=None):
+    images = []
+    for n in range(count):
+        (Path(folder) / f"{n}.png").write_bytes(b"%d" % n)
+        images.append((f"file://{folder}/{n}.png", ""))
+    assert (await one.send_multiple_images(CHAT, images, metadata=metadata)).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ACTIONS)
+async def test_an_action_leaves_discord_as_the_native_adapter_does(name, native, held, host, tmp_path, monkeypatch):
+    for one in (native, held):
+        monkeypatch.setattr(one, "_ogg_opus_voice_payload", AsyncMock(return_value=None))  # no ffmpeg
+    seed(native, held)
+    before = native._client.shown()
+    by_native, by_host = await ACTIONS[name](native, tmp_path), await ACTIONS[name](host, tmp_path)
+    assert held._client.shown() == native._client.shown()
+    assert held._client.requests == native._client.requests
+    assert set(held._client.channels) == set(native._client.channels)
+    assert native._client.shown() != before or native._client.requests or 77 in native._client.channels
+    if name.startswith("send"):
+        assert getattr(by_host, "message_id", None) == getattr(by_native, "message_id", None)
+    if name == "thread_create":
+        assert by_host == by_native == "77"
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_opened_its_thread_is_reacted_to_in_the_parent(native, held, host):
+    seed(native, held, id=13, channel=12)
+    for one in (native, host):
+        event = turn("13", parent_chat_id="12")
+        event.source.auto_thread_created = True
+        await one.on_processing_start(event)
+    assert held._client.shown() == native._client.shown()
+    assert held._client.channels[12].posted[13].reactions == ["👀"]
+
+
+@pytest.mark.asyncio
+async def test_typing_is_asked_for_as_often_as_natively(held, host, server):
+    for _ in range(3):
+        await host.send_typing(CHAT)
+    assert len(held._client.requests) == 1
+    server.clock[0] += 5
+    await host.send_typing(CHAT)
+    assert len(held._client.requests) == 2
+    assert held._typing_tasks == {}, "a loop here would type until the holder restarts"
+
+
+@pytest.mark.asyncio
+async def test_an_operation_the_connector_does_not_know_is_refused(host, held):
+    assert {*DISCORD_OPS} == {"send", "edit", "typing", "follow_up", "send_media", "prompt", "react", "thread_create"}
+    answer = await host._transport.send_outbound({"op": "pin", "chat_id": CHAT})
+    assert answer == {"success": False, "error": "unsupported op pin"}
+    assert held._client.shown() == []
+
+
+# ---- albums and files -----------------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("between, messages", [("nothing", 1), ("text", 2), ("a pause", 2), ("ten files", 2)])
+async def test_only_images_of_one_album_share_a_message(between, messages, held, host, server, tmp_path):
+    await _album(host, tmp_path, 10 if between == "ten files" else 1)
+    if between == "text":
+        await host.send(CHAT, "and now for something else")
+    if between == "a pause":
+        server.clock[0] += 60
+    await _album(host, tmp_path, 1)
+    assert sum(bool(m["files"]) for m in held._client.shown()) == messages
+
+
+@pytest.mark.asyncio
+async def test_an_image_discord_will_not_add_goes_out_on_its_own(held, host, tmp_path, monkeypatch):
+    monkeypatch.setattr(Posted, "edit", AsyncMock(side_effect=RuntimeError("error code: 50013")))
+    await _album(host, tmp_path, 2)
+    assert [m["files"] for m in held._client.shown()] == [[("0.png", b"0")], [("1.png", b"1")]]
+
+
+@pytest.mark.asyncio
+async def test_an_upload_needs_the_hosts_secret_and_a_size_the_contract_allows(server, monkeypatch):
+    monkeypatch.setattr(outbound_module, "MEDIA_MAX_BYTES", 10)
+    good = {"Authorization": f"Bearer {make_upgrade_token(HOST, SECRET)}", "X-Media-Filename": "../../etc/x.txt"}
+    bad = {"Authorization": f"Bearer {make_upgrade_token(HOST, 'wrong')}"}
+    async with aiohttp.ClientSession() as http:
+        async def post(headers, body):
+            async with http.post(f"{server.public_url}/relay/media", data=body, headers=headers) as answer:
+                return answer.status, await answer.json()
+        assert (await post(bad, b"x"))[0] == 401
+        assert (await post(good, b"x" * 11))[0] == 413
+        status, answer = await post(good, b"0123456789")
+    assert (status, answer["size"]) == (200, 10)
+    kept = server.media.get(answer["id"])
+    assert kept.name == "x.txt" and kept.is_relative_to(server.out._uploads)
+
+
+@pytest.mark.asyncio
+async def test_a_sent_file_is_not_kept(server, host, tmp_path):
+    await _file(host, "send_document", "a.pdf", folder=tmp_path)
+    assert list(server.out._uploads.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_discord_did_not_take_can_be_sent_again(server, held, host, tmp_path, monkeypatch):
+    frames, carry_out = [], server.outbound
+
+    async def seen(link, frame):
+        frames.append(frame["action"])
+        return await carry_out(link, frame)
+    server.outbound = seen
+    (tmp_path / "a.pdf").write_bytes(b"a")
+    with monkeypatch.context() as down:
+        down.setattr(held._client.channels[13], "send", AsyncMock(side_effect=ConnectionResetError("reset by peer")))
+        assert not (await host.send_document(CHAT, str(tmp_path / "a.pdf"))).success
+    again = await host._transport.send_outbound(frames[0])
+    assert again["success"], again["error"]
+    assert [m["files"] for m in held._client.shown() if m["files"]] == [[("a.pdf", b"a")]]
+    assert list(server.out._uploads.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_an_upload_survives_another_ones_removal(server, monkeypatch):
+    """A file is sent, and removed, while the next upload looks for old ones."""
+    listed = Path.iterdir
+
+    def removed_once_listed(folder):
+        for entry in list(listed(folder)):
+            shutil.rmtree(entry)
+            yield entry
+    server.out._store("sent.png", b"1")
+    monkeypatch.setattr(Path, "iterdir", removed_once_listed)
+    assert server.out._store("next.png", b"2").read_bytes() == b"2"
+
+
+# ---- buttons --------------------------------------------------------------------------------------------------------
+
+def press(channel, posted, label, user=42):
+    [button] = [b for b in posted.view.children if b.label == label]
+    return SimpleNamespace(
+        data={"custom_id": button.custom_id}, channel=channel, channel_id=channel.id, guild_id=1, guild=channel.guild,
+        user=message(channel, user=user).author, response=AsyncMock(), followup=AsyncMock(),
+        message=SimpleNamespace(id=posted.id, components=[SimpleNamespace(children=posted.view.children)]))
+
+
+async def ask(host, held, kind):
+    if kind == "approval":
+        result = await host.send_exec_approval(CHAT, "rm -rf build", "key", request_id="r1")
+    elif kind == "confirm":
+        result = await host.send_slash_confirm(CHAT, "Reload MCP?", "It drops the prompt cache.", "key", "c1")
+    else:
+        result = await host.send_clarify(CHAT, "Which one?", ["red", "blue"], "q1", "key")
+    assert result.success, result.error
+    return held._client.channels[13].posted[int(result.message_id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["approval", "confirm", "clarify"])
+async def test_a_question_has_the_native_card_and_buttons_that_stay(kind, native, held, host):
+    on_native, on_held = await ask(native, native, kind), await ask(host, held, kind)
+    assert on_held.embed.title == on_native.embed.title
+    assert [b.label for b in on_held.view.children] == {
+        "approval": ["Allow Once", "Allow Session", "Always Allow", "Deny"],
+        "confirm": ["Approve Once", "Always Approve", "Cancel"],
+    }.get(kind, ["red", "blue", "✏️ Other (type answer)"])
+    assert on_held.view.timeout is None and on_held.view.is_finished()
+    assert {"approval": "rm -rf build", "confirm": "It drops the prompt cache."}.get(kind, "Which one?") in on_held.content
+
+
+@pytest.mark.asyncio
+async def test_a_press_reaches_the_host_that_asked(held, host, monkeypatch):
+    answers = []
+    monkeypatch.setattr("approval.clarify_gateway.resolve_gateway_clarify", lambda *a: answers.append(a) or True)
+    posted = await ask(host, held, "clarify")
+    [(name, listener)] = held._client.listeners
+    assert name == "on_interaction"
+    pressed = press(held._client.channels[13], posted, "blue")
+    await listener(pressed)
+    await async_wait_until(lambda: answers, what="the answer on the host")
+    assert answers == [("q1", "blue")]
+    pressed.response.defer.assert_awaited_once()
+    pressed.followup.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra, user, label, passes", [
+    ({}, 42, "Deny", True),
+    ({"require_admin_for_exec_approval": True, "allow_admin_from": ["7"]}, 42, "Allow Once", False),
+    ({"require_admin_for_exec_approval": True, "allow_admin_from": ["7"]}, 7, "Allow Once", True),
+    ({"require_admin_for_exec_approval": True}, 42, "Allow Once", False),
+    ({"ignored_channels": "12"}, 42, "Deny", False),
+])
+async def test_who_may_press_is_the_bots_own_rule(extra, user, label, passes, held, host, server, monkeypatch):
+    posted = await ask(host, held, "approval")
+    held.config.extra.update(extra)
+    delivered = AsyncMock(return_value=True)
+    monkeypatch.setattr(server, "deliver", delivered)
+    pressed = press(held._client.channels[13], posted, label, user)
+    await server.out.on_interaction(pressed)
+    assert delivered.await_count == passes
+    assert pressed.followup.send.await_count == (not passes)
+
+
+@pytest.mark.asyncio
+async def test_a_press_no_host_took_is_said_to_the_one_who_pressed(held, host, server, monkeypatch):
+    posted = await ask(host, held, "clarify")
+    monkeypatch.setattr(server, "deliver", AsyncMock(return_value=False))
+    pressed = press(held._client.channels[13], posted, "red")
+    await server.out.on_interaction(pressed)
+    pressed.followup.send.assert_awaited_once()
+    other = SimpleNamespace(data={"custom_id": "ask:abc:0:0"}, response=AsyncMock())
+    await server.out.on_interaction(other)
+    other.response.defer.assert_not_awaited()
+
+
+# ---- slash commands -------------------------------------------------------------------------------------------------
+
+def slash(channel):
+    return SimpleNamespace(
+        id=5555, channel=channel, channel_id=channel.id, guild_id=1, guild=channel.guild,
+        user=message(channel).author, response=AsyncMock(), followup=AsyncMock(), edit_original_response=AsyncMock(),
+        delete_original_response=AsyncMock())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "idle"])
+async def test_a_slash_command_is_answered_where_the_native_adapter_answers_it(busy, native, held, host):
+    seen = []
+    for one, runs in ((native, native), (held, host)):
+        runs.set_message_handler(AsyncMock(return_value="42 % of the week is used"))
+        channel = one._client.channels[13]
+        interaction = slash(channel)
+        if busy:
+            runs._active_sessions["agent:main:discord:thread:13:13"] = asyncio.Event()
+        await one._run_simple_slash(interaction, "/usage")
+        if not busy:
+            await async_wait_until(lambda: channel.posted, what="the answer in the channel")
+        seen.append((interaction.edit_original_response.await_args_list,
+                     interaction.delete_original_response.await_count, one._client.shown()))
+    assert seen[1] == seen[0]
+    private, _, public = seen[1]
+    assert (len(private), len(public)) == ((1, 0) if busy else (0, 1))
+
+
+@pytest.mark.asyncio
+async def test_a_command_nobody_answered_in_time_is_answered_in_the_channel(held, host, monkeypatch):
+    monkeypatch.setattr(outbound_module, "_COMMAND_WAIT_S", 0.01)
+    host.handle_message = AsyncMock()
+    interaction = slash(held._client.channels[13])
+    await held._run_simple_slash(interaction, "/usage")
+    interaction.delete_original_response.assert_awaited_once()
+    await host.send(CHAT, "late", reply_to="5555")
+    assert [(m["text"], m["quotes"]) for m in held._client.shown()] == [("late", None)]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_answers_the_sessions_command_privately(held, host):
+    async def answer(event):
+        for text in ("first", "second"):
+            result = await host.send_follow_up(host._event_session_key(event), "discord.interaction_token", text)
+            assert result.success, result.error
+        done.set()
+    done, tasks = asyncio.Event(), []
+
+    async def off_the_reader(event):
+        tasks.append(asyncio.create_task(answer(event)))
+    host.handle_message = off_the_reader
+    interaction = slash(held._client.channels[13])
+    await held._run_simple_slash(interaction, "/usage")
+    await asyncio.wait_for(done.wait(), 10)
+    interaction.edit_original_response.assert_awaited_once_with(content="first")
+    interaction.followup.send.assert_awaited_once_with("second", ephemeral=True, wait=True)
+    assert held._client.shown() == []
+    refused = await host.send_follow_up("agent:main:discord:thread:99:99", "discord.interaction_token", "x")
+    assert not refused.success
+
+
+# ---- a link or a Discord connection that is down --------------------------------------------------------------------
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=tmp_path))
+    monkeypatch.setattr(dl, "ledger_enabled", lambda: True)
+
+    def rows():
+        with _holder()._read_ctx() as conn:
+            return [tuple(row) for row in conn.execute("SELECT state, last_error FROM delivery_obligations")]
+    return rows
+
+
+def replaying(host):
+    """The gateway runner's own replay, woken by this host's handshakes."""
+    runner = _ReplayHarness._runner()
+    runner._async_session_store.lookup_by_session_key = AsyncMock(return_value=None)
+    runner.adapters = {Platform.RELAY: host}
+    runner._running, runner._background_tasks = True, set()
+    wire_relay_obligation_replay(runner, host)
+
+
+@pytest.mark.asyncio
+async def test_a_final_reply_the_link_lost_arrives_once_after_the_next_handshake(
+        server, held, host, ledger, monkeypatch):
+    replaying(host)
+    transport, carry_out, frames = host._transport, server.outbound, []
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    monkeypatch.setattr(host, "_send_with_retry", partial(host._send_with_retry, max_retries=0))
+
+    async def link_breaks(link, frame):
+        frames.append(frame["action"]["op"])
+        await link.ws.close()
+        return {"success": False, "error": "never reached Discord"}
+    server.outbound = link_breaks
+    edit = asyncio.create_task(host.edit_message(CHAT, QUESTION, "a preview"))
+    await async_wait_until(lambda: frames, what="the edit")
+    assert not (await edit).success  # skipped: nothing sends it again
+    result, _ = await host.send_final_ledgered(
+        turn(), "agent:main:discord:thread:13:13", "the whole answer", {"thread_id": CHAT}, reply_to=QUESTION)
+    assert not result.success and held._client.shown() == []
+    assert [state for state, _ in ledger()] == ["failed"]
+    _execute("UPDATE delivery_obligations SET updated_at=updated_at-3600")  # the ledger's retry wait has passed
+
+    server.outbound = carry_out
+    for _ in range(2):  # the second handshake finds nothing left to send
+        old = server.link_for(HOST)
+        if old is not None:
+            await old.ws.close()
+        await async_wait_until(lambda: server.link_for(HOST) not in (None, old), what="the next link")
+        await async_wait_until(lambda: ledger()[0][0] == "delivered", what="the replay")
+    [shown] = held._client.shown()
+    assert shown["text"].endswith("the whole answer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", ["gone", "failing"])
+async def test_a_reply_refused_while_discord_is_down_is_retried_on_a_timer(client, held, host, native):
+    """The adapter's own word for it makes the ledger wait for the relay to reconnect, which it never lost."""
+    for one in (native, held):
+        one._client.channels[13].send = AsyncMock(side_effect=ConnectionResetError("reset by peer"))
+        if client == "gone":
+            one._client = None
+    assert dl.is_reconnect_only((await native.send(CHAT, "x")).error)
+    refused = await host.send(CHAT, "x")
+    assert not refused.success and not dl.is_reconnect_only(refused.error)
+    assert BasePlatformAdapter._is_retryable_error(refused.error)
+    typed = await host._transport.send_outbound({"op": "typing", "chat_id": CHAT})
+    assert typed == ({"success": False, "error": refused.error} if client == "gone" else {"success": True})
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_reply_that_outgrows_its_message_loses_nothing(held, host):
+    """A table grows when it becomes a list, so an edit the host thinks fits can be over Discord's limit."""
+    rows = [f"| {n:03} | v{n:03} | w{n:03} |" for n in range(75)]
+    text = "\n".join(["| key | first column | second column |", "|---|---|---|", *rows])
+    assert len(text) < 1900
+    assert len(held.format_message(text)) > held.MAX_MESSAGE_LENGTH
+    consumer = GatewayStreamConsumer(host, CHAT, StreamConsumerConfig(edit_interval=0, buffer_threshold=1, cursor=""))
+    running = asyncio.create_task(consumer.run())
+    consumer.on_delta(text[:200])
+    await async_wait_until(held._client.shown, what="the preview")
+    consumer.on_delta(text[200:])
+    consumer.finish()
+    await asyncio.wait_for(running, 20)
+    shown = "\n".join(m["text"] for m in held._client.shown())
+    assert [n for n in range(75) if f"w{n:03}" not in shown] == []
+
+
+# ---- history, and the switch ----------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_holder_reads_what_it_missed_and_does_not_ask_again_once_answered(held, host, server, tmp_path):
+    held.config.extra["missed_message_backfill"] = {"enabled": True, "channels": ["13"]}
+    channel, taken = held._client.channels[13], []
+    missed = message(channel, id=6000, created_at=datetime.now(UTC))
+    channel._history = [missed]
+    host._start_session_processing = lambda event, _key: taken.append(event.message_id) or True
+    await held._run_missed_message_backfill()
+    await async_wait_until(lambda: taken, what="the missed message on the host")
+    await host.send(CHAT, "the answer", reply_to="6000", metadata={"thread_id": CHAT, "notify": True})
+    held._dedup.discard("6000")  # a restarted holder
+    await held._run_missed_message_backfill()
+    assert taken == ["6000"]
+
+
+@pytest.mark.asyncio
+async def test_without_a_relay_url_nothing_calls_the_connector(server, native, monkeypatch):
+    """Off (no ``gateway.relay_url``) is today's path: no relay adapter, and the native adapter is not wrapped."""
+    calls = []
+    server.outbound = AsyncMock(side_effect=calls.append)
+    monkeypatch.delenv("GATEWAY_RELAY_URL", raising=False)
+    assert register_relay_adapter() is False
+    native._wire_plugin_handlers(native._client)
+    assert (await native.send(CHAT, "x")).success
+    assert (calls, native._client.listeners) == ([], [])
+
+
+def test_a_gateway_does_not_load_the_outbound_half():
+    loaded = subprocess.run(
+        [sys.executable, "-c", "import json, sys, gateway.run, gateway.relay.adapter, plugins.platforms.discord.adapter\n"
+                               "print(json.dumps([m for m in sys.modules if m.startswith('fabric.connector')]))"],
+        capture_output=True, text=True, timeout=120, check=True, cwd=Path(__file__).parents[2])
+    assert json.loads(loaded.stdout.strip().splitlines()[-1]) == []

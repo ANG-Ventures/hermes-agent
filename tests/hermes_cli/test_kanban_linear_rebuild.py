@@ -182,6 +182,10 @@ def _arm_main(argv: list[str]) -> int:
             # the file (enrol and unenrol are DDL), so its value differs; the receipt's signature is still compared
             for receipt in db.get("kanban_initialization", []):
                 receipt["schema_version"] = "<schema cookie>"
+            # pinned exception: this arm makes its board above, before the oracle pins the clock, so the two arms'
+            # creation times can fall on either side of a second
+            for identity in db.get("board_identity", []):
+                identity["created_at"] = "<arm start>"
     out.write_text(json.dumps(trace, sort_keys=True, default=str), encoding="utf-8")
     return 0
 

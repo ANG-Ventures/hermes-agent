@@ -42,6 +42,7 @@ def _turn(agent, prompt, history):
 
 def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    skills_refresh.clear()  # an earlier test's answers: the background pass would scan this test's files too
     monkeypatch.setattr(pb, "get_disabled_skill_names", lambda *_: set())
     pb.clear_skills_system_prompt_cache(clear_snapshot=True)
     return tmp_path / "skills"

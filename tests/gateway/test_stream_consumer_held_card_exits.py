@@ -225,7 +225,8 @@ async def test_a_cancel_masks_a_month_or_table_cell_cut_short_only_beside_a_card
     frames = []
     consumer = _consumer(frames, transport)
     task = await _feed(consumer, ["hello there\n", before, held])
-    assert not any(f.endswith(held) for f in frames)  # held back while it streams
+    # Held back while it streams; a cell under no CVC or expiry label is not.
+    assert any(f.endswith(held) for f in frames) == (held == "| 41" and not masked.endswith("X"))
     # A draft that has shown a frame is sealed with that frame, so the held text goes out only without one.
     await (_cancel if transport == "edit" else _cancel_nothing_acked)(consumer, task)
     assert frames[-1].endswith(masked)
@@ -296,7 +297,7 @@ async def test_a_card_is_found_across_separators_that_are_not_line_breaks(leave)
 async def test_masking_work_at_a_cancel_grows_in_step_with_the_reply(monkeypatch, size):
     """Counted characters, not a clock: the cancel masks a fixed number of times the reply's length."""
     mask, scanned = stream_consumer.mask_reply_text, []
-    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text: (scanned.append(len(text)), mask(text))[1])
+    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text, **kw: (scanned.append(len(text)), mask(text, **kw))[1])
     frames = []
     consumer = _consumer(frames)
     consumer.adapter.MAX_MESSAGE_LENGTH = 1_000_000  # one message, so the whole reply is one buffer

@@ -1881,6 +1881,10 @@ class Mem0MemoryProvider(MemoryProvider):
         except (TypeError, ValueError):
             return 0.95
 
+    def _bgr_dated_status(self, fact: str) -> bool:
+        from .dated_status import is_dated_status
+        return self._truthy((self._config or {}).get("review_refuse_dated_status", False)) and is_dated_status(fact)
+
     @staticmethod
     def _bgr_norm_hash(text: str) -> str:
         import hashlib
@@ -1938,6 +1942,14 @@ class Mem0MemoryProvider(MemoryProvider):
             return {"error": "Refused: the fact looks like it contains a secret ("
                              + ", ".join(sorted(set(hits))) + "). Store a pointer, never the secret.",
                     "verdict": "refused_secret"}
+        # A replayed fact has no reviewer to reword it: it is stored.
+        if self._replay_at is None and self._bgr_dated_status(fact):
+            self._bgr_ledger({"fact": fact, "verdict": "refused_status", "supersedes": supersedes or None})
+            return {"error": "Refused: this is a dated status line, stale within days. Nothing was stored. If part of "
+                             "it is still true in a month (a rule, path, command, id or cause), call again with only "
+                             "that part, worded as a lasting fact."
+                             + (" The older fact named in supersedes is still stored." if supersedes else ""),
+                    "verdict": "refused_status"}
         if (held := self._hold("mem0_remember", {"fact": fact, "supersedes": supersedes})) is not None:
             held["verdict"] = "error" if "error" in held else "held"
             self._bgr_ledger({"fact": fact, "verdict": held["verdict"], "supersedes": supersedes or None})
@@ -1964,7 +1976,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
                 if not supersedes and matched and score >= self._bgr_threshold() and self._replay_at is None:
                     out = {"result": "A near-identical fact is already stored; nothing written. If yours changes "
-                                     "or corrects it, call again with supersedes=<the stored text>.",
+                                     "or corrects it, call again with supersedes=<the stored text>. If yours adds "
+                                     "something it lacks, call again with only that part.",
                            "verdict": "deduped_similar", "matched": matched, "score": round(score, 3)}
                 else:
                     filters = self._write_filters(write_kind="deliberate")

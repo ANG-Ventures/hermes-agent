@@ -9,10 +9,10 @@ profile- and chat-scoped; the only DB writes it relies on are the revision trigg
   read its compact projection fingerprints through a read-only store handle
   (``SessionMaintenance.session_change_window``), diff against the last-broadcast snapshot for that
   profile, and assign a monotonic per-profile ``seq``.
-- A store over 10,000 rows diffs its most recently active rows, and names writes to older rows from the
+- A store over ``MAX_TRACKED_ROWS`` diffs its most recently active rows, and names writes to older rows from the
   trigger-written change journal (the rows each revision bump touched since the last broadcast).
 - Unreadable/foreign DBs, file swaps/restores, bulk changes (> 64 rows), a journal that does not cover the
-  revision span (pruned, or a revision trigger missing on either side), crossing the 10,000-row window, and compression-lineage rotations fall back to ``full_refresh=True``.
+  revision span (pruned, or a revision trigger missing on either side), crossing the ``MAX_TRACKED_ROWS`` window, and compression-lineage rotations fall back to ``full_refresh=True``.
 """
 
 from __future__ import annotations
@@ -28,7 +28,10 @@ from hermes_cli.sqlite_safe_read import UntrackableConnectionError
 from persistence.core.errors import PersistenceError
 from persistence.housekeeping.maintenance import SessionChangeWindow, SessionFingerprint
 
-MAX_TRACKED_ROWS = 10_000
+# Every moved revision reads and hashes this many rows, up to twice a second in a busy gateway: 10,000 rows cost 0.21 CPU
+# seconds a read on a 39,654-session store, 1,000 cost 0.03. The journal names a write to any older row, so the window
+# only has to hold what can change between two reads.
+MAX_TRACKED_ROWS = 1_000
 MAX_DELTA_SESSION_IDS = 64
 
 _MTIME_FALLBACK_TAG = "mtime-fallback"

@@ -69,6 +69,10 @@ Install/update path (Ace 2026-10-03, t_bf20260d): ``_INSTALL_PATHS`` turn on
 ``e2e_upgrade`` and ``bootstrap`` on a pull request. ci.yaml forces both on for
 merge_group, so the merge gate always runs them.
 
+``windows_install`` (t_aca4466c) starts the Windows install + update legs and the
+install.ps1 job on a pull request that touches ``_WINDOWS_INSTALL_PATHS`` or carries
+``run-e2e``. ci.yaml keeps it off on push; windows-install-daily.yml covers main.
+
 ``docker``, ``nix`` and the E2E lanes take most of the larger-runner minutes.
 An ordinary product change does not start them on a pull request. Every push
 to main runs them all (a push has no diff, so every lane is on), so a
@@ -762,9 +766,8 @@ _DOCKER_PATHS = (*_DOCKER_META, *_DEP_MANIFESTS, *_NPM_MANIFESTS, "pm/", "tests/
                  "apps/shared/package.json", "scripts/build/")
 _NIX_LANE_PATHS = (*_NIX_PATHS, *_NIX_FILES, *_DEP_MANIFESTS, *_NPM_MANIFESTS)
 
-# The install/update path (Ace 2026-10-03, t_bf20260d). e2e-upgrade, the
-# Windows install + update E2E legs (both gated on ``e2e_upgrade``) and the
-# Bootstrap installer start on a pull request when the diff touches one of
+# The install/update path (Ace 2026-10-03, t_bf20260d). e2e-upgrade
+# (gated on ``e2e_upgrade``) and the Bootstrap installer start on a pull request when the diff touches one of
 # these, in addition to each lane's own path list above.
 _INSTALL_PATHS = (
     "hermes_cli/update",
@@ -839,6 +842,37 @@ def _is_e2e_upgrade_pr_path(p: str) -> bool:
         or p.startswith(_E2E_UPGRADE_PR_SUITE)
         or p.startswith(_E2E_UPGRADE_PR_CI)
     )
+
+
+# The Windows install + update legs and the install.ps1 job on a pull request (operator
+# ruling 2026-12-25, t_aca4466c): 17 windows-latest jobs, 19,973 job-minutes a week on main
+# pushes with no Windows-only fault in 30 days. Any .ps1 file starts them too.
+_WINDOWS_INSTALL_PATHS = (
+    "hermes_cli/update",
+    "hermes_cli/_update",
+    "hermes_cli/install",
+    "hermes_cli/_install",
+    "hermes_cli/main_install",
+    "hermes_cli/post_update",
+    "hermes_cli/old_updater",
+    "hermes_cli/_old_updater",
+    "hermes_cli/venv_sync",
+    "hermes_cli/source_completion",
+    "hermes_cli/config_migrations",
+    "hermes_cli/plugin_deps_rebuild.py",
+    "hermes_cli/subcommands/update",
+    "hermes_bootstrap",
+    "hermes_agent/__init__.py",
+    "hermes_agent/compat/",
+    "pm/",
+    "scripts/install",
+    "pyproject.toml",
+    "uv.lock",
+    "tests/e2e/core/windows_update/",
+    "scripts/ci/windows_journeys.py",
+    ".github/workflows/windows-install-update-e2e.yml",
+    ".github/actions/setup-pm/",
+)
 
 
 # The macOS + Windows unit lanes (tests-os.yml os-tests, t_04d4944a). On a pull
@@ -1070,6 +1104,9 @@ def classify(files: list[str], run_e2e: bool = False, root: Path | None = None) 
         # explicitly skip mcp catalog here. it's not needed unless those files are modified.
     if files:
         ret["e2e_upgrade"] = run_e2e or any(_is_e2e_upgrade_pr_path(f) for f in files)
+    ret["windows_install"] = run_e2e or not files or any(
+        f.startswith(_WINDOWS_INSTALL_PATHS) or f.endswith(".ps1") for f in files
+    )
     return ret
 
 

@@ -7,7 +7,6 @@ helpers are pure (no I/O).
 import base64
 import functools
 import itertools
-import math
 import os
 import posixpath
 import re
@@ -19,7 +18,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules, read_rules_for_pass
+from agent.file_safety import ReadRules, _guard_homes, get_read_block_error, read_rules
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 import pm
@@ -32,7 +31,11 @@ from terminal_backends.local import (
     _msys_to_windows_path,
 )
 from tools import context as tool_interrupt
+from tools.builtin.files.held_cwd import unknown_cwd_error
 from tools.builtin.files.models import ExecuteResult, SearchMatch, SearchResult, normalize_search_pagination
+from tools.builtin.files.refused import (
+    _SEARCH_SECONDS, SearchCall, _allowed_before, _read_allowed, _Rows, engine_seconds, find_refused_prune,
+    refused_name_globs, rg_refused_args)
 from tools.terminal_tool_guards import _effective_local_run_env
 
 if TYPE_CHECKING:
@@ -200,15 +203,6 @@ _RG_ROW_FLAGS = ["--null", "--crlf", "--no-crlf", "--color=never", "--path-separ
 _LINE_BYTES = 2000
 # Longest path a file can be opened by. A longer "name" is a row that lost its NUL and ran into the next.
 _PATH_BYTES = 4096
-
-
-class _Rows(NamedTuple):
-    """One engine run: its stdout, its stderr, and how it ended."""
-    text: str
-    diagnostics: str
-    exit_code: int
-    limit_reason: Optional[str] = None
-    error: Optional[str] = None  # the reply cannot be read as rows at all
 
 
 def _head_records(limit: int, nul: bool) -> str:
@@ -593,12 +587,11 @@ def _match_window(segment: str, half: int, span: int) -> Optional[str]:
     return lead + before[-half:] + after[:2 * half - min(len(before), half)] + "..."
 
 
-def _parse_search_output(rows: _Rows, output_mode: str, limit: int, offset: int,
-                         context: int, warning: Optional[str] = None,
-                         fetch_limit: Optional[int] = None, root: str = "", *,
-                         diagnosed: _Diagnostics,
+def _parse_search_output(rows: _Rows, records: list[tuple[str, str]], unreadable: int, output_mode: str,
+                         limit: int, offset: int, context: int, warning: Optional[str] = None,
+                         fetch_limit: Optional[int] = None, *, diagnosed: _Diagnostics,
                          rejected_input: Callable[[], Optional[str]]) -> SearchResult:
-    """Parse rg/grep rows into a SearchResult (shared by both engines).
+    """Turn what ``_read_allowed`` kept of an rg/grep run into a SearchResult (shared by both engines).
     Exit codes: 0=matches, 1=none, 2=error — but both tools return 2 on PARTIAL
     errors (one unreadable file), so an error is surfaced only when exit==2 AND no
     usable payload remains. ``warning`` is attached to files_only/content results.
@@ -613,7 +606,7 @@ def _parse_search_output(rows: _Rows, output_mode: str, limit: int, offset: int,
         return SearchResult(total_count=0, error=(
             "Search failed: this backend's grep has no --null option, so file names cannot be told apart "
             "from matches safely. Install ripgrep there."))
-    if rows.exit_code == 2 and not rows.text:
+    if rows.exit_code == 2 and not records and not unreadable:
         if diagnosed.permission_only:
             # Pure unreadable-path failure: rg read nothing but the invocation was
             # sound. Degrade to an explicit empty result instead of failing.
@@ -635,12 +628,11 @@ def _parse_search_output(rows: _Rows, output_mode: str, limit: int, offset: int,
     cut_short = bool(limit_reason) or rows.exit_code == 141
     # The pipeline fetches one row past the page, so a longer list means more exist.
     if output_mode == "files_only":
-        names = _split_names(rows.text)
+        names = [name for name, _ in records]
         return SearchResult(
             files=names[offset:offset + limit], total_count=len(names),
             truncated=len(names) > offset + limit or bool(limit_reason) or rows.exit_code == 141,
             limit_reason=limit_reason, warning=warning, skipped_count=skipped)
-    records, unreadable = _split_rows(rows.text, root)
     cut_short = cut_short or (fetch_limit is not None and len(records) + unreadable >= fetch_limit)
     if output_mode == "count":
         counted = [(path, int(n)) for path, n in records if n.isdigit()]
@@ -696,12 +688,6 @@ def named_files(paths: list[str], number: bool = True) -> str:
     return ", ".join(shown) + (more if extra > 0 else "")
 
 
-# Kept out of every hint probe to save work: the names ``_read_refused`` refuses anywhere. It is the rule,
-# and drops what gets past this (a ``file_glob`` outranks a file type).
-# A file type, not a glob: a glob would also skip a readable folder of that name (a ``.env`` virtualenv).
-_HINT_REFUSED_TYPE = " ".join(
-    f"--type-add 'refusedenv:{re.sub('[a-z]', lambda c: f'[{c[0]}{c[0].upper()}]', name)}'"
-    for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES)) + " --type-not refusedenv"
 _HIDDEN_MATCH_BOUND = 1000  # files; a list this long proves nothing about the rest
 
 
@@ -722,12 +708,6 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
-def unknown_cwd_error(path: str) -> str:
-    return (f"The working directory on the active terminal backend is not known (it did not report its home directory, "
-            f"or the one it named is not where ~ leads), so {path!r} was not searched. cd to a directory with the "
-            f"terminal tool first.")
-
-
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -739,9 +719,10 @@ class Searcher:
     def search(self, pattern: str, path: str = ".", target: str = "content",
                file_glob: Optional[str] = None, limit: int = 50, offset: int = 0,
                output_mode: str = "content", context: int = 0,
-               order: str = "discovery") -> SearchResult:
+               order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
         """Search for content (regex, ``target="content"``) or files (glob,
-        ``target="files"``)."""
+        ``target="files"``). Paths that ``call`` refuses leave no trace in the result."""
+        call = call or SearchCall()
         offset, limit = normalize_search_pagination(offset, limit)
         if target == "files" and order not in {"discovery", "modified"}:
             return SearchResult(
@@ -758,15 +739,15 @@ class Searcher:
         if "not_found" in exists_probe:
             # Models often pass several paths in one string: search the parts that exist.
             multi = self._try_multi_path_search(
-                pattern, path, target, file_glob, limit, offset, output_mode, context, order)
+                pattern, path, target, file_glob, limit, offset, output_mode, context, order, call)
             if multi is not None:
                 return multi
             return self._path_not_found_result(path)
         result = self._dispatch_search(pattern, path, target, file_glob, limit, offset,
-                                       output_mode, context, order)
+                                       output_mode, context, order, call)
         # Uncut answers get this from the tool's ``complete`` line, which a warning would suppress.
         if target != "files" and (result.truncated or offset):
-            self._add_hidden_note(result, pattern, path, file_glob)
+            self._add_hidden_note(result, pattern, path, file_glob, call)
         exclusions = self._macos_search_exclusions(path)
         if exclusions and not result.error:
             skipped = ", ".join(item.split("/")[-1] for item in exclusions)
@@ -924,24 +905,29 @@ class Searcher:
                 _rows_command(f"{enter}{' '.join(words)} | {_head_records(fetch_limit, nul)}"), timeout=timeout)
         return _read_rows(result, tool="rg")
 
-    def _rg_hint_counts(self, words: list[str], limit: int, timeout: int) -> tuple[dict[str, int], int]:
+    def _rg_hint_counts(self, words: list[str], limit: int, timeout: int,
+                        call: Optional[SearchCall] = None) -> tuple[dict[str, int], int]:
         """``({path: count}, exit code)`` of an rg count run: the first ``limit`` files the read rules allow.
         Refused files are dropped before the cut, and a longer list is read when they took places in it,
-        so a match in a refused file does not decide which allowed files are kept."""
+        so a match in a refused file does not decide which allowed files are kept. It ends after ``timeout``
+        seconds, or by the deadline of the ``call`` it belongs to."""
+        call = call or SearchCall()
+        if call.expired():
+            return {}, 124
         rg, *args = words
         words = [rg, *_RG_ROW_FLAGS, *args]
-        fetch, deadline = limit, time.monotonic() + timeout
+        fetch, deadline = limit, min(time.monotonic() + timeout, call.deadline)
         while True:
-            rows = self._run_rg_rows(words, fetch, max(1, math.ceil(deadline - time.monotonic())))
+            rows = self._run_rg_rows(words, fetch, engine_seconds(deadline, timeout))
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            rules = read_rules_for_pass() if records else None  # after this run's output, so it is never older than what it judges
-            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path, rules)]
-            if len(allowed) >= limit or len(records) + unreadable < fetch:
+            readable, checked = _allowed_before(deadline, records, call, lambda path: self.read_refused(path, call.rules))
+            allowed = [(path, int(n)) for path, n in readable if n.isdigit()]
+            if checked and (len(allowed) >= limit or len(records) + unreadable < fetch):
                 return dict(allowed[:limit]), rows.exit_code
-            if time.monotonic() >= deadline:
-                return dict(allowed), 124
+            if not checked or time.monotonic() >= deadline:
+                return dict(allowed[:limit]), 124
             fetch *= 4
 
     def _quote_executable(self, executable: str) -> str:
@@ -1033,6 +1019,10 @@ class Searcher:
             out.extend(["--glob", self.shell.quote(f"!{item}/**")])
         return out
 
+    def _refused_below(self, root: str, call: SearchCall) -> Optional[list[str]]:
+        """``refused_below``, or nothing for a caller that brings no read rules."""
+        return call.below(self.shell, root) if call.refused else []
+
     def _path_exists_probe(self, path: str) -> ExecuteResult:
         """Existence probe; stdout contains "exists" or "not_found" (or the probe's
         ``cwd_error`` when the exec wrapper itself failed)."""
@@ -1049,10 +1039,11 @@ class Searcher:
 
     def _dispatch_search(self, pattern: str, path: str, target: str,
                          file_glob: Optional[str], limit: int, offset: int,
-                         output_mode: str, context: int, order: str = "discovery") -> SearchResult:
+                         output_mode: str, context: int, order: str = "discovery",
+                         call: Optional[SearchCall] = None) -> SearchResult:
         if target == "files":
-            return self._search_files(pattern, path, limit, offset, order)
-        return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
+            return self._search_files(pattern, path, limit, offset, order, call)
+        return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context, call)
 
     def whole_names(self, folder: str, refused: Callable[[str], bool], first: Optional[int] = None,
                     cwd: Optional[str] = None) -> list[str]:
@@ -1100,7 +1091,7 @@ class Searcher:
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
                                file_glob: Optional[str], limit: int, offset: int,
                                output_mode: str, context: int,
-                               order: str = "discovery") -> Optional[SearchResult]:
+                               order: str, call: SearchCall) -> Optional[SearchResult]:
         """Recover a not-found ``path`` that is really several paths in one string.
         Commas explicitly delimit paths (internal spaces preserved); without commas
         split on whitespace. Search every existing part, merge, and note skipped
@@ -1125,21 +1116,22 @@ class Searcher:
         if target == "files":
             # One global traversal across roots so modified ordering and pagination
             # are exact; root admission wraps the actual rg/find invocation.
-            merged = self._search_files(pattern, existing, limit, offset, order)
+            merged = self._search_files(pattern, existing, limit, offset, order, call)
             children = [merged]
         else:
             merged, children = SearchResult(), []
             for root in existing:
-                sub = self._search_content(pattern, root, file_glob, limit, offset, output_mode, context)
+                sub = self._search_content(pattern, root, file_glob, limit, offset, output_mode, context, call)
                 if sub.error:
                     return sub
-                self._add_hidden_note(sub, pattern, root, file_glob)
+                self._add_hidden_note(sub, pattern, root, file_glob, call)
                 children.append(sub)
                 merged.matches.extend(sub.matches)
                 merged.files.extend(sub.files)
                 merged.counts.update(sub.counts)
                 merged.total_count += sub.total_count
                 merged.truncated = merged.truncated or sub.truncated
+                merged.limit_reason = merged.limit_reason or sub.limit_reason
             merged.matches = merged.matches[:limit]
             merged.files = merged.files[:limit]
         note = f"path contained {len(parts)} entries; searched {len(existing)} that exist"
@@ -1182,7 +1174,8 @@ class Searcher:
                "(or pass a simpler substring)."),
     )
 
-    def _zero_match_probe(self, pattern: str, path: str, file_glob: Optional[str]) -> Optional[str]:
+    def _zero_match_probe(self, pattern: str, path: str, file_glob: Optional[str],
+                          call: Optional[SearchCall] = None) -> Optional[str]:
         """Steering hint for a 0-match content search, or None: a bare zero gives the
         model nothing to act on, so run cheap count-only rg probes (case-insensitive,
         hidden/ignored, fixed-string) and report the first that hits."""
@@ -1191,7 +1184,10 @@ class Searcher:
             return None
         rg = self._quote_executable(rg_executable)
         has_meta = bool(re.search(r"[.\[\](){}?*+^$\\|]", pattern))
-        glob_expr = f" --glob {self.shell.quote(file_glob)}" if file_glob else ""
+        call = call or SearchCall()
+        glob_expr = self._hint_globs(path, file_glob, call)
+        if glob_expr is None:
+            return None
         for flags, template in self._ZERO_MATCH_PROBES:
             if flags == "-F" and not has_meta:
                 continue
@@ -1202,12 +1198,21 @@ class Searcher:
             else:
                 glob_expr_probe = glob_expr
             # --with-filename: for a single file rg prints a bare count, with no path to check.
-            probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe, _HINT_REFUSED_TYPE,
+            probe_words = [rg, flags, "--count-matches", "--with-filename", glob_expr_probe,
                            "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
-            counts, _code = self._rg_hint_counts(probe_words, 50, timeout=30)
+            counts, _code = self._rg_hint_counts(probe_words, 50, timeout=30, call=call)
             if counts:
                 return template.format(paths=named_files(sorted(counts), number=False))
         return None
+
+    def _hint_globs(self, path: str, file_glob: Optional[str], call: SearchCall) -> Optional[str]:
+        """The caller's ``file_glob`` and what keeps a hint probe out of the refused places below ``path``;
+        None when ``path`` itself is refused."""
+        skip = call.below(self.shell, path)
+        if skip is None:
+            return None
+        args = rg_refused_args(self.shell, {self._unquoted(self.shell.quote_native(path)): skip}, file_glob)
+        return " ".join([f" --glob {self.shell.quote(file_glob)}" if file_glob else "", *args])
 
     def read_refused(self, path: str, rules: Optional[ReadRules] = None) -> bool:
         """Whether the read rules refuse ``path`` (as the search backend names it), now. A hint must
@@ -1229,21 +1234,19 @@ class Searcher:
         return list(itertools.islice(itertools.filterfalse(self.read_refused, paths), 5))
 
     def may_open(self, path: str) -> bool:
-        """Whether ``path`` is there and the read rules allow it. A link to nothing counts as refused: a profile
-        is known by its folder, so what the link leads to can only be judged while that exists: it is looked
-        for before and after the rules are asked."""
-        def there() -> bool:
-            return not self.shell.host_fs or os.path.exists(self.shell.native_path(path))
+        """Whether to open ``path``, a look-alike of the name that was typed: it is there, it is no link, and the
+        read rules allow it. A link can lead to a refused file only while it is opened, too briefly for any check
+        to see. A profile is known by its folder, so a file is looked for before and after the rules are asked."""
+        if not self.shell.host_fs:
+            # The answer is a word: a backend that fails can give any exit code, and then the path counts as a link.
+            asked = f"if [ -L {self.shell.quote(path)} ]; then echo link; else echo plain; fi"
+            return not self.read_refused(path) and self.shell.run(asked).stdout.split()[-1:] == ["plain"]
+        native = self.shell.native_path(path)
 
-        return there() and not self.read_refused(path) and there()
+        def plain() -> bool:
+            return os.path.exists(native) and not os.path.islink(native)
 
-    def read_judged(self, path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
-        """``read(path)``, and whether the read rules refuse that file. Asked before and after the read, so a link
-        or a profile that changes meanwhile is caught, and on both spellings a mounted path has."""
-        spellings = {path, self.shell.expand_path(path)}
-        before = any(map(self.read_refused, spellings))
-        found = read(path)
-        return found, before or any(map(self.read_refused, spellings))
+        return plain() and not self.read_refused(path) and plain()
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal
@@ -1259,7 +1262,8 @@ class Searcher:
         return not posixpath.isabs(home) or home == root or home.startswith(root.rstrip("/") + "/")
 
     def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str],
-                            shown: Collection[str] = (), timeout: int = 30) -> Optional[dict[str, int]]:
+                            shown: Collection[str] = (), timeout: int = 30,
+                            call: Optional[SearchCall] = None) -> Optional[dict[str, int]]:
         """Matching-line count per file that the default skip of hidden and gitignored files left out of
         ``shown`` (heavyweight trees still pruned), from bounded count-only rg runs; None without rg, past
         the bound, or at a home folder. Files the read rules refuse are left out without a trace.
@@ -1269,13 +1273,16 @@ class Searcher:
         path = self.shell.expand_path(path)  # the same backend root the primary search used (~ included)
         if not rg_executable or self._holds_user_home(path):
             return None
-        glob_expr = f" --glob {self.shell.quote(file_glob)}" if file_glob else ""
+        call = call or SearchCall()
+        glob_expr = self._hint_globs(path, file_glob, call)
+        if glob_expr is None:
+            return None
 
         def matching(flags: str) -> Optional[dict[str, int]]:
             words = [self._quote_executable(rg_executable), flags, "--count --with-filename",
-                     f"{glob_expr} {self._search_prune_glob_args()}", _HINT_REFUSED_TYPE,
+                     f"{glob_expr} {self._search_prune_glob_args()}",
                      "-e", self.shell.quote(pattern, translate_path=False), "--", self.shell.quote_native(path)]
-            counts, code = self._rg_hint_counts(words, _HIDDEN_MATCH_BOUND, timeout)
+            counts, code = self._rg_hint_counts(words, _HIDDEN_MATCH_BOUND, timeout, call)
             return counts if code in (0, 1) and len(counts) < _HIDDEN_MATCH_BOUND else None
 
         everywhere = matching("--hidden --no-ignore")
@@ -1291,7 +1298,8 @@ class Searcher:
             left_out = {p: n for p, n in left_out.items() if p not in visible}
         return left_out
 
-    def _add_hidden_note(self, result: SearchResult, pattern: str, path: str, file_glob: Optional[str]) -> None:
+    def _add_hidden_note(self, result: SearchResult, pattern: str, path: str, file_glob: Optional[str],
+                         call: SearchCall) -> None:
         """Name the hidden or gitignored matching files on an answer that gets no ``complete`` line
         (cut, a later page, or one of several folders). Zero-match answers have their own hint."""
         if (result.error or result.limit_reason or not result.total_count
@@ -1299,7 +1307,7 @@ class Searcher:
             return
         shown = {m.path for m in result.matches} | set(result.files) | set(result.counts)
         try:
-            left_out = self.hidden_match_counts(pattern, path, file_glob, shown=shown or {""}, timeout=2)
+            left_out = self.hidden_match_counts(pattern, path, file_glob, shown=shown or {""}, timeout=2, call=call)
         except Exception:  # health: allow BLE001 -- advisory hint probe must never fail a completed search
             return
         if left_out:
@@ -1353,7 +1361,7 @@ class Searcher:
             filtered.append(item_path)
         return filtered
 
-    def _filter_gitignored_paths(self, paths: list[str], root: str) -> list[str]:
+    def _filter_gitignored_paths(self, paths: list[str], root: str, call: SearchCall) -> list[str]:
         """Drop paths ignored by git when *root* is inside a git worktree.
 
         ``-c core.fsmonitor=false`` is a security override, not a preference: git runs
@@ -1366,7 +1374,7 @@ class Searcher:
         lookup_cwd = self.shell.lookup_cwd()  # ``git -C <root>``: the answer does not depend on the session directory
         probe = self.shell.run(
             f"git -c core.fsmonitor=false -C {escaped_root} rev-parse --is-inside-work-tree >/dev/null 2>&1",
-            cwd=lookup_cwd, timeout=10,
+            cwd=lookup_cwd, timeout=call.seconds(10),
         )
         if probe.exit_code != 0:
             return paths
@@ -1374,25 +1382,28 @@ class Searcher:
         result = self.shell.run(
             f"{_SWAP_NUL_NEWLINE} | git -c core.fsmonitor=false -C {escaped_root} check-ignore -z --stdin"
             f" | {_SWAP_NUL_NEWLINE}",
-            cwd=lookup_cwd, timeout=10,
+            cwd=lookup_cwd, timeout=call.seconds(10),
             stdin_data=_swapped_names(paths),
         )
         ignored = {name.replace("\0", "\n") for name in result.stdout.split("\n")}
         return [item_path for item_path in paths if item_path not in ignored]
 
-    def _sort_paths_by_mtime(self, paths: list[str]) -> list[str]:
-        """Sort paths newest-first using metadata from the active backend."""
+    def _sort_paths_by_mtime(self, paths: list[str], call: SearchCall) -> tuple[list[str], Optional[str]]:
+        """``(paths newest-first by the backend's metadata, "search_timeout" if the time ran out on the way)``.
+        The loop ends itself just before the deadline: a command that has to be killed runs past it."""
         if len(paths) < 2:
-            return paths
-
+            return paths, None
+        if not (seconds := call.seconds(60) - 1):
+            return paths, "search_timeout"
         script = (
-            f"{_SWAP_NUL_NEWLINE} | while IFS= read -r -d '' item || [ -n \"$item\" ]; do "
+            f"__end=$((SECONDS + {seconds})); {_SWAP_NUL_NEWLINE} | "
+            "while [ $SECONDS -lt $__end ] && { IFS= read -r -d '' item || [ -n \"$item\" ]; }; do "
             'mtime="$(stat -c%Y "$item" 2>/dev/null '
             '|| stat -f%m "$item" 2>/dev/null || true)"; '
             "printf '%s\\n' \"${mtime:-0}\"; "
             "done"
         )
-        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=60,
+        result = self.shell.run(script, cwd=self.shell.lookup_cwd(), timeout=call.seconds(60),
                                 stdin_data=_swapped_names(paths))
 
         mtimes = []
@@ -1401,18 +1412,15 @@ class Searcher:
                 mtimes.append(float(line))
             except ValueError:
                 mtimes.append(0.0)
-        # A path can disappear between traversal and stat. Keep such paths at
-        # the end, preserving their existing relative order as a stable fallback.
+        # A path can disappear between traversal and stat, or its turn never come. Keep such
+        # paths at the end, preserving their existing relative order as a stable fallback.
+        limit_reason = "search_timeout" if len(mtimes) < len(paths) or result.exit_code == 124 else None
         mtimes.extend([0.0] * (len(paths) - len(mtimes)))
-        return [
-            item
-            for _, item in sorted(
-                zip(mtimes, paths), key=lambda pair: pair[0], reverse=True
-            )
-        ]
+        ranked = sorted(zip(mtimes, paths), key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in ranked], limit_reason
 
     def _search_directories_with_find(
-        self, pattern: str, path: str, fetch_limit: int
+        self, pattern: str, path: str, fetch_limit: int, call: SearchCall
     ) -> tuple[list[str], Optional[str]]:
         """Return matching descendant directories using find, if available.
 
@@ -1434,10 +1442,12 @@ class Searcher:
         escaped_pattern = self.shell.quote(pattern)
         q_roots = [escaped_path]
         hidden_prune = self._hidden_prune_expr(q_roots)
+        if skip := self._refused_below(path, call):
+            hidden_prune = f"{find_refused_prune(self.shell, {path: skip})} -o {hidden_prune}"
         base = f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d ! -name '.*' -name {escaped_pattern}"
         result = self.shell.run(
             _rows_command(f"{base} -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | {_SWAP_NUL_NEWLINE}"),
-            cwd=lookup_cwd, timeout=30)
+            cwd=lookup_cwd, timeout=min(30, engine_seconds(call.deadline, 30)))
         if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
             return [], None
         rows = _read_rows(result)
@@ -1445,7 +1455,8 @@ class Searcher:
 
         if not dirs and not limit_reason:
             # Try without -printf (BSD find compatibility -- macOS)
-            rows = _read_rows(self.shell.run(_rows_command(f"{base} -print0"), cwd=lookup_cwd, timeout=30))
+            rows = _read_rows(self.shell.run(_rows_command(f"{base} -print0"), cwd=lookup_cwd,
+                                             timeout=min(30, engine_seconds(call.deadline, 30))))
             dirs, limit_reason = _split_names(rows.text), rows.limit_reason
 
         if dirs:
@@ -1453,14 +1464,26 @@ class Searcher:
             # any other hidden descendants stay invisible, matching rg.
             if self._root_under_hidden_dir(path):
                 dirs = self._filter_hidden_descendants(dirs, Path(path))
-            dirs = self._filter_gitignored_paths(dirs, path)
-        return self._sort_paths_by_mtime(dirs)[:fetch_limit], limit_reason
+            dirs = self._filter_gitignored_paths(dirs, path, call)
+        # Checked before they are sorted: a sort that uses up the time then costs the order, not the folders.
+        allowed, checked = _allowed_before(call.deadline, [(name, "") for name in dirs], call, call.refuses)
+        dirs, sort_reason = self._sort_paths_by_mtime([name for name, _ in allowed], call)
+        return dirs[:fetch_limit], limit_reason or (sort_reason if checked else "search_timeout")
+
+    @staticmethod
+    def _admitted(keys: tuple[tuple[str, str, str], ...], call: SearchCall) -> bool:
+        """``_acquire_filename_search_roots``. The wait for another search is not part of this one's time."""
+        asked = time.monotonic()
+        admitted = _acquire_filename_search_roots(keys)
+        call.deadline += time.monotonic() - asked
+        return admitted
 
     def _search_files(self, pattern: str, path: str | list[str], limit: int, offset: int,
-                      order: str = "discovery") -> SearchResult:
+                      order: str = "discovery", call: Optional[SearchCall] = None) -> SearchResult:
         """Search for files by name (glob-like) across one or more roots: rg --files,
         else a bounded find. ``order``: "discovery" (fast, bounded) or "modified"
         (exact global newest-first; needs rg 14+ or GNU find)."""
+        call = call or SearchCall()
         search_pattern = pattern if (not pattern.startswith('**/') and '/' not in pattern) \
             else pattern.split('/')[-1]
         roots = [path] if isinstance(path, str) else path
@@ -1469,6 +1492,11 @@ class Searcher:
         heavy = _heavy_filename_root(self.shell.env, roots, self.shell.cwd)
         if heavy:
             return SearchResult(error=_HEAVY_FILENAME_ROOT_REFUSAL.format(root=heavy))
+        skip = {root: places for root in roots if (places := self._refused_below(root, call)) is not None}
+        if not skip:
+            return SearchResult()
+        if len(skip) < len(roots):
+            path = roots = list(skip)
 
         # Prefer ripgrep: bounded parallel traversal with ignore semantics. Resolve
         # the engine and exact-order capability BEFORE admission so a queued request
@@ -1480,11 +1508,11 @@ class Searcher:
                 if capability_error:
                     return SearchResult(error=capability_error)
             keys = _filename_search_root_keys(self.shell.env, roots, self.shell.cwd)
-            if not _acquire_filename_search_roots(keys):
+            if not self._admitted(keys, call):
                 return SearchResult(error=_ADMISSION_INTERRUPTED_ERROR)
             try:
                 return self._search_files_rg(search_pattern, path, limit, offset, order,
-                                             rg_executable=rg_executable)
+                                             rg_executable=rg_executable, call=call)
             finally:
                 _release_filename_search_roots(keys)
 
@@ -1509,6 +1537,9 @@ class Searcher:
         hidden_prune = f" {self._hidden_prune_expr(q_roots)} -o"
         protected_paths = [absolute for _r, _rel, absolute in self._effective_macos_search_exclusions(roots)]
         protected_prune = f" {self._prune_expr(protected_paths)} -o" if protected_paths else ""
+        if call.refused:
+            in_find = {root: skip[given] for root, given in zip(find_roots, roots)}
+            protected_prune += f" {find_refused_prune(self.shell, in_find)} -o"
         fetch_limit = offset + limit + 1
         # ``-H`` follows a symlink handed in as an OPERAND, and only an operand: without
         # it ``find <link> -type f`` tests the link itself, so ``target="files"`` listed
@@ -1530,45 +1561,53 @@ class Searcher:
         base = (f"find -H {' '.join(q_roots)}{protected_prune}{hidden_prune} "
                 f"\\( -type f -o \\( -type d{root_exemptions} \\) \\) "
                 f"! -name '.*' -name {self.shell.quote(search_pattern)}")
-        # Names travel NUL-terminated, swapped to lines for sort and head.
-        if order == "modified":
-            cmd = _rows_command(base + f" -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | "
-                                f"head -n {fetch_limit} | {_SWAP_NUL_NEWLINE}")
-        else:
-            cmd = _rows_command(base + f" -print0 | {_head_records(fetch_limit, True)}")
+
+        def run(fetch: int, timeout: int) -> _Rows:
+            # Names travel NUL-terminated, swapped to lines for sort and head.
+            if order == "modified":
+                cmd = (f"{base} -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | "
+                       f"head -n {fetch} | {_SWAP_NUL_NEWLINE}")
+            else:
+                cmd = f"{base} -print0 | {_head_records(fetch, True)}"
+            return _read_rows(self.shell.run(_rows_command(cmd), timeout=timeout))
+
+        def split(text: str) -> tuple[list[tuple[str, str]], int]:
+            names = _split_names(text)
+            if order == "modified":
+                names = [name.partition(" ")[2] for name in names]
+            if _IS_WINDOWS and self.shell.host_fs:
+                names = [_msys_to_windows_path(name) for name in names]
+            return [(name, "") for name in names], 0
 
         keys = _filename_search_root_keys(self.shell.env, roots, self.shell.cwd)
-        if not _acquire_filename_search_roots(keys):
+        if not self._admitted(keys, call):
             return SearchResult(error=_ADMISSION_INTERRUPTED_ERROR)
         try:
-            result = self.shell.run(cmd, timeout=60)
+            rows, records, _ = _read_allowed(run, split, fetch_limit, call)
         finally:
             _release_filename_search_roots(keys)
-        rows = _read_rows(result)
         if rows.error:
             return SearchResult(error=rows.error)
         limit_reason = rows.limit_reason
         diagnosed = _read_diagnostics(rows.diagnostics, [self._unquoted(root) for root in q_roots])
-        raw_files = _split_names(rows.text)
-        if order == "modified":
-            raw_files = [name.partition(" ")[2] for name in raw_files]
-        failure, partial_warning = _find_exit_verdict(result.exit_code, raw_files, diagnosed,
+        raw_files = [name for name, _ in records]
+        failure, partial_warning = _find_exit_verdict(rows.exit_code, raw_files, diagnosed,
                                                       fetch_limit, order)
         if failure is not None:
             return failure
 
-        if _IS_WINDOWS and self.shell.host_fs:
-            raw_files = [_msys_to_windows_path(file_path) for file_path in raw_files]
         return SearchResult(
             files=raw_files[offset:offset + limit], total_count=len(raw_files),
             truncated=len(raw_files) > offset + limit or bool(limit_reason),
             limit_reason=limit_reason, warning=partial_warning, skipped_count=diagnosed.skipped)
 
     def _search_files_rg(self, pattern: str, path: str | list[str], limit: int, offset: int,
-                         order: str = "discovery", rg_executable: Optional[str] = None) -> SearchResult:
+                         order: str = "discovery", rg_executable: Optional[str] = None,
+                         call: Optional[SearchCall] = None) -> SearchResult:
         """File-name search via ``rg --files`` (respects .gitignore, skips hidden dirs,
         parallel walk). Discovery order stays bounded and fast; exact modification-time
         ordering is explicit because it scans globally."""
+        call = call or SearchCall()
         # Wrap bare names so -g matches at any depth (equivalent to find -name).
         glob_pattern = f"*{pattern}" if ('/' not in pattern and not pattern.startswith('*')) else pattern
         roots = [path] if isinstance(path, str) else path
@@ -1592,6 +1631,10 @@ class Searcher:
             exclusion_terms = [
                 f"--glob {self.shell.quote(f'!{relative}/**')}"
                 for _r, relative, _abs in effective_exclusions]
+        if call.refused:
+            in_rg = {self._unquoted(self.shell.quote_native(root)): self._refused_below(given, call) or []
+                     for root, given in zip(command_roots, roots)}
+            exclusion_terms.append(" ".join(rg_refused_args(self.shell, in_rg, glob_pattern, cwd=scoped_common)))
         exclusion_globs = " ".join(dict.fromkeys(exclusion_terms))
         exclusion_args = f" {exclusion_globs}" if exclusion_globs else ""
         rg_executable = rg_executable or self.shell.resolve_command("rg")
@@ -1607,28 +1650,34 @@ class Searcher:
         # ``--`` terminates options so a dash-prefixed root is never parsed as a flag.
         rg_cmd = (f"{rg} --files {' '.join(_RG_ROW_FLAGS)}{sort_arg} -g {self.shell.quote(glob_pattern)}"
                   f"{exclusion_args} -- {root_args}")
-        result = self._run_rg_rows([rg_cmd], fetch_limit, timeout=60, nul=True, cd=scoped_common)
+
+        def split(text: str) -> tuple[list[tuple[str, str]], int]:
+            names = _split_names(text)
+            if scoped_common:
+                names = [name if posixpath.isabs(name) else posixpath.normpath(posixpath.join(scoped_common, name))
+                         for name in names]
+            return [(name, "") for name in names], 0
+
+        result, records, _ = _read_allowed(
+            lambda fetch, timeout: self._run_rg_rows([rg_cmd], fetch, timeout, nul=True, cd=scoped_common),
+            split, fetch_limit, call)
         if result.error:
             return SearchResult(error=result.error)
         limit_reason = result.limit_reason
 
         diagnosed = _read_diagnostics(
             result.diagnostics, [self._unquoted(self.shell.quote_native(root)) for root in command_roots])
-        all_files = _split_names(result.text)
+        all_files = [name for name, _ in records]
         # Permission-denied diagnostics are partial-success signals independent of
         # the exit code: exit 2 = traversal hit unreadable paths (degrade below),
         # exit 124 = timed out while ALSO skipping them (warning rides along).
         skipped = diagnosed.skipped if diagnosed.permission_only else 0
         permission_only = result.exit_code == 2 and diagnosed.permission_only
         warning = _prepend_skipped_paths_warning(skipped, None)
-        if scoped_common:
-            all_files = [
-                f if posixpath.isabs(f) else posixpath.normpath(posixpath.join(scoped_common, f))
-                for f in all_files]
         bounded_sigpipe = result.exit_code == 141 and len(all_files) >= fetch_limit
         if (result.exit_code not in {0, 1, 124} and not bounded_sigpipe
                 and not permission_only):
-            detail = (self._rejected_input([rg, "--no-config"], None, glob_pattern) if result.exit_code == 2
+            detail = (self._rejected_input([rg, "--no-config"], None, glob_pattern, call) if result.exit_code == 2
                       else None) or _engine_failure(result.exit_code)
             if order == "modified":
                 # ripgrep 14+ was already verified by the capability gate, so this
@@ -1646,32 +1695,38 @@ class Searcher:
         # as a coherent page. Only the single-root path supplements (a multi-root
         # walk is already the merged view across roots).
         if limit_reason != "search_timeout" and isinstance(path, str):
-            dirs, directory_limit_reason = self._search_directories_with_find(glob_pattern, path, fetch_limit)
+            dirs, directory_limit_reason = self._search_directories_with_find(
+                glob_pattern, path, fetch_limit, call)
             if dirs:
                 existing = set(all_files)
-                merged_entries = self._sort_paths_by_mtime(
-                    all_files + [d for d in dirs if d not in existing])
-                # Under exact modified order rg is authoritative for files;
-                # the merged view keeps the newest-first contract globally.
-                all_files = merged_entries
-                limit_reason = limit_reason or directory_limit_reason
+                # rg is authoritative for files; the merged view is newest-first globally.
+                all_files, sort_reason = self._sort_paths_by_mtime(
+                    all_files + [d for d in dirs if d not in existing], call)
+                directory_limit_reason = directory_limit_reason or sort_reason
+            limit_reason = limit_reason or directory_limit_reason
         if permission_only and not all_files:
-            return SearchResult(files=[], total_count=0,
-                                warning=f"{warning} {_PERMISSION_SEARCH_HINT}", skipped_count=skipped)
+            warning = f"{warning} {_PERMISSION_SEARCH_HINT}"
         return SearchResult(
             files=all_files[offset:offset + limit], total_count=len(all_files),
             truncated=len(all_files) > offset + limit or bool(limit_reason),
             limit_reason=limit_reason, warning=warning, skipped_count=skipped)
 
     def _search_content(self, pattern: str, path: str, file_glob: Optional[str],
-                        limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
+                        limit: int, offset: int, output_mode: str, context: int,
+                        call: Optional[SearchCall] = None) -> SearchResult:
         """Content search: rg, else grep; attaches zero-match steering hints."""
+        call = call or SearchCall()
+        skip = self._refused_below(path, call)
+        if skip is None:
+            return SearchResult()
         used_rg = self.shell.has_command('rg')
         if used_rg:
             result = self._search_with_rg(pattern, path, file_glob, limit, offset, output_mode, context,
-                                          rg_executable=self.shell.resolve_command("rg") or "rg")
+                                          rg_executable=self.shell.resolve_command("rg") or "rg", call=call,
+                                          skip=skip)
         elif self.shell.has_command('grep'):
-            result = self._search_with_grep(pattern, path, file_glob, limit, offset, output_mode, context)
+            result = self._search_with_grep(pattern, path, file_glob, limit, offset, output_mode, context, call,
+                                            skip)
         else:
             return SearchResult(
                 error="Content search requires ripgrep (rg) or grep. "
@@ -1679,7 +1734,7 @@ class Searcher:
         if (not result.error and result.total_count == 0
                 and not result.matches and not result.files and not result.counts):
             try:
-                hint = self._zero_match_probe(pattern, path, file_glob)
+                hint = self._zero_match_probe(pattern, path, file_glob, call)
             except Exception:  # health: allow BLE001 -- advisory hint probe must never fail a completed search
                 hint = None
             if hint:
@@ -1693,7 +1748,7 @@ class Searcher:
     def _run_search_pipeline(self, cmd_parts: list[str], output_mode: str, limit: int,
                              offset: int, context: int, warning: Optional[str] = None,
                              line_cap: bool = False, count_cmd: str = "", *, root: str,
-                             pattern: str, file_glob: Optional[str]) -> SearchResult:
+                             pattern: str, file_glob: Optional[str], call: SearchCall) -> SearchResult:
         """Run ``cmd_parts | head -n <fetch_limit>`` under pipefail and parse. Extra
         rows report the true total (context mode also emits "--" separators, so
         grab 200 more). pipefail keeps the engine's exit 2 alive across ``| head``
@@ -1702,44 +1757,56 @@ class Searcher:
         single-line matches at the pipe layer, past the longest path so the NUL behind the name
         survives; skipped for files_only/count where lines are paths/counts. ``root`` is the search root
         as the engine prints it in front of every path; ``pattern`` and ``file_glob`` are the caller's, to
-        check on their own if the engine fails."""
+        check on their own if the engine fails. Rows of refused files are dropped by ``_read_allowed``."""
         fetch_limit = limit + offset + 1 + (200 if context > 0 else 0)
         nul = output_mode == "files_only"
-        if line_cap:  # grep/find pipelines: shell only, with the column cap
-            pipeline = f"{' '.join(cmd_parts)} | {_head_records(fetch_limit, nul or bool(count_cmd))}"
-            if count_cmd:  # BSD ``grep -c`` ignores --null: name the files, then count each one
-                # A count that fails is ``?``: the row is left out and reported, never paired with the next name.
-                pipeline += (f" | while IFS= read -r -d '' __f; do __n=$({count_cmd} \"$__f\" 2>/dev/null); "
-                             "printf '%s\\000%s\\n' \"$__f\" \"${__n:-?}\"; done")
-            elif not nul:
-                pipeline += f" | LC_ALL=C cut -b1-{_PATH_BYTES + _LINE_BYTES}"
-            rows = _read_rows(self.shell.run(_rows_command(pipeline), timeout=60))
-        else:
-            rows = self._run_rg_rows(cmd_parts, fetch_limit, timeout=60, nul=nul)
+
+        def run(fetch: int, timeout: int) -> _Rows:
+            nonlocal cmd_parts
+            if line_cap:  # grep/find pipelines: shell only, with the column cap
+                pipeline = f"{' '.join(cmd_parts)} | {_head_records(fetch, nul or bool(count_cmd))}"
+                if count_cmd:  # BSD ``grep -c`` ignores --null: name the files, then count each one
+                    # A count that fails is ``?``: the row is left out and reported, never paired with the next name.
+                    pipeline += (f" | while IFS= read -r -d '' __f; do __n=$({count_cmd} \"$__f\" 2>/dev/null); "
+                                 "printf '%s\\000%s\\n' \"$__f\" \"${__n:-?}\"; done")
+                elif not nul:
+                    pipeline += f" | LC_ALL=C cut -b1-{_PATH_BYTES + _LINE_BYTES}"
+                return _read_rows(self.shell.run(_rows_command(pipeline), timeout=timeout))
+            rows = self._run_rg_rows(cmd_parts, fetch, timeout, nul=nul)
             # fork (#615): belt-and-braces — rg rejected PCRE2-only syntax the detector
             # does not know; retry once on the PCRE2 engine instead of surfacing a parse error.
             if "--pcre2" not in cmd_parts and _is_pcre2_only_syntax_error(rows.diagnostics):
                 cmd_parts = [cmd_parts[0], "--pcre2", *cmd_parts[1:]]
-                rows = self._run_rg_rows(cmd_parts, fetch_limit, timeout=60, nul=nul)
+                rows = self._run_rg_rows(cmd_parts, fetch, timeout, nul=nul)
+            return rows
+
+        def split(text: str) -> tuple[list[tuple[str, str]], int]:
+            if nul:
+                return [(name, "") for name in _split_names(text)], 0
+            return _split_rows(text, "" if line_cap else root)
+
+        rows, records, unreadable = _read_allowed(run, split, fetch_limit, call)
 
         def rejected_input() -> Optional[str]:
             if line_cap:  # grep reads every --include glob, and ``(?i)`` became its -i
-                return self._rejected_input(["grep", "-E"], pattern.removeprefix("(?i)"), None)
+                return self._rejected_input(["grep", "-E"], pattern.removeprefix("(?i)"), None, call)
             flags = [flag for flag in ("--pcre2", "--multiline") if flag in cmd_parts]
-            return self._rejected_input([cmd_parts[0], "--no-config", *flags], pattern, file_glob)
+            return self._rejected_input([cmd_parts[0], "--no-config", *flags], pattern, file_glob, call)
 
-        return _parse_search_output(rows, output_mode, limit, offset, context, warning=warning,
-                                    fetch_limit=fetch_limit, root="" if line_cap else root,
+        return _parse_search_output(rows, records, unreadable, output_mode, limit, offset, context,
+                                    warning=warning, fetch_limit=fetch_limit,
                                     diagnosed=_read_diagnostics(rows.diagnostics, [root]),
                                     rejected_input=rejected_input)
 
-    def _rejected_input(self, engine: list[str], pattern: Optional[str], glob: Optional[str]) -> Optional[str]:
+    def _rejected_input(self, engine: list[str], pattern: Optional[str], glob: Optional[str],
+                        call: SearchCall) -> Optional[str]:
         """Which of the caller's own inputs the engine cannot read, or None. Each is given to the engine
         alone, with empty stdin to search, and only the exit code is used: the words are the tool's.
         An engine that fails on a plain ``x`` as well says nothing about the input."""
         def rejected(*args: str) -> bool:
             words = " ".join([*engine, *args, "-"])
-            return self.shell.run(f"{words} </dev/null", cwd=self.shell.lookup_cwd(), timeout=10).exit_code == 2
+            return self.shell.run(
+                f"{words} </dev/null", cwd=self.shell.lookup_cwd(), timeout=call.seconds(10)).exit_code == 2
 
         if rejected("-e", "x"):
             return None
@@ -1759,8 +1826,10 @@ class Searcher:
 
     def _search_with_rg(self, pattern: str, path: str, file_glob: Optional[str],
                         limit: int, offset: int, output_mode: str, context: int,
-                        rg_executable: Optional[str] = None) -> SearchResult:
+                        rg_executable: Optional[str] = None,
+                        call: Optional[SearchCall] = None, skip: Collection[str] = ()) -> SearchResult:
         """Search using ripgrep."""
+        call = call or SearchCall()
         rg_executable = rg_executable or self.shell.resolve_command("rg")
         if not rg_executable:
             return SearchResult(error="Content search requires ripgrep (rg).")
@@ -1785,24 +1854,28 @@ class Searcher:
         cmd_parts.extend(self._rg_exclusion_globs(path))
         if file_glob:
             cmd_parts.extend(["--glob", self.shell.quote(file_glob)])
+        # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
+        native_root = self.shell.quote_native(path)
+        if call.refused:
+            cmd_parts.extend(rg_refused_args(self.shell, {self._unquoted(native_root): list(skip)}, file_glob))
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
         # Quoting protects shell syntax, not rg's option parser (also on native argv).
         cmd_parts.extend(["-e", self.shell.quote(pattern, translate_path=False), "--"])
-        # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
-        native_root = self.shell.quote_native(path)
         cmd_parts.append(native_root)
         ml_note = (
             "Pattern contains \\n — multiline mode (-U) was enabled automatically "
             "so the regex can match across line boundaries."
         ) if multiline else None
         result = self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, warning=ml_note,
-                                           root=self._unquoted(native_root), pattern=pattern, file_glob=file_glob)
+                                           root=self._unquoted(native_root), pattern=pattern, file_glob=file_glob,
+                                           call=call)
         if not multiline and context == 0:  # context rows don't match: windowing them rescans the file
-            self._window_long_matches(result, pattern, rg_executable)
+            self._window_long_matches(result, pattern, rg_executable, call)
         return result
 
-    def _window_long_matches(self, result: SearchResult, pattern: str, rg_executable: str) -> None:
+    def _window_long_matches(self, result: SearchResult, pattern: str, rg_executable: str,
+                             call: SearchCall) -> None:
         """A long matched line previewed its first 500 characters, which in a minified bundle or a
         JSON dump rarely include the match. One fenced shell call re-reads only a byte window per
         row: rg (``-n -o -b -E none``, the caller's pattern unchanged, columns capped) reports the first
@@ -1812,7 +1885,7 @@ class Searcher:
         into U+FFFD. Nothing buffers the whole line and Python never evaluates the pattern. Rows
         whose window does not come back keep their head preview."""
         long_rows = [m for m in result.matches if len(m.content) >= _PREVIEW_CHARS][:_MATCH_WINDOW_ROWS]
-        if not long_rows:
+        if not long_rows or call.expired():
             return
         half = (_PREVIEW_CHARS - 6) // 2
         span = 4 * half  # bytes on each side: room for `half` characters of 4-byte UTF-8
@@ -1824,7 +1897,7 @@ class Searcher:
                 f"o=$({rg} -n -o -b -E none --max-columns 64 -e {pat} -- {rg_path} 2>/dev/null | grep -m1 '^{m.line_number}:'"
                 f" | cut -d: -f2); case \"$o\" in ''|*[!0-9]*) ;; *) s=$((o > {span} ? o - {span} : 0)); "
                 f"echo $((o - s)); tail -c +$((s + 1)) -- {path} 2>/dev/null | head -c {2 * span} | base64;; esac")
-        segments, _, _ = self.shell.fenced_read(*reads)
+        segments, _, _ = self.shell.fenced_read(*reads, timeout=call.seconds(_SEARCH_SECONDS))
         for m, out in zip(long_rows, segments or ()):
             window = _match_window(out, half, span)
             if window:
@@ -1859,20 +1932,26 @@ class Searcher:
         return f"grep -cE {case}-e {self.shell.quote(pattern.removeprefix('(?i)'), translate_path=False)} --"
 
     def _search_with_grep(self, pattern: str, path: str, file_glob: Optional[str],
-                          limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
+                          limit: int, offset: int, output_mode: str, context: int,
+                          call: Optional[SearchCall] = None, skip: Collection[str] = ()) -> SearchResult:
         """Fallback search using grep."""
+        call = call or SearchCall()
         # grep's --exclude-dir matches BASENAMES anywhere, so it can't express "only
         # the home-level Downloads"; route pruning through find's path-scoped -prune.
         protected_paths = self._protected_prune_paths(path)
         # grep applies --exclude-dir='.*' to the command-line root too (GNU grep: to
         # every component of it), so a search rooted under a hidden dir such as
-        # ~/.hermes returns nothing (#18473); find's -prune only sees descendants.
-        if protected_paths or self._root_under_hidden_dir(path):
+        # ~/.hermes returns nothing (#18473); find's -prune only sees descendants. Refused places take that
+        # lane too, unless they lie in a hidden dir, which is skipped anyway (~ holds ~/.hermes).
+        if (protected_paths or self._root_under_hidden_dir(path)
+                or any(not re.search(r"(?:^|/)\.[^/]*/", place) for place in skip)):
             return self._search_with_grep_pruned(
-                pattern, path, file_glob, limit, offset, output_mode, context, protected_paths)
+                pattern, path, file_glob, limit, offset, output_mode, context, protected_paths, call, skip)
         # -H forces filenames; -E matches rg regex behavior; --exclude-dir='.*'
         # mirrors rg's hidden-dir default (.git/, .hub/index-cache/, ...).
         cmd_parts = self._grep_cmd(["grep", "-rnHE", "--exclude-dir='.*'"], pattern, output_mode, context, file_glob)
+        if call.refused:  # behind --include: the last match decides
+            cmd_parts[-3:-3] = [f"--exclude={self.shell.quote(name)}" for name in refused_name_globs()]
         # --exclude-dir applies to the root too, so "." would be excluded by '.*';
         # anchor relative paths at the shell's live $PWD.
         is_absolute = path.startswith(("/", "\\\\")) or bool(re.match(r"^[A-Za-z]:[\\/]", path))
@@ -1887,11 +1966,12 @@ class Searcher:
         printed_root = self._unquoted(self.shell.quote(path)) if is_absolute else self.shell.cwd
         return self._run_search_pipeline(cmd_parts, output_mode, limit, offset, context, line_cap=True,
                                          root=printed_root, pattern=pattern, file_glob=file_glob,
-                                         count_cmd=self._grep_count_cmd(pattern, output_mode))
+                                         count_cmd=self._grep_count_cmd(pattern, output_mode), call=call)
 
     def _search_with_grep_pruned(self, pattern: str, path: str, file_glob: Optional[str],
                                  limit: int, offset: int, output_mode: str, context: int,
-                                 protected_paths: list[str]) -> SearchResult:
+                                 protected_paths: list[str], call: SearchCall,
+                                 skip: Collection[str]) -> SearchResult:
         """grep fallback via ``find ... -prune -exec grep {} +``, used when the root needs
         path-scoped pruning (macOS protected dirs) or is itself under a dot-directory
         (#18473: grep's ``--exclude-dir='.*'`` would drop the root). Trade-off: find folds
@@ -1904,6 +1984,8 @@ class Searcher:
         find_parts = ["find", "-H", q_root]
         if protected_paths:
             find_parts.extend([self._prune_expr(protected_paths), "-o"])
+        if call.refused:
+            find_parts.extend([find_refused_prune(self.shell, {path or ".": list(skip)}), "-o"])
         find_parts.extend([self._hidden_prune_expr([q_root]), "-o", "-type f"])
         if file_glob:
             find_parts.extend(["-name", self.shell.quote(file_glob)])
@@ -1913,4 +1995,4 @@ class Searcher:
         find_parts.extend(["-exec", *grep_parts, "{}", "+"])
         return self._run_search_pipeline(find_parts, output_mode, limit, offset, context, line_cap=True,
                                          root=self._unquoted(q_root), pattern=pattern, file_glob=file_glob,
-                                         count_cmd=self._grep_count_cmd(pattern, output_mode))
+                                         count_cmd=self._grep_count_cmd(pattern, output_mode), call=call)

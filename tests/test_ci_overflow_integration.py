@@ -14,10 +14,10 @@ spec = importlib.util.spec_from_file_location("ci_overflow_integration", SCRIPTS
 integ = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(integ)
 
-IF = "always() && !cancelled() && needs.generate.result == 'success'"
-MATRIX = ("${{ fromJSON(github.event_name != 'merge_group' && needs.generate.outputs.matrix || "
+IF = "always() && !cancelled()"
+MATRIX = ("${{ fromJSON(github.event_name != 'merge_group' && inputs.matrix || "
           "needs.placement.result == 'success' && needs.placement.outputs.plan_valid == 'true' && "
-          "needs.placement.outputs.matrix || needs.generate.outputs.matrix) }}")
+          "needs.placement.outputs.matrix || inputs.matrix) }}")
 # t_42bed567: no plan -> the static split (CI_RUNNER_LABELS), never the all-local pool.
 LOCAL_POOL = "'[\"self-hosted\",\"Linux\",\"X64\",\"hermes-ci\"]'"
 STATIC_E2E = ("(contains(fromJSON(vars.CI_RUNNER_LABELS || '[\"ubuntu-latest\"]'), 'self-hosted') && "
@@ -64,10 +64,10 @@ def test_real_tests_yml_passes_fallback_and_attempt_gates():
 
 
 @pytest.mark.parametrize("mutant", [
-    {"test_if": "!cancelled() && needs.generate.result == 'success'"},        # always() dropped
-    {"e2e_if": "needs.generate.result == 'success'"},                          # e2e fallback dropped
-    {"matrix": MATRIX.replace(" || needs.generate.outputs.matrix) }}", ") }}")},  # no static fallback
-    {"matrix": MATRIX.replace("|| needs.generate.outputs.matrix) }}", "|| needs.generate.outputs.local_matrix) }}")},  # all-local
+    {"test_if": "!cancelled()"},        # always() dropped
+    {"e2e_if": "inputs.e2e"},                          # e2e fallback dropped
+    {"matrix": MATRIX.replace(" || inputs.matrix) }}", ") }}")},  # no static fallback
+    {"matrix": MATRIX.replace("|| inputs.matrix) }}", "|| inputs.local_matrix) }}")},  # all-local
     {"matrix": MATRIX.replace("needs.placement.outputs.plan_valid == 'true' && ", "")},
     {"e2e_runs_on": E2E_RUNS_ON.replace(" || " + STATIC_E2E, "")},  # no static fallback
     {"e2e_runs_on": E2E_RUNS_ON.replace(STATIC_E2E, LOCAL_POOL)},  # all-local

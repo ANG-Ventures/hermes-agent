@@ -64,7 +64,7 @@ on:
       e2e_upgrade:
         description: >-
           Run the Windows install + update journey (tests/e2e/core/windows_update).
-          A slow lane; a caller that passes nothing gets it.
+          ci.yaml passes its windows_install lane; a caller that passes nothing gets it.
         type: boolean
         required: false
         default: true

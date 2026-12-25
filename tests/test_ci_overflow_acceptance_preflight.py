@@ -38,7 +38,7 @@ def test_one_call_site_requires_observed_producer(monkeypatch):
             return {"workflows": [{"id": 12, "path": ".github/workflows/ci.yaml", "state": "active"}]}
         if "/runs?" in path:
             return {"workflow_runs": [{"id": 34}]}
-        return {"total_count": 1, "jobs": [{"name": "Python tests / Generate slices", "conclusion": "success", "id": 56}]}
+        return {"total_count": 1, "jobs": [{"name": "Detect affected areas", "conclusion": "success", "id": 56}]}
     monkeypatch.setattr(acceptance, "api", fixture_api)
     assert acceptance.workflow_identity("ANG-Ventures/hermes-agent")["status"] == "PASS"
     workflow["jobs"]["b"] = {"uses": "./.github/workflows/tests.yml"}

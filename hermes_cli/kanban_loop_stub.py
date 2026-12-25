@@ -188,15 +188,22 @@ def home_tar(home: Path) -> bytes:
     return out.getvalue()
 
 
-def ssh_argv(commit: str, task_id: str) -> list[str]:
-    """The one connection. The host starts only the named commit's generation, with its environment and the gate;
-    anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
+def placed_ssh_argv(remote: str) -> list[str]:
+    """argv of one connection to this run's placed host that runs ``remote`` there."""
     from hermes_cli.kanban_worker_pool import PoolHost, _ssh_argv
     placed = json.loads(os.environ["KANBAN_WORKER_PLACEMENT"])
     env = placed["env"]
     host = PoolHost(name=placed["host"], ssh_host=env["TERMINAL_SSH_HOST"], ssh_user=env["TERMINAL_SSH_USER"],
                     ssh_port=int(env.get("TERMINAL_SSH_PORT") or 22), ssh_identity=env.get("TERMINAL_SSH_KEY"),
                     slots=None, capacity_pct=100.0, absence="", profiles=(), state="up", enabled=True, priority=0)
+    ssh, *rest = _ssh_argv(host, remote)
+    return [ssh, "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none", *rest]
+
+
+def ssh_argv(commit: str, task_id: str) -> list[str]:
+    """The one connection. The host starts only the named commit's generation, with its environment and the gate;
+    anything else exits before the loop says hello, which :func:`serve` reads as a refusal."""
     boot = ("import sys; sys.path.insert(0, sys.argv.pop()); "
             "from hermes_cli.kanban_loop_remote import main; main()")
     # The task assignment is spelled out: fleet-worker-shell picks the session's TMPDIR from it.
@@ -205,9 +212,7 @@ def ssh_argv(commit: str, task_id: str) -> list[str]:
               f'[ -x "$g/venv/bin/python" ] && [ -f {HOST_GATE} ] || '
               f'{{ echo "loop host: no linked environment for {commit[:12]}, or no gate" >&2; exit 96; }}; '
               f'HERMES_DISABLE_LAZY_INSTALLS=1 exec "$g/venv/bin/python" -P -c {shlex.quote(boot)} "$g/checkout"')
-    ssh, *rest = _ssh_argv(host, remote)
-    return [ssh, "-T", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-            "-o", "ControlMaster=no", "-o", "ControlPath=none", *rest]
+    return placed_ssh_argv(remote)
 
 
 # -- answering the loop -------------------------------------------------------------------------------------------

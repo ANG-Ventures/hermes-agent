@@ -606,11 +606,19 @@ def is_project_env_basename(name: str) -> bool:
 
 class ReadRules(NamedTuple):
     """Where the refused Hermes files are, looked up once (``read_rules``): ``deny_key`` text, a folder with its
-    closing separator so that one ``startswith`` covers every home."""
+    closing separator so that one ``startswith`` covers every home. ``file_places`` are the same files as paths
+    (a folder of that name can be searched), ``tree_places`` the folders refused with everything below them."""
     hubs: tuple[str, ...]
     files: frozenset[str]
     dirs: tuple[tuple[tuple[str, ...], str, str], ...]  # (folders, message for one, message for a file inside)
     parents: dict[str, str]  # real path of each folder ``resolve`` met
+    file_places: tuple[Path, ...]
+    tree_places: tuple[Path, ...]
+
+    def in_tree(self, resolved: str) -> bool:
+        """Whether ``resolved`` is one of ``tree_places`` or below one."""
+        inside = deny_key(resolved) + os.sep
+        return inside.startswith(self.hubs) or any(inside.startswith(folders) for folders, _, _ in self.dirs)
 
     def resolve(self, path: str) -> str:
         """``Path.resolve()`` that looks each folder up once: many names in a listing share a few."""
@@ -640,12 +648,17 @@ def read_rules(*, strict: bool = False) -> ReadRules:
     def folders(paths) -> tuple[str, ...]:
         return tuple(deny_key(p).rstrip(os.sep) + os.sep for p in paths)
 
+    hubs = [home / "skills" / ".hub" for home in homes]
+    files = _resolve_each(home / name for name in _CREDENTIAL_FILE_NAMES for home in homes)
+    dirs = [(_resolve_each(home / name for home in homes), dir_msg, file_msg)
+            for name, dir_msg, file_msg in _READ_DENIED_DIRS]
     return ReadRules(
-        hubs=folders(home / "skills" / ".hub" for home in homes),
-        files=frozenset(map(deny_key, _resolve_each(home / name for name in _CREDENTIAL_FILE_NAMES for home in homes))),
-        dirs=tuple((folders(_resolve_each(home / name for home in homes)), dir_msg, file_msg)
-                   for name, dir_msg, file_msg in _READ_DENIED_DIRS),
-        parents={})
+        hubs=folders(hubs),
+        files=frozenset(map(deny_key, files)),
+        dirs=tuple((folders(places), dir_msg, file_msg) for places, dir_msg, file_msg in dirs),
+        parents={},
+        file_places=tuple(files),
+        tree_places=(*hubs, *(place for places, _, _ in dirs for place in places)))
 
 
 def read_rules_for_pass() -> Optional[ReadRules]:

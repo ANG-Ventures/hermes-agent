@@ -44,8 +44,9 @@ def _index(job: str, name_prefix: str) -> int:
     raise AssertionError(name_prefix)
 
 
-def test_generate_records_executed_sha_annotation():
-    st = _step("generate", "Record executed tree")
+def test_planner_records_executed_sha_annotation():
+    jobs = yaml.safe_load((WF.parent / "ci.yaml").read_text(encoding="utf-8"))["jobs"]
+    [st] = [s for s in jobs["detect"]["steps"] if s.get("name") == "Record executed tree"]
     assert 'title=ci-executed-sha::${GITHUB_SHA}' in st["run"]
 
 

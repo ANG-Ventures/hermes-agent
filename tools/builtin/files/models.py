@@ -82,13 +82,17 @@ class PatchResult:
     # bytes the edit read ("" when it created the file, None when unknown) and of the bytes it
     # wrote (None when unknown). patch_tool carries a task's full-file baseline across them.
     _writes: list[tuple[str, Optional[str], Optional[str]]] = field(default_factory=list)
-    # The read rules refuse a file this edit read: patch_tool leaves its text out of the reply.
+    # The read rules refuse a file this edit read: patch_tool says only whether the edit was applied.
     _read_refused: bool = False
+    _unread: bool = False  # failed before any file was read, so ``error`` holds no file text
+    _path_reasons: list[str] = field(default_factory=list)  # the parts of ``error`` that hold no file text
+
+    _withheld: Optional[str] = None  # why the reply leaves the file's text out
 
     # Emission order is part of the output contract.
     _DICT_FIELDS: ClassVar[tuple] = (
         "diff", "files_modified", "files_created", "files_deleted",
-        "lint", "lsp_diagnostics", "error",
+        "lint", "lsp_diagnostics", "error", "_withheld",
     )
 
     def to_dict(self) -> dict:
@@ -135,9 +139,10 @@ class SearchResult:
     def _densify_matches(self) -> Optional[str]:
         """Lossless path-grouped text block: path once, then ``  <line>: <content>``
         rows. Relies on rg/grep emitting a file's hits consecutively. None when
-        too few matches to be worth it, or when a path would not fit on one line."""
+        too few matches to be worth it, or when a path would not fit on one line or would
+        itself read as a row (a relative root named ``  5: d``)."""
         if len(self.matches) < self._DENSIFY_MIN_MATCHES or any(
-                "".join(m.path.splitlines()) != m.path for m in self.matches):
+                "".join(m.path.splitlines()) != m.path or re.match(r"\s*\d+:", m.path) for m in self.matches):
             return None
         lines: list[str] = []
         current_path: Optional[str] = None

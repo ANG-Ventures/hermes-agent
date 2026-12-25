@@ -24,7 +24,7 @@ what may bring them back.
 
 | Part | Where | What it does |
 |---|---|---|
-| Request producer | `scripts/ci_overflow_request.py` (`Python tests / Generate slices`) | Uploads `ci-overflow-request-<run_id>-<attempt>` for each managed `merge_group` run. |
+| Request producer | `scripts/ci_overflow_request.py` (`Detect affected areas`) | Uploads `ci-overflow-request-<run_id>-<attempt>` for each managed `merge_group` run. |
 | Planner and ledger (P1) | `scripts/ci_overflow_plan.py`, `scripts/ci_overflow_ledger.py` | Pure plan, and a CAS ledger: branch `ci-overflow-ledger`, file `state.json`, `HARD_LIMIT = 500 * 1024` bytes. |
 | Controller | `ANG-Ventures/fleet-ops-scripts` `ci-overflow-controller/`, LaunchAgent `ai.hermes.ci-overflow-controller` on the Mac Studio, run from `~/dev/fleet-ops-scripts` | Discovers runs, admits a plan, reconciles, pages. Vendors the P1 files by `PIN.json`. State in `~/.hermes/var/ci-overflow/`. |
 | Placement consumer | `scripts/ci_overflow_placement.py` (`Python tests / Placement`) | Reads the ledger every `POLL_INTERVAL_S = 2` s for up to `POLL_DEADLINE_S = 180` s. No valid plan means `plan_valid=false` and the static fallback split. |
@@ -135,7 +135,7 @@ controller re-reads and replays. Admissions are batched: one CAS PUT per tick (f
 
 `cioc/wake.py` tails `~/.hermes/var/gh-webhook/queue.jsonl` (written by hermes-home
 `gh-webhook-front.py`, fields kept since hermes-home#1273) and nominates a run when its
-`Generate slices` check run completes. Admission still comes only from live GitHub reads in
+`Detect affected areas` check run completes. Admission still comes only from live GitHub reads in
 `admit()`; polling runs either way.
 
 | Value | Effect |

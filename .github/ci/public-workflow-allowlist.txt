@@ -15,3 +15,4 @@
 .github/workflows/cancel-superseded-pr-ci.yml
 # t_786d87c4: a fork canary that never runs guards nothing; every pull request and sync/parity push runs the lane.
 .github/workflows/fork-canary-lane.yml
+.github/workflows/windows-install-daily.yml  # t_aca4466c: one scheduled run a day replaces 17 Windows jobs on every main push

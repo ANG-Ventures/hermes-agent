@@ -18,6 +18,7 @@ EXPECTED = {
     "ci.yaml", "lint.yml", "js-tests.yml", "override-lint.yml", "docs-site-checks.yml",
     "fleet-secret-scan.yml", "fleet-sast.yml", "cancel-superseded-pr-ci.yml",
     "fork-canary-lane.yml",  # t_786d87c4: runs on every pull request, main and sync/parity push
+    "windows-install-daily.yml",  # t_aca4466c: one scheduled run a day
 }
 
 
