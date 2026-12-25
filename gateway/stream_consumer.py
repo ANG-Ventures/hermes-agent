@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from agent.redact_cards import _CVC_RE, _EXP_RE, _card_spans, mask_reply_text
+from agent.redact_cards import _CVC_RE, _EXP_RE, _LINE_BREAK, _card_spans, mask_reply_text
 from agent.redact_phone_policy import redact_for_chat_egress as _redact_for_egress
 from gateway.platforms.base import BasePlatformAdapter as _BasePlatformAdapter
 from gateway.platforms.base import _custom_unit_to_cp
@@ -63,11 +63,14 @@ _FLUSH = object()
 _APPROVAL_BOUNDARY = object()
 _REOPEN_SEED = object()
 _HUMAN_ENGAGEMENT = object()
-_CARD_CONTEXT_CHARS = 1024  # raw text kept to pair a CVC/expiry with a card up to two lines above it
-# A labelled CVC/expiry whose digits are still arriving at the end of the text ("CVC: 41", "Expiry: 08/").
+_CARD_CONTEXT_CHARS = 1024  # raw text kept to pair a CVC/expiry with a card up to three lines above it
+# A CVC/expiry still arriving at the end of the text, after its label or alone in a table cell ("CVC: 41",
+# "Expiry: 08/", "Expiry: Aug 20", "| 41").
 _OPEN_CARD_VALUE_RE = re.compile(
     "(?:" + "|".join(rx.pattern.split("(?P<v>")[0] for rx in (_CVC_RE, _EXP_RE))
-    + r")(?P<v>\d{1,4}[ \t]?(?:[/-][ \t]?\d{0,4})?)\Z")
+    + r"|\|[ \t`*]{0,40})(?P<v>\d{1,4}[ \t]?(?:[/-][ \t]?\d{0,4})?|[A-Za-z]{1,9}[ \t.,/'\u2019-]{0,3}\d{0,4})\Z")
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
 _FUTURE_TYPES = (asyncio.Future, concurrent.futures.Future)
 
 # Boundary finalize text when nothing has accumulated yet (overridable per boundary).
@@ -134,7 +137,7 @@ def _left_guard(text: str, cut: int) -> str:
 
 
 def _clip_card_line(line: str) -> str:
-    """``line`` cut to its last characters, with its last card number kept: the card marks a CVC up to two
+    """``line`` cut to its last characters, with its last card number kept: the card marks a CVC up to three
     lines below, however long its own line is."""
     cut = len(line) - _CARD_CONTEXT_CHARS
     if cut <= 0:
@@ -164,6 +167,11 @@ def _mask_card_values(text: str) -> str:
     for card in _card_spans(text, strict=True):
         out[card[0][0]:card[-1][1]] = text[card[0][0]:card[-1][1]]
     return "".join(out)
+
+
+def _masked_in_either(a: str, b: str) -> str:
+    """Two maskings of the same text (the mask keeps the length), joined: masked where either one is."""
+    return "".join(x if x == "X" else y for x, y in zip(a, b, strict=True))
 
 
 class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThinkFilterMixin, StreamCeilingMixin):
@@ -651,7 +659,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     async def _finalize_boundary_stream(self, _reason: str) -> bool:
         """Close the open native stream at a boundary; send() the pre-prompt text if that
         fails.  False only when both finalize and the fallback send failed."""
-        finalize_text = self._clean_for_display(self._accumulated) or self._boundary_placeholder
+        finalize_text = self._clean_for_display(self._close_held_text()) or self._boundary_placeholder
         try:
             if await self._send_frame(finalize_text, finalize=True):
                 logger.debug("%s boundary: finalized stream (chat=%s, turn=%s)",
@@ -1140,7 +1148,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 break
             # The scrub can rewrite a card (as a phone number, a password), and the card mask then no longer
             # knows to mask the CVC beside it: it goes first, on the text as it arrived (t_ae188be5).
-            scanned, masked = end, self._mask_settling_cards(raw, end)
+            scanned, masked = end, self._mask_settling_cards(raw, end, done=done)
             if masked == text:
                 break
             if text.startswith(prefix):
@@ -1164,29 +1172,63 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         value = _OPEN_CARD_VALUE_RE.search((context[-96:] if len(text) - start < 96 else "") + new)
         return len(text) - min(len(value["v"]), len(new)) if value else len(text)
 
-    def _mask_settling_cards(self, text: str, end: int) -> str:
+    def _close_held_text(self, *, cut_short: bool = False) -> str:
+        """The whole buffer, masked as at a segment's end. Every path that publishes text a tick may still hold
+        back takes it from here: the card above that text is masked already, so masking the buffer again finds no
+        card and leaves the CVC beside it readable (t_c3cec45d). ``cut_short``: the stream stopped mid-text, so a
+        CVC/expiry still arriving (digits, or a month's name) is masked when its complete form would be."""
+        value = self._accumulated[self._open_card_value_start(self._accumulated):] if cut_short else ""
+        self._redact_settled_text(done=True)
+        ledger = self._stream_ledger
+        rests = ["0", "00", *(m[len(value):] + "00" for m in _MONTH_NAMES if m.startswith(value.lower()))]
+        if value and self._accumulated.endswith(value) and ledger.endswith(value) and any(
+                "X" in mask_reply_text(ledger + rest)[len(ledger) - len(value):len(ledger)] for rest in rests):
+            self._accumulated = self._accumulated[:-len(value)] + re.sub(r"[A-Za-z\d]", "X", value)
+        return self._accumulated
+
+    def _mask_settling_cards(self, text: str, end: int, *, done: bool = False) -> str:
         """``text`` with the cards (and the CVC/expiry beside them) masked in the part that settles now, up to
         ``end``. Only that part, its line and the few raw lines before it are scanned, so a held buffer costs
         nothing until it settles. An append-only stream cannot rewrite shown text: it keeps the card's digits
-        (see _send_or_edit) until a split or the final send, but never the CVC/expiry (Prism d2a56fc803b5)."""
+        (see _send_or_edit) until a split or the final send, but never the CVC/expiry (Prism d2a56fc803b5).
+        ``done``: also masked as part of the whole reply as it arrived, one scan per segment end."""
         start, context = self._carded_until(text)
         if end <= start:
             return text
+        mask = _mask_card_values if self._cumulative_transport() else mask_reply_text
+        fresh = mask(context + text[start:end])[len(context):]
+        if done and self._stream_ledger.endswith(text[start:end]):
+            fresh = _masked_in_either(mask(self._stream_ledger)[start - end:], fresh)
+        elif done:
+            logger.warning("card mask: whole-reply pass skipped, the reply ledger does not end with the closing text "
+                           "(chat=%s, turn=%s, transport=%s)", self.chat_id, self._turn_id,
+                           "native" if self._use_native_streaming else "draft" if self._use_draft_streaming
+                           else "edit")
         if self._cumulative_transport():
-            return text[:start] + _mask_card_values(context + text[start:end])[len(context):] + text[end:]
-        # From the line's start (bounded): a number half shown already is masked whole.
-        line = max(text.rfind("\n", 0, start) + 1, start - _CARD_CONTEXT_CHARS, 0)
+            return text[:start] + fresh + text[end:]
+        # From two lines above (bounded): a number half shown already is masked whole, and so is a CVC/expiry
+        # shown before its card arrived.
+        line = max(start - _CARD_CONTEXT_CHARS, 0)
+        above = text[line:start].rsplit("\n", 3)
+        line += len(above[0]) + 1 if len(above) > 3 else 0
         guard = _left_guard(text, line)
         shown = mask_reply_text(guard + text[line:end])[len(guard):]
-        fresh = mask_reply_text(context + text[start:end])[len(context):]
-        fresh = "".join(a if a == "X" else b for a, b in zip(shown[start - line:], fresh, strict=True))
+        fresh = _masked_in_either(shown[start - line:], fresh)
         return text[:line] + shown[:start - line] + fresh + text[end:]
 
     def _note_settled_cards(self, text: str, end: int, settled: str) -> None:
-        """Remember the last raw lines settled: a CVC may arrive up to two lines after its card."""
+        """Remember the last raw lines settled: a CVC may arrive up to three lines after its card, or under the
+        header at the top of its table."""
         start, context = self._carded_until(text)
         if end >= start:
-            lines = (context + text[start:end]).splitlines(keepends=True)[-3:]
+            recent = context + text[start:end]
+            # The card mask's own line breaks: str.splitlines() also cuts at a form feed and loses the card.
+            cuts = [0, *(m.end() for m in _LINE_BREAK.finditer(recent)), len(recent)]
+            lines = [recent[a:b] for a, b in zip(cuts, cuts[1:]) if a < b]
+            top = len(lines)
+            while top and "|" in lines[top - 1]:
+                top -= 1
+            lines = lines[top:top + 1] * (top < len(lines) - 4) + lines[-4:]
             self._card_context = "".join(map(_clip_card_line, lines))
             self._carded = settled
 
@@ -1409,7 +1451,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if self._accumulated and self._message_id:
             with contextlib.suppress(Exception):
                 best_effort_ok = bool(await self._send_or_edit(
-                    self._accumulated, finalize=True, is_turn_final=False))
+                    self._close_held_text(cut_short=True), finalize=True, is_turn_final=False))
         elif self._message_id is None:
             # Draft path keeps _message_id=None; seal in place (else the stream stays
             # visibly live and the adapter keeps armed interception state).

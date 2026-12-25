@@ -740,6 +740,7 @@ GOAL = ("Handle this kanban card event per the disposition table: verify, then r
         "<<<BOOMERANG-VERDICT>>> block per spec §5.8; you cannot write the board (D-19). "
         "Report the structured handoff.")
 
+CHILD_GOALS = (GOAL, "Answer a question another agent session asks this session")   # [1]: gateway/session_ask.py
 #: t_cbd87e59: a wake child that cannot be a fork of a live parent (no live parent, or a model/effort
 #: override the fork cannot carry) runs FRESH: the parent's route, none of its history, this brief.
 MODE_FRESH = "fresh"
@@ -2403,9 +2404,8 @@ def _permanent_send_error(error: str, kind: Optional[str]) -> bool:
 _DISCORD_UNKNOWN_CHANNEL = re.compile(r"(?<!\d)404\D{1,20}?(?<!\d)10003(?!\d)")
 
 
-def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> None:
+def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> Optional[Exception]:   # why it was not written
     from hermes_cli import kanban_db as kb
-
     try:
         conn = kb.connect(board=row.get("board"))
         try:
@@ -2416,6 +2416,7 @@ def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> None:
             conn.close()
     except Exception as exc:
         logger.warning("kanban boomerang-wake: dead-letter comment on %s not written: %s", row.get("task_id"), exc)
+        return exc
 
 
 def _dead_letter(state: BoomerangWakeState, delegation_id: str, row: dict, dead: dict, left: list,
@@ -3633,21 +3634,20 @@ def _gateway_stopping(runner: Any) -> bool:
 
 
 def find_live_child(delegation_id: str) -> Optional[dict]:
-    """The live-registry record of this claim's child (its goal carries the delegation id)."""
+    """The live-registry record of this claim's child: its goal OPENS with the id (later text may quote others)."""
     from agent.subagents import registry as _reg
 
     with _reg._active_subagents_lock:  # noqa: SLF001
         for rec in _reg._active_subagents.values():  # noqa: SLF001
-            if delegation_id in str(rec.get("goal") or ""):
+            if str(rec.get("goal") or "").startswith((f"{GOAL}\n\nDelegation ID `{delegation_id}`", f"{CHILD_GOALS[1]} (ask {delegation_id},")):
                 return {"subagent_id": rec.get("subagent_id"), "agent": rec.get("agent"),
                         "session_id": str(getattr(rec.get("agent"), "session_id", "") or "")}
     return None
 
 
 def is_wake_child(agent: Any) -> bool:
-    """True when *agent* is a live child this module dispatched: its registry record is this agent and
-    its goal is :func:`build_goal`'s. Such a child has a fixed goal and returns one verdict, so an
-    owner message steered into the home session is not its to act on (t_6efc32d0)."""
+    """True when *agent* is a live wake or session-ask child: its registry record is this agent and its goal opens
+    with one of ``CHILD_GOALS``. It returns one result, so an owner steer is not its to act on (t_6efc32d0)."""
     from agent.subagents import registry as _reg
 
     sid = getattr(agent, "_subagent_id", None)
@@ -3655,7 +3655,7 @@ def is_wake_child(agent: Any) -> bool:
         return False
     with _reg._active_subagents_lock:  # noqa: SLF001
         rec = _reg._active_subagents.get(sid)  # noqa: SLF001
-    return bool(rec and rec.get("agent") is agent and str(rec.get("goal") or "").startswith(GOAL))
+    return bool(rec and rec.get("agent") is agent and str(rec.get("goal") or "").startswith(CHILD_GOALS))
 
 
 def _cancel_child_default(entry: dict) -> bool:
@@ -3755,7 +3755,7 @@ def interrupt_wake_children(runner: Any, reason: str) -> int:
         logger.debug("kanban boomerang-wake: shutdown reason not recorded on the runner: %s", exc)
     with _reg._active_subagents_lock:  # noqa: SLF001
         agents = [rec.get("agent") for rec in _reg._active_subagents.values()  # noqa: SLF001
-                  if str(rec.get("goal") or "").startswith(GOAL)]
+                  if str(rec.get("goal") or "").startswith(CHILD_GOALS)]
     return sum(_interrupt_for_shutdown(agent, reason) for agent in agents)
 
 

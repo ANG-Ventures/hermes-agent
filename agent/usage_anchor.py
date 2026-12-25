@@ -270,6 +270,17 @@ def release_discarded_reply(agent: Any, messages: list[dict[str, Any]]) -> None:
     set_usage_anchor(agent, {**anchor, "completion_tokens": 0, "prompt_only": True}, turn_base=turn_base)
 
 
+def reanchor_after_note(agent: Any, messages: list[dict[str, Any]]) -> None:
+    """Move the anchor of the response just accepted onto *messages* after a route note joined them. The
+    request it priced already carried the note, so only the rows' fingerprints and count changed."""
+    anchor = getattr(agent, "_usage_anchor", None)
+    if not isinstance(anchor, dict) or anchor is not getattr(agent, "_current_response_anchor", None):
+        return
+    noted = capture_usage_anchor(anchor["prompt_tokens"], anchor["completion_tokens"], messages)
+    set_usage_anchor(agent, noted, turn_base=getattr(agent, "_turn_base_usage_anchor", None) is anchor)
+    agent._current_response_anchor = noted
+
+
 def restore_usage_anchor(agent: Any, conversation_history: Optional[list[dict[str, Any]]]) -> None:
     """On a resumed session, adopt the persisted anchor when ``conversation_history`` still carries
     the priced prefix; otherwise clear the stale blob so it can never suppress compression."""

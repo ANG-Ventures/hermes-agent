@@ -68,6 +68,36 @@ async def test_concurrent_producers_can_call_back_with_the_default_pool_busy(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('verb', ['wake', 'ask'])
+async def test_a_burst_of_parked_session_verbs_does_not_starve_identify(tmp_path, monkeypatch, verb):
+    from gateway import control_dispatch
+
+    monkeypatch.setattr(control_dispatch, 'ThreadPoolExecutor',
+        lambda **kwargs: ThreadPoolExecutor(max_workers=1, **kwargs))
+    home = tmp_path / 'home'
+    home.mkdir(mode=0o700)
+    entered, release = threading.Event(), threading.Event()
+
+    def parked(params):
+        entered.set()
+        assert release.wait(15)
+        return {}
+
+    server = GatewayControlServer(home, verb_handlers={'identify': lambda: {'alive': True}},
+                                  request_handlers={verb: parked})
+    assert await server.start()
+    burst = [asyncio.create_task(_request(home, verb)) for _ in range(3)]
+    try:
+        await async_wait_until(entered.is_set)
+        reply = await asyncio.wait_for(_request(home, 'identify'), 5)
+        assert reply['result'] == {'alive': True}
+    finally:
+        release.set()
+        await asyncio.gather(*burst, return_exceptions=True)
+        await server.stop()
+
+
+@pytest.mark.asyncio
 async def test_stop_drains_dispatch_workers_and_listener_can_restart(tmp_path):
     home = tmp_path / 'home'
     home.mkdir(mode=0o700)

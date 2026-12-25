@@ -7,4 +7,7 @@ READ_ACTIONS = frozenset({
 
 
 def is_read(args):
-    return getattr(args, "kanban_action", None) in READ_ACTIONS
+    action = getattr(args, "kanban_action", None)
+    if action == "placement-holds" and getattr(args, "clear", None):   # --clear writes the end of a card's label
+        return False
+    return action in READ_ACTIONS

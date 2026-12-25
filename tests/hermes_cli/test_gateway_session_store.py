@@ -127,8 +127,8 @@ def test_an_inherited_label_the_owner_cannot_serve_falls_back_to_this_runs_own(
 
 def test_an_explicit_source_is_mapped_to_its_surface_or_refused_before_create(store, monkeypatch):
     """An explicit --source is the caller's choice, never replaced: ``desktop`` is created as its ``gui``
-    surface (#143593), and a label the owner cannot serve gets the thin client's refusal rather than a
-    bare ``invalid_params`` blamed on the model connection."""
+    surface (#143593), a label of the caller's own goes as given (fork, t_2534434b), and one the owner cannot
+    serve gets the thin client's refusal rather than a bare ``invalid_params`` blamed on the model connection."""
     monkeypatch.setenv("HERMES_SESSION_SOURCE_EXPLICIT", "1")
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
     monkeypatch.setenv("HERMES_SESSION_SOURCE", "desktop")
@@ -137,8 +137,11 @@ def test_an_explicit_source_is_mapped_to_its_surface_or_refused_before_create(st
     db.open_session(cli(), {})
     assert client.calls[-1][0] == "session.create" and client.calls[-1][1]["source"] == "gui"
     monkeypatch.setenv("HERMES_SESSION_SOURCE", "dispatch")
+    db.open_session(cli(), {})
+    assert client.calls[-1][0] == "session.create" and client.calls[-1][1]["source"] == "dispatch"
+    monkeypatch.setenv("HERMES_SESSION_SOURCE", "telegram")
     creates = sum(method == "session.create" for method, _ in client.calls)
-    with pytest.raises(GatewayClientError, match="does not support source 'dispatch'"):
+    with pytest.raises(GatewayClientError, match="does not support source 'telegram'"):
         db.open_session(cli(), {})
     assert sum(method == "session.create" for method, _ in client.calls) == creates
 

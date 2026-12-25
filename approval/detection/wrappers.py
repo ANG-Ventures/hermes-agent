@@ -432,7 +432,8 @@ def _continues(line: str) -> bool:
 def literal_heredoc_bodies(command: str) -> list[tuple[int, int]]:
     """Spans of quoted-delimiter heredoc bodies that a literal reader only copies."""
     spans, cursor = [], 0
-    for match in _QUOTED_HEREDOC_RE.finditer(command):
+    # Up to the last newline: past it no opener can match, and each one would read to the end to find that out.
+    for match in _QUOTED_HEREDOC_RE.finditer(command, 0, command.rfind("\n") + 1):
         if match.start() < cursor:
             continue  # inside an earlier body: text, not a redirection
         line_start = command.rfind("\n", 0, match.start()) + 1

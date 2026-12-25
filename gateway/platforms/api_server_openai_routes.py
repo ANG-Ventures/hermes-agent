@@ -180,15 +180,28 @@ def _message_item(text: Any) -> dict[str, Any]:
             "content": [{"type": "output_text", "text": text}]}
 
 
+_CAPPED_TAIL_RE = re.compile(r"\.\.\.\[\d+ more chars\](?:\nFull output saved to: .+)?\Z")
+
+
+def _already_capped(text: str, keep: int) -> bool:
+    """``text`` is a head of at most ``keep`` plus the cut marker: a stored history is capped again on every
+    chained turn, and cutting it once more would change bytes the provider has cached."""
+    offset = max(0, len(text) - 4300)  # the marker and the longest path line a spill reference can hold
+    tail = _CAPPED_TAIL_RE.search(text, offset)
+    return tail is not None and tail.start() <= keep
+
+
 def _cap_text(text: str, keep: int) -> str:
     """Head of ``text`` plus a marker saying how much was cut (the Responses truncation rule)."""
+    if _already_capped(text, keep):
+        return text
     return text[:keep] + "...[" + str(len(text) - keep) + " more chars]"
 
 
 def _cap_tool_text(text: str, keep: int) -> str:
     """``_cap_text`` for a tool row. A cut before or inside a spilled output's path line would lose the
     path or leave a wrong one, so the head then ends before that line and the whole line follows the marker."""
-    line = persisted_path_line(text)
+    line = None if _already_capped(text, keep) else persisted_path_line(text)
     if line is None or line.end() < keep:
         return _cap_text(text, keep)
     return _cap_text(text, min(keep, line.start())) + "\n" + line.group(0)

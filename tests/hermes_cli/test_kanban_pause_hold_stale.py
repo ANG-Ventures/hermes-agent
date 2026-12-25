@@ -191,6 +191,18 @@ def test_settled_resume_action_owes_no_pin(home):
 
 # -- (4) operator verb ----------------------------------------------------------------------------------------
 
+def test_the_clear_command_writes_and_the_listing_stays_read_only(home):
+    """t_c5842fad: the command was read-only as a whole, so --clear died on "attempt to write a readonly database"."""
+    from hermes_cli import kanban as kc
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="a", assignee="alpha", body="x")
+        _label(conn, tid, f"ci-box:{MID}")
+    assert f"{tid}: STALE label" in kc.run_slash("--board default placement-holds")
+    out = kc.run_slash(f"--board default placement-holds --clear {tid} --operator test")
+    assert f"cleared the pause_hold label on {tid}" in out, out
+    assert "cards: none labelled pause_hold" in kc.run_slash("--board default placement-holds")
+
+
 def test_placement_holds_read_model_and_clear(home):
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="a", assignee="alpha", body="x")

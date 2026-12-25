@@ -6,7 +6,9 @@ conversational messages deterministically (idle and mid-run), and slash commands
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import threading
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -47,6 +49,7 @@ def test_mute_intervals_judge_arrival_expire_and_fail_open(tmp_path):
     set_chat_mute("telegram:c3", duration_seconds=0, at=2000.0)
     assert not is_muted("telegram:c3", at=2000.0)  # zero is an instant expiry, never indefinite
     # An unreadable store (bad JSON, bad UTF-8) reads as "nothing muted", never an exception.
+    chat_mute.save_mutes()
     for junk in (b"{not json", b"\xff\xfe\x00garbage"):
         (tmp_path / ".chat_mutes.json").write_bytes(junk)
         assert not is_muted("telegram:c1")
@@ -208,6 +211,47 @@ async def test_muted_chat_drops_text_by_arrival_while_commands_and_queued_turns_
     runner._handle_message_with_agent.reset_mock()
     assert await runner._handle_message(late) is None  # flushed after the unmute: still dropped
     assert await runner._handle_message(_event("hello again")) == "agent reply"
+
+
+@pytest.mark.asyncio
+async def test_a_message_right_behind_mute_is_dropped_while_the_file_is_still_written(tmp_path, monkeypatch):
+    """The write runs off the event loop, and the mute is in force before it lands: text behind /mute is
+    dropped, and a second /mute typed meanwhile wins on disk too, whichever write ends last."""
+    from tests.waiting import async_wait_until
+
+    runner = _runner()
+    real_write, writers = chat_mute.atomic_json_write, []
+    release, loop_thread = threading.Event(), threading.get_ident()
+
+    def slow_write(path, data):
+        writers.append(threading.get_ident())
+        if writers[-1] != loop_thread:
+            assert release.wait(30)
+        real_write(path, data)
+
+    monkeypatch.setattr(chat_mute, "atomic_json_write", slow_write)
+    muting = asyncio.create_task(runner._handle_message(_event("/mute")))
+    try:
+        await async_wait_until(lambda: writers, timeout=30, what="the write to start")
+        assert loop_thread not in writers
+        assert not (tmp_path / ".chat_mutes.json").exists()
+        assert await runner._handle_message(_event("right behind")) is None
+        runner._handle_message_with_agent.assert_not_awaited()
+        unmuting = asyncio.create_task(runner._handle_message(_event("/mute")))
+        await async_wait_until(lambda: not is_muted("telegram:c1"), timeout=30, what="the second /mute to unmute")
+    finally:
+        release.set()
+    assert "/mute" in await muting and "listening" in await unmuting
+    assert not chat_mute._unsaved  # from here on the file answers
+    assert not is_muted("telegram:c1")
+
+
+def test_a_mute_that_could_not_be_saved_is_not_in_force(monkeypatch):
+    monkeypatch.setattr(chat_mute, "atomic_json_write", MagicMock(side_effect=OSError("disk full")))
+    set_chat_mute("telegram:c1")
+    with pytest.raises(OSError):
+        chat_mute.save_mutes()
+    assert not is_muted("telegram:c1")
 
 
 @pytest.mark.asyncio

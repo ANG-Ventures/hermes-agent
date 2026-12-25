@@ -133,7 +133,7 @@ def kill_identified(idents: dict[Identity, str]) -> list[str]:
             os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only suite, never reached on Windows
         except ProcessLookupError:
             continue
-        killed.append(f"{pid}: {cmd[:160]}")
+        killed.append(f"{pid}: {cmd}")
     return killed
 
 

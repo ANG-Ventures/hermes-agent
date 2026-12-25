@@ -71,9 +71,6 @@ def provider_models_listing():
     """Build one listing. Its rows share one read of the cache file (a read parses every row, so one per
     provider is quadratic), and its background refreshes start once the rows are built, so they do not
     compete with the reply for the interpreter."""
-    if _active_listing() is not None:
-        yield
-        return
     listing = _Listing()
     token = _listing.set(listing)
     try:

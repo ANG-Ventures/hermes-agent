@@ -81,7 +81,7 @@ def test_probe_slice_count_is_ci_yaml_merge_group_branch():
     ci = _load("ci.yaml")["jobs"]["tests"]["with"]["slice_count"]
     inner = _step(_load("ci-placement-probe.yml")["jobs"]["generate"], "Generate test slices")["env"]["SLICES"]
     assert inner.startswith("${{ ") and inner.endswith(" }}")
-    assert ci == "${{ github.event_name == 'merge_group' && (" + inner[4:-3] + ") || 16 }}"
+    assert ci == "${{ github.event_name == 'merge_group' && (" + inner[4:-3] + ") || (vars.CI_PY_TEST_PLAN == 'old' && 16 || 40) }}"
 
 
 def test_probe_carries_no_secrets():

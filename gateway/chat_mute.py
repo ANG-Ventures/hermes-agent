@@ -22,6 +22,10 @@ while muted moves its end, never its start. Closed intervals are kept briefly
 for messages still in a text batch, then pruned on the next write. A text batch
 never spans a toggle either: ``/mute`` dispatches the chat's pending batch first.
 
+A toggle changes memory first and the file after: ``set_chat_mute`` / ``clear_chat_mute`` take effect
+at once and touch no disk, then the caller runs the blocking ``save_mutes`` off the event loop. A
+message right behind ``/mute`` is therefore judged by the new state while the file is still written.
+
 Reads never raise: an unreadable or corrupt store reads as "nothing muted"
 (fail-open — a broken marker file must never silence every chat).
 """
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -43,6 +48,10 @@ logger = logging.getLogger(__name__)
 _MUTE_STORE_FILENAME = ".chat_mutes.json"
 # How long a closed interval still judges late-flushed messages (text batches wait seconds).
 _CLOSED_RETENTION_S = 600.0
+# Store path -> the state a toggle set that is not on disk yet; it outranks the file until it is.
+_unsaved: dict[Path, dict[str, dict[str, Any]]] = {}
+_unsaved_lock = threading.Lock()  # held for a dict operation only, never across a write
+_write_lock = threading.Lock()  # one write at a time, so an older state never lands after a newer one
 
 # /mute duration argument: bare integer = minutes; suffixed forms m/h/d.
 _DURATION_RE = re.compile(r"^(\d+)\s*(m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?$", re.IGNORECASE)
@@ -59,7 +68,10 @@ def _store_path() -> Path:
 
 
 def _load_store() -> dict[str, dict[str, Any]]:
-    return {k: v for k, v in read_json_or_empty(_store_path()).items() if isinstance(v, dict)}
+    path = _store_path()
+    with _unsaved_lock:
+        store = _unsaved.get(path)
+    return {k: v for k, v in (read_json_or_empty(path) if store is None else store).items() if isinstance(v, dict)}
 
 
 def _end(value: Any) -> float:
@@ -105,13 +117,31 @@ def event_muted(event: Any, key: str) -> bool:
     return True
 
 
-def _write(key: str, intervals: list[list[Any]], now: float) -> None:
+def _stage(key: str, intervals: list[list[Any]], now: float) -> None:
     store = {}
     for name, entry in {**_load_store(), key: {"intervals": intervals}}.items():
         kept = [row for row in _intervals(entry) if _end(row[1]) > now - _CLOSED_RETENTION_S]
         if kept:
             store[name] = {"intervals": kept}
-    atomic_json_write(_store_path(), store)
+    with _unsaved_lock:
+        _unsaved[_store_path()] = store
+
+
+def save_mutes() -> None:
+    """Write the newest toggled state to disk (blocking: call it off the event loop). A failed write
+    raises and drops that state, so a mute that was not saved is not in force either."""
+    path = _store_path()
+    with _write_lock:
+        with _unsaved_lock:
+            store = _unsaved.get(path)
+        if store is None:
+            return  # an earlier save already wrote it
+        try:
+            atomic_json_write(path, store)
+        finally:
+            with _unsaved_lock:
+                if _unsaved.get(path) is store:  # else a newer toggle, whose own save follows
+                    del _unsaved[path]
 
 
 def set_chat_mute(key: str, duration_seconds: Optional[float] = None,
@@ -127,7 +157,7 @@ def set_chat_mute(key: str, duration_seconds: Optional[float] = None,
         intervals.append([start, end])
     else:
         live[1] = end
-    _write(key, intervals, start)
+    _stage(key, intervals, start)
     return {"muted_at": (live or [start])[0], "expires_at": end}
 
 
@@ -139,7 +169,7 @@ def clear_chat_mute(key: str, at: Optional[float] = None) -> bool:
     if live is None:
         return False
     live[1] = end
-    _write(key, intervals, end)
+    _stage(key, intervals, end)
     return True
 
 

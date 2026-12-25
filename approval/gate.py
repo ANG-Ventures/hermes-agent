@@ -12,6 +12,7 @@ call time; sibling-defined names are imported from their defining module.
 """
 
 from dataclasses import dataclass
+import functools
 import hashlib
 import importlib
 import logging
@@ -32,7 +33,7 @@ from hermes_cli.config_worker_save import ABSENT as _ABSENT
 from hermes_cli.config_strict_read import require_readable_strict_config
 from approval import context as approval_context
 from approval.allowlist_file import allowlist_of, roll_back_allowlist
-from approval.boundary import boundary_facts
+from approval.boundary import boundary_facts, device_availability
 from approval.context import (
     _get_session_platform, _is_cron_approval_context,
     _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
@@ -40,6 +41,7 @@ from approval.context import (
     _should_fall_through_to_cli_approval,
     get_current_session_key,
 )
+from approval.detection import parser_budget as _parser_budget
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
@@ -1817,6 +1819,7 @@ def _floor_verdict(command: str, env_type: str, has_host_access: bool) -> dict |
     return _floor_block(command, sudo_guard=True)
 
 
+@_parser_budget.time_limit(whole_command=True)
 def check_preconfirmed_command_guards(command: str, env_type: str, has_host_access: bool = False) -> dict:
     """Guards for a command its caller already confirmed (``terminal_tool(force=True)``): a
     confirmation cannot outrank what YOLO and ``approvals.mode: off`` cannot, so the floor still
@@ -1840,6 +1843,15 @@ def check_all_command_guards(command: str, env_type: str,
 
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
                     use_prepared: bool) -> dict:
+    # One CPU limit for all checks of the command, released before anyone is asked.
+    with _parser_budget.time_limit(whole_command=True):
+        verdict = _scan_verdict(command, env_type, approval_callback, has_host_access, use_prepared=use_prepared)
+    return verdict if isinstance(verdict, dict) else verdict()
+
+
+def _scan_verdict(command: str, env_type: str, approval_callback, has_host_access: bool, *,
+                  use_prepared: bool) -> dict | Callable[[], dict]:
+    """The verdict on *command*, or the call that asks for one."""
     if (floor := _floor_verdict(command, env_type, has_host_access)) is not None:
         return floor
 
@@ -1882,8 +1894,8 @@ def _command_guards(command: str, env_type: str, approval_callback, has_host_acc
     if machine_id := current_machine_id():
         description = f"[machine: {machine_id}] {description}"
     # One combined prompt; a session/always answer persists every key in it.
-    return _human_decision(
-        _COMMAND_GATE, command=command, description=description,
+    return functools.partial(
+        _human_decision, _COMMAND_GATE, command=command, description=description,
         pattern_key=keys[0], pattern_keys=keys,
         session_key=session_key, approval_callback=approval_callback,
         why=lambda: _saved_choice_context(command, findings, scopes),
@@ -1900,7 +1912,7 @@ def _boundary_for(env_type: str, has_host_access: bool) -> dict:
     """The card's boundary facts; the terminal config is read only where it holds them (containers),
     and a user-device route is checked live (the dispatch's own check can be minutes old by now)."""
     if env_type == "device":
-        return boundary_facts(env_type, live=_device_availability())
+        return boundary_facts(env_type, live=device_availability())
     config = None
     if env_type == "docker":
         # health: allow PLC0415 -- tools.terminal_tool imports approval.gate at module scope
@@ -1910,18 +1922,6 @@ def _boundary_for(env_type: str, has_host_access: bool) -> dict:
         except (ValueError, OSError):  # a bad config makes the listed facts unknown, never blocks the card
             logger.debug("approval: terminal config unreadable for boundary facts", exc_info=True)
     return boundary_facts(env_type, config, has_host_access=has_host_access)
-
-
-def _device_availability() -> str:
-    """``verified`` while the route of the ``device="user"`` call being guarded is connected and on,
-    ``unavailable`` once it dropped or was withdrawn, ``unknown`` outside such a call."""
-    # health: allow PLC0415 -- tools.user_device pulls in the tool registry; read only for a device card
-    from tools.user_device.routes import current_call
-    held = current_call.get()
-    route = held.route if held is not None else None
-    if route is None:
-        return "unknown"
-    return "verified" if not route.withdrawn and route.connected() else "unavailable"
 
 
 _EXECUTE_CODE_DESCRIPTION = (

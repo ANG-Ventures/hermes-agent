@@ -178,3 +178,49 @@ def test_the_token_counter_prices_what_is_sent():
             {**plain, "content": content})
     for ignored in ("", None, ["x"]):  # shapes the host does not substitute
         assert count_message_tokens(_tool(long, ignored)) == count_message_tokens({**plain, "content": long})
+
+
+def test_two_merged_assistant_rows_send_both_texts():
+    """The first row's sidecar replays in place of the merged ``content``: the second row's text never went out."""
+    from plugins.context_engine.lcm.engine import _merge_adjacent_assistant_messages
+
+    first = {"role": "assistant", "content": "one", "api_content": "one, as sent"}
+    merged = _merge_adjacent_assistant_messages([first, {"role": "assistant", "content": "two"}])
+    assert _sent(merged) == ["one, as sent\ntwo"]
+    assert first["api_content"] == "one, as sent", "the caller's row was mutated"
+
+
+def test_a_sidecar_stamped_after_the_row_was_cached_is_sent(tmp_path):
+    """Prism 4fd3aaf48231: the host stamps ``api_content`` once the turn has run; the cached replay kept the old one."""
+    engine = _engine(tmp_path)
+    rows = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "ok"}]
+    engine._ingest_messages([dict(row) for row in rows])
+    rows[0]["api_content"] = "go\n\n[context added for this turn]"
+    assert _sent(engine._ingest_messages([dict(row) for row in rows]))[0] == rows[0]["api_content"]
+    rows.append({"role": "user", "content": "more"})
+    assert _sent(engine._ingest_messages([dict(row) for row in rows]))[0] == rows[0]["api_content"]
+
+
+def test_a_late_sidecar_reaches_its_own_row_after_a_merge(tmp_path):
+    """The cached replay is matched to the source rows by index. Compaction merges adjacent assistant rows, so
+    its list is shorter than the one cached before it; a sidecar stamped then must not land on a neighbour."""
+    engine = _engine(tmp_path, fresh_tail_count=6, leaf_chunk_tokens=1, context_threshold=0.01)
+    engine._summarize_leaf_text = lambda *args, **kwargs: ("summary", 1)
+    old = [{"role": role, "content": f"{role} {i} " + "word " * 400} for i in range(6) for role in ("user", "assistant")]
+    tail = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "step one"},
+            {"role": "assistant", "content": "step two"}, {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "done"}, {"role": "user", "content": "last"}]
+    before = [{"role": "system", "content": "sys"}, *old, *tail]
+    engine._ingest_messages([dict(row) for row in before])
+    rows = [dict(row) for row in engine.compress([dict(row) for row in before], current_tokens=150_000)]
+    assert "step one\nstep two" in [row["content"] for row in rows], "nothing was merged: nothing is proved"
+
+    for extra in (None, {"role": "assistant", "content": "ok"}):  # the whole-list reuse, then the prefix reuse
+        if extra:
+            rows.append(extra)
+        engine._ingest_messages([dict(row) for row in rows])
+        assert len(engine._last_active_replay_messages) == len(engine._last_active_replay_source_sidecars) == len(rows)
+        for index, row in enumerate(rows):
+            if row["content"] in ("next", "last", "step one\nstep two"):
+                row["api_content"] = f"{row['content']} [stamped {index} {bool(extra)}]"
+        assert _sent(engine._ingest_messages([dict(row) for row in rows])) == _sent(rows)

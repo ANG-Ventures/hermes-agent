@@ -49,7 +49,8 @@ def test_turn_in_removed_worktree_recreates_it_and_warns(tmp_path, safe_mode, re
     url = f'http://127.0.0.1:{peer.server_port}/v1'
     (home / 'config.yaml').write_text(json.dumps({
         'gateway': {'multiplex_profiles': False}, 'model': {'provider': 'custom', 'default': 'm', 'base_url': url},
-        'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}))
+        'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []},
+        'worktree_min_free_gb': 0}))  # a real gateway: conftest's gate-off does not reach it
     env = child_env()
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')

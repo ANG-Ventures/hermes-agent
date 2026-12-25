@@ -122,10 +122,6 @@ REACHABLE_BASELINE = frozenset({
     # (pairing generate_code moved off-loop upstream), `start -> atomic_json_write` and
     # `_stop_impl_body` (runtime status persisted off-loop, d5479495b87 / split into
     # run_shutdown.py), `_platform_reconnect_watcher` (reconnect moved to run_adapters.py).
-    "gateway/platforms/api_server_room_grants.py _handle_room_member_capabilities -> os.fsync",
-    "gateway/platforms/api_server_room_grants.py _handle_room_member_grant_refresh -> os.fsync",
-    "gateway/platforms/api_server_room_grants.py _handle_room_member_grant_revoke -> os.fsync",
-    "gateway/platforms/api_server_room_grants.py _handle_room_member_invitation -> os.fsync",
     "gateway/run.py _restore_resume_pending_sessions_at_startup -> os.fsync",
     "gateway/run_bootstrap.py _start_gateway_replace_existing_instance -> atomic_json_write",
     "gateway/run_adapters.py _install_reconnected_adapter -> os.fsync",
@@ -146,26 +142,15 @@ REACHABLE_BASELINE = frozenset({
     # A local (Desktop / TUI) submit that carries attachments copies them on the loop.
     "gateway/session_authority.py _submit -> os.replace",
     # Parity slice 3 (t_7e1b7b4c): upstream's new or moved coroutines, baselined as operator ruling 4 of
-    # 2026-12-23 did for the platform plugins. None is a fork chain. Boot, profile-add or shutdown only:
+    # 2026-12-23 did for the platform plugins. None is a fork chain. Both are PERMANENT (t_c399c1a7):
+    # Startup or platform reconnect, once per interrupted session: ``AutoResumeAttemptStore.consume`` records
+    # the one automatic attempt, and its answer picks the resume mode before the resume task first runs. The
+    # pass claims every session's slot without an await, so an inbound message cannot start a second agent.
+    # Same chain as the ``_schedule_resume_pending_sessions`` rows above.
     "gateway/authz_mixin.py _resume_candidates_when_prepared -> os.fsync",
-    "gateway/run_api.py start_gateway_api -> os.fsync",
+    # Boot, before the runner, its adapters and any turn exist: ``_start_gateway_reserve_profiles`` takes the
+    # ownership locks that decide whether this process may start, so the loop has nothing else to serve.
     "gateway/run_bootstrap.py _start_gateway_runtime -> os.fsync",
-    "gateway/run_profile_reconcile.py record_served_profiles_off_loop -> atomic_json_write",
-    "gateway/run_runtime_listener.py start_gateway_runtime_api -> atomic_write_text",
-    "gateway/run_shutdown.py _stop_begin_teardown -> atomic_json_write",
-    # The log-hash salt: one small file, created once per profile, then only read.
-    "gateway/platforms/base.py _flush_text_batch -> os.fsync",
-    "gateway/run_compression_hold.py compression_active_for_decision -> os.fsync",
-    "gateway/run_compression_hold.py hold_for_inflight_compression -> os.fsync",
-    "gateway/run_compression_hold.py wait_until_clear -> os.fsync",
-    "plugins/platforms/matrix/adapter.py _on_reaction -> os.fsync",
-    # The room-grant secret, also created once per home: the four room-grant rows above, new callers.
-    "gateway/platforms/api_server_room_grants.py _handle_room_member_run_close -> os.fsync",
-    "gateway/platforms/api_server_runs.py _handle_run_events -> os.fsync",
-    "gateway/platforms/api_server_runs.py _handle_runs -> os.fsync",
-    "gateway/platforms/api_server_runs.py _replay_or_conflict -> os.fsync",
-    # One small file per typed /mute.
-    "gateway/slash_commands.py _handle_mute_command -> atomic_json_write",
 })
 
 

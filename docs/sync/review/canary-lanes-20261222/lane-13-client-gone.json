@@ -1,0 +1,49 @@
+[
+  {
+    "id": "NOTE",
+    "feature": "History only: docs/sync/fork-features.json is authoritative",
+    "nodeids": [],
+    "consumers": [],
+    "not_covered": [
+      "Its ids are on their row of docs/sync/fork-features.json (t_fc8206d1). Register, move or drop a canary there, not here."
+    ]
+  },
+  {
+    "id": "CLIENTGONE",
+    "feature": "Gateway path: a vanished client's turn runs on while active and is stopped once idle",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py::test_a_killed_client_stops_its_turn_and_a_new_client_can_go_on",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py::test_its_queued_message_waits_for_the_person_and_its_background_process_runs_on",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py::test_a_busy_turn_runs_on_without_its_client",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py::test_a_turn_someone_still_reads_is_not_stopped",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/session_controls.py::AuthorityConnection._teardown",
+        "removed": "the arm_client_gone_stop calls (main before this change)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py::test_a_killed_client_stops_its_turn_and_a_new_client_can_go_on",
+          "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py::test_its_queued_message_waits_for_the_person_and_its_background_process_runs_on",
+          "tests/gateway/test_dashboard_certify_wire.py::test_the_client_gone_run_passes_and_cleans_up"
+        ],
+        "failure": "AssertionError: assert ['started', None] == ['terminal', 'interrupted']"
+      }
+    ],
+    "not_covered": [
+      "A turn a background source started in a client's session, and the per-source list: tests/gateway/test_local_session_orphan_end.py."
+    ]
+  }
+]

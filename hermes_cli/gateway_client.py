@@ -131,6 +131,10 @@ def rpc_error(error):
                            code if isinstance(code, int) and not isinstance(code, bool) else None, data)
 
 
+class SourceRefusedError(GatewayClientError):
+    """Fork: a ``--source`` the gateway cannot store. Its text is the rule, so no client shortens it."""
+
+
 class GatewayUnavailableError(GatewayClientError):
     """No ready owner to dial: ``state`` is ``ensure_gateway_runtime``'s verdict (``draining`` while an
     update holds the install, ``starting`` past the deadline, ...). Nothing was submitted."""

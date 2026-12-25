@@ -54,6 +54,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "prefetch_join_timeout_s": _NUM,
     "prefetch_on_current_turn": _BOOL + _STR,  # default false: absent = previous-message lookup
     "prefetch_wait_s": _NUM,
+    "prefetch_query_chars": _NUM,  # default 0: the whole message (up to 4,000 characters) is sent
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
     "temporal_overfetch": _NUM,
@@ -68,6 +69,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "dedup_candidate_k": _NUM,
     "dedup_cosine_threshold": _NUM,
     "dedup_embed_model": _STR,
+    "supersedes_retires": _BOOL + _STR,  # default false; backend hindsight only
     "openai_api_key": _STR,
     "mem0_capture_router": _DICT,
     "capture_retention": _DICT,

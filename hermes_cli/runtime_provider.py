@@ -660,9 +660,9 @@ def _auto_detect_local_model(base_url: str) -> str:
     return ""
 
 
-def _get_model_config() -> dict[str, Any]:
-    """``model`` config section with ``model`` accepted as an alias for ``default``, a dict
-    ``default`` split into model/provider, and a local single-model server auto-detected."""
+def _configured_model_section() -> dict[str, Any]:
+    """``model`` config section with ``model`` accepted as an alias for ``default`` and a dict
+    ``default`` split into model/provider. Reads config only, so it is safe on an event loop."""
     frozen = _FROZEN_RUNTIME_CONFIG.get()
     # A frozen route reads this several times per resolve: copy its model section, not the whole config.
     model_cfg = copy.deepcopy(frozen.get("model")) if frozen is not None else load_config().get("model")
@@ -680,9 +680,14 @@ def _get_model_config() -> dict[str, Any]:
         cfg["default"] = cfg_model
         if cfg_provider and not cfg.get("provider"):
             cfg["provider"] = cfg_provider
-        _default = cfg_model
+    return cfg
+
+
+def _get_model_config() -> dict[str, Any]:
+    """:func:`_configured_model_section` with a local single-model server auto-detected (an HTTP probe)."""
+    cfg = _configured_model_section()
     base_url = (cfg.get("base_url") or "").strip()
-    if not str(_default or "").strip() and base_url and base_url_hostname(base_url) in ("localhost", "127.0.0.1"):
+    if not str(cfg.get("default") or "").strip() and base_url and base_url_hostname(base_url) in ("localhost", "127.0.0.1"):
         detected = _auto_detect_local_model(base_url)
         if detected:
             cfg["default"] = detected

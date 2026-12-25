@@ -209,7 +209,8 @@ def _selected_test_files(node: dict, name: str, *, windows_only: bool = False) -
     assert len(steps) == 1, f"missing/ambiguous required step: {name}"
     matrix = body.get("strategy", {}).get("matrix", {})
     if "shard" in matrix:
-        cells = [{"shard": s} for s in gha.render(matrix["shard"], ctx)]
+        # The e2e job's "messaging" shard runs the messaging-gated step alone, never the file run.
+        cells = [{"shard": s} for s in gha.render(matrix["shard"], ctx) if s != "messaging"]
     else:
         cells = matrix.get("include", [{}])
     if windows_only:

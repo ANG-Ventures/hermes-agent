@@ -152,6 +152,21 @@ def test_hosted_relative_path_with_no_known_sandbox_cwd_is_sent_as_written(provi
             assert host_path not in commands and host_path not in returned, (name, host_path, commands, result)
 
 
+@pytest.mark.parametrize("shell_cwd", ["~", "/other"])
+def test_a_hosted_search_does_not_run_in_a_directory_that_may_not_be_its_own(provider, host_paths, unknown_sandbox_cwd,
+                                                                             monkeypatch, shell_cwd):
+    """The shared shell is in ``~``, which the read checks cannot place, or where another task's ``cd`` left it."""
+    envs, create = [], c.RecordingSandboxProvider.create_environment
+    monkeypatch.setattr(c.RecordingSandboxProvider, "create_environment",
+                        lambda self, **kw: envs.append(create(self, **kw)) or envs[-1])
+    with c._bind(A):
+        c.call_tool("read_file", {"path": "/workspace/abs.txt"}, task_id="t")  # brings the sandbox up
+        envs[-1].cwd = shell_cwd
+        result = c.call_tool("search_files", {"pattern": "x", "path": "."}, task_id="t")
+    assert "not known" in result["error"], result
+    assert "'.'" not in _sent(provider)
+
+
 def test_hosted_relative_write_then_read_address_the_same_sandbox_file(provider, host_paths, unknown_sandbox_cwd,
                                                                        monkeypatch):
     # The recording sandbox has no sha256sum, so write_file reads the file back (fork check) and must find it there.

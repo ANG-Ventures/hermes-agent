@@ -454,8 +454,10 @@ jobs:
           # Use: `. as $r | .jobs[] | ... agg_items($r.jobs)`; each item is [job, step].
           # norm: a test slice is not a job identity (slices are re-cut from durations, so a test moves
           # between them); every "Run tests slice N/M" is ONE item, as in sig_of (t_54478fb0).
+          # Same for the "e2e (N/M)" shards.
+          jq --version
           AGG_JQ='def bad: . == "failure" or . == "timed_out";
-            def norm: sub(" slice [0-9]+/[0-9]+$"; "");
+            def norm: sub(" slice [0-9]+/[0-9]+$"; "") | sub("(?<j>/ e2e) \\([^)]*\\)$"; "\(.j)");
             def aggregate: .name | test("Tests complete|All required checks");
             def derivative($all; $s): (.name | sub("Tests complete$"; "")) as $p
               # only failed/timed_out prerequisites, which are items themselves; a cancelled one
@@ -463,7 +465,7 @@ jobs:
               | [$all[] | select(.conclusion | bad) | .name] as $down
               | if $s == "Fail on skipped or failed e2e-upgrade shards" then any($down[]; startswith($p + "e2e-upgrade"))
                 elif $s == "Fail on skipped or failed required tests" then
-                  any($down[]; . == $p + "Generate slices" or startswith($p + "Run tests ") or . == $p + "e2e")
+                  any($down[]; . == $p + "Generate slices" or startswith($p + "Run tests ") or . == $p + "e2e" or startswith($p + "e2e ("))
                 elif $s == "Evaluate job results" then any($down[]; test("All required checks") | not)
                 else false end;
             def agg_items($all): . as $a
@@ -479,7 +481,7 @@ jobs:
                 else "\(.id)\t\(.name)" end' <<< "$jobs")" || return 1
             while IFS=$'\t' read -r id name; do
               [ -n "$id" ] || continue
-              [ -n "${3:-}" ] && [ "$(sed -E 's# slice [0-9]+/[0-9]+$##' <<< "$name")" != "$3" ] && continue
+              [ -n "${3:-}" ] && [ "$(sed -E 's# slice [0-9]+/[0-9]+$##; s#(/ e2e) \([^)]*\)$#\1#' <<< "$name")" != "$3" ] && continue
               if [ "$id" = - ]; then items+="$name"$'\n'; continue; fi
               got="$(api "check-runs/$id/annotations?per_page=100" < /dev/null)" || return 1
               ann="$(jq -r '.[].message | select(test(": FAILED \\(not quarantined\\)$")) | sub(": FAILED \\(not quarantined\\)$"; "")' <<< "$got")" || return 1
@@ -487,7 +489,7 @@ jobs:
                 nodes+="$ann"$'\n'
                 items+="$ann"$'\n'
               elif ! grep -qE 'Tests complete|All required checks' <<< "$name"; then
-                items+="$(sed -E 's# slice [0-9]+/[0-9]+$##' <<< "$name")"$'\n'
+                items+="$(sed -E 's# slice [0-9]+/[0-9]+$##; s#(/ e2e) \([^)]*\)$#\1#' <<< "$name")"$'\n'
               fi
             done <<< "$failed"
             if [ "${2:-}" = nodes ]; then grep -v '^$' <<< "$nodes" | sort -u || true; return 0; fi

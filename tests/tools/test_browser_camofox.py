@@ -75,6 +75,20 @@ class TestCamofoxMode:
         ):
             assert is_camofox_mode() is False
 
+    def test_a_live_browser_connect_takes_priority(self, monkeypatch):
+        """``/browser connect`` no longer writes BROWSER_CDP_URL (parity slice 2): the live endpoint must still
+        win, or the browser tools keep driving Camofox after the person attached their own browser."""
+        from browser import session_cdp
+
+        monkeypatch.setenv("CAMOFOX_URL", "http://localhost:9377")
+        monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
+        monkeypatch.setattr(session_cdp, "_live_overrides", {})
+        assert is_camofox_mode() is True
+        session_cdp.set_live_cdp_override("http://127.0.0.1:9333")
+        assert is_camofox_mode() is False
+        session_cdp.set_live_cdp_override(None)
+        assert is_camofox_mode() is True
+
     def test_health_check_unreachable(self, monkeypatch):
         monkeypatch.setenv("CAMOFOX_URL", "http://localhost:19999")
         assert check_camofox_available() is False

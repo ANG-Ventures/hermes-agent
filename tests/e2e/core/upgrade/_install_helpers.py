@@ -14,6 +14,8 @@ of that this module stages what a real user machine looks like to the installer 
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import functools
 import hashlib
 import json
@@ -21,8 +23,11 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.environ_snapshot import environ_snapshot
@@ -124,8 +129,82 @@ def upgrade_base(generation: str | None = None) -> UpgradeBase | None:
     return UpgradeBase(tags[0], git("rev-parse", f"{tags[0]}^{{commit}}", cwd=H.WORKTREE))
 
 
-def make_origin(root: Path, ref: str) -> Path:
-    """Bare origin with ``main`` at ``ref``.
+#: An install is about 3 GB, a cell that keeps a copy of it twice that.
+INSTALL_ROOM_BYTES = 8 * 1024 ** 3
+#: Where an install goes when the temp dir is too small for it, and the lock file of the run that owns a root.
+DISK_TMP = "/var/tmp"
+ROOT_OWNER = ".ve-owner"
+
+
+def _own_root(root: Path) -> int:
+    """Hold ``root`` for this process: a locked owner file (pid, start time), under its name only once locked.
+
+    The lock says whether the owner lives, not the pid: test-gate runs each command in its own PID namespace,
+    where another run's live pid does not exist. The kernel drops the lock with the process, SIGKILL included."""
+    draft = root / f"{ROOT_OWNER}.new"
+    fd = os.open(draft, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.write(fd, f"pid={os.getpid()} started={time.time():.0f}\n".encode())
+    draft.rename(root / ROOT_OWNER)
+    return fd
+
+
+def sweep_dead_roots(base: str) -> None:
+    """Remove the install roots under ``base`` whose owner is dead. A root without an owner file (kept with
+    ``HERMES_E2E_KEEP_ROOT``, or not ours at all) is never touched."""
+    for owner in Path(base).glob(f"ve-*/{ROOT_OWNER}"):
+        with contextlib.suppress(OSError):  # BlockingIOError: its owner is running
+            if owner.stat().st_uid != os.getuid():
+                continue
+            fd = os.open(owner, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(owner.parent, ignore_errors=True)
+            finally:
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def install_root(prefix: str) -> Iterator[Path]:
+    """A short temp dir with room for an install, removed on exit (``HERMES_E2E_KEEP_ROOT=1`` keeps it).
+
+    The deploy grader's ``TMPDIR`` is a few GB of RAM shared by every test file it runs: an install there
+    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) when that has more
+    room, where nobody else cleans up after a run killed at its time cap: dead runs' roots are removed first."""
+    base = tempfile.gettempdir()
+    free = shutil.disk_usage(base).free
+    if free < INSTALL_ROOM_BYTES and os.access(DISK_TMP, os.W_OK):
+        sweep_dead_roots(DISK_TMP)
+        if shutil.disk_usage(DISK_TMP).free > free:
+            base = DISK_TMP
+    root = Path(tempfile.mkdtemp(prefix=f"ve-{prefix}", dir=base))
+    if os.environ.get("HERMES_E2E_KEEP_ROOT"):
+        yield root
+        return
+    owner = _own_root(root)
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        os.close(owner)
+
+
+#: Left out of a lean install: files the running agent never reads, and the frontends (nothing to build).
+UNREAD_DIRS = frozenset({"tests", "contributors", "docs"})
+LEAN_DROPS = UNREAD_DIRS | {"apps", "web", "ui-tui"}
+
+
+def lean_commit(repo: Path, ref: str, drops: frozenset[str] = LEAN_DROPS) -> str:
+    """A parentless commit in ``repo`` of ``ref``'s tree without the top-level ``drops``."""
+    entries = [e for e in git("ls-tree", ref, cwd=repo).splitlines() if e.split("\t", 1)[1] not in drops]
+    tree = subprocess.run(["git", "mktree"], cwd=str(repo), input="\n".join(entries) + "\n", capture_output=True,
+                          text=True, check=True).stdout.strip()
+    return git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit-tree", tree,
+               "-m", "e2e: lean HEAD", cwd=repo)
+
+
+def make_origin(root: Path, ref: str, *, lean: bool = False) -> Path:
+    """Bare origin with ``main`` at ``ref``; ``lean``: at ``lean_commit`` of it, the only commit served.
 
     ``--single-branch``: only this checkout's branch is copied, never every local branch of the
     host repository (a blobless developer clone holds branches whose blobs it never fetched, and
@@ -134,8 +213,14 @@ def make_origin(root: Path, ref: str) -> Path:
     installer's clone of this origin needs the filter capability to be served from it."""
     origin = root / "origin.git"
     git("clone", "-q", "--bare", "--shared", "--no-tags", "--single-branch", str(H.WORKTREE), str(origin), cwd=root)
+    if lean:
+        ref = lean_commit(origin, ref)
     git("update-ref", "refs/heads/main", ref, cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+    if lean:
+        for other in git("for-each-ref", "--format=%(refname)", cwd=origin).split():
+            if other != "refs/heads/main":
+                git("update-ref", "-d", other, cwd=origin)
     git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=origin)
     git("config", "uploadpack.allowFilter", "true", cwd=origin)
     return origin
@@ -239,14 +324,15 @@ def new_sandbox(root: Path, origin: Path | None = None, *, pythonpath: Path | No
     return Sandbox(root=root, env=env)
 
 
-def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None) -> subprocess.CompletedProcess:
+def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None,
+                  flags: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """``scripts/install.sh`` of ``ref`` (None: HEAD's), non-interactive, as the documented `curl | bash` run does it."""
     script = sb.root / "install.sh"
     if ref is None:
         shutil.copy(H.WORKTREE / "scripts" / "install.sh", script)
     else:
         script.write_text(git("show", f"{ref}:scripts/install.sh", cwd=H.WORKTREE) + "\n", encoding="utf-8")
-    return sb.run(["bash", str(script), "--non-interactive"], timeout=timeout, input="",
+    return sb.run(["bash", str(script), "--non-interactive", *flags], timeout=timeout, input="",
                   env=fresh_install_env(sb))
 
 

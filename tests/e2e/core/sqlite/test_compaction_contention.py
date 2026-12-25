@@ -59,6 +59,7 @@ from tests.e2e.core.sqlite._helpers import (
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall, write_hermes_home
 
 pytestmark = [
+    pytest.mark.slow_test(180, reason='real agent processes per episode: up to 37 s at load 180, past 60 s on CI'),
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc fd scan and POSIX lock semantics"),
 ]
 

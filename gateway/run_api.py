@@ -356,7 +356,7 @@ async def start_gateway_api(runner, *, host: str = "127.0.0.1", port: int = 0, w
             from gateway.listener.owner import ListenerOwner
             from gateway.webapp_listener import mark_isolated_owner
             from hermes_constants import get_hermes_home
-            marker = mark_isolated_owner(Path(get_hermes_home()))
+            marker = await asyncio.to_thread(mark_isolated_owner, Path(get_hermes_home()))
             acceptor = ListenerOwner(listener, server)
             await acceptor.replace(None)
     except BaseException:

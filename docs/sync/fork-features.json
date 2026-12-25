@@ -592,7 +592,13 @@
       "tests/gateway/test_undo_drain_guard.py",
       "tests/fork_canaries/test_fork_canary_slash_registry.py::test_fork_slash_command_is_registered",
       "tests/fork_canaries/test_fork_canary_slash_registry.py::test_undo_and_redo_accept_a_count_argument",
-      "tests/fork_canaries/test_fork_canary_slash_registry.py::test_no_fork_command_collides_with_an_alias"
+      "tests/fork_canaries/test_fork_canary_slash_registry.py::test_no_fork_command_collides_with_an_alias",
+      "tests/e2e/core/cli_tmux/test_classic_cli_undo_redo.py",
+      "tests/e2e/core/cli_tmux/test_thin_chat_undo_redo.py",
+      "tests/e2e/core/tui_pty/test_undo_redo.py",
+      "tests/tui_gateway/test_undo_command.py",
+      "tests/tui_gateway/test_session_profile_db.py",
+      "tests/tui_gateway/test_undo_rollback_hint_profile.py"
     ],
     "paths": [
       "hermes_undo.py",
@@ -600,7 +606,9 @@
       "hermes_cli/commands_*.py",
       "cli.py",
       "gateway/run.py",
-      "gateway/run_*.py"
+      "gateway/run_*.py",
+      "tui_gateway/server.py",
+      "tui_gateway/server_*.py"
     ],
     "why": "Fork-authored half-turn rewind. COMMAND_REGISTRY is the single source every consumer derives from (/help, CLI autocomplete, Telegram command menu, Slack mapping, gateway dispatch), so deleting the two CommandDef rows in a commands.py merge resolution removes /undo and /redo from EVERY surface at once with no import error and no test failure — the shipped undo tests exercise the engine, not the routing. The registry-level canary closes exactly that gap.",
     "lifecycle": "fork-permanent",
@@ -621,7 +629,10 @@
       "discord",
       "telegram"
     ],
-    "proposed_canary": "tests/fork_canaries/test_fork_canary_slash_registry.py (RED-proven: delete the CommandDef row)"
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_slash_registry.py (RED-proven: delete the CommandDef row)",
+    "native_tests": [
+      "ui-tui/src/__tests__/canonicalSlashCommands.test.ts"
+    ]
   },
   {
     "feature": "slash command /branch (alias /fork) incl. Discord context-inheriting thread spawn",
@@ -1314,12 +1325,15 @@
   {
     "feature": "kanban owner-wake: kanban events give the owning operator session a turn; one wake per event with the notifier (t_1ae0c35b, t_b1d26df7)",
     "tests": [
-      "tests/gateway/test_kanban_owner_wake.py"
+      "tests/gateway/test_kanban_owner_wake.py",
+      "tests/gateway/test_local_chat_delivery.py"
     ],
     "paths": [
       "gateway/kanban_owner_wake.py",
       "gateway/kanban_watchers.py",
-      "gateway/kanban_watchers_*.py"
+      "gateway/kanban_watchers_*.py",
+      "gateway/session_local.py",
+      "gateway/session_local_*.py"
     ],
     "why": "Cross-path contract: see row kanban-wake-contract (tests/fork_canaries/test_fork_canary_kanban_wake_contract.py). needs_input / precondition blocks, stuck workers, last-blocker-done, red/dirty handbacks and scheduled wakes on non-spawnable cards wake the card's home operator session (the lifecycle line alone notified only a human). 2026-10-15 (t_b1d26df7): a red handback on a card whose home chat holds a notify+wake sub woke twice (notifier review_requested + owner-wake red_handback, 2 s apart). The notifier now computes the red-PR state for review_requested on wake subs, appends it to its one wake turn and marks the event carried (kanban_owner_wake.mark_carried, keyed on board/task/event/chat) only after the wake was accepted; the owner-wake drops a carried review_requested. With no wake sub, an unread PR health, or a failed notifier wake, the owner-wake still fires alone.",
     "lifecycle": "fork-permanent",
@@ -1614,7 +1628,8 @@
       "ui-tui/src/app/slash/commands/core.ts",
       "ui-tui/src/app/slash/commands/ops.ts",
       "ui-tui/src/app/slash/commands/session.ts",
-      "docs/sync/slash-shortcuts.md"
+      "docs/sync/slash-shortcuts.md",
+      "apps/desktop/src/lib/desktop-slash-commands.ts"
     ],
     "why": "Ace 2026-10-18 (Discord #alerts thread 1561599505181446277): \"make /s a shortcut for /stop, /q for /queue\", /steer gets \"st\", and \"add regression testing for all of those new aliases ... so we don't lose them whenever we update Hermes to upstream parity, eg /m and /r\". Upstream binds aliases=(\"s\",) to steer and has no st/m/r, so resolving commands.py toward upstream silently repoints /s to /steer (no interrupt) and drops /m /r /st with no error. /m and /r used to be config quick_commands, which die silently if a builtin ever claims the name and never worked on CLI/TUI. Ace's usage: /model 93, /stop 88, /queue 24, /reasoning 15, /s and /steer 0. TUI local registry is pinned by ui-tui/src/__tests__/slashParity.test.ts.",
     "lifecycle": "fork-permanent",
@@ -1627,7 +1642,10 @@
       "discord",
       "telegram"
     ],
-    "proposed_canary": "tests/fork_canaries/test_fork_canary_short_aliases.py (RED-proof: see card t_92c49fb6)"
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_short_aliases.py (RED-proof: see card t_92c49fb6)",
+    "native_tests": [
+      "apps/desktop/src/lib/desktop-slash-commands.test.ts"
+    ]
   },
   {
     "feature": "/goal continuation re-fires only after a turn that changed state (write-class tool call) or a human message; read-only/no-tool wakes leave the next nudge to the idle check-in (t_c4ac59ae)",
@@ -2209,7 +2227,9 @@
       "tests/fork_canaries/test_fork_canary_gateway_boot_preload.py",
       "tests/fork_canaries/test_fork_canary_boot_preload_imports_clean.py",
       "tests/gateway/test_boot_preload.py",
-      "tests/e2e/test_gateway_boot_preload_checkout_move.py"
+      "tests/e2e/test_gateway_boot_preload_checkout_move.py",
+      "tests/gateway/test_boot_preload_turn_order.py",
+      "tests/gateway/test_boot_preload_idle_exit.py"
     ],
     "paths": [
       "gateway/boot_preload.py",
@@ -2231,7 +2251,8 @@
     "tests": [
       "tests/agent/test_redact_cards.py",
       "tests/agent/test_redact_cards_memory.py",
-      "tests/tools/test_code_execution_spill_redact.py"
+      "tests/tools/test_code_execution_spill_redact.py",
+      "tests/gateway/test_stream_consumer_card_before_scrub.py"
     ],
     "paths": [
       "agent/memory_manager.py",
@@ -2397,7 +2418,8 @@
       "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_closes_the_fallback_of_the_whole_lineage_and_says_so",
       "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_reports_a_live_fallback_that_has_no_stored_episode",
       "tests/run_agent/test_same_pool_fallback.py::test_b_context_rejection_on_a_fallback_rung_does_not_end_the_turn",
-      "tests/gateway/test_model_switch_reply_first.py::test_cached_agent_real_sqlite_has_no_write_before_confirmation[fallback]"
+      "tests/gateway/test_model_switch_reply_first.py::test_cached_agent_real_sqlite_has_no_write_before_confirmation[fallback]",
+      "tests/agent/test_fallback_same_provider_cooldown.py"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
@@ -2983,7 +3005,8 @@
       "tests/agent/test_request_body_budget.py",
       "tests/fork_canaries/test_fork_canary_request_body_preflight.py::test_oversized_request_is_shrunk_before_hooks_and_the_user_is_told_why",
       "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_routes_to_image_remediation_not_compression",
-      "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_without_images_fails_once_with_actionable_telemetry"
+      "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_without_images_fails_once_with_actionable_telemetry",
+      "tests/agent/test_parity_s3_model_meta_seams.py"
     ],
     "paths": [
       "agent/anthropic_adapter.py",
@@ -3011,12 +3034,14 @@
   {
     "feature": "Documents priced per page and audio per second in token estimates",
     "tests": [
-      "tests/context_engine/test_media_token_rates.py"
+      "tests/context_engine/test_media_token_rates.py",
+      "tests/agent/test_media_input.py::test_an_mp3_part_is_priced_by_its_probed_length_both_ways"
     ],
     "paths": [
       "agent/media_tokens.py",
       "agent/model_metadata.py",
-      "agent/model_metadata_*.py"
+      "agent/model_metadata_*.py",
+      "agent/media_input.py"
     ],
     "why": "Documents and audio sat on flat placeholder costs that under-count, so compaction fired too late. Audit t_11272f83, id A24.",
     "lifecycle": "upstream-intended",
@@ -3110,7 +3135,8 @@
       "tests/run_agent/test_relay_door_503.py::test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route",
       "tests/run_agent/test_same_pool_fallback.py::test_a_drain_past_the_wait_skips_every_same_pool_lane",
       "tests/run_agent/test_same_pool_fallback.py::test_c_pool_exhaustion_skips_same_pool_lanes_for_that_model",
-      "tests/agent/test_pinned_face_quota_429.py::test_a_pinned_quota_model_does_not_skip_the_pool"
+      "tests/agent/test_pinned_face_quota_429.py::test_a_pinned_quota_model_does_not_skip_the_pool",
+      "tests/agent/test_model_cooldown_scope.py"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -3322,7 +3348,9 @@
       "tests/agent/test_failed_turn_notice_fork_child.py",
       "tests/agent/test_failed_turn_notice_withheld.py",
       "tests/agent/test_parroted_failed_turn_notice.py",
-      "tests/gateway/test_model_authored_interrupt_placeholder.py"
+      "tests/gateway/test_model_authored_interrupt_placeholder.py",
+      "tests/tui_gateway/test_resume_confirmation_expiry.py",
+      "tests/tui_gateway/test_branch_copied_confirmation_expiry.py"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -3438,7 +3466,9 @@
       "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_tui_reads_back_the_word_for_the_live_tier",
       "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_api_request_tier_reaches_the_wire",
       "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_api_request_tier_is_dropped_on_a_route_that_does_not_sell_it",
-      "tests/tui_gateway/test_fast_session_scope.py::TestConfigGetFastSessionScope::test_reads_prebuild_pin"
+      "tests/tui_gateway/test_fast_session_scope.py::TestConfigGetFastSessionScope::test_reads_prebuild_pin",
+      "tests/cli/test_fast_route_capability.py",
+      "tests/tui_gateway/test_slash_worker_real_cli_route.py"
     ],
     "paths": [
       "agent/agent_init.py",
@@ -3464,7 +3494,9 @@
       "tui_gateway/methods_config.py",
       "tui_gateway/methods_config_*.py",
       "tui_gateway/server.py",
-      "tui_gateway/server_*.py"
+      "tui_gateway/server_*.py",
+      "tui_gateway/slash_worker.py",
+      "tui_gateway/slash_worker_*.py"
     ],
     "why": "A fallback carried the old route's service_tier to a provider that rejects it or bills it differently. Audit t_11272f83, id A40.",
     "lifecycle": "upstream-intended",
@@ -4059,7 +4091,8 @@
       "tests/gateway/test_restart_interrupt_intent_followups.py",
       "tests/gateway/test_restart_queue_overflow_spool.py",
       "tests/gateway/test_restart_followups_admission_e2e.py",
-      "tests/gateway/test_restart_followups_real_stop_e2e.py"
+      "tests/gateway/test_restart_followups_real_stop_e2e.py",
+      "tests/gateway/test_drain_idle_wake_spool.py"
     ],
     "paths": [
       "gateway/fork_ext/restart_followups.py",
@@ -4359,7 +4392,8 @@
       "tests/gateway/test_person_first_drain.py",
       "tests/gateway/test_steer_order_behind_queue.py",
       "tests/gateway/test_person_first_pick_paths.py",
-      "tests/gateway/test_person_first_stop_hold_matrix.py"
+      "tests/gateway/test_person_first_stop_hold_matrix.py",
+      "tests/gateway/test_depth_cap_internal_wake_survives.py"
     ],
     "paths": [
       "gateway/platforms/base.py",
@@ -4846,7 +4880,8 @@
       "tests/discord/test_restart_backfill_quiet_channels.py",
       "tests/discord/test_restart_backfill_e2e.py",
       "tests/discord/test_restart_recovery_writepath.py",
-      "tests/gateway/test_has_platform_message_id_answerable.py"
+      "tests/gateway/test_has_platform_message_id_answerable.py",
+      "tests/gateway/test_native_admission_metadata.py"
     ],
     "paths": [
       "gateway/run.py",
@@ -5805,7 +5840,10 @@
       "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_closed_card_shows_what_it_produced",
       "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_completion_removes_the_workspace_on_the_pool_host",
       "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_gc_removes_an_archived_card_s_workspace_on_the_pool_host",
-      "tests/hermes_cli/test_kanban_linear_cli_recovery.py::test_config_only_rebuild_shows_confirmed_migrated_records"
+      "tests/hermes_cli/test_kanban_linear_cli_recovery.py::test_config_only_rebuild_shows_confirmed_migrated_records",
+      "tests/hermes_cli/test_kanban_home_session.py",
+      "tests/hermes_cli/test_kanban_no_global_pointer.py",
+      "tests/tools/test_kanban_inherited_task_readonly.py"
     ],
     "paths": [
       "gateway/slash_commands.py",
@@ -5983,7 +6021,8 @@
       "tests/hermes_cli/test_kanban_cli_dispatch_load_gate.py",
       "tests/hermes_cli/test_kanban_tick_spawn_contract.py",
       "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases",
-      "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_live_root_walk_runs_once_per_tick"
+      "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_live_root_walk_runs_once_per_tick",
+      "tests/hermes_cli/test_kanban_config_plane_outage.py"
     ],
     "paths": [
       "gateway/kanban_gate_series.py",
@@ -6258,7 +6297,8 @@
       "tests/tools/test_delegate.py::TestStripBlockedTools::test_explicit_toolsets_keep_role_granted_delegation_for_orchestrator",
       "tests/tools/test_delegate_round5_findings.py",
       "tests/tools/test_delegate_teardown_door.py",
-      "tests/gateway/test_boomerang_wake_child_detached.py"
+      "tests/gateway/test_boomerang_wake_child_detached.py",
+      "tests/tools/test_delegate_auto_resume.py"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
@@ -6266,7 +6306,8 @@
       "run_agent.py",
       "agent/subagents/spawn.py",
       "tools/delegate_tool_*.py",
-      "agent/subagents/registry.py"
+      "agent/subagents/registry.py",
+      "agent/subagents/auto_resume.py"
     ],
     "why": "A child that passed its wait limit was reported dead while it was still working, and its late result was dropped. Audit t_11272f83, id L04.",
     "lifecycle": "upstream-intended",
@@ -6403,7 +6444,8 @@
   {
     "feature": "ntfy measures a prompt in bytes, so a command its send would cut is never offered for approval",
     "tests": [
-      "tests/gateway/test_exec_approval_cutting_text_prompt.py::test_ntfy_counts_bytes_so_a_command_it_would_cut_is_never_offered_for_approval"
+      "tests/gateway/test_exec_approval_cutting_text_prompt.py::test_ntfy_counts_bytes_so_a_command_it_would_cut_is_never_offered_for_approval",
+      "tests/gateway/test_exec_approval_cutting_text_prompt.py"
     ],
     "paths": [
       "plugins/platforms/ntfy/adapter.py"
@@ -6914,7 +6956,7 @@
     ]
   },
   {
-    "feature": "TUI gateway: per-turn system_context, disabled_toolsets honoured, client source, footer, disconnect interrupts",
+    "feature": "TUI gateway: per-turn system_context, disabled_toolsets honoured, client source, footer, disconnect interrupts (standalone TUI server only; the gateway path has its own row)",
     "tests": [
       "tests/tui_gateway/test_client_source_platform.py",
       "tests/tui_gateway/test_turn_system_context.py",
@@ -6974,7 +7016,9 @@
       "tests/gateway/test_kanban_notifier.py",
       "tests/gateway/test_kanban_notifier.py::test_notifier_unsubscribes_after_delivering_done",
       "tests/hermes_cli/test_kanban_notify_repair.py",
-      "tests/hermes_cli/test_kanban_one_subscriber_per_card.py"
+      "tests/hermes_cli/test_kanban_one_subscriber_per_card.py",
+      "tests/gateway/test_kanban_unserved_subscriber.py",
+      "tests/test_kanban_watchers_session_origin_reuse.py"
     ],
     "paths": [
       "gateway/kanban_watchers.py",
@@ -7332,7 +7376,9 @@
     "feature": "Toolset session_model (read or switch the session's own model) is defined and its tool is in the core bundle",
     "tests": [
       "tests/tools/test_session_model_tool.py::test_tool_is_in_the_core_bundle",
-      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_a_saved_fork_toolset_offers_the_model_its_tools[session_model]"
+      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_a_saved_fork_toolset_offers_the_model_its_tools[session_model]",
+      "tests/tools/test_session_model_tool.py::test_local_surfaces_never_offer_it_and_chats_do",
+      "tests/tools/test_session_model_tool.py::test_the_agent_cannot_select_persistent_reasoning_by_either_argument"
     ],
     "paths": [
       "toolsets.py"
@@ -7552,7 +7598,8 @@
   {
     "feature": "A session stored before message uids existed is compacted and resumed without a duplicate live message or old rows left in the live history",
     "tests": [
-      "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py::test_a_held_message_is_live_once_after_compaction_and_resume"
+      "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py::test_a_held_message_is_live_once_after_compaction_and_resume",
+      "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py"
     ],
     "paths": [
       "persistence/sqlite/conversation/_store/messages.py",
@@ -7722,7 +7769,8 @@
   {
     "feature": "chats keep the fork's in-process queue while upstream's session authority runs: gateway.chat_queue_in_process, on unless set to false",
     "tests": [
-      "tests/gateway/test_chat_queue_in_process_switch.py"
+      "tests/gateway/test_chat_queue_in_process_switch.py",
+      "tests/gateway/test_retry_authority_refusal.py"
     ],
     "paths": [
       "gateway/run_busy.py",
@@ -7841,7 +7889,8 @@
   {
     "feature": "classic CLI reads through the gateway store: every --resume/undo transcript read, the interrupted-session nudge and the prompt refresh epoch are answered",
     "tests": [
-      "tests/hermes_cli/test_surface_label_reader_fork_reads.py"
+      "tests/hermes_cli/test_surface_label_reader_fork_reads.py",
+      "tests/hermes_cli/test_gateway_session_store.py"
     ],
     "paths": [
       "hermes_cli/gateway_session_store.py",
@@ -7931,7 +7980,8 @@
   {
     "feature": "A heredoc written to a file and then run in the same command asks, and a floor command inside a data heredoc asks",
     "tests": [
-      "tests/fork_canaries/test_fork_canary_heredoc_write_then_run.py"
+      "tests/fork_canaries/test_fork_canary_heredoc_write_then_run.py",
+      "tests/approval/test_heredoc_floor_union.py"
     ],
     "paths": [
       "approval/detection/fetch_exec.py",
@@ -8229,6 +8279,1034 @@
     "surfaces": [
       "cli",
       "gateway"
+    ]
+  },
+  {
+    "feature": "the kanban move table offers only moves the server accepts",
+    "tests": [
+      "tests/plugins/test_kanban_workflow_matrix.py::test_manual_moves_match_server"
+    ],
+    "paths": [
+      "hermes_cli/kanban_workflow.py"
+    ],
+    "why": "Parity slice 1: upstream's table offered todo->scheduled and running/review moves the fork's server answers with 400. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ]
+  },
+  {
+    "feature": "the bundled mem0 provider's dependency extra is known to the package manager",
+    "tests": [
+      "tests/test_project_metadata.py::test_the_bundled_mem0_provider_keeps_its_extra"
+    ],
+    "paths": [
+      "plugins/memory/mem0/plugin.yaml",
+      "pm/extras.py"
+    ],
+    "why": "Parity slice 1 dropped `extra: mem0`, so memory setup could not install the provider. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a compaction that rotates the session writes the child row with every fork column",
+    "tests": [
+      "tests/agent/test_compression_rotation_state.py"
+    ],
+    "paths": [
+      "persistence/sqlite/conversation/_store/compression.py"
+    ],
+    "why": "Parity slice 1 merged an INSERT with 24 columns and 23 values: every rotation failed. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a cron sign-in failure notice names the login command of the failing provider and profile",
+    "tests": [
+      "tests/cron/test_cron_failure_notice_copy.py"
+    ],
+    "paths": [
+      "cron/scheduler_failure_copy.py",
+      "agent/turn_failure_copy.py",
+      "hermes_cli/provider_catalog.py"
+    ],
+    "why": "The provider catalog must load the model registry first; without it the notice offers /login for any provider. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cron"
+    ]
+  },
+  {
+    "feature": "a goal-mode kanban worker survives a judge outage and never closes a card it lost",
+    "tests": [
+      "tests/hermes_cli/test_kanban_goal_mode.py"
+    ],
+    "paths": [
+      "hermes_cli/goals/kanban_loop.py"
+    ],
+    "why": "Parity slice 1 kept a block that read an unbound name, so every goal-mode worker crashed after its first turn. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ]
+  },
+  {
+    "feature": "git worktree add for a kanban card runs with repository hooks and fsmonitor disabled",
+    "tests": [
+      "tests/security/test_gitspawn_config_injection.py::test_index_reading_probes_and_kanban_gc_git_are_safe"
+    ],
+    "paths": [
+      "hermes_cli/kanban_db_workspace.py"
+    ],
+    "why": "The fork's own `git worktree add` call lost env= in parity slice 1, so a cloned repo's config could run code. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ]
+  },
+  {
+    "feature": "child processes started under the TUI never inherit its stdin",
+    "tests": [
+      "tests/tools/test_subprocess_stdin_guard.py::test_all_tui_subprocess_calls_have_stdin"
+    ],
+    "paths": [
+      "tools/web_pdf_local.py",
+      "plugins/context_engine/lcm/runtime_identity.py"
+    ],
+    "why": "The two fork call sites that broke in parity slice 1 (local PDF reader, LCM git identity). RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tui",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a session worker's usage report carries the fork's last-turn counters and flags",
+    "tests": [
+      "tests/agent/test_runtime_session_store_fork_fields.py"
+    ],
+    "paths": [
+      "agent/runtime_session_store.py",
+      "persistence/sqlite/workers/_receipt.py"
+    ],
+    "why": "Without them the receipt is refused (invalid_params) and the turn ends \"couldn't confirm how this turn ended\". RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "plugin install and update read which declared packages belong to the workspace",
+    "tests": [
+      "tests/pm/test_plugin_declarations.py"
+    ],
+    "paths": [
+      "pm/plugin_declarations.py"
+    ],
+    "why": "Parity slice 2 lost PythonDeclaration.is_member (AttributeError on install). The product file now equals upstream's (8868ca718ca), so upstream owns it; the row keeps the guard running through later merges. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "absorbed",
+    "upstream_ref": "8868ca718caa2783317e0ea144fcdfdc73bb93f5:pm/plugin_declarations.py",
+    "absorbed_date": "2026-12-24",
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "the built-in agent-browser stays the fork's default browser: offered, installable, fenced while a person holds it",
+    "tests": [
+      "tests/tools/test_builtin_browser_offered_by_default.py",
+      "tests/hermes_cli/test_tools_picker_agent_browser.py",
+      "tests/pm/test_agent_browser_package.py",
+      "tests/tools/test_builtin_browser_bot_desktop_fence.py"
+    ],
+    "paths": [
+      "tools/browser_use_cli.py",
+      "tools/browser_tool_session.py",
+      "tools/browser_vault_tool.py",
+      "hermes_cli/tools_config.py",
+      "hermes_cli/tools_config_*.py",
+      "pm/packages.py"
+    ],
+    "why": "Upstream moved to browser-use and removed the offer, the setup row, the pinned package and the lease and vault checks on this path. Keep all four on a merge. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a usage-window 402 falls back to the next route in the chain",
+    "tests": [
+      "tests/run_agent/test_usage_window_402_falls_back.py"
+    ],
+    "paths": [
+      "agent/turn_recovery.py",
+      "agent/turn_recovery_*.py",
+      "agent/error_classifier.py",
+      "agent/error_classifier_*.py"
+    ],
+    "why": "Operator ruling, parity slice 2. Upstream ends the turn in TWO places: should_fallback=False in _classify_402 and the usage_window test on _should_fallback; the test goes red only with both back. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "cron"
+    ]
+  },
+  {
+    "feature": "a cron run that ends on its turn cap is booked and delivered as a failed run",
+    "tests": [
+      "tests/cron/test_cron_capped_run.py"
+    ],
+    "paths": [
+      "cron/scheduler.py",
+      "cron/scheduler_*.py",
+      "cron/jobs.py",
+      "cron/jobs_*.py"
+    ],
+    "why": "Else a capped run reports ok with a partial answer. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cron"
+    ]
+  },
+  {
+    "feature": "an internal wake in a muted alerts channel shows no tool bubbles or heartbeats",
+    "tests": [
+      "tests/gateway/test_wake_chrome_alerts_mute.py"
+    ],
+    "paths": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
+      "gateway/response_filters.py"
+    ],
+    "why": "t_c40d3277: about 100 non-alert messages a day in the paging channel. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "the control socket's wake verb starts a turn in the person's real chat session",
+    "tests": [
+      "tests/gateway/test_control_socket_wake.py"
+    ],
+    "paths": [
+      "gateway/control_socket.py",
+      "gateway/run_bootstrap.py"
+    ],
+    "why": "t_0fe12e34. Upstream's verb table has no wake, so a detached process gets ok: false. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "fork defaults: chats delegate in the background, process wait never arms a notice, old install states are kept",
+    "tests": [
+      "tests/gateway/test_gateway_delegation_mode.py",
+      "tests/tools/test_process_wait_auto_notify.py",
+      "tests/pm/test_install_states_gc.py::test_a_config_without_the_retention_key_never_reclaims"
+    ],
+    "paths": [
+      "hermes_cli/config_defaults.py",
+      "hermes_cli/config_defaults_*.py",
+      "agent/subagents/config.py",
+      "tools/process_registry_wait_policy.py",
+      "pm/install_states.py"
+    ],
+    "why": "Upstream's defaults are auto, True and 14 days. The code's own fallback must match config_defaults.py, or a config without the key takes upstream's value. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "Camofox yields to a live /browser connect session, and a Camofox home keeps the core browser toolset",
+    "tests": [
+      "tests/tools/test_browser_camofox.py::TestCamofoxMode",
+      "tests/hermes_cli/test_left_core_camofox.py"
+    ],
+    "paths": [
+      "tools/browser_camofox.py",
+      "tools/browser_camofox_*.py",
+      "hermes_cli/left_core_migration/migrate.py"
+    ],
+    "why": "Parity slice 2. Without the yield a connected browser is ignored. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "/usage shows the last-turn card from the stored session when no agent is resident",
+    "tests": [
+      "tests/gateway/test_usage_command.py::test_usage_reads_the_last_turn_from_a_real_store"
+    ],
+    "paths": [
+      "gateway/slash_commands.py",
+      "gateway/slash_commands_*.py"
+    ],
+    "why": "Parity slice 3 read a field the new store record does not have; the mocks in the other tests hid it. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "the conversation store's identity codec has only annotations that resolve",
+    "tests": [
+      "tests/persistence_sqlite/conversation/test_identity_annotations_resolve.py"
+    ],
+    "paths": [
+      "persistence/sqlite/conversation/_store/identity.py"
+    ],
+    "why": "Parity slice 3 used Tuple without importing it; Python 3.14 evaluates annotations lazily, so nothing failed at import. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "uv.lock installs the browser-harness commit pyproject pins",
+    "tests": [
+      "tests/test_project_metadata.py::test_the_lock_installs_the_browser_harness_commit_pyproject_pins"
+    ],
+    "paths": [
+      "uv.lock",
+      "pyproject.toml"
+    ],
+    "why": "A merge that takes upstream's lock installs the PyPI build, which refuses vault fills. RED-proven t_f42acab2 (that fix's product lines reverted alone).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a restart redelivery never runs a turn twice after a mid-turn compaction",
+    "tests": [
+      "tests/tools/test_turn_user_anchor_identity.py"
+    ],
+    "paths": [
+      "agent/turn_context.py",
+      "agent/turn_context_*.py",
+      "agent/context_compressor.py",
+      "agent/context_compressor_*.py"
+    ],
+    "why": "Parity slice 1, t_84e93d5a: the turn's user row is found by identity, not by position. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a status flush waits for a write still queued on the ordered lane",
+    "tests": [
+      "tests/gateway/test_runtime_status_write_off_loop.py::test_flush_waits_for_a_write_still_queued_on_the_ordered_lane"
+    ],
+    "paths": [
+      "gateway/status.py",
+      "gateway/status_*.py"
+    ],
+    "why": "Parity slice 1, t_84e93d5a. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "cron store health covers both halves of the store: jobs.json and the SQLite runtime state",
+    "tests": [
+      "tests/cron/test_store_health_sqlite_split.py"
+    ],
+    "paths": [
+      "cron/jobs.py",
+      "cron/jobs_*.py",
+      "cron/runtime_state.py"
+    ],
+    "why": "Parity slice 1, seven edits. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cron"
+    ]
+  },
+  {
+    "feature": "every kanban board database is opened through the tracked connector",
+    "tests": [
+      "tests/hermes_cli/test_untracked_board_connect_lint.py"
+    ],
+    "paths": [
+      "hermes_cli/kanban_db_connect.py",
+      "hermes_cli/sqlite_safe_read.py"
+    ],
+    "why": "Class guard over the tree; parity slices 1 and 2 each brought untracked opens back. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ]
+  },
+  {
+    "feature": "process-wide walks and stamps are safe: sys.modules is copied first, a monotonic stamp never starts at 0",
+    "tests": [
+      "tests/hermes_cli/test_plugin_load_sys_modules_race.py",
+      "tests/test_no_zero_seeded_monotonic_limiters.py"
+    ],
+    "paths": [
+      "hermes_cli/plugins.py",
+      "hermes_cli/plugins_*.py"
+    ],
+    "why": "Class guards over the tree (parity slices 1 and 2). Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a tool run inline fires the post-tool hook once",
+    "tests": [
+      "tests/run_agent/test_run_agent_tool_exec.py"
+    ],
+    "paths": [
+      "agent/inline_tool_executors.py",
+      "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py"
+    ],
+    "why": "Parity slices 1 and 2 fired it twice. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a voice turn checks its lane door and carries only its own route's effort and service tier",
+    "tests": [
+      "tests/agent/test_voice_turn_route.py"
+    ],
+    "paths": [
+      "agent/voice_turn_route.py"
+    ],
+    "why": "Parity slice 1. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "voice",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a background delegation's result reaches its own chat and profile once, redacted, and is never lost",
+    "tests": [
+      "tests/gateway/test_detached_conversation_results.py",
+      "tests/gateway/test_completion_delivery.py",
+      "tests/integration/test_boomerang_detached_profiles.py",
+      "tests/tools/test_async_delegation_registry_boundaries.py",
+      "tests/tools/test_delegated_output_redaction.py",
+      "tests/tui_gateway/test_restored_delegation_transport.py",
+      "tests/hermes_cli/test_completion_backlog.py",
+      "tests/agent/subagents/test_dispatch_request_identity.py",
+      "tests/agent/subagents/test_subagent_worktree.py"
+    ],
+    "paths": [
+      "agent/subagents/background.py",
+      "agent/subagents/redaction.py",
+      "agent/subagents/worktree.py",
+      "agent/subagents/dispatch_receipts.py",
+      "agent/completion_notices/*.py",
+      "tools/async_delegation_store.py",
+      "tools/delegate_detached.py",
+      "gateway/run_notifications.py",
+      "gateway/run_notifications_*.py"
+    ],
+    "why": "Nine breaks in parity slices 2 and 3 and the joined tree: lost live source, extra delivery attempts, a missing parent row, a lost silence token, a kept request id. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "delegation"
+    ]
+  },
+  {
+    "feature": "a background producer's notice keeps its profile stamp and watch mark, and a refused one is retried",
+    "tests": [
+      "tests/gateway/test_local_producer_admission.py",
+      "tests/gateway/test_watch_notification_reset_pin.py"
+    ],
+    "paths": [
+      "gateway/run_notifications.py",
+      "gateway/run_notifications_*.py",
+      "gateway/run_runtime.py",
+      "gateway/run_runtime_*.py"
+    ],
+    "why": "Parity slice 2. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a session's model pick survives a restart with its provider, and /model reset clears the stored model",
+    "tests": [
+      "tests/gateway/test_messaging_session_picks.py",
+      "tests/gateway/test_model_reset_stored_model.py"
+    ],
+    "paths": [
+      "gateway/session_controls.py",
+      "gateway/slash_commands.py",
+      "gateway/slash_commands_*.py"
+    ],
+    "why": "Parity slices 2 and 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a session policy accepts an explicit pick of a composite toolset",
+    "tests": [
+      "tests/gateway/test_session_policy_explicit_pick.py"
+    ],
+    "paths": [
+      "gateway/session_policy.py",
+      "gateway/session_policy_*.py"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "usage frames to a local viewer carry the fork's usage fields",
+    "tests": [
+      "tests/gateway/test_local_viewer_usage.py"
+    ],
+    "paths": [
+      "gateway/run_turn_runner.py",
+      "gateway/run_turn_runner_*.py",
+      "agent/usage_gauges.py"
+    ],
+    "why": "Parity slice 2. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "tui"
+    ]
+  },
+  {
+    "feature": "a turn's status and approval notices go through the live adapter and stay on the turn's own message",
+    "tests": [
+      "tests/gateway/test_status_adapter_late_binding.py",
+      "tests/gateway/relay/test_relay_status_anchor_per_turn.py"
+    ],
+    "paths": [
+      "gateway/run_turn_runner.py",
+      "gateway/run_turn_runner_*.py",
+      "gateway/run_turn_progress.py",
+      "gateway/relay/adapter.py",
+      "gateway/relay/adapter_*.py"
+    ],
+    "why": "Parity slice 2: a notice sent through a dead adapter, and a Slack thread status that stopped. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "no inbound message resolves a route, reads config or drains leases on the event loop",
+    "tests": [
+      "tests/gateway/test_no_network_reachable_from_loop.py",
+      "tests/gateway/test_no_sync_work_per_inbound_message.py",
+      "tests/gateway/test_active_session_lease_offload.py"
+    ],
+    "paths": [
+      "gateway/run.py",
+      "gateway/run_*.py",
+      "gateway/run_shutdown.py",
+      "gateway/run_shutdown_*.py",
+      "hermes_cli/active_sessions.py",
+      "hermes_cli/model_switch.py",
+      "hermes_cli/model_switch_*.py"
+    ],
+    "why": "Parity slice 2 and the joined tree: loop stalls and a frozen shutdown drain. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "an on-demand sessions-only gateway starts for an unserved profile and exits when idle",
+    "tests": [
+      "tests/gateway/test_idle_exit_sessions_only.py",
+      "tests/gateway/test_scale_to_zero_watcher.py::test_running_agents_reaper_does_not_block_idle",
+      "tests/hermes_cli/test_gateway_runtime_ensure.py::test_a_client_starts_an_unserved_profiles_own_sessions_only_gateway",
+      "tests/hermes_cli/test_gateway_runtime_ensure.py::test_a_root_that_refuses_after_a_client_joined_it_hands_the_start_to_the_profile",
+      "tests/hermes_cli/test_gateway_runtime_ensure.py::test_a_client_never_starts_a_gateway_the_root_or_s6_will_own"
+    ],
+    "paths": [
+      "gateway/run.py",
+      "gateway/run_*.py",
+      "hermes_cli/gateway_runtime_start.py"
+    ],
+    "why": "t_36816aaf (one-shot refused with profile_parked), t_087bb5c5 (never idle-exits), parity slice 2 (reaper counted as live work). Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a Nous 401 retries with the newest credential row, and a usage limit is never read as an access block",
+    "tests": [
+      "tests/agent/test_credential_pool_nous_transient_401.py",
+      "tests/agent/test_error_classifier_quota_auth_mask.py"
+    ],
+    "paths": [
+      "agent/credential_auth_recovery.py",
+      "agent/error_classifier.py",
+      "agent/error_classifier_*.py"
+    ],
+    "why": "Parity slices 2 and 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "ProviderProfile keeps its released positional fields; fork fields are keyword-only",
+    "tests": [
+      "tests/agent/test_external_process_streaming.py"
+    ],
+    "paths": [
+      "providers/base.py"
+    ],
+    "why": "Parity slice 2 shifted them, which breaks plugin providers. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a slot name or a fork-added model keeps reasoning.context on the wire",
+    "tests": [
+      "tests/agent/test_model_identity_installed.py"
+    ],
+    "paths": [
+      "agent/transports/codex.py",
+      "agent/transports/codex_*.py",
+      "agent/reasoning_effort.py"
+    ],
+    "why": "Parity slice 2. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a structure is redacted leaf by leaf, never after serialization",
+    "tests": [
+      "tests/agent/test_redact_json_leaf.py"
+    ],
+    "paths": [
+      "agent/redact.py",
+      "agent/redact_*.py"
+    ],
+    "why": "Parity slice 2: the MCP approval card serialized first. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a compacted transcript paints each tool result once and keeps replay blocks and the recovery note",
+    "tests": [
+      "tests/persistence_sqlite/conversation/test_compacted_tool_paints_once.py",
+      "tests/agent/test_compaction_summary_replay_sidecars.py",
+      "tests/run_agent/test_absorbed_user_timestamp_prefix_stable.py"
+    ],
+    "paths": [
+      "agent/context_compressor.py",
+      "agent/context_compressor_*.py",
+      "persistence/sqlite/conversation/_store/*.py",
+      "agent/turn_context.py",
+      "agent/turn_context_*.py"
+    ],
+    "why": "Parity slices 2 and 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "the kanban review lifecycle and crash sweep accept text timestamps and old review records",
+    "tests": [
+      "tests/hermes_cli/test_kanban_review_lifecycle_complete.py"
+    ],
+    "paths": [
+      "hermes_cli/kanban_db.py",
+      "hermes_cli/kanban_db_*.py",
+      "hermes_cli/kanban_db_dispatch.py"
+    ],
+    "why": "Parity slice 2: one text timestamp ended the sweep. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban"
+    ]
+  },
+  {
+    "feature": "the CI placement probe exercises the same Placement job and uploads as tests.yml",
+    "tests": [
+      "tests/test_ci_placement_probe_contract.py"
+    ],
+    "paths": [
+      ".github/workflows/ci-placement-probe.yml",
+      ".github/workflows/tests.yml"
+    ],
+    "why": "t_eb230c34; parity slice 2 changed one upload list. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "ci"
+    ]
+  },
+  {
+    "feature": "every fork tool name is in the shared metrics schema",
+    "tests": [
+      "tests/hermes_cli/test_shared_metrics_efficiency.py"
+    ],
+    "paths": [
+      "hermes_cli/observability/shared_metrics_contract.py"
+    ],
+    "why": "Parity slice 2. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a hosted-room worker keeps the shared store's WAL files and sees the stop signal",
+    "tests": [
+      "tests/tui_gateway/test_hosted_room_driver_runtime.py::test_idle_poll_keeps_the_shared_stores_wal_files",
+      "tests/tui_gateway/test_change_watcher_groups.py"
+    ],
+    "paths": [
+      "tui_gateway/hosted_room_driver.py",
+      "tui_gateway/hosted_room_service.py"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tui",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a process whose checkout was updated under it finishes its work without importing from the new tree",
+    "tests": [
+      "tests/hermes_cli/test_update_post_swap_imports.py::test_post_move_path_imports_nothing_from_the_checkout",
+      "tests/cron/test_completion_tail_imports.py",
+      "tests/hermes_cli/test_cli_parser_lazy_imports.py"
+    ],
+    "paths": [
+      "hermes_cli/update_cmd.py",
+      "hermes_cli/update_cmd_*.py",
+      "hermes_cli/main.py",
+      "hermes_cli/main_*.py",
+      "cron/scheduler.py",
+      "cron/scheduler_*.py",
+      "cron/executions.py"
+    ],
+    "why": "Parity slice 3: provider, update and catalog faults, and a finished cron run booked failed. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "cron"
+    ]
+  },
+  {
+    "feature": "a skill lookup reads each external skills directory once",
+    "tests": [
+      "tests/tools/test_skills_scan_metadata.py"
+    ],
+    "paths": [
+      "tools/skills_tool.py",
+      "tools/skills_tool_*.py",
+      "agent/skill_utils.py"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a reply to any chunk of a cron delivery is framed as a past report",
+    "tests": [
+      "tests/cron/test_cron_reply_to_later_chunk.py"
+    ],
+    "paths": [
+      "cron/scheduler_delivery.py",
+      "cron/scheduler_delivery_*.py",
+      "gateway/inbound_reply_context.py"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cron",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a database writer still open at interpreter exit never checkpoints over a newer file",
+    "tests": [
+      "tests/persistence_sqlite/core/test_finalization_retires_writer.py"
+    ],
+    "paths": [
+      "persistence/sqlite/_holder.py"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a typed route note is matched to the tool result row it belongs to",
+    "tests": [
+      "tests/session_rules/test_results.py"
+    ],
+    "paths": [
+      "session_rules/results.py"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "the wheel ships every module the package imports, the parity shim included",
+    "tests": [
+      "tests/scripts/test_check_packaged_imports.py"
+    ],
+    "paths": [
+      "scripts/check_packaged_imports.py",
+      "pyproject.toml"
+    ],
+    "why": "Parity slice 3. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "ci",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a child process keeps MALLOC_ARENA_MAX unless its environment was scrubbed on purpose",
+    "tests": [
+      "tests/fixtures/test_child_env.py"
+    ],
+    "paths": [
+      "hermes_cli/resource_limits.py",
+      "hermes_cli/main_tui_launch.py"
+    ],
+    "why": "Joined tree, sweep-c. Proof recorded on t_55d08e2c, evidence 4 part 2.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "hermes chat --source takes a caller's own label and stores it as given",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_cli_source_label.py",
+      "tests/hermes_cli/test_gateway_session_store.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_chat.py",
+      "hermes_cli/gateway_chat_*.py",
+      "hermes_cli/gateway_session_store.py",
+      "hermes_cli/_parser.py",
+      "gateway/session_policy.py",
+      "gateway/session_policy_*.py"
+    ],
+    "why": "Fleet jobs tag their CLI runs so their rows can be told apart: the Codex health probe on the voice host runs `hermes chat -Q --source codex-health-probe -q ping` and hermes-home prune-ping-probes.py prunes by that source. The 2026-12-22 parity merge brought upstream's client check (gateway_chat.run_gateway_chat and GatewaySessionStore._create_source), which refuses a source the gateway does not advertise, so every probe run failed while Codex served (t_2534434b). served_source asks gateway.session_policy.client_label (#1336), the gateway's own rule; do not write a second one. Parity-merge rule: when upstream rewrites either client check, keep served_source in both.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "A config edit that rebuilds a platform adapter keeps its running turns: they are not cancelled, answer through the new adapter, each message runs once, and a reply that failed in between is sent again; channel_overrides rebuild nothing, nor do the launch profile's group admin lists (a served profile's rebuild its adapter)",
+    "tests": [
+      "tests/gateway/test_restart_queue_overflow_spool.py",
+      "tests/gateway/test_platform_hot_start.py",
+      "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py"
+    ],
+    "paths": [
+      "gateway/run_platform_reconcile.py",
+      "gateway/run_profile_reconcile.py",
+      "gateway/run_adapters.py",
+      "gateway/run_adapters_*.py"
+    ],
+    "why": "2026-12-24: three edits of the discord: block in config.yaml restarted the live Discord adapter and cut 41 running turns; 31 final answers never reached the chat and one message was refused after the 30-minute turn-lease wait. The retire path cancelled the adapter's turn tasks while their agents ran on. Card t_f92448df.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py (RED-proven t_f92448df: all four cases fail on main 77f711ee)"
+  },
+  {
+    "feature": "Gateway path: when a dashboard, desktop, TUI or CLI session's last client is gone, its turn runs on while active and is stopped once idle for dashboard.ws_orphan_activity_stale_s; queued messages are held, background work runs on",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py",
+      "tests/gateway/test_dashboard_certify_wire.py::test_the_client_gone_run_passes_and_cleans_up",
+      "tests/gateway/test_local_session_orphan_end.py::test_the_last_client_vanishing_stops_the_turn_after_the_grace",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_busy_turn_outlives_its_client_and_an_idle_one_is_stopped",
+      "tests/gateway/test_local_session_orphan_end.py::test_live_delegations_keep_an_idle_turn",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_turn_with_no_clock_yet_counts_from_its_own_first_check",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_person_turn_queued_behind_a_background_one_is_still_checked",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_stopping_gateway_never_stops_a_clientless_turn",
+      "tests/gateway/test_local_session_orphan_end.py::test_the_turn_record_names_the_vanished_client",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_background_turn_in_a_client_session_outlives_the_client",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_client_that_only_watched_a_chat_never_arms_the_stop",
+      "tests/gateway/test_local_session_orphan_end.py::test_a_client_still_there_or_back_in_time_keeps_the_turn"
+    ],
+    "paths": [
+      "gateway/session_viewer_close.py",
+      "gateway/session_controls.py",
+      "gateway/session_authority.py",
+      "gateway/session_settlement_recovery.py"
+    ],
+    "why": "2026-07-05: a kill -9'd client left about 20 turns running and wedged the dashboard (INV-7). Since 2026-10-03 (2d966948b074) the fork deferred BUSY turns: a turn whose client is gone runs to completion while its activity clock is fresh or it has live async delegations, and only one idle for dashboard.ws_orphan_activity_stale_s (600 s; 0 = stop at the grace) is interrupted. Parity 2026-12-22 moved these clients to the gateway's session authority, which never stopped one; the row for the standalone TUI server stayed green. Do not make this stop busy turns (closed laptop, dashboard restart). On a merge keep the arm_client_gone_stop calls in AuthorityConnection._teardown and the record_client_gone call in commit_and_publish. Card t_fc8206d1.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "tui",
+      "cli"
     ]
   }
 ]

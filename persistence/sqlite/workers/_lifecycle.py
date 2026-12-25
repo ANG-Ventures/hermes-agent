@@ -207,8 +207,8 @@ def worker_user_content(holder, conn, session_id, payload):
     row_id, content = _row_id(payload), _encode_content(payload['content'])
     where = "WHERE id=? AND session_id=? AND role='user' AND active=1"
     if 'display_metadata' not in payload:
-        clear = ', api_content=NULL' if payload.get('clear_api_content') else ''
-        sql, params = f'UPDATE messages SET content=?{clear} {where}', (content, row_id, session_id)
+        clear_sidecar = ', api_content=NULL' if payload.get('clear_api_content') else ''
+        sql, params = f'UPDATE messages SET content=?{clear_sidecar} {where}', (content, row_id, session_id)
     else:
         sql = f'UPDATE messages SET content=?, api_content=NULL, display_metadata={_MERGE_DISPLAY_META} {where}'
         params = (content, _encode_display_metadata(payload['display_metadata']), row_id, session_id)

@@ -306,6 +306,25 @@ def test_every_tool_opens_a_home_path_in_the_backends_home(dirs, tmp_path, backe
     assert _tree(home) == {"v.txt": "three\n"}
 
 
+@pytest.mark.parametrize("edit", [
+    {"path": "~/.hermes/auth.json", "old_string": '"a": 1', "new_string": '"a": 2'},
+    {"path": "~/.hermes/auth.json", "old_string": '"a": 1,\n"db": "SECRE"\nqqq', "new_string": "x"},
+    {"patch": _v4a("Update File: ~/.hermes/auth.json", '@@\n-"a": 1,\n+"a": 2,\n')}])
+def test_a_patch_of_a_home_path_does_not_quote_what_a_read_of_it_refuses(dirs, tmp_path, monkeypatch, backend_home, edit):
+    """The read rules know this host's home, the edit opens the backend's: the reply is judged under both."""
+    from tools.builtin.files import tool
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "host-home" / ".hermes"))
+    monkeypatch.setattr(tool, "_check_protected_instruction_write", lambda *a, **k: None)  # the user approved it
+    store = tmp_path / "home" / ".hermes" / "auth.json"
+    store.parent.mkdir(parents=True)
+    store.write_text('{\n"a": 1,\n"db": "SECRET"\n}\n', encoding="utf-8")
+    backend_home(tmp_path / "home")
+    assert "Access denied" in _call(_MINE, "read_file", path="~/.hermes/auth.json")["error"]
+    reply = _call(_MINE, "patch", **edit)
+    assert "SECRET" not in json.dumps(reply) and reply["_withheld"], reply
+    assert ('"a": 2' in store.read_text(encoding="utf-8")) is reply["success"]
+
+
 def test_a_home_path_is_refused_when_the_backend_names_no_home(dirs, tmp_path, backend_home):
     vault = _vault(tmp_path, **{"~/k.txt": "SECRET\n"})
     before = _tree(vault)

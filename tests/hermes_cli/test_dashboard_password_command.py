@@ -19,6 +19,7 @@ import httpx
 import pytest
 import hermes_yaml as yaml
 
+from hermes_constants import is_container
 from plugins.dashboard_auth.basic import _verify_password, hash_password
 from tests.hermes_cli.live_gateway import REPO_ROOT, free_port, home_env, live_gateway, run_cli, write_config
 
@@ -83,9 +84,25 @@ def test_the_password_is_stored_as_a_hash_with_a_signing_secret_and_never_shown(
     assert _verify_password(PASSWORD, section["password_hash"])
     assert PASSWORD not in result.stdout
     assert _files_holding(home, PASSWORD) == []
-    assert stat.S_IMODE((home / "config.yaml").stat().st_mode) == 0o600
+    if not is_container():  # Hermes leaves file modes alone in a container (_container_or_chmod_skipped)
+        assert stat.S_IMODE((home / "config.yaml").stat().st_mode) == 0o600
     assert "The gateway is running" not in result.stdout  # no gateway in this home
     assert "A gateway or hermes dashboard / hermes serve started from now on uses it." in result.stdout
+
+
+def test_outside_a_container_the_config_file_is_owner_only(monkeypatch):
+    """In process, with container detection off: every Linux CI slice is a container, where the mode is left alone."""
+    from hermes_cli.dashboard_password import store_basic_auth
+    from hermes_constants import get_hermes_home
+    for name in ("HERMES_CONTAINER", "HERMES_SKIP_CHMOD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("hermes_constants._detect_container", lambda: False)
+    config = get_hermes_home() / "config.yaml"
+    write_config(config.parent)
+    config.chmod(0o644)
+    store_basic_auth(USER, PASSWORD)
+    assert _basic_auth(config.parent)["username"] == USER
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
 
 
 def test_with_the_secret_in_the_environment_a_secret_is_still_written_like_the_prompt_does(tmp_path):

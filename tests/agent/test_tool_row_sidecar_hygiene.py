@@ -23,8 +23,10 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-ROOTS = ("agent", "gateway", "tools", "plugins/context_engine")
+ROOTS = ("agent", "gateway", "tools", "plugins/context_engine", "tui_gateway")
 OTHER_ROLES = {"user", "assistant", "system"}
+MESSAGE_KEYS = {"role", "content", "reasoning", "reasoning_content", "tool_calls", "tool_call_id", "name", "timestamp"}
+SQL_CONTENT = re.compile(r"UPDATE messages SET [^\"]*?\bcontent ?= ?", re.I)
 EXEMPT = re.compile(r"# sidecar-exempt: \S.{9,}")
 EXEMPT_MODULE = re.compile(r"^# sidecar-exempt-module: \S.{9,}", re.M)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -34,12 +36,13 @@ def _is_key(node, name: str) -> bool:
     return isinstance(node, ast.Constant) and node.value == name
 
 
-def _rewrites(node):
+def _rewrites(node, content_names=frozenset()):
     """Source text of each dict ``node`` gives new content; ``None`` for a rebuilt copy."""
     if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
         for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
             for sub in ast.walk(target):
-                if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store) and _is_key(sub.slice, "content"):
+                if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store) and (
+                        _is_key(sub.slice, "content") or id(sub.slice) in content_names):
                     yield ast.unparse(sub.value)
     elif isinstance(node, ast.Dict):  # {**msg, "content": new}
         keys = node.keys
@@ -57,6 +60,36 @@ def _rewrites(node):
                     named |= {k.value for k in arg.keys if isinstance(k, ast.Constant)}
             if "content" in named and "api_content" not in named:
                 yield ast.unparse(node.func.value)
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr) and _new_content(node.right):  # msg | {...}
+        yield None
+    if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr) and _new_content(node.value):  # msg |= {...}
+        yield ast.unparse(node.target)
+
+
+def _new_content(node) -> bool:
+    keys = {k.value for k in node.keys if isinstance(k, ast.Constant)} if isinstance(node, ast.Dict) else set()
+    return "content" in keys and "api_content" not in keys
+
+
+def _named_content(tree) -> set[int]:
+    """ids of the names that hold the key ``"content"``: ``key = "content"`` or ``for key in ("content", ...)``.
+    A loop over ``api_content`` as well rewrites the sidecar; one over ``text`` or ``query`` walks a content part or
+    a tool call's arguments, not a message."""
+    found = set()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, FUNCTIONS):
+            continue
+        names = set()
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign) and _is_key(node.value, "content"):
+                names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name) and isinstance(
+                    node.iter, (ast.Tuple, ast.List)):
+                keys = [k.value for k in node.iter.elts if isinstance(k, ast.Constant)]
+                if "content" in keys and MESSAGE_KEYS.issuperset(keys):
+                    names.add(node.target.id)
+        found |= {id(n) for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id in names}
+    return found
 
 
 def _handles_sidecar(stmt, name: str) -> bool:
@@ -89,9 +122,9 @@ def stale_sidecar_rewrites(source: str) -> list[tuple[int, str]]:
         return []
     tree, lines = ast.parse(source), source.splitlines()
     parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    hits = []
+    hits, content_names = [], _named_content(tree)
     for node in ast.walk(tree):
-        for name in _rewrites(node):
+        for name in _rewrites(node, content_names):
             stmt = node
             while not isinstance(stmt, ast.stmt):
                 stmt = parent[stmt]
@@ -128,6 +161,41 @@ def test_every_rewrite_of_a_message_handles_its_sidecar():
         + "\n".join(found))
 
 
+def stale_sidecar_sql(source: str) -> list[int]:
+    """Lines of an ``UPDATE messages SET content = ...`` statement that does not set ``api_content`` too."""
+    if "UPDATE messages" not in source:
+        return []
+    tree, lines = ast.parse(source), source.splitlines()
+    parts = {id(v) for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for v in node.values}
+    hits = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr) or isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+                id(node) not in parts):
+            text = ast.unparse(node)
+            if SQL_CONTENT.search(text.replace("api_content", "")) and not re.search("api_content|clear_sidecar", text):
+                if not any(EXEMPT.search(line) for line in lines[node.lineno - 1:node.end_lineno]):
+                    hits.append(node.lineno)
+    return hits
+
+
+def test_every_sql_rewrite_of_message_content_handles_the_sidecar_column():
+    found = [f"{path.relative_to(REPO)}:{line}" for path in sorted((REPO / "persistence").rglob("*.py"))
+             for line in stale_sidecar_sql(path.read_text(encoding="utf-8"))]
+    assert not found, "UPDATE of messages.content that keeps the api_content column:\n" + "\n".join(found)
+
+
+@pytest.mark.parametrize("sql, red", [
+    ('"UPDATE messages SET content = ? WHERE id = ?"', True),
+    ('"UPDATE messages SET content=?, display_metadata=? WHERE id=?"', True),
+    ('f"UPDATE messages SET active = 1, content = {marks}"', True),
+    ('"UPDATE messages SET content = ?, api_content = NULL WHERE id = ?"', False),
+    ('"UPDATE messages SET api_content = ? WHERE id = ?"', False),
+    ('"UPDATE messages SET active = 0 WHERE id = ?"', False),
+])
+def test_the_sql_scan_goes_red_on_a_planted_update(sql, red):
+    assert bool(stale_sidecar_sql(f"conn.execute({sql})")) is red
+
+
 PLANTED = '''
 def cap(messages):
     for msg in messages:
@@ -141,6 +209,12 @@ def cap(messages):
     ('msg = {**msg, "content": "short"}', True),
     ('msg = dict(msg, content="short")', True),
     ('msg.update(content="short")', True),
+    ('msg |= {"content": "short"}', True),
+    ('msg = msg | {"content": "short"}', True),
+    ('key = "content"; msg[key] = "short"', True),
+    ('for key in ("content", "reasoning"): msg[key] = "short"', True),
+    ('for key in ("content", "api_content"): msg[key] = "short"', False),
+    ('msg = msg | {"content": "short"}; drop_stale_api_content(msg)', False),
     ('msg["content"] = "short"; drop_stale_api_content(other)', True),
     ('msg["content"] = "short"  # sidecar-exempt:', True),
     ('msg["content"] = "short"; drop_stale_api_content(msg)', False),

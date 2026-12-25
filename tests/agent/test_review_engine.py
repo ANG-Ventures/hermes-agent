@@ -7,7 +7,6 @@ override), and the shared dispatch-note formatter.
 """
 
 import json
-import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -22,15 +21,18 @@ from agent.review_engine import (
 from agent.subagents import background as ad
 from terminal_backends.process_registry import process_registry
 
+def _finish_background():
+    """Join the delegation workers: a completion is on the queue before its worker ends, however slow the host."""
+    if ad._executor is not None:
+        ad._executor.shutdown(wait=True)
+
 @pytest.fixture(autouse=True)
 def _clean_state():
     ad._reset_for_tests()
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
     yield
-    deadline = time.monotonic() + 2.0
-    while ad.active_count() and time.monotonic() < deadline:
-        time.sleep(0.02)
+    _finish_background()  # else this test's completion can land in the next test's queue
     ad._reset_for_tests()
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
@@ -239,15 +241,9 @@ def test_start_review_dispatches_background_and_completes(monkeypatch):
     assert re_mod._REVIEW_GOAL in built["context"]
 
     # The completion re-enters via the shared queue like any subagent.
-    deadline = time.monotonic() + 5.0
-    evt = None
-    while time.monotonic() < deadline:
-        try:
-            evt = process_registry.completion_queue.get(timeout=0.2)
-            break
-        except Exception:
-            continue
-    assert evt is not None and evt["type"] == "async_delegation"
+    _finish_background()
+    evt = process_registry.completion_queue.get_nowait()
+    assert evt["type"] == "async_delegation"
     assert evt["results"][0]["summary"] == "REVIEW: looks good"
 
 def test_start_review_rejects_empty_conversation():

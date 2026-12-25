@@ -88,12 +88,14 @@ def spawn_hook(spec: ShellHookSpec, stdin_json: str, on_spawn: Optional[Callable
     # script must not inherit; single-profile runs keep the process env byte-for-byte as before.
     from agent.secret_scope import is_multiplex_active
     from terminal_backends.local import build_subprocess_env
+    from tools.delegate_pool_placement import hook_env
     try:
         if IS_WINDOWS:
             argv = _windows_script_argv(argv)
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, encoding='utf-8', errors='replace', shell=False,
-                                env=build_subprocess_env(scrub_secrets=is_multiplex_active()), **popen_kwargs)
+                                env={**build_subprocess_env(scrub_secrets=is_multiplex_active()), **hook_env()},
+                                **popen_kwargs)
     except Exception as exc:  # health: allow BLE001 -- every Popen failure becomes the run's error result
         for cls, msg in _POPEN_ERRORS:
             if isinstance(exc, cls):

@@ -67,16 +67,9 @@ def profile_serve_signature(home: Path) -> tuple:
 
 
 async def record_served_profiles_off_loop(runner, active: str, profile_homes) -> None:
-    """``runner._record_served_profiles`` with any missing signature hashed in a worker first, so
-    ``_note_served_profiles``'s refill (the launch profile at startup) reads no file on the loop."""
-    profile_homes = list(profile_homes)
-    sigs = getattr(runner, "_served_profile_signatures", None)
-    sigs = sigs if isinstance(sigs, dict) else {}
-    missing = [(str(name), Path(home)) for name, home in profile_homes if not sigs.get(str(name))]
-    if missing:
-        fresh = await asyncio.to_thread(lambda: {name: profile_serve_signature(home) for name, home in missing})
-        runner._served_profile_signatures = {**sigs, **fresh}
-    runner._record_served_profiles(active, profile_homes)
+    """``runner._record_served_profiles`` in a worker: it hashes each missing signature (the launch
+    profile at startup), opens new profiles' pairing stores and publishes the host record."""
+    await asyncio.to_thread(runner._record_served_profiles, active, list(profile_homes))
 
 
 async def _profiles_to_serve_off_loop(**flags) -> list[tuple[str, Path]]:
@@ -90,12 +83,15 @@ async def _profiles_to_serve_off_loop(**flags) -> list[tuple[str, Path]]:
 def _added_profile_candidate() -> Optional[Path]:
     """Blocking preflight of ``_multiplex_for_added_profile``: the launch home when this gateway is
     standalone only because the host had one profile and a second one (counting parked and
-    run-elsewhere profiles, which can come back without a host restart) exists now, else None."""
+    run-elsewhere profiles, which can come back without a host restart) exists now, or only because
+    on-demand gateways still held the other profiles, else None."""
     from hermes_cli.gateway_multiplex_mode import (
-        AUTO_MIGRATION_OPTED_OUT_REASON, SINGLE_PROFILE_REASON, recorded_standalone_reason)
+        AUTO_MIGRATION_OPTED_OUT_REASON, ON_DEMAND_GATEWAYS_REASON, SINGLE_PROFILE_REASON,
+        recorded_standalone_reason)
     from hermes_cli.profiles import profiles_to_serve
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
-    if recorded_standalone_reason() not in (SINGLE_PROFILE_REASON, AUTO_MIGRATION_OPTED_OUT_REASON):
+    if recorded_standalone_reason() not in (
+            SINGLE_PROFILE_REASON, AUTO_MIGRATION_OPTED_OUT_REASON, ON_DEMAND_GATEWAYS_REASON):
         return None
     launch = get_process_hermes_home().resolve()
     if launch != get_default_hermes_root().resolve():
@@ -347,6 +343,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 self._drop_stale_platform_verdicts(name)
             try:
                 connected = await self._start_one_profile_adapters(name, current[name], claimed)
+                await self._redeliver_after_profile_restart(name)
             except MultiplexConfigError as exc:
                 # Runtime config refusal is a real park, not an adapter-less served profile:
                 # withdraw the authority/tickets, release the reservation and publish the
@@ -456,7 +453,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             blocker = await self._run_housekeeping_in_executor(_added_profile_blocker, launch)
             if blocker is not None:
                 if blocker != self._single_profile_blocker_logged:
-                    logger.warning("[MULTIPLEX] A new profile exists but this gateway stays standalone: %s", blocker)
+                    logger.warning("[MULTIPLEX] Other profiles exist but this gateway stays standalone: %s", blocker)
                     self._single_profile_blocker_logged = blocker
                 if blocker == AUTO_MIGRATION_OPTED_OUT_REASON:
                     # Published so `gateway ensure` refuses the new profile naming the opt-out (Desktop shows
@@ -468,11 +465,8 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             launch_signature = await asyncio.to_thread(profile_serve_signature, launch)
             if not self._running or getattr(self, "_draining", False):
                 return False  # shutdown began during the preflight awaits
-            from hermes_constants import hermes_home_key
-            from tools.mcp.models import rekey_unscoped_connections
             from tui_gateway.launch_profile_policy import activate_multi_profile_hosting
             activate_multi_profile_hosting()
-            rekey_unscoped_connections(hermes_home_key(launch))
             self.config.multiplex_profiles = True
             self.config._runtime_profile_homes = (("default", launch),)
             registry = getattr(self, "session_authorities", None)

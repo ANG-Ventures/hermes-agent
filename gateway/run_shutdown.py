@@ -37,7 +37,10 @@ from gateway.run_shutdown_home_notice import (
     settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
-from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
+from gateway.run_shutdown_tool_sweep import GatewayToolSweepMixin
+from gateway.shutdown_watchdog import (
+    arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay,
+)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -187,7 +190,7 @@ def _active_async_delegation_count() -> int:
         return 0
 
 
-class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin):
+class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixin, GatewayToolSweepMixin):
     """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner."""
 
     @dataclasses.dataclass
@@ -1377,7 +1380,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             await self._cleanup_agent_resources_off_loop(agent, context=context, release_only=True)
 
         try:
-            return await asyncio.shield(future)
+            await asyncio.wait({future})  # leaves the build running on a cancel, as shield does, but without its
+            return future.result()        # "exception in shielded future" log when the build then fails (3.14)
         except asyncio.CancelledError:
             tasks = getattr(self, "_deferred_agent_cleanup_tasks", None)
             if tasks is None:
@@ -1750,130 +1754,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     # stop() phases. Invoked as ``GatewayRunner._stop_<phase>(self, ctx)`` so shutdown-path tests
     # can drive them from bare doubles that are not GatewayRunner instances.
-    @staticmethod
-    def _quiet_step(label: str, fn: Callable[[], Any]) -> Any:
-        """Run one best-effort teardown step; a failure is debug-logged as ``"<label>: <exc>"``."""
-        try:
-            return fn()
-        except Exception as _e:
-            logger.debug("%s: %s", label, _e)
+    def _tool_sweep_timeout(self, ctx: GatewayShutdownMixin._StopContext) -> Optional[float]:
+        """Seconds a stop phase waits for the tool-kill sweep: half of what is left before the shutdown
+        watchdog fires, so the phases after it still run. None before stop() started."""
+        deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
+        if deadline is None:
             return None
-
-    @staticmethod
-    def _stop_kill_tool_subprocesses(phase: str, *, keep_restart_durable: bool = False) -> list:
-        """Kill tool subprocesses + terminal envs + browsers; returns cron job IDs marked interrupted.
-
-        Called twice: after a drain timeout (reclaim children before systemd SIGKILLs) and as a final
-        catch-all. Best-effort; one failing subsystem cannot block the rest.
-
-        ``keep_restart_durable`` (fork, t_1191e078): on the graceful path of a restart (in-band restart,
-        or an unplanned supervisor SIGTERM such as ``launchctl kickstart -k`` that KeepAlive revives),
-        durable ``notify_on_complete`` children survive and stay in the checkpoint; the next boot
-        re-adopts them and delivers their result. A planned stop and the post-interrupt (drain-timeout)
-        phase still kill all (#8202).
-        """
-        from gateway.run import _SHUTDOWN_CRON_MARK_LOCK_TIMEOUT_S
-
-        def _step(label: str, fn: Callable[[], Any]) -> Any:
-            return GatewayShutdownMixin._quiet_step(f"{label} ({phase}) error", fn)
-
-        def _count_step(fmt: str, fn: Callable[[], int]) -> None:
-            n = fn()
-            if n:
-                logger.info(fmt, phase, n)
-
-        def _kill_processes() -> None:
-            from terminal_backends.process_registry import process_registry
-            _keep = frozenset()
-            if keep_restart_durable and phase == "final-cleanup":
-                try:
-                    _keep = process_registry.restart_durable_ids()
-                    if _keep:
-                        process_registry.hand_off_to_next_boot(_keep)
-                except Exception as _e:
-                    _keep = frozenset()  # never let the exemption skip the kill below
-                    logger.debug("restart_durable_ids (%s) error: %s", phase, _e)
-                if _keep:
-                    logger.info(
-                        "Shutdown (%s): keeping %d restart-durable background process(es) alive: %s",
-                        phase, len(_keep), ", ".join(sorted(_keep)),
-                    )
-            # Host shutdown: kill even persist_on_release jobs or they become
-            # PPID=1 orphans (#41225/#46778); an explicit source reaches them.
-            _count_step(
-                "Shutdown (%s): killed %d tool subprocess(es)",
-                lambda: process_registry.kill_all(exclude_ids=_keep, source="gateway_shutdown"))
-
-        def _mark_cron_interrupted() -> list:
-            # kill_all() is global: a cron job mid-dispatch lost its tool subprocess and its agent thread may
-            # still emit a plausible response from truncated output — mark it interrupted, never success.
-            # Any cron job still dispatched at this instant just had its tool subprocess killed above
-            # (kill_all() has no per-job-ID targeting — it's a global sweep). No-op when no cron job is in
-            # flight. See #60432.
-            from cron.scheduler import mark_running_jobs_interrupted
-            # Bounded fence wait (fork, t_8d085477): the job's own thread holds its fire fence across
-            # delivery, and that delivery waits on THIS event loop — an unbounded wait here was a
-            # cross-thread deadlock broken only by the delivery future's 60s timeout.
-            _interrupted = mark_running_jobs_interrupted(
-                f"Gateway shutdown ({phase}) killed the job's tool subprocess before the run finished.",
-                lock_timeout=_SHUTDOWN_CRON_MARK_LOCK_TIMEOUT_S,
-                replay_marker=True,
-            )
-            if _interrupted:
-                logger.warning(
-                    "Shutdown (%s): marked %d in-flight cron job(s) interrupted: %s",
-                    phase, len(_interrupted), ", ".join(_interrupted),
-                )
-            return _interrupted
-
-        def _interrupt_delegations() -> None:
-            from agent.subagents.background import interrupt_all as _interrupt_async
-            _count_step(
-                "Shutdown (%s): interrupted %d background delegation(s)",
-                # recoverable=True (fork): records marked for boot-scan re-dispatch, not dropped.
-                lambda: _interrupt_async(
-                    reason=f"gateway shutdown ({phase})", recoverable=True, lock_timeout=0.1,
-                ),
-            )
-
-        _step("process_registry.kill_all", _kill_processes)
-        _marked_cron_jobs = _step("mark_running_jobs_interrupted", _mark_cron_interrupted) or []
-        _step("async interrupt_all", _interrupt_delegations)
-        def _cleanup_environments() -> None:
-            from terminal_backends.lifecycle import cleanup_all_environments
-            cleanup_all_environments()
-
-        def _cleanup_browsers() -> None:
-            from browser.session_lifecycle import cleanup_all_browsers
-            cleanup_all_browsers()
-
-        def _cleanup_fork_browsers() -> None:
-            # The fork keeps its own browser tools beside upstream's (parity slice 2, ruling R1).
-            from tools.browser_tool_lifecycle import cleanup_all_browsers
-            cleanup_all_browsers()
-
-        _step("cleanup_all_environments", _cleanup_environments)
-        _step("cleanup_all_browsers", _cleanup_browsers)
-        _step("cleanup_all_browsers (fork tools)", _cleanup_fork_browsers)
-        return _marked_cron_jobs
-
-    @staticmethod
-    async def _stop_kill_tool_subprocesses_off_loop(phase: str, *, keep_restart_durable: bool = False) -> list:
-        """Run _stop_kill_tool_subprocesses in a worker thread; returns cron job IDs marked interrupted.
-
-        ``kill_all`` fans out into per-target ``kill_process`` calls that do blocking work
-        (registry checkpoint disk I/O, ``subprocess.run`` for systemd scopes, sandbox exec),
-        so running the sweep inline would monopolize the gateway event loop (#116327).
-        Offloaded with ``asyncio.to_thread`` — the loop's default executor, deliberately NOT
-        the gateway-owned ``self._executor``, which ``_stop_quiesce_and_close_session_dbs``
-        drains right after this phase. Phase order is preserved: callers await this before
-        cron notices / adapter teardown. If the surrounding stop task is cancelled while the
-        worker runs, the thread is left to finish on its own; the thread-based shutdown
-        watchdog remains the hard backstop.
-        """
-        return await asyncio.to_thread(
-            GatewayShutdownMixin._stop_kill_tool_subprocesses, phase, keep_restart_durable=keep_restart_durable,
-        )
+        return max(0.1, (deadline + _POST_ADAPTER_TEARDOWN_RESERVE_S - time.monotonic()) / 2)
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
@@ -1915,7 +1802,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await self._notify_active_sessions_of_shutdown()
         # Settle now, not only at exit: a process killed mid-drain (supervisor deadline) has already
         # sent its goodbye, so it must spend its loop slot and owe the "online" before the drain starts.
-        settle_home_online_notice_debt(self)
+        await asyncio.to_thread(settle_home_online_notice_debt, self)
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
         # Fork: spool /stop-held /queue items NOW, before the drain. They are idle by definition
         # (no turn consumes them), and the late sweep in _stop_release_runtime_state never runs
@@ -2147,7 +2034,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.debug("Re-signaled interrupt for work still live at settle-window exit")
         # Kill tool subprocesses NOW: deferring past adapter/DB teardown risks the systemd cgroup SIGKILL.
         # Off-loop: the sweep does blocking kills that must not monopolize the event loop (#116327).
-        _interrupted_cron_jobs = await GatewayRunner._stop_kill_tool_subprocesses_off_loop("post-interrupt")
+        _interrupted_cron_jobs = await GatewayRunner._stop_kill_tool_subprocesses_off_loop(
+            "post-interrupt", timeout=GatewayShutdownMixin._tool_sweep_timeout(self, ctx))
         logger.info("Shutdown phase: post-interrupt tool kill done at +%.2fs", ctx.elapsed())
         # Last window with the transport up (the cron worker's own notice arrives after teardown).
         with _log_suppressed(logging.DEBUG, "Cron interrupt notification failed: %s"):
@@ -2271,6 +2159,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         await GatewayRunner._stop_kill_tool_subprocesses_off_loop(
             "final-cleanup",
             keep_restart_durable=bool(self._restart_requested or getattr(self, "_signal_initiated_shutdown", False)),
+            timeout=GatewayShutdownMixin._tool_sweep_timeout(self, ctx),
         )
         logger.info("Shutdown phase: final-cleanup tool kill done at +%.2fs", ctx.elapsed())
         # Reap the auxiliary-client cache: clients bound to dead worker-thread loops leak httpx transports.

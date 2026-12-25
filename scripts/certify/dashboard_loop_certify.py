@@ -12,12 +12,18 @@ See docs/desktop/2026-07-05-certify-harness-hardening-SPEC.md.
 Usage:
   dashboard_loop_certify.py --sessions 3 --duration 300 [--reads 4] [--dry-run]
   dashboard_loop_certify.py --client-gone [--client-gone-timeout 30]
+    The killed client's turn is busy, so the target needs dashboard.ws_orphan_activity_stale_s: 0
+    (stop at the grace); at the default 600 a busy turn runs on by design and this gate FAILs.
 """
-import argparse, json, os, re, select, signal, subprocess, sys, time, threading, http.cookiejar, urllib.parse, urllib.request
+import argparse, json, os, re, select, signal, subprocess, sys, time, threading, uuid, http.cookiejar, urllib.parse, urllib.request
 
 BASE = os.environ.get("CERTIFY_BASE", "http://mac-studio-m3u:9119")
 CERTIFY_HERMES_HOME = os.path.expanduser(os.environ.get("CERTIFY_HERMES_HOME", "~/.hermes"))
 MARKER = "apollo-certify-DISPOSABLE"
+# A client label of our own (gateway/session_client_label.py): its sessions take a submit without a submission id,
+# an interrupt without a generation, and session.close. A surface name ("tui") is refused all three.
+CLIENT = "dashboard-certify"
+RECV_TIMEOUT = 125  # D-4: generous; real turns w/ 429 retries run long
 _MAX_DRIVERS = 4  # INV-3: bounded concurrency, never the 6+ that wedged the box
 
 def _creds():
@@ -45,7 +51,7 @@ def _http_session():
     return op, cj
 
 def _ws(cj):
-    import websocket
+    from websockets.sync.client import connect  # a core dependency; websocket-client is not
     if os.environ.get("CERTIFY_NO_LOGIN") == "1":
         host = urllib.parse.urlsplit(BASE).hostname
         if host not in {"127.0.0.1", "::1", "localhost"}:
@@ -58,16 +64,12 @@ def _ws(cj):
             + "/api/ws?token="
             + urllib.parse.quote(token, safe="")
         )
-        ws = websocket.create_connection(ws_url, timeout=30)
-        ws.settimeout(125)
-        return ws
+        return connect(ws_url, origin=BASE, open_timeout=30, max_size=None)
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     tk = json.loads(op.open(urllib.request.Request(BASE+"/api/auth/ws-ticket", data=b"", method="POST"), timeout=30).read())
     cookies = "; ".join(f"{c.name}={c.value}" for c in cj)
-    ws = websocket.create_connection(BASE.replace("http","ws")+f"/api/ws?ticket={tk['ticket']}",
-        header=[f"Cookie: {cookies}"], timeout=30)
-    ws.settimeout(125)  # D-4: generous; real turns w/ 429 retries run long
-    return ws
+    return connect(BASE.replace("http","ws",1)+f"/api/ws?ticket={tk['ticket']}", origin=BASE,
+        additional_headers={"Cookie": cookies}, open_timeout=30, max_size=None)
 
 _rid = [0]; _rid_lock = threading.Lock()
 def _next_rid():
@@ -79,13 +81,19 @@ def _call(ws, method, params, timeout=120):
     ws.send(json.dumps({"jsonrpc":"2.0","id":rid,"method":method,"params":params}))
     t0=time.time()
     while time.time()-t0 < timeout:
-        try: m = json.loads(ws.recv())
+        try: m = json.loads(ws.recv(timeout=RECV_TIMEOUT))
         except Exception: return {"error":"recv"}
         if m.get("id")==rid: return m
     return {"error":"timeout"}
 
-def _delete_all_disposables(op):
-    """INV-2: sweep by marker — catches anything the per-id delete raced."""
+def _delete_all_disposables(op, settle_s=20):
+    """INV-2: sweep by marker, again until none is left: a delete is refused while an interrupted turn settles."""
+    deadline = time.monotonic() + settle_s
+    while (left := _sweep_disposables(op)) > 0 and time.monotonic() < deadline:
+        time.sleep(1)
+    return left
+
+def _sweep_disposables(op):
     try:
         r = json.loads(op.open(urllib.request.Request(BASE+"/api/sessions?limit=100"), timeout=30).read())
         rows = r if isinstance(r, list) else (r.get("sessions") or [])
@@ -94,7 +102,12 @@ def _delete_all_disposables(op):
     left = [s for s in rows if MARKER in str(s.get("title",""))]
     for s in left:
         sid = s.get("session_id") or s.get("id")
-        try: op.open(urllib.request.Request(BASE+f"/api/sessions/{sid}", method="DELETE"), timeout=15).read()
+        try:
+            # The owner commits only a fenced delete: the row's revision and a request id.
+            snap = json.loads(op.open(urllib.request.Request(BASE+f"/api/sessions/{sid}/mutation-snapshot"), timeout=15).read())
+            fence = {"request_id": uuid.uuid4().hex, "expected_revision": snap["runtime_revision"]}
+            if snap["runtime_generation"] is not None: fence["expected_generation"] = snap["runtime_generation"]
+            op.open(urllib.request.Request(BASE+f"/api/sessions/{sid}?"+urllib.parse.urlencode(fence), method="DELETE"), timeout=15).read()
         except Exception: pass
     # reverify
     try:
@@ -124,7 +137,7 @@ def _client_gone_child(title):
     try:
         _op, cj = _http_session()
         ws = _ws(cj)
-        created = _call(ws, "session.create", {"title":title,"source":"tui"}, timeout=30)
+        created = _call(ws, "session.create", {"title":title,"source":CLIENT}, timeout=30)
         create_result = created.get("result")
         sid = create_result.get("session_id") if isinstance(create_result, dict) else None
         if not sid:
@@ -135,7 +148,7 @@ def _client_gone_child(title):
             "text": "Before answering, use the terminal tool to run `sleep 120` and wait for it to finish.",
         }, timeout=60)
         submit_result = submitted.get("result")
-        ready = isinstance(submit_result, dict) and submit_result.get("status") == "streaming"
+        ready = isinstance(submit_result, dict) and submit_result.get("status") in ("streaming", "started", "queued")
         print(json.dumps({"ready":ready,"stage":"submit","session_id":sid,"response":submitted}), flush=True)
         if not ready:
             return 2
@@ -280,40 +293,47 @@ def main():
             try: ctl.close()
             except Exception: pass
 
-    seeds = []
+    # session.create takes no history, so each session's bulk context rides its first prompt.
+    seeds = {}
     for i in range(n):
-        msgs = []
-        for j in range(ctx_turns):
-            msgs.append({"role":"user","content":f"S{i}Q{j}: "+("lorem ipsum dolor sit amet "*60)})
-            msgs.append({"role":"assistant","content":f"S{i}A{j}: "+("sed do eiusmod tempor "*60)})
-        r = _call(ctl, "session.create", {"messages":msgs, "title":f"{MARKER}-{i}", "source":"tui"}, timeout=30)
+        r = _call(ctl, "session.create", {"title":f"{MARKER}-{i}", "source":CLIENT}, timeout=30)
         sid = r.get("result",{}).get("session_id")
-        if sid: seeds.append(sid); print(f"[seed {i}] {sid}")
+        if sid:
+            seeds[sid] = "".join(f"S{i}Q{j}: "+("lorem ipsum dolor sit amet "*60)+f"\nS{i}A{j}: "+("sed do eiusmod tempor "*60)+"\n"
+                                 for j in range(ctx_turns))
+            print(f"[seed {i}] {sid}")
     if not seeds:
         print("SEED FAILED"); _delete_all_disposables(op); return 2
 
     stop = threading.Event()
     tripped = threading.Event()
     ws_list_lat, rest_lat = [], []
+    turns = []  # one status per finished turn: a run that drove none measured an idle server
 
-    def load_turns(sid):
+    def load_turns(sid, context):
         try:
             ws = _ws(cj)
         except Exception:
             return
         try:
+            _call(ws, "session.resume", {"session_id": sid}, timeout=30)  # only a connection viewing it may submit
             while not stop.is_set():
                 rid = _next_rid()
                 try:
                     ws.send(json.dumps({"jsonrpc":"2.0","id":rid,"method":"prompt.submit",
-                                        "params":{"session_id":sid,"text":"Summarize in one sentence."}}))
+                                        "params":{"session_id":sid,"text":context+"Summarize in one sentence."}}))
                 except Exception:
                     break
+                context = ""
                 t0=time.time()
                 while time.time()-t0 < 120 and not stop.is_set():
-                    try: m=json.loads(ws.recv())
+                    try: m=json.loads(ws.recv(timeout=RECV_TIMEOUT))
                     except Exception: break
-                    if m.get("id")==rid and ("result" in m or "error" in m): break
+                    if m.get("id")==rid and "error" in m: turns.append("refused"); break
+                    # The reply only says the turn is queued; the next submit waits for this one to end.
+                    ev = m.get("params") or {}
+                    if ev.get("type")=="message.complete" and ev.get("session_id")==sid:
+                        turns.append((ev.get("payload") or {}).get("status")); break
                 if stop.is_set(): break
                 time.sleep(1)
         finally:
@@ -353,7 +373,7 @@ def main():
                 break
             time.sleep(0.5)
 
-    threads = [threading.Thread(target=load_turns, args=(s,), daemon=True) for s in seeds]
+    threads = [threading.Thread(target=load_turns, args=item, daemon=True) for item in seeds.items()]
     threads += [threading.Thread(target=probe_ws_list, daemon=True) for _ in range(max(1,args.reads))]
     threads += [threading.Thread(target=probe_rest_breaker, daemon=True)]
     for t in threads: t.start()
@@ -386,18 +406,22 @@ def main():
     print(f"\n== certify results ({'DRY' if args.dry_run else f'{n} drivers/{dur}s'}) ==")
     print(f"REST loop-liveness : p50={ms(rest_s['p50'])} p99={ms(rest_s['p99'])} max={ms(rest_s['mx'])} drops={rest_s['drops']} n={rest_s['n']}")
     print(f"ws session.list    : p50={ms(ws_s['p50'])} p99={ms(ws_s['p99'])} max={ms(ws_s['mx'])} drops={ws_s['drops']} n={ws_s['n']}")
+    completed = turns.count("complete")
+    print(f"turns completed    : {completed} (refused {turns.count('refused')})")
     print(f"disposables left   : {left}")
     # INV-4: gate keys on LOOP LIVENESS (REST), not list latency
-    gate = (not args.dry_run and not tripped.is_set()
+    gate = (not args.dry_run and not tripped.is_set() and completed > 0
             and rest_s['p99'] is not None and rest_s['p99']<1.0
             and rest_s['drops']==0 and left==0)
-    json.dump({"dry_run":args.dry_run,"tripped":tripped.is_set(),"rest":rest_s,"ws_list":ws_s,"disposables_left":left}, open(args.json_out,"w",encoding="utf-8"), default=str)
+    json.dump({"dry_run":args.dry_run,"tripped":tripped.is_set(),"rest":rest_s,"ws_list":ws_s,"turns_completed":completed,"disposables_left":left}, open(args.json_out,"w",encoding="utf-8"), default=str)
     if args.dry_run:
-        print("\nDRY-RUN: plumbing + safety wiring OK")
+        ok = completed > 0 and left == 0
+        print(f"\nDRY-RUN: plumbing + safety wiring {'OK' if ok else 'BROKEN'}")
+        return 0 if ok else 1
     elif tripped.is_set():
         print("\nAC-4 GATE: ABORTED by circuit breaker — target was failing; harness protected it (not a clean measurement)")
     else:
-        print(f"\nAC-4 GATE (loop liveness): {'PASS' if gate else 'FAIL'}  (REST p99<1s, 0 drops, 0 disposables left)")
+        print(f"\nAC-4 GATE (loop liveness): {'PASS' if gate else 'FAIL'}  (turns ran, REST p99<1s, 0 drops, 0 disposables left)")
     return 0
 
 if __name__ == "__main__":

@@ -759,9 +759,9 @@ def _refresh_mcp_tools_between_turns(agent: Any) -> None:
         # Import-cost gate: MCP tools are only registered by code that already imported
         # ``tools.mcp.manager``; not in sys.modules => nothing to do.
         if not getattr(agent, "_skip_mcp_refresh", False) and "tools.mcp.manager" in sys.modules:
-            from tools.mcp.manager import has_registered_mcp_tools
+            from hermes_cli.mcp_startup import turn_has_mcp_tools
             from agent.tool_snapshot import refresh_agent_mcp_tools
-            if has_registered_mcp_tools():
+            if turn_has_mcp_tools(agent):
                 refresh_agent_mcp_tools(agent, quiet_mode=True, preserve_prefix=True)
     except Exception:
         logger.debug("between-turns MCP tool refresh skipped", exc_info=True)

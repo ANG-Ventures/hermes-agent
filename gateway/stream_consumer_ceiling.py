@@ -207,6 +207,7 @@ class StreamCeilingMixin:
         if consumed < 0 or not final.startswith(self._stream_ledger[:consumed]):  # heads rewritten or unmappable
             consumed, live_id, live_text = 0, None, ""
         self._stream_ledger, self._accumulated = final, final[consumed:].lstrip("\n")
+        self._redacted_prefix = self._carded = self._card_context = ""  # raw again: masked as part of ``final``
         self._message_id, self._last_sent_text = live_id, live_text
         await self._seal_overflow_heads(final=True)
         if self._first_send_overflows():
@@ -216,7 +217,8 @@ class StreamCeilingMixin:
             if is_turn_final:
                 self._mark_final_delivered(record=final)
             return is_turn_final
-        tick.update_visible = await self._send_or_edit(self._accumulated, finalize=True, is_turn_final=is_turn_final)
+        tick.update_visible = await self._send_or_edit(
+            self._close_held_text(), finalize=True, is_turn_final=is_turn_final)
         return False
 
     async def _ceiling_segment_end(self, tick: Any = None) -> None:

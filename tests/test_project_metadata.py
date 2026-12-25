@@ -191,3 +191,18 @@ def test_extras_pin_each_package_at_one_version():
         "extras pin the same package at different versions — uv sync would "
         f"resolve whichever wins and silently downgrade the other: {drift}"
     )
+
+
+def test_the_lock_installs_the_browser_harness_commit_pyproject_pins():
+    """The parity merge kept upstream's registry build in uv.lock; it lacks the fork's lease IPC, so every vault
+    fill in browser-use mode was refused."""
+    from packaging.requirements import Requirement
+
+    root = Path(__file__).resolve().parents[1]
+    metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8-sig"))
+    locked = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8-sig"))
+    [pin] = [req for spec in metadata["project"]["dependencies"]
+             if (req := Requirement(spec)).name == "browser-harness"]
+    commit = pin.url.rsplit("@", 1)[1]
+    [row] = [row for row in locked["package"] if row["name"] == "browser-harness"]
+    assert row["source"].get("git", "").endswith(f"#{commit}"), row["source"]

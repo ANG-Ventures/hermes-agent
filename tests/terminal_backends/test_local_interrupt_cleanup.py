@@ -557,7 +557,8 @@ def test_graceful_cleanup_fans_out_sigterm_with_shared_grace_and_no_threads(monk
     from tests.waiting import wait_until
 
     env = LocalEnvironment(cwd=str(tmp_path))
-    marker = 'trap "" TERM; sleep 3542'
+    # The ready file proves the trap is installed, so every command needs the full grace and a SIGKILL.
+    marker = 'trap "" TERM; : > ready.$$; sleep 3542'
     threads = [
         threading.Thread(target=lambda: env.execute(marker, timeout=600), daemon=True)
         for _ in range(3)
@@ -570,9 +571,9 @@ def test_graceful_cleanup_fans_out_sigterm_with_shared_grace_and_no_threads(monk
         def all_registered():
             with fg._live_foreground_cond:
                 procs = [p for _, p in fg._live_foreground.values() if marker in " ".join(map(str, p.args))]
-                return procs if len(procs) == 3 else []
+                return procs if len(procs) == 3 and len(list(tmp_path.glob("ready.*"))) == 3 else []
 
-        procs = wait_until(all_registered, timeout=20.0, what="3 commands registering")
+        procs = wait_until(all_registered, timeout=20.0, what="3 commands registering and ignoring TERM")
         pgids = [os.getpgid(p.pid) for p in procs]
 
         # Refuse thread creation from the cleanup thread to prove RLIMIT_NPROC exhaustion cannot
@@ -586,14 +587,42 @@ def test_graceful_cleanup_fans_out_sigterm_with_shared_grace_and_no_threads(monk
             return real_start(self)
 
         monkeypatch.setattr(threading.Thread, "start", _no_cleanup_threads)
-        t0 = time.monotonic()
+
+        # Not a stopwatch: the cleanup thread's clock moves only by the waits the cleanup asks for, so
+        # a busy host (slow process-table snapshots, late wakeups) cannot stretch the grace it reads.
+        waited = [0.0]
+
+        def _monotonic():
+            return waited[0] if threading.get_ident() == cleanup_tid else time.monotonic()
+
+        def _sleep(seconds):
+            time.sleep(seconds)
+            if threading.get_ident() == cleanup_tid:
+                waited[0] += seconds
+
+        monkeypatch.setattr(
+            local_mod, "time", SimpleNamespace(monotonic=_monotonic, sleep=_sleep, time=time.time))
+        sent: list[tuple[signal.Signals, int, float]] = []  # (signal, pgid, seconds waited so far)
+        real_killpg = os.killpg
+
+        def _recording_killpg(pgid, sig):
+            if sig != 0 and threading.get_ident() == cleanup_tid:
+                sent.append((signal.Signals(sig), pgid, waited[0]))
+            return real_killpg(pgid, sig)
+
+        monkeypatch.setattr(os, "killpg", _recording_killpg)
         killed = fg.kill_live_foreground_processes(now=False)
-        elapsed = time.monotonic() - t0
         assert killed >= 3
-        # 3 sequential 1s TERM waits would exceed 3.0s; fan-out shares one 1s grace (~1.05s).
-        assert elapsed < 2.5, f"graceful cleanup serialized TERM waits ({elapsed:.2f}s for 3 commands)"
+        terms = [(pgid, at) for sig, pgid, at in sent if sig == signal.SIGTERM]
+        kills = [(pgid, at) for sig, pgid, at in sent if sig == signal.SIGKILL]
+        assert sorted(terms) == [(pgid, 0.0) for pgid in sorted(pgids)], (
+            f"graceful cleanup waited before every command had its SIGTERM: {sent}")
+        assert sorted(pgid for pgid, _ in kills) == sorted(pgids), f"not every command was escalated: {sent}"
+        # One shared 1 s grace: every SIGKILL is due after 1 s of waiting, not after 1, 2 and 3 s.
+        assert [at for _, at in kills] == pytest.approx([1.0] * 3), (
+            f"graceful cleanup did not share one TERM grace: {sent}")
         for pgid in pgids:
-            assert _wait_for_pgid_exit(pgid, timeout=5.0), f"pgid {pgid} survived graceful cleanup"
+            assert _wait_for_pgid_exit(pgid, timeout=15.0), f"pgid {pgid} survived graceful cleanup"
     finally:
         for pgid in pgids:
             with contextlib.suppress(OSError):
