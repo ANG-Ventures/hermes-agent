@@ -486,11 +486,11 @@ def _apply_reloaded_history(
     reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str], inherited: Any = None,
 ) -> None:
     if reload_needed and isinstance(inherited, list) and inherited:
-        # A fork child's session holds its own rows only, never the parent's it runs over (t_13875be7): a
-        # reload replaces the child's rows after the inherited ones, and an empty one replaces nothing.
-        if not reloaded:
-            return
-        reloaded = [*(conversation_history or [])[:len(inherited)], *reloaded]
+        # A fork child keeps the history it was handed: the inherited rows plus its own, as on a free store
+        # (t_13875be7). Its session cannot replace that: it lacks the parent's rows until a compaction, prune
+        # or micro-compaction writes the whole conversation there, and then holds them in rewritten form.
+        # Accepted cost: a row another process wrote to it during the wait is not seen on this turn.
+        return
     if reload_needed:
         if durable or reloaded or adoption:
             from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
