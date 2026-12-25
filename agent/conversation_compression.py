@@ -43,7 +43,8 @@ from agent import compression_lock_attestation
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.confab_notice import is_metadata_only_tool_notice
 from agent.context_compressor_summary import accepts_keyword_argument
-from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
+from agent.context_engine import (CompactionProgressText, automatic_compaction_status_message, record_last_compaction_size,
+                                  sanitize_memory_context)
 from agent.context_engine.host import (
     PENDING_CONTEXT_ENGINE_NOTIFICATION, CompactionLifecycle, DeferredEngineNotice, start_engine_attempt,
 )
@@ -3706,9 +3707,8 @@ def _finish_compaction_boundary(
     # Diagnostics only, not provider usage: schema-heavy rough estimates can stay
     # above threshold even after the next real request fits.
     _compressed_est = estimate_request_tokens_rough(
-        compressed, system_prompt=new_system_prompt or "", tools=agent.tools or None
-    )
-    compressor.last_compression_rough_tokens = _compressed_est
+        compressed, system_prompt=new_system_prompt or "", tools=agent.tools or None)
+    record_last_compaction_size(compressor, _compressed_est, agent.session_id or "")
     compressor.last_prompt_tokens = -1
     compressor.last_completion_tokens = 0
     compressor.awaiting_real_usage_after_compression = True

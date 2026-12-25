@@ -5418,9 +5418,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return status
 
     def update_model(self, model: str, context_length: int,
-                     base_url: str = "", api_key: str = "",
-                     provider: str = "",
-                     api_mode: str = "") -> None:
+                     base_url: str = "", api_key: str = "", provider: str = "", api_mode: str = "") -> None:
         parent_session_id = self._in_process_parent_session_id({})
         if parent_session_id:
             logger.debug(
@@ -5428,12 +5426,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parent_session_id,
             )
             return
+        previous_route = self.skew_calibration_key()
         self.model = str(model or "")
         self.base_url = str(base_url or "")
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
         self._set_context_length(context_length, source="update_model")
+        self.reseed_last_compaction_size(previous_route)
         self._update_model_pending_session_start = True
 
     def _refresh_session_filters(self) -> None:
