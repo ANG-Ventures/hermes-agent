@@ -38,7 +38,7 @@ sys.addaudithook(_hook)
 from hermes_cli.update_backend_notice import print_old_backend_notice
 from hermes_cli.update_inventory import RuntimeRecord, UpdatePlan
 print_old_backend_notice(UpdatePlan(runtimes=[RuntimeRecord("serve", "default", int(sys.argv[1]),
-                                                             "manual-serve")]), None)
+                                                             "manual-serve")]), None, timeout=60)
 """
 # The only systemctl verbs the report may use: it asks systemd, never tells it anything.
 _SYSTEMCTL_READS = {"show", "show-environment", "list-unit-files"}
