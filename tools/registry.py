@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from contextlib import contextmanager
-from contextvars import ContextVar, copy_context
+from contextvars import Context, ContextVar, copy_context
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
@@ -223,11 +223,13 @@ _OVERRIDE_DENIED_MSG = (
     "without operator opt-in (allow_tool_override).")
 
 
-# ---- check_fn TTL cache ----------------------------------------------------
+# ---- check_fn verdict cache ------------------------------------------------
 # check_fns probe external state (Docker, Modal SDK, playwright) that changes on human
-# timescales, so results are cached ~30 s: env-var flips via ``hermes tools`` still land
-# within a turn or two. Transient-failure suppression: a flapping probe (``docker version``
-# timing out under load) would silently strip a whole toolset from the agent being built —
+# timescales. A turn answers from the last verdict and never waits for a new one: a background
+# thread asks again every ~30 s (``_refresh_check_fns``). Only a check with no verdict yet runs on
+# its caller, because a guessed False would stay frozen in that session's tools[].
+# Transient-failure suppression: a flapping probe (``docker version`` timing out under load)
+# would silently strip a whole toolset from the agent being built —
 # most visibly a subagent reporting "Tool read_file does not exist" — so a failure within a
 # short grace window of the last success serves the last-good True WITHOUT caching it; a
 # failure persisting past the window is honored so a dead backend stops advertising tools.
@@ -242,7 +244,25 @@ _CHECK_FN_FAILURE_GRACE_SECONDS = 60.0
 # catalog read or tool_call, which a probe that fails by timing out would block for its full duration.
 _CHECK_FN_GRACE_REUSE_SECONDS = 5.0
 _CHECK_FN_CACHE_MAX = 512
-_check_fn_cache: dict[tuple[Callable, Optional[str]], tuple[float, bool]] = {}
+# A verdict nobody read for this long is dropped instead of refreshed forever; the next reader asks again.
+_CHECK_FN_IDLE_SECONDS = 3600.0
+
+
+@dataclass
+class _Verdict:
+    """The last answer of one ``check_fn``, and what the refresher needs to ask again."""
+
+    value: bool
+    at: float  # when it was answered
+    due: float  # when the refresher asks again
+    read_at: float
+    ctx: Context  # the last reader's: profile home and secrets
+    env_stamp: Optional[tuple]  # that profile's ``.env`` at the time
+
+
+_check_fn_cache: dict[tuple[Callable, Optional[str]], _Verdict] = {}
+_check_fn_refresher: Optional[threading.Thread] = None
+_check_fn_refresh_lock = threading.Lock()  # one refresh pass at a time
 _check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = {}
 _check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
 _check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = set()  # once-per-process WARNING gate
@@ -271,7 +291,7 @@ def check_fn_verdict_window():
     """Yield a one-item list holding the earliest expiry (``time.monotonic``) of the cached
     ``check_fn`` verdicts consulted inside the block, ``inf`` when none was. A result filtered on
     those verdicts must not be reused past it: reusing it would replay a verdict this cache has
-    already expired. A grace-served True expires after ``_CHECK_FN_GRACE_REUSE_SECONDS``, never past
+    already replaced. A grace-served True expires after ``_CHECK_FN_GRACE_REUSE_SECONDS``, never past
     the end of its grace window. ``no_cache_check_fn`` probes are config-backed and set no expiry."""
     sink = [float("inf")]
     token = _verdict_expiry.set(sink)
@@ -292,15 +312,14 @@ def _fn_label(fn: Callable) -> object:
 
 
 def _prune_check_fn_caches(now: float) -> None:
-    """Expire stale entries and cap profile-dimensional cache growth. Caller holds the lock."""
-    for cache, ttl, stamp in (
-        (_check_fn_cache, _CHECK_FN_TTL_SECONDS, lambda v: v[0]),
-        (_check_fn_last_good, _CHECK_FN_FAILURE_GRACE_SECONDS, lambda v: v)):
-        for key, value in list(cache.items()):
-            if now - stamp(value) >= ttl:
-                cache.pop(key, None)
-        while len(cache) >= _CHECK_FN_CACHE_MAX:
-            cache.pop(next(iter(cache)))
+    """Expire old successes and make room for one more entry in each cache. Caller holds the lock."""
+    for key, stamp in list(_check_fn_last_good.items()):
+        if now - stamp >= _CHECK_FN_FAILURE_GRACE_SECONDS:
+            del _check_fn_last_good[key]
+    while len(_check_fn_last_good) >= _CHECK_FN_CACHE_MAX:
+        del _check_fn_last_good[next(iter(_check_fn_last_good))]
+    while len(_check_fn_cache) >= _CHECK_FN_CACHE_MAX:
+        del _check_fn_cache[min(_check_fn_cache, key=lambda key: _check_fn_cache[key].read_at)]
 
 
 def check_fn_cache_scope() -> Optional[str]:
@@ -444,9 +463,70 @@ def _run_check_fn_uncached(fn: Callable) -> bool:
     return False
 
 
+def _dotenv_stamp() -> Optional[tuple]:
+    try:
+        stat = Path(hermes_home_key(), ".env").stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _live_verdict(cache_key: tuple, now: float) -> Optional[_Verdict]:
+    """The last verdict, however old while the refresher keeps it current; without a refresher (no
+    thread could start) only within its TTL. Caller holds the lock."""
+    entry = _check_fn_cache.get(cache_key)
+    if entry is None or (now - entry.at >= _CHECK_FN_TTL_SECONDS and not _ensure_check_fn_refresher()):
+        return None
+    return entry
+
+
+def _ensure_check_fn_refresher() -> bool:
+    """Start the refresher unless it runs (first verdict, or a forked child). Caller holds the lock."""
+    global _check_fn_refresher
+    if _check_fn_refresher is None or not _check_fn_refresher.is_alive():
+        thread = _ProbeThread(target=_check_fn_refresh_loop, name="check-fn-refresh", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # out of threads: readers fall back to asking inline
+            return False
+        _check_fn_refresher = thread
+    return True
+
+
+def _check_fn_refresh_loop() -> None:
+    global _check_fn_refresher
+    while True:
+        time.sleep(_CHECK_FN_GRACE_REUSE_SECONDS)
+        try:
+            _refresh_check_fns()
+        except Exception:
+            logger.exception("check_fn refresh failed; retrying")
+        with _check_fn_cache_lock:
+            if not _check_fn_cache:
+                _check_fn_refresher = None
+                return
+
+
+def _refresh_check_fns() -> None:
+    """Ask every due check again, each under its last reader's context. A verdict is dropped, so the
+    next reader asks inline, once nobody reads it or its profile's ``.env`` changed: the secrets in
+    the reader's context are then out of date."""
+    with _check_fn_refresh_lock:
+        with _check_fn_cache_lock:
+            now = time.monotonic()
+            due = [(key, entry) for key, entry in _check_fn_cache.items() if now >= entry.due]
+        for key, entry in due:
+            ctx = entry.ctx.copy()
+            if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == entry.env_stamp:
+                ctx.run(_probe_and_record, key[0], key, entry)
+                continue
+            with _check_fn_cache_lock:
+                if _check_fn_cache.get(key) is entry:
+                    del _check_fn_cache[key]
+
+
 def _check_fn_cached(fn: Callable) -> bool:
-    """Return bool(fn()), TTL-cached across calls."""
-    now = time.monotonic()
+    """The last ``bool(fn())``; runs the probe only when there is none (see the cache comment above)."""
     if fn in _NO_CACHE_CHECK_FNS:
         return _run_check_fn_uncached(fn)
     scope = check_fn_cache_scope()
@@ -454,18 +534,25 @@ def _check_fn_cached(fn: Callable) -> bool:
         return _run_check_fn_uncached(fn)
     cache_key = (fn, scope)
     with _check_fn_cache_lock:
-        _prune_check_fn_caches(now)  # leaves only entries within TTL
-        cached = _check_fn_cache.get(cache_key)
-        if cached is not None:
-            _note_verdict_expiry(cached[0] + _CHECK_FN_TTL_SECONDS)
-            return cached[1]
+        now = time.monotonic()
+        entry = _live_verdict(cache_key, now)
+        if entry is not None:
+            entry.read_at, entry.ctx = now, copy_context()
+            _note_verdict_expiry(entry.due if entry.due > now else now + _CHECK_FN_GRACE_REUSE_SECONDS)
+            return entry.value
+    return _probe_and_record(fn, cache_key)
+
+
+def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verdict] = None) -> bool:
+    """Run the probe and store its verdict: a new entry, or *refreshing* updated in place."""
+    env_stamp = _dotenv_stamp()
     exc_info = None
     timed_out = False
     try:
         value, outcome = _call_check_fn(fn), "returned False"
     except CheckFnTimeout as exc:
         value, outcome, timed_out = False, str(exc), True
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- logged with its traceback in the verdict below
         # Keep the exception for the verdict log below (emitted outside this block, where
         # ``exc_info=True`` would resolve to nothing): a check_fn that raises is a bug in the probe
         # or its resolver, and a bare "raised" verdict reads as "nothing configured" (#87950).
@@ -475,18 +562,33 @@ def _check_fn_cached(fn: Callable) -> bool:
     # Stamped at completion: a probe that fails by timing out has spent its timeout, and a window
     # measured from its start would already be over when it returns, so every read would re-probe.
     now = time.monotonic()
+
+    def store() -> None:
+        due = now + _CHECK_FN_TTL_SECONDS
+        if refreshing is not None:
+            refreshing.value, refreshing.at, refreshing.due = value, now, due
+        else:
+            _check_fn_cache[cache_key] = _Verdict(value, now, due, now, copy_context(), env_stamp)
+            _ensure_check_fn_refresher()
+        _note_verdict_expiry(due)
+
     with _check_fn_cache_lock:
-        _prune_check_fn_caches(now)
+        if refreshing is not None and _check_fn_cache.get(cache_key) is not refreshing:
+            return value  # invalidated while the probe ran: its answer is void
+        if refreshing is None:
+            _prune_check_fn_caches(now)
         if value:
             _check_fn_last_good[cache_key] = now
             _check_fn_ever_good.add(cache_key)
-            _check_fn_cache[cache_key] = (now, True)
-            _note_verdict_expiry(now + _CHECK_FN_TTL_SECONDS)
+            store()
             return True
         last_good = _check_fn_last_good.get(cache_key)
         if last_good is not None and now - last_good < _CHECK_FN_FAILURE_GRACE_SECONDS:
-            # Recent success → flake: serve last-good True, do NOT cache (next direct check re-probes).
-            _note_verdict_expiry(min(now + _CHECK_FN_GRACE_REUSE_SECONDS, last_good + _CHECK_FN_FAILURE_GRACE_SECONDS))
+            # Recent success → flake: serve last-good True, do NOT cache (ask again in a few seconds).
+            retry = min(now + _CHECK_FN_GRACE_REUSE_SECONDS, last_good + _CHECK_FN_FAILURE_GRACE_SECONDS)
+            if refreshing is not None:
+                refreshing.due = retry
+            _note_verdict_expiry(retry)
             logger.warning(
                 "check_fn %s failed (%s) within %.0fs of last success; "
                 "treating as transient and keeping tool(s) available",
@@ -507,14 +609,13 @@ def _check_fn_cached(fn: Callable) -> bool:
                 "check_fn %s %s; previously available core tool(s) %s dropped (non-deferrable, "
                 "so not searchable either); dependent tools will be unavailable this turn",
                 _fn_label(fn), outcome, ", ".join(core_dropped), exc_info=exc_info)
-        else:
+        elif refreshing is None or refreshing.value:  # a refresh that changes nothing is not news
             # A probe that never answers is a bug in the probe, not a missing backend: WARNING.
             log = logger.warning if exc_info or timed_out else logger.info
             log(
                 "check_fn %s %s; dependent tools will be unavailable this turn", _fn_label(fn), outcome,
                 exc_info=exc_info)
-        _check_fn_cache[cache_key] = (now, False)
-        _note_verdict_expiry(now + _CHECK_FN_TTL_SECONDS)
+        store()
         return False
 
 
@@ -545,16 +646,15 @@ def invalidate_check_fn_cache() -> None:
 
 
 def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
-    """Cached verdict for *fn* if its TTL is still valid, else None. NEVER runs the probe:
+    """Last verdict for *fn* (see ``_live_verdict``), else None. NEVER runs the probe:
     for read-only surfaces (dashboard panels) that must not do network/auth/SDK work."""
-    now = time.monotonic()
     scope = check_fn_cache_scope()
     if scope == CHECK_FN_CACHE_BYPASS:
         # Unresolved profile identity bypasses the cache; nothing trustworthy to report.
         return None
     with _check_fn_cache_lock:
-        cached = _check_fn_cache.get((fn, scope))
-    return cached[1] if cached is not None and now - cached[0] < _CHECK_FN_TTL_SECONDS else None
+        entry = _live_verdict((fn, scope), time.monotonic())
+    return entry.value if entry is not None else None
 
 
 class ToolRegistry:
@@ -986,7 +1086,7 @@ class ToolRegistry:
 
     def get_definitions(self, tool_names: set[str], quiet: bool = False) -> list[dict]:
         """OpenAI-format schemas for the requested tools whose ``check_fn`` passes (or is
-        absent). Probes use the ~30 s TTL cache so ``hermes tools enable`` lands quickly."""
+        absent), from the verdict cache: a turn does not wait for a probe that has answered before."""
         result = []
         check_results: dict[Callable, bool] = {}
         entries_by_name = {entry.name: entry for entry in self._snapshot_entries()}
