@@ -13,9 +13,15 @@ on:
     inputs:
       hosted_os:
         description: >-
-          Run the hosted windows-latest install.ps1 job. The caller passes
+          Run the hosted windows-latest install.ps1 job. ci.yaml passes
           detect.outputs.hosted_os (off when vars.CI_HOSTED_OS_JOBS=off, the
-          private mirror with no hosted billing). A caller that passes nothing gets it.
+          private mirror with no hosted billing) AND its windows_install lane.
+          A caller that passes nothing gets it.
+        type: boolean
+        required: false
+        default: true
+      posix:
+        description: Run the install.sh job. windows-install-daily.yml turns it off; a caller that passes nothing gets it.
         type: boolean
         required: false
         default: true
@@ -36,6 +42,7 @@ concurrency:
 jobs:
   posix:
     name: install.sh protocol + small fresh-install E2E
+    if: inputs.posix
     # CI_BIG_PLUMBING_RUNNER (set only on the private mirror) wins over the plumbing pool: this job
     # writes 5.6 GiB to /_work (7.2 GiB cgroup peak with /_work in RAM), so the ci-box pool's 3g /_work tmpfs ENOSPCs (t_08dc2e4e).
     runs-on: ${{ vars.CI_BIG_PLUMBING_RUNNER && fromJSON(vars.CI_BIG_PLUMBING_RUNNER) || vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-24.04' }}

@@ -35,7 +35,7 @@ def _expected_jobs(
         # The only macOS/Windows coverage: a mis-gated `if:` must not drop it silently.
         "tests-os": (
             lane("hosted_os")
-            and any(map(lane, ("os_tests", "desktop_updater", "e2e", "e2e_upgrade"))),
+            and any(map(lane, ("os_tests", "desktop_updater", "e2e", "windows_install"))),
             "detect.outputs.hosted_os == 'true' and at least one tests-os child lane is selected",
         ),
         "bootstrap-installer": (

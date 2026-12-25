@@ -43,6 +43,7 @@ DEFAULT = {
     "nix": True,
     "e2e": True,
     "e2e_upgrade": True,
+    "windows_install": True,
     "e2e_desktop_core": True,
     "e2e_desktop_update": True,
     "site": True,
@@ -62,10 +63,10 @@ DEFAULT = {
     "catalog": True,
 }
 
-SLOW_LANES = {"docker", "nix", "e2e", "e2e_upgrade", "e2e_desktop_core", "e2e_desktop_update"}
+SLOW_LANES = {"docker", "nix", "e2e", "e2e_upgrade", "windows_install", "e2e_desktop_core", "e2e_desktop_update"}
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, rust=False, mcp_catalog=False, docker_meta=False, ci_review=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, desktop=False, os_tests=False, windows_arm64=False, remote_backends=False, catalog=False) -> dict[str, bool]:
+def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, bootstrap=False, desktop_updater=False, rust=False, mcp_catalog=False, docker_meta=False, ci_review=False, python_prod=None, nix=False, docker=None, e2e=False, e2e_upgrade=False, e2e_desktop_core=False, e2e_desktop_update=False, desktop=False, os_tests=False, windows_arm64=False, remote_backends=False, catalog=False, windows_install=False) -> dict[str, bool]:
     # python_prod tracks python except for tests-only diffs; default it to
     # python so the majority of cases don't need to spell it out.
     #
@@ -81,6 +82,7 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_
         "nix": nix,
         "e2e": e2e,
         "e2e_upgrade": e2e_upgrade,
+        "windows_install": windows_install,
         "e2e_desktop_core": e2e_desktop_core,
         "e2e_desktop_update": e2e_desktop_update,
         "frontend": frontend,
@@ -141,9 +143,9 @@ CASES = {
     # install, so they start those slow lanes on the PR itself.
     "dep manifest → python": (
         ["pyproject.toml"],
-        _lanes(os_tests=True, windows_arm64=True, python=True, scan=True, deps=True, uv_lock=True, desktop_updater=True, docker=True, nix=True, e2e_upgrade=True, bootstrap=True),
+        _lanes(os_tests=True, windows_arm64=True, python=True, scan=True, deps=True, uv_lock=True, desktop_updater=True, docker=True, nix=True, e2e_upgrade=True, windows_install=True, bootstrap=True),
     ),
-    "uv.lock → python": (["uv.lock"], _lanes(os_tests=True, windows_arm64=True, python=True, uv_lock=True, docker=True, nix=True, e2e_upgrade=True, bootstrap=True)),
+    "uv.lock → python": (["uv.lock"], _lanes(os_tests=True, windows_arm64=True, python=True, uv_lock=True, docker=True, nix=True, e2e_upgrade=True, windows_install=True, bootstrap=True)),
     "ts package → frontend": (["apps/desktop/src/app.tsx"], _lanes(frontend=True, desktop=True)),
     "ui-tui → frontend": (["ui-tui/src/entry.ts"], _lanes(frontend=True)),
     # Lockfile bump shifts every TS package's tree, but not the Python suite.
@@ -279,9 +281,9 @@ CASES = {
     # install.ps1 and its PowerShell suites are exercised by platforms("windows")
     # pytest files, so they must turn on python (which gates tests-os). It picks
     # native ARM64 Python, which only the Windows ARM64 slices exercise.
-    "install.ps1 → python + windows_arm64 + e2e_upgrade": (["scripts/install.ps1"], _lanes(os_tests=True, windows_arm64=True, python=True, e2e_upgrade=True, bootstrap=True)),
+    "install.ps1 → python + windows_arm64 + e2e_upgrade": (["scripts/install.ps1"], _lanes(os_tests=True, windows_arm64=True, python=True, e2e_upgrade=True, windows_install=True, bootstrap=True)),
     # Every .ps1 is on the install/update path (Ace 2026-10-03, t_bf20260d).
-    "installer suite → python + install lanes": (["scripts/tests/test-install-ps1-longpath.ps1"], _lanes(os_tests=True, windows_arm64=True, python=True, e2e_upgrade=True, bootstrap=True)),
+    "installer suite → python + install lanes": (["scripts/tests/test-install-ps1-longpath.ps1"], _lanes(os_tests=True, windows_arm64=True, python=True, e2e_upgrade=True, windows_install=True, bootstrap=True)),
     "installer pytest → windows_arm64": (
         ["tests/scripts/install/test_install_ps1_managed_python_provenance.py"],
         _lanes(python=True, python_prod=False, scan=True, windows_arm64=True),
@@ -294,7 +296,7 @@ CASES = {
     # the install + update journey, so it starts e2e_upgrade as well.
     "windows.ps1 → desktop_updater": (
         ["scripts/desktop-update/windows.ps1"],
-        _lanes(os_tests=True, windows_arm64=True, python=True, desktop_updater=True, e2e_desktop_update=True, e2e_upgrade=True, bootstrap=True, desktop=True),
+        _lanes(os_tests=True, windows_arm64=True, python=True, desktop_updater=True, e2e_desktop_update=True, e2e_upgrade=True, windows_install=True, bootstrap=True, desktop=True),
     ),
     # The shipped updater page is exercised by the desktop Electron suite;
     # a page-only change must run that suite as well as the server tests.
@@ -426,17 +428,17 @@ CASES = {
         [".oxfmtrc.json"],
         _lanes(python=True, ci_review=True),
     ),
-    # An unrelated workflow still fails open on every lane except e2e_upgrade, which
-    # runs on a PR only for the CI that selects or runs it (t_4897b522).
+    # An unrelated workflow still fails open on every lane except e2e_upgrade and
+    # windows_install, which keep their own path lists on a PR (t_4897b522, t_aca4466c).
     "workflow yml → ci_review (also fail-open all)": (
         [".github/workflows/typecheck.yml"],
-        {**DEFAULT, "e2e_upgrade": False},
+        {**DEFAULT, "e2e_upgrade": False, "windows_install": False},
     ),
     # The bootstrap installer lane: shell installer, dev-checkout wrapper,
     # and the Tauri app's non-Rust sources.
     "install.sh → bootstrap lane": (
         ["scripts/install.sh"],
-        _lanes(os_tests=True, python=True, bootstrap=True, python_prod=True, e2e_upgrade=True, e2e_desktop_update=True, desktop=True),
+        _lanes(os_tests=True, python=True, bootstrap=True, python_prod=True, e2e_upgrade=True, windows_install=True, e2e_desktop_update=True, desktop=True),
     ),
     "setup-hermes.sh → bootstrap lane": (
         ["setup-hermes.sh"],
@@ -445,7 +447,7 @@ CASES = {
     # The upgrade shards run through the retry action, so this one keeps e2e_upgrade.
     "composite action → ci_review (also fail-open all)": (
         [".github/actions/retry/action.yml"],
-        DEFAULT,
+        {**DEFAULT, "windows_install": False},
     ),
     # Normal desktop source doesn't trigger ci_review.
     "desktop src → no ci_review": (
@@ -485,16 +487,16 @@ CASES = {
     ),
     "updater → e2e_upgrade + desktop update": (
         ["hermes_cli/update_cmd_git.py"],
-        _lanes(python=True, scan=True, e2e_upgrade=True, e2e_desktop_update=True, bootstrap=True, desktop=True),
+        _lanes(python=True, scan=True, e2e_upgrade=True, windows_install=True, e2e_desktop_update=True, bootstrap=True, desktop=True),
     ),
-    "PM → e2e_upgrade + docker": (["pm/environments.py"], _lanes(os_tests=True, windows_arm64=True, python=True, scan=True, e2e_upgrade=True, docker=True, bootstrap=True)),
+    "PM → e2e_upgrade + docker": (["pm/environments.py"], _lanes(os_tests=True, windows_arm64=True, python=True, scan=True, e2e_upgrade=True, windows_install=True, docker=True, bootstrap=True)),
     # Fork: the platform modules are update dependencies, so e2e_upgrade is main-only for them.
     "hermes_platform → windows_arm64": (["hermes_platform/host/facts.py"], _lanes(os_tests=True, python=True, scan=True, windows_arm64=True, e2e_desktop_update=True, desktop=True)),
-    "setup-hermes.ps1 → windows_arm64": (["setup-hermes.ps1"], _lanes(os_tests=True, python=True, windows_arm64=True, e2e_upgrade=True, bootstrap=True)),
+    "setup-hermes.ps1 → windows_arm64": (["setup-hermes.ps1"], _lanes(os_tests=True, python=True, windows_arm64=True, e2e_upgrade=True, windows_install=True, bootstrap=True)),
     "main_desktop.py → windows_arm64": (["hermes_cli/main_desktop.py"], _lanes(python=True, scan=True, desktop_updater=True, windows_arm64=True, e2e_desktop_update=True, desktop=True)),
     "windows_ssh_runtime.py → windows_arm64": (["hermes_cli/windows_ssh_runtime.py"], _lanes(os_tests=True, python=True, scan=True, windows_arm64=True)),
-    "windows build deps → windows_arm64": (["scripts/windows-build-deps.ps1"], _lanes(os_tests=True, python=True, windows_arm64=True, e2e_upgrade=True, bootstrap=True)),
-    "windows deps entrypoint → windows_arm64": (["scripts/build/windows-deps.ps1"], _lanes(os_tests=True, python=True, windows_arm64=True, e2e_upgrade=True, bootstrap=True, e2e_desktop_update=True, desktop=True, docker=True)),
+    "windows build deps → windows_arm64": (["scripts/windows-build-deps.ps1"], _lanes(os_tests=True, python=True, windows_arm64=True, e2e_upgrade=True, windows_install=True, bootstrap=True)),
+    "windows deps entrypoint → windows_arm64": (["scripts/build/windows-deps.ps1"], _lanes(os_tests=True, python=True, windows_arm64=True, e2e_upgrade=True, windows_install=True, bootstrap=True, e2e_desktop_update=True, desktop=True, docker=True)),
     # The update pipeline lives beyond the update_* family too: the entry
     # point, launch-time recovery, the gateway restart/pause surface.
     # main.py is also `hermes desktop --build-only`, the update's Desktop rebuild.
@@ -558,11 +560,11 @@ CASES = {
     # The install/update path (Ace 2026-10-03, t_bf20260d) starts e2e-upgrade,
     # the Windows install + update legs and the Bootstrap installer.
     # venv_sync is also imported by the Desktop build entry points (upstream _DESKTOP_BUILD_ENTRY_POINTS).
-    "venv_sync → install lanes": (["hermes_cli/venv_sync.py"], _lanes(python=True, scan=True, e2e_upgrade=True, e2e_desktop_update=True, bootstrap=True, desktop=True)),
-    "hermes_bootstrap → install lanes": (["hermes_bootstrap.py"], _lanes(python=True, scan=True, e2e_upgrade=True, bootstrap=True)),
+    "venv_sync → install lanes": (["hermes_cli/venv_sync.py"], _lanes(python=True, scan=True, e2e_upgrade=True, windows_install=True, e2e_desktop_update=True, bootstrap=True, desktop=True)),
+    "hermes_bootstrap → install lanes": (["hermes_bootstrap.py"], _lanes(python=True, scan=True, e2e_upgrade=True, windows_install=True, bootstrap=True)),
     "windows update journey → install lanes": (
         ["tests/e2e/core/windows_update/test_fresh_install.py"],
-        _lanes(python=True, python_prod=False, scan=True, e2e_upgrade=True, bootstrap=True),
+        _lanes(python=True, python_prod=False, scan=True, e2e_upgrade=True, windows_install=True, bootstrap=True),
     ),
     "plain hermes_cli → no install lane": (["hermes_cli/config.py"], _lanes(python=True, scan=True)),
     "image tests → docker": (
@@ -585,12 +587,12 @@ CASES = {
         _lanes(python=True, scan=True, catalog=True),
     ),
     # Fail open: CI-config / empty / blank diffs run everything.
-    ".github change → all": ([".github/workflows/tests.yml"], DEFAULT),
-    "action change → all": ([".github/actions/detect-changes/action.yml"], DEFAULT),
+    ".github change → all": ([".github/workflows/tests.yml"], {**DEFAULT, "windows_install": False}),
+    "action change → all": ([".github/actions/detect-changes/action.yml"], {**DEFAULT, "windows_install": False}),
     # Workflows call just recipes, so the recipes are CI config too.
     # Fork: every lane but e2e_upgrade, whose shards call run_tests.sh directly (t_4897b522).
-    "justfile change → all": (["justfile"], {**DEFAULT, "e2e_upgrade": False}),
-    "recipe python wrapper → all": (["scripts/hermes-python"], {**DEFAULT, "e2e_upgrade": False}),
+    "justfile change → all": (["justfile"], {**DEFAULT, "e2e_upgrade": False, "windows_install": False}),
+    "recipe python wrapper → all": (["scripts/hermes-python"], {**DEFAULT, "e2e_upgrade": False, "windows_install": False}),
     "empty diff → all": ([], DEFAULT),
     "blank lines → all": (["", "  "], DEFAULT),
 }
@@ -853,7 +855,7 @@ def test_ci_review_files_are_named_even_at_the_compare_cap(monkeypatch, capsys):
 # suite: each runs on a PR exactly when its lane fires and then gates the merge.
 _REAL_UPDATE_LANES = (
     ("ci.yaml", "tests", "tests.yml", "e2e_upgrade"),
-    ("ci.yaml", "tests-os", "tests-os.yml", "e2e_upgrade"),
+    ("ci.yaml", "tests-os", "tests-os.yml", "windows_install"),
     ("ci.yaml", "e2e-desktop-core", "e2e-desktop-core.yml", "desktop_core_deflake"),
     ("ci.yaml", "e2e-desktop-update", "e2e-desktop-update.yml", "e2e_desktop_update"),
     ("tests-os.yml", "install-update-e2e", "windows-install-update-e2e.yml", "e2e_upgrade"),
@@ -1310,6 +1312,63 @@ def test_gate_lanes_pr_e2e_upgrade_on_is_the_kill_switch(orchestrator, event, to
     subprocess.run([sys.executable, "-c", _gate_lanes_script(orchestrator)], env=env, check=True)
     lanes = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
     assert lanes["e2e_upgrade"] == expected
+
+
+# ── windows_install: PRs on its path list, never a push (t_aca4466c) ──
+
+
+def test_windows_install_paths_match_tracked_files():
+    tracked = subprocess.run(["git", "ls-files"], cwd=_REPO, capture_output=True, text=True, check=False)
+    if tracked.returncode != 0:
+        pytest.skip("not a git checkout")
+    files = [_mod.original_path(f) for f in tracked.stdout.splitlines()]
+    assert [p for p in _mod._WINDOWS_INSTALL_PATHS if not any(f.startswith(p) for f in files)] == []
+
+
+@pytest.mark.parametrize("path", [
+    ".github/workflows/ci.yaml", ".github/workflows/tests-os.yml", "scripts/ci/classify_changes.py", "package.json",
+    "pnpm-lock.yaml", "scripts/run_tests.sh", "tests/e2e/core/upgrade/test_upgrade_path.py", "gateway/run.py",
+])
+def test_windows_install_stays_off_for_the_rest(path):
+    assert not classify([path])["windows_install"], path
+    assert classify([path], run_e2e=True)["windows_install"]
+
+
+@pytest.mark.parametrize("orchestrator", [".github/workflows/ci.yaml", ".github/workflows/ci-local.yaml"])
+@pytest.mark.parametrize("event,release,toggle,pr_upgrade,classified,expected", [
+    ("push", "false", "", "", "true", "false"),
+    ("push", "false", "every-run", "", "true", "true"),
+    ("push", "true", "", "", "true", "true"),
+    ("pull_request", "false", "", "", "true", "true"),
+    ("pull_request", "false", "", "", "false", "false"),
+    ("pull_request", "false", "every-run", "", "false", "true"),
+    ("pull_request", "false", "", "off", "true", "false"),
+    ("pull_request", "false", "", "", None, "true"),  # a base whose classifier predates the lane
+    ("merge_group", "false", "", "", "false", "false"),
+    ("workflow_dispatch", "false", "", "", "true", "true"),
+])
+def test_gate_lanes_windows_install(
+    orchestrator, event, release, toggle, pr_upgrade, classified, expected, tmp_path
+):
+    """Off on every push unless CI_WINDOWS_INSTALL_E2E=every-run, which follows e2e_upgrade as before."""
+    out = tmp_path / "out"
+    lanes = {"python": "true", "e2e_upgrade": "true"}
+    if classified is not None:
+        lanes["windows_install"] = classified
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "RELEASE": release,
+        "EVENT_NAME": event,
+        "DESKTOP_JOBS": "",
+        "PR_OS_TESTS": "",
+        "PR_E2E_UPGRADE": pr_upgrade,
+        "WINDOWS_INSTALL_E2E": toggle,
+        "CLASSIFIED": json.dumps(lanes),
+        "GITHUB_OUTPUT": str(out),
+    }
+    subprocess.run([sys.executable, "-c", _gate_lanes_script(orchestrator)], env=env, check=True)
+    result = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+    assert result["windows_install"] == expected
 
 
 def test_workflows_new_to_the_fork_gate_nothing():
