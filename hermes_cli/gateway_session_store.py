@@ -271,7 +271,7 @@ class GatewaySessionStore:
         the sources the owner serves. A label this shell inherited from the session that spawned it
         (a Kanban worker's ``kanban``, ``cron``, ``webui``) is not this run's, and the owner refuses it
         with a bare ``invalid_params``: the run falls back to ``oneshot``/``cli`` (#143653). An explicit
-        --source the owner cannot serve gets the thin client's refusal (gateway_chat). An owner that
+        --source gets the thin client's check (``gateway_chat.served_source``). An owner that
         lists no sources is sent the label unchanged."""
         from agent.session_source import ONESHOT_SOURCE, create_surface, session_source_for
         from gateway.session_context import get_session_env
@@ -280,7 +280,8 @@ class GatewaySessionStore:
         if not sources or source in sources:
             return source
         if get_session_env("HERMES_SESSION_SOURCE_EXPLICIT", "") == "1":
-            raise GatewayClientError(f"Gateway does not support source {source!r}")
+            from hermes_cli.gateway_chat import served_source
+            return served_source(source, sources)
         finite = get_session_env("HERMES_SINGLE_QUERY_SESSION", "") == "1"
         return ONESHOT_SOURCE if finite and ONESHOT_SOURCE in sources else "cli"
 
