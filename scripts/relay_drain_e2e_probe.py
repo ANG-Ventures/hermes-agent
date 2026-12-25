@@ -70,6 +70,7 @@ DEPLOY_RELAY_PY = USER_HOME / ".hermes/deploy/venvs/claude-pool/bin/python3"
 PROD_REGISTRY = USER_HOME / ".hermes/config/claude-subs.json"
 PROD_ENV = USER_HOME / ".hermes/.env"
 PROD_PLUGINS = USER_HOME / ".hermes/plugins"
+PROD_SLOTS = USER_HOME / ".hermes/config/model-slots.json"
 # The relay resolves its router/pool config under the home env var. Copy the
 # LIVE files so the scratch relay boots with the live flags (error_class_v2 on),
 # not the defaults it falls back to under a worker's profile home.
@@ -98,6 +99,16 @@ SUB0_KEYS = {"local", "sub-0", "0"}
 
 def log(msg: str) -> None:
     print(f"[probe {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def slot_id(model: str) -> str:
+    """A slot name (``opus``) as the id the fleet registry gives it today; any other value unchanged.
+
+    The scratch home has no slot view, and the probes compare served ids, so the id is fixed here."""
+    if model.startswith("claude-"):  # an exact id needs no slot view
+        return model
+    view = json.loads(PROD_SLOTS.read_text(encoding="utf-8-sig"))
+    return view.get("slots", view).get(model, model)
 
 
 def http(
@@ -490,8 +501,8 @@ def main() -> int:
         help="the ONE worker seat the scratch relay serves",
     )
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--model", default="claude-fable-5-1")
-    ap.add_argument("--fallback-model", default="claude-opus-5-5")
+    ap.add_argument("--model", default="fable")
+    ap.add_argument("--fallback-model", default="opus")
     # Drain at t=0: the relay refuses only NEW turns, so a drain that lands after
     # the turn's first call reached the relay measures nothing (live 14:08/15:08
     # windows had inflight 0 for the same reason).
@@ -535,6 +546,7 @@ def main() -> int:
         "--expect-failover", action="store_true", help="negative control (pre-fix tree)"
     )
     a = ap.parse_args()
+    a.model, a.fallback_model = slot_id(a.model), slot_id(a.fallback_model)
     if a.hold_drain:
         # The relay clamps a drain TTL to 600 s and an active drain is not
         # renewable without an undrain gap, so a held drain must outlast the turn.

@@ -2698,7 +2698,6 @@ class Mem0MemoryProvider(MemoryProvider):
                 forget_fn=_forget,
                 get_written_fn=_get_written,
                 write_filters=self._write_filters(write_kind="auto"),
-                model=str(self._config.get("capture_model", "gpt-5.4-mini")),
                 breaker_open_fn=self._is_breaker_open,
                 alert_fn=lambda m: logger.warning("MEM0-CAPTURE-ALERT %s", m),
                 # Arm-B two-pass capture router (Phase 2.5), flag-gated via mem0.json

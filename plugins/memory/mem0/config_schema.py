@@ -65,7 +65,6 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "prefetch_rerank_gap": _DICT,
     # capture / writes
     "capture": _STR,
-    "capture_model": _STR,
     "capture_provenance": _BOOL + _STR,
     "dedup_candidate_k": _NUM,
     "dedup_cosine_threshold": _NUM,

@@ -1,0 +1,200 @@
+"""The host pin: which computer a conversation must run on (FAB-X2; spec v2.1 4.13, spec v1 5.8).
+
+Three levels, session beats chat beats profile:
+
+- session: ``host_pin`` in the session entry's persisted ``metadata`` (``/host <name>``). It ends with the session.
+- chat: ``gateway/chat_host_pins.py`` (``/host <name> --chat``). It survives resets.
+- profile: ``placement.sessions.host`` in the profile's config (the operator's).
+
+An explicit clear (``/host clear``) is a level's own answer, "no pin": it stops the lower levels from applying.
+
+The pin travels in the allocator request as ``pin`` (card FAB-X1 honours it) and as ``candidates: [<pin>]``, the
+field the allocator already honours, so no allocator is ever asked for another host. A pinned computer that is down
+or full makes the start wait ``PIN_WAIT_S`` and then fail with :func:`failure_line`. It never runs elsewhere
+(owner ruling, Discord 1585232323077607447). Capability comes before the pin (spec v1 5.3): a caller whose turn is
+bound to a computer by capability sends no pin.
+
+Off position: ``placement.sessions`` is ``local`` (the default). :func:`place` then returns None and calls nothing.
+Nothing in the turn path calls this module yet; the session placement cards do.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Callable, Mapping, NamedTuple, Optional
+
+from gateway.chat_host_pins import ChatHostPins, clean_host
+
+logger = logging.getLogger(__name__)
+
+LOCAL, FABRIC = "local", "fabric"
+SESSION, CHAT, PROFILE = "session", "chat", "profile"
+#: Key in ``SessionEntry.metadata``. A host name is a pin; ``CLEARED`` is an explicit clear; absent or None is unset.
+META_KEY = "host_pin"
+CLEARED = ""
+#: Owner ruling: a pinned computer that is down or full is waited for this long, then the message fails.
+PIN_WAIT_S = 600.0
+_RETRY_FIRST_S, _RETRY_MAX_S = 2.0, 15.0
+
+
+class Pin(NamedTuple):
+    host: Optional[str]          # the computer the conversation must run on, or None
+    level: Optional[str] = None  # the level that answered: session, chat, profile; None when no level did
+    cleared: bool = False        # that level answered with an explicit clear
+
+
+class PinnedHostUnavailable(RuntimeError):
+    """The pinned computer did not take the start within the wait. Nothing ran; ``str()`` is the user's line."""
+
+    def __init__(self, host: str):
+        super().__init__(failure_line(host))
+        self.host = host
+
+
+class PinWaitCancelled(RuntimeError):
+    """The caller gave up (the user stopped the message) while it waited for the pinned computer."""
+
+
+def failure_line(host: str) -> str:
+    return (f"{host} is pinned for this chat and is not answering. Nothing ran. "
+            "`/host clear` runs it on any host.")
+
+
+def _sessions_block(config: Optional[Mapping[str, Any]]):
+    placement = config.get("placement") if isinstance(config, Mapping) else None
+    return placement.get("sessions") if isinstance(placement, Mapping) else None
+
+
+def sessions_mode(config: Optional[Mapping[str, Any]]) -> str:
+    """``placement.sessions``: ``fabric`` only when it says exactly that, as the word or as ``mode`` of a mapping
+    (the shape that also carries ``host``). Anything else is ``local``, today's path."""
+    block = _sessions_block(config)
+    value = block.get("mode") if isinstance(block, Mapping) else block
+    return FABRIC if isinstance(value, str) and value == FABRIC else LOCAL
+
+
+def profile_pin(config: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """``placement.sessions.host``. A value that is not a host name raises: it is never read as "no pin"."""
+    block = _sessions_block(config)
+    raw = block.get("host") if isinstance(block, Mapping) else None
+    if raw is None or raw == "":
+        return None
+    host = clean_host(raw)
+    if host is None:
+        raise ValueError("placement.sessions.host is not a host name")
+    return host
+
+
+def _session_value(store, session_key: str):
+    store._ensure_loaded()  # a store that has not read its index yet must not read as "no pin"
+    entry = store.entry_for(session_key)
+    return (entry.metadata or {}).get(META_KEY) if entry is not None else None
+
+
+def resolve(store, session_key: str, config: Optional[Mapping[str, Any]] = None) -> Pin:
+    """The pin in force for *session_key*: session, then chat, then profile. Unreadable state raises."""
+    value = _session_value(store, session_key)
+    if value == CLEARED:
+        return Pin(None, SESSION, True)
+    if value is not None:
+        host = clean_host(value)
+        if host is None:
+            raise ValueError("Invalid persisted session host pin")
+        return Pin(host, SESSION)
+    chat_key = store._chat_pin_key(session_key)  # the chat model pins' key: one definition of "this chat"
+    if chat_key:
+        present, host = ChatHostPins(store.sessions_dir).get(*chat_key)
+        if present:
+            return Pin(host, CHAT, host is None)
+    host = profile_pin(config)
+    return Pin(host, PROFILE) if host else Pin(None)
+
+
+def set_session_pin(store, session_key: str, host: str) -> bool:
+    """Pin this session. False when the session has no entry to carry it."""
+    clean = clean_host(host)
+    if clean is None:
+        raise ValueError("Session host pin requires a host name")
+    return store.set_session_metadata(session_key, META_KEY, clean)
+
+
+def set_chat_pin(store, session_key: str, host: str) -> bool:
+    """Pin the whole chat. False when this conversation has no chat key. A clear this session recorded for itself
+    is dropped so the chat's pin applies here; a session's own pin is left, and still wins."""
+    chat_key = store._chat_pin_key(session_key)
+    if not chat_key:
+        return False
+    ChatHostPins(store.sessions_dir).set(*chat_key, host)
+    if _session_value(store, session_key) == CLEARED:
+        store.set_session_metadata(session_key, META_KEY, None)
+    return True
+
+
+def clear(store, session_key: str) -> None:
+    """``/host clear``: no pin for this conversation, at the session and the chat level. The chat's row keeps the
+    clear across a session reset, and it sets the profile's pin aside for this chat."""
+    chat_key = store._chat_pin_key(session_key)
+    if chat_key:
+        ChatHostPins(store.sessions_dir).set(*chat_key, None)
+    store.set_session_metadata(session_key, META_KEY, CLEARED)
+
+
+def pinned_request(request: Mapping[str, Any], pin: Optional[str]) -> Mapping[str, Any]:
+    """The allocator request for one start. With no pin it is *request* itself, untouched."""
+    if not pin:
+        return request
+    return {**request, "pin": pin, "candidates": [pin]}
+
+
+def _answer_host(answer) -> Optional[str]:
+    host = answer.get("host") if isinstance(answer, Mapping) else getattr(answer, "host", None)
+    return host if isinstance(host, str) and host else None
+
+
+def admit(request: Mapping[str, Any], pin: Optional[str], ask: Callable[[Mapping[str, Any]], Any], *,
+          release: Optional[Callable[[Any], None]] = None, wait_s: float = PIN_WAIT_S,
+          clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+          cancelled: Callable[[], bool] = lambda: False):
+    """Ask the allocator for a host. With no pin: one ``ask(request)``, its answer returned as is.
+
+    With a pin, every ask names the pinned computer and only an answer naming it is accepted. A refusal, an
+    allocator that cannot be reached and a grant on any other computer (handed back through *release*) all count
+    as "not answering": the start waits, asking again, until *wait_s* has passed, then raises
+    :class:`PinnedHostUnavailable`. Blocking: call it off the event loop.
+    """
+    if not pin:
+        return ask(request)
+    asked = pinned_request(request, pin)
+    deadline, pause = clock() + wait_s, _RETRY_FIRST_S
+    while True:
+        answer = None
+        try:
+            answer = ask(asked)
+        except Exception:  # unreachable or refused: the pinned start waits, it never falls back
+            logger.debug("host pin: the allocator ask for %s failed", pin, exc_info=True)
+        host = _answer_host(answer)
+        if host is not None and host.lower() == pin.lower():
+            return answer
+        if host is not None:
+            logger.warning("host pin: allocator answered %s for a start pinned to %s; not used", host, pin)
+            if release is not None:
+                try:
+                    release(answer)
+                except Exception:  # the grant lapses at its ttl; the wait goes on
+                    logger.warning("host pin: could not hand back the grant on %s", host, exc_info=True)
+        if cancelled():
+            raise PinWaitCancelled(f"stopped while waiting for {pin}")
+        left = deadline - clock()
+        if left <= 0:
+            raise PinnedHostUnavailable(pin)
+        sleep(min(pause, left))
+        pause = min(pause * 2, _RETRY_MAX_S)
+
+
+def place(config: Optional[Mapping[str, Any]], store, session_key: str, request: Mapping[str, Any],
+          ask: Callable[[Mapping[str, Any]], Any], **wait):
+    """The one call a session start makes. Off (``placement.sessions`` is not ``fabric``): None, and nothing is
+    read or asked; the turn runs here, as today. On: the allocator's answer under the pin in force."""
+    if sessions_mode(config) != FABRIC:
+        return None
+    return admit(request, resolve(store, session_key, config).host, ask, **wait)

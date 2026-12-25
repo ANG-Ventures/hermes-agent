@@ -199,10 +199,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "Finish the job" prompt block for all models: don't stop at a stub, never fabricate output
         # when the real path is blocked. ~80 cached tokens. False disables.
         "task_completion_guidance": True,
-        # Prompt block for all models steering independent tool calls (reads, searches, fetches,
-        # read-only commands) into one batched turn; the runtime already runs them concurrently. ~70
-        # cached tokens. False disables.
+        # Prompt block steering independent tool calls into one batched turn (~70 cached tokens). False disables.
         "parallel_tool_call_guidance": True,
+        # Leaves the skills index, both blocks above and the listed SOUL.md sections out (agent/prompt_trim.py).
+        "prompt_trim": {"enabled": False, "drop_soul_sections": []},
         # Toolchain probe: surfaces Python/pip/uv/PEP-668 state in the system prompt only when
         # something non-default is detected (no pip module, pip/python mismatch, PEP 668 without
         # uv); zero tokens when clean. Skipped for docker/modal/ssh backends (own probe).
@@ -1708,7 +1708,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "presets": {
             "default": {
                 "reference_models": [
-                    {"provider": "openai-codex", "model": "gpt-5.5"},  # fork R6 (upstream: gpt-6.1-sol)
+                    {"provider": "openai-codex", "model": "gpt-6.2-sol"},  # fork: the Sol slot's id (upstream: gpt-6.1-sol)
                     {"provider": "openrouter", "model": "deepseek/deepseek-v4-pro"},
                 ],
                 "aggregator": {"provider": "openrouter", "model": "anthropic/claude-opus-4.8"},

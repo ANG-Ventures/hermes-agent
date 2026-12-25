@@ -1710,18 +1710,6 @@ def resolve_fast_mode_capability(
             reason=reason,
         )
 
-    if normalized_mode == "anthropic_messages" and base == "claude-opus-4-8":
-        return FastModeCapability(
-            supported=False,
-            family="unsupported",
-            request_overrides={},
-            reason=(
-                f"`{route}` is a proxy route and cannot receive Hermes' "
-                "`speed=fast` override; select the separate "
-                "`claude-opus-4-8-fast` model instead."
-            ),
-        )
-
     return FastModeCapability(
         supported=False,
         family="unsupported",

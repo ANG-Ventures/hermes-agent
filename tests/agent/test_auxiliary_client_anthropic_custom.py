@@ -105,3 +105,17 @@ def test_custom_endpoint_chat_completions_still_uses_openai_wire():
     assert client is not None
     assert model == "my-model"
     assert not isinstance(client, AnthropicAuxiliaryClient)
+
+
+def test_no_configured_model_falls_back_to_the_current_luna_id():
+    """With no main model both fork-owned last resorts name the current Luna id, not gpt-4o-mini."""
+    from agent.auxiliary_client import _try_custom_endpoint
+    from gateway.slash_commands import GatewaySlashCommandsMixin
+
+    with patch("agent.auxiliary_client._resolve_custom_runtime",
+               return_value=("http://127.0.0.1:9/v1", "k", "chat_completions")), \
+            patch("agent.auxiliary_client._read_main_model_for_aux", return_value=""):
+        assert _try_custom_endpoint()[1] == "gpt-6-luna"
+    with patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value={}), \
+            patch("hermes_cli.runtime_provider._get_model_config", return_value={}):
+        assert GatewaySlashCommandsMixin._build_merge_summarizer(None).model == "gpt-6-luna"
