@@ -543,7 +543,7 @@ class _FileDrivenPrimary:
         for _ in range(self.rng.randrange(8) if self.rng is not None else 0):
             await asyncio.sleep(0)  # let the racing reconciles and asks interleave differently per seed
 
-    async def _hot_start(self, items):
+    async def _hot_start(self, items, **_predecessors):
         await self._interleave()
         for platform, _config, build_print in items:
             self.runner._primary_build_prints[platform] = build_print
@@ -1056,6 +1056,147 @@ def test_a_home_channel_change_is_live_without_a_reconnect(tmp_path, monkeypatch
     assert live.config.home_channel.chat_id == "new"
 
 
+def test_settings_only_the_runner_reads_apply_without_restarting_the_adapter(tmp_path, monkeypatch):
+    """A per-room model and the group admin list are read by the runner per message. Editing them restarted
+    Discord three times on 2026-12-24 and cut 41 running turns (t_f92448df)."""
+    from gateway.config import load_gateway_config
+    from gateway.run import GatewayRunner
+    from gateway.run_platform_reconcile import _credential_print
+    from gateway.slash_access import policy_for_source
+    from types import SimpleNamespace
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    port = _free_port()
+
+    def write(extra="", overrides=""):
+        config.write_text("gateway:\n  multiplex_profiles: false\nplatforms:\n  webhook:\n    enabled: true\n"
+                          f"{overrides}    extra:\n      port: {port}\n{extra}", encoding="utf-8")
+
+    write()
+    runner = GatewayRunner(load_gateway_config())
+    settings = runner.config.platforms[Platform.WEBHOOK]
+    live = runner.adapters[Platform.WEBHOOK] = SimpleNamespace(config=settings)
+    runner._primary_build_prints = {Platform.WEBHOOK: runner._primary_build_print(Platform.WEBHOOK, settings)}
+    runner._primary_credential_print = _credential_print(tmp_path)  # no credential change: no plugin recovery
+    runner._running = True
+    in_group = SimpleNamespace(platform=Platform.WEBHOOK, chat_type="group")
+
+    write(extra="      group_allow_admin_from: '7'\n",
+          overrides="    channel_overrides:\n      room:\n        model: opus\n")
+    answer = asyncio.run(runner.reconcile_profile_platforms(None, reason="test"))
+    assert answer["applied"] is True and answer["changed"] is False, answer
+    assert runner.adapters[Platform.WEBHOOK] is live
+    assert settings.channel_overrides["room"].model == "opus"
+    policy = policy_for_source(runner.config, in_group)
+    assert policy.is_admin("7") and not policy.is_admin("8")
+
+    write()  # and removing them takes effect the same way
+    answer = asyncio.run(runner.reconcile_profile_platforms(None, reason="test"))
+    assert answer["changed"] is False and runner.adapters[Platform.WEBHOOK] is live, answer
+    assert settings.channel_overrides == {} and not policy_for_source(runner.config, in_group).enabled
+
+
+def _served_discord(monkeypatch, extra):
+    """A served profile ``b`` whose live Discord adapter was built with ``extra``."""
+    import hermes_cli.gateway as gateway_cli
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    monkeypatch.setattr(gateway_cli, "_get_restart_drain_timeout", lambda: 0.0)
+    runner = _runner(types.SimpleNamespace())
+    config = PlatformConfig(enabled=True, token="t", extra=extra)
+    live = DiscordAdapter(config)
+    runner.turns = {}
+    runner._profile_adapters, runner._profile_failed_platforms = {"b": {Platform.DISCORD: live}}, {}
+    runner._profile_build_prints = {
+        "b": {Platform.DISCORD: runner._secondary_build_print(Path("."), Platform.DISCORD, config).built()}}
+    runner._adapter_claims = lambda platform, a: (None, None)
+    runner._hold_secondary_claims = runner._release_secondary_claims = lambda *a: None
+
+    async def disconnect(adapter, platform):
+        pass
+
+    runner._safe_adapter_disconnect = disconnect
+    return runner, live
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "before", "after"), [
+    ("group_allow_admin_from", ["1", "2"], ["1"]), ("group_user_allowed_commands", ["approve"], [])])
+async def test_a_group_admin_removed_on_a_served_profile_cannot_answer_its_buttons(monkeypatch, key, before, after):
+    """The approval buttons read the group lists from the adapter's own config, and nothing publishes a served
+    profile's new values into it: unless the edit rebuilds the adapter, the button keeps accepting (t_f92448df)."""
+    from gateway.approval_actor import may_answer
+    from gateway.config import GatewayConfig
+    group = {"group_allow_admin_from": ["1"]}
+    runner, live = _served_discord(monkeypatch, {**group, key: before})
+    asked = {"chat_type": "group", "approvers": ["*"], "requester_id": "9"}
+    assert may_answer(asked, "2", extra=live.config.extra, commands=("approve",))
+    now = PlatformConfig(enabled=True, token="t", extra={**group, key: after})
+    assert not may_answer(asked, "2", extra=now.extra, commands=("approve",))
+
+    replaced = await runner._retire_stale_profile_platforms(
+        "b", Path("."), GatewayConfig(multiplex_profiles=True, platforms={Platform.DISCORD: now}), {})
+
+    assert Platform.DISCORD not in runner._profile_adapters["b"], "the button still reads the old admin list"
+    assert replaced == {Platform.DISCORD: live}
+
+
+@pytest.mark.asyncio
+async def test_a_served_profiles_new_adapter_knows_the_messages_the_old_one_took(monkeypatch):
+    """Before its connect: the history sweep that follows it re-injects what is not in a transcript yet."""
+    from contextlib import nullcontext
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    now = PlatformConfig(enabled=True, token="t", extra={"reply_to_mode": "all"})
+    config = GatewayConfig(multiplex_profiles=True, platforms={Platform.DISCORD: now})
+    state, old = _served_discord(monkeypatch, {})
+    assert not old._dedup.is_duplicate("77")
+    runner = GatewayRunner(config)
+    for name in ("_profile_adapters", "_profile_build_prints", "_safe_adapter_disconnect", "_adapter_claims"):
+        setattr(runner, name, getattr(state, name))
+    runner._profile_configs = {"b": config}
+    monkeypatch.setattr("gateway.run._profile_runtime_scope", lambda *a, **k: nullcontext())
+    seen_at_connect = []
+
+    async def load(name, home):
+        return config
+
+    async def prepare(*args, **kwargs):
+        return DiscordAdapter(now)
+
+    async def connect(batch, claimed):
+        return 0
+
+    runner._load_secondary_profile_config, runner._prepare_one_profile_platform = load, prepare
+    runner._stage_or_defer_adapter = lambda item, claimed, batch: seen_at_connect.append(
+        item.adapter._dedup.is_duplicate("77"))
+    runner._connect_staged_profile_adapters = connect
+    await runner._start_one_profile_adapters("b", Path("."), {})
+    assert seen_at_connect == [True]
+
+
+@pytest.mark.asyncio
+async def test_one_platforms_failed_handover_does_not_cost_the_next_its_replies(caplog):
+    runner = _runner(types.SimpleNamespace())
+    platforms = (Platform.TELEGRAM, Platform.DISCORD)
+    runner.adapters = {p: types.SimpleNamespace() for p in platforms}
+    redelivered = []
+
+    async def nothing(*args, **kwargs):
+        pass
+
+    async def redeliver(platform):
+        if platform is Platform.TELEGRAM:
+            raise OSError("database is locked")
+        redelivered.append(platform)
+
+    runner._retire_primary_platform = runner._hot_start_primary_platforms = nothing
+    runner._redeliver_failed_obligations_for_platform = redeliver
+    await runner._restart_primary_platforms(platforms, [])
+    assert redelivered == [Platform.DISCORD]
+    assert "handover to the new telegram adapter failed" in caplog.text
+
+
 def test_explicit_gateway_config_is_not_reconciled_from_home_files(tmp_path, monkeypatch):
     """A ``GatewayRunner`` launched with an explicit ``GatewayConfig`` (``gateway --config <file>`` or
     programmatic injection) is not backed by ``$HERMES_HOME/config.yaml``: unrelated writes to the home's
@@ -1074,7 +1215,7 @@ def test_explicit_gateway_config_is_not_reconciled_from_home_files(tmp_path, mon
     runner._running = True
     retired: list[Platform] = []
 
-    async def _retire(platform):
+    async def _retire(platform, *, replaced=False):
         retired.append(platform)
         runner.adapters.pop(platform, None)
 
@@ -1120,11 +1261,11 @@ def test_a_value_edited_while_the_gateway_boots_restarts_the_adapter_built_befor
     runner._running = True
     retired, started = [], []
 
-    async def _retire(platform):
+    async def _retire(platform, *, replaced=False):
         retired.append(platform)
         runner.adapters.pop(platform, None)
 
-    async def _hot_start(items):
+    async def _hot_start(items, **_predecessors):
         started.extend(platform for platform, *_rest in items)
 
     runner._retire_primary_platform = _retire
@@ -1147,7 +1288,7 @@ def test_a_platform_plugin_that_loaded_while_the_gateway_started_is_started(tmp_
     assert "latechat" not in {p.value for p in runner.config.platforms}
     started: list[str] = []
 
-    async def _hot_start(items):
+    async def _hot_start(items, **_predecessors):
         started.extend(platform.value for platform, *_rest in items)
 
     runner._hot_start_primary_platforms = _hot_start
