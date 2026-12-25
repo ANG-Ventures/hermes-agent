@@ -64,14 +64,14 @@ def _knob_on() -> bool:
 
 @no_cache_check_fn
 def check_mem0_remember_requirements() -> bool:
-    """Opt-in knob on, mem0 is the configured provider, and mem0 has a reachable config."""
+    """Opt-in knob on, mem0 is the configured provider, not read_only, and has a reachable config."""
     if not _knob_on():
         return False
     if not _mem0_selected():
         return False
-    from plugins.memory.mem0 import Mem0MemoryProvider
+    from plugins.memory.mem0 import Mem0MemoryProvider, _load_config, is_read_only
 
-    return Mem0MemoryProvider().is_available()
+    return not is_read_only(_load_config()) and Mem0MemoryProvider().is_available()
 
 
 def _mem0_selected() -> bool:
