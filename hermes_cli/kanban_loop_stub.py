@@ -393,7 +393,7 @@ def main() -> int:
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
              "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
-             "registry": registry.read_text(encoding="utf-8") if registry.is_file() else ""}
+             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     code = serve(proc, start, stub)
     if stub.code is None:
