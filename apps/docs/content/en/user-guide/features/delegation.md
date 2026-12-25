@@ -96,7 +96,8 @@ delegate_task(tasks=[{
 
 The subagent is told where to write. When it ends, its files are in `~/.hermes/cache/delegation-results/<name>-<time>-<id>/` on the machine that runs Hermes, and its result lists the path and the files. This also applies to a subagent that failed, timed out or was stopped.
 
-- The limit is 20 MB and 200 files per subagent. Smaller files are kept first, and the result names every file left out (the first 20). Symbolic links are not kept.
+- The limit is 20 MB and 200 files per subagent. When the files are copied from another machine or a container, smaller files are kept first, and the result gives the number of files left out and names up to 20 of them. Symbolic links are not copied.
+- A subagent whose commands run on the machine that runs Hermes writes straight into the folder. If it goes over the limit, the result says so and nothing is deleted.
 - Folders are deleted 14 days after their last change, at a later `delegate_task` call.
 - If the files cannot be copied from a pool host, the subagent's workspace is left on that host and the result says where.
 - A subagent resumed with `action="continue"` does not get a new folder or a new listing.

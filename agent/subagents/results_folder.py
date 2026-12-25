@@ -3,7 +3,8 @@
 A child's own workspace can go when its run ends (a pool host's always does). A task that names a results folder
 gets ``<hermes_home>/cache/delegation-results/<name>-<stamp>-<id>/`` on this host. A child whose commands run here
 writes straight into it. Any other child writes to a folder beside its commands, copied here before its lease ends;
-when the copy fails, a leased workspace is left on its host instead of being removed.
+when the copy fails, a leased workspace is left on its host instead of being removed. The limits bound that copy; files
+a child wrote here are the originals, so going over is reported and nothing is deleted before the age prune.
 
 Kept outside ``cache/delegation`` on purpose: that directory is uploaded to every synced terminal backend.
 """
@@ -30,10 +31,11 @@ MAX_BYTES = 20 * 1024 * 1024  # limit-reason: verdict tables, logs and patches; 
 MAX_FILES = 200  # limit-reason: every name goes on one tar command line
 KEEP_DAYS = 14  # twice the live transcripts' retention: a result is read later than its transcript
 _LISTED = 20  # limit-reason: names shown to the parent; the folder has them all
-_SCAN_LINES = 5000  # limit-reason: bounds the listing of a child that wrote a whole checkout there
+_SCAN_LINES = 1000  # limit-reason: a child may write a whole checkout; smallest first, so no pick is ever cut off
 _COMMAND_TIMEOUT_S = 60
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SIZE_LINE = re.compile(r"\s*(\d+) \./(.+)")
+_COUNT_LINE = re.compile(r"files:\s*(\d+)")
 
 
 @dataclass
@@ -105,10 +107,11 @@ def prepare(child: Any, task_id: str) -> str:
                 work = f"{shared}/{kept.name}"
     kept.mkdir(parents=True, mode=0o700)
     child._results_folder = ResultsFolder(kept, work, task_id, lease)
+    over = "" if work == str(kept) else ", smallest kept first; symbolic links are not kept"
     return (f"\n\n[results folder] Write every file your caller must keep under {work} (create it if missing). It is "
             f"kept for {KEEP_DAYS} days after you end and listed in your result; your other files may be deleted. "
-            f"Limit: {MAX_BYTES // (1024 * 1024)} MB and {MAX_FILES} files in total, smallest kept first; links are "
-            "not kept. Write each file as soon as it has content.")
+            f"Limit: {MAX_BYTES // (1024 * 1024)} MB and {MAX_FILES} files in total{over}. "
+            "Write each file as soon as it has content.")
 
 
 def collect(child: Any) -> Optional[dict[str, Any]]:
@@ -118,12 +121,11 @@ def collect(child: Any) -> Optional[dict[str, Any]]:
         return None
     if folder.report is None:
         try:
+            dropped, count = [], 0
             if folder.remote:
                 with _child_shell(child, folder.lease):
-                    dropped = _fetch(folder)
-            else:
-                dropped = _enforce_limits(folder.kept)
-            folder.report = _describe(folder, dropped)
+                    dropped, count = _fetch(folder)
+            folder.report = _describe(folder, dropped, count)
         except Exception as exc:  # health: allow BLE001 -- any backend or disk fault becomes the report's error line
             logger.warning("delegate results folder %s not collected", folder.kept, exc_info=True)
             folder.report = {"path": str(folder.kept), "error": _failure(folder, exc)}
@@ -158,28 +160,17 @@ def _pick(sizes: dict[str, int]) -> list[str]:
     return picked
 
 
-def _files(top: Path) -> tuple[dict[str, int], list[str]]:
-    """``({relative name: size}, [names that are not regular files])`` without following any link."""
+def _files(top: Path) -> dict[str, int]:
+    """``{relative name: size}`` of the regular files, without following any link."""
     if top.is_symlink():
         raise OSError(f"{top} was replaced by a link")
-    sizes, other = {}, []
-    for base, dirs, names in os.walk(top):
-        for name in [*names, *(d for d in dirs if os.path.islink(os.path.join(base, d)))]:
-            path = Path(base, name)
-            rel, info = path.relative_to(top).as_posix(), path.lstat()
+    sizes = {}
+    for base, _dirs, names in os.walk(top):
+        for path in (Path(base, name) for name in names):
+            info = path.lstat()
             if stat.S_ISREG(info.st_mode):
-                sizes[rel] = info.st_size
-            else:
-                other.append(rel)
-    return sizes, other
-
-
-def _enforce_limits(top: Path) -> list[str]:
-    sizes, other = _files(top)
-    dropped = sorted(set(sizes) - set(_pick(sizes))) + other
-    for name in dropped:
-        (top / name).unlink()
-    return dropped
+                sizes[path.relative_to(top).as_posix()] = info.st_size
+    return sizes
 
 
 def _run(env: Any, script: str) -> str:
@@ -192,12 +183,16 @@ def _run(env: Any, script: str) -> str:
     return output
 
 
-def _fetch(folder: ResultsFolder) -> list[str]:
-    """Copy the child's files within the limits into ``kept``; returns the names left out."""
+def _fetch(folder: ResultsFolder) -> tuple[list[str], int]:
+    """Copy the child's files within the limits into ``kept``; returns ``(names left out, how many were)``.
+
+    The names can be fewer than the count: the listing stops at ``_SCAN_LINES``.
+    """
     env, work = _env(folder.task_id), shlex.quote(folder.work)
-    listing = _run(env, f"if [ -d {work} ]; then cd {work} && find . -type f -exec wc -c {{}} + | head -n {_SCAN_LINES}; fi")
-    sizes = {m[2]: int(m[1]) for m in map(_SIZE_LINE.fullmatch, listing.splitlines())
-             if m and ".." not in PurePosixPath(m[2]).parts}
+    listing = _run(env, f"if [ -d {work} ]; then cd {work} && echo \"files: $(find . -type f | wc -l)\" && "
+                        f"find . -type f -exec wc -c {{}} + | sort -n | head -n {_SCAN_LINES}; fi").splitlines()
+    sizes = {m[2]: int(m[1]) for m in map(_SIZE_LINE.fullmatch, listing) if m}
+    count = next((int(m[1]) for m in map(_COUNT_LINE.fullmatch, listing) if m), 0)
     names = _pick(sizes)
     if names:
         archive = f"{folder.work}.tar"
@@ -208,21 +203,30 @@ def _fetch(folder: ResultsFolder) -> list[str]:
             env.fetch_file(archive, local, max_bytes=MAX_BYTES + 4096 * (MAX_FILES + 5))
             _unpack(local, folder.kept, set(names))
         env.execute(f"rm -f -- {shlex.quote(archive)}", timeout=_COMMAND_TIMEOUT_S)
-    return sorted(set(sizes) - set(names))
+    dropped = sorted(set(sizes) - set(names))
+    return dropped, max(count - len(names), len(dropped))
 
 
 def _unpack(archive: Path, top: Path, names: set[str]) -> None:
-    """Write the asked-for regular files only: the archive comes from a machine the child controls."""
-    missing = set(names)
-    with tarfile.open(archive) as tar:
+    """Write the asked-for files only: the names and the archive come from a machine the child controls."""
+    for name in names:
+        if name.startswith("/") or ".." in PurePosixPath(name).parts:
+            raise ValueError(f"file name {_shown(name)!r} points outside the folder")
+    missing, room = set(names), MAX_BYTES
+    with tarfile.open(archive, "r:") as tar:  # never a compressed one: it could unpack to any size
         for member in tar:
             name = member.name.removeprefix("./")
-            source = tar.extractfile(member) if member.isreg() and name in missing else None
+            # A second name of one file is stored as a hard link; extractfile reads its content from this archive.
+            source = tar.extractfile(member) if (member.isreg() or member.islnk()) and name in missing else None
             if source is None:
                 continue
+            data = source.read(room + 1)
+            room -= len(data)
+            if room < 0:
+                raise RuntimeError(f"the copy holds more than {MAX_BYTES} bytes")
             target = top / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source.read())
+            target.write_bytes(data)
             missing.discard(name)
     if missing:
         raise RuntimeError(f"{len(missing)} file(s) missing from the copy, first {min(missing)!r}")
@@ -232,14 +236,16 @@ def _shown(name: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in name)[:200]
 
 
-def _describe(folder: ResultsFolder, dropped: list[str]) -> dict[str, Any]:
-    sizes, _ = _files(folder.kept)
+def _describe(folder: ResultsFolder, dropped: list[str], dropped_count: int) -> dict[str, Any]:
+    sizes = _files(folder.kept)
     report: dict[str, Any] = {
         "path": str(folder.kept), "file_count": len(sizes), "total_bytes": sum(sizes.values()), "keep_days": KEEP_DAYS,
         "files": [{"name": _shown(n), "bytes": sizes[n]} for n in sorted(sizes)[:_LISTED]],
     }
-    if dropped:
-        report["not_kept_count"] = len(dropped)
+    if len(sizes) > MAX_FILES or report["total_bytes"] > MAX_BYTES:
+        report["over_limit"] = True  # only a child that wrote here: a copy never exceeds the limits
+    if dropped_count:
+        report["not_kept_count"] = dropped_count
         report["not_kept"] = [_shown(n) for n in dropped[:_LISTED]]
     if folder.remote and folder.lease is None:
         report["terminal_path"] = folder.work
@@ -263,7 +269,11 @@ def lines(entry: dict[str, Any]) -> list[str]:
                *(f"  {f['name']} ({f['bytes']} bytes)" for f in files), *([f"  ... and {more} more"] if more > 0 else [])]
     if report.get("terminal_path"):
         out.append(f"  on the terminal you share with the child: {report['terminal_path']}")
+    if report.get("over_limit"):
+        out.append(f"  Over the limit of {MAX_BYTES // (1024 * 1024)} MB and {MAX_FILES} files; nothing was deleted.")
     if report.get("not_kept_count"):
-        out.append(f"  NOT kept, {report['not_kept_count']} file(s) over the limit or links: "
-                   + ", ".join(report.get("not_kept") or []))
+        names = report.get("not_kept") or []
+        more = report["not_kept_count"] - len(names)
+        out.append(f"  NOT kept, {report['not_kept_count']} file(s) over the limit or unreadable: "
+                   + ", ".join([*names, *([f"and {more} more"] if more > 0 else [])]))
     return out

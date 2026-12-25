@@ -4,9 +4,11 @@ The remote cases run the real find/tar/base64 commands in a LocalEnvironment tha
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
+import tarfile
 import threading
 import time
 import types
@@ -126,22 +128,55 @@ def test_a_failed_copy_leaves_the_workspace_and_says_where(request, pool_host, m
     assert len(request.getfixturevalue("pool")["release"]) == 1  # the lease itself is still given back
 
 
-@pytest.mark.parametrize("placement", [None, "pool"])
-def test_limits_keep_the_small_files_and_name_the_rest(pool_host, monkeypatch, placement):
+def _too_much(folder):
+    (folder / "huge.log").write_bytes(b"x" * 990)
+    for i in range(4):
+        (folder / f"{i}.md").write_text("v" * (10 + i))
+    (folder / "link").symlink_to("/etc/hosts")
+
+
+def test_a_copy_over_the_limits_keeps_the_small_files_and_names_the_rest(pool_host, monkeypatch):
     monkeypatch.setattr(rf, "MAX_BYTES", 1000)
     monkeypatch.setattr(rf, "MAX_FILES", 3)
-
-    def _write(folder):
-        (folder / "huge.log").write_bytes(b"x" * 990)
-        for i in range(4):
-            (folder / f"{i}.md").write_text("v" * (10 + i))
-        (folder / "link").symlink_to("/etc/hosts")
-
-    entry, _ = _run(_child(placement=placement), _write)
+    entry, _ = _run(_child(placement="pool"), _too_much)
     report = entry["results_folder"]
     assert sorted(p.name for p in Path(report["path"]).iterdir()) == ["0.md", "1.md", "2.md"]
     assert {"huge.log", "3.md"} <= set(report["not_kept"])
     assert "huge.log" in "\n".join(rf.lines(entry))
+
+
+def test_a_child_on_this_host_over_the_limits_loses_nothing(monkeypatch):
+    monkeypatch.setattr(rf, "MAX_BYTES", 1000)
+    monkeypatch.setattr(rf, "MAX_FILES", 3)
+    entry, goal = _run(_child(), _too_much)
+    report = entry["results_folder"]
+    assert {p.name for p in Path(report["path"]).iterdir()} == {"huge.log", "0.md", "1.md", "2.md", "3.md", "link"}
+    assert report["file_count"] == 5 and "not_kept_count" not in report and "smallest kept" not in goal
+    assert "nothing was deleted" in "\n".join(rf.lines(entry))
+
+
+def test_a_cut_listing_still_keeps_the_smallest_and_counts_every_file(pool_host, monkeypatch):
+    monkeypatch.setattr(rf, "_SCAN_LINES", 3)
+    monkeypatch.setattr(rf, "MAX_FILES", 2)
+
+    def _write(folder):
+        for i in range(9):
+            (folder / f"{i}.log").write_text("x" * (900 - i))
+        (folder / "verdicts.md").write_text("v")
+
+    entry, _ = _run(_child(placement="pool"), _write)
+    report = entry["results_folder"]
+    assert [f["name"] for f in report["files"]] == ["8.log", "verdicts.md"]
+    assert report["not_kept_count"] == 8 and "and 7 more" in "\n".join(rf.lines(entry))
+
+
+def test_two_names_of_one_file_are_both_kept(pool_host):
+    def _write(folder):
+        (folder / "a.md").write_text("v")
+        os.link(folder / "a.md", folder / "b.md")
+
+    entry, _ = _run(_child(placement="pool"), _write)
+    assert [(Path(entry["results_folder"]["path"]) / n).read_text() for n in ("a.md", "b.md")] == ["v", "v"]
 
 
 def test_a_child_on_this_host_writes_into_the_kept_folder():
@@ -161,18 +196,33 @@ def test_a_task_that_names_none_is_unchanged(pool_host):
     assert not rf.root().exists() and rf.lines(entry) == []
 
 
-def test_an_archive_cannot_write_outside_the_folder(tmp_path):
-    import io
-    import tarfile
-    archive, top = tmp_path / "a.tar", tmp_path / "top"
-    top.mkdir()
-    with tarfile.open(archive, "w") as tar:
-        for name in ("./ok.md", "../escaped.md"):
+def _archive(path, files, mode="w"):
+    with tarfile.open(path, mode) as tar:
+        for name, data in files.items():
             info = tarfile.TarInfo(name)
-            info.size = 1
-            tar.addfile(info, io.BytesIO(b"x"))
-    rf._unpack(archive, top, {"ok.md"})
-    assert (top / "ok.md").is_file() and not (tmp_path / "escaped.md").exists()
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return path
+
+
+def test_an_archive_cannot_write_outside_the_folder(tmp_path):
+    top, outside = tmp_path / "top", tmp_path / "escaped.md"
+    top.mkdir()
+    rf._unpack(_archive(tmp_path / "a.tar", {"./ok.md": b"x", "../escaped.md": b"x"}), top, {"ok.md"})
+    assert (top / "ok.md").is_file() and not outside.exists()
+    for name in ("../escaped.md", str(outside)):  # asked for by a forged listing
+        with pytest.raises(ValueError, match="outside the folder"):
+            rf._unpack(_archive(tmp_path / "b.tar", {f"./{name}": b"x"}), top, {name})
+        assert not outside.exists()
+
+
+def test_an_archive_cannot_unpack_past_the_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(rf, "MAX_BYTES", 1000)
+    files = {"a.log": b"x" * 600, "b.log": b"x" * 600}
+    with pytest.raises(RuntimeError, match="more than 1000 bytes"):
+        rf._unpack(_archive(tmp_path / "a.tar", files), tmp_path, set(files))
+    with pytest.raises(tarfile.ReadError):
+        rf._unpack(_archive(tmp_path / "a.tgz", {"c.log": b"x"}, "w:gz"), tmp_path, {"c.log"})
 
 
 @pytest.mark.parametrize("name", ["../x", "/abs", "a/b", ".hidden", "x" * 65, 7])
