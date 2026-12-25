@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 from agent import prompt_builder as pb
-from agent.prompt_trim import OFF_FILE, SKILLS_POINTER, drop_soul_sections
+from agent.prompt_trim import OFF_FILE, SKILLS_POINTER, drop_soul_sections, profile_prompt_trim
 from agent.skills_index_delta import stage_skills_index_note
 from run_agent import AIAgent
 
@@ -106,6 +106,6 @@ def test_a_renamed_section_stays_and_is_logged(caplog):
 
 
 def test_a_malformed_value_leaves_the_trim_off(home):
-    from agent.prompt_trim import resolve_prompt_trim
     for raw in (None, True, "on", {"enabled": "false"}, {"drop_soul_sections": ["Voice"]}):
-        assert resolve_prompt_trim({"prompt_trim": raw}, home) is None
+        (home / "config.yaml").write_text(yaml.safe_dump({"agent": {"prompt_trim": raw}}), encoding="utf-8")
+        assert profile_prompt_trim(home) is None

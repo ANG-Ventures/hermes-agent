@@ -39,7 +39,6 @@ from agent.session_activity import ActivityProvenance, SESSION_ACTIVITY_PERSIST_
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, fetch_model_metadata
 from agent.native_compaction import native_compaction_settings, resolve_native_compaction_capabilities
 from agent.process_transport import is_local_server
-from agent.prompt_trim import resolve_prompt_trim
 from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
 from agent.agent_init_compression_notice import _emit_compression_summary
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
@@ -1357,10 +1356,6 @@ def _apply_agent_section(agent, _agent_cfg):
         "environment_probe", "bot_mode_protocol",
     ):
         setattr(agent, f"_{_key}", bool(_agent_section.get(_key, True)))
-    # Resolved once, so a switch flipped mid-session cannot change this conversation's prompt. Subagents
-    # have their own compact index (delegation.compact_skill_index).
-    agent._prompt_trim = (None if (agent.platform or "").lower() == "subagent"
-                          else resolve_prompt_trim(_agent_section, get_hermes_home()))
     # Warm the probe (~0.5s of subprocesses) off-thread so the first prompt build finds it cached.
     if agent._environment_probe:
         with suppress(Exception):

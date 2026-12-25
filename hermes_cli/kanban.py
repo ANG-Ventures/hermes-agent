@@ -38,6 +38,7 @@ from hermes_cli.kanban_output import (
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
 # fields the handlers here render (FOLLOWUP: port into kanban_output, then import).
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
+from hermes_cli.kanban_create_warnings import create_warnings
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
 from hermes_cli.kanban_boards import _dispatch_boards
 for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd_repair",
@@ -1338,12 +1339,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         if ("studio-state" not in declared_words(getattr(args, "body", None))
                 and "studio-state" in declared_words(task.body)):
             print(f"placement: {task_id}: auto-derived requires: studio-state from CARD_NEEDS", file=sys.stderr)
-        scope_warning = kb.inferred_scope_warning(task.body)
-        if scope_warning:
-            print(f"\n⚠  {task_id}: {scope_warning}", file=sys.stderr)
-        from hermes_cli.kanban_skill_hint import missing_skill_note
-        if (skill_note := missing_skill_note(task)):
-            print(f"\n⚠  {task_id}: {skill_note}", file=sys.stderr)
+        for warning in create_warnings(task).values():
+            print(f"\n⚠  {task_id}: {warning}", file=sys.stderr)
         for _note in _placement_notes:
             print(f"placement: {task_id}: {_note}", file=sys.stderr)
         if placement_line:  # t_0a5740f3: where the card will run and which line decided it

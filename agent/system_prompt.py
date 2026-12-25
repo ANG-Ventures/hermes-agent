@@ -27,7 +27,7 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
 from agent import prompt_builder as _pb
-from agent.prompt_trim import SKILLS_POINTER, drop_soul_sections
+from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim, drop_soul_sections
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
 from tools.toolsets import _select_tool_names
 from hermes_constants import get_default_hermes_root, get_hermes_home
@@ -326,13 +326,18 @@ def gateway_guides_in_reach(agent: Any) -> bool:
         getattr(agent, "enabled_toolsets", None), getattr(agent, "disabled_toolsets", None), quiet_mode=True))
 
 
+def _prompt_trim(agent: Any) -> Any:
+    """This agent's ``agent.prompt_trim``, or None (off by default)."""
+    return agent_prompt_trim(agent, _agent_home(agent) or get_hermes_home())
+
+
 def _skills_prompt(agent: Any) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     # The pointer only replaces the index where the tools it names exist.
-    if getattr(agent, "_prompt_trim", None) and {"skill_search", "skill_view"} <= set(agent.valid_tool_names):
+    if _prompt_trim(agent) and {"skill_search", "skill_view"} <= set(agent.valid_tool_names):
         return SKILLS_POINTER
     from tools import schemas as tool_schemas
     avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
@@ -635,7 +640,7 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
     Returns ``(parts, soul_loaded)``."""
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
     _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent)) if wants_soul else None
-    trim = getattr(agent, "_prompt_trim", None)
+    trim = _prompt_trim(agent)
     if _soul_content and trim:
         _soul_content = drop_soul_sections(_soul_content, trim.drop_soul_sections)
     return ([_soul_content], True) if _soul_content else ([DEFAULT_AGENT_IDENTITY], False)
@@ -644,7 +649,7 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
 def _guidance_parts(agent: Any) -> list[str]:
     """Universal + tool-aware + model-gated guidance blocks, each gated by its config.yaml key."""
     parts: list[str] = []
-    if agent.valid_tool_names and not getattr(agent, "_prompt_trim", None):
+    if agent.valid_tool_names and not _prompt_trim(agent):
         parts += [
             text for flag, text in (
                 ("_task_completion_guidance", TASK_COMPLETION_GUIDANCE),

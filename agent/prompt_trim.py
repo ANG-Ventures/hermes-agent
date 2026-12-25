@@ -4,8 +4,8 @@ While the trim is on, a session's system prompt carries :data:`SKILLS_POINTER` i
 index, omits the "Finishing the job" and "Parallel tool calls" texts, and drops the SOUL.md sections the profile lists.
 
 Two switches turn it off for every session started afterwards: ``agent.prompt_trim.enabled: false``, or a file named
-:data:`OFF_FILE` in the profile home (no config edit). Each agent resolves the trim once, at construction, so a flipped
-switch never changes the prompt of a conversation that is already running.
+:data:`OFF_FILE` in the profile home (no config edit). Each agent resolves the trim once, at its first prompt build, so a
+flipped switch never changes the prompt of a conversation that is already running.
 """
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from hermes_cli.config import cfg_get, load_config_readonly
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -33,13 +35,26 @@ class PromptTrim:
     drop_soul_sections: tuple[str, ...] = ()
 
 
-def resolve_prompt_trim(agent_section: Any, home: Path) -> Optional[PromptTrim]:
-    """The trim a session started now under ``home`` runs with, or None when it is off."""
-    raw = agent_section.get("prompt_trim") if isinstance(agent_section, Mapping) else None
+def profile_prompt_trim(home: Path) -> Optional[PromptTrim]:
+    """The trim a session started now under profile ``home`` runs with, or None when it is off."""
+    token = set_hermes_home_override(home)
+    try:
+        raw = cfg_get(load_config_readonly(), "agent", "prompt_trim")
+    finally:
+        reset_hermes_home_override(token)
     if not isinstance(raw, Mapping) or not is_truthy_value(raw.get("enabled")) or (home / OFF_FILE).exists():
         return None
     sections = raw.get("drop_soul_sections")
     return PromptTrim(tuple(str(s).strip() for s in sections) if isinstance(sections, (list, tuple)) else ())
+
+
+def agent_prompt_trim(agent: Any, home: Path) -> Optional[PromptTrim]:
+    """``agent``'s trim, resolved on the first call and kept. Subagents have their own compact index
+    (``delegation.compact_skill_index``) and are never trimmed."""
+    if "_prompt_trim" not in vars(agent):
+        subagent = (agent.platform or "").lower() == "subagent"
+        agent._prompt_trim = None if subagent else profile_prompt_trim(home)
+    return agent._prompt_trim
 
 
 def drop_soul_sections(soul: str, headings: tuple[str, ...]) -> str:
