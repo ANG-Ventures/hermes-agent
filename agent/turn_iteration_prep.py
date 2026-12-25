@@ -288,7 +288,7 @@ def prepare_iteration(
     # list above holds nothing to cut at for the rest of the turn. The rows of the first request after the
     # compaction, through their last closed tool round, are a prefix the parent caches: the fork's fallback cut,
     # used once that request is served (fork_cut).
-    if getattr(agent, "_fork_compaction_pending", False) is True:
+    if agent._fork_compaction_pending is True:
         from tools.delegate_tool_fork import closed_round_prefix
         agent._fork_compaction_pending = False
         agent._fork_compacted_prefix, agent._fork_compacted_at = closed_round_prefix(messages), time.time()

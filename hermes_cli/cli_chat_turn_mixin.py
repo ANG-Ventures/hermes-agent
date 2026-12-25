@@ -952,7 +952,10 @@ class CLIChatTurnMixin:
         # ... and on a failed one (a refused turn, a provider error): nothing to judge.
         self._last_turn_failed = bool(turn.result and turn.result.get("failed"))
         if _interrupted_this_turn:
-            pending_message = turn.result.get("interrupt_message") or interrupt_msg
+            # A stop's, watchdog's or lost lease's own wording is never the person's next message.
+            from agent.interrupt_control import is_control_interrupt
+            written = None if is_control_interrupt(turn.result) else turn.result.get("interrupt_message")
+            pending_message = written or interrupt_msg
             _show_interrupt_marker = bool(response and pending_message)
         elif interrupt_msg:
             # agent.interrupt() fired but the result doesn't acknowledge it (racy): either

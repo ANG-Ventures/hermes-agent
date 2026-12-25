@@ -920,7 +920,7 @@ class GatewaySecondaryReconnectMixin:
 
         Reconnect paths pass this attempt's ``requirements_met`` probe: ``False`` (e.g. a slow ``node
         --version``) keeps a credentialed platform queued instead of evicting it (#166243). Startup
-        passes ``None`` (it relies on reconcile's ``BuildPrint.ready``). Otherwise only an unregistered
+        passes a deferred install's verdict, else ``None`` (it relies on reconcile's ``BuildPrint.ready``). Otherwise only an unregistered
         plugin with a bot credential can heal; builtins, registered plugins returning None with met
         requirements, and empty credentials need a config change (#5196)."""
         from gateway.platform_registry import platform_registry

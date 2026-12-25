@@ -30,6 +30,7 @@ import logging
 import re
 import subprocess
 import sys
+from bisect import bisect_left, bisect_right
 from typing import Iterable, Optional
 
 _log = logging.getLogger(__name__)
@@ -161,10 +162,12 @@ def _status_lane_pairs(text: str) -> set[tuple[str, str]]:
             (m.start(), m.group(0)) for m in _LANE_WORD_RE.finditer(low)
             if m.group(0) in LANE_TOKENS
         ]
+        lane_starts = [lpos for lpos, _ in lanes]
         for spos, status in statuses:
-            for lpos, lane in lanes:
-                if abs(spos - lpos) <= _STATUS_LANE_SPAN:
-                    pairs.add((status, lane))
+            # Only the lanes inside the span: all of them is quadratic in the line.
+            first = bisect_left(lane_starts, spos - _STATUS_LANE_SPAN)
+            last = bisect_right(lane_starts, spos + _STATUS_LANE_SPAN)
+            pairs.update((status, lane) for _, lane in lanes[first:last])
     return pairs
 
 

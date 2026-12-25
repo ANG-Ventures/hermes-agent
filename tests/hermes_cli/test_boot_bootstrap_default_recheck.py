@@ -14,6 +14,12 @@ import pm.plugins_state
 from hermes_cli import boot_bootstrap, default_plugins, post_update
 
 
+@pytest.fixture(autouse=True)
+def _catalog_defaults_on(monkeypatch):
+    """The fork installs no catalog defaults (tests/fork_canaries/test_fork_canary_no_default_plugins.py)."""
+    monkeypatch.setattr(default_plugins, "INSTALL_CATALOG_DEFAULTS", True)
+
+
 @pytest.fixture
 def install(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"

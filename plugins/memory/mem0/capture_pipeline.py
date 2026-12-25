@@ -100,13 +100,14 @@ class CapturePipeline:
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         target: str = "",   # the mem0 host this provider writes to; scopes the shared queue file
         retention: Optional[Dict[str, Any]] = None,  # mem0.json capture_retention; None => off
+        drain_workers: Any = None,  # mem0.json capture_drain_workers; None => one row at a time
     ):
         try:
             from .capture_queue import CaptureQueue
-            from .capture_drain import CaptureDrainWorker
+            from .capture_drain import CaptureDrainWorker, worker_count
         except ImportError:  # flat import (unit tests run with PYTHONPATH=<dir>)
             from capture_queue import CaptureQueue
-            from capture_drain import CaptureDrainWorker
+            from capture_drain import CaptureDrainWorker, worker_count
 
         self._capture_on = capture_on_fn
         self._alert = alert_fn or (lambda m: logger.warning("mem0 capture alert: %s", m))
@@ -148,6 +149,7 @@ class CapturePipeline:
             # Conclude rows are deliberate writes the agent already made; they drain regardless.
             turn_rows_allowed=lambda: self.active,
             target=self._target,
+            workers=worker_count(drain_workers),
         )
         self._concludes = conclude_add_fn is not None and conclude_exists_fn is not None
         self._started = False

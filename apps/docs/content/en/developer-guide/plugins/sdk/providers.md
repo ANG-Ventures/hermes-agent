@@ -27,6 +27,7 @@ class ContextEngine(ABC):
     threshold_tokens: int = 0
     context_length: int = 0
     compression_count: int = 0
+    last_compression_rough_tokens: int = 0
     threshold_percent: float = 0.75
     protect_first_n: int = 3
     protect_last_n: int = 6
@@ -143,7 +144,31 @@ ContextEngine.skew_calibration_key() -> tuple[str, str] | None
 Hand the engine the session store its persistence layer needs.
 
 ```python
-ContextEngine.bind_session_state(session_db: Any = None, session_id: str = '') -> None
+ContextEngine.bind_session_state(session_db: Any = None, session_id: str = '', *, persistence: Any = None) -> None
+```
+
+### ContextEngine.persist_last_compaction_size [#context-engine-persist-last-compaction-size]
+
+Keep `last_compression_rough_tokens` on the session's row for its next agent. Best-effort, never raises.
+
+```python
+ContextEngine.persist_last_compaction_size(session_id: str) -> None
+```
+
+### ContextEngine.seed_last_compaction_size [#context-engine-seed-last-compaction-size]
+
+Restore `last_compression_rough_tokens` from the bound row after a restart or a cache eviction.
+
+```python
+ContextEngine.seed_last_compaction_size() -> None
+```
+
+### ContextEngine.reseed_last_compaction_size [#context-engine-reseed-last-compaction-size]
+
+After a model switch: drop a figure measured under *previous_route*, and take the session row's when it was measured under the route now in use (a switch back).
+
+```python
+ContextEngine.reseed_last_compaction_size(previous_route: tuple[str, str] | None) -> None
 ```
 
 ### ContextEngine.seed_skew_calibration_for_model [#context-engine-seed-skew-calibration-for-model]

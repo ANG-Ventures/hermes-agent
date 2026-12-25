@@ -461,6 +461,18 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
+def _write_failure_text(exc: Exception) -> str:
+    """Whether a failed write was applied, for the tool reply. Names no memory id."""
+    from .capture_drain import _classify_add_error, _status_from_msg
+    code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
+    why = f"HTTP {code}" if code else "no answer from the store"
+    kind = _classify_add_error(exc)
+    if kind == "deterministic_client_error":
+        return f"The change was NOT applied: the store rejected it ({why})."
+    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
+    return f"The change {was} ({why}). Re-issue it when the store is back."
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
     request is never re-sent to the redirect target."""
@@ -1845,7 +1857,8 @@ class Mem0MemoryProvider(MemoryProvider):
             return {"error": "mem0_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
         if self._is_breaker_open():
-            return {"error": "Mem0 temporarily unavailable.", "verdict": "error"}
+            return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
+                             "store is back.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
         if (hits := _secret_scan(fact) + _secret_scan(supersedes or "")):
             # Deterministic boundary BEFORE any search/embed/add: the model's "never the secret"
@@ -1884,7 +1897,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._record_success()
         except Exception as e:
             self._record_failure()
-            out = {"error": f"Failed to remember: {e}", "verdict": "error"}
+            out = {"error": f"Failed to remember: {e}. {_write_failure_text(e)}", "verdict": "error"}
         self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None,
                           "matched": out.get("matched"), "score": out.get("score")})
         return out
@@ -2641,6 +2654,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 # Done-row retention (capture_retention.py), mem0.json `capture_retention`;
                 # absent or enabled=false (the default) => done rows are kept as today.
                 retention=self._config.get("capture_retention"),
+                # mem0 keeps its one row at a time whatever the key says.
+                drain_workers=(self._config.get("capture_drain_workers")
+                               if self._backend == "hindsight" else None),
             )
             self._capture_pipeline = pipe
             return pipe
@@ -2783,7 +2799,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
-                f"do not answer as if nothing was stored.")
+                f"do not answer as if nothing was stored."
+                + ("" if tool_name in ("mem0_search", "mem0_profile") else
+                   " The change was NOT applied. Re-issue it when the store is back."))
 
         try:
             client = self._get_recall_client() if tool_name == "mem0_search" else self._get_client()
@@ -2928,7 +2946,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     queued = self._queue_conclude(conclusion, str(e))
                     if queued is not None:
                         return queued
-                return tool_error(f"Failed to store: {e}")
+                return tool_error(f"Failed to store: {e}. {_write_failure_text(e)}")
 
         elif tool_name in ("mem0_forget", "mem0_delete"):
             # C1 fail-closed: if the gate is off these tools were never registered,
@@ -2945,7 +2963,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._handle_delete(client, args)
             except Exception as e:
                 self._record_failure()
-                return tool_error(f"{tool_name} failed: {e}")
+                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}")
 
         return tool_error(f"Unknown tool: {tool_name}")
 
@@ -3171,12 +3189,24 @@ class Mem0MemoryProvider(MemoryProvider):
         return m.get("id") or m.get("memory_id")
 
     def _read_before(self, client, mid: str):
-        """C2: get(mid) before any destroy. Returns (mem_dict | None)."""
+        """C2: get(mid) before any destroy. Returns (mem_dict | None). Raises when the store did not
+        say: an outage reported as "not found" is a change lost without a word."""
+        from .capture_drain import _status_from_msg
         try:
             m = client.get(mid)
             return m if isinstance(m, dict) and m else None
-        except Exception:
-            return None
+        except Exception as e:
+            if "not found" in str(e).lower() or _status_from_msg(str(e).lower()) in (400, 404, 422):
+                return None
+            raise
+
+    @staticmethod
+    def _failed_ids(results: list, failure: Optional[Exception]) -> dict:
+        """The top-level ``error`` of a by-id reply in which an id failed."""
+        if failure is None:
+            return {}
+        n = sum(1 for r in results if r["outcome"] in ("fail", "skipped"))
+        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole
@@ -3204,33 +3234,34 @@ class Mem0MemoryProvider(MemoryProvider):
         if used + len(ids) > cap:
             return tool_error(f"forget velocity exceeded: {used}/{cap} in the last hour; "
                               f"cooldown. (requested {len(ids)} more)")
-        results = []
+        results, failure = [], None
         for mid in ids:
-            m = self._read_before(client, mid)
-            if not m:
-                results.append({"id": mid, "outcome": "not_found"})
-                continue
-            original = m.get("memory", "")
-            if self._is_forgotten(m):
-                results.append({"id": mid, "outcome": "already_forgotten"})
-                continue
-            meta = dict(m.get("metadata") or {})
-            safe_reason = (reason or "superseded").replace("\n", " ")[:120]
-            meta.update({"forgotten": True, "forgotten_at": time.time(),
-                         "forgotten_by": self._agent_id, "original_text": original})
-            self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                 **self._was(original), "outcome": "pending"})
             try:
+                m = self._read_before(client, mid)
+                if not m:
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                original = m.get("memory", "")
+                if self._is_forgotten(m):
+                    results.append({"id": mid, "outcome": "already_forgotten"})
+                    continue
+                meta = dict(m.get("metadata") or {})
+                safe_reason = (reason or "superseded").replace("\n", " ")[:120]
+                meta.update({"forgotten": True, "forgotten_at": time.time(),
+                             "forgotten_by": self._agent_id, "original_text": original})
+                self._ledger_append({"op": "forget", "mode": "id", "id": mid,
+                                     **self._was(original), "outcome": "pending"})
                 client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "forgotten", **self._was(original)})
             except Exception as e:
+                failure = e
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
                 results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
         self._record_success()
-        return json.dumps({"tool": "mem0_forget", "results": results,
+        return json.dumps({"tool": "mem0_forget", "results": results, **self._failed_ids(results, failure),
                            "forgotten": sum(1 for r in results if r["outcome"] == "forgotten")})
 
     def _forget_restore(self, client, mid) -> str:
@@ -3288,22 +3319,23 @@ class Mem0MemoryProvider(MemoryProvider):
         over = self._cap_check("delete", len(ids), force=False)
         if over:
             return tool_error(over)
-        results = []
+        results, failure = [], None
         for mid in ids:
-            m = self._read_before(client, mid)
-            if not m:
-                results.append({"id": mid, "outcome": "not_found"})
-                continue
-            original = m.get("memory", "")
-            self._ledger_append({"op": "delete", "mode": "id", "id": mid,
-                                 **self._was(original), "delete_linked": delete_linked,
-                                 "outcome": "pending"})
             try:
+                m = self._read_before(client, mid)
+                if not m:
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                original = m.get("memory", "")
+                self._ledger_append({"op": "delete", "mode": "id", "id": mid,
+                                     **self._was(original), "delete_linked": delete_linked,
+                                     "outcome": "pending"})
                 client.delete(mid, delete_linked=delete_linked)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
+                failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
@@ -3314,7 +3346,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 break
         self._record_success()
         return json.dumps({"tool": "mem0_delete",
-                           "results": results,
+                           "results": results, **self._failed_ids(results, failure),
                            "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
                            "irreversible": True})
 
@@ -3426,21 +3458,22 @@ class Mem0MemoryProvider(MemoryProvider):
     def _delete_ids_bulk(self, client, ids: list) -> str:
         """Bulk hard-delete after token+cap+floor already validated.
         Caps already enforced by caller; here we just laddered-execute."""
-        results = []
+        results, failure = [], None
         for mid in ids:
-            m = self._read_before(client, mid)
-            if not m:
-                results.append({"id": mid, "outcome": "not_found"})
-                continue
-            original = m.get("memory", "")
-            self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
-                                 **self._was(original), "outcome": "pending"})
             try:
+                m = self._read_before(client, mid)
+                if not m:
+                    results.append({"id": mid, "outcome": "not_found"})
+                    continue
+                original = m.get("memory", "")
+                self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
+                                     **self._was(original), "outcome": "pending"})
                 client.delete(mid)
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, "outcome": "ok"})
                 results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
+                failure = e
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
                 results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
@@ -3448,7 +3481,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append({"id": r, "outcome": "skipped"})
                 break
         self._record_success()
-        return json.dumps({"tool": "mem0_delete", "mode": "filter", "results": results,
+        return json.dumps({"tool": "mem0_delete", "mode": "filter", "results": results, **self._failed_ids(results, failure),
                            "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
                            "irreversible": True})
 

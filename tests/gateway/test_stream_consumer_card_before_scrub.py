@@ -129,13 +129,13 @@ def test_digits_inside_an_identifier_stay_when_its_line_is_clipped():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [True, False])
 async def test_the_agents_scrubbed_final_does_not_bring_the_cvc_back(streamed):
-    """The agent's final is scrubbed before any card mask. It is the same reply, so it neither replaces the
+    """The agent's final has the CVC masked (t_060fd625). It is the same reply, so it neither replaces the
     streamed copy nor makes the gateway send the reply again."""
     frames = []
     consumer = _consumer(frames)
     deltas = ["hello there, here it is\n", f"Card: +{_CARD}\n", _CVC, _EXPIRY, "thanks"]
     final = redact_assistant_reply("".join(deltas))
-    assert "417" in final
+    assert "417" not in final
     if streamed:
         await _stream(consumer, deltas, final)
     else:

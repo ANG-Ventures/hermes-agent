@@ -71,6 +71,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "openai_api_key": _STR,
     "mem0_capture_router": _DICT,
     "capture_retention": _DICT,
+    "capture_drain_workers": (int,),  # 1 to 8, backend hindsight only; absent = 1
     # document leg
     "mem0_gbrain": _DICT,
     "mem0_history_hint": _DICT,
