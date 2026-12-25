@@ -150,8 +150,8 @@ def test_pr_cards_survives_a_move_between_archive_and_live_reads(conn, monkeypat
     tid = _done_card(conn)
     real = kar.task_ids_with_run_metadata_like
 
-    def archive_then_move(c, patterns):
-        out = real(c, patterns)
+    def archive_then_move(c, repo, n):
+        out = real(c, repo, n)
         _move_out(c, tid)
         return out
 
@@ -197,6 +197,21 @@ def test_pr_index_finds_what_the_scan_finds(conn, monkeypatch, metadata):
     assert po.pr_cards(conn, TARGET) == scanned == [(tid, "done", "daedalus")]
     lookups = [q for q in ran if "DISTINCT task_id" in q]
     assert len(lookups) == 1 and "INDEXED BY " + kar.PR_INDEX in lookups[0]   # never fell back to the scan
+
+
+@pytest.mark.parametrize("raw", [
+    # a bare ref in the PR field, the qualified spelling only elsewhere in the metadata
+    '{"pr": "ANG-Ventures/hermes-agent#4241, stacked on #4242", "note": "base ANG-Ventures/hermes-agent#4242"}',
+    # json.dumps writes NaN, json.loads reads it, sqlite's json_valid does not
+    '{"pr_url": "%s", "coverage": NaN}' % PR_URL])
+def test_pr_index_keeps_what_the_scan_found_in_odd_metadata(conn, raw):
+    tid = _done_card(conn)
+    conn.execute("UPDATE task_runs SET metadata=? WHERE task_id=? AND metadata IS NOT NULL", (raw, tid))
+    conn.commit()
+    arch = _move_out(conn, tid)
+    scanned = po.pr_cards(conn, TARGET)
+    _index_archive(arch)
+    assert [c[0] for c in scanned] == [tid] and po.pr_cards(conn, TARGET) == scanned
 
 
 def test_pr_index_tolerates_metadata_that_is_not_json(conn):

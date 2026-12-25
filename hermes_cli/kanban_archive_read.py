@@ -148,31 +148,33 @@ def run_metadatas(conn: sqlite3.Connection, task_id: str) -> list:
 # reads every archived run to get it.
 PR_INDEX = "idx_task_runs_pr"
 PR_EXPR = ("CASE WHEN json_valid(metadata) THEN coalesce(json_extract(metadata,'$.pr_url'),'')||' '||"
-           "coalesce(json_extract(metadata,'$.pr_urls'),'')||' '||coalesce(json_extract(metadata,'$.pr'),'') END")
+           "coalesce(json_extract(metadata,'$.pr_urls'),'')||' '||coalesce(json_extract(metadata,'$.pr'),'') "
+           "ELSE metadata END")
 
 
-def task_ids_with_run_metadata_like(conn: sqlite3.Connection, patterns) -> set:
-    """Task ids with an ARCHIVED run whose PR metadata matches any ``LIKE`` pattern (PR -> card lookup, t_589fb988).
+def task_ids_with_run_metadata_like(conn: sqlite3.Connection, repo: str, n: int) -> set:
+    """Task ids with an ARCHIVED run whose metadata may name PR ``repo#n`` (PR -> card lookup, t_589fb988).
 
     A superset: the caller still checks each card. ``PR_INDEX`` holds only the PR fields (4 MB beside 700 MB of
-    archive); an archive without it is scanned whole, about 1 s of CPU per lookup."""
-    patterns = list(patterns)
+    archive), so it is asked loosely: the repo, and the number bare or qualified, because a bare ``#n`` resolves
+    against the repo its own text names. An archive without the index is scanned whole for the qualified spellings,
+    about 1 s of CPU per lookup."""
     arch = _connect_ro(conn)
-    if arch is None or not patterns:
-        if arch is not None:
-            arch.close()
+    if arch is None:
         return set()
     try:
         have = {r[1] for r in arch.execute("PRAGMA table_info(task_runs)")}
         if not {"task_id", "metadata"} <= have:
             return set()
-        for source, expr in (("INDEXED BY " + PR_INDEX, PR_EXPR), ("", "metadata")):
+        indexed = "INDEXED BY {0} WHERE metadata IS NOT NULL AND {1} LIKE ? AND ({1} LIKE ? OR {1} LIKE ?)"
+        for where, params in (
+            (indexed.format(PR_INDEX, PR_EXPR), (f"%{repo}%", f"%#{n}%", f"%pull/{n}%")),
+            ("WHERE metadata LIKE ? OR metadata LIKE ?", (f"%{repo}#{n}%", f"%{repo}/pull/{n}%")),
+        ):
             try:
-                return {r[0] for r in arch.execute(
-                    "SELECT DISTINCT task_id FROM task_runs %s WHERE metadata IS NOT NULL AND (%s)"
-                    % (source, " OR ".join(["%s LIKE ?" % expr] * len(patterns))), patterns)}
-            except sqlite3.OperationalError as exc:   # no such index, or one that lacks rows: scan
-                if not source or not re.search("no such index|no query solution", str(exc)):
+                return {r[0] for r in arch.execute("SELECT DISTINCT task_id FROM task_runs " + where, params)}
+            except sqlite3.OperationalError as exc:   # no such index, one that lacks rows, no JSON functions: scan
+                if PR_INDEX not in where or not re.search("no such index|no query solution|function", str(exc)):
                     raise
         return set()
     except sqlite3.Error as exc:
