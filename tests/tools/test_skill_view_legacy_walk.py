@@ -1,6 +1,7 @@
 """skill_view's legacy flat ``<name>.md`` lookup must not list directories inside skill packages
 (every match there is package-owned and rejected), while add/rename/remove stay visible."""
 
+import errno
 import json
 import os
 import sys
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.skills_tool import _is_package_owned_markdown, _iter_legacy_flat_md, skill_view
+from tools.skills_tool import _is_package_owned_markdown, _iter_flat_md_py311, _iter_legacy_flat_md, skill_view
 
 
 def _sk(name: str) -> str:
@@ -89,6 +90,28 @@ def test_the_python_311_walk_matches_rglob_on_random_trees(tmp_path):
             elif kind == "dangling":
                 flat.symlink_to(root / "nowhere")
         _assert_matches_rglob(root, ["x"])
+
+
+@pytest.mark.parametrize("code, raises", [(errno.EMFILE, True), (errno.ENFILE, True), (errno.EIO, True),
+                                          (errno.ENOENT, False), (errno.ENOTDIR, False), (errno.EACCES, False)])
+def test_the_python_311_walk_hides_only_a_missing_or_unreadable_directory(tmp_path, monkeypatch, code, raises):
+    """Out of file descriptors must not read as "no such skill"."""
+    _w(tmp_path / "bad" / "x.md", "x")
+    _w(tmp_path / "bad" / "deep" / "x.md", "x")
+    real = os.scandir
+
+    def failing(p="."):
+        if os.path.basename(p) == "bad":
+            raise OSError(code, os.strerror(code), p)
+        return real(p)
+
+    monkeypatch.setattr(os, "scandir", failing)
+    if raises:
+        with pytest.raises(OSError) as caught:
+            list(_iter_flat_md_py311(str(tmp_path), "x.md"))
+        assert caught.value.errno == code
+    else:
+        assert list(_iter_flat_md_py311(str(tmp_path), "x.md")) == [tmp_path / "bad" / "x.md"]
 
 
 def test_legacy_lookup_sees_add_rename_remove(tmp_path):

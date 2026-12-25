@@ -1,5 +1,6 @@
 """The SKILL.md parse memo must skip unchanged files, re-parse edited ones, and never leak a shared value."""
 import json
+import os
 
 import pytest
 
@@ -74,6 +75,7 @@ def test_memo_served_description_is_isolated_from_caller_mutation(skills_home, m
     assert seen == []  # served from the memo, yet untouched by the earlier caller's mutation
 
 
+@pytest.mark.skipif(os.name == "nt", reason="names are never kept on Windows")
 def test_a_lookup_opens_only_the_files_that_changed(skills_home, monkeypatch):
     others = [_write(skills_home, f"cat/dir-{i}", f"declared-{i}") for i in range(5)]
     monkeypatch.setattr(st, "mtime_is_racy", lambda ns: False)  # settled, without waiting two seconds

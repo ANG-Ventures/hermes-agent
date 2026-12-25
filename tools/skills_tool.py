@@ -723,7 +723,7 @@ def _iter_flat_md_py311(directory: str, filename: str):
     try:
         with os.scandir(directory) as it:
             children = [entry.path for entry in it if entry.is_dir(follow_symlinks=False)]
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError, PermissionError):  # out of descriptors or an I/O error still raises
         return
     for child in children:
         if not os.path.isfile(os.path.join(child, "SKILL.md")):  # a directory skill owns everything inside it
