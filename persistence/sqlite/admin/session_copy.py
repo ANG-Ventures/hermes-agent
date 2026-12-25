@@ -6,8 +6,8 @@ operator asks for it; every other store has neither, and pays nothing. They are 
 already keeps says which ROWS changed: a compaction changes only ``active`` and ``compacted`` of the old rows, and the
 session change journal follows the ``sessions`` table only and forgets after 4,096 changes.
 
-One counter (``session_copy_clock.version``) goes up at every write of a message or session row, and the row written is
-stamped with it. The counter starts at the time of the preparation in milliseconds, so the versions of a store that
+One counter (``session_copy_clock.version``) goes up at every write of a message, session or usage row, and the row
+written (for usage: its session) is stamped with it. The counter starts at the time of the preparation in milliseconds, so the versions of a store that
 was prepared again are above every version it gave before. Rows that were there already are not stamped, however many
 there are: until it is written again, such a row's version is ``base + id``. ``created`` is the version a row had when it
 came into its session, so the rows a reader at version V must hold are those with ``created <= V``: when it holds more,
@@ -84,6 +84,14 @@ END""",
     {_TICK}
     {_STAMP_SESSION % "new.id"}
 END""",
+    "session_copy_usage_insert": f"""CREATE TRIGGER session_copy_usage_insert AFTER INSERT ON session_model_usage BEGIN
+    {_TICK}
+    {_STAMP_SESSION % "new.session_id"}
+END""",
+    "session_copy_usage_update": f"""CREATE TRIGGER session_copy_usage_update AFTER UPDATE ON session_model_usage BEGIN
+    {_TICK}
+    {_STAMP_SESSION % "new.session_id"}
+END""",
 }
 
 
@@ -131,6 +139,8 @@ class SQLiteSessionCopyReader:
         self._holder = holder
         if not holder._read_retrying_ioerr(prepared):
             raise PermanentStoreError(f"{holder.db_path} is not prepared for the session copy")
+        with self._snapshot() as conn:
+            self.generation: int = conn.execute("SELECT base FROM session_copy_clock").fetchone()[0]
 
     @contextmanager
     def _snapshot(self) -> Iterator[sqlite3.Connection]:

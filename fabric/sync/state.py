@@ -2,7 +2,7 @@
 
 It is a record of answers, not a source of truth. A push whose answer never came leaves its session not ``sure``, and
 the loop then asks the receiver where the copy stands before it sends again. So the process may be killed at any
-point. A lost file costs a question and one more copy of its summary tree per session, no message row.
+point; each start asks once about every session. A lost file costs a question and one more copy of its summary tree per session, no message row.
 """
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ class Sent:
     tree: Optional[dict[str, Any]] = None
     tree_due: bool = True
     sure: bool = True
+    #: the preparation of the store that ``version`` belongs to (``SessionCopyReader.generation``)
+    generation: int = 0
     #: the next whole-session batch replaces rows the copy holds, so it must be one batch
     replaces: bool = False
     #: another computer holds the session now: what is sent is filed beside the conversation
@@ -52,7 +54,10 @@ class SyncState:
             self._conn.execute("PRAGMA locking_mode = EXCLUSIVE")
             self._conn.execute("BEGIN EXCLUSIVE")
             self._conn.execute("CREATE TABLE IF NOT EXISTS sent (session_id TEXT PRIMARY KEY, home TEXT NOT NULL, "
-                               "version INTEGER NOT NULL, settled INTEGER NOT NULL, value TEXT NOT NULL)")
+                               "generation INTEGER NOT NULL, version INTEGER NOT NULL, settled INTEGER NOT NULL, "
+                               "value TEXT NOT NULL)")
+            # The receiver may be another one now, or an older copy of itself: a new process asks about each session.
+            self._conn.execute("UPDATE sent SET settled = 0, value = json_set(value, '$.sure', json('false'))")
             self._conn.execute("COMMIT")
         except sqlite3.OperationalError as error:
             self._conn.close()
@@ -68,9 +73,11 @@ class SyncState:
         return Sent(**json.loads(row[0])) if row else None
 
     def put(self, session_id: str, sent: Sent) -> None:
-        self._conn.execute("INSERT OR REPLACE INTO sent VALUES (?, ?, ?, ?, ?)", (
-            session_id, sent.home, sent.version, sent.sure and not sent.tree_due, json.dumps(asdict(sent))))
+        self._conn.execute("INSERT OR REPLACE INTO sent VALUES (?, ?, ?, ?, ?, ?)", (
+            session_id, sent.home, sent.generation, sent.version, sent.sure and not sent.tree_due, json.dumps(asdict(sent))))
 
-    def settled(self, home: str) -> dict[str, int]:
-        """Session id -> the version its copy is at, for each session of *home* with nothing in doubt."""
-        return dict(self._conn.execute("SELECT session_id, version FROM sent WHERE home = ? AND settled", (home,)))
+    def settled(self, home: str, generation: int) -> dict[str, int]:
+        """Session id -> the version its copy is at, for each session of *home*, as prepared at *generation*,
+        with nothing in doubt."""
+        return dict(self._conn.execute("SELECT session_id, version FROM sent WHERE home = ? AND generation = ? "
+                                       "AND settled", (home, generation)))

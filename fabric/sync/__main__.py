@@ -7,6 +7,10 @@
                                   copy every session once, then print one JSON line per store with the row counts of
                                   both sides. Stopped at any point, it goes on where it was when it is run again
 
+After an older state.db was put back in DIR: ``prepare --remove`` and ``prepare``, and each of its sessions is copied
+whole again. Without that, versions the receiver has acknowledged may come to name other writes.
+After the central store was put back or replaced: start the loop again, it asks the receiver about every session.
+
 FILE is JSON:
   {"enabled": false, "host": "ci-box", "receiver": "http://nas:18830", "keys": "/etc/fabric/keys.json",
    "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true}
@@ -55,6 +59,7 @@ def _tree(home: Path, session_id: str) -> Optional[dict[str, Any]]:
 
 
 def _source(home: Path) -> Source:
+    home = home.resolve()       # the name the state file knows the store by, however it was typed
     return Source(str(home), _admin(home, read_only=True), partial(_tree, home))
 
 

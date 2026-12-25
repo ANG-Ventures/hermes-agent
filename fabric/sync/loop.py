@@ -164,7 +164,7 @@ class SyncLoop:
         self._sweep_at = self._clock() + SWEEP_S
         self.close()
         for index, source in enumerate(self._sources):
-            versions, settled = source.reader.session_versions(), self._state.settled(source.name)
+            versions, settled = source.reader.session_versions(), self._settled(source)
             newest = max(versions.values(), default=0)
             source.seen = newest if source.seen is None else min(source.seen, newest)   # lower: an older store is back
             for session_id, version in versions.items():
@@ -172,6 +172,9 @@ class SyncLoop:
                     self._behind[index, session_id] = None
         old = self._clock() - WITHIN_S
         self._pushed = {key: at for key, at in self._pushed.items() if at > old}
+
+    def _settled(self, source: Source) -> dict[str, int]:
+        return self._state.settled(source.name, source.reader.generation)
 
     def _notice(self, index: int, source: Source, now: float) -> None:
         written = source.reader.session_versions(source.seen)
@@ -274,7 +277,7 @@ class SyncLoop:
         epoch = lease["epoch"]
         position = self._send("position", {"session_id": session_id}, 0)
         same = sent if sent is not None and sent.epoch == epoch else None
-        fresh = Sent(source.name, epoch)
+        fresh = Sent(source.name, epoch, generation=source.reader.generation)
         if position is None:
             return fresh
         if self._mine(position, lease):
@@ -298,8 +301,10 @@ class SyncLoop:
         if delta is None:
             sent.tree_due = False
             return None
-        if sent.version and not sent.tail and (delta.version < sent.version or delta.held != sent.rows):
-            sent.start_over(sent.head)      # a row was deleted, or the store went back in time
+        prepared_again, sent.generation = sent.generation != source.reader.generation, source.reader.generation
+        if sent.version and not sent.tail and (
+                prepared_again or delta.version < sent.version or delta.held != sent.rows):
+            sent.start_over(sent.head)      # a row was deleted, or the store's versions began anew or went back
             delta = read(after=0)
         return delta if delta is None or delta.version > sent.version or sent.tree_due else None
 
@@ -334,7 +339,7 @@ class SyncLoop:
                  "row_count": sent.rows + delta.new, "rows": rows, "session_export": export,
                  "manifest": self._manifest(session_id), "grant": dict(lease)}
         after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"], digests, tree,
-                     tree_due, tail=sent.tail)
+                     tree_due, generation=sent.generation, tail=sent.tail)
         return batch, after, more
 
     def _tree_piece(self, source: Source, session_id: str,
@@ -378,7 +383,7 @@ class SyncLoop:
         found = []
         for source in self._sources:
             total = {"home": source.name, "sessions": 0, "rows": 0, "copied_sessions": 0, "copied_rows": 0, "behind": 0}
-            settled = self._state.settled(source.name)
+            settled = self._settled(source)
             for session_id in source.reader.session_versions():
                 position = self._send("position", {"session_id": session_id}, 0)
                 version, copied = (position["version"], position["row_count"]) if position else (0, 0)

@@ -74,7 +74,10 @@ class SessionCopyDelta:
 
 
 class SessionCopyReader(Protocol):
-    """Reads what changed in a store prepared by ``ProfileRepairAdmin.prepare_session_copy``."""
+    """Reads what changed in a store prepared by ``ProfileRepairAdmin.prepare_session_copy``.
+    ``generation`` names that preparation: versions of two generations do not compare."""
+
+    generation: int
 
     def session_versions(self, after: Optional[int] = None) -> dict[str, int]:
         """Session id -> the version of its last write: every session, or those written after version ``after``, oldest write first (a session deleted since may be named)."""

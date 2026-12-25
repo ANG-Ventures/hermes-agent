@@ -22,6 +22,7 @@ from fabric.sync.__main__ import _source, main
 from fabric.sync.tree import next_piece
 from persistence import PermanentStoreError, ProfileScope
 from persistence.conversation.messages import NewMessage
+from persistence.conversation.usage import TokenCounts
 from persistence.sqlite import SQLiteBackend
 from persistence.sqlite.admin import SQLiteProfileRepairAdmin
 from tests.fixtures.storage_seed import seed_admission, seed_messages, seed_session
@@ -303,6 +304,44 @@ def test_a_store_put_back_from_an_older_copy_is_live_again_after_the_next_sweep(
     assert rig.same()
 
 
+def test_a_receiver_that_lost_its_copy_is_filled_again_after_a_restart(rig):
+    _begin(rig)
+    assert rig.loop.drain()
+    rig.stop()
+    rig.central.close()
+    rig.central = CentralStore(rig.tmp / "another.db", KEYS)
+    rig.start()
+    assert rig.loop.drain() and rig.loop.counts()[0]["behind"] == 0 and rig.same()
+    pushed = len(rig.pushes())
+    rig.stop()
+    rig.start()
+    assert rig.loop.drain() and rig.loop.counts()[0]["behind"] == 0 and len(rig.pushes()) == pushed  # only asked
+
+
+def test_a_store_prepared_anew_is_copied_whole_whatever_its_versions_say(rig):
+    _begin(rig)
+    assert rig.loop.drain()
+    rig.stop()
+    admin = SQLiteProfileRepairAdmin(rig.host.db, read_only=False)
+    assert admin.prepare_session_copy(remove=True)
+    rig.host.sql("UPDATE messages SET content = 'edited unseen' WHERE id = 1")
+    assert admin.prepare_session_copy()
+    with sqlite3.connect(rig.host.db) as conn:      # as after many writes: the new versions overlap the old ones
+        version = rig.central.position(SID)["version"]
+        conn.execute("UPDATE session_copy_clock SET base = base - 100, start = ?, version = ?", (version, version))
+    rig.start()
+    assert rig.loop.drain() and rig.same() and rig.loop.counts()[0]["behind"] == 0
+
+
+def test_usage_written_after_the_last_row_reaches_the_copy(rig):
+    _begin(rig)
+    rig.run(20)
+    for total in (100, 200):            # the first may touch the session's row too, the second only its usage
+        rig.host.store.usage.record_auxiliary_usage(SID, "title", model="m", tokens=TokenCounts(input_tokens=100))
+        rig.run(20)
+        assert [row["input_tokens"] for row in rig.central.export_session(SID)["usage"]] == [total]
+
+
 def test_the_sweep_offers_what_a_push_missed(rig):
     _begin(rig)
     rig.run(2)
@@ -463,8 +502,9 @@ def test_a_tree_that_could_not_be_read_or_sent_is_owed_until_it_is_there(rig, ca
 
 
 def test_an_lcm_store_made_while_the_loop_runs_is_read(rig):
-    source = _source(rig.host.home)
-    assert source.tree(SID) is None
+    (rig.tmp / "alias").symlink_to(rig.host.home)
+    source = _source(rig.tmp / "alias")
+    assert source.name == str(rig.host.home.resolve()) and source.tree(SID) is None
     with sqlite3.connect(rig.host.home / "lcm.db") as conn:
         conn.executescript("CREATE TABLE messages (store_id INTEGER, session_id TEXT, content TEXT, tool_calls TEXT);"
                            "CREATE TABLE summary_nodes (node_id INTEGER, session_id TEXT);"
