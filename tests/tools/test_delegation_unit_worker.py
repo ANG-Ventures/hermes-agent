@@ -790,9 +790,9 @@ sys.exit(duw.run(runner_factory=factory, parent_factory=lambda record: parent))
 '''
 
 
-def _run_killed_unit(*args, **kwargs):
+def _run_killed_unit(*args, prelude="", **kwargs):
     root = Path(duw.__file__).resolve().parents[1]
-    return subprocess.run([sys.executable, "-c", _KILLED_UNIT, *args], cwd=root, timeout=120, capture_output=True,
+    return subprocess.run([sys.executable, "-c", prelude + _KILLED_UNIT, *args], cwd=root, timeout=120, capture_output=True,
                           text=True, env={**os.environ, "PYTHONPATH": str(root)}, **kwargs)
 
 
@@ -819,6 +819,26 @@ def test_a_killed_unit_records_in_the_profile_home_of_its_context(unit, home, tm
     assert done.returncode == -signal.SIGTERM, done.stderr
     assert _turn_rows(profile) == [("live-1", 1, 1, 10), ("live-2", 1, 1, 10)]
     assert not (home / "blackbox" / "turns.db").exists()
+
+
+_NO_RECORD_THREAD = '''
+import threading
+_start = threading.Thread.start
+def _refuse(self):
+    if self.name == "delegation-unit-record":
+        print("record thread refused", flush=True)
+        raise RuntimeError("can't start new thread")
+    _start(self)
+threading.Thread.start = _refuse
+'''
+
+
+def test_a_killed_unit_dies_of_the_signal_when_the_record_cannot_start(unit, home):
+    """At the OS thread limit the start raises; the archived card must not keep a live process (t_0c87f047)."""
+    (home / "config.yaml").write_text("blackbox:\n  enabled: true\n")
+    done = _run_killed_unit("SIGTERM", prelude=_NO_RECORD_THREAD)
+    assert "record thread refused" in done.stdout, done.stderr
+    assert done.returncode == -signal.SIGTERM, done.stderr
 
 
 def test_a_unit_that_inherited_an_ignored_hangup_survives_one(unit, home):

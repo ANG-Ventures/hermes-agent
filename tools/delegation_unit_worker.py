@@ -341,14 +341,17 @@ def _record_lanes_on_signal(parent_box: Dict[str, Any]) -> Dict[int, Any]:
     def _handler(signum, _frame):
         for sig in previous:  # a second signal ends the process at once
             signal.signal(sig, signal.SIG_DFL)
-        # A helper thread: the interrupted main thread may hold a lock the record takes. copy_context: the profile
-        # home is a ContextVar.
-        recorder = threading.Thread(target=contextvars.copy_context().run, daemon=True, name="delegation-unit-record",
-                                    args=(emit_abandoned_session_ends, [parent_box.get("parent")],
-                                          f"signal_{int(signum)}"))
-        recorder.start()
-        recorder.join(timeout=SIGNAL_RECORD_SECONDS)
-        os.kill(os.getpid(), signum)
+        try:
+            # A helper thread: the interrupted main thread may hold a lock the record takes. copy_context: the
+            # profile home is a ContextVar.
+            recorder = threading.Thread(target=contextvars.copy_context().run, daemon=True,
+                                        name="delegation-unit-record",
+                                        args=(emit_abandoned_session_ends, [parent_box.get("parent")],
+                                              f"signal_{int(signum)}"))
+            recorder.start()
+            recorder.join(timeout=SIGNAL_RECORD_SECONDS)
+        finally:  # a record that cannot start must not swallow the signal
+            os.kill(os.getpid(), signum)
 
     previous: Dict[int, Any] = {}
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
