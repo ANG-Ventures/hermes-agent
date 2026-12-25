@@ -37,6 +37,8 @@ class PromptTrim:
 
 def profile_prompt_trim(home: Path) -> Optional[PromptTrim]:
     """The trim a session started now under profile ``home`` runs with, or None when it is off."""
+    if not home.is_dir():      # load_config would create it
+        return None
     token = set_hermes_home_override(home)
     try:
         raw = cfg_get(load_config_readonly(), "agent", "prompt_trim")
