@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Optional
 
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
+from utils import file_signature
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,10 @@ HANDLED_OUTCOMES = frozenset({
 })
 
 _LOCK = threading.Lock()
+# archive path -> (file signature, key -> record). A wake tick reads the state a dozen times and the archive
+# (3 MB on the Studio) changes only when a claim ends; parsing it on every read was 5% of the gateway's GIL
+# time (t_281d31ff). Guarded by _LOCK; the records are read-only.
+_ARCHIVE_CACHE: dict[str, tuple] = {}
 
 
 def _clears_blocked(entry: dict, outcome: object) -> bool:
@@ -172,17 +177,28 @@ class BoomerangWakeState:
         """key -> archived record; later lines win, a torn line (crash mid-append) is skipped."""
         self._archived = {}
         try:
-            text = self.archive_path.read_text(encoding="utf-8-sig")
+            with open(self.archive_path, "rb") as fh:
+                signature = file_signature(os.fstat(fh.fileno()))  # before the read: a later append re-reads
+                cached = _ARCHIVE_CACHE.get(str(self.archive_path))
+                if cached is None or cached[0] != signature:
+                    cached = (signature, self._parse_archive(fh.read().decode("utf-8-sig")))
+                    _ARCHIVE_CACHE[str(self.archive_path)] = cached
         except (OSError, ValueError):
             return {}
+        self._archived = dict(cached[1])
+        return {k: dict(v) for k, v in self._archived.items()}
+
+    @staticmethod
+    def _parse_archive(text: str) -> dict:
+        records = {}
         for line in text.splitlines():
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
             if isinstance(rec, dict) and isinstance(rec.get("key"), str):
-                self._archived[rec["key"]] = rec
-        return {k: dict(v) for k, v in self._archived.items()}
+                records[rec["key"]] = rec
+        return records
 
     def _partition(self, data: dict) -> tuple:
         """``(hot_data, cold)``: ``cold`` is key -> archive record for the terminal claims no pending

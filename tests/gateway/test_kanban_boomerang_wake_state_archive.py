@@ -8,6 +8,7 @@ a terminal claim is one appended line with only ``TERMINAL_FIELDS``.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 import os
 
 from gateway import kanban_boomerang_wake as ah
@@ -202,3 +203,26 @@ def test_failed_hot_write_on_archive_to_hot_move_keeps_the_claim(tmp_path, monke
     monkeypatch.setattr(ah.BoomerangWakeState, "_atomic_write", real)
     fresh = ah.BoomerangWakeState(path)
     assert fresh.has_claim(_key(10)) and fresh.get_claim(_key(10))["state"] == T
+
+
+def test_an_unchanged_archive_is_parsed_once(tmp_path, monkeypatch):
+    """t_281d31ff: a wake tick reads the state a dozen times; the archive changes only when a claim ends."""
+    state = ah.BoomerangWakeState(tmp_path / ah.STATE_FILENAME)
+    for i in range(20):
+        state.claim(_key(i), _full(_key(i), i))
+        state.update_claim(_key(i), state=T, outcome="surfaced")
+    lines = []
+
+    def loads(text, *a, **k):
+        lines.append(text)
+        return json.loads(text, *a, **k)
+
+    monkeypatch.setattr(ah, "json", SimpleNamespace(loads=loads, dumps=json.dumps))
+    for _ in range(10):
+        state.get_claim(_key(3))["outcome"] = "changed by a caller"
+        assert ah.BoomerangWakeState(state.path).get_claim(_key(3))["outcome"] == "surfaced"
+    assert len([t for t in lines if isinstance(t, str) and t.count('"claimed_at"') == 1]) <= 20
+    # A line another writer appends is seen by the next read.
+    with open(state.archive_path, "a") as fh:
+        fh.write(json.dumps({"key": _key(3), "task_id": "t_00000003", "state": T, "outcome": "lost"}) + "\n")
+    assert state.get_claim(_key(3))["outcome"] == "lost"
