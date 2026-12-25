@@ -11,7 +11,6 @@ no page carries it), sends it as ``X-Hermes-Session-Token`` on REST and ``?token
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
@@ -172,11 +171,16 @@ class Sandbox:
         """Under the attach model a TUI starts the gateway daemon (setsid, outside the dashboard's
         process group), which outlives its viewer by design: stop it the way a user would."""
         for home in (self.hermes_home, *sorted((self.hermes_home / "profiles").glob("*"))):
-            if (home / "gateway.pid").exists():
-                with contextlib.suppress(Exception):
-                    subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop"],
+            if not (home / "gateway.pid").exists():
+                print(f"teardown: gateway stop skipped, no gateway.pid in {home}", file=sys.stderr)
+                continue
+            try:
+                r = subprocess.run([sys.executable, "-m", "hermes_cli.main", "gateway", "stop"],
                                    env=self.env({"HERMES_HOME": str(home)}), cwd=str(self.home),
                                    capture_output=True, timeout=60, check=False)
+                print(f"teardown: gateway stop exited {r.returncode} for {home}", file=sys.stderr)
+            except Exception as exc:
+                print(f"teardown: gateway stop did not finish for {home}: {exc!r}", file=sys.stderr)
 
 
 class SandboxLeak(AssertionError):

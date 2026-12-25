@@ -124,3 +124,22 @@ def test_undo_notifies_memory_providers_from_the_session_profile(server, session
     finally:
         reset_multiplex_context(token)
     assert len(callers) == 1 and callers[0] is not None, callers
+
+
+@pytest.mark.parametrize("method", ["session.undo", "session.redo"])
+def test_the_undo_rpcs_notify_memory_providers_from_the_session_profile(server, session_with_history, method):
+    """``command.dispatch`` enters the profile scope for its whole body; these RPCs do not, so the reload they
+    share must enter it around the hook, or the provider refuses the call and keeps the undone turns."""
+    from agent.memory_caller_scope import _explicit_caller_home
+    from agent.secret_scope import reset_multiplex_context, set_multiplex_context
+    sid, _session_key, _s, agent = session_with_history
+    if method == "session.redo":
+        assert _call(server, "session.undo", session_id=sid)["result"]["removed"] == 1
+    callers = []
+    agent._memory_manager.on_session_switch.side_effect = lambda *a, **k: callers.append(_explicit_caller_home())
+    token = set_multiplex_context(True)
+    try:
+        assert "result" in _call(server, method, session_id=sid)
+    finally:
+        reset_multiplex_context(token)
+    assert len(callers) == 1 and callers[0] is not None, callers

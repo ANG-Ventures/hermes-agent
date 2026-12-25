@@ -740,6 +740,19 @@ def _provider_profile_secret_env() -> frozenset:
         return frozenset()
 
 
+# Set in a ``loop: host`` worker's loop (``hermes_cli.kanban_loop_remote``): the names its stub sent as the profile's
+# secrets, space-separated. The ssh hop that keeps them from a Studio loop's commands is not there on a host.
+LOOP_SECRET_NAMES_ENV = "HERMES_LOOP_SECRET_NAMES"
+
+
+def loop_secret_env() -> frozenset[str]:
+    """Upper-folded names a host loop's terminal withholds from its commands, as it does a plugin's secrets (dropped
+    unless ``terminal.env_passthrough`` or a skill passes the name through): what :data:`LOOP_SECRET_NAMES_ENV` lists,
+    and that name. Empty in every other process."""
+    names = os.environ.get(LOOP_SECRET_NAMES_ENV)
+    return frozenset() if names is None else frozenset({LOOP_SECRET_NAMES_ENV, *names.upper().split()})
+
+
 # 1Password vault access besides the service-account token: the Connect server credentials and the
 # session tokens ``op signin`` exports (``OP_SESSION``, ``OP_SESSION_<account>``; the account part is
 # open-ended, so :func:`_is_op_vault_auth` matches that one prefix). Tier 1 like the service token

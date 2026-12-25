@@ -9,11 +9,13 @@ Both are driven against a throwaway repo so nothing depends on the live registry
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts.hermes_parity import canary_lane, cli, parity_pr_check
 
@@ -372,6 +374,29 @@ def test_the_workflow_runs_every_part():
     assert sorted(set(lanes) - {f"files {part}" for part in parts}) == ["dir", "ptb"]
 
 
+@pytest.mark.platforms("posix")
+def test_a_pull_request_with_an_unlisted_manifest_fails_and_names_the_line(tmp_path):
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
+    script = next(s["run"] for s in jobs["scope"]["steps"] if s.get("name") == "every lane manifest is on the list")
+    other = LANE_01.replace("lane-01", "lane-02-new")
+    for rel, text in ((LANE_01, "[]"), (canary_lane.MANIFEST_LIST, f"# why\n{LANE_01}\n")):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding="utf-8")
+
+    def check():
+        _git(tmp_path, "add", "-A")
+        return subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, capture_output=True, text=True,
+                              encoding="utf-8", timeout=60, check=False)
+
+    _git(tmp_path, "init", "-q", "-b", "main")
+    assert check().returncode == 0
+    (tmp_path / other).write_text("[]", encoding="utf-8")
+    red = check()
+    assert red.returncode == 1 and f"add the line '{other}' to {canary_lane.MANIFEST_LIST}" in red.stdout
+    # and the real tree passes its own check
+    assert subprocess.run(["bash", "-e", "-c", script], cwd=REPO_ROOT, timeout=60, check=False).returncode == 0
+
+
 def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_path):
     # test_b passes alone and fails after test_a in the same interpreter: only the shared process sees it
     repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
@@ -626,8 +651,42 @@ def test_parity_classifier_reads_the_conventions_past_syncs_used():
     assert parity_pr_check.is_parity_pr("Merge upstream parity into sync/upstream-x", "", 0)
     assert parity_pr_check.is_parity_pr("big", "feature/x", 1001)
     for title, head in (("deploy-parity: record lane", "fix/x"), ("fix(pool): pool_parity lint", "a/b"),
-                        ("test(parity): pin claude-apx label", "t/y")):
+                        ("test(parity): pin claude-apx label", "t/y"),
+                        # repair PRs after a sync: #1385, #1435, #1324
+                        ("Fix the deploy-grade reds since the parity merge (t_873fc84c)", "d/x"),
+                        ("fix: leftovers of the 2026-12-22 parity merge (t_b174d602)", "d/y"),
+                        ("tests: drop the row the parity merge made unreachable", "parity/fix-atomic-write")):
         assert not parity_pr_check.is_parity_pr(title, head, 5), title
+
+
+SYNC_PR = ("Upstream parity: merge NousResearch main at 8868ca718caa into the fork", "sync/upstream-parity-20261222", 10000)
+ORDINARY_PR = ("fix: leftovers of the 2026-12-22 parity merge", "daedalus/leftovers", 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the workflow step's bash")
+@pytest.mark.parametrize("pr, gate, lane_rc, want, warns", [
+    (SYNC_PR, "advisory", 1, 1, False),
+    (ORDINARY_PR, "advisory", 1, 0, True),
+    (SYNC_PR, "advisory-all", 1, 0, True),
+    (ORDINARY_PR, "required", 1, 1, False),
+    (("", "", 0), "advisory", 1, 0, True),  # a push event has no PR fields
+    (SYNC_PR, "advisory", 0, 0, False),
+])
+def test_workflow_gate_blocks_a_red_lane_on_sync_prs_only(tmp_path, pr, gate, lane_rc, want, warns):
+    """Runs the workflow's own step body: only the canary run is faked, the PR classifier is the real one."""
+    root = Path(parity_pr_check.__file__).resolve().parents[2]
+    jobs = yaml.safe_load((root / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
+    step = next(s for s in jobs["canary-lane"]["steps"] if s.get("name") == "run the canaries")
+    fake = tmp_path / "python"
+    fake.write_text(f'#!/usr/bin/env bash\n[ "$3" = canary-lane ] && exit {lane_rc}\n'
+                    f'PYTHONPATH="{root}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    title, head, commits = pr
+    out = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True, env={
+        **os.environ, "HERMES_PYTHON": str(fake), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "LANE": "files 1/6",
+        "FORK_CANARY_GATE": gate, "TITLE": title, "HEAD_REF": head, "COMMITS": str(commits)}, check=False)
+    assert out.returncode == want, out.stdout + out.stderr
+    assert ("::warning" in out.stdout) is warns
 
 
 def test_only_fork_side_repair_commits_count(tmp_path):

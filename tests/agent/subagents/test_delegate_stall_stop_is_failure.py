@@ -10,7 +10,7 @@ and reports ``timeout`` / ``no_progress`` (operator ruling 2026-12-22; tests/too
 """
 import threading
 
-from tests.tools.test_async_delegation import _drain_for, _fast_stale_monitor
+from tests.tools.test_async_delegation import _clean_state, _drain_for, _fast_stale_monitor  # _clean_state: an autouse fixture
 from tests.agent.subagents.test_delegate_stale_heartbeat_collect import _Child, _fast_watchdog, _parent
 from agent.subagents import background as ad
 from agent.subagents import spawn as delegate_tool

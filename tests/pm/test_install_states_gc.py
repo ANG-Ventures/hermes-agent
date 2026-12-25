@@ -196,3 +196,13 @@ def test_state_used_while_another_orphan_is_removed_is_kept(tmp_path, monkeypatc
     monkeypatch.setattr(pm.install_states.shutil, "rmtree", remove_then_launch)
     assert collect_orphan_install_states(installs) == [deleted]
     assert (used / "environments" / "gen" / "venv").is_dir()
+
+
+def test_a_config_without_the_retention_key_never_reclaims(tmp_path, monkeypatch):
+    """The fork never deletes by age unless asked (R6; upstream falls back to 14 days). The shipped default of 0
+    hides this fallback, so the config here has no ``worktrees`` section at all."""
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
+    installs = tmp_path / "home" / "installs"
+    state = _state(installs, "aaaa", tmp_path / "review" / "gone")
+    _age(state, 365)
+    assert collect_orphan_install_states(installs) == [] and state.is_dir()

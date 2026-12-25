@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway import run_notifications
+from gateway import run_notifications, run_notifications_ledger
 from gateway.config import Platform
 from gateway.restart_when_idle import queued_notice_units
 from gateway.run import GatewayRunner
@@ -563,16 +563,16 @@ def _completion_event(*, started_at, session_id="proc_reused"):
 
 
 def _stop_after_sleeps(monkeypatch, runner, count, *, minutes_apart=False):
-    """``minutes_apart``: each watcher tick is a minute later, so a refused retry's backoff is due."""
-    sleep_calls = 0
+    """``minutes_apart``: each watcher tick is a minute later, so a refused retry's backoff is due.
+    The ticks are counted, so each waits for its sweep and delivery to end, not WATCHER_WAIT_S (slow hosts)."""
+    monkeypatch.setattr(run_notifications_ledger, "WATCHER_WAIT_S", None)
+    sleeps_left = iter(range(1, count))
     clock = install_module_clock(monkeypatch, run_notifications) if minutes_apart else None
 
     async def _bounded_sleep(_delay):
-        nonlocal sleep_calls
-        sleep_calls += 1
         if clock is not None:
             clock.now += 60
-        if sleep_calls >= count:
+        if next(sleeps_left, None) is None:
             runner._running = False
 
     monkeypatch.setattr(asyncio, "sleep", _bounded_sleep)

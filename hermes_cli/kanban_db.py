@@ -9589,7 +9589,7 @@ def _append_event(
         # to the most recent review EXIT, not event recency: unrelated events
         # may follow a raw entry before its canonical handoff is written.
         provisional = conn.execute(
-            "SELECT id, payload FROM task_events WHERE task_id=? AND kind='review_requested' "
+            "SELECT id, payload, created_at FROM task_events WHERE task_id=? AND kind='review_requested' "
             "AND json_valid(payload) AND json_extract(payload,'$.source')='lifecycle_entry_repair' "
             "AND id=(SELECT max(id) FROM task_events WHERE task_id=? AND kind='review_requested') "
             "AND COALESCE(json_extract(payload,'$.review_exit_id'), 0)="
@@ -9604,23 +9604,23 @@ def _append_event(
                 "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
             )
-            _journal_append(conn, task_id, kind, payload, run_id=run_id)
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
             return
+    now = time.time()
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
         "actor_profile, actor_session_id, boottime, boot_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (task_id, run_id, kind, _json_or_null(payload), int(time.time()), actor_profile, actor_session_id,
+        (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
          boot[0] if boot else None, boot[1] if boot else None),
     )
-    # Append-only mutation journal (card t_357330bf). This is the single choke
+    # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
     # the ~119 call sites. Outside the kanban home on purpose: the 2026-09-21
     # deleter took the whole kanban directory, so a journal inside it would
-    # have died with the data it protects. Best-effort by contract: a journal
-    # failure must never fail the board write.
-    _journal_append(conn, task_id, kind, payload, run_id=run_id)
+    # have died with the data it protects. Best-effort: a journal failure must never fail the board write.
+    _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=now)
 
 
 def _append_deferred_event_once(

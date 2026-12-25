@@ -206,13 +206,22 @@ def _preclone(sb: I.Sandbox, args: list[str], env: dict[str, str]) -> None:
 
 @contextlib.contextmanager
 def world(root: Path, *, base: str, installer_ref: str | None = None,
-          preclone: list[str] | None = None) -> Iterator[World]:
+          preclone: list[str] | None = None, drops: frozenset[str] | None = None) -> Iterator[World]:
     """Serve origin ``main`` at ``base`` over smart HTTP and install from it with the installer
-    of ``installer_ref`` (None: HEAD's). Yields the live ``World``; the server stops on exit."""
+    of ``installer_ref`` (None: HEAD's). Yields the live ``World``; the server stops on exit.
+    ``drops``: serve ``base`` as one commit without these top-level directories (``I.lean_commit``), and
+    install neither browser nor computer-use."""
     root.mkdir(parents=True, exist_ok=True)
     srv_root = root / "srv"
     srv_root.mkdir(exist_ok=True)
     bare = serve_bare(srv_root, REPO, H.WORKTREE, base)
+    flags: list[str] = []
+    if drops is not None:
+        base = I.lean_commit(bare, base, drops)
+        I.git("update-ref", "refs/heads/main", base, cwd=bare)
+        for tag in I.git("tag", cwd=bare).split():  # they would bring the history back
+            I.git("tag", "-d", tag, cwd=bare)
+        flags = ["--skip-browser", "--skip-computer-use"]
     with GitHTTPServer(srv_root) as srv:
         sb = I.new_sandbox(root / "sb")
         url = srv.url(REPO)
@@ -226,7 +235,7 @@ def world(root: Path, *, base: str, installer_ref: str | None = None,
         script.write_text(installer_script(installer_ref), encoding="utf-8")
         # The served repo publishes commits on main and no release tags: install main (N-1's
         # installer ignores the variable and installs main anyway).
-        cp = sb.run(["bash", str(script), "--non-interactive"], timeout=1800, input="",
+        cp = sb.run(["bash", str(script), "--non-interactive", *flags], timeout=1800, input="",
                     env={**sb.env, "HERMES_INSTALL_CHANNEL": "main"})
         assert cp.returncode == 0, f"install ({installer_ref or 'HEAD'} installer, base {base[:12]}) failed:\n{w.diag(cp)}"
         head = w.head()

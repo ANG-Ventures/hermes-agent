@@ -120,8 +120,8 @@ def _turn_texts(runner, session_key: str) -> list:
 _SETTING_NOUNS = {"speed": r"speed|priority|fast mode", "effort": r"reasoning|effort|thinking", "model": r"model"}
 # A whole message that only takes the request back ("don't switch", "no, don't", "/queue edit 1 no, do not change it
 # yet"): it names no setting.
-_BARE_DECLINE = re.compile(LEAD + r"(?:(?:no|wait|actually|sorry|please)[\s,.!]+)*(?:don['\u2019]?t|do not)(?:\s+(?:switch|change))?"
-                           r"(?:[\s,]+(?:(?:to\s+)?(?:it|that|this)|anything|models|yet|now|please))*[\s.!]*$", re.I)
+_BARE_DECLINE = re.compile(LEAD + r"(?:(?:no|wait|actually|sorry|please)[\s,.!]+)*(?:don['\u2019]?t|do not)(?:\s+(?:switch|change|do))?"
+                           r"(?:[\s,]+(?:(?:to\s+)?(?:it|that|this)(?:\s+one)?|anything|models|yet|now|please))*[\s.!]*$", re.I)
 _LEFT_ALONE = re.compile(r"^\s*(?:\w+\s+)?(?:alone|as[- ]is|unchanged|the same)\b", re.I)
 
 

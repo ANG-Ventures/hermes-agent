@@ -46,6 +46,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+@pytest.mark.slow_test(180, reason='a daemon boot and two managed-worker turns: 40 s at load 80, 61 s at load 200')
 @pytest.mark.platforms("linux")
 def test_managed_worker_trims_checkpoints_to_the_configured_max_snapshots(tmp_path):
     root = Path(__file__).resolve().parents[2]

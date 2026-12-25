@@ -8,12 +8,15 @@ import sqlite3
 import threading
 
 import aiohttp
+import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, Model
 from tests.loopback_ports import listen_port
 from tests.waiting import async_wait_until
 
 
+@pytest.mark.slow_test(300, reason="three real gateway boots in sequence (crash, recovery, retry): 46 s on 4 CPUs, "
+                                    "54 s on one, past 60 s on a loaded runner")
 def test_api_crash_queue_and_identified_result_retry(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'

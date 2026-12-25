@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -51,7 +52,7 @@ def test_worker_limit_scales_with_ram_and_respects_enclosing_limits(monkeypatch)
 
 @pytest.mark.platforms("linux")
 @pytest.mark.parametrize("choom", ["works", "refused", "missing"])
-def test_scoped_command_is_preferred_oom_victim_and_always_runs(monkeypatch, tmp_path, choom):
+def test_scoped_command_is_preferred_oom_victim_and_always_runs(monkeypatch, tmp_path, choom, record_property):
     """The built argv really raises the child's score, leaves command and exit code alone, and still
     runs the command where the score cannot be raised. ``systemd-run`` is an exec-in-place stand-in."""
     real_choom = shutil.which("choom")
@@ -90,4 +91,12 @@ def test_scoped_command_is_preferred_oom_victim_and_always_runs(monkeypatch, tmp
     root = str(Path(systemd_scope.__file__).resolve().parents[1])
     served = subprocess.run(server, capture_output=True, text=True, encoding="utf-8", timeout=120,
                             stdin=subprocess.DEVNULL, check=True, env={**os.environ, "PYTHONPATH": root})
-    assert served.stdout.strip() == ("200" if "1000" in (score, inherited) else inherited)
+    # The kernel refuses a score below the one a privileged process last set (500 in our CI containers): then it stays.
+    may_lower = subprocess.run(["/bin/sh", "-c", "echo 1000 >/proc/self/oom_score_adj; echo 200 >/proc/self/oom_score_adj"],
+                               stderr=subprocess.DEVNULL, check=False).returncode == 0
+    lowered = "200" if may_lower else "1000"
+    if "1000" in (score, inherited):  # which branch ran: in the junit of a CI slice, and in the terminal summary
+        record_property("server_oom_score", "lowered to 200" if may_lower else "kernel refused, stays 1000")
+        if not may_lower:
+            warnings.warn("this kernel refuses to lower oom_score_adj: the lowering to 200 was NOT tested here", stacklevel=1)
+    assert served.stdout.strip() == (lowered if "1000" in (score, inherited) else inherited)

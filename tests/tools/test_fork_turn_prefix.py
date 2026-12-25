@@ -473,6 +473,40 @@ def test_busy_wake_after_a_compaction_that_left_no_finished_answer_is_a_fork(tmp
         _close(rec, parent)
 
 
+def test_wake_forks_the_turn_an_adapter_restart_detached(tmp_path):
+    """t_71436b28 (2026-12-24 06:22): a Discord adapter restart cancelled the gateway side of a running turn. The
+    turn ran on and kept the session's lease; the next message put a new agent in the running slot, which waited
+    for that lease with no history. The wake forks the turn that holds the lease.
+    revert-fails: on main resolve_parent polls the waiting agent until its bound."""
+    import asyncio
+
+    from agent.turn_facade_lease import turn_owner
+
+    parent = _parent(tmp_path, "detached")
+    sid = parent.session_id
+    waiting = SimpleNamespace(_session_messages=[], _fork_turn_prefix=None)   # what the new turn's agent holds
+    resolved, children = [], []
+
+    def on_tool(agent, _rnd):
+        with patch.object(ah, "resolve_home", lambda *a: SimpleNamespace(session_key="k", session_id=sid)), \
+                patch.object(ah, "_live_agent", lambda *a: (waiting, True)), \
+                patch.object(ah, "_gateway_stopping", lambda runner: False):
+            resolved.append(asyncio.run(ah.resolve_parent(SimpleNamespace(), {}, wait_s=2)))
+
+    rec = _drive(parent, HIST["control"], [lambda: _tool_use(1), lambda: _anthropic_response("done")], on_tool=on_tool)
+    try:
+        [(view, mode)] = resolved
+        assert mode == "fork" and view.session_id == sid
+        note_main_turn_served_by(view, view.provider, {_POOL_SERVED_BY_HEADER: _SEAT})
+        children.append(_wake_child(view))
+        assert _bytes_equal_to_parent_request(_child_prefix(children[0])[0], rec["sent"][0])[0]
+        assert turn_owner(sid) is None   # released with the lease: a finished turn is no parent
+    finally:
+        for c in children:
+            c.close()
+        _close(rec, parent)
+
+
 # ── addition 2: every exit clears the capture; turn N never serves turn N+1 ─────────────────────────────
 
 

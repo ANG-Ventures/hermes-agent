@@ -608,3 +608,25 @@ def test_review_boundary_contracts(tmp_path, monkeypatch, endpoint, case):
                 portal_tags.reset_conversation_context(tokens[1])
                 portal_tags.reset_affinity_scope(tokens[0])
         assert endpoint_headers == ['kanban:task-7', 'root-7', 'session-7']
+
+
+def test_a_child_from_another_checkout_names_the_version_mismatch(tmp_path, monkeypatch, endpoint, caplog):
+    """t_b3762cd4: the parent holds the module it loaded at boot, the real child reads the checkout as it is now."""
+    from hermes_cli import goal_judge_chain as chain
+    url, calls, replies = endpoint
+    replies['primary'] = '{"verdict":"done","reason":"ok"}'
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    configure(tmp_path, url)
+    monkeypatch.setattr(chain, '_REQUEST_FORMAT', chain._REQUEST_FORMAT + 1)
+    with caplog.at_level('INFO', logger=chain.__name__):
+        verdict, reason, *_ = goals.judge_goal('deliver', 'evidence')
+    assert (verdict, reason) == ('continue', 'goal judge chain failed: version_mismatch')
+    assert caplog.text.count('goal judge attempt:') == 1, 'every rung reads the same checkout: no second try'
+    assert not calls
+
+
+def test_a_request_without_a_format_is_the_first_format(monkeypatch):
+    """Workers booted before the format existed send none; their children must still judge."""
+    from hermes_cli import goal_judge_chain as chain
+    monkeypatch.setattr(chain, '_worker_result', lambda payload: dict(category='ok', content='{}'))
+    assert chain._worker({})['category'] == 'ok'

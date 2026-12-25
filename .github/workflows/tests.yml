@@ -448,6 +448,10 @@ jobs:
             --junit-dir ci-junit --result-file ci-junit/slice-result.json -- -v
         env:
           HERMES_TEST_FILE_TIMEOUT: "600"
+          # Import pytest and the third-party libraries once per slice and fork each
+          # file from there (scripts/run_tests_launch.py): still one process per file,
+          # with its own junit. Rollback, with the slice count: CI_PY_TEST_PLAN=old.
+          HERMES_TEST_FORKSERVER: ${{ vars.CI_PY_TEST_PLAN != 'old' && '1' || '' }}
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
@@ -686,6 +690,45 @@ jobs:
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
 
+  # Tests that need the real discord.py, python-telegram-bot, slack-bolt, mautrix or mem0ai. The slices install none
+  # of them, so these tests skip there. The files are found by what they say they need (scripts/ci/messaging_lane.py),
+  # and a skip that names one of the libraries is RED here.
+  messaging-tests:
+    name: Run tests (messaging libraries)
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '["all", "messaging", "matrix", "mem0", "audio-io"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run the tests that need a messaging library
+        run: |
+          python3 scripts/ci/messaging_lane.py select > "$RUNNER_TEMP/messaging-files.txt"
+          mapfile -t files < "$RUNNER_TEMP/messaging-files.txt"
+          printf '%s\n' "${files[@]}"
+          scripts/run_tests.sh --junit-dir ci-junit "${files[@]}" -- -v
+          python3 scripts/ci/messaging_lane.py check ci-junit
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
+
   e2e:
     needs: [generate, placement]
     if: always() && !cancelled() && needs.generate.result == 'success' && inputs.e2e
@@ -709,9 +752,18 @@ jobs:
     # Blacksmith: the class runs with seccomp/AppArmor unconfined on hosts we live on.
     # The core suites spawn real serve / gateway / tui_gateway / MCP / SQLite
     # writer processes per test; HERMES_TEST_WORKERS below bounds the trees.
-    # One job, not upstream's five slices: the overflow plan and its spend ledger place and
-    # budget exactly one `e2e` job (scripts/ci_overflow_ledger.py), so slices would each
-    # take the reserved runner.
+    # Shards (t_11aa1d99): one 4-vCPU machine took 42-59 min for ~7,500 s of file walls, 3 trees
+    # at a time, and set the length of the whole run. Each I/N shard partitions the suite by the
+    # committed weights (scripts/run_tests_slice_weights.json) through HERMES_TEST_SLICE, so the
+    # split needs no planner job; "messaging" runs the messaging-gated gateway cases alone.
+    # SWITCH: repo var CI_E2E_SHARDS='["1/1"]' restores the single job (1/1 runs everything).
+    # The managed overflow plan and the VM-class lane place and budget exactly ONE e2e job
+    # (scripts/ci_overflow_ledger.py), so those two routes keep the single job.
+    name: e2e (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true' || vars.CI_E2E_VM_ENABLED == 'true' && vars.CI_E2E_VM_ROUTE == 'open') && '["1/1"]' || vars.CI_E2E_SHARDS || '["messaging","1/14","2/14","3/14","4/14","5/14","6/14","7/14","8/14","9/14","10/14","11/14","12/14","13/14","14/14"]') }}
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && (fromJSON(github.event_name == 'merge_group' && vars.CI_OVERFLOW_PLACEMENT_ENABLED == 'true' && needs.placement.result == 'success' && needs.placement.outputs.plan_valid == 'true' && needs.placement.outputs.plan_attempt == format('{0}', github.run_attempt) && needs.placement.outputs.e2e_runs_on || vars.CI_E2E_VM_ENABLED == 'true' && vars.CI_E2E_VM_ROUTE == 'open' && (github.event_name == 'push' || github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","Linux","X64","ace-e2e-vm"]' || (contains(fromJSON(vars.CI_RUNNER_LABELS || '["ubuntu-latest"]'), 'self-hosted') && format('["{0}","X64"]', join(fromJSON(vars.CI_RUNNER_LABELS), '","')) || '["ubuntu-latest"]'))) || 'ubuntu-latest' }}
     # 45, not 30: e2e measured 26 min on GitHub-hosted (#1624 rounds 4-7).
     timeout-minutes: 360  # R1: ceiling, overrun pages (t_48fd37d3)
@@ -773,6 +825,7 @@ jobs:
         # `messaging` extra is absent, which it is in the ordinary `test` slices; this is
         # the only job that installs it. Whole files (run_tests.sh drops ::node selectors),
         # and a skip here is a coverage hole, not a pass: fail on any.
+        if: matrix.shard == 'messaging' || matrix.shard == '1/1'
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/messaging-gateway.log"
@@ -797,14 +850,16 @@ jobs:
         # processes (serve, gateway, tui_gateway, MCP servers, SQLite writers)
         # and must not share interpreter state.
         # tests/e2e/core/upgrade runs in its own job (e2e-upgrade) below.
+        if: matrix.shard != 'messaging'
         run: |
           mapfile -t files < <(find tests/e2e -name 'test_*.py' -not -path 'tests/e2e/core/upgrade/*' | sort)
           # -o faulthandler_timeout=120 (fork, #792): a stalled e2e test dumps
           # every thread's stack to stderr after 120 s, so the per-file
           # SIGKILL and the job timeout below leave evidence instead of a bare
           # "process tree SIGKILL'd". Bare pytest flags pass through the runner.
-          scripts/run_tests.sh --include-integration --split-over 300 "${files[@]}" -o faulthandler_timeout=120
+          scripts/run_tests.sh --include-integration --split-over 120 "${files[@]}" -o faulthandler_timeout=120
         env:
+          HERMES_TEST_SLICE: ${{ matrix.shard }}
           HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # An e2e file is a process tree, not one CPU-bound pytest worker. With
           # 32 files at once the hosted run starved live children before their
@@ -1085,7 +1140,7 @@ jobs:
   # into a visible failure (spec §3.7).
   tests-complete:
     name: Tests complete
-    needs: [generate, placement, test, ptb-tests, e2e, e2e-upgrade-plan, e2e-upgrade]
+    needs: [generate, placement, test, ptb-tests, messaging-tests, e2e, e2e-upgrade-plan, e2e-upgrade]
     if: always()
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -1145,6 +1200,15 @@ jobs:
             exit 1
           fi
           echo "ptb-tests passed"
+      - name: Fail on skipped or failed messaging-library tests
+        env:
+          MESSAGING_RESULT: ${{ needs.messaging-tests.result }}
+        run: |
+          if [ "$MESSAGING_RESULT" != success ]; then
+            echo "::error::messaging-tests result=$MESSAGING_RESULT"
+            exit 1
+          fi
+          echo "messaging-tests passed"
       - name: Fail on skipped or failed e2e-upgrade shards
         # The upgrade shards are gated by inputs.e2e_upgrade (ci.yaml passes
         # the classifier's answer); when they were requested, a skip is a

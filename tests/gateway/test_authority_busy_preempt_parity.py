@@ -106,3 +106,25 @@ async def test_busy_voice_note_interrupts_at_once_in_interrupt_mode(tmp_path, mo
         assert sent, 'no busy ack'
     finally:
         runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', [MessageType.VOICE, MessageType.TEXT])
+async def test_a_follow_up_a_full_queue_refuses_leaves_the_running_turn_alone(tmp_path, monkeypatch, kind):
+    """Prism 2c40cbd8607d: the preempt ran before admission, so a refused message still ended the turn."""
+    from gateway.session_ingress import QUEUE_FULL_REPLY
+    runner, authority, source, agent, sent, _turn = await _setup(tmp_path, monkeypatch, 'interrupt')
+    monkeypatch.setattr(runner, '_pending_event_audio_paths', lambda event: list(event.media_urls))
+    monkeypatch.setattr('persistence.authority.vocabulary.ADMISSION_QUEUE_MAX', 0)
+    monkeypatch.setattr('persistence.sqlite.authority._admission_store.ADMISSION_QUEUE_MAX', 0)
+    voice = tmp_path / 'note.ogg'
+    voice.write_bytes(b'OggS')
+    media = {'media_urls': [str(voice)], 'media_types': ['audio/ogg']} if kind is MessageType.VOICE else {}
+    try:
+        await runner.async_session_store.get_or_create_session(source)
+        reply = await asyncio.wait_for(runner._handle_message(MessageEvent(
+            text='' if media else 'stop that', message_type=kind, source=source, message_id='v3', **media)), 10)
+        assert reply == QUEUE_FULL_REPLY
+        assert agent.interrupts == [] and sent == [] and _admitted(authority) == []
+    finally:
+        runner.session_store.close_all_db_handles()

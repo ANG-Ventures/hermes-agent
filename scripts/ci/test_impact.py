@@ -42,6 +42,9 @@ anchored on ``__file__``): ratchets such as
 can turn them red and no import edge points at them. Leaving them out let
 hermes-agent#1652 pass PR CI (646 files) and fail its own ratchet in two
 merge groups (runs 37094706789, 37096549914), ejecting #1655/#1656 behind it.
+A test that drives a ``scripts/`` or ``.github/`` file holding the walk (imported,
+or named by file name) counts too: ``tests/scripts/test_boundary_lint.py`` leaves the walk to
+``scripts/boundary_lint.py``, so hermes-agent#1419 merged with it red.
 
 Stdlib only: runs in the ``generate`` job before any venv exists.
 """
@@ -95,6 +98,14 @@ _TREE_WALK_RE = re.compile(
 
 def _scans_repo(text: str) -> bool:
     return "__file__" in text and _TREE_WALK_RE.search(text) is not None
+
+
+def _names_file(text: str, names: Iterable[str]) -> bool:
+    """True when ``text`` mentions one of the file names as a whole name."""
+    return any(
+        name in text and re.search(rf"(?<![\w-]){re.escape(name)}(?!\w)", text)
+        for name in names
+    )
 
 
 def _module_name(rel: str) -> str:
@@ -194,6 +205,8 @@ class _Index:
 
     def _build(self) -> None:
         files = sorted(self._walk())
+        # tool scripts that walk the repo: module name -> file name
+        walkers: dict[str, str] = {}
         self.modules = {_module_name(rel) for rel in files}
         for rel in files:
             try:
@@ -224,14 +237,27 @@ class _Index:
                 self.test_text[rel] = text
                 if not any(part in _TEST_SKIP_PARTS for part in rel.split("/")[:-1]):
                     self.test_files.append(rel)
-                    if _scans_repo(text):
-                        self.repo_scanners.append(rel)
             else:
                 refs = set()
                 for node in _module_scope_nodes(tree.body):
                     if isinstance(node, (ast.Import, ast.ImportFrom)):
                         refs |= _refs_from_import(node, package)
                 self.source_refs[mod] = refs
+                # The test runner walks tests/ to discover them; it is no ratchet.
+                # No ``__file__`` needed here: the test may pass the root in.
+                if (
+                    rel.startswith(("scripts/", ".github/"))
+                    and rel != "scripts/run_tests_parallel.py"
+                    and _TREE_WALK_RE.search(text)
+                ):
+                    walkers[mod] = rel.rsplit("/", 1)[-1]
+        self.repo_scanners = [
+            t
+            for t in self.test_files
+            if _scans_repo(self.test_text[t])
+            or not walkers.keys().isdisjoint(self.test_refs[t])
+            or _names_file(self.test_text[t], walkers.values())
+        ]
 
     def affected_modules(self, changed_modules: set[str]) -> set[str]:
         """Changed modules plus every module that imports one at module scope."""

@@ -330,3 +330,30 @@ async def test_owner_reach_sees_an_update_before_admission(monkeypatch):
         assert noted == [501, 501]
     finally:
         await _disconnect(adapter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender,his", [(42, True), (43, False)])
+@pytest.mark.parametrize("field,mime", [("voice", "audio/ogg"), ("audio", "audio/mp4")])
+async def test_owner_reach_counts_a_voice_note_as_the_person_who_sent_it(monkeypatch, tmp_path, field, mime, sender, his):
+    from gateway import owner_reach
+    from tests.gateway.test_owner_reach import Fleet
+    fleet = Fleet(tmp_path)
+    reach = fleet.start()  # its owner is 42
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    await fleet.run(60)
+    await fleet.ask()
+    fleet.clock.now += 5
+    adapter, _ = await _connect(monkeypatch)
+    app = adapter._app
+    try:
+        await app.process_update(Update.de_json({"update_id": 801, "message": {
+            "message_id": 8, "date": 1_700_000_000, "chat": {"id": sender, "type": "private"},
+            "from": {"id": sender, "is_bot": False, "first_name": "A"},
+            field: {"file_id": "f", "file_unique_id": "u", "duration": 3, "file_size": 9000, "mime_type": mime},
+        }}, app.bot))
+    finally:
+        await _disconnect(adapter)
+    assert bool(reach.questions) is not his
+    await fleet.settle()
+    assert fleet.why() == (["owner event: telegram update on default"] if his else [])

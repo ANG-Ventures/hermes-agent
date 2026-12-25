@@ -36,6 +36,7 @@ from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
+from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd
 from terminal_backends.workspace_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
@@ -265,7 +266,7 @@ def _filter_read_blocked_search_results(result, task_id: str = "default", ran_in
 
     Each path is resolved against the task cwd first (search backends may
     return cwd-relative paths; the process cwd can differ), and against ``ran_in``, the directory the
-    search ran in: tasks share one shell, so another task's ``cd`` moves it away from this task's cwd.
+    search ran in, which can differ from the task cwd (``_search_cwd``).
     """
     omitted = 0
 
@@ -1274,6 +1275,33 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         return tool_error(str(e))
 
 
+def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
+    """The directory this task's search runs in: its own, never the one another task's command left the
+    shared shell in. It is the base a relative ``read_file`` path resolves against; in a container, where
+    that base can be a host path the sandbox does not have, the directory the task's next terminal command
+    would run in. The shared shell's directory only when the task has no known absolute one."""
+    from tools.terminal_tool import (  # health: allow PLC0415 -- the file tools load without it, like every import of it here
+        _get_env_config, _resolve_command_cwd, resolve_task_overrides, session_cwd_key)
+
+    config, overrides = _get_env_config(), resolve_task_overrides(task_id)
+    env_type = task_env_type(config, overrides)
+    if not _file_ops_uses_host_paths(ops) and _is_container_backend(env_type):
+        mounted = getattr(ops.env, "host_cwd", None)
+        start = overrides.get("cwd")
+        if not start or _is_unusable_container_cwd(start, mounted_host=mounted):
+            start = config["cwd"]
+        cwd = _resolve_command_cwd(workdir=None, default_cwd=start, session_key=session_cwd_key(task_id),
+                                   env_type=env_type, mounted_host=mounted, env=ops.env)
+        if cwd.startswith("/"):
+            return cwd
+    try:
+        cwd = str(_resolve_path_for_task(".", task_id))
+    except (OSError, ValueError, RuntimeError):
+        return ops.shell.cwd
+    # A sandbox path is absolute without a drive letter, also when this host is Windows.
+    return cwd if cwd.startswith("/") or os.path.isabs(cwd) else ops.shell.cwd
+
+
 def search_tool(pattern: str, target: str = "content", path: str = ".",
                 file_glob: str | None = None, limit: int = 50, offset: int = 0,
                 output_mode: str = "content", context: int = 0,
@@ -1328,7 +1356,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = ops.shell.cwd  # read once: another task's ``cd`` can move the shared shell at any moment
+        ran_in = _search_cwd(ops, task_id)
         with hold_cwd(ops.shell, ran_in):
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,

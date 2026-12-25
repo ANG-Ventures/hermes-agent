@@ -319,7 +319,7 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
               help="Skip auto-injection of AGENTS.md, SOUL.md, .cursorrules, memory, and preloaded skills. Combine with --ignore-user-config for a fully isolated run.")
     inherited(chat_parser, "--safe-mode", action="store_true", default=SUPPRESS,
               help="Troubleshooting mode: disable ALL customizations — user config, AGENTS.md/memory injection, plugins, and MCP servers (implies --ignore-user-config and --ignore-rules). Use to isolate whether a problem comes from your setup or from Hermes itself.")
-    add("--source", default=None,
+    add("--source", default=None, type=_session_source,
         help="Session source tag for filtering (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists.")
     inherited(chat_parser, "--tui", action="store_true", default=SUPPRESS,
               help="Launch the modern TUI instead of the classic REPL")
@@ -330,6 +330,14 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
     inherited(chat_parser, "--dev", dest="tui_dev", action="store_true", default=SUPPRESS,
               help="With --tui: run TypeScript sources via tsx (skip dist build)")
     return chat_parser
+
+
+def _session_source(value: str) -> str:
+    """``--source``: an empty value (an unset shell variable) is refused, never taken as "no label"."""
+    if value.strip():
+        return value
+    from gateway.session_policy import CLIENT_LABEL_RULE
+    raise argparse.ArgumentTypeError(f"{value!r} is not a session source: {CLIENT_LABEL_RULE}")
 
 
 def _plugin_command_install_hint(prog: str, value: str):

@@ -484,6 +484,7 @@ def _preview_restart_history(messages: list[dict] | None, max_messages: int = 24
     app/cwd/port from the bare URL): last ``max_messages`` back to the last user turn, tool
     results truncated to ``max_tool_chars``. ``messages`` is a snapshot the caller owns (the
     legacy session's history taken under its ``history_lock``, or the owner's stored transcript)."""
+    from session_rules.turns import drop_stale_api_content
     history = list(messages or [])
     if not history:
         return []
@@ -499,6 +500,7 @@ def _preview_restart_history(messages: list[dict] | None, max_messages: int = 24
         content = copy.get("content")
         if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_tool_chars:
             copy["content"] = content[:max_tool_chars] + f"\n... (truncated, original {len(content)} chars)"
+            drop_stale_api_content(copy)  # replay would send the whole sidecar
         trimmed.append(copy)
     return trimmed
 

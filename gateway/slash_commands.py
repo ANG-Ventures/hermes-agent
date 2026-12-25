@@ -22,7 +22,7 @@ from typing import Any, Optional, Union
 
 from agent.i18n import t
 from agent.prepared_compaction import hand_over
-from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
+from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, save_mutes, set_chat_mute
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
@@ -1229,24 +1229,24 @@ class GatewaySlashCommandsMixin(
 
         While muted, the gateway drops this chat's inbound conversational messages
         deterministically (no agent turn, no tokens, no reply); slash commands always
-        pierce it. A bare ``/mute`` toggles; ``/mute 30m|2h|1d`` (bare number =
-        minutes) mutes for that long, replacing any current mute.
+        pierce it. A bare ``/mute`` toggles; ``/mute 30m|2h|1d`` (bare number = minutes) replaces any mute.
         """
         key, arrived = self._voice_key_for_source(event.source), event._received_at
         arg = event.get_command_args().strip().lower()
         self._flush_chat_text_batch(event, key)
 
         if not arg and clear_chat_mute(key, at=arrived):
+            await asyncio.to_thread(save_mutes)
             return t("gateway.mute.unmuted")
 
         ok, duration_seconds = parse_mute_duration(arg)
         if not ok:
             return t("gateway.mute.usage")
 
-        entry = set_chat_mute(key, duration_seconds, at=arrived)
-        if duration_seconds is not None:
-            return t("gateway.mute.muted_timed", remaining=format_remaining(entry))
-        return t("gateway.mute.muted_indefinite")
+        entry = set_chat_mute(key, duration_seconds, at=arrived)  # in force before the await below
+        await asyncio.to_thread(save_mutes)
+        return (t("gateway.mute.muted_indefinite") if duration_seconds is None
+                else t("gateway.mute.muted_timed", remaining=format_remaining(entry)))
 
     def _flush_chat_text_batch(self, event: MessageEvent, mute_key: str) -> None:
         """A text batch never spans a ``/mute`` toggle: the chat's text still waiting for its quiet
@@ -1711,7 +1711,8 @@ class GatewaySlashCommandsMixin(
             # Preview the model the next turn runs: the turn's own resolver (session /model >
             # channel_overrides > config.yaml); an unresolvable route still previews the config model.
             try:
-                preview_model, _ = self._resolve_session_agent_runtime(source=event.source, user_config=user_config)
+                preview_model, _ = await asyncio.to_thread(  # off-loop: may probe a local model server
+                    self._resolve_session_agent_runtime, source=event.source, user_config=user_config)
             except Exception:  # health: allow BLE001 -- a broken route must not break /footer on
                 logger.debug("Footer preview: session runtime unresolvable", exc_info=True)
                 preview_model = _resolve_gateway_model(user_config)
@@ -2712,8 +2713,9 @@ class GatewaySlashCommandsMixin(
                 # compacted in place (compression.in_place / #38763: same id,
                 # transcript replaced with the compacted set).
                 new_session_id = tmp_agent.session_id
-                rotated = new_session_id != session_entry.session_id
-                _old_session_id = session_entry.session_id
+                # Against the session this agent compressed: the live entry may have moved since.
+                rotated = new_session_id != _compress_sid
+                _old_session_id = _compress_sid
                 _in_place = bool(getattr(tmp_agent, "_last_compaction_in_place", False))
                 # Did the compressor produce a compacted list whose DB persist
                 # was rolled back (locked/contended state.db, FK error, ENOSPC)?
@@ -2770,7 +2772,7 @@ class GatewaySlashCommandsMixin(
                     # stale token count. False = a /resume or /new moved the route mid-summary, so the
                     # child stays a durable continuation but this chat is not repointed at it.
                     _adopted = await self._persist_manual_compression(
-                        tmp_agent, session_entry, source, compressed)
+                        tmp_agent, session_entry, source, compressed, started_id=_compress_sid)
                 else:
                     # Distinguish the two very different reasons this branch is
                     # reached, because they send a triager to opposite places:
@@ -4518,7 +4520,7 @@ class GatewaySlashCommandsMixin(
             return t("gateway.merge.no_new_turns")
 
         from persistence.conversation.messages import NewMessage
-        summarizer = self._build_merge_summarizer()
+        summarizer = await asyncio.to_thread(self._build_merge_summarizer)
         summary = None
         if summarizer is not None:
             try:

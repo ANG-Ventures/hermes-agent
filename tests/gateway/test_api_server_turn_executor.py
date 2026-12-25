@@ -6,6 +6,7 @@ turns hold that pool, every /api/sessions read queues behind a whole turn.
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,3 +83,26 @@ async def test_cancel_as_the_worker_starts_keeps_its_live_count(monkeypatch):
     assert await asyncio.to_thread(ran.wait, 5)
     wait_until(lambda: api_runs.api_worker_live_count() == before, timeout=5, what="the worker released its count")
     executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_an_api_run_builds_its_agent_inside_the_requests_context():
+    """The build moved to a worker thread; the request's context variables (session, platform) go with it."""
+    import contextlib
+    import contextvars
+    from gateway.platforms.api_server_runs import _build_run_agent
+
+    request = contextvars.ContextVar("request", default=None)
+    seen = []
+
+    class Server:
+        _profile_scope = staticmethod(lambda profile: contextlib.nullcontext())
+
+        def _create_agent(self, **_kwargs):
+            seen.append((request.get(), threading.current_thread() is threading.main_thread()))
+            return "agent"
+
+    request.set("req-1")
+    run = SimpleNamespace(request_profile=None, agent_kwargs={})
+    assert await _build_run_agent(Server(), run, asyncio.get_running_loop()) == "agent"
+    assert seen == [("req-1", False)]

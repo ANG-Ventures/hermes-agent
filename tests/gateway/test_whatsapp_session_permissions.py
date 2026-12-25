@@ -56,7 +56,11 @@ def _connectable_adapter(host, tmp_path, monkeypatch):
     from plugins.platforms.whatsapp import adapter as wa
 
     monkeypatch.setattr(wa, "find_node_executable", lambda name: sys.executable)
-    monkeypatch.setattr(wa.asyncio, "to_thread", AsyncMock(return_value=True))  # preflight + reaps
+
+    async def to_thread(func, *args, **kwargs):  # preflight + reaps are stubbed; the log open is real
+        return func(*args, **kwargs) if func is wa._open_bridge_log else True
+
+    monkeypatch.setattr(wa.asyncio, "to_thread", to_thread)
     monkeypatch.setattr(wa, "_write_bridge_pidfile", lambda *args: None)
     adapter = wa.WhatsAppAdapter.__new__(wa.WhatsAppAdapter)
     adapter.platform, adapter.config = Platform.WHATSAPP, MagicMock(extra={})

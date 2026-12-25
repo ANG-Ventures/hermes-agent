@@ -184,7 +184,9 @@ def media_part_token_cost(part: Any) -> int:
         pages = pdf_page_count(_decode_media_payload(part) or b"")
         return pages * _DOCUMENT_TOKENS_PER_PAGE if pages else _DOCUMENT_PART_TOKENS
     if part_type in _AUDIO_PART_TYPES:
-        seconds = audio_duration_seconds(_decode_media_payload(part) or b"")
+        from agent.media_input import mp3_part_seconds
+
+        seconds = audio_duration_seconds(_decode_media_payload(part) or b"") or mp3_part_seconds(part)
         if seconds:
             return max(1, int(seconds * _AUDIO_TOKENS_PER_SECOND))
         return _AUDIO_PART_TOKENS

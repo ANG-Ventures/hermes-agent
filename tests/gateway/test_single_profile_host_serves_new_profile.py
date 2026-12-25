@@ -6,6 +6,7 @@ response" (#141623). The creator's ``rescan-profiles`` signal (and the 30 s watc
 it from the SAME process: no restart, no drain, and unscoped secret reads fail closed from then on.
 """
 import asyncio
+import json
 import os
 import shutil
 import threading
@@ -269,6 +270,36 @@ async def test_a_blocked_new_profile_is_served_once_the_blocker_clears(standalon
     own["coder"] = False
     result = await runner.reconcile_served_profiles(reason="watcher")
     assert result["added"] == ["coder"] and restarts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argv, on_demand", [
+    (["hermes", "gateway", "run", "--sessions-only"], True), (["hermes", "gateway", "run"], False)],
+    ids=["on-demand", "full"])
+async def test_a_boot_beside_an_on_demand_gateway_multiplexes_once_it_ends(standalone_host, monkeypatch, argv, on_demand):
+    """Prism 8e38a32f12fc: a default gateway started while a one-shot's on-demand gateway was still up
+    stayed standalone until its next restart, though that gateway ends itself when idle. A full gateway
+    its owner runs is a choice: its end must not make this one take the profile over."""
+    from gateway.config import load_gateway_config
+    from hermes_cli.gateway_multiplex_mode import ON_DEMAND_GATEWAYS_REASON, resolve_multiplex_mode
+
+    runner, home, restarts = standalone_host
+    coder = _mkprofile(home, "coder")
+    (coder / "gateway.pid").write_text(json.dumps({"pid": os.getpid(), "argv": argv}), encoding="utf-8")
+    own = {"coder": True}
+    monkeypatch.setattr(gm, "_live_gateway_pid", lambda h: os.getpid() if own.get(
+        hermes_constants.profile_name_for_home(h)) else None)
+    decision = resolve_multiplex_mode(load_gateway_config())
+    assert not decision.enabled and (decision.reason == ON_DEMAND_GATEWAYS_REASON) is on_demand
+    write_runtime_status(gateway_state="running", multiplex_standalone_reason=decision.reason, served_profiles=[])
+    flush_runtime_status()
+    result = await runner.reconcile_served_profiles(reason="watcher")
+    assert result["multiplex"] is False and not is_multiplex_active()
+
+    own["coder"] = False
+    (coder / "gateway.pid").unlink()
+    result = await runner.reconcile_served_profiles(reason="watcher")
+    assert result["added"] == (["coder"] if on_demand else []) and restarts == []
 
 
 @pytest.mark.asyncio

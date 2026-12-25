@@ -9,7 +9,9 @@ while the indicator is on; turning it off puts the captured text back on the nex
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -20,6 +22,7 @@ logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
 _STATE_FILE = "telegram_status_description.json"
 _TELEGRAM_SHORT_DESCRIPTION_CAP = 120
+_SAVE_LOCK = threading.Lock()
 
 
 def _state_path(adapter: TelegramAdapter) -> Path:
@@ -36,9 +39,16 @@ def _captures(adapter: TelegramAdapter) -> dict:
     return read_json_or_empty(_state_path(adapter))
 
 
-def _write_captures(adapter: TelegramAdapter, data: dict) -> None:
+def _save_entry(adapter: TelegramAdapter, key: str, entry: Optional[dict]) -> None:
+    """Store one bot's entry (``None`` forgets it). Blocking, so called in a worker thread; it re-reads the
+    file under the lock, so two bots of one home saving at once keep both entries."""
     from utils import atomic_json_write
-    atomic_json_write(_state_path(adapter), data)
+    with _SAVE_LOCK:
+        data = _captures(adapter)
+        data.pop(key, None)
+        if entry is not None:
+            data[key] = entry
+        atomic_json_write(_state_path(adapter), data)
 
 
 def _status_text(adapter: TelegramAdapter, online: bool) -> str:
@@ -57,22 +67,19 @@ async def _capture_original(adapter: TelegramAdapter, bot: Any) -> None:
     in BotFather since the last run replaces the old capture; text Hermes wrote never does. Raises
     when the read or the save fails, and the caller then writes no status text this run."""
     live = getattr(await bot.get_my_short_description(), "short_description", "") or ""
-    data = _captures(adapter)
-    entry = data.get(_bot_key(bot)) or {}
+    entry = _captures(adapter).get(_bot_key(bot)) or {}
     if not _is_ours(adapter, entry, live):
         entry["original"] = live
     # Record every text before it is written, so a crash between the save and the write still
     # leaves a live text this file names as ours.
     entry["written"] = sorted({*entry.get("written", ()), _status_text(adapter, True), _status_text(adapter, False)})
-    data[_bot_key(bot)] = entry
-    _write_captures(adapter, data)
+    await asyncio.to_thread(_save_entry, adapter, _bot_key(bot), entry)
 
 
 async def _restore_original(adapter: TelegramAdapter, bot: Any) -> None:
     """Indicator off: put the captured text back once and forget it, unless the operator replaced
     the status text in BotFather since; their newer text is kept."""
-    data = _captures(adapter)
-    entry = data.get(_bot_key(bot))
+    entry = _captures(adapter).get(_bot_key(bot))
     if not isinstance(entry, dict):
         return
     live = getattr(await bot.get_my_short_description(), "short_description", "") or ""
@@ -80,8 +87,7 @@ async def _restore_original(adapter: TelegramAdapter, bot: Any) -> None:
     if isinstance(original, str) and _is_ours(adapter, entry, live):
         await bot.set_my_short_description(short_description=original[:_TELEGRAM_SHORT_DESCRIPTION_CAP])
         logger.info("[%s] status_indicator is off: restored the bot's own short description", adapter.name)
-    del data[_bot_key(bot)]
-    _write_captures(adapter, data)
+    await asyncio.to_thread(_save_entry, adapter, _bot_key(bot), None)
 
 
 async def set_status_indicator(adapter: TelegramAdapter, online: bool) -> None:
