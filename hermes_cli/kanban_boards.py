@@ -23,15 +23,16 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
 
 
 def _board_task_counts(slug: str) -> dict[str, int]:
-    """``{status: count}`` for a board. Safe to call on an empty DB."""
+    """``{status: count}`` for a board. Safe to call on an empty DB.
+
+    Reads the board's own file: ``kanban_db_path(slug)`` returns the ``HERMES_KANBAN_DB`` pin,
+    so in a worker or delegation session every row showed the pinned board's counts (t_3cdba016)."""
     try:
-        # Called once per board by ``boards list`` — enumeration, not addressing.
-        # The extent covers ``connect_closing`` too, which re-resolves the path.
-        with kb.enumerating_boards():
-            if not kb.kanban_db_path(board=slug).exists():
-                return {}
-            with kbc.connect_closing(board=slug) as conn:
-                rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
+        path = kb._board_db_path_ignoring_pin(slug)
+        if not path.exists():
+            return {}
+        with kbc.connect_closing(path, readonly=True) as conn:
+            rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
     except Exception:
         return {}
@@ -58,6 +59,7 @@ def _cmd_boards_list(args: argparse.Namespace) -> int:
     # the loop body keeps any future per-board call added here covered by construction.
     for b in kb.enumerating_each(boards):
         b["is_current"] = (b["slug"] == current)
+        b["db_path"] = str(kb._board_db_path_ignoring_pin(b["slug"]))
         b["counts"] = _board_task_counts(b["slug"])
         b["total"] = sum(b["counts"].values())
     if _json_out(args, boards):
