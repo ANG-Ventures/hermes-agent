@@ -43,7 +43,7 @@ class _Provider(BaseHTTPRequestHandler):
     def log_message(self, *_a):
         pass
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         self.rfile.read(int(self.headers.get("content-length") or 0))
         if "chat/completions" not in self.path:
             self.send_response(404)
@@ -188,7 +188,6 @@ def test_killing_a_queued_one_shot_leaves_the_other_clients_turn_running(tmp_pat
         wait(lambda: handler.hits and admissions(), "the first turn is at the model")
         second = client("second", "--resume", admissions()[0][2])
         wait(lambda: [row[0] for row in admissions()] == ["started", "queued"], "the second prompt is queued")
-        time.sleep(0.5)  # the receipt reaches the second client
         second.terminate()
         second.wait(timeout=10)
         wait(lambda: admissions()[1][:2] == ("terminal", "cancelled"), "the killed client's prompt is withdrawn")

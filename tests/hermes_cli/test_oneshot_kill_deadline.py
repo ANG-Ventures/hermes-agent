@@ -60,7 +60,7 @@ def _kill(mode, grace, *repeats):
         begin = time.monotonic()
         proc.terminate()
         for delay in repeats:
-            time.sleep(delay)
+            time.sleep(delay)  # health: allow HX013 -- the gap between two kills is what is tested
             proc.terminate()
         proc.wait(timeout=20)
         return proc.returncode, time.monotonic() - begin, proc.stdout.read().splitlines()

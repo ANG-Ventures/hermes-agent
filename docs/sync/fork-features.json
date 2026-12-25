@@ -9323,7 +9323,7 @@
       "gateway/session_authority.py",
       "agent/turn_finalizer.py",
       "tui_gateway/contracts/canonical.py",
-      "tui_gateway/contracts/canonical_sessions.py"
+      "tui_gateway/contracts/canonical_*.py"
     ],
     "why": "Fleet jobs read terminal_error to tell a killed run from a stopped or crashed one. The 2026-12-23 parity merge moved one-shot turns into the gateway, which was never told the signal: `chat -Q` rows lost signal_15, and a stream-json or -z run that had started its own gateway left no turns row at all. The merge edited the test to accept it. On a merge keep terminal_error on prompt.cancel end to end (client, contract, AuthorityConnection.cancel, SessionAuthority.interrupt stamp), never session.interrupt from a killed client (its generation can be another client's turn), and _stop_turn_on_kill in GatewayChatView.run; never drop signal_15 from the assertion. Cards t_b687e9bd, t_9eec4972.",
     "lifecycle": "fork-permanent",
