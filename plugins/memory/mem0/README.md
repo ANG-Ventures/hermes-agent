@@ -338,8 +338,11 @@ started whatever the store does (its sockets are shut down then). Only the turn 
 the circuit breaker: a search nobody waited for changes nothing. The gbrain document block is
 searched after the turn from that turn's message, kept for that (non-empty) session id only, never
 waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
-its first and last 2,000. Removing the key or setting it false restores the previous-message lookup;
-both keys are read when the provider is built, so a change needs a gateway restart.
+its first and last 2,000. `prefetch_query_chars` (default 0 = off) makes the automatic lookup send only that many leading
+characters; `mem0_search` is not affected. Hindsight cuts a query at 500 tokens and answers a query it had to cut
+through its slower stock pipeline, so 1400 (under 500 tokens for 81 of the 83 long messages measured) keeps
+long messages on the fast path. Removing the key or setting it false restores the previous-message lookup;
+all these keys are read when the provider is built, so a change needs a gateway restart.
 
 ### Validate every mem0.json
 

@@ -124,6 +124,10 @@ _QUERY_CAP_HALF = 2000
 # Current-turn recall (t_0b8b363a): the turn waits at most this long, from the moment the search
 # starts, for its own mem0 search. mem0.json prefetch_wait_s.
 _PREFETCH_WAIT_DEFAULT_S = 1.5
+# mem0.json prefetch_query_chars (0 = off): an automatic recall sends at most this many leading
+# characters. Hindsight cuts a query at 500 tokens, and its fast path declines a query it had to cut
+# (t_fbeb9f50: 83 of 253 searches, 9 of the 10 timeouts), so a message cut here first stays on that path.
+_PREFETCH_QUERY_CHARS_DEFAULT = 0
 # The document block is warmed from the previous message; one line says so to the model.
 _DOCS_PREVIOUS_LABEL = "(Matched to an earlier message, not this one.)"
 
@@ -947,6 +951,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # initialize() reads true from the config.
         self._prefetch_current_turn = False
         self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
+        self._prefetch_query_chars = _PREFETCH_QUERY_CHARS_DEFAULT
         # No table of turn searches: each turn holds its own _TurnSearch handle. This counts
         # the workers running, for the in-flight cap.
         self._turn_lock = threading.Lock()
@@ -1527,6 +1532,10 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_wait_s = _wait if math.isfinite(_wait) and _wait > 0 else _PREFETCH_WAIT_DEFAULT_S
         except (TypeError, ValueError):
             self._prefetch_wait_s = _PREFETCH_WAIT_DEFAULT_S
+        try:
+            self._prefetch_query_chars = max(0, int(self._config.get("prefetch_query_chars", 0)))
+        except (TypeError, ValueError, OverflowError):
+            self._prefetch_query_chars = _PREFETCH_QUERY_CHARS_DEFAULT
         with self._prefetch_lock:
             self._docs_warm.clear()
             self._docs_ready.clear()
@@ -2312,7 +2321,7 @@ class Mem0MemoryProvider(MemoryProvider):
         _bound = {"deadline": deadline} if deadline is not None and isinstance(
             client, _DirectRestMem0Client) else {}
         response = client.search(
-            query=query, filters=self._read_filters(), rerank=_pf_rerank,
+            query=query[:self._prefetch_query_chars or None], filters=self._read_filters(), rerank=_pf_rerank,
             rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
             keyword_search=self._keyword_search, top_k=5, **_bound)
         self._observe_rerank_response(response, requested=_pf_rerank)
