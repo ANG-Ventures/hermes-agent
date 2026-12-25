@@ -556,9 +556,9 @@ _TURN_STATE: dict[str, Any] = {
     # Activity tracking (API call / tool / stream chunk) for the gateway timeout handler and
     # "still working" notifications. Named provenances are stamped only by compression writers.
     "_last_activity_ts": lambda: time.time(),
-    # Previous-activity timestamp for the idle-compaction gap, stamped by a driver that resets
-    # _last_activity_ts before the turn (the gateway). Consumed (one-shot) by build_turn_context.
+    # Previous-activity clock for the idle-compaction gap, from a driver that resets _last_activity_ts; one-shot.
     "_idle_gap_anchor_ts": None,
+    "_idle_compaction_in_background": False,  # True (the gateway): idle compaction never runs at turn start
     "_last_activity_desc": "initializing",
     "_last_activity_provenance": ActivityProvenance.UNKNOWN,
     "_session_activity_last_persist_mono": SESSION_ACTIVITY_PERSIST_NEVER,  # rate-limits durable SessionDB stamps

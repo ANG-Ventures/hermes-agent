@@ -5,7 +5,9 @@ cached chat whose prompt-cache edge claimed nothing, and an agent-cache eviction
 chat runs through that same job (one per session key, the shared semaphore, the manual-compression
 pipeline with its lease, fence and claim gate) as :data:`IDLE_ACTION`; :func:`idle_admitted` re-checks the
 turn-start idle gates on the stored transcript before anything is summarised. So the summary is ready
-when the user comes back instead of running in front of their first message.
+when the user comes back instead of running in front of their first message. A chat that comes back without
+one (a restart dropped its agent) is answered as it is and is due here again after its next quiet stretch:
+a gateway turn never starts an idle compaction (``agent._idle_compaction_in_background``).
 """
 
 from __future__ import annotations

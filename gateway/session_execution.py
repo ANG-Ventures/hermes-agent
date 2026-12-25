@@ -297,4 +297,5 @@ class GatewaySessionAgentMixin:
         # The chat's idle policy (a channel override, else the global key), read every turn: a cached
         # agent keeps whatever its build saw, and the background idle run reads this value.
         agent.compression_idle_compact_after_seconds = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
+        agent._idle_compaction_in_background = True  # never in front of the reply (gateway/run_watchers_idle.py)
         return agent, found.reused

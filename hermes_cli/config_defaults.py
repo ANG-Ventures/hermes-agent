@@ -821,8 +821,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # global value). The <512K floor (0.75) still applies raise-only on top.
         "model_thresholds": {},
         # Opt-in idle compaction (0 = off): a session resuming after this many idle seconds compacts up
-        # front, before the first reply. Time-based complement to `threshold`; skipped when already at/below
-        # threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
+        # front, before the first reply (the gateway: in the background, never before a
+        # reply). Time-based complement to `threshold`; skipped when already at/below threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
         "idle_compact_after_seconds": 0,
         # -- Context-engine plugin knobs -------------------------------
         # Read by the LCM plugin's own config loader
