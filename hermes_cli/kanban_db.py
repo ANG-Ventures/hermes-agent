@@ -75,6 +75,7 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
 
@@ -6962,10 +6963,9 @@ def create_task(
                     if not branch_name:
                         branch_name = _project_branch_name(project_obj, task_id, title)
 
-                # Placeholder-assignee lint for worker-minted cards: a human /
-                # operator lane ('apollo', 'human:x', 'default', ...) is never
-                # spawnable for a worker's child. Ruled-parent children ride
-                # the parent's lane; anything else falls back to
+                # Placeholder-assignee lint for worker-minted cards: a human / operator lane
+                # ('apollo', 'human:x', 'default', ...) is never spawnable for a worker's child.
+                # Ruled-parent children ride the parent's lane; anything else falls back to
                 # kanban.default_assignee or the create is refused.
                 from . import kanban_worker_policy as _kwp_lint
 
@@ -6981,7 +6981,7 @@ def create_task(
                 )
                 if assignee_err:
                     raise ValueError(assignee_err)
-                assignee = _canonical_assignee(assignee) if assignee else assignee
+                assignee = dispatchable_assignee(assignee, no_worker=bool(no_worker))
                 # Research / measure / review cards: no outside publish (t_20466ca9). Judged on the FINAL
                 # (post-remap) assignee and the final body (Prism a7ab844551c2).
                 from hermes_cli.kanban_publish_line import add_no_publish_line
@@ -7907,7 +7907,7 @@ def assign_task(
     :class:`NoWorkerFlagSet` — ``operator`` does not bypass it. Only
     ``worker_ok=True`` does, and it clears the flag (``no_worker_cleared``).
     """
-    profile = _canonical_assignee(profile)
+    profile = dispatchable_assignee(profile)
     refusal = _no_worker_refusal(conn, task_id, profile)
     if refusal and not worker_ok:
         raise NoWorkerFlagSet(refusal)
@@ -11612,10 +11612,10 @@ def reassign_task(
     an irreversible effect that already fired must not take its own receipt
     down with it.
 
-    The ``no_worker`` refusal (:class:`NoWorkerFlagSet`) is checked BEFORE
-    the reclaim, so a refused reassign never signals a live worker.
+    The ``no_worker`` and unknown-assignee refusals are checked BEFORE the
+    reclaim, so a refused reassign never signals a live worker.
     """
-    refusal = _no_worker_refusal(conn, task_id, _canonical_assignee(profile))
+    refusal = _no_worker_refusal(conn, task_id, dispatchable_assignee(profile))
     if refusal and not worker_ok:
         raise NoWorkerFlagSet(refusal)
     # Flagship assignee gate BEFORE the reclaim, for the same reason: a refused
