@@ -12,8 +12,12 @@ This process then:
 2. builds the lane argv from ``worker_command`` (a list of strings; the
    placeholders ``{task_id}``, ``{workspace}`` and ``{tests_cmd}`` are
    substituted per argument), taking the test command from the card body's
-   single ``Test command: `...``` line;
-3. runs the lane, heartbeating the card while it works;
+   single ``Test command: `...``` line, empty when it has none
+   (``foreign_lane.require_tests_cmd: true`` refuses such a card);
+3. runs the lane, heartbeating the card while it works. A run placed on a
+   pool host (``foreign_lane.pool_host: true``) runs there over one ssh
+   connection: the lane's own ``--export-job`` reads this machine, and its
+   ``--job`` works the card on the host and prints the same receipt;
 4. reads the receipt (the lane's last stdout line) and makes its ``handback``
    board call, unchanged, through the same tool handler a shim would call;
 5. blocks the card itself when the lane exits without a usable receipt
@@ -61,6 +65,16 @@ def _profile_config(profile_home: Optional[str]) -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
+def _lane(profile_home: Optional[str]) -> dict:
+    lane = _profile_config(profile_home).get("foreign_lane")
+    return lane if isinstance(lane, dict) else {}
+
+
+def runs_on_pool(profile_home: Optional[str]) -> bool:
+    """``foreign_lane.pool_host: true``: the dispatcher may place this profile's lane on a pool host."""
+    return _lane(profile_home).get("pool_host") is True
+
+
 def worker_command(profile_home: Optional[str]) -> Any:
     """The raw ``foreign_lane.worker_command`` value, or None when unset.
 
@@ -68,11 +82,7 @@ def worker_command(profile_home: Optional[str]) -> Any:
     malformed value still goes native so the card blocks with the reason,
     rather than silently running the LLM shim the operator switched off.
     """
-    lane = _profile_config(profile_home).get("foreign_lane")
-    if not isinstance(lane, dict):
-        return None
-    value = lane.get("worker_command")
-    return value or None
+    return _lane(profile_home).get("worker_command") or None
 
 
 def tests_command(body: str) -> tuple[Optional[str], str]:
@@ -97,6 +107,21 @@ def build_argv(template: Any, *, task_id: str, workspace: str, tests_cmd: Option
     return argv
 
 
+def host_argv(argv: list[str], task_id: str) -> list[str]:
+    """ssh argv that runs the lane's ``--job`` form on the placed host, from the host's own copy of the skill."""
+    from hermes_cli.kanban_loop_stub import placed_ssh_argv
+
+    path = next((a.partition("/skills-shared/")[2] for a in argv if a.endswith(".py")), "")
+    if not path:
+        raise ValueError("foreign_lane.worker_command runs no script under skills-shared, so no pool host has it")
+    # The task assignment is spelled out: fleet-worker-shell picks the session's TMPDIR from it.
+    return placed_ssh_argv(
+        f"export HERMES_KANBAN_TASK={shlex.quote(task_id)}; "
+        'for p in python3 "$HOME"/.hermes-worker/hermes-cli/gen-*/venv/bin/python; do "$p" -c "import yaml" 2>/dev/null && '
+        f'exec "$p" "$HOME/.hermes-worker/skills-shared/"{shlex.quote(path)} --job; done; '
+        'echo "setup: no python with PyYAML on $(uname -n)" >&2; exit 2')
+
+
 def parse_receipt(stdout_text: str) -> Optional[dict]:
     for line in reversed(stdout_text.splitlines()):
         line = line.strip()
@@ -117,6 +142,7 @@ def _tool_call(tool: str, args: dict) -> tuple[bool, str]:
         "kanban_request_review": kt._handle_request_review,
         "kanban_block": kt._handle_block,
         "kanban_heartbeat": kt._handle_heartbeat,
+        "kanban_comment": kt._handle_comment,
     }[tool]
     raw = handler(dict(args))
     try:
@@ -136,6 +162,13 @@ def _block(reason: str) -> bool:
     return ok
 
 
+def _keep_message(text: Any) -> None:
+    """The worker's last message as a card comment: a block has no room for it."""
+    if text:
+        ok, detail = _tool_call("kanban_comment", {"task_id": os.environ["HERMES_KANBAN_TASK"], "body": str(text)})
+        _log(f"board kanban_comment ok={ok}: {detail}")
+
+
 def _log(msg: str) -> None:
     print(f"[native-worker] {msg}", flush=True)
 
@@ -152,6 +185,7 @@ def handback(receipt: Optional[dict], rc: Optional[int], stderr_tail: str) -> bo
                       f"only {', '.join(HANDBACK_TOOLS)} are")
     args = {k: v for k, v in args.items() if k != "task_id"}  # always this worker's own card
     if tool == "kanban_block":
+        _keep_message(hb.get("comment"))
         args.setdefault("kind", "needs_input")
         if args["kind"] == "needs_input" and isinstance(args.get("reason"), str):
             from hermes_cli.kanban_human_ask import shaped_for_machine
@@ -162,6 +196,7 @@ def handback(receipt: Optional[dict], rc: Optional[int], stderr_tail: str) -> bo
         return True
     if tool == "kanban_block":
         return False
+    _keep_message(args.get("summary"))
     return _block(f"native worker: board refused {tool}: {detail}")
 
 
@@ -204,7 +239,8 @@ def run() -> int:
     tests_cmd = None
     if isinstance(template, list) and any("{tests_cmd}" in str(a) for a in template):
         tests_cmd, why = tests_command(task.body or "")
-        if tests_cmd is None:
+        if tests_cmd is None and (len(_TEST_CMD_RE.findall(task.body or "")) or
+                                  _lane(os.environ.get("HERMES_HOME")).get("require_tests_cmd") is True):
             return 0 if _block(f"native worker: {why}") else 1
     try:
         argv = build_argv(template, task_id=task_id, workspace=workspace, tests_cmd=tests_cmd)
@@ -217,11 +253,31 @@ def run() -> int:
     env.pop("PYTHONPATH", None)
     env["KFL_SHIM_PID"] = str(os.getpid())  # the lane's watchdog anchor (run_lane find_shim)
 
+    from hermes_cli.kanban_worker_hosts import LOCAL_HOST_NAME, PLACEMENT_ENV
+
+    placed = json.loads(os.environ.get(PLACEMENT_ENV) or "{}").get("host")
+    job = None
+    if placed and placed != LOCAL_HOST_NAME:
+        made = subprocess.run([*argv, "--export-job"], stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                              text=True, encoding="utf-8", errors="replace", timeout=300, check=False)
+        sys.stdout.write(made.stderr)
+        if made.returncode != 0 or not made.stdout.strip():
+            why = (made.stderr.strip().splitlines() or ["no output"])[-1]
+            return 0 if _block(f"native worker: no job for {placed} (rc={made.returncode}): {why}") else 1
+        job = made.stdout.strip().splitlines()[-1]
+        try:
+            argv = host_argv(argv, task_id)
+        except ValueError as exc:
+            return 0 if _block(f"native worker: setup: {exc}") else 1
+
     _log(f"lane argv: {shlex.join(argv)}")
     started = time.time()
     err_file = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen(argv, cwd=workspace or None, stdin=subprocess.DEVNULL,
+        # A placed workspace exists only on its host. stdin stays open for the whole run: the lane there ends
+        # when it closes, so a stopped or killed worker leaves nothing running.
+        proc = subprocess.Popen(argv, cwd=None if job else workspace or None,
+                                stdin=subprocess.PIPE if job else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=err_file, env=env, text=True,
                                 encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -255,6 +311,12 @@ def run() -> int:
 
     reader = threading.Thread(target=_pump, daemon=True)
     reader.start()
+    if job:
+        try:
+            proc.stdin.write(job + "\n")
+            proc.stdin.flush()
+        except OSError:
+            pass  # the connection is gone: its exit code says so below
     rc = proc.wait()
     # A grandchild the lane left behind (tmux server, a harness tool) may still
     # hold the pipe; the receipt was written before the lane exited.
@@ -265,7 +327,11 @@ def run() -> int:
     if stderr_text:
         sys.stdout.write(stderr_text)
     _log(f"lane exited rc={rc} after {time.time() - started:.1f}s")
-    return 0 if handback(parse_receipt("".join(out_lines)), rc, stderr_text) else 1
+    receipt = parse_receipt("".join(out_lines))
+    if job and rc == 255 and receipt is None:
+        _log(f"connection to {placed} lost: no board write, the dispatcher retries this card")
+        return 1
+    return 0 if handback(receipt, rc, stderr_text) else 1
 
 
 def main() -> int:

@@ -1004,7 +1004,7 @@ A card can be worked by a coding harness other than Hermes. The assignee picks t
 | `opencode-worker` | OpenCode | LLM shim | `cliproxy:gpt-6-luna` | Live (t_e2f3590d). |
 | `pi-worker` | Pi | LLM shim | `cliproxy:gpt-6-luna` | Live (t_a1c6bc3d). |
 
-A foreign-lane card must name one test command in its body, as a single line ``Test command: `<cmd>` ``, and its workspace must be a git worktree on the card's branch. Otherwise the card blocks at once, for example `native worker: card names no test command` or `lane exited rc=2 without reporting ... is not a git worktree` (both seen on live runs on 2026-09-29).
+A foreign-lane card may name one test command in its body, as a single line ``Test command: `<cmd>` ``; the lane then runs it after the harness. Its workspace must be a git worktree on the card's branch, or the body must have a `Repo: owner/name` line for the lane to clone. `foreign_lane.require_tests_cmd: true` makes the native runner block a card that names no test command, as it did before.
 
 **Model and effort.** `set-model` works on these cards the same way, with three differences:
 
@@ -1031,6 +1031,8 @@ foreign_lane:
   worker_command: [/usr/bin/python3, <skill>/scripts/run_lane_tui.py,
                    --task-id, "{task_id}", --workspace, "{workspace}", --tests-cmd, "{tests_cmd}"]
 ```
+
+`foreign_lane.pool_host: true` lets the dispatcher place a `worker_command` profile's cards on a pool host; without it they always run on the dispatcher's machine. The runner stays here as the worker process. It runs `worker_command` once with `--export-job`, sends the JSON line that prints to the same script on the host (its copy under `~/.hermes-worker/skills-shared`, called with `--job`), and makes the board call from the receipt that comes back. A lost connection writes nothing to the board, and the dispatcher retries the card.
 
 `foreign_lane.shim_model_cap` (t_ba8e22f6, also deployed) keeps a shim on a cheaper model when a card is pinned to Opus. It matters only on profiles that still run a shim.
 
