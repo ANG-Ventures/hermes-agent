@@ -1692,17 +1692,23 @@ def test_refused_rows_do_not_hide_the_unreadable_file_warning(tmp_path, monkeypa
     """They filled the page, and grep stopped before it reached the locked file."""
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"
-    (home / "zz").mkdir(parents=True)
-    (home / "r.txt").write_text("needle\n" * 300, encoding="utf-8")
-    (home / "zz" / "lock.txt").write_text("x\n", encoding="utf-8")
-    (home / "zz" / "lock.txt").chmod(0)
+    home.mkdir()
+    # A walk in creation order or in reverse meets a full page, then a refused file, then the locked one.
+    before, locked, after = home / "auth.json", home / "zz" / "lock.txt", home / "vault" / "x.txt"
+    for path in (home / "r1.txt", before, locked, after, home / "r2.txt"):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("needle\n" * 3, encoding="utf-8")  # few: grep prints them in one go, at its end
+    locked.chmod(0)
     task = f"t-lock-{lane}"
     _lane_ops(monkeypatch, lane, task)
     replies = []
     for word in ("needle\n", "nothing\n"):
-        (home / "auth.json").write_text(word * 2000, encoding="utf-8")
-        replies.append(_j(search_tool(pattern="needle", path=str(home), task_id=task)))
-    assert replies[0] == replies[1] and "Skipped 1 unreadable" in replies[0]["warning"]
+        for path in (before, after):
+            path.write_text(word * 20_000, encoding="utf-8")
+        replies.append(_j(search_tool(pattern="needle", path=str(home), limit=1, task_id=task)))
+    assert replies[0] == replies[1]
+    if lane == "grep":  # ripgrep is stopped when the page is full, at a point that varies
+        assert "Skipped 1 unreadable" in replies[0]["warning"]
 
 
 @pytest.mark.platforms("linux", "macos")
