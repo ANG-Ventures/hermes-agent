@@ -391,15 +391,15 @@ gateway:
 ```
 
 - Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
-  So does input from the desktop app, web dashboard, CLI or API server. What a client sends by itself does not count, and
-  neither does a request that was refused. Opening a chat in the terminal or web dashboard without typing does not count.
+  Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
+  the API server cancels nothing, unless it answers the question itself.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
 - Open questions are kept in memory: a restart forgets them. If a gateway on the host restarted, reconnected or
   stopped reporting since the question, nothing is sent.
-- Nothing is sent either while a gateway runs a platform that cannot report every inbound event. Discord, Telegram,
-  Matrix, the API server and webhooks can; Discord cannot while the bot is in a voice channel,
-  and Telegram cannot in [webhook mode](telegram.md#webhook-mode). Discord, Telegram and
-  Matrix each need an id in `owner_ids` if a gateway uses them.
+- Nothing is sent either while a gateway runs a platform from `owner_ids` that is down or cannot report every inbound
+  event. Discord, Telegram and Matrix can; Discord cannot while the bot is in a voice channel, and Telegram cannot in
+  [webhook mode](telegram.md#webhook-mode). A platform without an id is ignored: a message from him there does not stop
+  a text or call. A gateway that runs no platform with an id is ignored as a whole.
 - iMessages and SMS from him count when the host keeps a text store (`var/text-portal/text.db` under the root home).
   `imessage` then needs his phone number with country code and the e-mail address of his Apple account. Nothing is sent
   while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind. A text can take a minute to
@@ -412,7 +412,7 @@ gateway:
 - A message he sends that has not reached the gateway when the send starts can cross with the text or call, and so can
   an answer or an `OFF` file that comes after the send has started. `hermes chat -q` and deleting a Discord message do
   not count as activity.
-- Silence counts only up to the last confirmed read of every platform. While one is stalled, nothing is sent. Telegram
+- Silence counts only up to the last confirmed read of every platform in `owner_ids`. While one is stalled, nothing is sent. Telegram
   in webhook mode cannot confirm this, so nothing is sent while a gateway uses it.
 
 `owner_ids` is read from the root `config.yaml` when each gateway starts.

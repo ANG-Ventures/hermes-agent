@@ -144,22 +144,68 @@ async def test_an_owner_event_on_another_gateway_cancels_for_good(fleet, wait):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("beats", [True, False])
-async def test_a_live_gateway_without_a_chat_platform_counts_too(fleet, beats):
-    """Desktop, web and CLI input reaches such a gateway. Without a beat from it, whether he typed there is unknown."""
+@pytest.mark.parametrize("serves", [False, True])
+@pytest.mark.parametrize("life", ["up", "frozen", "restarted", "first start", "gone"])
+async def test_a_gateway_counts_only_with_a_platform_that_has_an_owner_id(fleet, life, serves):
+    """momus: only an API server, started for a few minutes at any time."""
+    def momus():
+        adapters = {Platform.API_SERVER: HEARS, **({Platform.TELEGRAM: HEARS} if serves else {})}
+        reach, tick = fleet.start("momus"), OwnerReach.tick
+        reach.tick = lambda *_: tick(reach, *owner_reach._intake(_runner(adapters), IDS))
+        return reach
+
     fleet.start()
-    _peer_state(fleet, "daedalus", platforms={})
-    if beats:
-        peer = fleet.start("daedalus")
+    if life != "first start":
+        momus()
+        _peer_state(fleet, "momus")
     await fleet.run(60)
     await fleet.ask()
     await fleet.run(60)
-    if beats:
-        assert fleet.why() == []
-        peer.saw("local", "message")
-    await fleet.run(3600)
-    assert fleet.sent == []
-    assert fleet.why()[0].startswith("owner event: local message on daedalus" if beats else "unknown: ")
+    if life in ("restarted", "first start"):
+        fleet.gateways.pop("momus", None)
+        _peer_state(fleet, "momus", pid=os.getpid() if life == "first start" else -1, gateway_state="starting")
+        await fleet.run(TEXT_AFTER_S)
+        assert fleet.sent == [] and fleet.why() == []  # not known yet whether it counts
+        _peer_state(fleet, "momus", gateway_state="running")
+        momus()
+    elif life == "gone":
+        del fleet.gateways["momus"]
+        _peer_state(fleet, "momus", alive=False, updated_at="2100-01-01T00:00:00+00:00")
+    await fleet.run(TEXT_AFTER_S + 60, skip={"momus"} if life == "frozen" else ())
+    assert [kind for kind, *_ in fleet.sent] == ([] if serves and life != "up" else ["text"])
+    assert [why.split(":")[0] for why in fleet.why()] == (["unknown"] if serves and life != "up" else [])
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_starts_while_the_slot_is_taken_holds_the_send(fleet, monkeypatch):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    reserve = reach._reserve
+
+    def slow(*args):
+        _peer_state(fleet, "momus", gateway_state="starting")
+        return reserve(*args)
+
+    monkeypatch.setattr(reach, "_reserve", slow)
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert fleet.sent == [] and reach.questions
+    _peer_state(fleet, "momus", alive=False)
+    monkeypatch.setattr(reach, "_reserve", reserve)
+    await fleet.run(60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
+async def test_input_on_a_platform_without_an_owner_id_cancels_nothing(fleet, monkeypatch):
+    """Such input names nobody: a script's API request looks like him."""
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    await fleet.run(60)
+    await fleet.ask()
+    owner_reach.saw_request({"method": "prompt.submit", "params": {"text": "hi"}})
+    owner_reach.saw_http("POST", "/v1/chat/completions")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
 
 
 @pytest.mark.asyncio
@@ -503,15 +549,16 @@ def _runner(adapters, states=None, profiles=None):
 HEARS, DEAF = SimpleNamespace(intake_age=0.0), SimpleNamespace(intake_age=None)
 
 
-def test_only_a_gateway_whose_every_platform_reports_is_certain():
+def test_only_a_gateway_whose_every_platform_with_an_owner_id_reports_is_certain():
     def deaf(runner, ids):
         return owner_reach._intake(runner, ids)[0]
 
     assert deaf(_runner({Platform.DISCORD: HEARS, Platform.API_SERVER: HEARS}), IDS) == ""
     assert deaf(_runner({}), IDS) == ""  # desktop, web and CLI only
     assert deaf(_runner({Platform.DISCORD: DEAF}), IDS) == "discord intake not certain"
-    assert deaf(_runner({Platform.MATRIX: HEARS}), IDS) == "no owner id for matrix"
-    assert deaf(_runner({Platform.RELAY: HEARS}), IDS) == "no owner id for relay"
+    assert deaf(_runner({Platform.DISCORD: HEARS, Platform.LOCAL: DEAF, Platform.MATRIX: DEAF}), IDS) == ""
+    assert deaf(_runner({Platform.DISCORD: HEARS}, {"api_server": "unavailable", "matrix": "retrying"}), IDS) == ""
+    assert deaf(_runner({}, {"discord": "retrying"}), IDS) == "discord is retrying"
     assert deaf(_runner({}, {"telegram": "retrying"}), IDS) == "telegram is retrying"
     assert deaf(_runner({}, {"telegram": "unavailable"}), IDS) == "telegram is unavailable"
 
@@ -581,9 +628,9 @@ async def test_activity_from_before_the_question_does_not_cancel_it(fleet):
     await fleet.run(60)
     await fleet.ask()
     await fleet.run(30)
-    reach.saw("local", "at the computer", 45)
+    reach.saw("discord", "typing", 45)
     assert reach.questions
-    reach.saw("local", "at the computer", 5)
+    reach.saw("discord", "typing", 5)
     assert not reach.questions
     await fleet.settle()
 

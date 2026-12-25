@@ -4,14 +4,15 @@ Silence is decided on inbound events as they arrive, never from the chat stores:
 all happen later and lose what he sent. Any event from the owner on any gateway cancels every open question for good.
 
 Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
-Telegram's ``process_update``, Matrix's raw /sync answer. Desktop, web, CLI and the API server name no person, so they
-report once the caller is authorized, and only what a client does not send by itself (``owner_reach_requests``).
-An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown". His iMessages and SMS reach no
+Telegram's ``process_update``, Matrix's raw /sync answer. Only
+platforms with an entry in ``owner_ids`` count: any other (desktop, web, CLI, API server, webhook) neither blocks a
+send nor cancels one. An adapter with an entry and no such place keeps ``intake_age`` None: its gateway is "unknown". His iMessages and SMS reach no
 gateway: they are read from the host's text store before every text and call (``owner_reach_texts``).
 
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
-event there. A text or call needs every live gateway on this host to have been read up to the due time. A gateway that
+event there. A text or call needs every live gateway on this host that runs such a platform to have been read up to
+the due time; while one still starts, it waits. A gateway that
 restarted, reconnected or does not report since the question was asked means "unknown", and so does a clock set back.
 Unknown means no text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its
 text can go out early.
@@ -57,7 +58,6 @@ HOLD_S = 15 * 60  # how long such a text may wait before it is dropped
 TEXTS_A_DAY = 8  # calls have no cap of their own: each needs its own delivered text
 MAX_CHARS = {"text": 400, "call": 300}  # get_attention.py's own limits
 DOOR_TIMEOUT_S = {"text": 1000, "call": 1200}  # above get_attention.py's own bounds
-NAMES_NOBODY = frozenset({"api_server", "webhook"})  # their requests carry no person to match with owner_ids
 # /api/ws reports per request, in tui_gateway/ws.py. The other three carry no key he pressed.
 _QUIET_SOCKETS = frozenset({"/api/ws", "/api/pub", "/api/events", "/api/audio/speak-stream"})
 _REFUSED = frozenset({2, 3})  # get_attention.py exit codes: nothing was sent
@@ -115,6 +115,7 @@ class OwnerReach:
         self.questions: dict[str, _Question] = {}
         self.listening_since: Optional[float] = None
         self.deaf = "just started"  # why it last was not listening
+        self.serves = False  # a platform with an owner id has run in this process, or should have
         self.last_event: Optional[dict] = None
         self._clock_offset = clock() - monotonic()
         self._read_until = 0.0
@@ -132,6 +133,8 @@ class OwnerReach:
 
     def saw(self, platform: str, kind: str, idle: float = 0.0) -> None:
         """The owner did something, ``idle`` seconds ago."""
+        if platform not in self.owner_ids:
+            return
         self._check_clock()
         now = self.clock()
         at = now - idle
@@ -200,15 +203,16 @@ class OwnerReach:
 
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
 
-    async def tick(self, deaf: str, age: float = 0.0) -> None:
+    async def tick(self, deaf: str, age: Optional[float] = 0.0) -> None:
         """``deaf`` and ``age``: see ``_intake``."""
         self._check_clock()
+        self.serves = self.serves or bool(deaf) or age is not None
         if deaf:
             self.gap(deaf)
         elif self.listening_since is None:
             self.listening_since = self.clock()
         # What was read by now may still wait for its handler, behind this tick. By the next tick it has run.
-        self._heard_until, self._read_until = self._read_until, self.clock() - age
+        self._heard_until, self._read_until = self._read_until, self.clock() - (age or 0.0)
         await self._beat()
         for q in list(self.questions.values()):
             if q.busy:
@@ -238,28 +242,33 @@ class OwnerReach:
         return (why or ("" if ats else "unknown: no gateway reports")), min(ats, default=0.0)
 
     def _gateway_beat(self, home: Path, q: _Question) -> float | str | None:
-        """Up to when the gateway has handled its events, a reason to drop ``q``, or None when it was down all along."""
+        """Up to when the gateway has handled its events, a reason to drop ``q``, or None when it does not count:
+        down all along, or without a platform that has an owner id."""
         from gateway.status import (
             live_gateway_pid_for_home, normalize_updated_at, read_runtime_status, runtime_status_pid_is_live)
         name = "default" if home == self.root else home.name
         own = name == self.profile
         path = home / "gateway_state.json"
         state = read_runtime_status(path)
+        beat_path = self._beat_path(name)
+        beat = json.loads(beat_path.read_text(encoding="utf-8-sig")) if beat_path.exists() else None
         if not own:
+            if (state and state.get("gateway_state") == "starting" and runtime_status_pid_is_live(state)
+                    and (beat is None or beat["pid"] != state["pid"])):
+                return 0.0  # its first beat tells whether it counts: wait for that
+            if beat and not beat.get("serves", True):
+                return None
             if state is None:
                 if path.exists():
                     return f"unknown: {name} has an unreadable state file"
-                beat_path = self._beat_path(name)
-                reported = beat_path.exists() and json.loads(
-                    beat_path.read_text(encoding="utf-8-sig"))["at"] > q.since - BEAT_STALE_S
+                reported = beat and beat["at"] > q.since - BEAT_STALE_S
                 alive = reported or live_gateway_pid_for_home(home)
                 return f"unknown: {name} runs without a state file" if alive else None
             if not runtime_status_pid_is_live(state):
                 stamp = normalize_updated_at(state.get("updated_at"))
                 down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.since - BEAT_STALE_S
                 return None if down_before else f"unknown: {name} stopped after the question"
-        beat = json.loads(self._beat_path(name).read_text(encoding="utf-8-sig"))
-        if beat["pid"] != (state["pid"] if state and not own else os.getpid()) or abs(self.clock() - beat["at"]) > BEAT_STALE_S:
+        if beat is None or beat["pid"] != (state["pid"] if state and not own else os.getpid()) or abs(self.clock() - beat["at"]) > BEAT_STALE_S:
             return f"unknown: {name} does not report"
         event = beat["owner"]
         if event and event["at"] >= q.since:
@@ -303,13 +312,16 @@ class OwnerReach:
                 await self._drop(q, why)
                 return
             self._check_clock()
-            why, _ = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
+            why, heard_until = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
             with self._close_lock:  # worded only now: some of its questions may have been closed meanwhile
                 is_open, text = self._open(q), _one_line(q.text, MAX_CHARS[kind])
             if why or not is_open:
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
                 await self._drop(q, why)
                 return
+            if heard_until < q.due:
+                await self._log(f"{kind}_refused", q.key, why="a gateway started just before the send")
+                return  # the next tick decides again
             rc, out = await self._door(kind, q, text, send)
             result = next((line for line in reversed(out.splitlines()) if line.startswith("RESULT:")), "")
             await asyncio.to_thread(  # not ``_log``: without this row the question goes no further
@@ -359,7 +371,8 @@ class OwnerReach:
     async def _beat(self) -> None:
         self._beats += 1
         beat = {"pid": os.getpid(), "n": self._beats, "at": self.clock(), "heard_until": self._heard_until,
-                "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event}
+                "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event,
+                "serves": self.serves}
         try:
             await asyncio.to_thread(self._write_beat, beat)
         except OSError:  # raised out of ``tick``, it would restart the watcher, which forgets every question
@@ -607,8 +620,9 @@ def configured_owner_ids() -> dict[str, frozenset[str]]:
     return {str(p): frozenset(map(str, v if isinstance(v, list) else [v])) for p, v in ids.items() if v}
 
 
-def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, float]:
-    """``(why this gateway may be missing something the owner does or "", seconds since all its input was read)``."""
+def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[float]]:
+    """``(why this gateway may be missing something the owner does or "", seconds since all its input was read)``.
+    Only platforms with an owner id count; without one the seconds are None."""
     primary = runner._primary_profile_name or "default"
     for name in runner._served_profile_homes or {}:
         if name != primary and (name not in runner._profile_configs or runner._profile_configs[name].yaml_unreadable
@@ -617,17 +631,17 @@ def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, float]:
     states = [runner._primary_platform_states()]
     states += [runner._secondary_platform_states(name) for name in runner._profile_adapters.keys() | runner._profile_failed_platforms.keys()]
     for name, state in (item for s in states for item in s.items()):
-        if state in ("retrying", "unavailable"):
+        if name in ids and state in ("retrying", "unavailable"):
             return f"{name} is {state}", 0.0
-    oldest = 0.0
+    oldest = None
     for adapters in (runner.adapters, *runner._profile_adapters.values()):
         for platform, adapter in adapters.items():
-            if platform.value not in ids and platform.value not in NAMES_NOBODY:
-                return f"no owner id for {platform.value}", 0.0
+            if platform.value not in ids:
+                continue
             age = adapter.intake_age
             if age is None or age > BEAT_STALE_S:
                 return f"{platform.value} intake not certain", 0.0
-            oldest = max(oldest, age)
+            oldest = max(oldest or 0.0, age)
     return "", oldest
 
 
