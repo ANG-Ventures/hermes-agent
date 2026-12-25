@@ -37,7 +37,8 @@ from tools.builtin.files.models import (
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
 from tools.builtin.files.fuzzy import (
     boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
-from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
+from tools.builtin.files.lint import (
+    LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS, _refuse_introduced_json_constant)
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_judged, parse_v4a_patch
 from tools.builtin.files import native as _native_io
@@ -187,40 +188,6 @@ def _split_segments(output: str, sentinel: str) -> list[str]:
     always ``sentinel + "\n"`` on its own line; the text after the final sentinel
     is the status segment."""
     return output.split(sentinel + "\n")
-
-
-def _json_nonstandard_constant(text: str) -> Optional[str]:
-    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
-    else None. ``json.loads`` accepts these JavaScript extensions by default."""
-    if "NaN" not in text and "Infinity" not in text:
-        return None
-    found: list[str] = []
-
-    def note_constant(value: str) -> float:
-        found.append(value)
-        return float("nan")
-
-    try:
-        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
-    except (ValueError, RecursionError):  # unparseable text has no constant to report
-        return None
-    return found[0] if found else None
-
-
-def _refuse_introduced_json_constant(path: str, content: str,
-                                     pre_content: Optional[str]) -> Optional[WriteResult]:
-    """Refuse a JSON write that INTRODUCES a nonstandard constant (strict JSON
-    consumers reject them). A file that already holds one keeps accepting
-    unrelated edits, which is why the lenient syntax gate can't do this check."""
-    constant = _json_nonstandard_constant(content)
-    if constant is None:
-        return None
-    if pre_content is not None and _json_nonstandard_constant(pre_content) is not None:
-        return None
-    return WriteResult(error=(
-        f"Refusing to write '{path}': candidate content uses {constant}, which is "
-        "not valid JSON. The file was NOT created or modified. Use null or a "
-        "string instead and retry."))
 
 
 # ``(shell, directory)`` inside ``hold_cwd``. A context variable, because threads share one Shell.

@@ -1143,11 +1143,11 @@ def _any_read_refused(path_to_resolved: dict) -> bool:
 
 
 _REFUSED_REASON = (
-    "The read rules refuse the content of a file in it, so the cause is not given. It can be old text that is not there "
-    "or is there more than once, new text that is already there, or a result that breaks the file's format. Patch the "
-    "other files in a separate call to see their errors.")
-_WITHHELD = ("The reply does not quote this patch's files or say how the text matched: the read rules refuse the content "
-             "of one of them, or a link leads to it. Ask the user to check that file if the edit has to be confirmed.")
+    "The read rules refuse the content of a file in it, so what went wrong there is not given. It can be old text that is "
+    "not there or is there more than once, new text that is already there, or a result that breaks the file's format. "
+    "Errors in the text of the other files are listed.")
+_WITHHELD = ("The reply does not show a diff or say how the text matched: the read rules refuse the content "
+             "of one of the patch's files, or a link leads to it. Ask the user to check that file if the edit has to be confirmed.")
 
 
 def _only_applied_or_not(result: PatchResult, header_refused: bool) -> PatchResult:

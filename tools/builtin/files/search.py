@@ -722,6 +722,14 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
+def _file_facts(found: Any) -> Any:
+    """What a read found out about the file, without its name: the bytes of ``_read_exact_bytes``, or the fields
+    of a ``ReadResult``."""
+    if isinstance(found, tuple):
+        return found[0]
+    return found.content, found.file_size, found.is_binary, found._too_large  # not_found: a dangling link is there
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -1232,19 +1240,21 @@ class Searcher:
         return plain() and not self.read_refused(path) and plain()
 
     def read_judged(self, path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
-        """``read(path)``, and whether to keep that file's text private: the read rules refuse it, or a link leads
-        to it, which can point elsewhere just while it is read (``patch_tool`` has resolved the links there were).
-        Asked before and after the read, and on both spellings a mounted path has."""
+        """``read(path)``, and whether to keep that file's text private: the read rules refuse it. Asked before and
+        after the read, and on both spellings a mounted path has. A link can lead elsewhere just while it is read
+        (``patch_tool`` has resolved the links there were), so the file it was seen to lead to is judged and read
+        too: any other text is private."""
         spellings = {path, self.shell.expand_path(path)}
-
-        def private(spelling: str) -> bool:
-            native = os.path.normpath(self.shell.native_path(spelling))
-            linked = self.shell.host_fs and os.path.normcase(os.path.realpath(native)) != os.path.normcase(native)
-            return linked or self.read_refused(spelling)
-
-        before = any(map(private, spellings))
+        native = os.path.normpath(self.shell.native_path(path))
+        real = os.path.realpath(native) if self.shell.host_fs else native
+        linked = os.path.normcase(real) != os.path.normcase(native)
+        if linked:
+            spellings.add(real)
+        private = any(map(self.read_refused, spellings))
         found = read(path)
-        return found, before or any(map(private, spellings))
+        if linked and not private and not getattr(found, "is_image", False):  # known by its name alone, not read
+            private = _file_facts(found) != _file_facts(read(real))
+        return found, private or any(map(self.read_refused, spellings))
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal

@@ -7,6 +7,7 @@ import contextlib
 import difflib
 import inspect
 import ntpath
+import os
 import posixpath
 import re
 from dataclasses import dataclass, field
@@ -16,7 +17,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, NamedTuple
 if TYPE_CHECKING:  # annotations only; the real import is per-call in apply_v4a_operations
     from tools.builtin.files.models import PatchResult
 
-from tools.builtin.files.models import PatchResult, WriteResult, _ending_of_line_at
+from tools.builtin.files.lint import _refuse_introduced_json_constant
+from tools.builtin.files.models import PatchResult, ReadResult, WriteResult, _ending_of_line_at
+
+_NO_CHANGES = "Patch contains no changes (only context lines were provided)"
 
 
 class PatchShape(Enum):
@@ -385,7 +389,7 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any, path_r
                 pending_content[_overlay_key(op.file_path, file_ops)] = '\n'.join(
                     line.content for hunk in op.hunks for line in hunk.lines if line.prefix == '+')
     if not errors and real_change_count == 0:
-        errors.append("Patch contains no changes (only context lines were provided)")
+        errors.append(_NO_CHANGES)
     return errors
 
 
@@ -485,12 +489,14 @@ class JudgedReads:
         self.refused: set[str] = set()
         self.files: dict[str, list[str]] = {"modified": [], "created": [], "deleted": []}
         self._found: dict[str, tuple] = {}
+        self._first: dict[str, Any] = {}  # what each file held before the patch: validation reads them all
 
     def read_file_raw(self, path: str) -> Any:
         result, refused = self._file_ops.searcher.read_judged(path, self._file_ops.read_file_raw)
         if refused:
             self.refused.add(path)
         self._found[path] = self._state(result)
+        self._first.setdefault(_overlay_key(path, self._file_ops), result)
         return result
 
     @staticmethod
@@ -534,6 +540,57 @@ class JudgedReads:
         moves = any(op.operation is OperationType.MOVE for op in operations)
         return {op.file_path for op in operations} if self.refused and moves else self.refused
 
+    def reasons(self, operations: list[PatchOperation], path_reasons: list[str]) -> list[str]:
+        """Why a patch with a refused file failed, as far as that can be said: ``path_reasons``, and the errors of
+        the operations that share no path with a refused file. Those are tried alone, in memory, on the text the
+        files had before the patch: whatever the refused file holds, the answer is the same."""
+        def keys(op: PatchOperation) -> set[str]:
+            return {_overlay_key(path, self._file_ops) for path in (op.file_path, op.new_path) if path}
+
+        private, known = {_overlay_key(path, self._file_ops) for path in self.refused}, 0
+        while known != len(private):  # a Move ties two paths together
+            known = len(private)
+            private.update(*(keys(op) for op in operations if keys(op) & private))
+        ordinary = [op for op in operations if not keys(op) & private]
+        names = tuple(f"{path}: " for op in ordinary for path in (op.file_path, op.new_path) if path)
+        error = apply_v4a_operations(ordinary, _InMemory(self._file_ops, self._first)).error if ordinary else None
+        rows = [row.removeprefix("  • ") for row in (error or "").split("\n") if row.startswith("  • ")]
+        return [*(reason for reason in path_reasons if not reason.startswith(names)),
+                *(row for row in rows if row != _NO_CHANGES)]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._file_ops, name)
+
+
+class _InMemory:
+    """The ``file_ops`` of a patch that is only tried: it starts from ``files`` (by overlay key) and changes a copy."""
+
+    def __init__(self, file_ops: Any, files: Mapping[str, Any]) -> None:
+        self._file_ops = file_ops
+        self._files = dict(files)
+
+    def read_file_raw(self, path: str) -> Any:
+        return self._files[_overlay_key(path, self._file_ops)]
+
+    def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+        """Refuses the text that the real ``write_file`` refuses before it writes."""
+        full = self._file_ops._expand_path(path)
+        ext = os.path.splitext(full)[1].lower()
+        refused = (self._file_ops._reject_unencodable(full, content)
+                   or self._file_ops._fail_closed_syntax_error(full, ext, content)
+                   or (_refuse_introduced_json_constant(full, content, pre_content) if ext == ".json" else None))
+        if refused is None:
+            self._files[_overlay_key(path, self._file_ops)] = ReadResult(content=content)
+        return refused or WriteResult()
+
+    def delete_file(self, path: str) -> WriteResult:
+        self._files[_overlay_key(path, self._file_ops)] = ReadResult(error=f"File not found: {path}", not_found=True)
+        return WriteResult()
+
+    def move_file(self, src: str, dst: str) -> WriteResult:
+        self._files[_overlay_key(dst, self._file_ops)] = self.read_file_raw(src)
+        return self.delete_file(src)
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._file_ops, name)
 
@@ -544,6 +601,8 @@ def apply_judged(operations: list[PatchOperation], file_ops: Any) -> PatchResult
     judged = JudgedReads(file_ops)
     try:
         result = apply_v4a_operations(operations, judged)
+        if judged.refused and result.error:
+            result._path_reasons = judged.reasons(operations, result._path_reasons)
     except Exception:
         if not judged.refused:
             raise

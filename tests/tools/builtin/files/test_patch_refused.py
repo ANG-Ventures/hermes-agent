@@ -217,6 +217,100 @@ def test_a_patch_cut_short_keeps_its_file_lists(work, monkeypatch, lane):
 
 
 @LANES
+def test_a_link_to_an_ordinary_file_gets_the_usual_reply(work, lane):
+    """No file here is refused by the read rules, so nothing is withheld and every reason is given."""
+    ok, link, plain = work / "ok.txt", work / "oklink", work / "plain.txt"
+    ok.write_text("fine\n", encoding="utf-8")
+    plain.write_text("a\n", encoding="utf-8")
+    link.symlink_to("ok.txt")
+    drop, miss = f"*** Delete File: {link}", _update(plain, "-nope\n+x")
+    for body, reason in (((drop, miss), f"{plain}: hunk 1 (no hint) not found"),
+                         ((f"*** Move File: {plain} -> {link}",), f"{link}: destination already exists")):
+        reply = _v4a(*body)
+        assert reason in reply["error"] and "read rules" not in json.dumps(reply), reply
+    gone = work / "gone"
+    gone.symlink_to("nowhere")
+    reply = _v4a(f"*** Delete File: {gone}", miss)
+    assert "not found for deletion" in reply["error"] and "read rules" not in json.dumps(reply), reply
+    reply = _v4a(f"*** Move File: {link} -> {work / 'l2'}", _update(plain, "-a\n+b"))
+    assert reply["success"] and "+b" in reply["diff"] and "_withheld" not in reply, reply
+    reply = _v4a(f"*** Delete File: {work / 'l2'}")
+    assert reply["success"] and "-fine" in reply["diff"] and "_withheld" not in reply, reply
+    assert ok.read_text(encoding="utf-8") == "fine\n" and not os.path.lexists(work / "l2")
+
+
+@LANES
+def test_the_other_files_of_a_patch_keep_their_errors(work, lane):
+    """They are the same whether a guess about the refused file is right or wrong, and name nothing from it."""
+    env, plain, bad, blob, folder = (work / name for name in (".env", "plain.txt", "bad.json", "blob.txt", "dir"))
+    plain.write_text("a\na\n", encoding="utf-8")
+    bad.write_text("{}\n", encoding="utf-8")
+    blob.write_bytes(bytes(range(256)) * 8)
+    folder.mkdir()
+    cases = {
+        _update(plain, "-nope\n+x"): f"{plain}: hunk 1 (no hint) not found",
+        _update(plain, "-a\n+x"): "Found 2 matches",
+        _update(bad, "-{}\n+{broken"): "JSONDecodeError",
+        _update(bad, "-{}\n+{\"a\": NaN}"): "uses NaN",
+        f"*** Add File: {work / 'new.json'}\n+{{broken": "JSONDecodeError",
+        f"*** Delete File: {bad}\n*** Add File: {bad}\n+{{broken": "JSONDecodeError",
+        f"*** Move File: {plain} -> {work / 'm.toml'}\n" + _update(work / "m.toml", "-a\n-a\n+= 1"): "TOMLDecodeError",
+        _update(blob, "-a\n+x"): "inary",
+        _update(folder, "-a\n+x"): "regular file",
+    }
+    for body, reason in cases.items():
+        first = _v4a(body)
+        alone = [row for row in first["error"].split("\n") if row.startswith("  \u2022 ")]
+        for path in (bad, plain):  # what a patch that failed only in part has changed
+            path.write_text("a\na\n" if path == plain else "{}\n", encoding="utf-8")
+        for path in (work / "m.toml", work / "new.json"):
+            path.unlink(missing_ok=True)
+        wrong = _v4a(_update(env, "-QQ=unrelated\n+x"), body)
+        assert alone and reason in alone[0], first
+        assert [row for row in wrong["error"].split("\n") if row.startswith("  \u2022 ")] == alone, wrong
+        if "Move" not in body and "Delete" not in body:  # these change the disk once the guess is right
+            assert _v4a(_update(env, "-ZZZ\n+DB=SECRETdb"), body) == wrong
+        assert "SECRET" not in json.dumps(wrong) and env.read_text(encoding="utf-8") == ENV
+    # A file the refused text is moved to is not one of the others.
+    reply = _v4a(f"*** Move File: {env} -> {work / 'x.txt'}", _update(work / "x.txt", "-nope\n+x"), _update(plain, "-no\n+x"))
+    assert "hunk 1 (no hint) not found" in reply["error"] and "x.txt" not in reply["error"], reply
+
+
+@LANES
+@pytest.mark.parametrize("kind", ["Add", "Move"])
+def test_a_file_that_appears_while_a_patch_runs_is_not_overwritten(work, monkeypatch, lane, kind):
+    plain, new = work / "plain.txt", work / "new.txt"
+    plain.write_text("a\n", encoding="utf-8")
+    validate = v4a._validate_operations
+
+    def validate_then_create(*args):
+        errors = validate(*args)
+        new.write_text("theirs\n", encoding="utf-8")
+        return errors
+
+    monkeypatch.setattr(v4a, "_validate_operations", validate_then_create)
+    reply = _v4a(f"*** Add File: {new}\n+mine" if kind == "Add" else f"*** Move File: {plain} -> {new}")
+    assert "already exists" in reply["error"] and new.read_text(encoding="utf-8") == "theirs\n", reply
+    assert plain.read_text(encoding="utf-8") == "a\n"
+
+
+def test_a_look_alike_that_appears_while_it_is_judged_is_not_opened(work, monkeypatch):
+    """Judged while its profile folder was not there yet, which the rules allow, so the answer does not count."""
+    target = work / ".hermes" / "profiles" / "new" / "auth.json"
+    judge = Searcher.read_refused
+
+    def judge_then_create(self, path, rules=None):
+        refused = judge(self, path, rules)
+        target.parent.mkdir(parents=True)
+        target.write_text("SECRET\n", encoding="utf-8")
+        return refused
+
+    monkeypatch.setattr(Searcher, "read_refused", judge_then_create)
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(work)), cwd=str(work))
+    assert not ops.searcher.may_open(str(target))
+
+
+@LANES
 @pytest.mark.parametrize("swapped", ["file", "folder"])
 def test_a_link_swapped_only_for_the_read_is_not_quoted(work, monkeypatch, lane, swapped):
     """The link leads to an ordinary file whenever a check looks, and to the .env only while it is read."""
