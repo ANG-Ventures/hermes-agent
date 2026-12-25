@@ -9,10 +9,11 @@ These tests drive utilization_context() and the utilization admit path with noth
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
-from hermes_cli.fleet_placement import admission, work_estimate
+from hermes_cli.fleet_placement import admission, placement, work_estimate
 from hermes_cli import kanban_load_gate as klg
 
 TABLE = {
@@ -38,9 +39,9 @@ def test_every_module_attribute_the_gate_uses_exists():
 
 
 def test_contract_names_a_dropped_symbol(monkeypatch):
-    monkeypatch.delattr(admission, "read_history")
+    monkeypatch.delattr(placement, "history_snapshot")
     monkeypatch.delattr(work_estimate, "estimate")
-    assert klg.missing_contract() == ["admission.read_history", "work_estimate.estimate"]
+    assert klg.missing_contract() == ["placement.history_snapshot", "work_estimate.estimate"]
 
 
 def test_utilization_context_runs_on_the_real_modules(placement_home):
@@ -51,8 +52,6 @@ def test_utilization_context_runs_on_the_real_modules(placement_home):
 
 
 def test_utilization_context_learns_from_the_class_usage_ledger(placement_home):
-    import time
-
     now = time.time()
     led = placement_home / work_estimate.CLASS_USAGE_REL
     led.parent.mkdir(parents=True)
@@ -62,6 +61,34 @@ def test_utilization_context_learns_from_the_class_usage_ledger(placement_home):
     need = klg.utilization_context()["need"]
     assert need.source.startswith(f"p90:{klg.UTIL_CLASS}@")
     assert need.ram_gb == 18.0
+
+
+def test_a_tick_parses_only_the_ledger_rows_added_since_the_last_one(placement_home, monkeypatch):
+    """The gate runs on every dispatch tick inside the gateway. Parsing the whole class-usage ledger there cost 9 CPU
+    seconds and 1 GB a minute on the Studio; the estimate must stay the one the whole ledger gives."""
+    now = time.time()
+    led = placement_home / work_estimate.CLASS_USAGE_REL
+    led.parent.mkdir(parents=True)
+
+    def ran(i, host="studio"):
+        admission.record_actual(led, job_class=klg.UTIL_CLASS, host=host, cpus=1.0 + i % 7, ram_gb=1.0 + i % 11,
+                                at=now - 5000 + i)
+    for i in range(400):
+        ran(i, "studio" if i % 3 else "other")
+    klg.utilization_context()
+
+    parsed = []
+    real = admission._history_row
+    monkeypatch.setattr(admission, "_history_row", lambda ln: parsed.append(ln) or real(ln))
+    monkeypatch.setattr(admission, "read_history", lambda *a, **k: pytest.fail("the gate read the whole ledger"))
+    ran(400)
+    need = klg.utilization_context()["need"]
+    assert len(parsed) == 1
+
+    monkeypatch.undo()
+    monkeypatch.setenv("ALLOCATION_HOME", str(placement_home))
+    whole = admission.read_history(led, since=now - placement.CLASS_USAGE_WINDOW_S)
+    assert need == work_estimate.estimate(klg.UTIL_CLASS, "studio", whole)
 
 
 def test_local_utilization_context_enforces_fleet_cap(placement_home):
