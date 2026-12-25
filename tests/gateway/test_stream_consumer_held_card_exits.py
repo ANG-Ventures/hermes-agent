@@ -242,18 +242,17 @@ async def test_a_card_is_found_across_separators_that_are_not_line_breaks(leave)
 
 
 @pytest.mark.asyncio
-async def test_masking_work_at_a_cancel_grows_in_step_with_the_reply(monkeypatch):
-    """Counted characters, not a clock: four times the reply is about four times the masking, held text included."""
-    mask, work = stream_consumer.mask_reply_text, {}
-    for size in (20_000, 80_000, 320_000):
-        scanned = []
-        monkeypatch.setattr(stream_consumer, "mask_reply_text",
-                            lambda text, scanned=scanned: (scanned.append(len(text)), mask(text))[1])
-        consumer = _consumer([])
-        consumer.adapter.MAX_MESSAGE_LENGTH = 1_000_000  # one message, so the whole reply is one buffer
-        body = f"note\nCard: +{_CARD}\n{_CVC}" * (size // 40)
-        task = await _feed(consumer, [body[i:i + size // 20] for i in range(0, len(body), size // 20)])
-        await _cancel(consumer, task)
-        work[size] = sum(scanned)
-    assert work[80_000] < 5 * work[20_000]
-    assert work[320_000] < 5 * work[80_000]
+@pytest.mark.parametrize("size", [20_000, 80_000, 320_000])
+async def test_masking_work_at_a_cancel_grows_in_step_with_the_reply(monkeypatch, size):
+    """Counted characters, not a clock: the cancel masks a fixed number of times the reply's length."""
+    mask, scanned = stream_consumer.mask_reply_text, []
+    monkeypatch.setattr(stream_consumer, "mask_reply_text", lambda text: (scanned.append(len(text)), mask(text))[1])
+    frames = []
+    consumer = _consumer(frames)
+    consumer.adapter.MAX_MESSAGE_LENGTH = 1_000_000  # one message, so the whole reply is one buffer
+    body = (f"Card: +{_CARD}\n{_CVC}" + "note\n" * 193) * (size // 1000) + f"Card: +{_CARD}\nCVC: 417"
+    task = await _feed(consumer, [body[i:i + size // 4] for i in range(0, len(body), size // 4)])
+    scanned.clear()
+    await _cancel(consumer, task)
+    assert frames[-1].endswith("CVC: XXX")
+    assert len(body) <= sum(scanned) <= 6 * len(body)
