@@ -311,3 +311,20 @@ def test_quoted_field_closed_only_after_an_assignment_pass_is_masked(row):  # 24
 def test_short_quoted_fields_still_take_the_region_path():  # cost bound: no whole-row mask for ordinary fields
     row = 'x "password": "hunter2" y DB_PASSWORD=abc z ' + "alpha beta " * 3000
     assert not sm._long_quoted_field(row, sm._margin())
+
+
+# --- t_853eb8cc: items of a list under a credential key -----------------------------------------------------------
+
+_KEYED_LIST = {"x": _filler(9000), "api_key": ["pad item"] * 900 + [[_FIX]] + ["pad item"] * 900, "tags": ["blue one", _filler(9000)]}
+
+
+@pytest.mark.parametrize("row", [
+    json.dumps(_KEYED_LIST), json.dumps(_KEYED_LIST, indent=2), "log " + json.dumps(_KEYED_LIST), "log " + repr(_KEYED_LIST),
+    json.dumps({"output": "log " + json.dumps(_KEYED_LIST)}),
+], ids=["json", "indented", "json-in-text", "repr", "json-in-json-leaf"])
+def test_item_deep_in_a_list_under_a_credential_key_is_masked_like_the_whole_row(row):
+    whole = sm.masked_segments(row)
+    for at in (row.index(_FIX), row.index("pad item") + 2000, row.index("blue one")):
+        region = _region_window(row, at, 40)
+        assert region == _whole_row_window(row, at, 40, whole) and _FIX not in region
+    assert _region_window(row, row.index("blue one"), 8) == "blue one"

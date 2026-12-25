@@ -350,6 +350,11 @@ def is_authorization_key(key: str) -> bool:
     return re.fullmatch(_AUTH_FIELD_NAMES, key.strip("\\\"'"), re.IGNORECASE) is not None
 
 
+def is_secret_header_key(key: str) -> bool:
+    """A field key, with or without its (escaped) quotes, that names an API-key style or Authorization header."""
+    return re.fullmatch(_SECRET_HEADER_JSON_NAMES, key.strip("\\\"'"), re.IGNORECASE) is not None
+
+
 def auth_field_value_is_credential(value: str) -> bool:
     """The raw header pass's exemptions for an Authorization field: a reference (``Bearer ${TOKEN}``) and
     an already masked value (``Bearer ***``) stay; every other value is masked, whatever its scheme."""

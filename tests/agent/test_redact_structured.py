@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
-from agent.redact import redact_sensitive_text
+from agent.redact import redact_sensitive_text, redact_terminal_output
 from agent.redact_structured import redact_structured
 
 
@@ -273,3 +274,129 @@ def test_sibling_key_lists_mask_authorization_too(key, value):
 def test_authorization_reference_or_masked_value_is_kept(value):
     payload = {"headers": {"Authorization": value, "Proxy-Authorization": value}}
     assert redact_structured(payload) == payload
+
+
+# --- t_853eb8cc: list items under a credential key, and the API-key headers in every pass ---
+
+_OPAQUE = "opaqueCred" + "1234567890abcd"
+_API_HEADERS = ["x-api-key", "X-Api-Key", "x-goog-api-key", "api-key", "apikey", "x-api-token", "x-auth-token", "x-access-token"]
+
+
+def _every_pass(payload):
+    """``payload`` through each redaction pass, as text."""
+    from agent.redact import redact_sensitive_json
+
+    doc = json.dumps(payload)
+    outs = {
+        "structured": json.dumps(redact_structured(payload)),
+        "structured, json in json": json.dumps(redact_structured({"output": doc})),
+        "leaf": json.dumps(redact_sensitive_json(payload, force=True)),
+        "leaf, json in json": json.dumps(redact_sensitive_json({"output": doc}, force=True, json_strings=True)),
+        "json": redact_sensitive_text(doc, force=True),
+        "indented json": redact_sensitive_text(json.dumps(payload, indent=2), force=True),
+        "json in json": redact_sensitive_text(json.dumps({"output": doc}), force=True),
+        "indented json in json": redact_sensitive_text(json.dumps({"output": json.dumps(payload, indent=2)}), force=True),
+        "json in json in json": redact_sensitive_text(json.dumps({"o": json.dumps({"output": doc})}), force=True),
+        "secret file": redact_sensitive_text(doc, force=True, file_read=True, secret_file=True),
+    }
+    for shape, out in outs.items():
+        value = json.loads(out)
+        while isinstance(value, dict) and value.keys() <= {"o", "output"}:
+            value = next(iter(value.values()))
+            value = json.loads(value) if isinstance(value, str) else value
+        assert value.keys() == payload.keys(), (shape, out)
+    # Inside a line the structural JSON guard does not run: the pattern passes alone must hold.
+    outs["log line"] = redact_sensitive_text("sent " + doc + " ok", force=True)
+    assert json.loads(outs["log line"].removeprefix("sent ").removesuffix(" ok")).keys() == payload.keys()
+    outs["log line, json in json"] = redact_sensitive_text("got " + json.dumps({"output": doc}), force=True)
+    outs["repr"] = redact_sensitive_text(repr(payload), force=True)
+    outs["exception line"] = redact_terminal_output("ValueError: " + repr(payload), "python app.py", force=True)
+    return outs
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda s: [s], lambda s: (s,), lambda s: ["", 7, None, [[s]]], lambda s: [{"name": "keep-name"}, [], s],
+], ids=["list", "tuple", "nested", "after an object"])
+@pytest.mark.parametrize("key", ["Authorization", "Proxy-Authorization", "api_key", "password", "client_secret",
+                                 "DB_PASSWORD", "aws_secret_access_key", "token", *_API_HEADERS])
+def test_string_items_of_a_list_under_a_secret_key_are_masked(key, wrap):
+    secret = ("Bearer " if "uthorization" in key else "") + _OPAQUE
+    payload = {"safe": ["keep-one", "keep-two"], key: wrap(secret), "max_tokens": 4096, "after": ["keep-three"]}
+    for shape, out in _every_pass(payload).items():
+        assert _OPAQUE not in out, (shape, out)
+        for kept in ("keep-one", "keep-two", "4096", "keep-three") + (("keep-name",) if "keep-name" in repr(payload) else ()):
+            assert kept in out, (shape, out)
+
+
+def test_structured_masks_each_item_and_keeps_shape_and_neighbours():
+    payload = {"api_key": ["short7", (_OPAQUE, {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]], "n": [1]}
+    assert redact_structured(payload) == {
+        "api_key": ["***", ("***", {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]], "n": [1]}
+
+
+@pytest.mark.parametrize("key, value", [
+    ("Authorization", "Bearer ${API_TOKEN}"), ("Authorization", "Bearer ***"), ("api_key", "${API_TOKEN}"), ("api_key", "***"),
+    ("x-api-key", "${API_TOKEN}"), ("x-api-key", "***"), ("token", "«redacted:ghp_…»"),
+])
+def test_reference_or_masked_list_item_is_kept(key, value):
+    for payload in ({key: [value, [value]]}, *([{key: value}] if key == "x-api-key" else [])):
+        assert redact_structured(payload) == payload
+        for shape, out in _every_pass(payload).items():
+            assert value in out or json.dumps(value)[1:-1] in out, (shape, out)
+
+
+def test_plural_key_masks_only_items_that_look_like_a_credential():
+    for shape, out in _every_pass({"api_keys": [_OPAQUE, "prod"], "stop_tokens": ["END", "a" * 30]}).items():
+        assert _OPAQUE not in out and "prod" in out and "a" * 30 in out, (shape, out)
+
+
+@pytest.mark.parametrize("key", _API_HEADERS)
+def test_api_key_headers_are_masked_in_every_pass(key):
+    from agent.redact import is_secret_field_name
+
+    payload = {key: _OPAQUE, **_NEIGHBOURS, "x-api-version": "2026-01-01"}
+    for shape, out in _every_pass(payload).items():
+        assert _OPAQUE not in out, (shape, out)
+        for kept in (*_NEIGHBOURS.values(), "2026-01-01"):
+            assert kept in out, (shape, out)
+    assert is_secret_field_name(key)
+
+
+@pytest.mark.parametrize("value", [
+    'Digest username="u", response="' + "6629fae49393a05397450978507c4ef1" + '"', "ends in a backslash\\", "it's 'quoted'",
+    "line\nbreak", "]}, not the end",
+])
+def test_list_item_with_quotes_escapes_or_brackets_is_masked_whole(value):
+    for shape, out in _every_pass({"password": [value, _OPAQUE], "safe": "keep"}).items():
+        assert _OPAQUE not in out and "keep" in out, (shape, out)
+        for word in ("6629fae49393", "backslash", "quoted", "break", "not the end"):
+            assert word not in out, (shape, out)
+
+
+def test_text_after_a_cut_off_list_and_source_code_are_untouched():
+    for text in ('{"api_key": ["***", \nthen he said "hello there" and "bye"', "see \"token\": [docs] and \"quoted words\""):
+        assert redact_sensitive_text(text, force=True) == text
+    source = 'HEADERS = {"api_key": ["fixture-value-one"]}'
+    assert redact_sensitive_text(source, force=True, code_file=True) == source
+
+
+@pytest.mark.parametrize("unit", [
+    '"api_key": [', '"api_key": ["a", ', '{"api_key": [{"password": [', "'api_key': ['x\\", '"api_key": [\\', "\\", '\\"', '"', "[",
+    '"api_key": ["\n', '"api_key": [' + '\\"a\\",' * 20, '"api_key": [1, 2, true, \\n ',
+])
+def test_secret_list_scan_is_linear(unit):
+    from agent.redact import is_secret_list_key
+    from agent.redact_secret_lists import secret_list_items
+
+    def best(size):
+        text = '"api_key": ["' * 3 + unit * (size // len(unit))
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            for _item in secret_list_items(text, lambda key, quote: is_secret_list_key(key)):
+                pass
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    # 4x the input: ~4x when linear, ~16x when quadratic.
+    assert best(400_000) < max(10 * best(100_000), 0.5)
