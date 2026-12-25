@@ -41,6 +41,7 @@ class TurnFacadeMixin:
 
     _adopted_turn: list[dict] | None = None
     _turn_origin: str | None = None  # Review forks set this before starting their turn.
+    _fork_history: list[dict] | None = None  # The parent rows a fork child was handed; None on every other agent.
 
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
@@ -119,7 +120,7 @@ class TurnFacadeMixin:
             _review_queue.note_turn_started()
             admission = admit_durable_turn_lease(
                 self, session_id=session_id, relay_turn_id=relay_turn_id, task_context=task_context,
-                conversation_history=conversation_history,
+                conversation_history=conversation_history, inherited=self._fork_history,
             )
             if admission.early_result is not None:
                 carry_unadmitted_user_message(

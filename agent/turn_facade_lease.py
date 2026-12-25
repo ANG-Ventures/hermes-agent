@@ -507,13 +507,13 @@ def _apply_reloaded_history(
 
 def admit_durable_turn_lease(
     agent, *, session_id: str, relay_turn_id: str, task_context: dict[str, Any],
-    conversation_history: Optional[list[dict[str, Any]]],
+    conversation_history: Optional[list[dict[str, Any]]], inherited: Any = None,
 ) -> TurnLeaseAdmission:
     """Acquire the session turn lease (the row need not exist yet); build (not start) its threads.
 
     Mutates ``task_context["session_id"]`` and ``agent.session_id`` when the wait forced a resume-id
     reload. Returns an ``early_result`` (interrupted / timed out) instead of a lease when admission
-    fails; the caller returns it verbatim."""
+    fails; the caller returns it verbatim. ``inherited``: the rows a fork child was handed, else None."""
     db = getattr(agent, "_session_db", None)
     store = agent_interface(agent)  # None: ``db`` is a client store and takes the legacy calls
     admission = TurnLeaseAdmission(conversation_history=conversation_history)
@@ -660,7 +660,7 @@ def admit_durable_turn_lease(
         _apply_reloaded_history(
             admission, conversation_history, reloaded,
             reload_needed=reload_needed, durable=durable, adoption=adoption, stale_orphan_ids=stale_orphan_ids,
-            inherited=getattr(agent, "_fork_history", None),
+            inherited=inherited,
         )
         lease.build_threads()
     except BaseException:
