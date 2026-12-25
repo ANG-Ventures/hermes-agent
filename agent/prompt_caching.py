@@ -333,6 +333,28 @@ def declared_cache_spec(provider: str, base_url: str = "") -> str | None:
     return None
 
 
+def session_tail_split_prompt(agent: Any) -> str | None:
+    """The session prompt to split the ephemeral tail off at, or None for the two-part system
+    layout (static prefix, everything else), where every system part carries a marker.
+
+    The three-part split leaves its middle part unmarked from the second message on. claude-apx
+    reads an unmarked system entry as volatile and moves it into the LATEST user message, so the
+    skills index (~43k tokens) was re-sent uncached on every claude-alr call (t_88f71d6b). It also
+    wraps each part separately, so the split must not change between the first call and the next:
+    Anthropic-wire routes and Claude relay lanes take two parts on every call.
+    ``prompt_caching.session_tail_split: false`` does the same on every route (read per send).
+    """
+    from agent.conversation_loop import keep_tool_arg_order_flag
+    from agent.relay_lanes import is_relay_backed
+    from hermes_cli.config import load_config_readonly
+
+    if agent._use_native_cache_layout or is_relay_backed(getattr(agent, "provider", None)):
+        return None
+    section = load_config_readonly().get("prompt_caching")
+    enabled = section.get("session_tail_split", True) if isinstance(section, dict) else True
+    return agent._cached_system_prompt if keep_tool_arg_order_flag(enabled) else None
+
+
 def _apply_system_cache_markers(
     message: dict, cache_marker: dict, static_system_prefix: str | None, *,
     native_anthropic: bool, mark_suffix: bool = True, fallback_to_whole: bool = True,

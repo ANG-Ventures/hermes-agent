@@ -924,8 +924,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
     # keep_tool_arg_order: Claude relay lanes replay tool-call arguments in the generated key order;
     # false (or "false"/"no"/"off"/"0") sorts them on every lane again (read at agent init).
+    # session_tail_split: OpenAI-wire routes send the API-time tail (personality, task brief) as its own
+    # system part; false sends two parts everywhere (read per send). Anthropic-wire routes and Claude
+    # relay lanes always send two (agent.prompt_caching.session_tail_split_prompt).
     "prompt_caching": {"cache_ttl": "auto", "route_ttl_ceilings": {},
-                       "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True},
+                       "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True,
+                       "session_tail_split": True},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):
