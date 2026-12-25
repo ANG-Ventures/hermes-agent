@@ -903,7 +903,8 @@ DELETE_SCHEMA = {
         "CANNOT be restored. Use ONLY for wrong/sensitive data that must not exist; "
         "for 'no longer true' prefer mem0_forget (reversible). By-id (read-before-"
         "delete); a gated by-filter path requires a dry-run then a confirm_token and "
-        "is capped. delete_linked also removes the superseded chain (counted)."
+        "is capped. delete_linked also removes the superseded chain (counted); when "
+        "there is one, a dry-run and a confirm_token come first."
     ),
     "parameters": {
         "type": "object",
@@ -911,7 +912,7 @@ DELETE_SCHEMA = {
             "memory_id": {"type": "string", "description": "Single memory id to hard-delete."},
             "memory_ids": {"type": "array", "items": {"type": "string"}, "description": "Batch of memory ids to hard-delete."},
             "filter": {"type": "string", "description": "Natural-language/structured filter for bulk delete (dry-run first, returns a confirm_token)."},
-            "confirm_token": {"type": "string", "description": "Token from a prior dry-run; required to execute a by-filter delete."},
+            "confirm_token": {"type": "string", "description": "Token from a prior dry-run; required to execute a by-filter delete, or one with linked memories."},
             "delete_linked": {"type": "boolean", "description": "Also delete the superseded/linked chain (default false; full chain counted against caps)."},
             "force": {"type": "boolean", "description": "Override the soft review cap up to the hard ceiling (never beyond)."},
         },
@@ -3174,9 +3175,11 @@ class Mem0MemoryProvider(MemoryProvider):
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
 
     @staticmethod
-    def _set_hash(ids) -> str:
+    def _set_hash(op: str, ids, versions: Optional[dict] = None) -> str:
+        """What a token is good for: this operation on these memories, as they were shown. ``versions``: id -> anything
+        that changes when the memory is written anew under the same id."""
         import hashlib
-        joined = "\n".join(sorted(str(i) for i in ids))
+        joined = json.dumps([op, *sorted([str(i), str((versions or {}).get(i, ""))] for i in ids)])
         return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
     def _load_mint_store(self) -> dict:
@@ -3207,17 +3210,17 @@ class Mem0MemoryProvider(MemoryProvider):
         except OSError:
             pass
 
-    def _mint_token(self, ids) -> str:
+    def _mint_token(self, op: str, ids, versions: Optional[dict] = None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
         with self._mint_lock:
             store = self._load_mint_store()
-            store[token] = {"set_hash": self._set_hash(ids),
+            store[token] = {"set_hash": self._set_hash(op, ids, versions),
                             "issued_at": time.time(), "consumed": False}
             self._save_mint_store(store)
         return token
 
-    def _consume_token(self, token: str, ids):
+    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None):
         """Validate exist+unexpired+unconsumed+set-hash, then mark consumed.
 
         Returns (ok: bool, reason: str). Single-use: success marks consumed.
@@ -3234,8 +3237,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 return False, "token already used"
             if (time.time() - rec.get("issued_at", 0)) >= ttl:
                 return False, "token expired — re-run the dry-run"
-            if rec.get("set_hash") != self._set_hash(ids):
-                return False, "matched set changed since dry-run (TOCTOU) — re-run the dry-run"
+            if rec.get("set_hash") != self._set_hash(op, ids, versions):
+                return False, ("matched set or one of its memories changed since dry-run (TOCTOU), or the token is another "
+                               "operation's — re-run the dry-run")
             rec["consumed"] = True
             store[token] = rec
             self._save_mint_store(store)
@@ -3455,24 +3459,43 @@ class Mem0MemoryProvider(MemoryProvider):
     def _handle_delete(self, client, args: dict) -> str:
         ids = self._collect_ids(args)
         if ids:
-            return self._delete_ids(client, ids, bool(args.get("delete_linked", False)))
+            return self._delete_ids(client, ids, bool(args.get("delete_linked", False)),
+                                    force=bool(args.get("force", False)), token=args.get("confirm_token"))
         if args.get("filter") is not None:
             return self._bulk("delete", client, args)
         return tool_error("mem0_delete needs memory_id, memory_ids, or filter.")
 
-    def _delete_ids(self, client, ids: list, delete_linked: bool) -> str:
-        # D3: when delete_linked, count the full superseded chain. Hosted SDK does
-        # not expose the chain pre-delete, so we conservatively count provided ids;
-        # the linked rows are surfaced post-hoc in the ledger response count.
+    def _delete_ids(self, client, ids: list, delete_linked: bool, force: bool = False, token=None) -> str:
+        # D3: when delete_linked, count the full superseded chain. The mem0 clients do not
+        # expose it (and their stores did not delete it); Hindsight's does, with hindsight_curate.
+        ids, linked_to, note, about = self._with_linked(client, ids) if delete_linked else (ids, {}, {}, {})
         used = self._velocity_count("delete")
         cap = self._destructive_cfg["max_delete_per_hour"]
         if used + len(ids) > cap:
             return tool_error(f"delete velocity exceeded: {used}/{cap} in the last hour; "
-                              f"cooldown. (requested {len(ids)} more)")
+                              f"cooldown. (requested {len(ids)} more"
+                              + (f", {len(linked_to)} of them linked" if linked_to else "") + ")")
         # by-id batch also honors the soft review cap / hard ceiling
-        over = self._cap_check("delete", len(ids), force=False)
+        over = self._cap_check("delete", len(ids), force=force and self._curates())
+        forced = {} if over or not self._cap_check("delete", len(ids), force=False) else {"force": True}
+        versions = {i: a["version"] for i, a in about.items() if a.get("version")}
+        # more than the caller named: shown first, as by filter
+        if linked_to and not token and not self._cap_check("delete", len(ids), force=True):
+            return json.dumps({
+                "tool": "mem0_delete", "dry_run": True, "count": len(ids), **note, "note": " ".join(filter(None, (
+                    over, note.get("note")))), "preview": [
+                    {"id": i, **{k: about[i][k] for k in ("saved", "live") if k in about.get(i, {})},
+                     **({"linked_to": linked_to[i]} if i in linked_to else {})} for i in ids],
+                "confirm_token": self._mint_token("delete", ids, versions),
+                "hint": "IRREVERSIBLE, and nothing is deleted yet. `saved` is when a memory was last stored or restored: a linked "
+                        "one that is live, or newer than the one you gave, may still be true. Re-call with the same arguments and confirm_token to "
+                        "delete all of them, or without delete_linked to delete only the ids you gave."})
         if over:
             return tool_error(over)
+        if linked_to or (token and "linked" in note):   # a chain that has gone since the dry-run is a changed one too
+            ok, why = self._consume_token(token, "delete", ids, versions)
+            if not ok:
+                return tool_error(why)
         results, failure = [], None
         for mid in ids:
             try:
@@ -3483,11 +3506,13 @@ class Mem0MemoryProvider(MemoryProvider):
                 original = m.get("memory", "")
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid, **self._part_of(m),
                                      **self._was(original), "delete_linked": delete_linked,
+                                     **({"linked_to": linked_to[mid]} if mid in linked_to else {}), **forced,
                                      "outcome": "pending"})
                 said = self._also_done(client.delete(mid, delete_linked=delete_linked))
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, **said, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original), **said,
+                                **({"linked_to": linked_to[mid]} if mid in linked_to else {})})
             except Exception as e:
                 if row := self._gone("delete", "id", mid, e):
                     results.append(row)
@@ -3505,7 +3530,42 @@ class Mem0MemoryProvider(MemoryProvider):
         return json.dumps({"tool": "mem0_delete",
                            "results": results, **self._failed_ids(results, failure),
                            "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
+                           **note, **({"linked_deleted": sum(1 for r in results if r["outcome"] == "deleted"
+                                                             and r["id"] in linked_to)} if "linked" in note else {}),
                            "irreversible": True})
+
+    @staticmethod
+    def _with_linked(client, ids: list) -> tuple:
+        """(every id to delete, {linked id: the given id it belongs to}, what the reply says about them, {id: when it
+        was saved, whether it is live, its version}). A
+        chain is deleted from its oldest end and the given id last: after a failure the rest is still linked,
+        so the same call finishes it."""
+        lookup = getattr(client, "linked", None)
+        chains = [(mid, lookup(mid) if lookup else None) for mid in ids]
+        if any(chain is None for _, chain in chains):
+            ours = isinstance(client, _DirectRestMem0Client)   # the hosted client's SDK passes the flag on to its server
+            return ids, {}, {"note": "delete_linked is not available on this store: only the given ids were deleted"} if ours else {}, {}
+        out, linked_to, about = {}, {}, {}
+        for mid, chain in chains:
+            told = chain.get("about", {})
+            about.update(told)
+            about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
+            for i in chain["ids"]:
+                if i not in ids and i not in out:
+                    linked_to[i] = mid
+                    out[i] = None
+            out[mid] = None
+        note = {"linked": len(linked_to)}
+        if left := sum(c.get("ambiguous", 0) + c.get("unattributed", 0) for _, c in chains):
+            note["note"] = (f"{left} more link(s) could not be attributed to exactly one memory and were left alone. For a "
+                            "fact: id, the links of its document_id belong to the whole turn.")
+        if others := sum(c.get("other_agents", 0) for _, c in chains):
+            note["note"] = " ".join(filter(None, (note.get("note"), f"{others} linked memory(ies) of another agent were left "
+                                                                    "alone, and what those replaced too.")))
+        if untagged := sum(c.get("untagged", 0) for _, c in chains):
+            note["note"] = " ".join(filter(None, (note.get("note"), f"{untagged} linked memory(ies) with no agent tag (untagged) "
+                                                                    "were left alone, and what those replaced too.")))
+        return list(out), linked_to, note, about
 
     # --- shared bulk by-filter path (C3 dry-run/token + C8 floor/cap) --------
 
@@ -3574,11 +3634,13 @@ class Mem0MemoryProvider(MemoryProvider):
                                "result": "No memory matched the filter; nothing to do."})
 
         # Dry-run: no token supplied → preview + mint token, delete nothing.
+        # A row's text, where the store showed it, is its version: the token keeps a hash only.
+        versions = {self._mem_id(m): m.get("memory", "") for m in matches}
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
             preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
                        for m in matches[:25]]
-            minted = self._mint_token(ids) if ids else None
+            minted = self._mint_token(op, ids, versions) if ids else None
             resp = {
                 "tool": f"mem0_{op}", "dry_run": True, "count": len(ids),
                 "total_in_scope": total, "preview": preview, "confirm_token": minted,
@@ -3592,7 +3654,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return json.dumps(resp)
 
         # Execute path: validate token (exist+unexpired+unconsumed+set-hash).
-        ok, reason = self._consume_token(token, ids)
+        ok, reason = self._consume_token(token, op, ids, versions)
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).

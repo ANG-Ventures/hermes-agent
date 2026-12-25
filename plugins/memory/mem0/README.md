@@ -154,6 +154,16 @@ On `backend: hindsight` (`hindsight_backend.py`):
   stored" and the id to delete first; the same turn sent again adds nothing. The reply says
   so when the delete also dropped a waiting write of that turn (`queued_dropped`), when the turn has no vector now
   (`reembedded: false`), and when the typed graph could not be cleaned.
+- **`delete_linked`** (needs `hindsight_curate`; otherwise the reply says that it was ignored) also deletes the memories that
+  this one replaced, and those that they replaced: every fact marked `superseded_by:<this id>`, and the one older fact whose
+  text this memory's `supersedes` quotes, the calling agent's own memories only. mem0 documented this and its self-hosted
+  server never did it, so the rule is the tool text's. When there are such memories the first call deletes nothing: it lists
+  the ids, each with when it was last `saved` (or restored) and whether it is `live`, and gives a `confirm_token`, as by filter.
+  A statement that was saved again or restored after the correction is not in the list. No text is shown: a reply would keep a
+  copy of what is being deleted. A token is good for one operation, on the memories as they were shown: one that is written
+  anew in between is refused. The chain counts against the soft and hourly caps; the reply has `linked`
+  (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
+  delete by id up to the hard ceiling (100); the ledger row says `force`.
 - **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
   being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves

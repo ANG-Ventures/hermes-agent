@@ -404,6 +404,16 @@ class HindsightClient(_DirectRestMem0Client):
         self._delete_document(memory_id)
         return {}
 
+    def linked(self, memory_id: str) -> Optional[dict]:
+        """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of
+        what the store left alone: links it could not attribute (``ambiguous``, ``unattributed``) and memories of
+        ``other_agents`` or ``untagged`` ones. ``about``: when each was last saved, whether it is live, and its version.
+        None: switched off."""
+        if not self._curate:
+            return None
+        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body={
+            "bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}) or {"ids": []}
+
     def _drop_queued(self, doc: str, *, erase: bool) -> None:
         """A write of this document that is still queued (its first try may have landed, or it was
         re-issued since) would bring back what is being forgotten or deleted: drop it. Raise while
