@@ -42,7 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 # "vendor CONNECT then silence" kill: healthy rows CONNECT their own vendor host during startup
 # (deepinfra's catalog fetch) and then do seconds of CPU-bound init before the first inference,
 # which a loaded CI runner stretches past any fixed grace (it killed a healthy deepinfra turn).
-TURN_TIMEOUT = 75.0
+# A hang guard, not a speed bound. Eight turns run at once: on a loaded CI host a passing turn took
+# 66.7 s and others were killed at 75 s, some after they had already printed their answer.
+TURN_TIMEOUT = 180.0
 SHARDS = 3
 FINAL = "CATALOG-TURN-COMPLETE"
 

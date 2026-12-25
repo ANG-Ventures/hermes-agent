@@ -20,7 +20,8 @@ from tests.e2e.core.providers._anthropic_helpers import Rig, dump, normalised, s
 from tests.fakes.providers.anthropic_messages import ApiError, DropStream, Reply, Text, Thinking
 import itertools
 
-pytestmark = [pytest.mark.skipif(not sys.platform.startswith("linux"), reason="process-tree cleanup uses /proc"),
+pytestmark = [pytest.mark.slow_test(180, reason='real CLI processes per case: up to 34 s at load 260, past 60 s on CI'),
+              pytest.mark.skipif(not sys.platform.startswith("linux"), reason="process-tree cleanup uses /proc"),
               pytest.mark.live_system_guard_bypass]
 
 
