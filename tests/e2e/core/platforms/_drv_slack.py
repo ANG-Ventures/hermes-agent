@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from tests.e2e.core.platforms._sdk import require_sdk
 from tests.fakes.platforms._standin import Call, Fault, Visible
 from tests.fakes.platforms.slack_standin import SlackStandin
 
@@ -46,6 +47,7 @@ class SlackDriver:
         self.standin = SlackStandin()
 
     def start(self) -> None:
+        require_sdk("slack_bolt")  # the gateway child runs this interpreter
         self.standin.start()
 
     def stop(self) -> None:
