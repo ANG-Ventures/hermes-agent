@@ -7,6 +7,7 @@ import time
 import pytest
 
 from agent.redact import redact_sensitive_text, redact_terminal_output
+from agent.redact_secret_lists import EVERYDAY_LIST_KEYS
 from agent.redact_structured import redact_structured
 
 
@@ -338,6 +339,7 @@ def test_structured_masks_each_item_and_keeps_shape_and_neighbours():
 
 @pytest.mark.parametrize("key, value", [
     ("Authorization", "Bearer ${API_TOKEN}"), ("Authorization", "Bearer ***"), ("api_key", "${API_TOKEN}"), ("api_key", "***"),
+    ("password", "${DB_PASSWORD}"), ("password", "***"), ("passkey", "${PASSKEY}"), ("secrets", "${API_TOKEN}"),
     ("x-api-key", "${API_TOKEN}"), ("x-api-key", "***"), ("token", "«redacted:ghp_…»"),
 ])
 def test_reference_or_masked_list_item_is_kept(key, value):
@@ -348,8 +350,8 @@ def test_reference_or_masked_list_item_is_kept(key, value):
             assert value in plain or json.dumps(value)[1:-1].replace("\\", "") in plain, (shape, out)
 
 
-def test_plural_key_masks_only_items_that_look_like_a_credential():
-    for shape, out in _every_pass({"api_keys": [_OPAQUE, "prod"], "stop_tokens": ["END", "a" * 30]}).items():
+def test_everyday_key_masks_only_items_that_look_like_a_credential():
+    for shape, out in _every_pass({"secrets": [_OPAQUE, "prod"], "stop_tokens": ["END", "a" * 30]}).items():
         assert _OPAQUE not in out and "prod" in out and "a" * 30 in out, (shape, out)
 
 
@@ -378,11 +380,16 @@ def test_list_item_with_quotes_escapes_or_brackets_is_masked_whole(value):
 
 @pytest.mark.parametrize("key, item", [
     *((key, "abc") for key in _API_HEADERS), ("Authorization", "Bearer x"), ("Proxy-Authorization", "abc"),
-    # Passwords can look like any word, so the item's shape cannot clear them.
+    # A key that can only name a credential: the item's shape cannot clear it.
+    *((key, "short7") for key in ("api_key", "apiKey", "API_KEY", "x_api_key", "api_keys", "secret", "client_secret",
+                                  "clientSecret", "webhook_secrets", "passwd", "access_token", "refresh_token",
+                                  "auth_token", "access_tokens", "bearer", "private_key", "privateKey", "signing_key",
+                                  "key_material", "client-key-data", "passkey", "mam_id", "cf_clearance", "credential")),
     ("password", "hunter2-Xy9!"), ("password", "hunter2"), ("passwords", "hunter2"), ("DB_PASSWORD", "blue"),
     ("mysql_pwd", "blue"), ("torrent_pass", "blue"),
-    # Any other key: the item itself looks like a credential.
-    ("pass", _OPAQUE), ("token", "9f86d081884c7d65"), ("api_key", "hunter2-Xy9!"), ("secrets", "a1b2-C3d4-e5F6-g7H8"),
+    # An everyday word: the item itself looks like a credential.
+    *((key, _OPAQUE) for key in sorted(EVERYDAY_LIST_KEYS)), ("github_token", _OPAQUE),
+    ("token", "9f86d081884c7d65"), ("pass", "hunter2-Xy9!"), ("secrets", "a1b2-C3d4-e5F6-g7H8"),
 ])
 def test_list_item_that_can_be_a_credential_is_masked(key, item):
     for shape, out in _every_pass({key: [item, [item]], "safe": ["keep"]}).items():
@@ -391,7 +398,9 @@ def test_list_item_that_can_be_a_credential_is_masked(key, item):
 
 @pytest.mark.parametrize("key, items", [
     ("pass", ["test_a", "tests/agent/test_redact_structured.py::TestRedact::test_masks_all[json-2]", "TestLongCamelCaseName"]),
-    ("token", ["foo", "bar"]), ("key", ["name", "id"]), ("api_key", ["name", "prod"]), ("tokens", [12, 4096]),
+    ("pass", ["hunter2"]),  # the accepted limit: a list under the bare word is far more often test results
+    ("token", ["foo", "bar"]), ("key", ["name", "id"]), ("tokens", [12, 4096]), ("eos_token", ["</s>", "END"]),
+    *((key, ["name", "prod"]) for key in sorted(EVERYDAY_LIST_KEYS)),
     ("token", ["claude-opus-5-6", "llama-3.3-70b-instruct", "gpt-5.6-2026-12-01", "The quick Brown fox"]),
     ("secrets", ["prod-database-backup-name", "config/settings.local.yaml"]),
 ])

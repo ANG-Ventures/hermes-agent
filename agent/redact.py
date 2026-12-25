@@ -7,6 +7,7 @@ last 4 characters for debuggability.
 import contextlib
 import contextvars
 import copy
+import functools
 import json
 import logging
 import math
@@ -40,7 +41,9 @@ from agent.redact_headers import (
 from agent.redact_partial_keys import _redact_partial_private_keys
 from agent.redact_hermes_home import _is_under_hermes_home
 from agent.redact_pattern_shape import _pattern_structure
-from agent.redact_secret_lists import is_plain_words, redact_secret_lists
+from agent.redact_secret_lists import (
+    is_credential_list_key, is_everyday_list_key, is_plain_words, redact_secret_lists,
+)
 from agent.redact_secret_sources import redact_secret_source_values
 from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
 from agent.redact_zhipu import _ZHIPU_API_KEY_RE
@@ -1705,31 +1708,48 @@ def list_item_key(key: str) -> str:
 
 
 def is_secret_list_key(key: str) -> bool:
-    return _is_numeric_secret_key(list_item_key(key)) or key.casefold() == "set-cookie"
+    return _list_key_rule(key) is not None
 
 
-def _is_password_list_key(key: str) -> bool:
-    """A key whose list holds passwords. The bare word ``pass`` also names test results (``{"pass": ["test_a"]}``)."""
-    return key.casefold() in ("sshpass", "mysql_pwd") or (key.casefold() != "pass" and (
-        _has_word_bounded_keyword(key, _PASSWORD_KEY_RE) or _has_password_keyword(key)))
+@functools.lru_cache(maxsize=1024)  # asked for every item of a list
+def _list_key_rule(key: str) -> "tuple[str, str] | None":
+    """How the items of a list under ``key`` are judged (``header``, ``every`` item, by ``shape``) and the key name the
+    shared gate checks them under; None when the key names no credential. The two key sets in
+    agent/redact_secret_lists.py are the line between ``every`` and ``shape``."""
+    name = list_item_key(key)
+    if is_secret_header_key(key):
+        return "header", name
+    if is_everyday_list_key(key) or key.casefold() == "set-cookie":
+        return "shape", name
+    listed = is_credential_list_key(name)
+    if not listed and not _is_numeric_secret_key(name):
+        return None
+    if (_has_word_bounded_keyword(name, _STRONG_KEY_KEYWORD_RE) or _has_password_keyword(name)
+            or _is_glued_credential_env(name) or _is_qualified_key_name(name)):
+        return "every", name
+    return ("every", "secret") if listed else ("shape", name)  # the shared gate judges ``passkey`` by shape
 
 
 def list_item_is_credential(key: str, value: str) -> bool:
-    """Whether a string item of a list under ``key`` holds a credential. A secret header's items are masked whatever
-    they look like, and so are passwords, which can look like any word. Under every other key (``token``, ``pass``,
-    ``api_keys``) a list often holds names, test ids or models, so the item itself has to look like a credential."""
-    if not value or not is_secret_list_key(key):
+    """Whether a string item of a list under ``key`` holds a credential. References (``${TOKEN}``) and masked values
+    stay under every key."""
+    found = _list_key_rule(key)
+    if not value or found is None:
         return False
-    if is_secret_header_key(key) or (key.casefold() in ("cookie", "set-cookie") and "=" in value):
+    rule, name = found
+    if rule == "header" or ("=" in value and key.casefold() in ("cookie", "set-cookie")):
         return json_header_value_is_credential(key, value)
-    return _should_redact_assignment(key, value, check_keyword=False) and (
-        _is_password_list_key(list_item_key(key)) or (_looks_like_opaque_credential(value) and not is_plain_words(value)))
+    if rule == "shape" and (not _looks_like_opaque_credential(value) or is_plain_words(value)):
+        return False
+    if value[0] == "$" and re.fullmatch(r"\$\{[A-Za-z_]\w*\}", value):  # the shared gate masks it under a password key
+        return False
+    return _should_redact_assignment(name, value, check_keyword=False)
 
 
 def _redact_list_item(key: str, quote: str, item: str, mask) -> str:
     value = item.replace("\\", "")
     # An escaped ``«redacted:…»`` marker is judged as the marker it is.
-    decoded = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), item).replace("\\", "")
+    decoded = item if value == item else re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), item).replace("\\", "")
     if not list_item_is_credential(key, decoded):
         return item
     # Without quotes and escapes: a head/tail mask must not cut through one. Repr fields are masked whole.

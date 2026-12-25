@@ -9,6 +9,20 @@ unrelated text.
 import re
 from typing import Callable, Iterator, NamedTuple, Optional
 
+# Which items of a list are masked depends on the key's NAME. The two sets are the line.
+# Everyday words that also name ordinary data (``{"pass": ["test_a"]}``, ``{"secrets": ["prod-db"]}``): an item is
+# masked only when it looks like a credential itself. A short password under the bare word ``pass`` stays readable.
+EVERYDAY_LIST_KEYS = frozenset({
+    "pass", "token", "tokens", "key", "keys", "cookie", "cookies", "secrets", "credentials"})
+# Names that can only hold a credential: every item is masked, like a single value. Compared without ``_``, ``-``, ``.``.
+# The secret headers count too, and so does any other credential key with a strong word in it (``x_api_key``,
+# ``DB_PASSWORD``, ``webhook_secrets``: ``_STRONG_KEY_KEYWORD_RE`` in agent/redact.py). A credential key on neither
+# side (``github_token``, ``eos_token``) follows the everyday rule.
+CREDENTIAL_LIST_KEYS = frozenset({
+    "apikey", "secret", "clientsecret", "password", "passwd", "accesstoken", "refreshtoken", "authtoken",
+    "accesstokens", "refreshtokens", "authtokens", "bearer", "privatekey", "keymaterial", "clientkeydata",
+    "credential", "passkey", "mamid", "cfclearance"})
+
 _OPENER_RE = re.compile(
     r"""(?<!\\)\\*+(?P<quote>["'])(?P<key>[A-Za-z0-9_.\-]{1,128}+)\\*+(?P=quote)\s*+:\s*+(?=[\[(])""")
 # Between strings and brackets: whitespace (also an escaped newline of an indented document), separators, plain values.
@@ -22,6 +36,14 @@ _WORD_SEPARATOR_RE = re.compile(r"[\s_\-./:,()\[\]]+")
 # A word, a camelCase name (either with a short number: ``py3``), a version or size (``v2``, ``70b``), a date.
 _WORD_RE = re.compile(
     r"(?:[A-Z]{1,15}|[A-Z]?[a-z]{1,15}|[A-Z]?[a-z]{2,15}(?:[A-Z][a-z]{2,15}){1,5})\d{0,2}|[vV]?\d{1,3}[a-z]?|\d{1,8}")
+
+
+def is_everyday_list_key(key: str) -> bool:
+    return key.casefold() in EVERYDAY_LIST_KEYS
+
+
+def is_credential_list_key(key: str) -> bool:
+    return re.sub(r"[_.\-]", "", key.casefold()) in CREDENTIAL_LIST_KEYS
 
 
 def is_plain_words(value: str) -> bool:
