@@ -150,6 +150,18 @@ def _list(item: Check, unique: Optional[str] = None) -> Check:
     return check
 
 
+def _map(key: Check, item: Check) -> Check:
+    """An object whose keys are not fixed: each key passes *key* and each value *item*."""
+    def check(value: Any, path: str, errors: list[str]) -> None:
+        if not isinstance(value, dict):
+            errors.append(f"{path}: must be an object")
+            return
+        for name in sorted(value, key=str):
+            key(name, f"{path}.{name}", errors)
+            item(value[name], f"{path}.{name}", errors)
+    return check
+
+
 def _variant(tag: str, common: Mapping[str, Check], cases: Mapping[str, Mapping[str, Check]],
              rule: Optional[Rule] = None) -> Check:
     """An object whose *tag* field picks which further fields it carries."""
@@ -181,6 +193,8 @@ _AT_MS = _is(lambda v: type(v) is int and v >= 10**12, "must be a time in whole 
 _AT_MS_OR_0 = _is(lambda v: type(v) is int and (v == 0 or v >= 10**12),
                   "must be a time in whole milliseconds since the Unix epoch, or 0")
 _OBJECT = _is(lambda v: isinstance(v, dict), "must be an object")
+_FILE_NAME = _is(lambda v: isinstance(v, str) and 0 < len(v) <= 255 and v not in (".", "..")
+                 and not set(v) & set("/\\\x00"), "must be a file name (1 to 255 characters, no / or \\)")
 _STR_OR_NULL = _is(lambda v: v is None or isinstance(v, str), "must be a string or null")
 _ROW = _is(lambda v: isinstance(v, dict) and isinstance(v.get("message_uid"), str)
            and re.fullmatch(_ID_RX, v["message_uid"]) is not None, "must be a row object with a message_uid")
@@ -267,6 +281,8 @@ _MANIFEST_FIELDS: dict[str, Check] = {
                                "reason": _WORDS})),
 }
 _MANIFEST = _obj(_MANIFEST_FIELDS)
+_LCM = _obj({"whole": _BOOL, "messages": _list(_OBJECT), "nodes": _list(_OBJECT), "lifecycle": _nullable(_OBJECT),
+             "files": _map(_FILE_NAME, _OBJECT)})
 _POSITION_FIELDS: dict[str, Check] = {
     "v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "head": _HEX64_OR_EMPTY, "version": _int(0),
     "row_count": _int(0),
@@ -299,12 +315,15 @@ SCHEMAS: dict[str, dict[str, Check]] = {
     # A `message_uid` names a message, not a row: a compaction keeps the archived row and writes its copy under the
     # same uid. A row is named by `row_id`, the source store's row id, within the batch's host and epoch. `row` is
     # row_to_wire() of the store's row.
+    # `session_export.lcm` is the session's LCM summary tree (t_bd6e93fb): its LCM message rows, its nodes, its
+    # lifecycle row and its payload files by name, with the numbers of the computer that sent them. `whole` true
+    # replaces the copy's tree; false adds the rows sent to it. The first one of an epoch is whole: the numbers changed.
     "push_batch": {"v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "prev_hash": _HEX64_OR_EMPTY,
                    "after_version": _int(0), "through_version": _int(0), "row_count": _int(0),
                    "rows": _list(_obj({"row_id": _int(1), "version": _int(1), "row": _ROW})),
                    "session_export": _obj({"session": _OBJECT, "system_prompt": _STR_OR_NULL,
-                                           "tool_pin": _STR_OR_NULL, "usage": _list(_OBJECT)},
-                                          optional=SESSION_EXPORT_KEYS),
+                                           "tool_pin": _STR_OR_NULL, "usage": _list(_OBJECT), "lcm": _LCM},
+                                          optional=SESSION_EXPORT_KEYS + ("lcm",)),
                    "manifest": _MANIFEST, "grant": _GRANT},
     # 4.4: what the receiver holds for a session: its epoch and host, the head of that epoch's chain, the version the
     # copy is at and its row count. The next batch of that epoch names `head` as prev_hash and `version` as
@@ -478,8 +497,11 @@ CarriedFile = TypedDict("CarriedFile", {"path": str, "size": int, "sha256": str}
 NotCarried = TypedDict("NotCarried", {"path": str, "size": int, "kind": str, "reason": str})
 CarryManifest = TypedDict("CarryManifest", {"v": int, "at_ms": int, "trees": list[CarriedTree],
                                             "files": list[CarriedFile], "not_carried": list[NotCarried]})
+LcmTree = TypedDict("LcmTree", {"whole": bool, "messages": list[dict[str, Any]], "nodes": list[dict[str, Any]],
+                                "lifecycle": Optional[dict[str, Any]], "files": dict[str, dict[str, Any]]})
 SessionExport = TypedDict("SessionExport", {"session": dict[str, Any], "system_prompt": Optional[str],
-                                            "tool_pin": Optional[str], "usage": list[dict[str, Any]]}, total=False)
+                                            "tool_pin": Optional[str], "usage": list[dict[str, Any]],
+                                            "lcm": LcmTree}, total=False)
 VersionedRow = TypedDict("VersionedRow", {"row_id": int, "version": int, "row": dict[str, Any]})
 PushBatch = TypedDict("PushBatch", {
     "v": int, "session_id": str, "host": str, "epoch": int, "prev_hash": str, "after_version": int,

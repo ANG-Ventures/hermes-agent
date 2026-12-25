@@ -67,7 +67,7 @@ class Host:
     def history(self):
         return [entry["row"] for _, entry in sorted(self.rows.items())]
 
-    def batch(self, *, whole=False, **changed):
+    def batch(self, *, whole=False, lcm=None, **changed):
         after = 0 if whole else self.sent
         grant = wire.sign_grant({"session_id": self.session, "host": self.name, "epoch": self.epoch,
                                  "expires_at_ms": T0 + 60_000, "coordinator_epoch": 3, "held_until_ms": 0,
@@ -77,6 +77,8 @@ class Host:
                  "rows": [entry for _, entry in sorted(self.rows.items()) if entry["version"] > after],
                  "session_export": {"session": {"id": self.session, "title": self.title}, "system_prompt": "sys"},
                  "manifest": MANIFEST, "grant": grant}
+        if lcm is not None:
+            batch["session_export"]["lcm"] = lcm
         return dict(batch, **changed)
 
     def send(self, store, **how):
@@ -192,6 +194,7 @@ def test_a_compaction_sends_the_rows_it_wrote_and_the_copy_matches(store):
     copy = store.export_session(SESSION)
     assert (copy["session"]["title"], copy["system_prompt"], len(copy["messages"])) == ("renamed", "sys", 8)
     assert store.position("no-such-session") is None and store.export_session("no-such-session") is None
+    assert "lcm" not in store.export_session(SESSION)               # no summary tree was ever sent
 
 
 # ---- the epoch
@@ -304,6 +307,66 @@ def test_a_store_that_went_back_in_time_cannot_overwrite_a_row_with_another_mess
     assert _held(store) == restored.history()
     [tail] = store.tails()
     assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3"]
+
+
+# ---- the LCM summary tree
+
+def _tree(whole, stores=(), nodes=(), lifecycle=None, files=()):
+    """An ``lcm`` value: LCM message rows and nodes under the numbers of the computer that sends them."""
+    return {"whole": whole, "messages": [{"store_id": n, "content": f"lcm message {n}"} for n in stores],
+            "nodes": [{"node_id": n, "summary": f"node {n}"} for n in nodes],
+            "lifecycle": lifecycle and {"current_frontier_store_id": lifecycle},
+            "files": {name: {"content": name} for name in files}}
+
+
+def test_the_summary_tree_is_kept_with_its_numbers_and_returned_whole_on_a_pull(store):
+    host = Host("gpu-box", 7)
+    host.write("u1")
+    first = _tree(True, stores=(5, 9), nodes=(4,), lifecycle=9, files=("a.json",))
+    assert host.send(store, whole=True, lcm=first)["result"] == "applied"
+    assert store.export_session(SESSION)["lcm"] == first
+
+    host.write("u2")                                                # rows above the last sent are added
+    assert host.send(store, lcm=_tree(False, stores=(12,), nodes=(7,), files=("b.json",)))["result"] == "applied"
+    host.write("u3")                                                # a batch with no tree leaves it alone
+    assert host.send(store)["result"] == "applied"
+    assert store.export_session(SESSION)["lcm"] == _tree(True, stores=(5, 9, 12), nodes=(4, 7), lifecycle=9,
+                                                         files=("a.json", "b.json"))
+
+    host.write("u4")                                                # a whole tree replaces all of it
+    replacement = _tree(True, stores=(20,), nodes=(8,), files=("c.json",))
+    assert host.send(store, lcm=replacement)["result"] == "applied"
+    copy = store.export_session(SESSION)
+    assert copy["lcm"] == replacement and copy["messages"] == host.history() and copy["system_prompt"] == "sys"
+    assert set(copy) == {"session", "system_prompt", "messages", "lcm"}
+
+
+def test_rows_are_added_to_a_tree_of_the_same_epoch_only_and_a_tail_brings_none(store):
+    """Another computer's store_id and node_id name other rows, so its first tree is whole."""
+    old = _first_push(store, "u1")
+    old.write("u2")
+    held = _tree(True, stores=(5,), nodes=(4,), lifecycle=5)
+    assert old.send(store, lcm=held)["result"] == "applied"
+
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(old.history())
+    assert new.send(store, whole=True)["result"] == "applied"      # no tree yet: epoch 7's is still the copy's
+    assert store.export_session(SESSION)["lcm"] == held
+    before = (store.export_session(SESSION), store.position(SESSION))
+
+    new.write("u3")
+    answer = new.send(store, lcm=_tree(False, stores=(6,), nodes=(5,)))
+    assert answer["result"] == "resend" and "no summary tree of epoch 8" in answer["reason"]
+    old.write("late")
+    assert old.send(store, lcm=_tree(True, stores=(77,), nodes=(70,)))["result"] == "tail"
+    assert (store.export_session(SESSION), store.position(SESSION)) == before
+
+    moved = _tree(True, stores=(1, 2), nodes=(1,), lifecycle=2)
+    assert new.send(store, whole=True, lcm=moved)["result"] == "applied"
+    new.write("u4")
+    assert new.send(store, lcm=_tree(False, stores=(3,)))["result"] == "applied"
+    assert store.export_session(SESSION)["lcm"] == _tree(True, stores=(1, 2, 3), nodes=(1,), lifecycle=2)
+    assert store.export_session(SESSION)["messages"] == new.history()
 
 
 # ---- the hash chain
@@ -513,6 +576,11 @@ def test_the_door_takes_a_push_and_answers_for_the_store(store, url):
     assert call(url, "position", {"session_id": SESSION}) == answer["position"] == store.position(SESSION)
     assert call(url, "session", {"session_id": SESSION})["messages"] == host.history()
     assert call(url, "manifest", {"session_id": SESSION})["manifest"] == MANIFEST
+    host.head, host.sent = answer["position"]["head"], answer["position"]["version"]
+    host.write("u2")
+    tree = _tree(True, stores=(5,), nodes=(4,), files=("a.json",))
+    assert call(url, "push", host.batch(lcm=tree))["result"] == "applied"
+    assert call(url, "session", {"session_id": SESSION})["lcm"] == tree
     assert call(url, "position", {"session_id": "no-such-session"}) is None
     assert call(url, "push", {"v": 1})["result"] == "refused"
     for name, args, status in (("position", {}, 400), ("drop-everything", {}, 404)):

@@ -307,7 +307,21 @@
       }
      }
     ],
-    "session_export": {"session": {"id": "20261224_182251_0652a376", "title": "flaky test", "message_count": 4}},
+    "session_export": {
+     "session": {"id": "20261224_182251_0652a376", "title": "flaky test", "message_count": 4},
+     "lcm": {
+      "whole": true,
+      "messages": [
+       {"store_id": 5, "session_id": "20261224_182251_0652a376", "role": "user", "content": "fix the flaky test"},
+       {"store_id": 9, "session_id": "20261224_182251_0652a376", "role": "tool", "content": "[externalized: 9f3c2e1a.json]"}
+      ],
+      "nodes": [
+       {"node_id": 4, "session_id": "20261224_182251_0652a376", "depth": 0, "summary": "The test was flaky.", "source_ids": "[5, 9]"}
+      ],
+      "lifecycle": {"current_session_id": "20261224_182251_0652a376", "current_frontier_store_id": 9},
+      "files": {"9f3c2e1a.json": {"kind": "tool_result", "content": "{\"exit_code\": 0}"}}
+     }
+    },
     "manifest": {
      "v": 1,
      "at_ms": 1798261430000,
@@ -386,6 +400,16 @@
      "reason": "row_count: must be the number of rows when after_version is 0"
     },
     {
+     "name": "a field the summary tree does not have",
+     "set": {"session_export.lcm.embeddings": []},
+     "reason": "session_export.lcm.embeddings: unknown field"
+    },
+    {
+     "name": "a payload file name that is a path",
+     "set": {"session_export.lcm.files": {"payloads/9f3c2e1a.json": {}}},
+     "reason": "session_export.lcm.files.payloads/9f3c2e1a.json: must be a file name (1 to 255 characters, no / or \\)"
+    },
+    {
      "name": "message rows put in the session export",
      "set": {"session_export.messages": []},
      "reason": "session_export.messages: unknown field"
@@ -399,7 +423,7 @@
     "session_id": "20261224_182251_0652a376",
     "host": "gpu-box",
     "epoch": 7,
-    "head": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
+    "head": "3599889fca0db7d9ea92132b97da7a48f15968f256ca862bb817fde0fc264660",
     "version": 4,
     "row_count": 4
    },
@@ -423,7 +447,7 @@
      "session_id": "20261224_182251_0652a376",
      "host": "gpu-box",
      "epoch": 7,
-     "head": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
+     "head": "3599889fca0db7d9ea92132b97da7a48f15968f256ca862bb817fde0fc264660",
      "version": 4,
      "row_count": 4
     }
@@ -667,7 +691,7 @@
    "token_count": null
   },
   "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
-  "push_batch_hash": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
+  "push_batch_hash": "3599889fca0db7d9ea92132b97da7a48f15968f256ca862bb817fde0fc264660",
   "frame_keys": [
    {
     "session_id": "20261224_182251_0652a376",

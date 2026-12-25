@@ -12,6 +12,10 @@ on its tail row. A ``message_uid`` names a message, not a row, so it is never th
 Nothing applied is dropped unfiled: rows that a whole-session batch no longer holds, or that a new epoch's history
 does not carry, move to the tail of the host and epoch that wrote them.
 
+A batch may carry the session's LCM summary tree (``session_export.lcm``). Its rows are kept with the numbers of the
+computer that sent them and returned on a pull as one whole tree; nothing is renumbered here. Rows are only added to
+a tree of the same epoch, since another computer's numbers name other rows. A tail's tree is not kept.
+
 The grant's expiry is not read. The epoch is the fence: a host that still holds the current epoch may push late, and
 one that lost it is a tail whatever the clocks say.
 """
@@ -33,7 +37,16 @@ CREATE TABLE IF NOT EXISTS copy_sessions (
     host TEXT NOT NULL,
     epoch INTEGER NOT NULL,
     version INTEGER NOT NULL,
-    export TEXT NOT NULL
+    export TEXT NOT NULL,
+    lcm_epoch INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS copy_lcm (
+    session_id TEXT NOT NULL,
+    part TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (session_id, part, seq, name)
 );
 CREATE TABLE IF NOT EXISTS copy_rows (
     session_id TEXT NOT NULL,
@@ -90,6 +103,7 @@ class _Held(NamedTuple):
     epoch: int
     version: int
     export: str
+    lcm_epoch: int
 
 
 class _Chain(Sequence):
@@ -172,7 +186,7 @@ class CentralStore:
 
     def _decide(self, conn: sqlite3.Connection, batch: Mapping[str, Any]) -> tuple[str, str]:
         session_id, host, epoch = batch["session_id"], batch["host"], batch["epoch"]
-        row = conn.execute("SELECT host, epoch, version, export FROM copy_sessions WHERE session_id = ?",
+        row = conn.execute("SELECT host, epoch, version, export, lcm_epoch FROM copy_sessions WHERE session_id = ?",
                            (session_id,)).fetchone()
         held = _Held(*row) if row else None
         if held and epoch < held.epoch:
@@ -206,12 +220,46 @@ class CentralStore:
         if count != batch["row_count"]:
             raise _Resend(f"the copy would hold {count} rows, the session holds {batch['row_count']}")
         export = dict(json.loads(held.export) if held else {}, **batch["session_export"])
-        conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?)",
-                     (session_id, host, epoch, batch["through_version"], json.dumps(export)))
+        lcm_epoch = self._put_tree(conn, session_id, epoch, held.lcm_epoch if held else 0, export.pop("lcm", None))
+        conn.execute("INSERT OR REPLACE INTO copy_sessions VALUES (?, ?, ?, ?, ?, ?)",
+                     (session_id, host, epoch, batch["through_version"], json.dumps(export), lcm_epoch))
         conn.execute("INSERT OR REPLACE INTO copy_manifests VALUES (?, ?, ?, ?)",
                      (session_id, epoch, host, json.dumps(batch["manifest"])))
         conn.execute("INSERT INTO copy_chain SELECT ?, COALESCE(MAX(seq), 0) + 1, ? FROM copy_chain "
                      "WHERE session_id = ?", (session_id, wire.batch_hash(batch), session_id))
+
+    def _put_tree(self, conn: sqlite3.Connection, session_id: str, epoch: int, held_epoch: int,
+                  lcm: Optional[Mapping[str, Any]]) -> int:
+        """Store a batch's summary tree; the epoch of the tree the copy then holds (0: none)."""
+        if lcm is None:
+            return held_epoch
+        if lcm["whole"]:
+            conn.execute("DELETE FROM copy_lcm WHERE session_id = ?", (session_id,))
+        elif held_epoch != epoch:
+            raise _Resend(f"the copy holds no summary tree of epoch {epoch} to add rows to")
+        for part in ("messages", "nodes"):
+            last = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM copy_lcm WHERE session_id = ? AND part = ?",
+                                (session_id, part)).fetchone()[0]
+            conn.executemany("INSERT INTO copy_lcm VALUES (?, ?, ?, '', ?)",
+                             [(session_id, part, seq, json.dumps(row)) for seq, row in enumerate(lcm[part], last + 1)])
+        named = list(lcm["files"].items()) + ([("", lcm["lifecycle"])] if lcm["lifecycle"] is not None else [])
+        conn.executemany("INSERT OR REPLACE INTO copy_lcm VALUES (?, ?, 0, ?, ?)",
+                         [(session_id, "files" if name else "lifecycle", name, json.dumps(value))
+                          for name, value in named])
+        return epoch
+
+    def _tree(self, session_id: str) -> dict[str, Any]:
+        """The summary tree held for *session_id*, as one whole ``lcm`` value."""
+        tree: dict[str, Any] = {"whole": True, "messages": [], "nodes": [], "lifecycle": None, "files": {}}
+        for part, name, value in self._conn.execute(
+                "SELECT part, name, value FROM copy_lcm WHERE session_id = ? ORDER BY part, seq, name", (session_id,)):
+            if part == "files":
+                tree["files"][name] = json.loads(value)
+            elif part == "lifecycle":
+                tree["lifecycle"] = json.loads(value)
+            else:
+                tree[part].append(json.loads(value))
+        return tree
 
     def _put_row(self, conn: sqlite3.Connection, session_id: str, tail_id: int, entry: Mapping[str, Any]) -> None:
         written = conn.execute(_PUT_ROW, (session_id, tail_id, entry["row_id"], entry["version"],
@@ -306,13 +354,15 @@ class CentralStore:
 
     def export_session(self, session_id: str) -> Optional[dict[str, Any]]:
         """The conversation as ``import_moved_session`` takes it: what the pushes carried of the session's export,
-        and every message row in the order of its source row id. None when nothing is held."""
-        row = self._conn.execute("SELECT export FROM copy_sessions WHERE session_id = ?", (session_id,)).fetchone()
+        and every message row in the order of its source row id; with ``lcm``, its summary tree, when one is held.
+        None when nothing is held."""
+        row = self._conn.execute("SELECT export, lcm_epoch FROM copy_sessions WHERE session_id = ?",
+                                 (session_id,)).fetchone()
         if row is None:
             return None
         messages = [json.loads(message) for (message,) in self._conn.execute(
             "SELECT row FROM copy_rows WHERE session_id = ? AND tail_id = 0 ORDER BY row_id", (session_id,))]
-        return dict(json.loads(row[0]), messages=messages)
+        return dict(json.loads(row[0]), messages=messages, **({"lcm": self._tree(session_id)} if row[1] else {}))
 
     def manifest(self, session_id: str, epoch: Optional[int] = None) -> Optional[dict[str, Any]]:
         """The last carry manifest pushed for *session_id* under *epoch* (default: its highest epoch with one)."""
