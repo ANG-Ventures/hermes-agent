@@ -170,3 +170,60 @@ def test_provider_tool_url_argument_reaches_the_provider_unmasked():
     for url in urls:
         mgr.handle_tool_call("rec_tool", {"url": url})
     assert provider.seen == [{"url": url} for url in urls]
+
+
+class _TextOnly(_Recorder):
+    """Takes the two turn texts and no transcript, like the mem0 plugin."""
+
+    def sync_turn(self, user_content, assistant_content, *, session_id=""):
+        self.seen.append((user_content, assistant_content))
+
+
+def _synced(provider, user, assistant, transcript):
+    mgr = MemoryManager()
+    mgr.add_provider(provider)
+    mgr.sync_all(user, assistant, messages=transcript)
+    mgr.flush_pending(timeout=5.0)
+    return provider.seen[0][:2]
+
+
+def test_a_provider_without_the_transcript_gets_the_same_texts_as_one_with_it():
+    """The transcript still teaches which bare tokens are secrets when nobody receives it."""
+    import random
+
+    rng = random.Random(7)
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    keys = ["".join(rng.choices(alphabet, k=n)) for n in (18, 24, 32, 40)] + ["sk-proj-" + "".join(rng.choices(alphabet, k=40))]
+    keys.append(keys[1] + keys[0])  # one secret inside another
+    shapes = ["{}", "see {} there", "prefix/{}/suffix", "Authorization: Bearer {}", '{{"api_key": "{}"}}',
+              "export OPENAI_API_KEY={}", "https://x.test/?token={}", "no key, /a/plain/path/to/some/file.py"]
+    changed = 0
+    for _ in range(300):
+        text = lambda: " ".join(rng.choice(shapes).format(rng.choice(keys)) for _ in range(rng.randint(1, 3)))
+        user, assistant = text(), text()
+        transcript = [{"role": "tool", "content": text()}, {"role": "user", "content": [{"type": "text", "text": text()}]},
+                      {"role": "assistant", "tool_calls": [{"function": {"arguments": text()}}]}]
+        with_it = _synced(_Recorder(), user, assistant, transcript)
+        assert _synced(_TextOnly(), user, assistant, transcript) == with_it
+        changed += _synced(_TextOnly(), user, assistant, []) != with_it
+    assert changed > 30  # the transcript decided the masking often enough for the comparison to mean something
+
+
+def test_a_mask_in_the_reply_is_compared_with_the_transcript_as_masked():
+    """A masked key can form a new token with the text around it; the transcript may hold that very text."""
+    key = "sk-proj-" + "a1B2c3D4" * 5
+    masked = _synced(_TextOnly(), f"keys/prod/{key}", "ok", [])[0]
+    transcript = [{"role": "tool", "content": f"Authorization: Bearer {masked}"}]
+    assert (_synced(_TextOnly(), f"keys/prod/{key}", "ok", transcript)
+            == _synced(_Recorder(), f"keys/prod/{key}", "ok", transcript))
+
+
+def test_a_transcript_no_provider_takes_is_not_scrubbed(monkeypatch):
+    from agent import memory_manager
+
+    scrubbed = []
+    real = memory_manager._scrub
+    monkeypatch.setattr(memory_manager, "_scrub", lambda text, **kw: scrubbed.append(text) or real(text, **kw))
+    rows = [{"role": "tool", "content": f"output {i} of /some/long/path/number/{i}"} for i in range(50)]
+    _synced(_TextOnly(), "what changed in the report", "two lines changed", rows)
+    assert scrubbed == ["what changed in the report", "two lines changed"]
