@@ -1,0 +1,560 @@
+"""The holder gives each chat to one session host, keeps what it has not acknowledged, and refuses a stale one
+(FAB-H3, card t_f9d70212; fabric spec v2.1 sections 4.3 and 4.6).
+
+Session hosts are raw sockets here, so each test chooses what a host acknowledges, except where the real relay
+adapter is the thing under test. Every timing rule runs on an injected clock.
+"""
+
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+
+import aiohttp
+import pytest
+import pytest_asyncio
+
+from fabric.connector.core import ConnectorServer
+from fabric.connector.discord.inbound import discord_descriptor
+from fabric.connector.ownership import (
+    COORDINATOR_DOWN_LINE,
+    FENCED,
+    QUIET_CALL,
+    QUIET_PATH,
+    ChatOwnership,
+)
+from fabric.contracts import wire
+from fabric.lease import HolderWord, LeaseClient
+from gateway.config import PlatformConfig
+from gateway.platform_registry import platform_registry
+from gateway.relay import register_relay_adapter
+from gateway.relay.adapter import RelayAdapter
+from gateway.relay.auth import make_upgrade_token
+from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
+from gateway.relay.holder_link import HOLDER_LOST_S, HolderLink, holder_link
+from tests.waiting import async_wait_until
+
+A, B, SECRET = "msa2-3", "msa2-4", "s" * 64
+KEY_ID, KEY = "fleet-1", b"k" * 32
+KEYS = {KEY_ID: KEY}
+NOW_MS = 1_800_000_000_000
+CHAT = {"scope_id": "1", "chat_id": "13"}
+FABRIC_ON = {"placement": {"sessions": "fabric"}}
+
+
+class Rig:
+    """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
+
+    def __init__(self):
+        self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
+        self.sent, self.said, self.platform_result = [], [], {"success": True}
+        self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
+        self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
+        self.own = ChatOwnership(self.server, KEYS, self._send, say=self._say, coordinator_up=self._coordinator_up,
+                                 clock=lambda: self.clock, wall_ms=lambda: self.wall_ms)
+
+    async def _send(self, _link, frame):
+        self.sent.append(frame["action"])
+        return dict(self.platform_result, message_id=f"m{len(self.sent)}")
+
+    async def _say(self, event, line):
+        self.said.append((event["source"]["chat_id"], line))
+
+    async def _coordinator_up(self):
+        if self.coordinator is None:
+            raise ConnectionRefusedError("no route to the coordinator")
+        return self.coordinator
+
+    def grant(self, session_id, host, epoch, expires_in_ms=60_000):
+        return wire.sign_grant({"session_id": session_id, "host": host, "epoch": epoch,
+                                "expires_at_ms": self.wall_ms + expires_in_ms, "coordinator_epoch": 1,
+                                "held_until_ms": 0, "hold_reason": ""}, KEY_ID, KEY)
+
+    async def message(self, number, chat_id="13"):
+        """One message from the platform, as the inbound adapter hands it over."""
+        await self.own.take(SimpleNamespace(wire={
+            "text": f"message {number}", "message_type": "text", "message_id": str(number),
+            "source": {"platform": "discord", "chat_id": chat_id, "scope_id": "1"}}))
+
+
+class Host:
+    """A session host on a raw socket."""
+
+    def __init__(self, host_id, http, ws):
+        self.id, self._http, self._ws = host_id, http, ws
+        self.inbound, self.described, self.idle_acked, self._results, self._calls = [], False, False, {}, 0
+        self._reader = asyncio.ensure_future(self._read())
+
+    @classmethod
+    async def dial(cls, rig, host_id):
+        http = aiohttp.ClientSession()
+        ws = await http.ws_connect(f"{rig.server.public_url}/relay",
+                                   headers={"Authorization": f"Bearer {make_upgrade_token(host_id, SECRET)}"})
+        host = cls(host_id, http, ws)
+        await host._write({"type": "hello", "platform": "discord", "botId": "999"})
+        await async_wait_until(lambda: host.described, what="the descriptor")
+        return host
+
+    async def _write(self, frame):
+        await self._ws.send_str(json.dumps(frame) + "\n")
+
+    async def _read(self):
+        async for message in self._ws:
+            for frame in map(json.loads, filter(str.strip, message.data.split("\n"))):
+                if frame["type"] == "inbound":
+                    self.inbound.append((frame["event"]["message_id"], frame["bufferId"]))
+                elif frame["type"] == "outbound_result":
+                    self._results.pop(frame["requestId"]).set_result(frame["result"])
+                self.described |= frame["type"] == "descriptor"
+                self.idle_acked |= frame["type"] == "going_idle_ack"
+
+    async def call(self, **action):
+        """One outbound action, and the holder's result. Frames the holder wrote before the result are in."""
+        self._calls += 1
+        request_id = f"{self.id}-{self._calls}"
+        answer = self._results[request_id] = asyncio.get_running_loop().create_future()
+        await self._write({"type": "outbound", "requestId": request_id, "action": action, "platform": "discord",
+                           "botId": "999"})
+        return await asyncio.wait_for(answer, 10)
+
+    async def hold(self, *grants, chat=CHAT, release=()):
+        result = await self.call(op="fabric_hold", holds=[{"grant": grant, "chat": chat} for grant in grants],
+                                 release=list(release))
+        return result["held"]
+
+    async def say(self, session_id, epoch, content="the reply", op="send", row="row-1", part=0):
+        return await self.call(op=op, chat_id="13", content=content, frame_header={
+            "v": 1, "session_id": session_id, "epoch": epoch, "key": wire.frame_key(session_id, row, part)})
+
+    async def ack(self, *buffer_ids):
+        """Acknowledge, then wait until the holder has read it and everything it wrote before is in."""
+        for buffer_id in buffer_ids:
+            await self._write({"type": "inbound_ack", "bufferId": buffer_id})
+        await self.call(op="fabric_hold")
+
+    def messages(self):
+        return [message_id for message_id, _ in self.inbound]
+
+    async def close(self):
+        await self._ws.close()
+        await self._http.close()
+        await asyncio.gather(self._reader, return_exceptions=True)
+
+
+@pytest_asyncio.fixture
+async def rig():
+    made = Rig()
+    await made.server.start("127.0.0.1", 0)
+    yield made
+    await made.server.stop()
+
+
+@pytest_asyncio.fixture
+async def dial(rig):
+    hosts = []
+
+    async def dial_one(host_id):
+        hosts.append(await Host.dial(rig, host_id))
+        return hosts[-1]
+    yield dial_one
+    for host in hosts:
+        await host.close()
+
+
+# ---- the epoch check on outbound frames -----------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_frame_with_an_old_epoch_is_refused_and_logged(rig, dial, caplog):
+    a, b = await dial(A), await dial(B)
+    assert await a.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert (await a.say("s1", 1))["success"]
+    assert rig.sent == [{"op": "send", "chat_id": "13", "content": "the reply"}]  # the header stays at the holder
+
+    assert await b.hold(rig.grant("s1", B, 2)) == {"s1": ""}
+    with caplog.at_level(logging.WARNING, logger="fabric.connector.ownership"):
+        refused = await a.say("s1", 1, "said by the stale computer", part=1)
+    assert (refused["success"], refused["code"]) == (False, FENCED)
+    assert refused["error"] == "stale epoch 1: the session is held at epoch 2"
+    assert f"send frame from {A} refused: stale epoch 1" in caplog.text
+    assert "said by the stale computer" not in caplog.text
+    assert len(rig.sent) == 1
+    assert (await a.hold(rig.grant("s1", A, 1)))["s1"] == "moved: the session is held at epoch 2"
+
+    assert (await b.say("s1", 2, part=2))["success"]
+    assert [action["content"] for action in rig.sent] == ["the reply", "the reply"]
+
+
+@pytest.mark.asyncio
+async def test_only_the_computer_whose_grant_was_shown_may_speak(rig, dial):
+    a, b = await dial(A), await dial(B)
+    await a.hold(rig.grant("s1", A, 1))
+    refusals = [
+        await a.call(op="send", chat_id="13", content="no header"),
+        await a.say("s1", 2),            # an epoch no grant showed
+        await a.say("s-unknown", 1),     # a session that showed no grant
+        await b.say("s1", 1),            # the right epoch from another computer
+        await a.call(op="edit", chat_id="13", message_id="m1", content="x", frame_header={"epoch": 1}),
+    ]
+    assert [(r["success"], r["code"]) for r in refusals] == [(False, FENCED)] * 5
+    assert rig.sent == []
+    assert (await a.call(op="get_chat_info", chat_id="13"))["success"]  # a read needs no header
+
+
+@pytest.mark.asyncio
+async def test_a_grant_that_is_forged_for_another_computer_or_run_out_takes_nothing(rig, dial):
+    a = await dial(A)
+    forged = dict(rig.grant("s1", A, 1), epoch=9)
+    assert (await a.hold(forged))["s1"] == "grant refused: signature: does not match"
+    assert (await a.hold(rig.grant("s1", B, 1)))["s1"] == f"the grant is for {B}"
+    old = rig.grant("s2", A, 1, expires_in_ms=-wire.CALL_FRESH_MS - 1)
+    assert (await a.hold(old))["s2"] == "the grant ran out: renew it first"
+    assert rig.own.owner(("discord", "1", "13")) is None
+
+    kept = rig.grant("s3", A, 1)
+    assert await a.hold(kept) == {"s3": ""}
+    rig.wall_ms += 10 * 60_000  # frozen: the computer that holds the session keeps showing the grant it has
+    assert await a.hold(kept) == {"s3": ""}
+
+
+# ---- one chat, one host ---------------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_claimed_chat_goes_only_to_its_host_and_a_second_claim_is_refused(rig, dial):
+    a, b = await dial(A), await dial(B)
+    first = rig.grant("s1", A, 1)
+    assert await a.hold(first) == {"s1": ""}
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": f"the chat is {A}'s"}
+    assert await b.hold(rig.grant("s3", B, 1), chat={"scope_id": "1", "chat_id": "14"}) == {"s3": ""}
+
+    await rig.message(1)
+    await rig.message(2, chat_id="14")
+    await async_wait_until(lambda: a.inbound and b.inbound, what="both deliveries")
+    await a.ack(a.inbound[0][1])
+    await b.ack()
+    assert (a.messages(), b.messages()) == (["1"], ["2"])
+
+    assert await a.hold(rig.grant("s9", A, 1)) == {"s9": ""}  # the same computer's next session in the chat
+    await a.hold(release=[rig.grant("s9", A, 1)])
+    assert await b.hold(rig.grant("s2", B, 1)) == {"s2": ""}  # released: the chat is free
+    await rig.message(3)
+    await async_wait_until(lambda: len(b.inbound) == 2, what="the released chat's message")
+    await a.ack()
+    assert (a.messages(), b.messages()) == (["1"], ["2", "3"])
+
+
+# ---- the buffer and its acknowledgements ----------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_host_that_reconnects_gets_exactly_the_unacknowledged_tail_in_order(rig, dial):
+    a = await dial(A)
+    await a.hold(rig.grant("s1", A, 1))
+    for number in (1, 2, 3):
+        await rig.message(number)
+    await async_wait_until(lambda: len(a.inbound) == 3, what="three live deliveries")
+    await a.ack(a.inbound[0][1])
+    await a.close()                       # it dies with 2 and 3 unacknowledged
+    await async_wait_until(lambda: rig.server.link_for(A) is None, what="the link to go")
+    await rig.message(4)                  # arrives while it is away
+
+    again = await dial(A)
+    await async_wait_until(lambda: len(again.inbound) == 3, what="the tail")
+    await again.ack(*(buffer_id for _, buffer_id in again.inbound))
+    assert again.messages() == ["2", "3", "4"]
+    assert [buffer_id for _, buffer_id in again.inbound] == [buffer_id for _, buffer_id in a.inbound[1:]] + ["4"]
+    await again.close()
+    await async_wait_until(lambda: rig.server.link_for(A) is None, what="the link to go")
+
+    third = await dial(A)
+    await third.hold(rig.grant("s1", A, 1))
+    await rig.message(5)
+    await async_wait_until(lambda: third.inbound, what="the live delivery")
+    await third.ack()
+    assert third.messages() == ["5"]      # nothing acknowledged was sent again
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_went_idle_gets_what_came_meanwhile_when_it_dials_again(rig, dial):
+    a = await dial(A)
+    await a.hold(rig.grant("s1", A, 1))
+    await a._write({"type": "going_idle"})
+    await async_wait_until(lambda: a.idle_acked, what="the idle ack")
+    await rig.message(1)
+    await a.ack()
+    assert a.messages() == []             # buffered, not written to the link it is leaving
+    await a.close()
+    again = await dial(A)
+    await async_wait_until(lambda: again.inbound, what="the buffered message")
+    assert again.messages() == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_the_unacknowledged_tail_follows_the_chat_to_its_new_host(rig, dial, caplog):
+    a, b = await dial(A), await dial(B)
+    await a.hold(rig.grant("s1", A, 1))
+    await rig.message(1)
+    await async_wait_until(lambda: a.inbound, what="the delivery to the first host")
+
+    await b.hold(rig.grant("s1", B, 2))
+    await async_wait_until(lambda: b.inbound, what="the tail on the new host")
+    assert b.inbound == a.inbound
+    await a.ack(a.inbound[0][1])     # the old host's late ack is not the chat's host's
+    assert rig.own.buffer.get(a.inbound[0][1]) is not None
+    assert "which is not its chat's" in caplog.text
+    await b.ack(b.inbound[0][1])
+    assert rig.own.buffer.get(b.inbound[0][1]) is None
+
+
+# ---- the key on outbound frames -------------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_final_reply_sent_twice_with_one_key_appears_once(rig, dial):
+    a, b = await dial(A), await dial(B)
+    await a.hold(rig.grant("s1", A, 1))
+    first = await a.say("s1", 1, "the final reply")
+    await b.hold(rig.grant("s1", B, 2))   # the session continues on another computer, which sends the reply again
+    again = await b.say("s1", 2, "the final reply")
+    assert (again["success"], again["message_id"], again["repeat"]) == (True, first["message_id"], True)
+    assert [action["content"] for action in rig.sent] == ["the final reply"]
+
+    assert (await b.say("s1", 2, "its second part", part=1))["message_id"] == "m2"
+    for text in ("edit 1", "edit 2"):     # an edit is not a new message: the key does not drop it
+        assert "repeat" not in await b.say("s1", 2, text, op="edit")
+    assert [action["content"] for action in rig.sent] == ["the final reply", "its second part", "edit 1", "edit 2"]
+
+
+@pytest.mark.asyncio
+async def test_a_send_the_platform_refused_may_be_sent_again(rig, dial):
+    a = await dial(A)
+    await a.hold(rig.grant("s1", A, 1))
+    rig.platform_result = {"success": False, "error": "rate limited"}
+    assert not (await a.say("s1", 1))["success"]
+    rig.platform_result = {"success": True}
+    assert "repeat" not in await a.say("s1", 1)
+    assert len(rig.sent) == 2
+
+
+# ---- the coordinator is unreachable ---------------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_with_the_coordinator_unreachable_hosts_keep_what_they_have_and_a_new_chat_gets_one_line(rig, dial):
+    a = await dial(A)
+    grant = rig.grant("s1", A, 1)
+    assert (await a.call(op="fabric_hold", holds=[{"grant": grant, "chat": CHAT}]))["word"] == "nothing"
+
+    for answer in (False, None):          # the probe says no, or cannot ask
+        rig.coordinator = answer
+        assert not await rig.own.check_coordinator()
+        held = await a.call(op="fabric_hold", holds=[{"grant": grant, "chat": CHAT}])
+        assert (held["word"], held["held"]) == ("coordinator_unreachable", {"s1": ""})
+
+    await rig.message(1)                  # a placed chat goes on
+    await rig.message(2, chat_id="20")    # a chat with no session
+    await rig.message(3, chat_id="20")
+    await async_wait_until(lambda: a.inbound, what="the placed chat's message")
+    assert a.messages() == ["1"]
+    assert rig.said == [("20", COORDINATOR_DOWN_LINE)]
+    assert COORDINATOR_DOWN_LINE == ("The coordinator is down. Conversations already running continue; "
+                                     "this one waits.")
+
+    rig.coordinator = True
+    assert await rig.own.check_coordinator()
+    assert (await a.call(op="fabric_hold", holds=[{"grant": grant, "chat": CHAT}]))["word"] == "nothing"
+    await rig.message(4, chat_id="20")    # reachable again: the chat waits for its placement, with no line
+    assert len(rig.said) == 1
+
+
+# ---- the coordinator's question: how long since you last heard that computer ----------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_holder_answers_how_long_since_it_heard_a_computer(rig, dial):
+    async def ask(session_id, host, credential=None, call=QUIET_CALL):
+        body = json.dumps({"v": 1, "session_id": session_id, "host": host}).encode()
+        credential = credential or wire.sign_call(call, body, rig.wall_ms, KEY_ID, KEY)
+        async with aiohttp.ClientSession() as http:
+            async with http.post(rig.server.public_url + QUIET_PATH, data=body,
+                                 headers={wire.CALL_HEADER: credential}) as answer:
+                return answer.status, await answer.json()
+
+    rig.clock += 50                       # never heard: counted from the holder's start
+    assert await ask("s1", A) == (200, {"v": 1, "session_id": "s1", "host": A, "quiet_s": 50.0})
+    a = await dial(A)
+    await a.hold(rig.grant("s1", A, 1))
+    assert (await ask("s1", A))[1]["quiet_s"] == 0.0
+    rig.clock += 20
+    assert (await ask("s1", A))[1]["quiet_s"] == 20.0
+    await a.say("s1", 1)                  # a frame is heard as a hold is
+    rig.clock += 44
+    assert (await ask("s1", A))[1]["quiet_s"] == 44.0
+    assert (await ask("s1", B))[1]["quiet_s"] == 114.0   # the computer asked about, not whoever spoke last
+    await a.hold(rig.grant("s2", A, 1), chat=None)
+    assert (await ask("s1", A))[1]["quiet_s"] == 44.0    # another session of that computer is not this one
+
+    assert (await ask("s1", A, credential="forged 1 " + "0" * 64))[0] == 401
+    assert (await ask("s1", A, call="push"))[0] == 401
+    rig.wall_ms += wire.CALL_FRESH_MS + 1
+    stale = wire.sign_call(QUIET_CALL, json.dumps({"v": 1, "session_id": "s1", "host": A}).encode(),
+                           rig.wall_ms - wire.CALL_FRESH_MS - 1, KEY_ID, KEY)
+    assert (await ask("s1", A, credential=stale))[0] == 401
+
+
+# ---- the session host's side: the real relay adapter ----------------------------------------------------------------
+
+@pytest_asyncio.fixture
+async def relay_host(rig, monkeypatch):
+    """A session host as the gateway makes it: the registered relay adapter, dialled from its environment."""
+    for name, value in {"URL": rig.server.public_url, "PLATFORMS": "discord", "ID": A, "SECRET": SECRET,
+                        "BOT_IDS": json.dumps({"discord": {"botId": "999"}})}.items():
+        monkeypatch.setenv(f"GATEWAY_RELAY_{name}", value)
+    assert register_relay_adapter(force=True)
+    host = platform_registry.create_adapter("relay", PlatformConfig(enabled=True))
+    host._transport._connect_timeout_s = 1
+    assert await host.connect()
+    yield host
+    await host.disconnect()
+
+
+def link_for(host, rig, session_id, epoch=1):
+    """The holder link the lease wiring gives the adapter: every frame is the session's, part after part."""
+    parts = iter(range(1000))
+    return holder_link(FABRIC_ON, lambda action: host._transport.send_outbound(action, platform="discord"),
+                       lambda _action: (session_id, epoch, "row-1", next(parts)), clock=lambda: rig.clock)
+
+
+@pytest.mark.asyncio
+async def test_a_computer_that_keeps_answering_through_its_holder_keeps_its_chat(rig, relay_host, dial):
+    """The model check's path (skill verify-session-lease, LiveVoiceKept), step for step on the code: the
+    coordinator is cut off from the computer and from the holder for longer than the 75 s, then the cut heals."""
+    grant, stops, coordinator = rig.grant("s1", A, 1), [], {"up": True}
+
+    def post(path, body):
+        if not coordinator["up"]:
+            raise ConnectionRefusedError("no route to the coordinator")
+        return {"v": 1, "coordinator_epoch": 1, "answers": [
+            {"session_id": shown["session_id"], "result": "renewed", "grant": shown} for shown in body["grants"]]}
+
+    relay_host.holder_link = link = link_for(relay_host, rig, "s1")
+    lease = LeaseClient(A, post, clock=lambda: rig.clock, holder_word=link.word,
+                        on_stop=lambda session_id, reason: stops.append(reason))
+    lease.adopt(grant, rig.clock)
+    assert (await link.hold([{"grant": grant, "chat": CHAT}]))["held"] == {"s1": ""}
+    assert link.word("s1") is HolderWord.NOTHING
+
+    coordinator["up"] = rig.coordinator = False      # Links: hc and ch go down, hh stays up
+    for _tick in range(6):                           # 90 s: past the 45 s stop and the 75 s grant
+        rig.clock += 15
+        await rig.own.check_coordinator()
+        lease.confirm({"s1": None})
+        lease.renew_once()                           # Call: no answer from the coordinator
+        await link.hold([{"grant": grant, "chat": CHAT}])
+        assert link.word("s1") is HolderWord.COORDINATOR_UNREACHABLE
+        assert lease.may_work("s1")                  # frozen: it keeps what it has
+        assert (await relay_host.send("13", "still answering")).success
+        assert rig.own.quiet_s("s1", A) < 45         # what the holder answers the coordinator: no grant elsewhere
+    assert (stops, len(rig.sent)) == ([], 6)
+
+    coordinator["up"] = rig.coordinator = True       # the cut heals; the coordinator asks before it grants
+    await rig.own.check_coordinator()
+    assert rig.own.quiet_s("s1", A) < 45
+    lease.renew_once()
+    await link.hold([{"grant": grant, "chat": CHAT}])
+    assert (link.word("s1"), lease.sessions()["s1"]["frozen"], lease.may_work("s1")) == (
+        HolderWord.NOTHING, False, True)
+
+    # The other way round: the computer falls silent. The holder's answer then lets the chat go, and a frame the
+    # old computer sends after the new grant is refused.
+    rig.clock += 45
+    assert rig.own.quiet_s("s1", A) >= 45
+    assert link.word("s1") is HolderWord.LOST        # 30 s without the holder: the session stops and releases
+    b = await dial(B)
+    await b.hold(rig.grant("s1", B, 2))
+    late = await relay_host.send("13", "from the computer that lost the chat")
+    assert (late.success, late.error) == (False, "stale epoch 1: the session is held at epoch 2")
+    assert len(rig.sent) == 6
+
+
+def test_the_holder_is_lost_after_30_s_without_an_answer_or_when_it_refuses_the_hold():
+    clock, answers = [0.0], []
+
+    async def send(action):
+        return answers.pop(0)
+    link = HolderLink(send, lambda _action: None, clock=lambda: clock[0])
+    answers += [{"success": True, "word": "coordinator_unreachable", "held": {"s1": "", "s2": "the chat is msa2-4's"}},
+                {"success": False, "error": "relay transport not connected"}]
+    asyncio.run(link.hold([]))
+    assert (link.word("s1"), link.word("s2")) == (HolderWord.COORDINATOR_UNREACHABLE, HolderWord.LOST)
+    clock[0] = HOLDER_LOST_S - 1
+    asyncio.run(link.hold([]))            # no answer: the last word stands and the 30 s keep counting
+    assert link.word("s1") is HolderWord.COORDINATOR_UNREACHABLE
+    clock[0] = HOLDER_LOST_S
+    assert link.word("s1") is HolderWord.LOST
+
+
+# ---- the switch -----------------------------------------------------------------------------------------------------
+
+#: What the relay adapter wrote for `battery` at the base commit (1ff020d33ac), recorded there.
+BASE_FRAMES = json.loads("""[
+ {"action": {"chat_id": "13", "content": "the reply", "metadata": {"thread_id": "13"}, "op": "send",
+             "reply_to": "5000"}, "platform": null},
+ {"action": {"chat_id": "13", "content": "edited", "message_id": "m1", "metadata": {}, "op": "edit"},
+  "platform": null},
+ {"action": {"chat_id": "13", "metadata": {}, "op": "typing"}, "platform": null},
+ {"action": {"chat_id": "13", "message_id": "m1", "metadata": {}, "op": "delete"}, "platform": null},
+ {"action": {"chat_id": "13", "content": "scheduled", "metadata": {}, "op": "send", "reply_to": null},
+  "platform": "discord"},
+ {"action": {"content": "done", "kind": "discord.interaction_token", "metadata": {}, "op": "follow_up",
+             "session_key": "agent:main:discord:thread:13:13"}, "platform": "discord"}]""")
+
+
+class Capture:
+    def __init__(self):
+        self.frames, self._identities = [], [("discord", "999")]
+
+    def set_inbound_handler(self, handler):
+        pass
+
+    async def send_outbound(self, action, *, platform=None):
+        self.frames.append({"action": action, "platform": platform})
+        return {"success": True, "message_id": "m1"}
+
+    send_follow_up = send_outbound
+
+
+async def battery(link):
+    """Each way the relay adapter writes an outbound frame."""
+    transport = Capture()
+    adapter = RelayAdapter(PlatformConfig(), CapabilityDescriptor(
+        contract_version=CONTRACT_VERSION, platform="discord", label="Discord", max_message_length=2000,
+        supports_draft_streaming=False, supports_edit=True, supports_threads=True, markdown_dialect="discord",
+        len_unit="chars", emoji="x", supported_ops=("send", "edit", "typing", "delete", "follow_up")),
+        transport=transport)
+    if link is not None:
+        adapter.holder_link = link
+    await adapter.send("13", "the reply", reply_to="5000", metadata={"thread_id": "13"})
+    await adapter.edit_message("13", "m1", "edited")
+    await adapter.send_typing("13")
+    await adapter.delete_message("13", "m1")
+    await adapter.send_for_platform("discord", "13", "scheduled")
+    await adapter.send_follow_up("agent:main:discord:thread:13:13", "discord.interaction_token", "done")
+    return transport.frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [{}, {"placement": {"sessions": "local"}}, {"placement": {"sessions": "on"}}])
+async def test_with_the_switch_off_frames_leave_as_at_the_base_commit_and_the_holder_is_asked_nothing(config):
+    asked = []
+    link = holder_link(config, asked.append, asked.append)
+    assert link is None
+    assert await battery(link) == BASE_FRAMES
+    assert asked == []
+
+
+@pytest.mark.asyncio
+async def test_with_the_switch_on_every_frame_carries_session_epoch_and_key():
+    parts = iter(range(100))
+    link = holder_link(FABRIC_ON, None, lambda _action: ("s1", 3, "row-1", next(parts)))
+    frames = await battery(link)
+    headers = [frame["action"].pop("frame_header") for frame in frames]
+    assert frames == BASE_FRAMES
+    assert [wire.validate("frame_header", header) for header in headers] == [[]] * len(BASE_FRAMES)
+    assert [(header["session_id"], header["epoch"]) for header in headers] == [("s1", 3)] * len(BASE_FRAMES)
+    assert [header["key"] for header in headers] == [wire.frame_key("s1", "row-1", part) for part in range(6)]
