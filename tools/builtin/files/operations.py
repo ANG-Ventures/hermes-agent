@@ -356,7 +356,8 @@ class Shell:
             )
             cwd_error = output = (
                 f"working directory {effective_cwd!r} does not exist on the active terminal "
-                f"backend (check terminal.cwd or the session cwd{hint}). {output.strip()}"
+                f"backend (check terminal.cwd or the session cwd{hint}). To clear it, cd to an existing directory "
+                f"with the terminal tool. {output.strip()}"
             )
         # A stdin write failure with a clean child exit is still a failure: the
         # child never received the input.
