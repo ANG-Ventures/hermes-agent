@@ -38,6 +38,10 @@ def test_interpreter_kill_in_execute_code_names_the_owned_process_route(monkeypa
     from gateway import systemd_scope
 
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
+
+    def past_the_guard():
+        raise AssertionError("the guard let the cell through; running it would kill every python3 of this user")
+    monkeypatch.setattr(terminal_module, "_get_env_config", past_the_guard)
     result = json.loads(cet.execute_code('import subprocess; subprocess.run(["pkill", "-9", "python3"])'))
     assert "proc_" in result["error"] and "explicit PID" in result["error"]
     generic = json.loads(cet.execute_code('import os; os.system("hermes gateway restart")'))

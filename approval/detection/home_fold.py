@@ -158,6 +158,8 @@ def _rewrite_resolved_user_home(command: str) -> str:
         home = os.path.expanduser("~")
         paths = [home, os.path.realpath(home), os.environ.get("HOME", "")]
         paths += [spelling for path in list(paths) if path for spelling in _msys_drive_spellings(path)]
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return command
     return _fold_home_prefixes(command, paths, "~")
@@ -171,6 +173,8 @@ def _rewrite_resolved_hermes_home(command: str) -> str:
         from hermes_constants import get_hermes_home
         home = get_hermes_home().expanduser()
         paths = _home_spellings([str(home), str(home.resolve(strict=False))], command)
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return command
     command = _fold_home_prefixes(command, paths, "~/.hermes")

@@ -33,7 +33,7 @@ from hermes_cli.config_worker_save import ABSENT as _ABSENT
 from hermes_cli.config_strict_read import require_readable_strict_config
 from approval import context as approval_context
 from approval.allowlist_file import allowlist_of, roll_back_allowlist
-from approval.boundary import boundary_facts, device_availability
+from approval.boundary import boundary_for as _boundary_for
 from approval.context import (
     _get_session_platform, _is_cron_approval_context,
     _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
@@ -42,6 +42,7 @@ from approval.context import (
     get_current_session_key,
 )
 from approval.detection import parser_budget as _parser_budget
+from approval.detection.scan_limits import refuse_without_room
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
@@ -940,6 +941,7 @@ def _scan_incomplete_block(why: str) -> dict:
                     pattern_key=_SCAN_INCOMPLETE_DESCRIPTION, description=_SCAN_INCOMPLETE_DESCRIPTION)
 
 
+_OUT_OF_ROOM_BLOCK = _scan_incomplete_block("the guard ran out of memory or stack before it could ask one")
 _NO_REVIEWER_BYPASS = "approvals are bypassed (--yolo, /yolo or approvals.mode: off)"
 _NO_REVIEWER_PRESENT = "no human is present to review it"
 _NO_REVIEWER_PRECONFIRMED = "Hermes pre-confirmed it without a human reviewing it"
@@ -1819,6 +1821,7 @@ def _floor_verdict(command: str, env_type: str, has_host_access: bool) -> dict |
     return _floor_block(command, sudo_guard=True)
 
 
+@refuse_without_room(_OUT_OF_ROOM_BLOCK.copy)
 @_parser_budget.time_limit(whole_command=True)
 def check_preconfirmed_command_guards(command: str, env_type: str, has_host_access: bool = False) -> dict:
     """Guards for a command its caller already confirmed (``terminal_tool(force=True)``): a
@@ -1843,12 +1846,12 @@ def check_all_command_guards(command: str, env_type: str,
 
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
                     use_prepared: bool) -> dict:
-    # One CPU limit for all checks of the command, released before anyone is asked.
-    with _parser_budget.time_limit(whole_command=True):
-        verdict = _scan_verdict(command, env_type, approval_callback, has_host_access, use_prepared=use_prepared)
+    verdict = _scan_verdict(command, env_type, approval_callback, has_host_access, use_prepared=use_prepared)
     return verdict if isinstance(verdict, dict) else verdict()
 
 
+@refuse_without_room(_OUT_OF_ROOM_BLOCK.copy)
+@_parser_budget.time_limit(whole_command=True)  # one limit for all checks, released before anyone is asked
 def _scan_verdict(command: str, env_type: str, approval_callback, has_host_access: bool, *,
                   use_prepared: bool) -> dict | Callable[[], dict]:
     """The verdict on *command*, or the call that asks for one."""
@@ -1906,22 +1909,6 @@ def _scan_verdict(command: str, env_type: str, approval_callback, has_host_acces
         smart=approval_mode == "smart" and not unread and _SCAN_INCOMPLETE_DESCRIPTION not in keys,
         runs_on=env_type, boundary=lambda: _boundary_for(env_type, has_host_access),
     )
-
-
-def _boundary_for(env_type: str, has_host_access: bool) -> dict:
-    """The card's boundary facts; the terminal config is read only where it holds them (containers),
-    and a user-device route is checked live (the dispatch's own check can be minutes old by now)."""
-    if env_type == "device":
-        return boundary_facts(env_type, live=device_availability())
-    config = None
-    if env_type == "docker":
-        # health: allow PLC0415 -- tools.terminal_tool imports approval.gate at module scope
-        from tools.terminal_tool import _get_env_config
-        try:
-            config = _get_env_config()
-        except (ValueError, OSError):  # a bad config makes the listed facts unknown, never blocks the card
-            logger.debug("approval: terminal config unreadable for boundary facts", exc_info=True)
-    return boundary_facts(env_type, config, has_host_access=has_host_access)
 
 
 _EXECUTE_CODE_DESCRIPTION = (
