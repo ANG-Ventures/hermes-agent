@@ -429,7 +429,7 @@ def test_a_miss_looks_the_refused_places_up_once(tmp_path, monkeypatch, lane):
 
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("lane", ["native", "shell"])
-@pytest.mark.parametrize("moment", ["listing", "opening"])
+@pytest.mark.parametrize("moment", ["listing", "opening", "opening, then gone"])
 def test_a_file_refused_since_the_listing_is_not_read_or_named(tmp_path, monkeypatch, lane, moment):
     """The refused places are looked up once per listing: a profile made after that must still be refused."""
     _bind_local(monkeypatch, tmp_path)
@@ -437,17 +437,24 @@ def test_a_file_refused_since_the_listing_is_not_read_or_named(tmp_path, monkeyp
     store = tmp_path / ".hermes" / "profiles" / "new" / "auth.json"
     plain = tmp_path / "plain"
     plain.mkdir()
-    (plain / "my\u00a0notes.txt").symlink_to(store)
+    link = plain / "my\u00a0notes.txt"
+    link.symlink_to(plain / "ok.txt" if moment == "opening" else store)
+    (plain / "ok.txt").write_text("fine\n", encoding="utf-8")
     owner, name = (Searcher, "whole_names") if moment == "listing" else (ShellFileOperations, "read_file")
     run = getattr(owner, name)
 
     def with_new_profile(self, path, *args, **kwargs):
-        if moment == "opening" and "\u00a0" not in path:
+        if moment != "listing" and "\u00a0" not in path:
             return run(self, path, *args, **kwargs)
         found = run(self, path, *args, **kwargs) if moment == "listing" else None
         store.parent.mkdir(parents=True, exist_ok=True)
         store.write_text("SECRET\n", encoding="utf-8")
-        return run(self, path, *args, **kwargs) if found is None else found
+        link.unlink()
+        link.symlink_to(store)
+        found = found or run(self, path, *args, **kwargs)
+        if moment == "opening, then gone":
+            shutil.rmtree(store.parent)
+        return found
 
     monkeypatch.setattr(owner, name, with_new_profile)
     opened = []
@@ -457,9 +464,9 @@ def test_a_file_refused_since_the_listing_is_not_read_or_named(tmp_path, monkeyp
             opened.append(path), read_file(self, path, *args, **kwargs))[1])
     for miss in ("my notes.txt", "my\u00a0note.txt"):
         raw = read_file_tool(str(plain / miss), task_id=f"t-since-{lane}-{moment}")
-        assert store.exists() and "SECRET" not in raw and "similar_files" not in raw, raw
+        assert "SECRET" not in raw and (link.name not in raw or not store.exists()), raw
         assert not [path for path in opened if path.endswith("my\u00a0notes.txt")]
-        if moment == "opening":
+        if moment != "listing":
             break  # a near miss opens nothing
         shutil.rmtree(store.parent)
 
