@@ -165,7 +165,7 @@ def _missing_session_cwd_error(cwd: str, path: str) -> str:
     ``Shell.run``'s ``cwd_error``): names the directory and the way out."""
     return (f"working directory {cwd!r} does not exist or is not accessible on the active terminal "
             f"backend (check terminal.cwd or the session cwd); {path!r} is resolved against it and "
-            "was not searched. Pass an absolute path, or cd to an existing directory first.")
+            "was not searched. Pass an absolute path, or cd to an existing directory with the terminal tool first.")
 
 
 def _bundled_rg() -> Optional[str]:
