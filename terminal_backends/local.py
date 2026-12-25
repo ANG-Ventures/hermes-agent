@@ -1523,10 +1523,14 @@ def _names_starting_with(folder: str, prefix: str) -> list[str]:
         if _IS_WINDOWS:
             return os.listdir(folder)
         found = subprocess.run(["/bin/sh", "-c", 'printf "%s\\n" "$1"*', "sh", os.path.join(folder, prefix)],
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False).stdout
-    except (OSError, subprocess.TimeoutExpired):
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Could not list leftover files in %s, they stay behind: %s", folder, exc)
         return []
-    return [os.path.basename(path) for path in os.fsdecode(found).splitlines()]
+    if found.returncode:
+        logger.warning("Could not list all leftover files in %s, some may stay behind: shell exited %d: %s", folder,
+                       found.returncode, found.stderr.decode("utf-8", "replace").strip()[:200])
+    return [os.path.basename(path) for path in os.fsdecode(found.stdout).splitlines()]
 
 
 def stop_foreground_scopes() -> None:
