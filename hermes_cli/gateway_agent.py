@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from functools import partial
 
 from agent.notice_clear import deliver_notice_clear
 from agent.turn_lineage import launched_by_hermes_turn
@@ -750,9 +751,17 @@ class GatewayAgent:
         generation = self._generation
         if generation is None:
             generation = self._state().execution_generation
+        stop = partial(self.connection.call, "session.interrupt", session_id=self.session_id,
+                       execution_generation=generation, timeout=5)
+        # Stamped by the one-shot signal handler (cli_single_query): the gateway's turn record names the kill.
+        killed = getattr(self, "_turn_terminal_error", None)
         try:
-            self.connection.call("session.interrupt", session_id=self.session_id,
-                                 execution_generation=generation, timeout=5)
+            try:
+                stop(**({"terminal_error": killed[1]} if killed else {}))
+            except GatewayRPCError as exc:
+                if not killed or str(exc) != "invalid_params":
+                    raise
+                stop()  # an owner that predates the field: the Stop still has to land
         except Exception as exc:  # health: allow BLE001 -- the settle wait below bounds a lost interrupt
             logger.debug("session.interrupt failed: %s", exc)
 
