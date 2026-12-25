@@ -763,6 +763,12 @@ _FORK_PROPERTIES: dict[str, dict[str, Any]] = {'KANBAN_LIST_SCHEMA': {'all': {'t
                                                                  'commit is that merge goes to '
                                                                  'review instead of bouncing as '
                                                                  'merge_only.'},
+                                   'answer_ok': {'type': 'boolean',
+                                                 'description': 'An answer with no code change is '
+                                                                'enough: a handback with no new '
+                                                                'commit goes to review when the '
+                                                                'worker commented on the card '
+                                                                'after this send-back.'},
                                    'foreign_ok': {'type': 'string',
                                                   'description': "Only when the card's home "
                                                                  'session is ANOTHER session and '
