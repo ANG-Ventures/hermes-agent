@@ -2370,7 +2370,9 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
         return []
     import psutil
 
-    resolved = [Path(r).resolve() for r in roots if r]
+    # Compared as text, against each root as given and as resolved: another process's home may be the
+    # real one, which nothing here may touch (the home-I/O guard refuses even resolving it mid-test).
+    spellings = {spelling for r in roots if r for spelling in (Path(os.path.abspath(r)), Path(r).resolve())}
     me = os.getpid()
     found = []
     for proc in psutil.process_iter():
@@ -2384,11 +2386,8 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
             continue
         if not home:
             continue
-        try:
-            path = Path(home).resolve()
-        except (OSError, ValueError):
-            continue
-        if any(path == root or path.is_relative_to(root) for root in resolved):
+        path = Path(os.path.normpath(home))
+        if any(path.is_relative_to(root) for root in spellings):
             found.append(proc.pid)
     return found
 
