@@ -490,6 +490,16 @@ class EngineHost:
 logger = logging.getLogger(__name__)
 
 
+def record_last_compaction_size(engine: Any, tokens: int, session_id: str) -> None:
+    """Publish what a finished pass produced, on *engine* and on the session's row (engines outside the ABC: memory only).
+
+    A pass that folded nothing records its size too: this transcript does not get below it."""
+    engine.last_compression_rough_tokens = tokens
+    persist = getattr(type(engine), "persist_last_compaction_size", None)
+    if callable(persist):
+        persist(engine, session_id)
+
+
 class ContextEngine(ABC):
     """Base class all context engines must implement."""
 
@@ -760,6 +770,13 @@ class ContextEngine(ABC):
                 self.last_compression_rough_tokens = tokens
         except Exception:
             logger.debug("last compaction size seed failed", exc_info=True)
+
+    def reseed_last_compaction_size(self, previous_route: "tuple[str, str] | None") -> None:
+        """After a model switch: drop a figure measured under *previous_route*, and take the session row's when it
+        was measured under the route now in use (a switch back)."""
+        if self.skew_calibration_key() != previous_route:
+            self.last_compression_rough_tokens = 0
+            self.seed_last_compaction_size()
 
     def _session_row_verb(self, method: str) -> "Any":
         """The bound store's ``method``: the interface handle's verb when there is one, else ``session_db``'s own."""

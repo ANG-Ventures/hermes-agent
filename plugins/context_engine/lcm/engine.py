@@ -5418,9 +5418,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return status
 
     def update_model(self, model: str, context_length: int,
-                     base_url: str = "", api_key: str = "",
-                     provider: str = "",
-                     api_mode: str = "") -> None:
+                     base_url: str = "", api_key: str = "", provider: str = "", api_mode: str = "") -> None:
         parent_session_id = self._in_process_parent_session_id({})
         if parent_session_id:
             logger.debug(
@@ -5435,10 +5433,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
         self._set_context_length(context_length, source="update_model")
-        if self.skew_calibration_key() != previous_route:
-            # Measured under the previous route; a switch back finds its own figure on the session row again.
-            self.last_compression_rough_tokens = 0
-            self.seed_last_compaction_size()
+        self.reseed_last_compaction_size(previous_route)
         self._update_model_pending_session_start = True
 
     def _refresh_session_filters(self) -> None:
