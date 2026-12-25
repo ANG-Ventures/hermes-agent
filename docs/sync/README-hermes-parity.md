@@ -70,13 +70,15 @@ registered `paths` glob.
 
 `python -m scripts.hermes_parity parity-pr-check --base <fork main sha> --upstream <upstream ref>`
 is for a sync PR (`parity-classify` decides: `sync/upstream-*` / `parity-merge-*`
-heads, "parity sync" / "upstream sync" titles, > 1,000 commits). Every commit the
-branch itself authored whose subject says fix/restore/regress and that changes
+heads, titles that open with the merge such as "merge: parity sync", > 1,000
+commits). Every commit the branch itself authored whose subject says fix/restore/regress and that changes
 code outside `tests/` must touch a test file a registry entry names at the head,
 or carry `Canary-Exempt: <reason>` (printed, never silent). Both run in
 `.github/workflows/fork-canary-lane.yml`, on every pull request and on pushes to
-`main`, `sync/**` and `parity/**`. A red there is advisory (a warning on a green
-check) until the repository variable `FORK_CANARY_GATE` is `required`.
+`main`, `sync/**` and `parity/**`. A red fails the check on a sync PR and is
+advisory (a warning on a green check) anywhere else. The repository variable
+`FORK_CANARY_GATE` overrides that: `required` blocks everywhere, `advisory-all`
+is the kill switch that makes sync PRs advisory too.
 
 ## status
 
