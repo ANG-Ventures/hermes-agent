@@ -1137,6 +1137,19 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
+def _withhold_refused_content(result_dict: dict) -> None:
+    """Take the file's text out of a patch reply. The write rules let some files the read rules refuse be
+    edited (a project ``.env``, ``auth.json``), but the diff and the near-match hints quote lines around the
+    edit. An error keeps its first line and one line per file: neither holds file text."""
+    for key in ("diff", "lint", "lsp_diagnostics", "_hint"):
+        result_dict.pop(key, None)
+    if error := result_dict.get("error"):
+        first, *rest = str(error).split("\n")
+        result_dict["error"] = "\n".join([first, *(row for row in rest if row.startswith("  \u2022 "))])
+    result_dict["_withheld"] = ("The diff and any matching lines are left out: the read rules refuse this file's "
+                                "content. Ask the user to check the file if the edit has to be confirmed.")
+
+
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
                new_string: str | None = None, replace_all: bool = False, patch: str | None = None,
                task_id: str = "default", cross_profile: bool = False,
@@ -1172,6 +1185,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
+        # Asked before the patch runs: afterwards a deleted or moved link no longer leads to the file.
+        _read_refused = any(get_read_block_error(_path_to_resolved.get(_p) or _p) for _p in _paths_to_check)
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
@@ -1247,6 +1262,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
+        if _read_refused and not str(result_dict.get("error")).startswith("Write denied:"):
+            _withhold_refused_content(result_dict)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
