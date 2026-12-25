@@ -66,6 +66,9 @@ Only the top-level `warm-selfhosted-cache.yml` workflow does that (outside
 reusable `tests.yml`, so its result never rolls up into the CI gate).
 The Windows ARM64 OpenSSL cache that `setup-windows-build-deps` keeps follows
 `save-python-cache`, so a pull request restores it and never saves.
+With `uv-host-seed: 'true'` a self-hosted job starts uv's cache from the copy the host's daily
+warm publishes (`/ci-cache/setup-pm/<target>/current/uv`); uv downloads whatever the copy lacks.
+The test slices set it; the repo variable `CI_UV_HOST_SEED=off` turns it off.
 Dependency caches never contain `node_modules` or virtual environments.
 Keep an installed-tree cache in the caller if that job needs one.
 
