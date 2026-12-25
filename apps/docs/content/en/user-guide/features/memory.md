@@ -445,6 +445,26 @@ auxiliary:
 With `enabled: false`, automatic post-turn forks do not spawn; manual
 `/refine` still works, with or without focus text.
 
+### Waiting for a quiet chat (`quiet_seconds`) and skipping machine turns (`count_machine_turns`)
+
+```yaml
+auxiliary:
+  background_review:
+    quiet_seconds: 0           # start a review only after N seconds without a turn in its chat
+    count_machine_turns: true  # false = only turns a person asked for advance the review counters
+```
+
+The next message in a chat cancels a review that is still running. With `quiet_seconds` set, an
+automatic review waits until its chat has had no turn for that long; every new turn restarts the
+wait, and reviews that come due meanwhile merge into one. After 30 minutes of waiting
+(`defer_max_age_s`) it starts at the next turn's end. More reviews then finish, so expect more saves
+**and** more spend, not less. A review still waiting when Hermes exits is lost.
+
+With `count_machine_turns: false`, turns Hermes starts itself (goal continuations, background-job and
+delegation results, kanban wakes) advance neither `memory.nudge_interval` nor
+`skills.creation_nudge_interval`. In chats driven mostly by such turns this means far fewer reviews,
+and far fewer saves. Both settings apply from the next turn; `/refine` ignores them.
+
 ### Capping review cost (`max_input_tokens`)
 
 The review loop replays the conversation on every provider request it makes,

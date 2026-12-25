@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields
+from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key
 
@@ -38,6 +38,9 @@ _MAX_TOKENS = 4096      # of fact text in one answer, for up to 20 documents; mo
 _FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and every imported row also has as a tag
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
+
+
+NOT_FOUND = "no live stored fact has that text"  # find_superseded
 
 
 def _bank(config: Dict[str, Any], user_id: str) -> str:
@@ -98,6 +101,7 @@ class HindsightClient(_DirectRestMem0Client):
     def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str):
         super().__init__(str(config.get("hindsight_host") or ""), "", agent_id, user_id,
                          ca_bundle=str(config.get("ca_bundle") or ""))
+        self.read_only = is_read_only(config)
         self._key = str(config.get("hindsight_api_key") or "").strip()
         self.bank = _bank(config, user_id)
         self._target = target(config, user_id)
@@ -320,6 +324,7 @@ class HindsightClient(_DirectRestMem0Client):
         """A write of this document that is still queued (its first try may have landed, or it was
         re-issued since) would bring back what is being forgotten or deleted: drop it. Raise while
         one is being sent, or when a forget would drop a turn whose secret scrub is unfinished."""
+        self._require_writable()  # the queue holds other profiles' saves too
         if not os.path.exists(path := default_queue_path()):
             return
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
@@ -367,7 +372,7 @@ class HindsightClient(_DirectRestMem0Client):
                   and (" ".join(f["text"].split()) + " | ").startswith(want + " | ")]
         if len(named) != 1:
             return [], (f"{len(named)} stored memories have that text" if named
-                        else "no live stored fact has that text")
+                        else NOT_FOUND)
         if turns:
             return [], "that text joins several facts of one captured turn: name the one fact"
         return named[0], ""

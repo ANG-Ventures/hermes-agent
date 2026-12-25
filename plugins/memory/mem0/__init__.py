@@ -336,6 +336,13 @@ def resolve_capture(env_value: Optional[str], config_value: Optional[str]) -> tu
     return "auto", "default"
 
 
+def is_read_only(config: Optional[dict]) -> bool:
+    """mem0.json ``read_only``: recall works, nothing from this profile is saved. Only an absent key or
+    a plain "no" leaves saving on, so a mistyped value locks the profile instead of unlocking it."""
+    value = (config or {}).get("read_only", False)
+    return str(value).strip().lower() not in ("", "none", "false", "0", "no", "off")
+
+
 def capture_is_on(value: str) -> bool:
     """True if a resolved capture value means auto-capture is active."""
     return str(value).strip().lower() in _CAPTURE_ON
@@ -489,6 +496,13 @@ class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
 
     _LABEL = "Mem0 self-host REST"
+    # mem0.json read_only: only requests that read leave this client. The last lock, below the tools.
+    read_only = False
+    _READ_POSTS = ("/search", "/ext/fleet/recall")
+
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise PermissionError("memory is read-only for this profile (mem0.json read_only): nothing was sent")
 
     def __init__(self, host: str, admin_api_key: str, agent_id: str, user_id: str = "",
                  ca_bundle: str = "", key_refresh: Optional[Callable[[], Optional[str]]] = None):
@@ -572,6 +586,8 @@ class _DirectRestMem0Client:
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
                       deadline: Optional[float] = None, timeout: float = 30) -> Any:
+        if method != "GET" and not (method == "POST" and path in self._READ_POSTS):
+            self._require_writable()
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -911,6 +927,7 @@ class Mem0MemoryProvider(MemoryProvider):
     _recall_backend = "mem0"
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
+    _replay_at = None       # hindsight_hold replays a held write: when the agent made it
 
     def __init__(self):
         self._config = None
@@ -975,6 +992,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # Circuit breaker state
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
+        # mem0.json read_only / auto_recall (read at initialize; a change needs a new session)
+        self._read_only = False
+        self._auto_recall = True
         # Destructive-tools state (gated; Apollo+Aegis only)
         self._destructive_enabled = False
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
@@ -1037,6 +1057,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     self._host, self._admin_api_key, self._agent_id, self._user_id,
                     ca_bundle=self._ca_bundle, key_refresh=self._reread_admin_key_if_rotated,
                 )
+                self._client.read_only = self._read_only
                 return self._client
             try:
                 from mem0 import MemoryClient
@@ -1522,6 +1543,8 @@ class Mem0MemoryProvider(MemoryProvider):
         self._admin_key_path = get_hermes_home() / "mem0.json"
         self._admin_key_mtime = self._admin_key_file_mtime()
         self._config = _load_config()
+        self._read_only = is_read_only(self._config)
+        self._auto_recall = self._truthy(self._config.get("auto_recall", True))
         self._api_key = self._config.get("api_key", "")
         self._host = str(self._config.get("host", "") or "").strip().rstrip("/")
         self._admin_api_key = str(self._config.get("admin_api_key", "") or "").strip()
@@ -1594,6 +1617,13 @@ class Mem0MemoryProvider(MemoryProvider):
                                      "python -m plugins.memory.mem0.readdress", rows, entries)
                 except Exception as e:
                     logger.warning("mem0: could not check for saves still held for mem0: %s", e)
+                try:
+                    from . import hindsight_hold
+                    if (n := len(hindsight_hold.held())) and not hindsight_hold.active():
+                        logger.error("mem0: %d writes are still held from a Hindsight maintenance window that has "
+                                     "expired: run python -m plugins.memory.mem0.window close --store hindsight", n)
+                except Exception as e:
+                    logger.warning("mem0: could not check for writes held for Hindsight: %s", e)
             else:
                 self._recall_client = hindsight_backend.RecallClient(
                     self._config, user_id=self._user_id, agent_id=self._agent_id,
@@ -1707,6 +1737,9 @@ class Mem0MemoryProvider(MemoryProvider):
             os.environ.get("MEM0_CAPTURE"),
             self._config.get("capture"),
         )
+        if self._read_only:
+            self._capture, self._capture_source = "off", "read_only"
+            logger.info("mem0: read_only: no save tools and no capture for this process (pid %s)", os.getpid())
         # F1-L1: make the in-effect capture state an explicit, timestamped,
         # greppable fact in agent.log (turns the silent flip-lag — disk says off
         # but the running process still captures — into something verifiable by
@@ -1723,7 +1756,7 @@ class Mem0MemoryProvider(MemoryProvider):
         flag = os.environ.get("MEM0_DESTRUCTIVE_TOOLS")
         if flag is None:
             flag = self._config.get("destructive_tools_enabled", False)
-        self._destructive_enabled = str(flag).strip().lower() in ("1", "true", "yes", "on")
+        self._destructive_enabled = not self._read_only and str(flag).strip().lower() in ("1", "true", "yes", "on")
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         for k in self._destructive_cfg:
@@ -1791,27 +1824,38 @@ class Mem0MemoryProvider(MemoryProvider):
         """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
 
         Returns a list of vectors aligned to ``texts``, or None on any failure (the
-        caller fails-open to WRITE). Uses the OpenAI embeddings REST API directly with
-        the key already in the runtime env — no new dependency, no SDK.
+        caller fails-open to WRITE). Posts to the fleet embeddings door when the profile sets
+        both OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY, else to api.openai.com. A door failure is
+        never retried direct: that would move the spend back onto the shared OpenAI key.
         """
         import urllib.request as _u
         # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
         try:
+            door = (get_secret("OPENAI_ELR_BASE_URL", "") or "").strip().rstrip("/").removesuffix("/v1")
+            door_key = (get_secret("OPENAI_ELR_KEY", "") or "").strip()
             key = get_secret("OPENAI_API_KEY", "") or ""
         except UnscopedSecretError:
-            key = ""
-        key = key or (self._config.get("openai_api_key", "") if self._config else "")
+            door = door_key = key = ""
+        via_door = bool(door and door_key)
+        url = "https://api.openai.com/v1/embeddings"
+        if via_door:
+            url, key = f"{door}/c/dedup/v1/embeddings", door_key
+        else:
+            key = key or (self._config.get("openai_api_key", "") if self._config else "")
         if not key or not texts:
             return None
         model = (self._config.get("dedup_embed_model") if self._config else None) or "text-embedding-3-small"
         body = json.dumps({"model": model, "input": list(texts)}).encode("utf-8")
-        req = _u.Request("https://api.openai.com/v1/embeddings", data=body, method="POST",
-                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
+            req = _u.Request(url, data=body, method="POST",
+                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
             with _u.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             return [d["embedding"] for d in data.get("data", [])]
-        except Exception:
+        except Exception as e:
+            if via_door:  # type and status only: an invalid-header error's text quotes the key
+                logger.warning("mem0: embeddings door failed (%s %s); duplicate check compared text only",
+                               type(e).__name__, getattr(e, "code", ""))
             return None
 
     @staticmethod
@@ -1877,10 +1921,12 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def remember(self, fact: str, *, supersedes: str = "") -> Dict[str, Any]:
         """Write one reviewer fact through the ladder; returns ``{"result", "verdict", ...}``."""
+        if self._read_only:
+            return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
             return {"error": "mem0_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
-        if self._is_breaker_open():
+        if self._is_breaker_open() and not self._window_open():
             return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
                              "store is back.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
@@ -1892,17 +1938,31 @@ class Mem0MemoryProvider(MemoryProvider):
             return {"error": "Refused: the fact looks like it contains a secret ("
                              + ", ".join(sorted(set(hits))) + "). Store a pointer, never the secret.",
                     "verdict": "refused_secret"}
+        if (held := self._hold("mem0_remember", {"fact": fact, "supersedes": supersedes})) is not None:
+            held["verdict"] = "error" if "error" in held else "held"
+            self._bgr_ledger({"fact": fact, "verdict": held["verdict"], "supersedes": supersedes or None})
+            return held
         out: Dict[str, Any]
         try:
             client = self._get_client()
             norm_hash = self._bgr_norm_hash(fact)
-            hit = [] if supersedes else self._unwrap_results(
-                client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=1))
-            if self._drop_forgotten(hit):
+            retires = bool(supersedes) and self._supersedes_retires()
+            old, why = client.find_superseded(supersedes) if retires else ([], "")
+            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
+            again = retires and self._replay_at is not None
+            hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
+                client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=5)))
+            if again:  # the old fact itself, when the correction repeats its text, is no replacement for it
+                hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
+            if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
+                from .hindsight_backend import NOT_FOUND
+                if again and why != NOT_FOUND:  # not found = hidden by the earlier run
+                    out.update(self._retire_superseded(client, old, why, hit))
             else:
                 matched, score = self._bgr_nearest(client, fact)
-                if not supersedes and matched and score >= self._bgr_threshold():
+                # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
+                if not supersedes and matched and score >= self._bgr_threshold() and self._replay_at is None:
                     out = {"result": "A near-identical fact is already stored; nothing written. If yours changes "
                                      "or corrects it, call again with supersedes=<the stored text>.",
                            "verdict": "deduped_similar", "matched": matched, "score": round(score, 3)}
@@ -1910,10 +1970,12 @@ class Mem0MemoryProvider(MemoryProvider):
                     filters = self._write_filters(write_kind="deliberate")
                     meta = filters["metadata"]
                     meta.update(write_origin="background_review", dedup_hash=norm_hash)
+                    if self._replay_at is not None:
+                        meta["source_turn_at"] = _iso_utc(self._replay_at)
                     content = fact
-                    retires = bool(supersedes) and self._supersedes_retires()
-                    old, why = client.find_superseded(supersedes) if retires else ([], "")
-                    if old and self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]:
+                    # As in _forget_ids, a replay is not counted against the hourly cap.
+                    if old and self._replay_at is None and (
+                            self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
                         meta["supersedes"] = supersedes[:500]
@@ -1967,16 +2029,8 @@ class Mem0MemoryProvider(MemoryProvider):
         if pipe is None:
             return None
         from .capture_queue import conclude_idem_key
-        filters = self._write_filters(write_kind="deliberate")
-        metadata = dict(filters["metadata"])
-        metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
-        self._conclude_metadata(metadata)
-        if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
-            metadata["source_turn_at"] = _iso_utc(time.time())
-        payload = {"text": conclusion, "user_id": filters["user_id"],
-                   "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
-                   "queued_at": time.time()}
-        key = conclude_idem_key(filters["user_id"], filters["agent_id"], conclusion, self._host)
+        payload = self._conclude_payload(conclusion)
+        key = conclude_idem_key(payload["user_id"], payload["agent_id"], conclusion, self._host)
         try:
             pipe.enqueue_conclude(key, payload)
         except Exception as e:
@@ -1985,6 +2039,36 @@ class Mem0MemoryProvider(MemoryProvider):
         logger.warning("mem0_conclude queued for retry (store unreachable: %s)", reason[:200])
         return json.dumps({"result": "queued (store unreachable); will land when mem0 is back",
                            "queued": True})
+
+    def _conclude_payload(self, conclusion: str) -> Dict[str, Any]:
+        """A conclude that lands later (_land_queued_conclude)."""
+        filters = self._write_filters(write_kind="deliberate")
+        metadata = dict(filters["metadata"])
+        metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
+        self._conclude_metadata(metadata)
+        if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
+            metadata["source_turn_at"] = _iso_utc(time.time())
+        return {"text": conclusion, "user_id": filters["user_id"],
+                "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
+                "queued_at": time.time()}
+
+    # -- Hindsight maintenance window (hindsight_hold.py) -------------------------------------------
+
+    def _window_open(self) -> bool:
+        if self._backend != "hindsight" or self._replay_at is not None:
+            return False
+        from . import hindsight_hold
+        return hindsight_hold.active()
+
+    def _hold(self, tool: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The reply when an open Hindsight window took this write, None when it must go to the store."""
+        if not self._window_open():
+            return None
+        from . import hindsight_hold
+        return hindsight_hold.hold({
+            "tool": tool, "args": args, "home": str(self._hermes_home()), "target": self._host,
+            "user_id": self._user_id, "agent_id": self._agent_id,
+            "lane": getattr(self, "_orig_lane", None), "sender": getattr(self, "_orig_sender_id", None)})
 
     def _check_queued_host(self, payload: Dict[str, Any]) -> None:
         # The queue file is per machine, shared by every profile on it. Leasing is scoped to this
@@ -2113,6 +2197,13 @@ class Mem0MemoryProvider(MemoryProvider):
             return self._temporal_executor
 
     def system_prompt_block(self) -> str:
+        if self._read_only:
+            return (
+                "# Mem0 Memory\n"
+                f"Active, read-only. User: {self._user_id}.\n"
+                "Recall with mem0_search; mem0_profile for an overview. This profile cannot save memories: "
+                "put a durable fact the user should keep in your reply or handoff instead."
+            )
         return (
             "# Mem0 Memory\n"
             f"Active. User: {self._user_id}.\n"
@@ -2177,7 +2268,7 @@ class Mem0MemoryProvider(MemoryProvider):
         keeps the handle and passes the same object to prefetch(turn_handle=...); nothing else can
         reach the search. ``session_id`` is read here once, for the document block only.
         Legacy mode returns None (prefetch() then serves the previous-message lookup)."""
-        if not self._prefetch_current_turn:
+        if not self._prefetch_current_turn or not self._auto_recall:
             return None
         sid = str(kwargs.get("session_id") or "")
         query = self._current_turn_query(message)
@@ -2294,6 +2385,8 @@ class Mem0MemoryProvider(MemoryProvider):
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def prefetch(self, query: str, *, session_id: str = "", turn_handle: Any = None) -> str:
+        if not self._auto_recall:
+            return ""
         if self._prefetch_current_turn:
             # Only the handle this provider gave the caller at on_turn_start; no handle, no block.
             if not isinstance(turn_handle, _TurnSearch) or turn_handle.provider is not self:
@@ -2422,7 +2515,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return text
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        if self._recall_side()._is_breaker_open():
+        if not self._auto_recall or self._recall_side()._is_breaker_open():
             return
         # Current-turn mode: the mem0 search runs at turn start (on_turn_start); the end of the
         # turn only warms the document leg from this message, for the next turn to use unwaited.
@@ -2619,7 +2712,10 @@ class Mem0MemoryProvider(MemoryProvider):
     def _get_capture_pipeline(self):
         """Lazy-build the A-lite capture pipeline (queue + drain worker + gate-version guard +
         cross-process bgr interlock). Composed, not inlined — see capture_pipeline.py. Built once,
-        degrade-safe: on any construction error, returns None and capture stays off (INV-3)."""
+        degrade-safe: on any construction error, returns None and capture stays off (INV-3).
+        None for a read_only profile: the queue file is shared, so its drain would send other profiles' saves."""
+        if self._read_only:
+            return None
         pipe = getattr(self, "_capture_pipeline", None)
         if pipe is not None:
             # If capture was OFF at build time (worker not started) and has since been flipped ON,
@@ -2698,7 +2794,6 @@ class Mem0MemoryProvider(MemoryProvider):
                 forget_fn=_forget,
                 get_written_fn=_get_written,
                 write_filters=self._write_filters(write_kind="auto"),
-                model=str(self._config.get("capture_model", "gpt-5.4-mini")),
                 breaker_open_fn=self._is_breaker_open,
                 alert_fn=lambda m: logger.warning("MEM0-CAPTURE-ALERT %s", m),
                 # Arm-B two-pass capture router (Phase 2.5), flag-gated via mem0.json
@@ -2771,7 +2866,7 @@ class Mem0MemoryProvider(MemoryProvider):
         Reads the LIVE capture flag (self._live_capture) so an off->on/on->off flip takes effect
         without a restart (flip-lag footgun).
         """
-        if not capture_is_on(self._live_capture()):
+        if self._read_only or not capture_is_on(self._live_capture()):
             return
         if self._capture_router_config_error() is not None:
             return  # router enabled but unconfigured: queue nothing (see the method's docstring)
@@ -2830,12 +2925,17 @@ class Mem0MemoryProvider(MemoryProvider):
             return {"capture": self._capture, "error": str(e)[:120]}
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        if self._read_only:
+            return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
         if self._destructive_enabled:
             schemas += [FORGET_SCHEMA, DELETE_SCHEMA]
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+        # Not offered, but still routable (the manager indexes the tools before initialize() too).
+        if self._read_only and tool_name not in ("mem0_profile", "mem0_search"):
+            return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
         if tool_name == "mem0_conclude" and args.get("conclusion") and self._backend != "hindsight":
             # Maintenance window (PRD-studio-cutover I2b): refuse + journal for replay. Checked
             # before the breaker and the client so a down store never drops the fact.
@@ -2843,9 +2943,13 @@ class Mem0MemoryProvider(MemoryProvider):
             refused = window.refuse_conclude(self._user_id, self._agent_id, args["conclusion"])
             if refused is not None:
                 return refused
+        if tool_name == "mem0_conclude" and args.get("conclusion") and self._window_open():
+            held = self._hold(tool_name, self._conclude_payload(args["conclusion"]))
+            if held is not None:
+                return json.dumps(held)
 
         side = self._recall_side() if tool_name == "mem0_search" else self
-        if side._is_breaker_open():
+        if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()):
             if tool_name == "mem0_conclude" and args.get("conclusion"):
                 queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
                 if queued is not None:
@@ -3065,11 +3169,14 @@ class Mem0MemoryProvider(MemoryProvider):
     def _velocity_count(self, op: str) -> int:
         """C8d: count trailing-hour terminal `ok` records of an op-type from the
         DURABLE ledger (not process memory — a restart can't reset the guard)."""
+        n = 0
+        if self._window_open():
+            from . import hindsight_hold
+            n = hindsight_hold.held_ids(f"mem0_{op}", self._agent_id)
         path = self._ledger_path()
         if not path.exists():
-            return 0
+            return n
         cutoff = time.time() - 3600.0
-        n = 0
         try:
             with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
@@ -3085,7 +3192,7 @@ class Mem0MemoryProvider(MemoryProvider):
                             and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
         except OSError:
-            return 0
+            return n
         return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
@@ -3285,11 +3392,13 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _forget_ids(self, client, ids: list, reason: str) -> str:
         # velocity guard (C8d)
-        used = self._velocity_count("forget")
+        used = 0 if self._replay_at is not None else self._velocity_count("forget")  # counted when it was held
         cap = self._destructive_cfg["max_forget_per_hour"]
         if used + len(ids) > cap:
             return tool_error(f"forget velocity exceeded: {used}/{cap} in the last hour; "
                               f"cooldown. (requested {len(ids)} more)")
+        if (held := self._hold("mem0_forget", {"memory_ids": ids, "reason": reason})) is not None:
+            return json.dumps(held)
         results, failure = [], None
         for mid in ids:
             try:
@@ -3323,6 +3432,8 @@ class Mem0MemoryProvider(MemoryProvider):
     def _forget_restore(self, client, mid) -> str:
         if not mid:
             return tool_error("restore needs a memory_id.")
+        if (held := self._hold("mem0_forget", {"memory_id": mid, "restore": True})) is not None:
+            return json.dumps(held)
         m = self._read_before(client, mid)
         if not m:
             return json.dumps({"tool": "mem0_forget", "result": "not found, nothing restored", "id": mid})
@@ -3373,7 +3484,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # D3: when delete_linked, count the full superseded chain. Hosted SDK does
         # not expose the chain pre-delete, so we conservatively count provided ids;
         # the linked rows are surfaced post-hoc in the ledger response count.
-        used = self._velocity_count("delete")
+        used = 0 if self._replay_at is not None else self._velocity_count("delete")  # counted when it was held
         cap = self._destructive_cfg["max_delete_per_hour"]
         if used + len(ids) > cap:
             return tool_error(f"delete velocity exceeded: {used}/{cap} in the last hour; "
@@ -3382,6 +3493,8 @@ class Mem0MemoryProvider(MemoryProvider):
         over = self._cap_check("delete", len(ids), force=False)
         if over:
             return tool_error(over)
+        if (held := self._hold("mem0_delete", {"memory_ids": ids, "delete_linked": delete_linked})) is not None:
+            return json.dumps(held)
         results, failure = [], None
         for mid in ids:
             try:
@@ -3431,6 +3544,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _cap_check(self, op: str, count: int, force: bool) -> str:
         """Return an error string if count breaches caps for op, else ''. C8b/C8c."""
+        if self._replay_at is not None:  # checked when it was held
+            return ""
         if op == "delete":
             soft = self._destructive_cfg["max_bulk"]
             hard = self._destructive_cfg["max_bulk_hard_force"]
@@ -3521,6 +3636,8 @@ class Mem0MemoryProvider(MemoryProvider):
     def _delete_ids_bulk(self, client, ids: list) -> str:
         """Bulk hard-delete after token+cap+floor already validated.
         Caps already enforced by caller; here we just laddered-execute."""
+        if (held := self._hold("mem0_delete", {"memory_ids": ids})) is not None:
+            return json.dumps(held)
         results, failure = [], None
         for mid in ids:
             try:

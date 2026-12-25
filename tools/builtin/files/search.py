@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules
+from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules, read_rules_for_pass
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 import pm
@@ -722,6 +722,12 @@ def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     return [re.sub(r"([*?\[\]])", r"\\\1", root) for root in roots]
 
 
+def unknown_cwd_error(path: str) -> str:
+    return (f"The working directory on the active terminal backend is not known (it did not report its home directory, "
+            f"or the one it named is not where ~ leads), so {path!r} was not searched. cd to a directory with the "
+            f"terminal tool first.")
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -930,7 +936,8 @@ class Searcher:
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path)]
+            rules = read_rules_for_pass() if records else None  # after this run's output, so it is never older than what it judges
+            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path, rules)]
             if len(allowed) >= limit or len(records) + unreadable < fetch:
                 return dict(allowed[:limit]), rows.exit_code
             if time.monotonic() >= deadline:
@@ -1104,14 +1111,17 @@ class Searcher:
             parts = path.split()
         if len(parts) < 2:
             return None
+        placed = [p for p in parts if self.shell.cwd_known or p.startswith("/")]
         existing, missing, unresolved = [], [], []
-        for p in parts:
+        for p in placed:
             expanded = self.shell.expand_path(p)
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
         if not existing:
             return None
+        if len(placed) < len(parts):
+            return SearchResult(error=unknown_cwd_error(path))
         if target == "files":
             # One global traversal across roots so modified ordering and pagination
             # are exact; root admission wraps the actual rg/find invocation.
@@ -1205,7 +1215,7 @@ class Searcher:
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
         try:
-            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path), rules))
+            return "\ufffd" in path or any(get_read_block_error(p, rules) for p in self.shell.judged_paths(path))
         except RuntimeError:  # a link loop, on Python before 3.13
             return True
 

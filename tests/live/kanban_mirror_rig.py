@@ -388,6 +388,9 @@ class Rig:
             "model": {"default": "rig/none", "provider": "rig"},
             "foreign_lane": {"worker_command": [sys.executable, str(lane), str(self.home), "{task_id}"]},
         }), encoding="utf-8")
+        for other in ("rig-other", "rig-other-2"):  # assignees the CLI accepts; the rig never dispatches them
+            (self.root / "profiles" / other).mkdir()
+            (self.root / "profiles" / other / "config.yaml").write_text("{}\n", encoding="utf-8")
         self.dest = Destination().__enter__()
         self.proxy = Proxy(self.clock)
         self.sender = self.new_sender()

@@ -5292,6 +5292,7 @@ export interface PromptCancelParams {
   input_id?: string | null
   admission_ids?: string[] | null
   input_ids?: string[] | null
+  terminal_error?: string | null
 }
 /** ``gateway/session_contract.py::AdmissionReceipt`` as ``dataclasses.asdict`` sends it. */
 export interface AdmissionStatus {
@@ -5936,6 +5937,7 @@ export interface CanonicalInterruptParams {
   session_id: string
   execution_generation?: number | null
   hold_queue?: boolean | null
+  terminal_error?: string | null
 }
 /** ``session.interrupt``'s handle. ``hold_stored`` is ``false`` only when a Stop's ``hold_queue`` held queued input but the owner could not store that hold: the turn is stopped and this owner keeps the queue paused, but an owner restart releases it. Absent otherwise. */
 export interface CanonicalInterruptResult {

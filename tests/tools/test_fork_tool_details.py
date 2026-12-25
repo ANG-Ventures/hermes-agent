@@ -134,6 +134,15 @@ def test_video_analysis_picks_a_video_capable_route(monkeypatch):
     assert vt._resolve_video_provider_model() == ("mine", "v1")
 
 
+def test_fork_openrouter_defaults_are_on_the_curated_list():
+    """google/gemini-2.5-pro was a default after OpenRouter dropped it (404 on every call)."""
+    from hermes_cli.models_catalog_static import OPENROUTER_MODELS
+    from tools import mixture_of_agents_tool as moa
+
+    listed = {mid for mid, _ in OPENROUTER_MODELS} | {"deepseek/deepseek-v3.2"}  # still served, not curated
+    assert {*moa.REFERENCE_MODELS, moa.AGGREGATOR_MODEL} <= listed
+
+
 @pytest.mark.parametrize("safe", [True, False])
 def test_a_video_page_url_goes_to_yt_dlp_only_when_its_address_is_public(safe, monkeypatch, tmp_path):
     import asyncio

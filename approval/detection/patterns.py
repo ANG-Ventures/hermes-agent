@@ -406,17 +406,17 @@ def detect_hardline_command(command: str) -> tuple:
     try:
         with _parser_budget.parser_budget(command):
             verdict = _detect_hardline_command(command)
-    except RecursionError:
+    except (MemoryError, RecursionError):
         verdict = (True, _PARSER_LIMIT_DESCRIPTION)
     except _parser_budget.ScanTimeExceeded as stop:
-        verdict, complete = (True, _MALFORMED_EXEC_DESCRIPTION if isinstance(stop, _parser_budget.UnreadableCommand) else _PARSER_LIMIT_DESCRIPTION), False
+        verdict, complete = (True, f"{_UNREADABLE_PREFIX}{stop}" if isinstance(stop, _parser_budget.UnreadableCommand) else _PARSER_LIMIT_DESCRIPTION), False
     except _parser_budget.ParserBudgetExceeded:
         complete = False
         try:
             with _parser_budget.parser_budget(command):
                 fallback = _hardline_fallback(command)
             verdict = (True, fallback + _FALLBACK_MATCH_SUFFIX) if fallback else (False, None)
-        except _parser_budget.ParserBudgetExceeded:
+        except (_parser_budget.ParserBudgetExceeded, MemoryError, RecursionError):
             verdict = (True, _PARSER_LIMIT_DESCRIPTION)  # not even the quick read finished: nothing vouches for it
     _parser_budget.record_scan(command, complete)
     return verdict
@@ -1155,7 +1155,7 @@ _MAX_DETECTION_COMMAND_CHARS, _MAX_SEPARATOR_FREE_COMMAND_CHARS, _MAX_DETECTION_
 _MAX_SUBSTITUTION_DEPTH = 32
 # A backslash-newline that an even run of backslashes precedes (so the backslash is not itself escaped).
 _LINE_CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*+)\\\r?\n")
-_PARSER_LIMIT_DESCRIPTION = "command parser limit exceeded"
+_PARSER_LIMIT_DESCRIPTION, _UNREADABLE_PREFIX = "command parser limit exceeded", "the safety scan cannot read this command: "
 # Each nested eval re-parses the rest of the command, so every level is a full rescan.
 _MAX_EVAL_NESTING = 8
 _MALFORMED_EXEC_DESCRIPTION = "command parser limit or malformed executable payload"
@@ -1898,6 +1898,8 @@ def _is_shell_token_spliced_gateway_lifecycle(command: str) -> bool:
     """
     try:
         from cron.lifecycle_guard import contains_gateway_lifecycle_command
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return False
     return contains_gateway_lifecycle_command(command)
@@ -2057,10 +2059,8 @@ def detect_dangerous_command(command: str) -> tuple:
     try:
         with _parser_budget.parser_budget(command):
             description = next(_iter_dangerous_descriptions(command), None)
-    except _parser_budget.ParserBudgetExceeded:
-        description = _SCAN_INCOMPLETE_DESCRIPTION
-    except RecursionError:
-        description = _PARSER_LIMIT_DESCRIPTION
+    except (_parser_budget.ParserBudgetExceeded, MemoryError, RecursionError):
+        description = _SCAN_INCOMPLETE_DESCRIPTION  # a finding only a person may approve, never the guardian
     if description is None and hardline_scan_incomplete(command):
         description = _SCAN_INCOMPLETE_DESCRIPTION
     if description is None:
@@ -2075,7 +2075,7 @@ def detect_content_rule_keys(command: str) -> list[str]:
     try:
         with _parser_budget.parser_budget(command):
             return list(dict.fromkeys(_iter_dangerous_descriptions(command, only=_CONTENT_RULE_DESCRIPTIONS)))
-    except (_parser_budget.ParserBudgetExceeded, RecursionError):
+    except (_parser_budget.ParserBudgetExceeded, MemoryError, RecursionError):
         # The hardline scan walks every variant under an equal step budget, so it usually ran out too, and the
         # gates then require a one-shot approval for the whole command (pinned). Its CPU time is its own, though:
         # when it did finish, say here that this scan did not.

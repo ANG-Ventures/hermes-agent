@@ -58,7 +58,6 @@ verdict of THIS guard for each of those six shapes with that hand-off named.
 from __future__ import annotations
 
 import ast
-import contextlib
 import logging
 import os
 import re
@@ -71,10 +70,11 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from approval.detection.match_steps import iter_matches
-from approval.detection.parser_budget import ScanTimeExceeded, _active, _Budget, check_time
+from approval.detection.bounded_scan import parse_python, scan_clock, scan_within_limit  # scan_clock: for a guards module loaded before an in-place update
+from approval.detection.parser_budget import ScanTimeExceeded, check_time
+from approval.detection.scan_limits import refuse_without_room
 from cron import script_reader
-from cron.lifecycle_substitutions import _local_substitution_bodies
+from cron.lifecycle_substitutions import _OPENING_QUOTES, _local_substitution_bodies, _open_quote_start
 
 logger = logging.getLogger(__name__)
 
@@ -155,12 +155,24 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
 )
 # Every match above, and of the profile-flag form below, begins at one of these words.
 _LIFECYCLE_OPENING_RE = re.compile(r"(?i)(?=hermes|launchctl|systemctl|pkill|kill|taskkill|stop-process)")
-# Every branch above names hermes. Asked first: 100 KB of `kill` without it took over a minute to search.
+# Every branch above, and the profile-flag form, names hermes.
 _NAMES_HERMES_RE = re.compile(r"(?i)hermes")
 
 
+def _lifecycle_matches(pattern: re.Pattern[str], text: str) -> Iterator[re.Match[str]]:
+    """``pattern.finditer(text)``, tried at each opening word in turn so that the time limit is seen. None begins after
+    the last ``hermes``: 50 KB of `kill` behind `hermes gateway status` took 11 CPU s to search."""
+    last = max((name.end() for name in _NAMES_HERMES_RE.finditer(text)), default=0)
+    end = 0
+    for at in _LIFECYCLE_OPENING_RE.finditer(text, 0, last):
+        check_time()
+        if at.start() >= end and (match := pattern.match(text, at.start())):
+            yield match
+            end = match.end()
+
+
 def _first_match(pattern: re.Pattern[str], text: str) -> Optional[re.Match[str]]:
-    return next(iter_matches(pattern, text, _LIFECYCLE_OPENING_RE), None)
+    return next(_lifecycle_matches(pattern, text), None)
 
 
 # A lifecycle command wrapped in an ssh invocation targets a *remote* host's
@@ -454,22 +466,6 @@ def _segment_is_ssh_remote(segment: str) -> bool:
     return True
 
 
-def _open_quote_start(s: str) -> Optional[int]:
-    """Index of the quote char that opens the region still OPEN at the end
-    of *s*, or None when all quotes are balanced. Same scan rules as
-    ``_open_quote_at``: inside an active region the other quote char is
-    literal."""
-    active: Optional[str] = None
-    start: Optional[int] = None
-    for i, ch in enumerate(s):
-        if active is None:
-            if ch in _OPENING_QUOTES:
-                active, start = ch, i
-        elif ch == active:
-            active, start = None, None
-    return start
-
-
 def _match_is_ssh_remote(text: str, match_start: int) -> bool:
     """Return True if the lifecycle match at *match_start* sits inside an
     ssh invocation targeting a non-loopback host.
@@ -528,26 +524,6 @@ _TEXT_CONSUMER_RE = re.compile(
     r")\b"
 )
 
-# Shell quote chars that open a data region. A `'` or `"` region makes the
-# OTHER quote char (and backticks) literal until it closes — so we track the
-# active region with a left-to-right scan rather than naive per-char counting
-# (which mis-reads a backtick nested inside a single-quoted string).
-_OPENING_QUOTES = ("'", '"')
-
-
-def _open_quote_at(s: str) -> Optional[str]:
-    """Left-to-right scan of *s*; return the quote char still OPEN at the end
-    of the string, or None if all quotes are balanced. Inside an active
-    single/double quote region the other quote char is literal."""
-    active: Optional[str] = None
-    for ch in s:
-        if active is None:
-            if ch in _OPENING_QUOTES:
-                active = ch
-        elif ch == active:
-            active = None
-    return active
-
 
 def _match_is_quoted_data(text: str, match_start: int, match_str: str) -> bool:
     """Return True if the Branch-A `hermes gateway restart|stop` match at
@@ -592,8 +568,8 @@ def _match_is_quoted_data(text: str, match_start: int, match_str: str) -> bool:
 
     # Condition 1: a single/double quote region is OPEN at the match, and it
     # closes somewhere in the suffix (data is bounded, not a trailing dangle).
-    open_q = _open_quote_at(prefix)
-    if open_q is None or open_q not in suffix:
+    open_at = _open_quote_start(prefix)
+    if open_at is None or (open_q := prefix[open_at]) not in suffix:
         return False
 
     # Condition 1b: no COMMAND SUBSTITUTION between the opening quote and the
@@ -842,6 +818,8 @@ def _profile_derived_self_names() -> set[str]:
         if unit:
             names.add(_normalize_service_name(unit))
         return names
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         return set()
 
@@ -1021,7 +999,7 @@ def describe_gateway_lifecycle_command(text: str) -> Optional[str]:
     # Collapse POSIX shell line-continuations first (#62891) so a multi-line
     # invocation cannot slip past the `[^\\n]*` branches.
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
-    for match in iter_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized, _LIFECYCLE_OPENING_RE) if _NAMES_HERMES_RE.search(normalized) else ():
+    for match in _lifecycle_matches(_GATEWAY_LIFECYCLE_PATTERN, normalized):
         # ssh-wrapped remote lifecycle commands are legitimate fleet ops.
         if _match_is_ssh_remote(normalized, match.start()):
             continue
@@ -1484,7 +1462,6 @@ def lifecycle_scan_root_within_budget(text: str) -> bool:
         return False
 
 
-_SCAN_TIME_REFUSAL = "the scan ran out of CPU time before it had read everything; use smaller, simpler commands or scripts"
 # t_bb509376: a file a command names is scanned as a script when the guard cannot prove the
 # command only READS it; these are the shapes that pass for a read (each one tested).
 _TEXT_CAP_WAY_THROUGH = (
@@ -3239,6 +3216,8 @@ def _expand_candidate_path(candidate: str) -> Optional[Path]:
         return None
     try:
         return Path(candidate).expanduser()
+    except RecursionError:
+        raise  # also a RuntimeError, but it says nothing about the path
     except (ValueError, RuntimeError, OSError):
         return None
 
@@ -3468,6 +3447,8 @@ def _resolve_script_directory(script_path: str) -> Optional[str]:
         path = _resolve_script_path(script_path)
         if path is not None and path.is_absolute():
             return str(path.parent)
+    except (MemoryError, RecursionError):
+        raise
     except Exception:
         pass
     return None
@@ -4037,7 +4018,7 @@ def _python_written_paths(body: str) -> Optional[set[str]]:
     (`p = "/tmp/x.sh"; open(p, "w")`): the destination is unknown, so it may be what the shell
     runs next (Prism e63acd19 on #1917, t_9c269c34)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return set()
     out: set[str] = set()
@@ -4089,7 +4070,7 @@ def _mask_python_data_strings(body: str) -> str:
     # AST columns are UTF-8 BYTE offsets: splice the encoded body so a non-ASCII runbook line
     # (em dash, arrows) masks at the right place instead of failing closed (t_75fdedd4).
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return body
     if not _python_body_is_mask_safe(tree):
@@ -4131,7 +4112,7 @@ def _mask_read_only_python_paths(body: str) -> str:
     if not body.isascii():  # AST columns are UTF-8 byte offsets; fail closed.
         return body
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except SyntaxError:
         return body
     # Whole-body allowlist, not a deny-list of rebinding shapes: see
@@ -4208,7 +4189,7 @@ def _python_literal_uses(body: str) -> tuple[set[str], set[str]]:
     The caller compares them by the FILE they name, not the spelling (Prism ecbd1c8f1080).
     Unparseable body: no unread literals (fail closed)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except (SyntaxError, ValueError):
         return set(), set()
     parent = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -4250,7 +4231,7 @@ def _python_body_can_run(body: str) -> bool:
     runpy, importlib, subprocess, pty, pickle, os.system/popen/exec*/spawn*, asyncio subprocesses.
     An aliased ``os`` or an unparseable body: True (fail closed)."""
     try:
-        tree = ast.parse(body)
+        tree = parse_python(body)
     except (SyntaxError, ValueError):
         return True
     for node in ast.walk(tree):
@@ -4537,21 +4518,6 @@ def scan_gateway_lifecycle(
     return unsafe, refusal
 
 
-@contextlib.contextmanager
-def scan_clock() -> Iterator[_Budget]:
-    """Run the scans inside on one CPU clock, the enclosing scan's if there is one: ``ScanTimeExceeded`` once
-    ``parser_budget.SCAN_CPU_SECONDS`` are used up. Steps are not limited, so a scan that ends in time is unchanged."""
-    if (clock := _active.get()) is not None:
-        yield clock
-        return
-    clock = _Budget(1 << 62)
-    token = _active.set(clock)
-    try:
-        yield clock
-    finally:
-        _active.reset(token)
-
-
 def scan_gateway_lifecycle_detail(
     command: str,
     *,
@@ -4566,18 +4532,8 @@ def scan_gateway_lifecycle_detail(
     the host filesystem in-process (local backend), so its reads are not charged to the
     roundtrip cap ``_MAX_LIFECYCLE_SCAN_REMOTE_READS``; every other cap still applies. A scan that uses
     up the CPU time of one approval check (``parser_budget.SCAN_CPU_SECONDS``) refuses."""
-    nested = _active.get() is not None  # part of another scan (a plist's argv): its limit, and its answer
-    try:
-        with scan_clock() as clock:
-            verdict = _scan_gateway_lifecycle(command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid)
-            if not verdict[0]:
-                clock.check_time()  # a best-effort step on the way may have dropped the exception
-            return verdict
-    except ScanTimeExceeded:
-        if nested:
-            raise
-        logger.warning("lifecycle guard scan ran out of CPU time; failing closed")
-        return True, _SCAN_TIME_REFUSAL, None
+    return scan_within_limit(lambda: _scan_gateway_lifecycle(
+        command, cwd, read_remote_script, read_remote_script_is_local, gateway_pid))
 
 
 def _scan_gateway_lifecycle(
@@ -4594,8 +4550,8 @@ def _scan_gateway_lifecycle(
         if not unsafe:
             return False, None, None
         return True, budget.refusal, None if budget.refusal else budget.hit
-    except ScanTimeExceeded:
-        raise
+    except (ScanTimeExceeded, MemoryError, RecursionError):
+        raise  # the weaker scans below must not answer for it
     except Exception:
         logger.warning(
             "lifecycle guard referenced-script walk failed; "
@@ -4608,6 +4564,8 @@ def _scan_gateway_lifecycle(
             if hit is None and gateway_pid is not None and _targets_gateway_pid(command, gateway_pid):
                 hit = f"a kill of this gateway's own PID {gateway_pid}"
             return hit is not None, None, hit
+        except (ScanTimeExceeded, MemoryError, RecursionError):
+            raise
         except Exception:  # health: allow BLE001 -- moved as-is; the raw scan below is the last resort
             # The data-argument masker tokenizes arbitrary text; if even
             # that fails, fall to the raw regex + submit scan so the guard
@@ -4654,6 +4612,8 @@ def _resolve_script_path(script_path: str) -> Optional[Path]:
         return raw
     try:
         return get_hermes_home() / "scripts" / raw
+    except RecursionError:
+        raise
     except (RuntimeError, OSError):
         # get_hermes_home() falls back to Path.home(), which raises when
         # neither HERMES_HOME nor HOME is resolvable (launchd/systemd
@@ -4674,6 +4634,13 @@ def _read_script_for_scanning(script_path: str) -> tuple[str, Optional[str]]:
     return script_text or "", None
 
 
+def _raise_out_of_room() -> None:
+    raise GatewayLifecycleBlocked(
+        "Blocked: the lifecycle guard ran out of memory or stack before it had read this cron job to the end. "
+        "Try again, or use a smaller, simpler script.")
+
+
+@refuse_without_room(_raise_out_of_room)
 def check_gateway_lifecycle(
     prompt: Optional[str],
     script: Optional[str] = None,
@@ -4734,7 +4701,8 @@ def check_gateway_lifecycle(
             unsafe = _budget_exhausted(budget, "text", 0)
             refusal = budget.refusal
         else:
-            unsafe = _lifecycle_command_scan_with_data_exemption(combined)
+            unsafe, refusal, _hit = scan_within_limit(
+                lambda: (_lifecycle_command_scan_with_data_exemption(combined), None, None))
     else:
         script_dir = _resolve_script_directory(script) if script else None
         unsafe, refusal = scan_gateway_lifecycle(

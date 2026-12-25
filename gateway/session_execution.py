@@ -296,5 +296,7 @@ class GatewaySessionAgentMixin:
             logger.debug("Created new agent for session %s (sig=%s)", ctx.session_key, sig)
         # The chat's idle policy (a channel override, else the global key), read every turn: a cached
         # agent keeps whatever its build saw, and the background idle run reads this value.
-        agent.compression_idle_compact_after_seconds = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
+        idle_after = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
+        agent.compression_idle_compact_after_seconds = idle_after
+        agent.idle_compaction_in_background = runner._idle_compacts_in_background(idle_after)
         return agent, found.reused

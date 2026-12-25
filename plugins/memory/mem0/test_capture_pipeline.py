@@ -41,7 +41,6 @@ def make_pipeline(tmp_path, store, capture_on=True, expected_version=None, **kw)
         forget_fn=store.forget,
         get_written_fn=store.get_written,
         write_filters={"user_id": "ace"},
-        model="gpt-5.4-mini",
         queue_path=str(tmp_path / "cq.db"),
         expected_gate_version=expected_version,
         **kw,
@@ -195,7 +194,7 @@ def test_startup_drains_inherited_rows_without_a_new_turn(tmp_path):
     p = cp.CapturePipeline(
         capture_on_fn=lambda: True, add_fn=store.add, recall_idem_fn=store.recall_idem,
         scrub_fn=lambda f: scrub.filter_facts(f), forget_fn=store.forget, get_written_fn=store.get_written,
-        write_filters={"user_id": "ace"}, model="gpt-5.4-mini", queue_path=qpath)
+        write_filters={"user_id": "ace"}, queue_path=qpath)
     assert p._started is True           # started at construction because pending work existed
     p._worker.drain_once()              # drive one drain to prove it processes the inherited row
     assert len(store.rows) == 1
@@ -221,7 +220,7 @@ def test_startup_recovers_orphaned_inflight_leases_without_a_new_turn(tmp_path):
     p = cp.CapturePipeline(
         capture_on_fn=lambda: True, add_fn=store.add, recall_idem_fn=store.recall_idem,
         scrub_fn=lambda f: scrub.filter_facts(f), forget_fn=store.forget, get_written_fn=store.get_written,
-        write_filters={"user_id": "ace"}, model="gpt-5.4-mini", queue_path=qpath)
+        write_filters={"user_id": "ace"}, queue_path=qpath)
     assert p._started is True                    # started at construction because inflight work existed
     # drive one reaper sweep past the expired lease -> orphan returns to pending (no attempt burn)
     p._worker._q.reap(now=1100)

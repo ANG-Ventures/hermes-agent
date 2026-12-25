@@ -1492,13 +1492,16 @@ class GatewayAgentCacheMixin:
         And the LRU-cap eviction runs inside the REQUESTING turn, whose agent may belong to another
         profile — so "some scope is present" is not enough either. The owner comes from the session
         key: a named profile's home, else the DEFAULT profile (``agent:main:`` keys), which is the
-        root Hermes dir even when the gateway was launched under a named profile. Its scope is
-        entered unless the current one already is the owner's."""
+        root Hermes dir even when the gateway was launched under a named profile. A STANDALONE gateway
+        (``multiplex_profiles`` off, process flag flipped by touching a second home) serves only its
+        launch profile, so its ``agent:main:`` keys are that profile's, as for its turns
+        (``_standalone_launch_scope``). The owner's scope is entered unless the current one already is it."""
         from agent.secret_scope import current_secret_scope, is_multiplex_active
         scope = nullcontext()
         if is_multiplex_active():
             from gateway.run import _profile_runtime_scope
-            from hermes_constants import get_default_hermes_root, get_hermes_home, hermes_home_key
+            from hermes_constants import (
+                get_default_hermes_root, get_hermes_home, get_process_hermes_home, hermes_home_key)
             owner = None
             store = getattr(self, "session_store", None)
             if session_key and store is not None:
@@ -1513,10 +1516,11 @@ class GatewayAgentCacheMixin:
                     if named:  # a profile whose home is gone: the memory guard refuses its hooks under root
                         logger.warning("Profile %r owning %s has no home; releasing under the default profile, "
                                        "so its end-of-session memory is not saved", named, session_key)
-            owner_home = Path(owner) if owner else get_default_hermes_root()
+            standalone = owner is None and not getattr(getattr(self, "config", None), "multiplex_profiles", False)
+            owner_home = Path(owner) if owner else get_process_hermes_home() if standalone else get_default_hermes_root()
             # No key names no owner: an in-turn caller's own scope is the owner's, never swap it for the default.
             if current_secret_scope() is None or (session_key and hermes_home_key(get_hermes_home()) != hermes_home_key(owner_home)):
-                scope = _profile_runtime_scope(owner_home)
+                scope = self._standalone_launch_scope() if standalone else _profile_runtime_scope(owner_home)
         with scope:
             target(*args)
 
@@ -1599,6 +1603,11 @@ class GatewayAgentCacheMixin:
         """Effective idle TTL in seconds — configured override, else default."""
         from gateway.run import _AGENT_CACHE_IDLE_TTL_SECS
         return self._agent_cache_bounds().idle_ttl_secs or _AGENT_CACHE_IDLE_TTL_SECS
+
+    def _idle_compacts_in_background(self, idle_after: int) -> bool:
+        """Whether a chat's idle compaction runs in the background, never in front of its reply. False when
+        the cache drops the agent before the chat is due: the background run never sees it, so turn start does."""
+        return idle_after <= self._agent_cache_idle_ttl()
 
     def _sweep_agent_cache_under_pressure(self) -> int:
         """Shed cached transcripts once the gateway heap nears its budget; returns count evicted.

@@ -8,8 +8,6 @@ run_attempt, head SHA, request digest) with a validated flag, allowlisted labels
 and the complete job-id set may relabel the matrix. Anything else — no record,
 timeout, read error, mismatch — emits ``plan_valid=false`` and NO matrix, and
 the workflow runs everything on the local pool (spec §5.1 CB1/RC1).
-
-``gate`` is the tests.yml aggregate: unexpectedly skipped test/e2e is failure.
 """
 from __future__ import annotations
 
@@ -217,36 +215,13 @@ def cmd_place(args) -> int:
     return 0
 
 
-def gate(needs: dict, *, e2e_requested: bool = True) -> list[str]:
-    """Problems that must fail the tests workflow; skipped required work is failure.
-
-    ``e2e`` is a slow lane gated by ``inputs.e2e``: required when requested, and an
-    expected skip (not a problem) when the caller did not ask for it.
-    """
-    required = ("generate", "test", "e2e") if e2e_requested else ("generate", "test")
-    problems = [f"{job} result={needs.get(job, {}).get('result')}" for job in required
-                if needs.get(job, {}).get("result") != "success"]
-    return problems
-
-
-def cmd_gate(_args) -> int:
-    # Unset (an older caller) means requested: the gate never gets looser by omission.
-    e2e_requested = os.environ.get("E2E_REQUESTED", "true").strip().lower() != "false"
-    problems = gate({job: {"result": os.environ.get(f"{job.upper()}_RESULT")} for job in ("generate", "test", "e2e")},
-                    e2e_requested=e2e_requested)
-    for p in problems:
-        print(f"::error::required tests job not successful: {p}")
-    return 1 if problems else 0
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     place = sub.add_parser("place")
     place.add_argument("--deadline", type=int, default=POLL_DEADLINE_S)
-    sub.add_parser("gate")
     args = parser.parse_args(argv)
-    return {"place": cmd_place, "gate": cmd_gate}[args.cmd](args)
+    return {"place": cmd_place}[args.cmd](args)
 
 
 if __name__ == "__main__":

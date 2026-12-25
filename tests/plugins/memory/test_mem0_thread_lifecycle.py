@@ -49,7 +49,6 @@ def _capture_pipeline(tmp_path, store):
         forget_fn=store.forget,
         get_written_fn=store.get_written,
         write_filters={"user_id": "ace"},
-        model="test",
         queue_path=str(tmp_path / "capture.db"),
     )
 

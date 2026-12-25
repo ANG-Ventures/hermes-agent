@@ -38,6 +38,7 @@ from hermes_cli.kanban_output import (
 # versions carry the workspace-refusal flag, pin badge and home/pin/no_worker
 # fields the handlers here render (FOLLOWUP: port into kanban_output, then import).
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
+from hermes_cli.kanban_create_warnings import create_warnings
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
 from hermes_cli.kanban_boards import _dispatch_boards
 for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd_repair",
@@ -1338,9 +1339,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
         if ("studio-state" not in declared_words(getattr(args, "body", None))
                 and "studio-state" in declared_words(task.body)):
             print(f"placement: {task_id}: auto-derived requires: studio-state from CARD_NEEDS", file=sys.stderr)
-        scope_warning = kb.inferred_scope_warning(task.body)
-        if scope_warning:
-            print(f"\n⚠  {task_id}: {scope_warning}", file=sys.stderr)
+        for warning in create_warnings(task).values():
+            print(f"\n⚠  {task_id}: {warning}", file=sys.stderr)
         for _note in _placement_notes:
             print(f"placement: {task_id}: {_note}", file=sys.stderr)
         if placement_line:  # t_0a5740f3: where the card will run and which line decided it
@@ -1939,7 +1939,7 @@ def _cmd_assign(args: argparse.Namespace) -> int:
                 flagship_override_reason=getattr(args, "allow_flagship", None),
             )
         except (kb.ReviewHoldRequired, kb.NoWorkerFlagSet,
-                kb.FlagshipAssigneeRefused) as exc:
+                kb.FlagshipAssigneeRefused, kb.UnknownAssigneeRefused) as exc:
             return _err(str(exc))
     rc = _ok_or_err(ok, f"no such task: {args.task_id}",
                     f"Assigned {args.task_id} to {profile or '(unassigned)'}")
@@ -2959,7 +2959,7 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
                 worker_ok=bool(getattr(args, "worker_ok", False)),
                 flagship_override_reason=getattr(args, "allow_flagship", None),
             )
-        except (kb.NoWorkerFlagSet, kb.FlagshipAssigneeRefused) as exc:
+        except (kb.NoWorkerFlagSet, kb.FlagshipAssigneeRefused, kb.UnknownAssigneeRefused) as exc:
             print(str(exc), file=sys.stderr)
             return 1
     reclaimed = bool(receipt.get("reclaimed"))
@@ -5800,7 +5800,7 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness, excluded, withheld, texts = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded, withheld, texts, past = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
@@ -5810,6 +5810,7 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
           f"withheld_texts={texts if texts == 'unknown' else len((texts or {}).get('texts', ()))} "
           f"excluded={excluded} withheld={withheld} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
+    sys.stdout.write("".join(f"comments past the cap of {c}: {n}, kept on the board only\n" for c, n in sorted(past.items())))
     if texts and texts != "unknown":   # t_21816ec3: every text Linear was never sent, by name
         for card, field, code, _ in texts["texts"]:
             print(f"withheld text: {card} {field} {code}" + ("; the card is a stub" if field in ("title", "body") else ""))
@@ -6002,7 +6003,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         return 3, None
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
-                  compact=tr.compact_index, attribution=tr.attribution)   # t_eb9d3edf: format + label preflight
+                  compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
+                  split=tr.split_index)
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
@@ -6072,7 +6074,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)
-    print(_linear_disposition(conn))
+    print(lo.disposition_text(conn))
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
@@ -6096,6 +6098,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             held += 1
             unsent += out.status == lo.PENDING
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
+    sys.stdout.write(lo.past_cap_text(conn))
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
@@ -6109,21 +6112,6 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     return (3 if held else 0), tr
-
-
-def _linear_disposition(conn) -> str:
-    """P2: included cards, excluded cards by status, and withheld links by kind."""
-    from hermes_cli import kanban_linear_out as lo
-    included, excluded, withheld, excluded_only = lo.disposition(conn)
-    per = ", ".join(f"{status}={n}" for status, n in excluded.items())
-    line = f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
-    if withheld:
-        line += (f"\nlinks: withheld={sum(withheld.values())} ("
-                 + ", ".join(f"{kind}={n}" for kind, n in withheld.items()) + ")")
-    if excluded_only:
-        line += (f"\nlinks: excluded-only={sum(excluded_only.values())} ("
-                 + ", ".join(f"{kind}={n}" for kind, n in excluded_only.items()) + ")")
-    return line
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,

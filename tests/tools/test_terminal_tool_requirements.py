@@ -90,7 +90,8 @@ class TestCheckFnTransientFailureSuppression:
         monkeypatch.setattr(reg.time, "monotonic", lambda: t["now"])
 
         assert reg._check_fn_cached(flaky) is True  # records last-good
-        t["now"] += reg._CHECK_FN_TTL_SECONDS + 1  # expire the TTL cache
+        t["now"] += reg._CHECK_FN_TTL_SECONDS + 1
+        reg._refresh_check_fns()  # the background refresher's pass
         # Within grace window of the success → flake suppressed, stays True.
         assert reg._check_fn_cached(flaky) is True
         assert calls["n"] == 2  # the probe actually ran (not just cached)
@@ -121,8 +122,8 @@ class TestCheckFnTransientFailureSuppression:
         leaves neither the schema nor the tool_search catalog and the model's "no such tool" is
         accurate. A core tool whose probe never succeeded (unconfigured browser/image_gen/HA on a
         stock home) keeps the INFO verdict of ae5666f7fc4 — the live pass counted 13 WARNINGs per
-        process when every unconfigured core tool warned. The WARNING fires once per probe per
-        process, not on every TTL re-probe.
+        process when every unconfigured core tool warned. A verdict is logged when it changes, not on
+        every background refresh that finds it unchanged.
         """
         import tools.registry as reg
 
@@ -148,9 +149,11 @@ class TestCheckFnTransientFailureSuppression:
                 assert reg._check_fn_cached(never_gate) is False
                 state["core"] = False
                 clock["now"] += reg._CHECK_FN_FAILURE_GRACE_SECONDS + reg._CHECK_FN_TTL_SECONDS + 1
+                reg._refresh_check_fns()
                 assert reg._check_fn_cached(core_gate) is False
                 assert reg._check_fn_cached(never_gate) is False
                 clock["now"] += reg._CHECK_FN_TTL_SECONDS + 1
+                reg._refresh_check_fns()
                 assert reg._check_fn_cached(core_gate) is False
         finally:
             reg.registry.deregister("core_probe_tool")
@@ -159,9 +162,9 @@ class TestCheckFnTransientFailureSuppression:
 
         core = [r for r in caplog.records if "core_gate" in r.getMessage()]
         never = [r for r in caplog.records if "never_gate" in r.getMessage()]
-        assert [r.levelno for r in core] == [logging.WARNING, logging.INFO]
+        assert [r.levelno for r in core] == [logging.WARNING]
         assert "core_probe_tool" in core[0].getMessage()
-        assert never and all(r.levelno == logging.INFO for r in never)
+        assert [r.levelno for r in never] == [logging.INFO]
 
     def test_grace_expiry_lets_real_outage_through(self, monkeypatch):
         import tools.registry as reg
@@ -178,9 +181,11 @@ class TestCheckFnTransientFailureSuppression:
         state["ok"] = False
         # Just past TTL, within grace → flake suppressed.
         t["now"] += reg._CHECK_FN_TTL_SECONDS + 1
+        reg._refresh_check_fns()
         assert reg._check_fn_cached(probe) is True
         # Now move well past the grace window since the last success → honored.
         t["now"] += reg._CHECK_FN_FAILURE_GRACE_SECONDS + 1
+        reg._refresh_check_fns()
         assert reg._check_fn_cached(probe) is False
 
     def test_profile_scoped_availability_does_not_cross_multiplex_profiles(
@@ -339,6 +344,7 @@ class TestCheckFnTransientFailureSuppression:
         # Subagent build moments later: TTL expired, probe flakes False, but
         # within grace → file/terminal tools must still resolve.
         t["now"] += reg._CHECK_FN_TTL_SECONDS + 1
+        reg._refresh_check_fns()
         _clear_tool_defs_cache()
         child = get_tool_definitions(enabled_toolsets=["terminal", "file"], quiet_mode=True)
         child_names = {x["function"]["name"] for x in child}

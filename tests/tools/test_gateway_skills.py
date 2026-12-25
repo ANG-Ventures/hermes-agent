@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from agent import prompt_builder as pb
+from agent import skills_refresh
 from agent.skills_index_delta import stage_skills_index_note
 from agent.system_prompt import _skills_prompt
 from agent.turn_context import consume_skills_index_note
@@ -97,6 +98,7 @@ def _session(platform: str = "cli"):
 
 
 def _turn(agent, prompt: str, history: list) -> str:
+    skills_refresh.refresh()  # the background pass every turn relies on
     stage_skills_index_note(agent, prompt, history)
     note = consume_skills_index_note(agent)
     history.append({"role": "user", "content": "hi", **({"api_content": f"hi\n\n{note}"} if note else {})})

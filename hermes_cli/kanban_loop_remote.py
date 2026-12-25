@@ -10,10 +10,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import os
 import queue
+import re
 import signal
 import sys
 import tarfile
@@ -31,6 +33,47 @@ NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and
 
 class LinkClosed(Exception):
     """The connection is gone (or busy past the caller's wait): the request was not answered."""
+
+
+class Unattached:
+    """Files of this host whose ``kanban_attach`` failed. The run's workspace is not kept once its card is done, so a
+    handback waits for them: refused as done, and named in the reason when the card is blocked."""
+
+    def __init__(self):
+        self._failed: dict[str, set[str]] = {}      # path -> its own name and the names it was to be attached under
+
+    def note(self, args: dict, answer: str) -> None:
+        raw = str(args.get("path") or "").strip()
+        path = os.path.normpath(os.path.expanduser(raw)) if raw else ""
+        names = {n for n in (os.path.basename(path), str(args.get("filename") or "")) if n}
+        if json.loads(answer).get("ok"):
+            self._failed = {p: known for p, known in self._failed.items()
+                            if not (self._is_copy(p, known, path, names) if path else self._has_digest(p, args))}
+        elif path:
+            self._failed.setdefault(path, set()).update(names)
+
+    @staticmethod
+    def _is_copy(failed: str, known: set[str], path: str, names: set[str]) -> bool:
+        """The file itself, or beside it report.csv.gz, report.csv.zip or a part, report-1.csv, of report.csv."""
+        if path == failed:
+            return True
+        copies = []
+        for stem, ext in map(os.path.splitext, known):
+            part = re.escape(stem) + r"[-_.]\d{1,3}" + re.escape(ext)
+            copies.append(rf"{re.escape(stem + ext)}\.(gz|zip)|{part}(\.(gz|zip))?")
+        return os.path.dirname(path) == os.path.dirname(failed) and any(
+            re.fullmatch(copy, name) for copy in copies for name in names)
+
+    @staticmethod
+    def _has_digest(failed: str, args: dict) -> bool:
+        """An attach as base64 names no path; the board checked its digest, so equal bytes are the same file."""
+        with contextlib.suppress(OSError):
+            digest = hashlib.sha256(Path(failed).read_bytes()).hexdigest()
+            return digest == str(args.get("expected_sha256")).strip().lower()
+        return False
+
+    def left(self) -> str:
+        return ", ".join(f"{os.uname().nodename}:{p}" for p in self._failed if os.path.isfile(p))
 
 
 class Link:
@@ -87,13 +130,26 @@ def forward_board(link: Link) -> None:
     from tools import kanban_tools as kt
     from tools.registry import registry, tool_error
 
+    unattached = Unattached()
+
     def forwarder(name: str):
         def handler(args: dict, **kw: Any) -> str:
             if not kt._is_dispatcher_owned_worker():     # the stub cannot see a delegate child's context
                 return tool_error(f"{name} refused: only the card's own worker reaches the board")
+            left = unattached.left()
+            if left and name in ("kanban_complete", "kanban_request_review"):
+                return tool_error(f"{name} refused, the card is unchanged: kanban_attach failed for {left}. Attach each "
+                                  "file again. Over the size limit: put report.csv.gz, report.csv.zip or parts "
+                                  "report-1.csv, report-2.csv beside report.csv and attach those. Or call "
+                                  "kanban_block: the operator gets these paths with the reason.")
+            if left and name == "kanban_block" and args.get("reason"):
+                args = {**args, "reason": f"{args['reason']}\nNot attached, still on the host: {left}"}
             try:
-                return link.request("tool", name=name, args=args, session=resolve_current_session_id(),
-                                    task_id=kw.get("task_id"))
+                answer = link.request("tool", name=name, args=args, session=resolve_current_session_id(),
+                                      task_id=kw.get("task_id"))
+                if name == "kanban_attach":
+                    unattached.note(args, answer)
+                return answer
             except LinkClosed:
                 return tool_error(f"{name}: the board connection ended, so this run is over. Not retried.")
         return handler

@@ -18,6 +18,7 @@ import re
 from typing import Callable, NamedTuple
 
 from agent.redact import redact_sensitive_json
+from agent.redact_headers import _SECRET_HEADER_NAMES
 
 
 def mask_text(text: str) -> str:
@@ -173,6 +174,7 @@ _PEM_ANCHOR = "PRIVATE KEY"
 _JSON_STR_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 _JSON_KEY_COLON_RE = re.compile(r"\s*:")
 _JSON_COLON_RE = re.compile(r"\s*:\s*")
+_JSON_BRACKET_RE = re.compile(r"[\[\]{}]")
 _WS_RE = re.compile(r"\s+")
 
 
@@ -182,7 +184,7 @@ def _margin() -> int:
     return max(REGION_MARGIN, registered_redaction_max_len())
 
 
-_REPR_OPEN_RE = re.compile(r"'[A-Za-z_][A-Za-z0-9_]*'\s*:\s*[bB]?(['\"])")
+_REPR_OPEN_RE = re.compile(rf"'(?:(?i:proxy-authorization|{_SECRET_HEADER_NAMES})|[A-Za-z_][A-Za-z0-9_]*)'\s*:\s*[bB]?(['\"])")
 
 
 def _long_quoted_field(text: str, margin: int) -> bool:
@@ -195,6 +197,10 @@ def _long_quoted_field(text: str, margin: int) -> bool:
     """
     if ":" not in text:
         return False
+    from agent.redact import is_secret_list_key
+    from agent.redact_secret_lists import secret_list_items
+    if any(i.end - i.opener > margin for i in secret_list_items(text, lambda key, quote: is_secret_list_key(key))):
+        return True  # an item of a list under a credential key is masked by a key the region may not hold
     from agent.redact import (_CFG_ANCHORED_RE, _CFG_DOTTED_RE, _CFG_SECRET_WORD_RE, _ENV_ASSIGN_LOWER_RE,
                               _ENV_ASSIGN_RE, _JSON_KEY_NAMES)
 
@@ -306,7 +312,7 @@ def _text_pieces(content: str, lo: int, hi: int, start: int, end: int, margin: i
 
 def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[int, int, str]]:
     """Masked string tokens of a JSON row that overlap ``[start, end)``, each masked as the whole-row pass does."""
-    from agent.redact import _ENV_LOOKUP_VALUE_RE, _JSON_KEY_FULL_RE, _mask_token, redact_sensitive_json
+    from agent.redact import _json_key_field_mask, is_secret_list_key, list_item_is_credential, redact_sensitive_json
     from agent.redact import redact_sensitive_text
 
     ascii_only = content.isascii()
@@ -316,7 +322,18 @@ def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[
 
     pieces: list[tuple[int, int, str]] = []
     prev = None
+    # The key each open container sits under; an object resets it, a list inside a list inherits it.
+    containers: list[str | None] = []
     for m in _JSON_STR_RE.finditer(content):
+        for bracket in _JSON_BRACKET_RE.finditer(content, prev.end() if prev is not None else 0, m.start()):
+            if bracket.group(0) in "]}":
+                containers.pop()
+            elif bracket.group(0) == "{":
+                containers.append(None)
+            elif prev is not None and _JSON_COLON_RE.fullmatch(content, prev.end(), bracket.start()):
+                containers.append(json.loads(prev.group(0)))
+            else:
+                containers.append(containers[-1] if containers else None)
         if m.end() <= start:
             prev = m
             continue
@@ -328,12 +345,16 @@ def _json_pieces(content: str, start: int, end: int, margin: int) -> list[tuple[
         parent = None
         if prev is not None and _JSON_COLON_RE.fullmatch(content, prev.end(), tok_s):
             parent = json.loads(prev.group(0))
+        list_key = containers[-1] if containers else None
+        if list_key is not None and not is_secret_list_key(list_key):
+            list_key = None
         prev = m
         if _JSON_KEY_COLON_RE.match(content, tok_e):  # an object key
             masked = redact_sensitive_text(value, force=True)
-        elif (parent is not None and value and _JSON_KEY_FULL_RE.fullmatch(parent)
-              and not _ENV_LOOKUP_VALUE_RE.match(value)):
-            masked = _mask_token(value)  # redact_sensitive_json's key rule: the value under such a key, whole
+        elif parent is not None and (field := _json_key_field_mask(parent, value)) is not None:
+            masked = field  # redact_sensitive_json's key rule: the value under such a key, whole
+        elif list_key is not None and list_item_is_credential(list_key, value):
+            masked = redact_sensitive_json(value, list_key=list_key, force=True)
         elif (len(raw) > 2 * margin + (end - start) and value.lstrip()[:1] not in ("{", "[")
               and _PEM_ANCHOR not in value and not _long_quoted_field(value, margin)):
             pieces.extend(_text_pieces(content, tok_s + 1, tok_e - 1, start, end, margin, encode))

@@ -77,10 +77,11 @@ code outside `tests/` must touch a test file a registry entry names at the head,
 or carry `Canary-Exempt: <reason>` (printed, never silent). Both run in
 `.github/workflows/fork-canary-lane.yml`, on every pull request and on pushes to
 `main`, `sync/**` and `parity/**`. A red fails the check on a sync PR and on a
-push to a sync branch (told by its name), or when the classifier itself fails, and is
-advisory (a warning on a green check) anywhere else. The repository variable
-`FORK_CANARY_GATE` overrides that: `required` blocks everywhere, `advisory-all`
-is the kill switch that makes sync PRs advisory too.
+push to a sync branch (told by its name), on a push to `main` (so the main-red
+watchers see it), or when the classifier itself fails, and is advisory (a warning
+on a green check) anywhere else. The repository variable `FORK_CANARY_GATE`
+overrides that: `required` blocks everywhere, `advisory-all` is the kill switch
+that makes sync PRs and `main` advisory too.
 
 ## status
 

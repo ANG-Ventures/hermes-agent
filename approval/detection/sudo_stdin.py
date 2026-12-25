@@ -207,7 +207,7 @@ def check_sudo_stdin_guard(command: str) -> tuple:
             return (False, None)
         with _parser_budget.parser_budget(command):
             verdict = _scan(command)
-    except _parser_budget.ScanTimeExceeded:  # a slow host must not pass what a fast one refuses
+    except (_parser_budget.ScanTimeExceeded, MemoryError):  # a slow host (or a full one) must not pass what a fast one refuses
         complete, verdict = False, (True, _PARSER_LIMIT_DESCRIPTION)
     except (RecursionError, _parser_budget.ParserBudgetExceeded):
         complete = False
@@ -221,7 +221,7 @@ def sudo_scan_incomplete(command: str) -> bool:
     try:
         if not _guard_applies(command):
             return False
-    except _parser_budget.ParserBudgetExceeded:
+    except (MemoryError, RecursionError, _parser_budget.ParserBudgetExceeded):
         return True
     complete = _parser_budget.recorded_scan(command, "sudo")
     if complete is None:

@@ -249,6 +249,31 @@ def linear_enrollment_size(conn: sqlite3.Connection) -> tuple[int, int]:
     return cards, most
 
 
+def linear_comments_past_cap(conn: sqlite3.Connection, most: int, card: Optional[str] = None) -> dict[str, set[str]]:
+    """t_e4777f23: ``{card: comment ids}`` a split board keeps local (one ``card``, or every card): on a card with ``most``
+    comments that have a Linear id, every other one. Which they are never changes, since an id is never taken back. A
+    person's comment imported from Linear is none of them."""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {"kanban_linear_out_sent", "kanban_capture_retained"} <= names:
+        return {}
+    where, args = ("", ()) if card is None else (" WHERE task_id = ?", (card,))
+    out: dict[str, set[str]] = {}
+    for tid, in conn.execute(f"SELECT task_id FROM (SELECT task_id FROM task_comments{where} UNION ALL SELECT task_id "
+                             f"FROM kanban_capture_retained{where}) GROUP BY task_id HAVING COUNT(*) > ?",
+                             (*args, *args, most)).fetchall():
+        ids = dict(conn.execute(
+            "SELECT CAST(c.id AS TEXT), s.key IS NOT NULL FROM (SELECT id FROM task_comments WHERE task_id = ? UNION "
+            "SELECT comment_id FROM kanban_capture_retained WHERE task_id = ?) c LEFT JOIN kanban_linear_out_sent s "
+            "ON s.kind = 'comment' AND s.key = CAST(c.id AS TEXT)", (tid, tid)).fetchall())
+        if sum(ids.values()) < most:
+            continue
+        imported = {str(r[0]) for r in conn.execute("SELECT local_id FROM linear_in_comments WHERE external = 1")} \
+            if "linear_in_comments" in names else set()
+        if past := {key for key, mapped in ids.items() if not mapped} - imported:
+            out[tid] = past
+    return out
+
+
 def _mark(kind: str, key_sql: str) -> str:
     """Trigger body statements: bump the revision, stamp ``(kind, key)`` with it."""
     return (

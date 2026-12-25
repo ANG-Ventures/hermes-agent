@@ -57,6 +57,7 @@ PRELOAD_PACKAGES: tuple[str, ...] = (
     "approval",
     "bots",
     "browser",
+    "fabric",
     "hermes_agent",
     "hermes_sdk",
     "hermes_secret_port",

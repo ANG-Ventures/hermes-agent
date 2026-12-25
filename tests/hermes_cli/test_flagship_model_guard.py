@@ -213,7 +213,7 @@ def test_dispatch_refuses_a_legacy_flagship_profile_card(flagship_profiles):
                for _a, body in _comments(task_id)), _comments(task_id)
 
 
-@pytest.mark.parametrize("assignee", ["daedalus-opus", "daedalus-sonnet", "worker"])
+@pytest.mark.parametrize("assignee", ["daedalus-opus", "daedalus-sonnet", "default"])
 def test_non_flagship_routes_need_no_reason(flagship_profiles, assignee):
     task_id = _created_id(kc.run_slash(f"--board default create 'plain' --assignee {assignee}"))
     pinned = _created_id(kc.run_slash(f"--board default create 'pinned' --assignee daedalus-fable --model claude-opus-5-5"))

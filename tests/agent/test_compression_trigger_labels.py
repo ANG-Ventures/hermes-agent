@@ -62,6 +62,7 @@ def _outcome(messages: list) -> CompactionOutcome:
 
 def _drive_idle(agent: SimpleNamespace) -> None:
     agent.compression_idle_compact_after_seconds = 60
+    agent.idle_compaction_in_background = False
     agent._last_activity_ts = time.time() - 3_600
     _idle_compaction(agent, _outcome(_messages()), "sys", "current ask", "task")
 
