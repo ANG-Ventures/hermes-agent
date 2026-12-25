@@ -447,6 +447,8 @@ class TestBoardResurrection:
         db = kb.board_dir("racy") / "kanban.db"
         if not initialized:  # a process that never opened this board takes the init-lock path
             kbc._INITIALIZED_PATHS.discard(str(db.resolve()))
+            # the archive's own nested open waits on the init lock this connect() holds: keep that wait short
+            monkeypatch.setattr(kbc, "_INIT_LOCK_TIMEOUT_SECONDS", 0.2)
         real_open = kbc._sqlite_connect
 
         def archive_then_open(path):
