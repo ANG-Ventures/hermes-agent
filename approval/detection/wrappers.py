@@ -18,8 +18,6 @@ import itertools
 import os
 import re
 
-from approval.detection.parser_budget import check_time
-
 # Adapted from Adolanium's wrapper-operand parser in #58643.
 _WRAPPER_WORDS = frozenset({
     "sudo", "doas", "env", "exec", "nohup", "setsid", "time",
@@ -434,10 +432,10 @@ def _continues(line: str) -> bool:
 def literal_heredoc_bodies(command: str) -> list[tuple[int, int]]:
     """Spans of quoted-delimiter heredoc bodies that a literal reader only copies."""
     spans, cursor = [], 0
-    for match in _QUOTED_HEREDOC_RE.finditer(command):
+    # Up to the last newline: past it no opener can match, and each one would read to the end to find that out.
+    for match in _QUOTED_HEREDOC_RE.finditer(command, 0, command.rfind("\n") + 1):
         if match.start() < cursor:
             continue  # inside an earlier body: text, not a redirection
-        check_time()  # each opener reads its line again
         line_start = command.rfind("\n", 0, match.start()) + 1
         words = re.split(r"[;&|(]", command[line_start:match.start()])[-1].split()
         if not words or os.path.basename(words[0]).lower() not in _LITERAL_HEREDOC_READERS:

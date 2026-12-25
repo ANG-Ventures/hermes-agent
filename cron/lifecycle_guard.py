@@ -731,7 +731,11 @@ _ARGV_LIST_PUNCTUATION = re.compile(r"[\[\],]+")
 # `start` stays excluded for the same reason as Branch A.
 _PROFILE_FLAG_LIFECYCLE_PATTERN = re.compile(
     r"(?i)"
-    r"hermes\s+"
+    r"hermes"
+    # Asked once per `hermes`: flags lead up to the subcommand. Otherwise every selector in a long
+    # row of flags read the rest of the row again.
+    r"(?=(?:\s++-\S++(?:\s++(?!-\S)\S++)?)*\s+gateway\s+(?:restart|stop))"
+    r"\s+"
     # Each flag has one parse: '-' plus its remainder, never two ways to split
     # '--'. A following flag cannot also be an optional value (#129281).
     # Possessive token/space runs avoid repartitioning whitespace on failure;
