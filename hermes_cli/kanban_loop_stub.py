@@ -113,14 +113,16 @@ def derive_config(cfg: dict) -> dict:
     return out
 
 
-def loop_env(home: Path) -> dict[str, str]:
-    """The profile's whole ``.env`` (owner ruling 2026-12-24) plus the card's own spawn values."""
+def loop_env(home: Path) -> tuple[dict[str, str], list[str]]:
+    """The loop's environment, and which of its names are sent as secrets: the profile's whole ``.env`` (owner ruling
+    2026-12-24), under the card's own spawn values. The loop reads the secrets; its terminal keeps them from its
+    commands (``terminal_backends.local_env_policy.loop_secret_env``)."""
     from agent.secret_scope import build_profile_secret_scope
     env = {k: v for k, v in build_profile_secret_scope(home).items()
            if k not in _NEVER_SENT and not k.startswith("HERMES_KANBAN_")}
-    env.update({k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ})
-    env.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
-    return env
+    own = {k: os.environ[k] for k in _SPAWN_NAMES if k in os.environ}
+    own.update(TERMINAL_ENV="local", TERMINAL_CWD=os.environ["HERMES_KANBAN_WORKSPACE"])
+    return env | own, sorted(env.keys() - own.keys())
 
 
 def _plugin_file(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
@@ -377,7 +379,7 @@ def main() -> int:
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.model_registry import slot_view
     from hermes_cli.process_env_files import apply_process_env_files
-    env = loop_env(home)                # before this process loads the profile's .env for its own handlers
+    env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
     apply_process_env_files(load_config_readonly())
     commit = runtime_commit() or ""
@@ -386,7 +388,7 @@ def main() -> int:
         return 0                        # the run was already reclaimed
     stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
     _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
-    start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env,
+    start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env, "secret_names": secret_names,
              "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
              "slots": slot_view()}      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
     proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
