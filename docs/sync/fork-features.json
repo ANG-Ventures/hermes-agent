@@ -3675,6 +3675,7 @@
       "tests/plugins/memory/test_mem0_conclude_queue.py",
       "tests/plugins/memory/test_mem0_destructive_scope.py",
       "tests/plugins/memory/test_mem0_window.py",
+      "tests/plugins/memory/test_mem0_write_failure_text.py",
       "tests/plugins/memory/test_mem0_readdress.py",
       "tests/plugins/memory/test_mem0_rerank_guard.py",
       "tests/plugins/memory/test_mem0_prefetch_current_turn.py",
