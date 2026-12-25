@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from hermes_cli.fleet_placement import admission, work_estimate
+from hermes_cli.fleet_placement import admission, placement, work_estimate
 from hermes_cli import kanban_load_gate as klg
 
 TABLE = {
@@ -38,9 +38,9 @@ def test_every_module_attribute_the_gate_uses_exists():
 
 
 def test_contract_names_a_dropped_symbol(monkeypatch):
-    monkeypatch.delattr(admission, "read_history")
+    monkeypatch.delattr(placement, "history_snapshot")
     monkeypatch.delattr(work_estimate, "estimate")
-    assert klg.missing_contract() == ["admission.read_history", "work_estimate.estimate"]
+    assert klg.missing_contract() == ["placement.history_snapshot", "work_estimate.estimate"]
 
 
 def test_utilization_context_runs_on_the_real_modules(placement_home):
@@ -62,6 +62,38 @@ def test_utilization_context_learns_from_the_class_usage_ledger(placement_home):
     need = klg.utilization_context()["need"]
     assert need.source.startswith(f"p90:{klg.UTIL_CLASS}@")
     assert need.ram_gb == 18.0
+
+
+def test_a_tick_parses_only_rows_added_since_the_last_one(placement_home, monkeypatch):
+    """The estimate equals one over the fully parsed ledger, and a second tick parses the appended row alone."""
+    import time
+
+    now = time.time()
+    led = placement_home / work_estimate.CLASS_USAGE_REL
+
+    def record(i, host="studio", at=None):
+        admission.record_actual(led, job_class=klg.UTIL_CLASS, host=host, cpus=float(i % 7), ram_gb=1.0 + i % 11,
+                                at=now - 5000 + i if at is None else at)
+
+    for i in range(5):
+        record(100 + i, at=now - work_estimate.CLASS_USAGE_WINDOW_S - 60 - i)  # older than the window: never counted
+    for i in range(400):
+        record(i, host=("studio", "other")[i % 2])
+
+    def full():
+        rows = admission.read_history(led, since=now - work_estimate.CLASS_USAGE_WINDOW_S)
+        return work_estimate.estimate(klg.UTIL_CLASS, "studio", rows, seed=admission.Estimate(cpus=1.0, ram_gb=3.0))
+
+    expected = full()
+    assert klg.utilization_context()["need"] == expected and expected.source.endswith("n=50")
+
+    record(500)
+    expected = full()
+    parsed = []
+    loads = json.loads
+    monkeypatch.setattr(admission.json, "loads", lambda s, *a, **kw: parsed.append(s) or loads(s, *a, **kw))
+    assert klg.utilization_context()["need"] == expected
+    assert len([s for s in parsed if klg.UTIL_CLASS in str(s)]) == 1
 
 
 def test_local_utilization_context_enforces_fleet_cap(placement_home):
