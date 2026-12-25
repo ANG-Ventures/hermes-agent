@@ -205,16 +205,30 @@ def test_store_failures_reach_neither_the_pass_nor_the_rebuild(home, engine_name
     assert idle_compaction_admission(rebuilt, _grown(messages), SYSTEM, IDLE_GAP) is not None
 
 
-def test_a_pass_that_folds_nothing_still_moves_the_baseline(compacted, home, engine_name, monkeypatch):
-    """Such a pass proves the transcript does not get smaller, so its size is the honest baseline."""
+@pytest.mark.parametrize("engine_name", ["lcm"])
+def test_a_pass_that_folds_nothing_still_moves_the_baseline(compacted, home, engine_name):
+    """The incident's own pass, unpatched: LCM commits N -> N rows. Its size is what the transcript cannot get below."""
     agent, messages, produced = compacted
-    grown = _grown(messages)
-    monkeypatch.setattr(type(agent.context_compressor), "compress",
-                        lambda self, rows, *a, **k: [{**row, "content": row["content"] + " "} for row in rows])
-    after, _ = agent._compress_context(grown, SYSTEM, approx_tokens=produced, trigger="idle", force=True)
-    assert len(after) == len(grown), "premise: nothing was folded"
-    size = agent.context_compressor.last_compression_rough_tokens
-    assert size > produced
-    _restart(agent, after)
+    _restart(agent, messages)
+    agent = _build(home, engine_name)
 
+    after, _ = agent._compress_context(messages, SYSTEM, approx_tokens=produced, trigger="idle")
+
+    size = agent.context_compressor.last_compression_rough_tokens
+    assert len(after) == len(messages), "premise: nothing was folded"
+    assert size not in (0, produced), "premise: the pass was committed, not rejected"
+    _restart(agent, after)
     assert _build(home, engine_name).context_compressor.last_compression_rough_tokens == size
+
+
+def test_cache_edge_growth_guard_reads_the_restored_figure(compacted, home, engine_name):
+    """The figure's second reader: a rebuilt agent's cache-edge compaction waits for growth too."""
+    from agent.prompt_cache_lifecycle import edge
+
+    agent, messages, produced = compacted
+    _restart(agent, messages)
+    rebuilt = _build(home, engine_name)
+    rebuilt._session_messages = messages
+
+    assert edge._compaction_baseline(rebuilt) == produced
+    assert not edge._grew_enough(rebuilt)
