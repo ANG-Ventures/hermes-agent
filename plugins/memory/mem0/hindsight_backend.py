@@ -72,6 +72,24 @@ class Closed(RuntimeError):
     """The store refused a retain: a fact of its document was deleted, and that document takes no text any more."""
 
 
+class KeptLive(RuntimeError):
+    """A memory that ``delete_linked`` added is live, or a save of it is on its way: it is left alone."""
+
+    kept = rejected = True
+
+    def __init__(self):
+        super().__init__("left alone: it is live, so nothing replaced it for good")
+
+
+class Changed(RuntimeError):
+    """The store found another version of the memory than the one that was confirmed. The message is a 4xx: asking again is no use."""
+
+    rejected = True
+
+    def __init__(self):
+        super().__init__("refused (HTTP 409): this memory changed since the delete was confirmed, so it was not deleted")
+
+
 class FactGone(RuntimeError):
     """A ``fact:`` id that names nothing any more. Not a success: a document that is written anew gives its facts new ids."""
 
@@ -147,6 +165,8 @@ class HindsightClient(_DirectRestMem0Client):
         except urllib.error.HTTPError as e:
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
+            if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
+                raise why from None
             if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
                 raise Closed("HTTP 409") from None
             if e.code in (401, 403, 404):
@@ -170,11 +190,18 @@ class HindsightClient(_DirectRestMem0Client):
         return HindsightClient._detail(error).startswith(("Document ", "Memory unit "))
 
     @staticmethod
+    def _answer(error: urllib.error.HTTPError) -> dict:
+        """The JSON object of a refusal, {} when it is none. Its body can be read once only."""
+        if not hasattr(error, "answer"):
+            try:
+                error.answer = json.loads(error.read())
+            except Exception:
+                error.answer = None
+        return error.answer if isinstance(error.answer, dict) else {}
+
+    @staticmethod
     def _detail(error: urllib.error.HTTPError) -> str:
-        try:
-            return str(json.loads(error.read())["detail"])
-        except Exception:
-            return ""
+        return str(HindsightClient._answer(error).get("detail") or "")
 
     def _doc_path(self, doc: str) -> str:
         return f"{self._bank_path}/documents/{urllib.parse.quote(doc, safe='')}"
@@ -419,21 +446,52 @@ class HindsightClient(_DirectRestMem0Client):
         return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + 1:]),
                 "unknown": [] if refused else ids(facts[at:at + 1])}
 
-    def delete(self, memory_id, delete_linked=False):
+    def delete(self, memory_id, delete_linked=False, version: str = "", linked: bool = False):
+        """``version``: the one that was confirmed; the store refuses another (Changed). ``linked``: nobody named this memory, it
+        was found as a replaced one; the store refuses it when it is live (KeptLive)."""
         if self._curate:
             fact = self._fact(memory_id) if self._is_fact(memory_id) else None
             if self._is_fact(memory_id) and not fact:
                 raise FactGone
-            # A queued turn may still wait for its secret scrub: its whole document may go, one fact of it not yet.
-            self._drop_queued(fact["document_id"] if fact else memory_id, erase=not fact)
+            doc = fact["document_id"] if fact else memory_id
+            if linked:   # a write of it that waits here says that it is still wanted: that write stays
+                if self.has_queued(doc):
+                    raise KeptLive
+            else:
+                # A queued turn may still wait for its secret scrub: its whole document may go, one fact of it not yet.
+                self._drop_queued(doc, erase=not fact)
             done = self._request("POST", "/ext/fleet/memory-delete", missing_ok=True, body={
-                "bank_id": self.bank, "id": f"{_FACT}{fact['id']}" if fact else str(memory_id)})
+                "bank_id": self.bank, "id": f"{_FACT}{fact['id']}" if fact else str(memory_id),
+                **({"version": version} if version else {}), **({"linked": True} if linked else {})})
             if done is None and fact:   # its document was written anew since: the same words, live, under another id
                 raise FactGone
             return done or {}
         self._drop_queued(memory_id, erase=True)
         self._delete_document(memory_id)
         return {}
+
+    def linked(self, memory_id: str) -> Optional[dict]:
+        """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of
+        what the store left alone: links it could not attribute (``ambiguous``, ``unattributed``) and memories of
+        ``other_agents`` or ``untagged`` ones. ``about``: when each was last saved, whether it is live, and its version.
+        None: switched off."""
+        if not self._curate:
+            return None
+        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body={
+            "bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}) or {"ids": []}
+
+    def changed(self, versions: Dict[str, str]) -> List[str]:
+        """The ids of these that are stored and not in the version given; all of them when that cannot be asked
+        (switched off since). One that is gone is not a change: it is deleted."""
+        if not self._curate:
+            return list(versions)
+        return [i for i, was in versions.items() if self.version(i) not in (None, was)]
+
+    def version(self, memory_id: str, timeout: float = 120.0) -> Optional[str]:
+        """The store's version of this memory now; None when it has none."""
+        about = (self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=timeout, body={
+            "bank_id": self.bank, "id": memory_id, "agent_id": self._agent_id, "chain": False}) or {}).get("about", {})
+        return (about.get(memory_id) or about.get(memory_id.lower()) or {}).get("version")   # it writes a fact's id in lower case
 
     # The rows of the queue that are a write of document (:doc) into this bank on this host; one queued before targets were
     # recorded is any host's (capture_queue._scope_clause). The queue file is shared by every profile.

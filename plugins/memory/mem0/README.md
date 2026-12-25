@@ -168,6 +168,21 @@ On `backend: hindsight` (`hindsight_backend.py`):
   expire; the same turn sent again adds nothing. The reply says
   so when the delete also dropped a waiting write of that turn (`queued_dropped`), when the turn has no vector now
   (`reembedded: false`), and when the typed graph could not be cleaned.
+- **`delete_linked`** (needs `hindsight_curate`; otherwise the reply says that it was ignored) also deletes the memories that
+  this one replaced, and those that they replaced: every fact marked `superseded_by:<this id>`, and the one older fact whose
+  text this memory's `supersedes` quotes, the calling agent's own memories only. mem0 documented this and its self-hosted
+  server never did it, so the rule is the tool text's. When there are such memories the first call deletes nothing: it lists
+  the ids, each with when it was last `saved` (or restored) and whether it is `live`, and gives a `confirm_token`, as by filter.
+  No text is shown: a reply would keep a copy of what is being deleted. **In doubt a memory is not in the list**: one that was
+  saved again, restored or only retagged after the correction, or whose correction was itself rewritten, is left alone and
+  counted in the note. **A linked memory that is live, or that a write waits for, is never deleted**: the store looks in the
+  delete's own transaction, the result says `kept_live` (counted in `linked_kept`, not against the cap), and the rest of the
+  chain goes on. This does not hold for the ids that the caller named. A token is good for one operation, on the memories as they were shown: one that is written, hidden or
+  restored in between is refused, also when the delete was held by a maintenance window (then none of it is deleted, and the
+  held row is set aside for the operator); the store checks the version again in the delete itself. A delete by id that a window
+  holds is bound the same way to the memory as it was then, if the store answered and no change held before it names the same id. The chain counts against the soft and hourly caps; the reply has `linked`
+  (found), `linked_deleted`, and a note about the links that were left alone. With the switch, `force=true` lifts the soft cap (25) of a
+  delete by id up to the hard ceiling (100); the ledger row says `force`.
 - **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
   back, and answer "still being written" while one is being sent. A forget says so (`queued_save_dropped`, with `facts`,
   the count of live facts it hid), also when nothing was live or stored yet; `nothing_changed` means no live fact and no
@@ -513,6 +528,7 @@ Without `--store hindsight` nothing here happens. While the window is open, `mem
 `mem0_forget` (restore too) and `mem0_delete` on `backend: hindsight` write the call to
 `<hermes root>/state/hindsight-window-journal.jsonl` (mode 600, fsynced) and answer `held: ...`. Reads go to the store as
 always. A by-filter change needs the store for its preview; its confirmed call is held as the ids that were confirmed.
+So does `delete_linked` (with `hindsight_curate`): the look for the replaced memories fails while the store is down.
 Hourly caps, bulk caps and the secret check apply when a call is held, with the ids already held counted.
 
 `close` replays in the order the calls were made, each under the profile that made it, and keeps holding new writes until
