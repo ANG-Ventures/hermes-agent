@@ -25,6 +25,16 @@ def _git(root: Path, *args: str) -> str:
                           text=True, encoding="utf-8").stdout.strip()
 
 
+@pytest.fixture(autouse=True)
+def _checkouts_only_we_can_write():
+    """Another account's git counts as a possible ``index.lock`` owner when it could write the git dir and
+    its cwd is unreadable. Under umask 0002 every git on the host qualifies (a CI runner's checkout), so a
+    dead lock was kept and the repair refused. Subprocesses inherit the umask."""
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
 _MULTI = "top = 1\nx = 0\ny = 0\nz = 0\nend = 1\n"
 
 
