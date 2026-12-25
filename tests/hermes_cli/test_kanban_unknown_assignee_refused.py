@@ -51,7 +51,7 @@ def test_a_no_worker_card_keeps_its_label(board):
 
 
 def test_an_install_without_named_profiles_is_not_judged(board, monkeypatch):
-    monkeypatch.setattr(kb, "spawnable_reviewer_profiles", lambda: [])
+    monkeypatch.setattr(kb, "spawnable_reviewer_profiles", list)
     assert kb.create_task(board, title="x", assignee="dev")
 
 
