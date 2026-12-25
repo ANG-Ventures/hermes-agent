@@ -248,5 +248,6 @@ def listen(store: SearchableStore | FallbackCopy, host: str, port: int) -> HTTPS
                 store.close()
             super()._answer(status, value)
 
-    server.RequestHandlerClass = Handler
+    handler: Any = Handler
+    server.RequestHandlerClass = handler
     return server
