@@ -13,7 +13,7 @@ entry points, each a CLI subcommand:
     (fail closed).
 
 ``check-changes``
-    Run once per CI run by ``Python lints``. Diffs the base list against the
+    Run once per CI run by ``All required checks pass``. Diffs the base list against the
     head list per full node ID. Every added entry, every changed entry and every
     ``until:`` moved later needs evidence; the evidence is RE-DERIVED from the
     Actions API, never trusted from the PR. Deleting an entry or shortening its

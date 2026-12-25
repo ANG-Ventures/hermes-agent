@@ -106,7 +106,7 @@ on:   # ARMED 2026-10-09 20:06 PT by Apollo on Ace's word ("let's arm it"); Supp
 permissions:
   contents: read
   pull-requests: write # needed by lint (PR comment) + supply-chain review_status
-  # fork: lint.yml's quarantine evidence gate needs
+  # fork: e2e-desktop-core.yml needs
   # ``actions: read``; a reusable workflow can only hold what its caller
   # grants, and GitHub fails the WHOLE graph at validation (startup_failure,
   # 0 jobs) when a nested job asks for more. osv-scanner SARIF upload also
@@ -585,7 +585,8 @@ jobs:
       # to block a merge. A separate run also stops it from holding this
       # run open. That is what blocked ``gh run rerun``.
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (always()) }}
-    # actions: read is for the timing report steps below (completed jobs' cache transfer logs).
+    # actions: read is for the quarantine evidence gate and the timing report steps below
+    # (completed jobs' cache transfer logs).
     permissions:
       contents: read
       actions: read
@@ -629,6 +630,39 @@ jobs:
             echo "::error::required tests jobs neither passed nor failed: ${MISSING:-no answer from tests.yml}"
             exit 1
           fi
+
+      - name: Quarantine list lint + evidence gate
+        # Spec I4 (p4 B1): any added / changed / later-until entry must cite
+        # >= 2 red->green pairs that this step RE-DERIVES from the Actions API
+        # (runs exist here, same head_sha, >= 2 distinct days, push /
+        # merge_group / schedule junit naming the node, SHA an ancestor of
+        # main). The checker runs from the BASE ref when the base has it, so a
+        # PR that edits the checker and the list together is still checked by
+        # the old checker. The list under test is the tested commit's, read
+        # through the API because this job checks out the trusted ref.
+        # No lane condition: it runs whatever the classifier selected.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ inputs.commit || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
+        run: |
+          gh api -H "Accept: application/vnd.github.raw+json" \
+            "repos/$REPO/contents/scripts/ci/flake_quarantine.json?ref=$HEAD_SHA" > "$RUNNER_TEMP/fq_head.json"
+          checker=scripts/ci/flake_quarantine.py
+          base_args=()
+          if git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            if git show "$BASE_SHA:scripts/ci/flake_quarantine.json" > "$RUNNER_TEMP/fq_base.json"; then
+              base_args=(--base "$RUNNER_TEMP/fq_base.json")
+            fi
+            if git show "$BASE_SHA:scripts/ci/flake_quarantine.py" > "$RUNNER_TEMP/fq_base.py"; then
+              checker="$RUNNER_TEMP/fq_base.py"
+            fi
+          fi
+          python3 "$checker" check-changes "${base_args[@]}" \
+            --head "$RUNNER_TEMP/fq_head.json" --repo "$REPO"
 
       # ───────────────────────────────────────────────────────────────────
       # CI timing report: collect per-job/step durations from the GitHub API
