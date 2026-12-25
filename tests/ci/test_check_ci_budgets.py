@@ -44,7 +44,6 @@ EXEMPT_CI_JOBS: tuple[str, ...] = (
     "save-durations",
     "Run tests (real PTB)",
     "Run tests (messaging libraries)",
-    "Tests complete",
     "macOS-only tests (*/*)",
     "router-core-lints",
     "Lint Dockerfile (hadolint)",

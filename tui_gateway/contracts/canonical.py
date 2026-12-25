@@ -73,6 +73,8 @@ class PromptCancelParams(Params):
     input_id: str | None = None
     admission_ids: list[str] | None = None
     input_ids: list[str] | None = None
+    # Fork: the signal that killed the client whose one prompt this is, as on ``session.interrupt``.
+    terminal_error: str | None = Field(default=None, pattern=r'^signal_[1-9][0-9]?$')
 
 
 canonical_method("prompt.cancel", params=PromptCancelParams, result=AdmissionStatus,

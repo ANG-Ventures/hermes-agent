@@ -44,6 +44,35 @@ def test_chromium_binary_and_env_survive_store_relocation(tmp_path, target, rela
     assert env == {"PLAYWRIGHT_BROWSERS_PATH": str(moved)}
 
 
+def test_the_executable_is_searched_for_once_until_it_moves(tmp_path, monkeypatch):
+    """Ten availability checks per agent build ask for this path; a build tree holds hundreds of files."""
+    package, target = Chromium(), "darwin-arm64"
+    entry = tmp_path / "chromium-1234"
+    entry.mkdir()
+    walks = []
+    rglob = Path.rglob
+    monkeypatch.setattr(Path, "rglob", lambda self, *a, **kw: walks.append(self) or rglob(self, *a, **kw))
+
+    assert package.binary(entry, target) is None  # not installed yet: never remembered
+    old = entry / "a" / "Chromium"
+    old.parent.mkdir()
+    old.write_bytes(b"1")
+    assert [package.binary(entry, target) for _ in range(3)] == [old] * 3
+    assert len(walks) == 2
+
+    new = entry / "b" / "Google Chrome for Testing"  # re-staged at the same entry path with another layout
+    new.parent.mkdir()
+    old.rename(new)
+    assert package.binary(entry, target) == new
+
+    # verify() judges the tree as it is, so a copy that now sorts first is the one it reports on.
+    (entry / "INSTALLATION_COMPLETE").touch()
+    old.write_bytes(b"2")
+    judged = []
+    monkeypatch.setattr(package, "_binary_reason", lambda binary, *_: judged.append(binary) or "")
+    assert package.verify(entry, target) == "" and judged == [old]
+
+
 def test_locked_chromium_is_patched_chrome_for_testing():
     """The downloader and the lock agree, every target uses the
     Chrome-for-Testing build (linux-arm64 included), the revision and

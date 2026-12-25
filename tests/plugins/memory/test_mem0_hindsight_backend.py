@@ -22,6 +22,7 @@ from plugins.memory.mem0 import Mem0MemoryProvider, _iso_utc, _resolve_backend
 from plugins.memory.mem0 import capture_pipeline as cp
 from plugins.memory.mem0 import config_schema, hindsight_backend, window
 from plugins.memory.mem0.capture_drain import CaptureDrainWorker
+from plugins.memory.mem0.capture_queue import CaptureQueue
 
 SECRET = "ghp_" + "a1B2" * 8
 
@@ -943,3 +944,106 @@ def test_the_pages_probe_asks_the_store_in_use(stores, make, status, verdict):
     assert [h.get("Authorization") for h in probes] == ["Bearer hs-key"]
     assert not [h for h in probes if "X-Api-Key" in {k.title() for k in h}]
     assert mem0.calls == []
+
+
+# -- read_only and auto_recall --------------------------------------------------------------------
+
+_READS = {("POST", "/ext/fleet/recall"), ("POST", "/search")}
+
+
+def _managed(home):
+    """The tool list a session offers: the provider goes through the real manager."""
+    from agent.memory_manager import MemoryManager
+    manager = MemoryManager()
+    manager.add_provider(Mem0MemoryProvider())
+    manager.initialize_all("s", hermes_home=str(home), platform="cli")
+    return manager, [t["name"] for t in manager.get_all_tool_schemas()]
+
+
+@pytest.mark.parametrize("backend", ["hindsight", "mem0"])
+def test_read_only_offers_two_tools_and_a_write_changes_nothing(stores, make, monkeypatch, backend):
+    mem0, hs, home = stores
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    mem0.seed("d", "the NAS is at .10")
+    make("hindsight").sync_turn("another profile's turn", "noted", session_id="s")  # in the shared queue
+    before = (dict(hs.docs), json.dumps(hs.facts), json.dumps(mem0.rows))
+    monkeypatch.setenv("MEM0_CAPTURE", "auto")  # neither switch reopens saving
+    monkeypatch.setenv("MEM0_DESTRUCTIVE_TOOLS", "true")
+    make(backend, read_only=True, prefetch_on_current_turn=True)
+    hs.calls, mem0.calls = [], []
+
+    manager, offered = _managed(home)
+    p = manager.providers[0]
+    assert offered == ["mem0_profile", "mem0_search"]
+    prompt = p.system_prompt_block()
+    assert "read-only" in prompt and "mem0_conclude" not in prompt
+
+    if backend == "hindsight":
+        assert _call(p, "mem0_search", query="where is the NAS")["count"] == 1
+        assert _call(p, "mem0_profile")["count"] == 1
+        handle = p.on_turn_start(1, "where is the NAS")
+        assert "the NAS is at .10" in p.prefetch("where is the NAS", turn_handle=handle)
+
+    for tool, args in (("mem0_conclude", {"conclusion": "x"}), ("mem0_forget", {"memory_id": "d"}),
+                       ("mem0_delete", {"memory_id": "d"}), ("mem0_forget", {"filter": "NAS"})):
+        assert "read-only" in _call(p, tool, **args)["error"]
+        assert "error" in json.loads(manager.handle_tool_call(tool, args))
+    assert p.remember("the UPS is a PR3000")["verdict"] == "refused"
+    p.sync_turn("my DNS is AdGuard", "noted", session_id="s")
+    assert p._get_capture_pipeline() is None  # so it neither fills nor drains the shared queue
+
+    client = p._get_client()  # below every tool: the client itself
+    for write in (lambda: client.add([{"role": "user", "content": "x"}]), lambda: client.delete("d"),
+                  lambda: client.update("d", text="[FORGOTTEN]", metadata={"forgotten": True})):
+        with pytest.raises(PermissionError):
+            write()
+
+    assert (dict(hs.docs), json.dumps(hs.facts), json.dumps(mem0.rows)) == before
+    assert all(c[0] == "GET" or c[:2] in _READS for c in hs.calls + mem0.calls)
+    counts = CaptureQueue(cp.default_queue_path()).counts()
+    assert counts["pending"] == 1 and counts["done"] == 0
+
+
+@pytest.mark.parametrize("value,locked", [(True, True), ("true", True), ("ture", True), (1, True),
+                                          (False, False), ("false", False), (None, False)])
+def test_read_only_locks_on_anything_but_a_plain_no(make, value, locked):
+    names = [t["name"] for t in make("hindsight", read_only=value).get_tool_schemas()]
+    assert ("mem0_conclude" not in names) is locked
+
+
+def test_auto_recall_off_searches_only_through_the_tool(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    for current in (True, False):
+        p = make("hindsight", auto_recall=False, prefetch_on_current_turn=current)
+        assert p.on_turn_start(1, "where is the NAS") is None
+        p.queue_prefetch("where is the NAS", session_id="s")
+        assert p.prefetch("where is the NAS") == "" and hs.calls == []
+    assert _call(p, "mem0_search", query="where is the NAS")["count"] == 1
+
+
+def test_read_only_retires_nothing_a_correction_names(stores, make):
+    """``supersedes_retires`` forgets the replaced fact; a read-only profile must reach neither half of that."""
+    _, hs, home = stores
+    _save(hs, "old", OLD)
+    _save(hs, "gone", "the UPS is a PR3000")
+    make("hindsight", supersedes_retires=True).remember("the UPS is a PR2200", supersedes="the UPS is a PR3000")
+    assert hs.live("gone") == []  # the same call from a writable profile does retire
+    p = make("hindsight", read_only=True, supersedes_retires=True)
+    ledger = home / "mem0-destructive-ledger.jsonl"
+    before = (dict(hs.docs), json.dumps(hs.facts), ledger.read_text())
+    hs.calls = []
+
+    out = p.remember(NEW, supersedes=OLD)
+    assert out["verdict"] == "refused" and "retired" not in out and hs.calls == []
+    assert "read-only" in _call(p, "mem0_forget", memory_id="gone", restore=True)["error"]
+
+    client = p._get_client()  # below the tool: the lookup may read, the retire may not write
+    facts, why = client.find_superseded(OLD)
+    assert len(facts) == 1 and why == ""
+    with pytest.raises(PermissionError):
+        client.retire(facts, "new")
+    with pytest.raises(PermissionError):
+        client._set_state(facts[0], {"state": "invalidated", "reason": "x"})
+    assert (dict(hs.docs), json.dumps(hs.facts), ledger.read_text()) == before
+    assert hs.live("old") == [OLD] and all(c[0] == "GET" or c[:2] in _READS for c in hs.calls)

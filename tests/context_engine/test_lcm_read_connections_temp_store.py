@@ -44,6 +44,7 @@ _NOT_READ_CONNECTIONS = {
     ("maintenance.py", "rotate_backup_database"): (1, "backup destination"),
     ("query_view_store.py", "__init__"): (1, "query view writer connection"),
     ("rollup_store.py", "_init_db"): (1, "rollup writer connection"),
+    ("session_move.py", "import_session_tree"): (1, "one-transaction writer"),
     ("sqlite_util.py", "connect_read"): (1, "the read helper itself"),
     ("store.py", "_init_db"): (1, "MessageStore writer; sets temp_store=MEMORY itself (t_ba5a93d0)"),
     ("trajectory_store.py", "_open_connection"): (1, "read-write branch; the read_only branch uses connect_read"),

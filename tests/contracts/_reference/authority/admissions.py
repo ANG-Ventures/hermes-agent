@@ -43,6 +43,11 @@ class InMemoryAdmissionRepository(AdmitMixin, AdmissionWritesMixin, AdmissionRea
     def _tables(self) -> dict[str, Any]:
         return self._backend.scope_store(self._backend.scope)
 
+    def seed_stop_cause(self, admission_id: str, stored: bytes) -> None:
+        """Fixture seam: ``stored`` in place of the cause ``record_stop_cause`` keeps for ``admission_id``, whatever it holds."""
+        with self._state().transaction() as staged:
+            staged.authority["meta"][rows._stop_cause_key(admission_id)] = stored
+
     @staticmethod
     def _admission(authority: dict[str, Any], admission_id: Any) -> dict[str, Any]:
         """The live row or its tombstone for the worker reference's receipt steps, which refuse an absent one as ``NotFound``."""

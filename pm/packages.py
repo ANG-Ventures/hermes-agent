@@ -29,7 +29,8 @@ from pm.package import (
     unpack_deb,
 )
 from pm.registry import register
-from pm.store import ALL_TARGETS, MUSL_TARGETS, Store, current_target, flatten_single_dir, merge_tree
+from pm.store import (
+    ALL_TARGETS, MUSL_TARGETS, Store, current_target, first_named_file, flatten_single_dir, merge_tree, remembered_named_file)
 from pm.update import (
     btbn_index,
     btbn_versions,
@@ -1711,11 +1712,10 @@ class Chromium(Package):
         plat = self._CFT[target]
         return f"{self._CDN}/builds/cft/{chrome}/{plat}/chrome-{plat}.zip"
 
+    # CfT nests the executable differently per platform: found by name, keyed by "is a Windows target".
+    _NAMES = {True: frozenset({"chrome.exe"}), False: frozenset({"chrome", "chromium", "Google Chrome for Testing", "Chromium"})}
     def binary(self, entry: Path, target: str) -> Optional[Path]:
-        # CfT nests the executable differently per platform. Resolve it
-        # within the selected entry.
-        names = {"chrome.exe"} if target.startswith("win32") else {"chrome", "chromium", "Google Chrome for Testing", "Chromium"}
-        return next((p for p in sorted(entry.rglob("*")) if p.name in names and p.is_file()), None)
+        return remembered_named_file(entry, self._NAMES[target.startswith("win32")])
 
     def stage(self, store: Store, staged: Path, version: str, target: str) -> None:
         (staged / "INSTALLATION_COMPLETE").write_text("", encoding="utf-8")
@@ -1724,7 +1724,7 @@ class Chromium(Package):
         marker = entry / "INSTALLATION_COMPLETE"
         if not marker.is_file():
             return _missing_reason(marker, entry)
-        binary = self.binary(entry, target)
+        binary = first_named_file(entry, self._NAMES[target.startswith("win32")])
         if binary is None:
             return f"Chromium executable missing under {native(entry)}"
         return self._binary_reason(binary, entry, target)

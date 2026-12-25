@@ -6023,7 +6023,7 @@ def _sweep_completed_oneshots(
 # --- Due scan ---
 
 def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False,
-                 hold_exempt: Collection[str] = ()) -> list[dict[str, Any]]:
+                 hold_exempt: Collection[str] = (), named_rows_only: bool = False) -> list[dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
     overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
     burst-fires — but still fires ONCE now (via mark_job_run, consuming one ``repeat.times`` run),
@@ -6038,11 +6038,14 @@ def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False,
     ``hold_recurring_agents`` (the Studio agent pause, t_e48a3549) leaves recurring agent jobs untouched the same way:
     each stays due and fires once after the resume. A one-shot agent job still runs: held past its grace it would be
     dropped, and it is usually a reminder somebody asked for. So does a job whose id or exact name is in ``hold_exempt``.
+
+    A row whose ``runs_on`` names another computer is left untouched the same way, and with ``named_rows_only`` so is
+    every row without one (cron/runs_on.py).
     """
     if lane not in ("all", "agent", "script"):
         raise ValueError(f"unknown cron lane {lane!r}")
     with _jobs_lock():
-        return _get_due_jobs_locked(lane, hold_recurring_agents, hold_exempt)
+        return _get_due_jobs_locked(lane, hold_recurring_agents, hold_exempt, named_rows_only)
 
 
 @dataclass
@@ -6640,9 +6643,10 @@ def _outage_oneshot_waits_in_other_lane(raw_jobs: list[dict[str, Any]], lane: st
 
 
 def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False,
-                         hold_exempt: Collection[str] = ()) -> list[dict[str, Any]]:
+                         hold_exempt: Collection[str] = (), named_rows_only: bool = False) -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.lanes import job_lane
+    from cron.runs_on import rows_for_this_host
 
     raw_jobs = load_jobs()
     scan = _DueScan(raw_jobs, _hermes_now())
@@ -6665,6 +6669,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False,
     if hold_recurring_agents:
         jobs = [j for j in jobs if job_lane(j) == "script" or (j.get("schedule") or {}).get("kind") == "once"
                 or j.get("id") in hold_exempt or j.get("name") in hold_exempt]
+    jobs = rows_for_this_host(jobs, named_rows_only=named_rows_only)
 
     due = []
     requeue_fired: list[Any] = []

@@ -87,6 +87,18 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
+### Read-only profiles, and recall by tool only
+
+Two more `mem0.json` keys, read when a provider is built (a new session):
+
+| key | default | |
+|---|---|---|
+| `read_only` | `false` | `true`: `mem0_search`, `mem0_profile` and the automatic recall work, nothing is saved. The save, forget and delete tools and the background reviewer's `mem0_remember` are not offered, turns are not captured, the shared capture queue is neither filled nor drained, and the client sends no request that writes. It wins over `capture`, `MEM0_CAPTURE` and `destructive_tools_enabled`. Any value that is not a plain "no" counts as `true` |
+| `auto_recall` | `true` | `false`: no lookup at turn start and nothing injected; the model searches with the tools. For a session whose first message says nothing to search for (a kanban worker's is `work kanban task <id>`) |
+
+`read_only` is a lock in this client. The Hindsight API key is one key with full rights, so whoever can read `mem0.json`
+can still write with another client. The store logs every search under the profile's `agent_id`, read-only or not.
+
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
 copies new, forgotten, deleted and superseded rows from mem0, on a short interval. Until its next run Hindsight does
 not have a new memory, and **still returns one that was just forgotten or deleted**. "Recall" is `mem0_search` and the

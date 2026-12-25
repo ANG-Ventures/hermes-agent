@@ -635,7 +635,8 @@ def test_graceful_cleanup_fans_out_sigterm_with_shared_grace_and_no_threads(monk
         real_killpg = os.killpg
 
         def _recording_killpg(pgid, sig):
-            if sig != 0 and threading.get_ident() == cleanup_tid:
+            # Only this test's commands: the cleanup also signals any other command live in the process.
+            if sig != 0 and pgid in pgids and threading.get_ident() == cleanup_tid:
                 sent.append((signal.Signals(sig), pgid, waited[0]))
             return real_killpg(pgid, sig)
 

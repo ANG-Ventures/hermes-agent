@@ -264,13 +264,20 @@ test('built web freshness follows shared sources and build inputs, not mtimes or
   expect(productCurrent({ source, product: 'web', out })).toBe(true)
   put(icons, 'web/public/favicon.ico', 'changed prepared icon')
   expect(productCurrent({ source, product: 'web', out })).toBe(false)
+  // One rebuild takes in the changed prepared input and a changed source input.
+  put(source, 'apps/shared/src/client.ts', 'export const version = 2')
   await buildWeb({ source, icons, out })
   expect(readFileSync(path.join(out, 'favicon.ico'), 'utf8')).toBe('changed prepared icon')
+  expect(productCurrent({ source, product: 'web', out })).toBe(true)
   for (const input of ['apps/shared/src/client.ts', 'scripts/build/web.mjs', 'assets/icon.svg', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
+    // Restoring the bytes makes the product current again, so no compile is needed per input.
+    const file = path.join(source, input)
+    const previous = existsSync(file) ? readFileSync(file) : null
     put(source, input, 'changed input')
     expect(productCurrent({ source, product: 'web', out }), input).toBe(false)
-    await buildWeb({ source, icons, out })
-    expect(productCurrent({ source, product: 'web', out })).toBe(true)
+    if (previous) writeFileSync(file, previous)
+    else rmSync(file)
+    expect(productCurrent({ source, product: 'web', out }), `restored ${input}`).toBe(true)
   }
   expect(productCurrent({ source, product: 'desktop', out })).toBe(false)
   rmSync(path.join(out, 'favicon.ico'))

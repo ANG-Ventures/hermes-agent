@@ -272,7 +272,7 @@ class SessionAuthority:
         self.pending_closes = {}
         self.orphan_closes = {}  # session id -> grace timer of a session left with no viewer, never closed
         self.client_gone_stops = {}  # session id -> timer of the next check on a vanished last client's turn
-        self.client_gone_turns = set()  # admission ids such a check stopped, until they settle
+        self.client_gone_turns = set()  # admission ids such a check stopped, until they settle (kept in the ledger too)
         self.queued_closes = collections.deque()
         self.close_worker = None
         # Logical owner rotated away by the exhaustion auto-reset -> its session key: an admission
