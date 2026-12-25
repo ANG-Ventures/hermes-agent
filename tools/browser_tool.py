@@ -1367,7 +1367,7 @@ def browser_vision(question: str, annotate: bool = False, task_id: Optional[str]
 # ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
-from tools.registry import registry, tool_error
+from tools.registry import no_cache_check_fn, registry, tool_error
 
 _BROWSER_SCHEMA_MAP = {s["name"]: s for s in BROWSER_TOOL_SCHEMAS}
 
@@ -1435,8 +1435,10 @@ def browser_lease_release(task_id: Optional[str] = None) -> str:
     return _dumps(browser_lease.release_lease())
 
 
+@no_cache_check_fn
 def check_browser_lease_release_requirements() -> bool:
-    """Only a dispatcher-owned kanban worker can hold a lease (``_connect_lease``)."""
+    """Only a dispatcher-owned kanban worker can hold a lease (``_connect_lease``). Not cached: in one
+    process the answer differs between the worker and its delegated children."""
     from tools.rail_preflight import _owned_task
     return bool(_owned_task())
 

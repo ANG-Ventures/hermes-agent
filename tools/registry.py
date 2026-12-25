@@ -262,7 +262,6 @@ class _Verdict:
 
 _check_fn_cache: dict[tuple[Callable, Optional[str]], _Verdict] = {}
 _check_fn_refresher: Optional[threading.Thread] = None
-_check_fn_refresh_lock = threading.Lock()  # one refresh pass at a time
 _check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = {}
 _check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
 _check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = set()  # once-per-process WARNING gate
@@ -473,9 +472,12 @@ def _dotenv_stamp() -> Optional[tuple]:
 
 def _live_verdict(cache_key: tuple, now: float) -> Optional[_Verdict]:
     """The last verdict, however old while the refresher keeps it current; without a refresher (no
-    thread could start) only within its TTL. Caller holds the lock."""
+    thread could start) only within its TTL. None once the profile's ``.env`` changed: the answer came
+    from the old secrets. Caller holds the lock."""
     entry = _check_fn_cache.get(cache_key)
-    if entry is None or (now - entry.at >= _CHECK_FN_TTL_SECONDS and not _ensure_check_fn_refresher()):
+    if entry is None or entry.env_stamp != _dotenv_stamp():
+        return None
+    if now - entry.at >= _CHECK_FN_TTL_SECONDS and not _ensure_check_fn_refresher():
         return None
     return entry
 
@@ -511,18 +513,17 @@ def _refresh_check_fns() -> None:
     """Ask every due check again, each under its last reader's context. A verdict is dropped, so the
     next reader asks inline, once nobody reads it or its profile's ``.env`` changed: the secrets in
     the reader's context are then out of date."""
-    with _check_fn_refresh_lock:
+    with _check_fn_cache_lock:
+        now = time.monotonic()
+        due = [(key, entry) for key, entry in _check_fn_cache.items() if now >= entry.due]
+    for key, entry in due:
+        ctx = entry.ctx.copy()
+        if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == entry.env_stamp:
+            ctx.run(_probe_and_record, key[0], key, entry)
+            continue
         with _check_fn_cache_lock:
-            now = time.monotonic()
-            due = [(key, entry) for key, entry in _check_fn_cache.items() if now >= entry.due]
-        for key, entry in due:
-            ctx = entry.ctx.copy()
-            if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == entry.env_stamp:
-                ctx.run(_probe_and_record, key[0], key, entry)
-                continue
-            with _check_fn_cache_lock:
-                if _check_fn_cache.get(key) is entry:
-                    del _check_fn_cache[key]
+            if _check_fn_cache.get(key) is entry:
+                del _check_fn_cache[key]
 
 
 def _check_fn_cached(fn: Callable) -> bool:

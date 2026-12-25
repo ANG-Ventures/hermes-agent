@@ -73,7 +73,9 @@ def test_a_read_during_a_slow_refresh_answers_at_once_from_the_last_verdict():
 
 def test_an_edited_env_file_is_asked_by_the_next_reader(tmp_path, monkeypatch):
     """The refresher only holds the last reader's secrets, so after a ``.env`` edit its answer would be
-    stale; a new session would pin tools[] without the tool the user just configured."""
+    stale; a new session would pin tools[] without the tool the user just configured. The refresher is
+    kept idle here: the reader itself notices the edit."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_TTL_SECONDS", 3600.0)
     from agent.secret_scope import get_secret, reset_secret_scope, set_secret_scope
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -91,7 +93,7 @@ def test_an_edited_env_file_is_asked_by_the_next_reader(tmp_path, monkeypatch):
 
     assert read({}) is False
     (tmp_path / ".env").write_text("REFRESH_PROBE_KEY=k\n")
-    assert wait_until(lambda: not registry_module._check_fn_cache, timeout=10.0)
+    assert registry_module.get_cached_check_fn_result(keyed) is None
     assert read({"REFRESH_PROBE_KEY": "k"}) is True
 
 
@@ -107,3 +109,13 @@ def test_the_browser_tools_that_ask_the_same_question_share_one_check():
 
     gates = {name: registry_module.registry.get_entry(name).check_fn for name, *_ in browser_tool._BROWSER_TOOL_TABLE}
     assert len({fn for name, fn in gates.items() if name != "browser_vision"}) == 1
+
+
+def test_a_delegated_child_does_not_get_its_parents_lease_verdict(monkeypatch):
+    from tools import rail_preflight
+    from tools.browser_tool import check_browser_lease_release_requirements as gate
+
+    monkeypatch.setattr(rail_preflight, "_owned_task", lambda: "t_1")
+    assert _check_fn_cached(gate) is True
+    monkeypatch.setattr(rail_preflight, "_owned_task", lambda: "")
+    assert _check_fn_cached(gate) is False
