@@ -280,6 +280,63 @@ def test_hindsight_recall_maps_the_search_knobs(stores, make):
     assert mem0.calls == []
 
 
+def _recalls(hs):
+    return [c[2] for c in hs.calls if c[1] == "/ext/fleet/recall"]
+
+
+def test_hindsight_search_asks_the_route_for_what_top_k_needs(stores, make):
+    _, hs, _ = stores
+    for i in range(60):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}\nmore of {i}"})
+    p = make("hindsight")
+    assert _call(p, "mem0_search", query="facts", top_k=50)["count"] == 50
+    assert _call(p, "mem0_search", query="facts", top_k=500)["count"] == 50
+    _call(p, "mem0_search", query="facts", top_k=20)
+    wide, over, twenty = _recalls(hs)
+    assert (wide["top_k"], wide["max_tokens"]) == (over["top_k"], over["max_tokens"]) == (50, 10240)
+    assert (twenty["top_k"], twenty["max_tokens"]) == (20, 4096)
+
+
+def test_hindsight_default_and_automatic_recall_send_no_new_field(stores, make):
+    """Also with a kill flag that the canary set from mem0's results, and for a literal query (mem0: no rerank)."""
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "the NAS is at 10.0.0.10"})
+    p = make("hindsight", retrieval_kill={"rerank": True, "keyword": True}, keyword_search=False)
+    _call(p, "mem0_search", query="where is the NAS")
+    _call(p, "mem0_search", query="what is on 10.0.0.10")
+    p.queue_prefetch("where is the NAS in the house")
+    p._prefetch_future.result(timeout=10)
+    assert len(_recalls(hs)) == 3
+    for body in _recalls(hs):
+        assert set(body) == {"bank_id", "query", "types", "budget", "max_tokens", "include"}
+        assert body["max_tokens"] == 4096
+
+
+def test_hindsight_kill_turns_a_leg_off_without_a_restart(stores, make):
+    _, hs, home = stores
+    p = make("hindsight")
+    cfg = json.loads((home / "mem0.json").read_text())
+    (home / "mem0.json").write_text(json.dumps({**cfg, "hindsight_kill": {"rerank": True, "keyword": False}}))
+    _call(p, "mem0_search", query="where is the NAS")
+    p.queue_prefetch("where is the NAS in the house")
+    p._prefetch_future.result(timeout=10)
+    assert [(b.get("use_rerank"), b.get("use_keywords")) for b in _recalls(hs)] == [(False, None)] * 2
+    (home / "mem0.json").write_text(json.dumps({**cfg, "hindsight_kill": {"keyword": True}}))
+    _call(p, "mem0_search", query="where is the NAS")
+    assert (_recalls(hs)[-1].get("use_rerank"), _recalls(hs)[-1].get("use_keywords")) == (None, False)
+
+
+def test_hindsight_search_filters_by_tag_or_refuses(stores, make):
+    _, hs, _ = stores
+    client = make("hindsight")._get_client()
+    client.search("q", filters={"user_id": "ace", "agent_id": "aegis", "write_kind": "deliberate"})
+    assert _recalls(hs)[-1]["tags"] == ["agent_id:aegis", "write_kind:deliberate"]
+    assert _recalls(hs)[-1]["tags_match"] == "all_strict"
+    with pytest.raises(ValueError, match="run_id"):
+        client.search("q", filters={"run_id": "r"})
+    assert len(_recalls(hs)) == 1
+
+
 def test_hindsight_rerank_deadline_bounds_the_exchange(make, stores, monkeypatch):
     _, hs, _ = stores
     p = make("hindsight")

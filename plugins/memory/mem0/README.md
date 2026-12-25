@@ -136,8 +136,12 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
-  bounds the whole request. The `temporal_search` window is sent as `temporal_window`. `keyword_search` has no
-  equivalent (always on). Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
+  bounds the whole request. The `temporal_search` window is sent as `temporal_window`; it ranks,
+  it does not filter. `top_k` above 10 is sent, and up to 50 documents come back; a search with an `agent_id` or
+  `write_kind` filter scores at most 60 facts, so there documents with several facts can leave fewer than 50. Other
+  filters raise an error. Reranking and keyword matching are always on, whatever `rerank` and `keyword_search` say;
+  `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.
+  `retrieval_kill` does not act here: the canary sets it from mem0's results. Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
 - **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
