@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -196,6 +197,10 @@ def test_one_repo_variable_turns_the_uv_host_seed_off(path):
     assert _eval(expr, {"vars": {"CI_UV_HOST_SEED": "off"}}) is False
 
 
+#: How GitHub runs a `shell: bash` step: errexit is on.
+_GHA_BASH = ("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c")
+
+
 @pytest.mark.parametrize("current,has_uv,hit", [
     ("gen-1", True, True), ("gen-1", False, False), (None, True, False), ("../gen-1", True, False),
 ])
@@ -212,12 +217,33 @@ def test_uv_host_seed_copies_one_generation_or_leaves_the_download(tmp_path, cur
     (cache / "CACHEDIR.TAG").write_text("uv", encoding="utf-8")  # the install step has already made the cache
     env = {**os.environ, "_PM_SEED": str(seed), "_PM_UV_CACHE": str(cache), "GITHUB_OUTPUT": str(out),
            "RUNNER_OS": "Linux" if os.uname().sysname == "Linux" else "macOS"}
-    subprocess.run(["bash", "-c", _setup_steps()["python-host-seed"]["run"]], env=env, check=True, timeout=30)
+    subprocess.run([*_GHA_BASH, _setup_steps()["python-host-seed"]["run"]], env=env, check=True, timeout=30)
     assert out.read_text(encoding="utf-8") == f"hit={str(hit).lower()}\n"
     assert (cache / "archive-v0/w").exists() is hit
     assert (cache / "CACHEDIR.TAG").exists()
     if hit:
         (cache / "archive-v0/new").write_text("uv can add to it", encoding="utf-8")
+
+
+def test_uv_host_seed_copy_that_fails_part_way_leaves_the_download(tmp_path):
+    seed, cache, out, bin_dir = tmp_path / "seed", tmp_path / "home/cache/uv", tmp_path / "out", tmp_path / "bin"
+    (seed / "gen-1/uv/archive-v0").mkdir(parents=True)
+    (seed / "gen-1/uv/archive-v0/w").write_text("wheel", encoding="utf-8")
+    (seed / "gen-1/uv/archive-v0").chmod(0o555)
+    (seed / "current").symlink_to("gen-1")
+    bin_dir.mkdir()
+    # Copies the read-only directory, then fails, as cp does on one unreadable file (which root could read).
+    (bin_dir / "cp").write_text(f'#!/bin/sh\n"{shutil.which("cp")}" "$@"\nexit 1\n', encoding="utf-8")
+    (bin_dir / "cp").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "_PM_SEED": str(seed),
+           "_PM_UV_CACHE": str(cache), "GITHUB_OUTPUT": str(out),
+           "RUNNER_OS": "Linux" if os.uname().sysname == "Linux" else "macOS"}
+    done = subprocess.run([*_GHA_BASH, _setup_steps()["python-host-seed"]["run"]], env=env, timeout=30,
+                          capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    assert "copy failed; downloading" in done.stdout
+    assert out.read_text(encoding="utf-8") == "hit=false\n"
+    assert not cache.exists()
 
 
 def test_setup_pm_self_hosted_npm_restore_reads_the_namespace_hosted_saves():

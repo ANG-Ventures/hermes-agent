@@ -307,7 +307,9 @@ runs:
             hit=true
           else
             printf '%s\n' "::warning::host uv seed copy failed; downloading the packages"
-            rm -rf "$_PM_UV_CACHE"
+            # Directories copied from the read-only seed are 0555, and this shell is bash -e.
+            chmod -R u+w "$_PM_UV_CACHE" 2>/dev/null || true
+            rm -rf "$_PM_UV_CACHE" || true
           fi
         fi
         printf 'hit=%s\n' "$hit" >> "$GITHUB_OUTPUT"
