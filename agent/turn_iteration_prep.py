@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import random
 import sys
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
@@ -283,6 +284,14 @@ def prepare_iteration(
     # anchor (None, or reanchor's -1 for "no user row") leaves the fork on main's path.
     agent._fork_turn_prefix = (messages[:current_turn_user_idx]
                                if isinstance(current_turn_user_idx, int) and current_turn_user_idx >= 0 else None)
+    # t_cba09fbc: a compaction can fold every finished answer AND this turn's user row into the summary, so the
+    # list above holds nothing to cut at for the rest of the turn. The rows of the first request after the
+    # compaction, through their last closed tool round, are a prefix the parent caches: the fork's fallback cut,
+    # used once that request is served (fork_cut).
+    if agent._fork_compaction_pending is True:
+        from tools.delegate_tool_fork import closed_round_prefix
+        agent._fork_compaction_pending = False
+        agent._fork_compacted_prefix, agent._fork_compacted_at = closed_round_prefix(messages), time.time()
     return IterationPrep(
         action="fallthrough", messages=messages, request_logger=request_logger,
         current_turn_user_idx=current_turn_user_idx,

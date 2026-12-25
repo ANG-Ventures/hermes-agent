@@ -50,6 +50,9 @@ from hermes_cli.default_plugins_ensure import (
 logger = logging.getLogger(__name__)
 
 _INSTALLED_KEY = "_default_plugins_installed"
+# Fork: optional upstream features stay off, so the catalog's defaults are never installed unasked. The
+# catalog is live: upstream can add a default without a release (t_ea52c190).
+INSTALL_CATALOG_DEFAULTS = False
 _BACKOFF = "default-plugins"  # memory_provider_migration failure-stamp name, in the default home
 
 
@@ -95,14 +98,19 @@ def start_waits_for(entry) -> bool:
 
 
 def _filter_defaults(entries: list) -> list:
+    if not INSTALL_CATALOG_DEFAULTS:
+        return []
     from hermes_cli.plugin_catalog import DEFAULT_TIERS
     return [entry for entry in entries
             if entry.default and entry.tier in DEFAULT_TIERS and _runs_here(entry) and not _core_still_ships(entry)]
 
 
 def default_entries() -> list:
-    """Catalog entries marked default that this OS and this Hermes can run (live catalog, else in-tree).
+    """Catalog entries marked default that this OS and this Hermes can run (live catalog, else in-tree);
+    none on the fork (``INSTALL_CATALOG_DEFAULTS``).
     The tier is checked here too: the live/in-tree merge can carry ``default`` onto a community entry."""
+    if not INSTALL_CATALOG_DEFAULTS:
+        return []  # before the load: a stale cache makes it a network read
     from hermes_cli.plugin_catalog import load_catalog_live
     return _filter_defaults(load_catalog_live())
 

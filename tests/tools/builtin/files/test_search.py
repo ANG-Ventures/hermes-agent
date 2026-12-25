@@ -962,6 +962,81 @@ def test_a_shell_moved_by_another_task_does_not_show_a_refused_file(tmp_path, mo
 
 
 @pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("moment", ["search", "note"])
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_a_cd_by_another_task_during_a_search_does_not_show_a_refused_file(tmp_path, monkeypatch, lane, moment):
+    """The shell moves right before the search, or away and back around the first probe of the ``complete`` note."""
+    _bind_local(monkeypatch, tmp_path)
+    home, ws = tmp_path / ".hermes", tmp_path / "ws"
+    (home / "vault").mkdir(parents=True)
+    ws.mkdir()
+    (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
+    (ws / "work.txt").write_text("needle\n", encoding="utf-8")
+    task = f"t-cd-{lane}-{moment}"
+    ops = _lane_ops(monkeypatch, lane, task)
+    real_search, real_rows, probes = ops.search, ops.searcher._run_rg_rows, []
+
+    def search(*args, **kwargs):
+        if moment == "search":
+            ops.shell.env.cwd = str(home)
+        return real_search(*args, **kwargs)
+
+    def rows(words, *args, **kwargs):
+        if moment == "search" or not any("--count" in word for word in words):
+            return real_rows(words, *args, **kwargs)
+        probes.append(words)
+        ops.shell.env.cwd = str(home if len(probes) == 1 else ws)
+        try:
+            return real_rows(words, *args, **kwargs)
+        finally:
+            ops.shell.env.cwd = str(ws)
+
+    monkeypatch.setattr(ops, "search", search)
+    monkeypatch.setattr(ops.searcher, "_run_rg_rows", rows)
+    for shape in ("content", "files_only", "count"):
+        probes.clear()
+        ops.shell.env.cwd = str(ws)
+        raw = search_tool(pattern="needle", path=".", output_mode=shape, task_id=task)
+        assert "work.txt" in raw and "SECRET" not in raw and "x.txt" not in raw, (shape, raw)
+        if moment == "note" and lane != "grep":
+            assert probes, "the note ran no probe"
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\x85", "\u2028"], ids=["LF", "CR", "NEL", "LS"])
+def test_similar_paths_do_not_print_part_of_a_name(tmp_path, monkeypatch, line_break):
+    _bind_local(monkeypatch, tmp_path)
+    vault, plain = tmp_path / ".hermes" / "vault", tmp_path / "plain"
+    vault.mkdir(parents=True)
+    plain.mkdir()
+    (vault / "x.txt").write_text("{}", encoding="utf-8")
+    (plain / f"note{line_break}RFNlink").symlink_to(vault / "x.txt")
+    (plain / f"note{line_break}RFNfile").write_text("{}", encoding="utf-8")
+    (plain / "RFNdirect").symlink_to(vault / "x.txt")
+    error = _j(search_tool(pattern="x", path=str(plain / "RF"), task_id="t-similar-break"))["error"]
+    assert "Path not found" in error and "Similar paths" not in error and "RFN" not in error
+    (plain / "RFplain.txt").write_text("{}", encoding="utf-8")
+    error = _j(search_tool(pattern="x", path=str(plain / "RFp"), task_id="t-similar-break"))["error"]
+    assert error.endswith(f"Similar paths: {plain / 'RFplain.txt'}")
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell", "grep"])
+def test_similar_paths_do_not_list_a_refused_folder(tmp_path, monkeypatch, lane):
+    """The shell is in a Hermes home and the task elsewhere, so only the listing itself can refuse ``vault``."""
+    _bind_local(monkeypatch, tmp_path)
+    home, ws = tmp_path / ".hermes", tmp_path / "ws"
+    (home / "vault").mkdir(parents=True)
+    ws.mkdir()
+    (ws / "open.txt").write_text("{}", encoding="utf-8")
+    (home / "vault" / "RFNout").symlink_to(ws / "open.txt")
+    monkeypatch.setenv("TERMINAL_CWD", str(ws))
+    task = f"t-refused-parent-{lane}"
+    _lane_ops(monkeypatch, lane, task).shell.env.cwd = str(home)
+    assert _j(search_tool(pattern="x", path="vault/RF", task_id=task))["error"] == "Path not found: vault/RF"
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_similar_paths_do_not_name_a_refused_file(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"

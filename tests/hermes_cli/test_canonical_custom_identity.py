@@ -43,13 +43,13 @@ def keyed_provider_config(monkeypatch):
     }
     monkeypatch.setattr(rp, "load_config", lambda *a, **k: config)
     monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: config)
-    monkeypatch.setattr(rp, "_get_model_config", dict)
+    monkeypatch.setattr(rp, "_configured_model_section", dict)
     return config
 
 
 def test_config_model_provider_display_name_heals_too(keyed_provider_config, monkeypatch):
     """Same path reached through ``config.model.provider`` rather than an argument."""
-    monkeypatch.setattr(rp, "_get_model_config", lambda: {"provider": DISPLAY_NAME})
+    monkeypatch.setattr(rp, "_configured_model_section", lambda: {"provider": DISPLAY_NAME})
     assert rp.canonical_custom_identity() == CANONICAL
 
 
@@ -90,7 +90,7 @@ def test_legacy_unkeyed_entry_keeps_its_name_identity(monkeypatch):
     }
     monkeypatch.setattr(rp, "load_config", lambda *a, **k: config)
     monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: config)
-    monkeypatch.setattr(rp, "_get_model_config", dict)
+    monkeypatch.setattr(rp, "_configured_model_section", dict)
 
     assert rp.canonical_custom_identity(config_provider="Legacy Endpoint") == "custom:legacy-endpoint"
 
@@ -123,7 +123,7 @@ def two_scopes_one_model(monkeypatch):
     }
     monkeypatch.setattr(rp, "load_config", lambda *a, **k: config)
     monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: config)
-    monkeypatch.setattr(rp, "_get_model_config", dict)
+    monkeypatch.setattr(rp, "_configured_model_section", dict)
     return config
 
 
@@ -138,7 +138,7 @@ def test_configured_candidate_keeps_its_own_identity(two_scopes_one_model):
 def test_ambiguous_model_lets_the_configured_provider_decide(two_scopes_one_model, monkeypatch):
     """Silence from the weak signal must fall through to the signal that does name a scope; only
     entries with an endpoint compete, so a settings block listing the model never silences it."""
-    monkeypatch.setattr(rp, "_get_model_config", lambda: {"provider": "glm-flash-echo"})
+    monkeypatch.setattr(rp, "_configured_model_section", lambda: {"provider": "glm-flash-echo"})
     assert rp.canonical_custom_identity(model=RELAY_MODEL) == "custom:glm-flash-echo"
 
     del two_scopes_one_model["providers"]["glm-flash-echo"]
@@ -187,7 +187,7 @@ class TestIsRoutableProvider:
         }
         monkeypatch.setattr(rp, "load_config", lambda *a, **k: config)
         monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: config)
-        monkeypatch.setattr(rp, "_get_model_config", dict)
+        monkeypatch.setattr(rp, "_configured_model_section", dict)
 
         assert rp.is_routable_provider("legacy-endpoint") is True
         assert rp.is_routable_provider("custom:legacy-endpoint") is True

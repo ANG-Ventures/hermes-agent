@@ -415,15 +415,20 @@ async def test_a_quote_that_opens_a_discord_slash_queue_prompt(lane, tmp_path, m
 
 
 @pytest.mark.asyncio
-async def test_a_matrix_message_whose_record_was_sealed_records_no_words(tmp_path, monkeypatch):
-    """Mention stripping exposed a card number: the record dropped his words, so consent does not keep them either."""
+@pytest.mark.parametrize("stamped", [True, False], ids=["recorded", "no record"])
+async def test_a_matrix_message_whose_record_was_sealed_is_a_decline(tmp_path, monkeypatch, stamped):
+    """Mention stripping exposed a card number: the record dropped his words, so consent does not keep them either.
+    They may have taken an earlier request back (t_c358d1f3)."""
     from tests.gateway import test_matrix_inbound_record as x
     monkeypatch.setattr(x.evidence, "_now", lambda: x.NOW)
     a = x._group_adapter()
-    await a._on_room_message(x.event(body=f"{ASK} {x.BOT}{x.VISA}", **{"m.mentions": {"user_ids": [x.BOT]}}))
+    sent = x.event(body=f"{ASK} {x.BOT}{x.VISA}", **{"m.mentions": {"user_ids": [x.BOT]}})
+    sent.timestamp = sent.timestamp if stamped else None
+    await a._on_room_message(sent)
     event = _got(a)
-    assert event.metadata[inbound_record.KEY]["redacted"] and x.VISA in event.text
-    assert not any(inbound_record.sender_words(event))
+    assert x.VISA in event.text
+    assert event.metadata[inbound_record.KEY]["redacted"] if stamped else inbound_record.KEY not in event.metadata
+    assert inbound_record.sender_words(event) == ("don't switch",)
     await _check(tmp_path, monkeypatch, event, False)
 
 
@@ -431,7 +436,7 @@ _HTML_QUOTES = [
     (f"| {ASK}\nwhat does he mean?", f"<blockquote>{ASK}<br/></blockquote>what does he mean?", False),
     (f"> hello all\n{ASK}\n\nwhat?", f"<BLOCKQUOTE type=x><p>hello all<br>{ASK}</p></BLOCKQUOTE><p>what?</p>", False),
     (f"| hello all\n{ASK}", f"<blockquote>hello all</blockquote>{ASK}", False),   # his own ask beside a quote: a known refusal
-    (f"> <@bob:x.org> hello\n\n{ASK}", f"<mx-reply><blockquote>hello</blockquote></mx-reply>{ASK}", True),
+    (f"> <@bob:x.org> hello\n\n{ASK}", f"<mx-reply><blockquote>hello</blockquote></mx-reply>{ASK}", False),   # the same, in a reply
     (ASK, f"<strong>{ASK}</strong>", True),
 ]
 

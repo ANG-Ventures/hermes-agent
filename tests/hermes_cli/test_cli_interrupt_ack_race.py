@@ -31,6 +31,10 @@ import time
 import types
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from agent.interrupt_control import _REASON_NEW_MESSAGE
+from agent.turn_facade_lease import _REASON_LEASE_LOST
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
@@ -138,6 +142,19 @@ def test_unacknowledged_interrupt_message_is_requeued_not_dropped():
     assert agent.clear_calls >= 1
 
 
+
+
+@pytest.mark.parametrize("typed", [None, "urgent new message"])
+def test_a_lost_leases_wording_is_not_queued_as_the_persons_message(typed):
+    """t_ea52c190: the turn result carries a stop's own sentence in the slot of a person's new message."""
+    cli = _make_cli()
+    wording = "Session turn lease lost; stopping this turn"
+    turn = types.SimpleNamespace(result={
+        "interrupted": True, "interrupt_message": wording, "interrupt_reason": _REASON_LEASE_LOST})
+    assert cli._chat_resolve_interrupt(turn, threading.Thread(), typed, "partial") == (typed, bool(typed))
+
+    turn.result.update(interrupt_message="and one more thing", interrupt_reason=_REASON_NEW_MESSAGE)
+    assert cli._chat_resolve_interrupt(turn, threading.Thread(), typed, "partial")[0] == "and one more thing"
 
 
 def test_chat_persists_clean_input_when_a_queued_note_changes_api_message():

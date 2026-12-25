@@ -788,3 +788,23 @@ def test_failed_transcript_write_never_checkpoints_known_and_the_note_is_re_sent
     _run(agent, ladder, "again", history)
     assert ladder.ok()[0][2] == [_NOTE]
     assert sink.writes[-1]["serving"]["model"] == SONNET
+
+
+def test_the_context_reading_after_a_fallback_turn_is_the_providers_not_an_estimate():
+    """The note joins the stored user row after the response was priced; the anchor has to follow it."""
+    from agent.usage_anchor import anchored_reading
+    agent = _make_agent()
+    _bind(agent, Sink())
+    ladder = Ladder(agent)
+    ladder.script = {OPUS: [503]}
+    usage = SimpleNamespace(prompt_tokens=50_000, completion_tokens=20, total_tokens=50_020)
+
+    def served(api_kwargs):
+        response = ladder(api_kwargs)
+        response.usage = usage
+        return response
+
+    history = _run(agent, served)
+    assert ladder.ok()[0][2], "the fallback turn sent no route note"
+    reading = anchored_reading(history, agent._usage_anchor)
+    assert reading is not None and reading[1] == "provider_usage" and reading[0] >= 50_000

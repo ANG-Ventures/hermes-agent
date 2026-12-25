@@ -439,8 +439,9 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     (profile / ".env").write_text("SOME_TOOL_KEY=v1\nCLAUDE_ALR_KEY=v2\nKANBAN_OPERATOR_TOKEN=no\n", encoding="utf-8")
     (profile / "auth.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("HERMES_KANBAN_LINEAGE", f"{card}:1")
-    env = stub_mod.loop_env(profile)
+    env, secrets = stub_mod.loop_env(profile)
     assert (env["SOME_TOOL_KEY"], env["CLAUDE_ALR_KEY"], env["HERMES_KANBAN_TASK"]) == ("v1", "v2", card)
+    assert secrets == ["CLAUDE_ALR_KEY", "SOME_TOOL_KEY"]             # the env file's names, none of the card's own
     assert env["TERMINAL_ENV"] == "local"
     assert not {"KANBAN_OPERATOR_TOKEN", "HERMES_KANBAN_OWNER_PID", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB",
                 "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_LINEAGE", "KANBAN_WORKER_PLACEMENT"} & set(env)
@@ -448,6 +449,128 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
         assert set(tar.getnames()) == {"config.yaml", "SOUL.md"}      # neither .env nor auth.json
+
+
+# -- group 2b: what the loop's commands inherit (t_f66f431c) --------------------------------------------------------
+
+# The first host-loop canary's key families (t_1c1a3dba: 69 key names in a command's env), a setting that is no key,
+# one name the terminal's own scrub already withholds, and one the card's spawn values replace.
+_ENV_FILE = {
+    "CLAUDE_API_PROXY_F3_KEY": "s1", "HERMES_CLAUDE_BRIDGE_F3_API_KEY": "s2", "CPA_KEY": "s3", "KIMI_CODE_KEY": "s4",
+    "YUNWU_API_KEY": "s5", "CLAUDE_DUET_API_KEY": "s6", "GEMINI_BRIDGE_KEY": "s7", "OPENAI_ELR_KEY": "s8",
+    "CLAUDE_POOL_BASE_URL": "http://pool.invalid", "OPENAI_API_KEY": "s9", "GH_CALLER": "from-the-env-file"}
+_SENT_SECRETS = {k: v for k, v in _ENV_FILE.items() if k != "GH_CALLER"}
+# What the host's worker shell gives the loop's connection: there before the stub's first line, never sent.
+_HOST_OWN = {"GIT_AUTHOR_NAME": "Host Worker", "GIT_AUTHOR_EMAIL": "worker@host.invalid",
+             "GIT_COMMITTER_NAME": "Host Worker", "GIT_COMMITTER_EMAIL": "worker@host.invalid"}
+
+_HOST_LOOP = """
+import json, os, sys, time, types
+sys.path.insert(0, @REPO@)
+import hermes_cli
+from hermes_cli import kanban_loop_remote as r
+
+def loop():     # in place of the agent: a foreground and a background command through the terminal tool
+    from agent.secret_scope import get_secret
+    from terminal_backends import local_env_policy as policy
+    from tools.terminal_tool import terminal_tool
+    seen = {"results": [terminal_tool(command=@DUMP@ + " fg.json"),
+                        terminal_tool(command=@DUMP@ + " bg.json", background=True)]}
+    for _ in range(300):
+        if os.path.exists("bg.json"):
+            break
+        time.sleep(0.1)
+    for name in ("fg", "bg"):
+        with open(name + ".json", encoding="utf-8") as f:
+            seen[name] = json.load(f)
+    mark = getattr(policy, "LOOP_SECRET_NAMES_ENV", None)
+    seen["marked"] = os.environ.get(mark, "").split() if mark else []
+    seen["loop"] = {n: get_secret(n) for n in @NAMES@}
+    seen["home"] = os.environ["HERMES_HOME"]
+    with open(@OUT@, "w", encoding="utf-8") as f:
+        json.dump(seen, f)
+
+r.check_ready = lambda start: None      # the commit check: test_the_host_refuses_another_commit
+hermes_cli.main = types.SimpleNamespace(main=loop)
+r.main()
+"""
+
+
+@pytest.fixture
+def host_loop(card, home, tmp_path, monkeypatch):
+    """One run of the real loop-side ``main()`` under the real stub, with the agent replaced by two commands: what a
+    foreground and a background command's environment held, and what the loop process itself could still read."""
+    import base64
+    profile = home / "profiles" / "alpha"
+    (profile / ".env").write_text("".join(f"{k}={v}\n" for k, v in _ENV_FILE.items()), encoding="utf-8")
+    monkeypatch.setenv("GH_CALLER", "worker")
+    env, secrets = stub_mod.loop_env(profile)
+    start = {"commit": COMMIT, "task": card, "argv": [], "env": env, "secret_names": secrets, "profile": "alpha",
+             "home": base64.b64encode(stub_mod.home_tar(profile)).decode(), "slots": {}, "registry": ""}
+    dump, out, script = tmp_path / "dump.py", tmp_path / "seen.json", tmp_path / "loop.py"
+    dump.write_text("import json, os, sys\nwith open(sys.argv[1] + '.tmp', 'w') as f:\n    json.dump(dict(os.environ), f)\n"
+                    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n", encoding="utf-8")    # whole before the loop sees it
+    script.write_text(_HOST_LOOP.replace("@REPO@", repr(str(REPO))).replace("@OUT@", repr(str(out)))
+                      .replace("@DUMP@", repr(f"{sys.executable} {dump}")).replace("@NAMES@", repr(sorted(_ENV_FILE))),
+                      encoding="utf-8")
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    host_env = {k: v for k, v in os.environ.items()
+                if not k.startswith(("HERMES_KANBAN_", "KANBAN_")) and k not in ("HERMES_HOME", "GH_CALLER")}
+    assert not set(_ENV_FILE) & set(host_env)           # the loop gets the env file's names from the stub alone
+    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env={**host_env, **_HOST_OWN, "HOME": str(host_home)})
+    try:
+        code = stub_mod.serve(proc, start, stub_mod.Stub(COMMIT))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    assert code == 0 and out.exists(), "the loop did not run its two commands"
+    seen = json.loads(out.read_text(encoding="utf-8"))
+    assert seen["home"].startswith(str(host_home / ".hermes-worker" / "runs")), seen["home"]
+    return seen
+
+
+def test_a_host_loops_command_inherits_no_name_the_stub_sent_as_a_secret(host_loop):
+    for command in (host_loop["fg"], host_loop["bg"]):
+        assert sorted(set(_SENT_SECRETS) & set(command)) == []
+        assert not [n for n in command if "LOOP_SECRET" in n]         # nor the list of their names
+
+
+def test_the_host_loop_itself_still_reads_every_secret_its_commands_do_not_get(host_loop):
+    """The model call's key is read in the loop process (``get_secret``): withheld from a command, not removed."""
+    assert sorted(host_loop["marked"]) == sorted([*_SENT_SECRETS, "HERMES_USAGE_REGISTRY"])
+    assert {n: host_loop["loop"][n] for n in _SENT_SECRETS} == _SENT_SECRETS
+
+
+def test_a_host_loops_command_keeps_the_hosts_and_the_cards_own_variables(host_loop):
+    """Git identity, home and PATH are the host's; the workspace and ``GH_CALLER`` are the card's spawn values, which
+    win over the env file's: none of them is marked as a secret."""
+    assert host_loop["marked"] and not set(host_loop["marked"]) & ({"GH_CALLER", "TERMINAL_CWD", *_HOST_OWN})
+    for command in (host_loop["fg"], host_loop["bg"]):
+        assert {k: command.get(k) for k in _HOST_OWN} == _HOST_OWN
+        assert command["GH_CALLER"] == "worker"
+        assert command["HERMES_KANBAN_WORKSPACE"] == os.environ["HERMES_KANBAN_WORKSPACE"]
+        assert command["HERMES_HOME"] == host_loop["home"]
+        assert command["HOME"] and command["PATH"]
+
+
+def test_a_declared_passthrough_name_still_reaches_a_host_loops_command(monkeypatch):
+    """As over ssh, where only ``terminal.env_passthrough`` and a loaded skill's declared names cross: a sent name one
+    of them declares is passed, every other sent name is withheld."""
+    from terminal_backends import env_passthrough
+    from terminal_backends.local import _make_run_env
+    from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
+    monkeypatch.setattr(env_passthrough, "_allowed_env_vars", set())
+    monkeypatch.setenv("SOME_TOOL_KEY", "v1")
+    monkeypatch.setenv("CPA_KEY", "s3")
+    assert {"SOME_TOOL_KEY", "CPA_KEY"} <= set(_make_run_env({}))    # no loop: the terminal is unchanged
+    monkeypatch.setenv(LOOP_SECRET_NAMES_ENV, "CPA_KEY SOME_TOOL_KEY")
+    assert not {"SOME_TOOL_KEY", "CPA_KEY", LOOP_SECRET_NAMES_ENV} & set(_make_run_env({}))
+    assert env_passthrough.register_env_passthrough(["SOME_TOOL_KEY"]) == []
+    run_env = _make_run_env({})
+    assert run_env.get("SOME_TOOL_KEY") == "v1" and "CPA_KEY" not in run_env
 
 
 def test_a_link_out_of_the_sent_files_is_skipped_and_named(card, home, tmp_path, capsys):
@@ -542,6 +665,121 @@ def test_a_soul_linked_to_another_profiles_soul_is_sent_and_auth_through_it_is_n
     soul.unlink()
     soul.symlink_to(outside)                            # a SOUL.md, but not a profile's
     refused()
+
+
+def test_the_per_run_home_marks_the_same_cache_breakpoints_as_the_profile(card, home, tmp_path, monkeypatch):
+    """The first canary sent the bare slot name ``opus``: not a Claude id to the cache policy, so no request carried a
+    marker and 1.15M input tokens went uncached (t_d16f3669)."""
+    from agent.turn_request_assembly import plan_request_cache
+    from hermes_cli import kanban_loop_remote
+    from hermes_cli.config import load_config
+    from run_agent import AIAgent
+    profile = home / "profiles" / "alpha"
+    (profile / "config.yaml").write_text(
+        "model:\n  default: claude-alr/opus\n  provider: claude-alr\nprompt_caching:\n  cache_ttl: 1h\n", encoding="utf-8")
+    (home / "config").mkdir(exist_ok=True)
+    (home / "config" / "model-slots.json").write_text('{"slots": {"opus": "claude-opus-5-6"}}', encoding="utf-8")
+
+    def request(at):
+        monkeypatch.setenv("HERMES_HOME", str(at))
+        agent = AIAgent(model=load_config()["model"]["default"].partition("/")[2], provider="claude-alr", api_key="k",
+                        base_url="http://127.0.0.1:9/anthropic", api_mode="anthropic_messages", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, enabled_toolsets=[])
+        messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "go"}]
+        if agent._use_prompt_caching:                   # the gate the request assembly applies
+            messages = plan_request_cache(agent, messages, []).messages
+        return agent.model, messages
+
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    sent = []
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: ["true"])
+    monkeypatch.setattr(stub_mod, "serve", lambda proc, start, stub: sent.append(start) or proc.wait())
+    assert stub_mod.main() == 0
+    own = request(profile)
+    assert str(own).count("'cache_control': {'type': 'ephemeral', 'ttl': '1h'}") == 2
+    assert request(kanban_loop_remote.make_home(sent[0], tmp_path / "runs")) == own
+
+
+# The fleet's lane plugins are not in this repo. As theirs does, this one offers ``claude-alr`` only where a readable
+# registry has a row that serves it, and refuses the name by that rule everywhere else.
+_LANE_PLUGIN = """
+import json, os
+from pathlib import Path
+from providers import register_provider
+from providers.base import ProviderProfile
+path = os.environ.get("HERMES_USAGE_REGISTRY") or Path.home() / ".hermes" / "config" / "usage-registry.json"
+try:
+    rows = json.loads(Path(path).read_text(encoding="utf-8"))["subs"]
+except OSError:
+    rows = []
+if any(row.get("studio_apx_url") for row in rows):
+    register_provider(ProviderProfile(name="claude-alr", api_mode="anthropic_messages", auth_type="api_key",
+                                      env_vars=("LANE_KEY",), base_url=@DOOR@))
+    from hermes_cli import model_normalize
+    model_normalize._MATCHING_PREFIX_STRIP_PROVIDERS |= {"claude-alr"}      # ``claude-alr/opus`` is this lane's ``opus``
+"""
+
+_REAL_START = """
+import os, sys
+os.environ["HOME"] = @HOME@
+for name in [n for n in os.environ if n.startswith(("HERMES_", "KANBAN_"))]:
+    del os.environ[name]
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_loop_remote as r
+r.check_ready = lambda start: None      # the commit check: test_the_host_refuses_another_commit
+r.main()
+"""
+
+
+def test_a_host_loops_own_start_reaches_the_profiles_lane_with_cache_markers(card, home, tmp_path, monkeypatch, capfd):
+    """Both real halves, ``hermes_cli.main`` included, up to the first model request. On a host that declares no lanes
+    itself the loop ended before it: "Unknown provider 'claude-alr'" (t_a56f6ef2)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    asked = []
+
+    class Door(BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            body = b'{"type": "error", "error": {"type": "authentication_error", "message": "enough"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    door = HTTPServer(("127.0.0.1", 0), Door)
+    threading.Thread(target=door.serve_forever, daemon=True).start()
+    profile, host_home, script = home / "profiles" / "alpha", tmp_path / "host-home", tmp_path / "loop.py"
+    host_home.mkdir()
+    (profile / "config.yaml").write_text("model:\n  default: claude-alr/opus\n  provider: claude-alr\n", encoding="utf-8")
+    (profile / ".env").write_text("LANE_KEY=lane-key-for-this-test\n", encoding="utf-8")
+    lane = profile / "plugins" / "model-providers" / "claude-alr"
+    lane.mkdir(parents=True)
+    (lane / "__init__.py").write_text(
+        _LANE_PLUGIN.replace("@DOOR@", repr(f"http://127.0.0.1:{door.server_port}/anthropic")), encoding="utf-8")
+    (home / "config").mkdir(exist_ok=True)
+    (home / "config" / "model-slots.json").write_text('{"slots": {"opus": "claude-opus-5-6"}}', encoding="utf-8")
+    registry = tmp_path / "usage-registry.json"
+    registry.write_text('{"subs": [{"key": "local", "studio_apx_url": "http://127.0.0.1:9"}]}', encoding="utf-8")
+    monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(registry))
+    script.write_text(_REAL_START.replace("@HOME@", repr(str(host_home))).replace("@REPO@", repr(str(REPO))),
+                      encoding="utf-8")
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: [sys.executable, str(script)])
+    monkeypatch.setattr(sys, "argv", ["stub", "-p", "alpha", "--cli", "chat", "-q", "work the card"])
+    try:
+        stub_mod.main()
+    finally:
+        door.shutdown()
+        door.server_close()
+    log = "".join(capfd.readouterr())
+    assert "Unknown provider" not in log and asked, log[-3000:]
+    path, body = asked[0]
+    assert (path.split("?")[0], body["model"]) == ("/anthropic/v1/messages", "claude-opus-5-6")
+    assert "cache_control" in json.dumps(body)
 
 
 def test_one_connection_names_the_commit(monkeypatch, tmp_path):

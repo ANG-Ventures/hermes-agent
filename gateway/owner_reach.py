@@ -6,7 +6,8 @@ all happen later and lose what he sent. Any event from the owner on any gateway 
 Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
 Telegram's ``process_update``, Matrix's raw /sync answer. Desktop, web, CLI and the API server name no person, so they
 report once the caller is authorized, and only what a client does not send by itself (``owner_reach_requests``).
-An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown".
+An adapter with no such place keeps ``intake_age`` None and its gateway is "unknown". His iMessages and SMS reach no
+gateway: they are read from the host's text store before every text and call (``owner_reach_texts``).
 
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
@@ -30,6 +31,7 @@ import inspect
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -40,6 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway import owner_reach_texts
 from gateway.owner_reach_requests import direct_path, is_automatic, is_automatic_message, is_automatic_path
 from utils import atomic_json_write
 
@@ -85,15 +88,20 @@ def _one_line(text: str, limit: int) -> str:
 
 
 def _rows(path: Path) -> list[dict]:
-    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. Unreadable or torn raises, except a last row that
-    is still being written: it counts as not there yet."""
+    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. A line that does not parse is skipped. In
+    our own ledger a send whose row failed is not made; on one in the door's ledger the door itself refuses to send."""
     try:
-        *lines, last = path.read_bytes().split(b"\n")
+        lines = path.read_bytes().split(b"\n")
     except FileNotFoundError:
         return []
-    rows = [json.loads(line) for line in lines if line.strip()]
-    with contextlib.suppress(ValueError):
-        rows += [json.loads(last)] if last.strip() else []
+    rows, torn = [], 0
+    for line in lines:
+        try:
+            rows += [json.loads(line)] if line.strip() else []
+        except ValueError:
+            torn += 1
+    if torn:
+        logger.warning("owner reach: skipped %d unfinished row(s) in %s", torn, path)
     return rows
 
 
@@ -220,7 +228,9 @@ class OwnerReach:
         try:
             why = "off switch" if os.path.lexists(self.dir / "OFF") else self._hand_contact(q)
             beats = [self._gateway_beat(home, q) for home in (self.root, *sorted((self.root / "profiles").glob("*")))]
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            beats.append(owner_reach_texts.survey(
+                self.root, self.owner_ids.get(owner_reach_texts.PLATFORM, frozenset()), q.since, self.clock()))
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             logger.warning("owner reach: state not readable, question dropped", exc_info=True)
             return f"unknown: {type(exc).__name__}", 0.0
         why = why or next((b for b in beats if isinstance(b, str)), "")
@@ -350,7 +360,10 @@ class OwnerReach:
         self._beats += 1
         beat = {"pid": os.getpid(), "n": self._beats, "at": self.clock(), "heard_until": self._heard_until,
                 "listening_since": self.listening_since, "deaf": self.deaf, "owner": self.last_event}
-        await asyncio.to_thread(self._write_beat, beat)
+        try:
+            await asyncio.to_thread(self._write_beat, beat)
+        except OSError:  # raised out of ``tick``, it would restart the watcher, which forgets every question
+            logger.exception("owner reach: beat not written; nothing is sent on an old one")
 
     def _write_beat(self, beat: dict) -> None:
         with self._beat_lock:
@@ -381,13 +394,17 @@ class OwnerReach:
             logger.exception("owner reach: the %s row of question %s is not in the ledger", event, key)
 
     def _append(self, event: str, key: str, **fields: Any) -> None:
+        """Takes no lock and changes nothing that is there: it runs on the agent thread and between a text and its call."""
         now = self.clock()
         row = {"at": now, "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "event": event,
                "id": key, "gateway": self.profile, **fields}
+        # The line end in front: a row that another writer left unfinished must not take this one with it.
+        data = ("\n" + json.dumps(row, ensure_ascii=False) + "\n").encode()
         self.dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
         try:
-            os.write(fd, (json.dumps(row, ensure_ascii=False) + "\n").encode())
+            if os.write(fd, data) != len(data):  # a disk that fills up takes a part and reports no error
+                raise OSError(f"owner reach: the {event} row was cut short")
         finally:
             os.close(fd)
 

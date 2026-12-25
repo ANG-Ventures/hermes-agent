@@ -129,13 +129,13 @@ def test_digits_inside_an_identifier_stay_when_its_line_is_clipped():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [True, False])
 async def test_the_agents_scrubbed_final_does_not_bring_the_cvc_back(streamed):
-    """The agent's final is scrubbed before any card mask. It is the same reply, so it neither replaces the
+    """The agent's final has the CVC masked (t_060fd625). It is the same reply, so it neither replaces the
     streamed copy nor makes the gateway send the reply again."""
     frames = []
     consumer = _consumer(frames)
     deltas = ["hello there, here it is\n", f"Card: +{_CARD}\n", _CVC, _EXPIRY, "thanks"]
     final = redact_assistant_reply("".join(deltas))
-    assert "417" in final
+    assert "417" not in final
     if streamed:
         await _stream(consumer, deltas, final)
     else:
@@ -241,3 +241,61 @@ def test_an_append_only_stream_only_ever_appends_beside_a_card():
         assert frame.startswith(shown)
         shown = frame
     assert shown.endswith(f"Card: {_VISA}\nCVC: XXX\nExpiry: XX/XX\nbye")
+
+
+_GROUPED = _FORMS[3]
+_LAYOUTS = {
+    "header_row": "| Card | CVC | Expiry |\n|---|---|---|\n" + f"| {_GROUPED} | 417 | 08/29 |\n" * 8,
+    "field_per_row": f"| Card | {_GROUPED} |\n|---|---|\n| **CVC** | 417 |\n| **Expiry** | 08/29 |\n",
+    "inline_code": f"Card `{_GROUPED}`\nCVC `417`\nExpiry `08/29`\n",
+    "month_name": f"Card: {_GROUPED}\nExpiry: August 2029\nCVC: 417\n",
+    "third_line_after": f"Card: {_GROUPED}\nName: A B\nZip: 93401\nCVC: 417\n",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("layout", _LAYOUTS)
+async def test_no_chunking_shows_a_value_in_a_chat_layout(layout, transport):
+    """t_d2ee648e: a value after its card is masked before the first frame that would show it."""
+    async def one(seed: int) -> None:
+        rng = random.Random(seed)
+        text = "note\n" * rng.choice([1, 720, 780]) + _LAYOUTS[layout] + "\nbye\n"
+        at, deltas, i = text.index(_LAYOUTS[layout]), [], 0
+        while i < len(text):
+            size = rng.choice([1, 3, 7, 16]) if i >= at else at - i
+            deltas.append(text[i:i + size])
+            i += size
+        frames = []
+        consumer = _consumer(frames, transport)
+        await _stream(consumer, deltas)
+        shown = [m[0] for f in frames for m in re.finditer(r"41(?!\d)|417|08/|August|2029|202|(?<!\d)0?8/", f)]
+        assert not shown, f"{shown} seed {seed}"
+        assert "XXX" in frames[-1]
+        assert consumer.delivered_final_matches(text) is True, seed
+
+    await asyncio.gather(*(one(seed) for seed in range(12)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("fill", [1, 780])
+async def test_a_cvc_before_its_card_is_masked_once_the_card_arrives(transport, fill):
+    """The value is on screen before its card is known; the last frame has it masked, and the reply is not sent
+    a second time."""
+    async def one(seed: int) -> None:
+        rng = random.Random(seed)
+        head = "note\n" * fill
+        text = head + f"CVC: 417\nExpiry: 08/29\nCard: {_GROUPED}\nbye\n"
+        deltas, i = [head], len(head)
+        while i < len(text):
+            size = rng.choice([1, 3, 7, 16, 40])
+            deltas.append(text[i:i + size])
+            i += size
+        frames = []
+        consumer = _consumer(frames, transport)
+        await _stream(consumer, deltas)
+        assert "CVC: XXX\nExpiry: XX/XX\nCard: XXXX" in frames[-1], seed
+        assert consumer.delivered_final_matches(text) is True, seed
+
+    await asyncio.gather(*(one(seed) for seed in range(12)))

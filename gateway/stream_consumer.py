@@ -63,11 +63,12 @@ _FLUSH = object()
 _APPROVAL_BOUNDARY = object()
 _REOPEN_SEED = object()
 _HUMAN_ENGAGEMENT = object()
-_CARD_CONTEXT_CHARS = 1024  # raw text kept to pair a CVC/expiry with a card up to two lines above it
-# A labelled CVC/expiry whose digits are still arriving at the end of the text ("CVC: 41", "Expiry: 08/").
+_CARD_CONTEXT_CHARS = 1024  # raw text kept to pair a CVC/expiry with a card up to three lines above it
+# A CVC/expiry still arriving at the end of the text, after its label or alone in a table cell ("CVC: 41",
+# "Expiry: 08/", "Expiry: Aug 20", "| 41").
 _OPEN_CARD_VALUE_RE = re.compile(
     "(?:" + "|".join(rx.pattern.split("(?P<v>")[0] for rx in (_CVC_RE, _EXP_RE))
-    + r")(?P<v>\d{1,4}[ \t]?(?:[/-][ \t]?\d{0,4})?)\Z")
+    + r"|\|[ \t`*]{0,40})(?P<v>\d{1,4}[ \t]?(?:[/-][ \t]?\d{0,4})?|[A-Za-z]{1,9}[ \t.,/'\u2019-]{0,3}\d{0,4})\Z")
 _FUTURE_TYPES = (asyncio.Future, concurrent.futures.Future)
 
 # Boundary finalize text when nothing has accumulated yet (overridable per boundary).
@@ -134,7 +135,7 @@ def _left_guard(text: str, cut: int) -> str:
 
 
 def _clip_card_line(line: str) -> str:
-    """``line`` cut to its last characters, with its last card number kept: the card marks a CVC up to two
+    """``line`` cut to its last characters, with its last card number kept: the card marks a CVC up to three
     lines below, however long its own line is."""
     cut = len(line) - _CARD_CONTEXT_CHARS
     if cut <= 0:
@@ -479,13 +480,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return None if self._delivery_ambiguous else False
 
     def _card_masked_payloads(self, target: str) -> tuple[str, ...]:
-        """How the streamed reply displays with its cards masked before the scrub (whole, or only the CVC/expiry
-        on an append-only stream), when ``target`` is that same reply scrubbed first (as the agent's final is);
-        else empty. See _redact_settled_text."""
+        """How the streamed reply displays on an append-only stream, where only the CVC/expiry is masked before
+        the scrub, when ``target`` is that same reply; else empty. See _redact_settled_text."""
         ledger = self._stream_ledger
         if not ledger or self._display_payload(ledger) != target:
             return ()
-        return tuple(self._display_payload(mask(ledger)) for mask in (mask_reply_text, _mask_card_values))
+        shown = mask_reply_text(self._clean_for_display(_mask_card_values(ledger), mask=False))
+        return (ensure_closed_code_fences(shown).strip(),)
 
     def has_delivered_text(self, text: str) -> bool:
         """Return True if *text* was already delivered as visible chat content."""
@@ -1174,8 +1175,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             return text
         if self._cumulative_transport():
             return text[:start] + _mask_card_values(context + text[start:end])[len(context):] + text[end:]
-        # From the line's start (bounded): a number half shown already is masked whole.
-        line = max(text.rfind("\n", 0, start) + 1, start - _CARD_CONTEXT_CHARS, 0)
+        # From two lines above (bounded): a number half shown already is masked whole, and so is a CVC/expiry
+        # shown before its card arrived.
+        line = max(start - _CARD_CONTEXT_CHARS, 0)
+        above = text[line:start].rsplit("\n", 3)
+        line += len(above[0]) + 1 if len(above) > 3 else 0
         guard = _left_guard(text, line)
         shown = mask_reply_text(guard + text[line:end])[len(guard):]
         fresh = mask_reply_text(context + text[start:end])[len(context):]
@@ -1183,10 +1187,15 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return text[:line] + shown[:start - line] + fresh + text[end:]
 
     def _note_settled_cards(self, text: str, end: int, settled: str) -> None:
-        """Remember the last raw lines settled: a CVC may arrive up to two lines after its card."""
+        """Remember the last raw lines settled: a CVC may arrive up to three lines after its card, or under the
+        header at the top of its table."""
         start, context = self._carded_until(text)
         if end >= start:
-            lines = (context + text[start:end]).splitlines(keepends=True)[-3:]
+            lines = (context + text[start:end]).splitlines(keepends=True)
+            top = len(lines)
+            while top and "|" in lines[top - 1]:
+                top -= 1
+            lines = lines[top:top + 1] * (top < len(lines) - 4) + lines[-4:]
             self._card_context = "".join(map(_clip_card_line, lines))
             self._carded = settled
 
@@ -1450,8 +1459,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         through here, so this is where streamed text gets the same forced secret redaction the
         non-streamed final send applies in ``_sanitize_gateway_final_response`` (#56039).
         """
-        text = redact_to_fixpoint(GatewayStreamConsumer._display_text(text))
-        return mask_reply_text(text) if mask else text
+        text = GatewayStreamConsumer._display_text(text)
+        if not mask:
+            return redact_to_fixpoint(text)
+        # Before the scrub too: it can rewrite a card, and the mask then misses the CVC beside it (t_060fd625).
+        return mask_reply_text(redact_to_fixpoint(mask_reply_text(text)))
 
     @staticmethod
     def _display_text(text: str) -> str:

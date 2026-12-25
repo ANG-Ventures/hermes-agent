@@ -131,3 +131,23 @@ async def test_stop_interrupts_deferred_worker_before_teardown():
 
     assert agent.interrupts == ["Gateway shutting down"]
     assert worker.done()
+
+
+@pytest.mark.asyncio
+async def test_releasing_a_late_agent_keeps_the_sessions_sandbox(monkeypatch):
+    """A newer turn may already run on the session: its sandbox is keyed by the session, not by the agent."""
+    from run_agent import AIAgent
+    from tools import terminal_tool
+
+    runner, _adapter = make_restart_runner()
+    sandbox = MagicMock()
+    monkeypatch.setitem(terminal_tool._active_environments, "sess-late", sandbox)
+    agent = AIAgent(api_key="k", base_url="https://example.invalid/v1", provider="custom", model="m",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="sess-late")
+    agent._current_task_id = "sess-late"
+    await runner._cleanup_agent_resources_off_loop(agent, context="test", release_only=True)
+    assert terminal_tool._active_environments.get("sess-late") is sandbox
+    sandbox.cleanup.assert_not_called()
+    # The full teardown, for contrast, does take it.
+    await runner._cleanup_agent_resources_off_loop(agent, context="test")
+    assert "sess-late" not in terminal_tool._active_environments

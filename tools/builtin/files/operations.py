@@ -18,7 +18,10 @@ import logging
 import secrets
 import time
 from abc import ABC, abstractmethod
-from typing import Optional, Dict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import islice
+from typing import Iterator, Optional, Dict
 from pathlib import Path
 
 from pm import paths as pm_paths, user_facing
@@ -219,6 +222,21 @@ def _refuse_introduced_json_constant(path: str, content: str,
         "string instead and retry."))
 
 
+# ``(shell, directory)`` inside ``hold_cwd``. A context variable, because threads share one Shell.
+_held_cwd: ContextVar[Optional[tuple["Shell", str]]] = ContextVar("held_cwd", default=None)
+
+
+@contextmanager
+def hold_cwd(shell: "Shell", cwd: str) -> Iterator[None]:
+    """Make ``shell.cwd`` read ``cwd`` for this caller. Tasks share one shell, so another task's ``cd`` could
+    otherwise land between a search and the read checks on what it found."""
+    token = _held_cwd.set((shell, cwd))
+    try:
+        yield
+    finally:
+        _held_cwd.reset(token)
+
+
 class Shell:
     """Backend command transport and path/environment primitives shared by FileOps, Linter, and Searcher.
 
@@ -243,12 +261,15 @@ class Shell:
 
     @property
     def cwd(self) -> str:
-        """Live backend working directory (never cached across commands).
+        """Live backend working directory (never cached across commands, except inside ``hold_cwd``).
 
         Outside named SSH machines, ``run`` prefers the LIVE ``env.cwd`` so a terminal ``cd`` is
         picked up immediately; ``init_cwd`` is only a fallback for envs that don't track cwd
         (using it for every call once made patches "succeed" with a plausible diff while
         landing in the wrong directory)."""
+        held = _held_cwd.get()
+        if held is not None and held[0] is self:
+            return held[1]
         # A shared SSH environment's live cwd may belong to a sibling command.
         if (shell := current_machine_shell.get()) and getattr(self.env, "env_type", None) == "ssh":
             return shell.cwd
@@ -1274,7 +1295,8 @@ class ShellFileOperations(FileOperations):
         (NFC/NFD, confusable spaces/quotes) render identically, so the model can never
         discover the byte mismatch by retyping — retrying is the tool's job. No
         equivalent spelling → suggest similar files."""
-        variant = self._unicode_variant_match(path)
+        names = self.searcher.whole_names(os.path.dirname(path) or ".")
+        variant = self._unicode_variant_match(path, names)
         if variant is not None:
             result = self.read_file(variant, offset=offset, limit=limit)
             note = (
@@ -1284,7 +1306,7 @@ class ShellFileOperations(FileOperations):
                 "characters).")
             result.hint = f"{note} {result.hint}" if result.hint else note
             return result
-        return self._suggest_similar_files(path)
+        return self._suggest_similar_files(path, names)
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
                           file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
@@ -1394,70 +1416,64 @@ class ShellFileOperations(FileOperations):
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
 
-    def _unicode_variant_match(self, path: str) -> Optional[str]:
-        """On-disk spelling of a file whose name is unicode-equivalent to ``path``
-        (``filename_match_key``). Returns the entry only when EXACTLY one
-        matches — several candidates = homoglyph collision, guessing would read the
-        wrong file."""
+    def _unicode_variant_match(self, path: str, names: list[str]) -> Optional[str]:
+        """On-disk spelling, among its folder's ``names``, of a file whose name is unicode-equivalent
+        to ``path`` (``filename_match_key``). Returns the entry only when EXACTLY one matches —
+        several candidates = homoglyph collision, guessing would read the wrong file."""
         dir_path = os.path.dirname(path) or "."
         filename = os.path.basename(path)
         if not filename:
             return None
         target = filename_match_key(filename)
-        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null")
-        if ls_result.exit_code != 0 or not ls_result.stdout.strip():
-            return None
         candidates = [
-            entry for entry in _strip_terminal_fence_leaks(ls_result.stdout).splitlines()
-            if entry and entry != filename and filename_match_key(entry) == target]
+            entry for entry in names
+            if entry != filename and filename_match_key(entry) == target
+            and not self.searcher.read_refused(os.path.join(dir_path, entry))]
         if len(candidates) == 1:
             return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
         return None
 
-    def _suggest_similar_files(self, path: str) -> ReadResult:
-        """"File not found" result listing up to 5 similar names from the same directory."""
+    def _suggest_similar_files(self, path: str, names: list[str]) -> ReadResult:
+        """"File not found" result listing up to 5 similar ones of its folder's ``names``."""
         dir_path = os.path.dirname(path) or "."
         filename = os.path.basename(path)
         basename_no_ext = os.path.splitext(filename)[0].lower()
         ext = os.path.splitext(filename)[1].lower()
         lower_name = filename.lower()
-        ls_result = self._exec(f"ls -1 -- {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50")
         scored: list = []  # (score, filepath) — higher is better
-        if ls_result.exit_code == 0 and ls_result.stdout.strip():
-            for f in ls_result.stdout.strip().split('\n'):
-                if not f:
-                    continue
-                lf = f.lower()
-                score = 0
-                if lf == lower_name:
-                    score = 100
-                elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
-                    score = 90
-                elif lf.startswith(lower_name) or lower_name.startswith(lf):
-                    score = 70
-                elif lower_name in lf:
-                    score = 60
-                elif lf in lower_name and len(lf) > 2:
-                    score = 40
-                elif ext and os.path.splitext(f)[1].lower() == ext:
-                    common = set(lower_name) & set(lf)
-                    if len(common) >= max(len(lower_name), len(lf)) * 0.4:
-                        score = 30
-                # Near-miss spelling (AGENT.md -> AGENTS.md) the substring checks miss.
-                if score == 0 and difflib.SequenceMatcher(None, lower_name, lf).ratio() >= 0.8:
-                    score = 50
-                if score > 0:
-                    scored.append((score, os.path.join(dir_path, f)))
+        for f in names:
+            lf = f.lower()
+            score = 0
+            if lf == lower_name:
+                score = 100
+            elif os.path.splitext(f)[0].lower() == basename_no_ext:  # config.yml vs config.yaml
+                score = 90
+            elif lf.startswith(lower_name) or lower_name.startswith(lf):
+                score = 70
+            elif lower_name in lf:
+                score = 60
+            elif lf in lower_name and len(lf) > 2:
+                score = 40
+            elif ext and os.path.splitext(f)[1].lower() == ext:
+                common = set(lower_name) & set(lf)
+                if len(common) >= max(len(lower_name), len(lf)) * 0.4:
+                    score = 30
+            # Near-miss spelling (AGENT.md -> AGENTS.md) the substring checks miss.
+            if score == 0 and difflib.SequenceMatcher(None, lower_name, lf).ratio() >= 0.8:
+                score = 50
+            if score > 0:
+                scored.append((score, os.path.join(dir_path, f)))
         scored.sort(key=lambda x: -x[0])
-        return ReadResult(error=f"File not found: {path}", not_found=True,
-                          similar_files=[fp for _, fp in scored[:5]])
+        # Best first and only until five pass: with many profiles one read check takes tens of milliseconds.
+        shown = islice((fp for _, fp in scored if not self.searcher.read_refused(fp)), 5)
+        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=list(shown))
 
     def read_file_raw(self, path: str) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping)."""
         path = self._expand_path(path)
         file_size, status = self._probe_regular_file(path)
         if status == "missing":
-            return self._suggest_similar_files(path)
+            return ReadResult(error=f"File not found: {path}", not_found=True)  # no caller shows a hint
         if status == "not_regular":
             return self._not_regular_error(path)
         if status not in ("ok", "bad_size"):

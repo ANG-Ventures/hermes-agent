@@ -119,17 +119,8 @@ REACHABLE_BASELINE = frozenset({
     "gateway/slash_commands_goals.py _handle_refine_command -> requests.get",
     "gateway/slash_commands_login.py _run_login -> urlopen",
     "gateway/slash_commands_status.py _handle_status_command -> requests.get",
-    # Parity slice 3 (t_7e1b7b4c): upstream's coroutines. Three are rows above under a new sink or name:
-    "gateway/platforms/api_server.py _handle_toolsets -> open_credentialed_url",
-    "gateway/slash_commands.py _handle_merge_command -> urlopen",
-    "gateway/slash_commands_session.py _run_manual_compression_outcome -> requests.get",
     # Not blocking: the websockets client's own async create_connection, matched by name.
     "gateway/relay/ws_transport.py create_connection -> create_connection",
-    # The local-endpoint model probe, only for a config.yaml with a local base_url and no model name.
-    "gateway/run_turn_progress.py publish -> requests.get",
-    "gateway/session_messaging_picks.py _pick_model -> requests.get",
-    "gateway/session_messaging_picks.py apply_chat_pick -> requests.get",
-    "gateway/slash_commands.py _handle_footer_command -> requests.get",
 })
 
 # Coroutines this change took off the network path. They must stay off it.

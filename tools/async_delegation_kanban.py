@@ -277,7 +277,7 @@ def parse_card_body(body: Optional[str]) -> Dict[str, Any]:
 # ── §5.2 dispatch ───────────────────────────────────────────────────────────
 
 
-def launch_unit(*, delegation_id: str, attempt_id: str, profile_home: Path, profile: str,
+def launch_unit(*, delegation_id: str, attempt_id: str, profile_home: Path, profile: Optional[str],
                 goal: str, cwd: str, session_id: Optional[str],
                 spawn_fn: Optional[Callable] = None, slot_key: Optional[str] = None,
                 flagship_reason: Optional[str] = None) -> Dict[str, Any]:
@@ -298,6 +298,8 @@ def launch_unit(*, delegation_id: str, attempt_id: str, profile_home: Path, prof
     board = _board()
     task_id = None
     try:
+        if not profile:
+            raise RuntimeError(f"no profile owns {profile_home}")  # never a silent "default"
         model, provider = _execution_route(delegation_id, profile_home)
         if _granted_inherited_default(profile, model, provider, flagship_reason):
             # The unit runs the profile default the operator's standing grant covers: leave the

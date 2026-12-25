@@ -820,12 +820,13 @@ UNIFIED_WORKLOAD = "kanban"
 
 def _redate(le, now: float, wall: float):
     """A wall-clock ledger lease on the gate's clock ``now``: ``at`` by its age (as before), and the commitment's
-    resident readings and the growth reports' a_lo/a_hi by the same ``now - wall`` offset, or they read as newer than
-    the sample and the gate charges them in full again (Prism 5d0c7505b765, be2e301dd7b7)."""
+    resident and CPU readings and the growth reports' a_lo/a_hi by the same ``now - wall`` offset, or they read as newer
+    than the sample and the gate charges them in full again (Prism 5d0c7505b765, be2e301dd7b7, 6c2cdfbdaa05)."""
     off = now - wall
     return dataclasses.replace(
         le, at=now - max(0.0, wall - le.at),
         resident=tuple((a + off, g) for a, g in le.resident),
+        cpu_seen=tuple((a + off, c) for a, c in le.cpu_seen),
         growth=tuple(dataclasses.replace(r, a_lo=r.a_lo + off, a_hi=r.a_hi + off) for r in le.growth))
 
 

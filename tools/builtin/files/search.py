@@ -77,9 +77,8 @@ _ACTIVE_FILENAME_SEARCH_ROOTS: set[tuple[str, str, str]] = set()
 _FILENAME_SEARCH_WAIT_SECONDS = 0.05
 
 
-def _normalized_filename_search_root(env: Any, root: str, fallback_cwd: str) -> str:
+def _normalized_filename_search_root(env: Any, root: str, cwd: str) -> str:
     """Normalize a filename-walk root without resolving remote paths locally."""
-    cwd = getattr(env, "cwd", None) or fallback_cwd
     if env_uses_host_filesystem(env):
         if _IS_WINDOWS:
             root = _msys_to_windows_path(root)
@@ -105,22 +104,22 @@ _HEAVY_FILENAME_ROOT_REFUSAL = (
     "Off switch: " + HEAVY_FILENAME_ROOTS_ENV + "=off.")
 
 
-def _heavy_filename_root(env: Any, roots: list[str], fallback_cwd: str) -> Optional[str]:
+def _heavy_filename_root(env: Any, roots: list[str], cwd: str) -> Optional[str]:
     """The first root that is a configured heavy filename-walk root, else None (t_31e5ab30)."""
     spec = os.environ.get(HEAVY_FILENAME_ROOTS_ENV, HEAVY_FILENAME_ROOTS_DEFAULT).strip()
     if spec.lower() in ("", "off"):
         return None
     local = env_uses_host_filesystem(env)
-    heavy = {_normalized_filename_search_root(env, os.path.expanduser(x) if local else x, fallback_cwd)
+    heavy = {_normalized_filename_search_root(env, os.path.expanduser(x) if local else x, cwd)
              for x in spec.split(os.pathsep) if x and (local or not x.startswith("~"))}
-    return next((r for r in roots if _normalized_filename_search_root(env, r, fallback_cwd) in heavy), None)
+    return next((r for r in roots if _normalized_filename_search_root(env, r, cwd) in heavy), None)
 
 
-def _filename_search_root_keys(env: Any, roots: list[str], fallback_cwd: str) -> tuple[tuple[str, str, str], ...]:
+def _filename_search_root_keys(env: Any, roots: list[str], cwd: str) -> tuple[tuple[str, str, str], ...]:
     """Unique backend/root admission keys in deterministic order."""
     env_type = type(env)
     return tuple(sorted({
-        (env_type.__module__, env_type.__qualname__, _normalized_filename_search_root(env, root, fallback_cwd))
+        (env_type.__module__, env_type.__qualname__, _normalized_filename_search_root(env, root, cwd))
         for root in roots}))
 
 
@@ -929,7 +928,7 @@ class Searcher:
             if rows.error:
                 return {}, 2
             records, unreadable = _split_rows(rows.text)  # no root: a count run prints no notices
-            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self._read_refused(path)]
+            allowed = [(path, int(n)) for path, n in records if n.isdigit() and not self.read_refused(path)]
             if len(allowed) >= limit or len(records) + unreadable < fetch:
                 return dict(allowed[:limit]), rows.exit_code
             if time.monotonic() >= deadline:
@@ -1015,7 +1014,7 @@ class Searcher:
 
     def _root_under_hidden_dir(self, path: str) -> bool:
         """True when the search root or any ancestor is dot-named (``~/.hermes/skills``)."""
-        root = _normalized_filename_search_root(self.shell.env, path or ".", self.shell.init_cwd)
+        root = _normalized_filename_search_root(self.shell.env, path or ".", self.shell.cwd)
         return any(part.startswith(".") and part not in (".", "..") for part in root.replace("\\", "/").split("/"))
 
     def _rg_exclusion_globs(self, path: str) -> list[str]:
@@ -1046,6 +1045,19 @@ class Searcher:
             return self._search_files(pattern, path, limit, offset, order)
         return self._search_content(pattern, path, file_glob, limit, offset, output_mode, context)
 
+    def whole_names(self, folder: str, first: Optional[int] = None, cwd: Optional[str] = None) -> list[str]:
+        """Names in ``folder`` for a "not found" hint: no dotfiles, and none holding a line break, which would
+        read as several. The caller still has to ask ``read_refused`` about each one it shows. A refused
+        folder is not listed: a link in it may point at a file that can be read."""
+        if self.read_refused(folder):
+            return []
+        root = f"./{folder}" if folder.startswith("-") else folder
+        head = f" | head -n {first}" if first else ""
+        listing = _read_rows(self.shell.run(_rows_command(
+            f"find -H {self.shell.quote(root)} -mindepth 1 -maxdepth 1 ! -name '.*' -print0"
+            f" | {_SWAP_NUL_NEWLINE} | sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
+        return [name for name in map(posixpath.basename, _split_names(listing.text)) if name.splitlines() == [name]]
+
     def _path_not_found_result(self, path: str) -> SearchResult:
         """Error result for a missing search root, with nearby-entry suggestions."""
         parent = os.path.dirname(path) or "."
@@ -1054,15 +1066,13 @@ class Searcher:
         lookup_cwd = self.shell.lookup_cwd()  # a missing absolute root: its parent listing needs no session directory
         parent_check = self.shell.run(f"test -d {self.shell.quote(parent)} && echo yes || echo no", cwd=lookup_cwd)
         if "yes" in parent_check.stdout and basename_query:
-            ls_result = self.shell.run(f"ls -1 -- {self.shell.quote(parent)} 2>/dev/null | head -20", cwd=lookup_cwd)
-            if ls_result.exit_code == 0 and ls_result.stdout.strip():
-                lq = basename_query.lower()
-                candidates = [
-                    os.path.join(parent, e) for e in ls_result.stdout.strip().split('\n')
-                    if e and (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
-                    and not self._read_refused(os.path.join(parent, e))]
-                if candidates:
-                    hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
+            lq = basename_query.lower()
+            candidates = [
+                os.path.join(parent, e) for e in self.whole_names(parent, first=20, cwd=lookup_cwd)
+                if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
+                and not self.read_refused(os.path.join(parent, e))]
+            if candidates:
+                hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
 
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
@@ -1174,12 +1184,15 @@ class Searcher:
                 return template.format(paths=named_files(sorted(counts), number=False))
         return None
 
-    def _read_refused(self, path: str) -> bool:
+    def read_refused(self, path: str) -> bool:
         """Whether the read rules refuse ``path`` (as the search backend names it). A hint must
         not name or count such a file: that would confirm guesses about its content. ``path`` is
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
-        return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path)))
+        try:
+            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path)))
+        except RuntimeError:  # a link loop, on Python before 3.13
+            return True
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal
@@ -1191,7 +1204,7 @@ class Searcher:
             return any(self._is_broad_local_search_root(path, h) for h in homes)
         if self._remote_home is None:
             self._remote_home = posixpath.normpath(self.shell.expand_path("~"))
-        home, root = self._remote_home, _normalized_filename_search_root(self.shell.env, path, self.shell.init_cwd)
+        home, root = self._remote_home, _normalized_filename_search_root(self.shell.env, path, self.shell.cwd)
         return not posixpath.isabs(home) or home == root or home.startswith(root.rstrip("/") + "/")
 
     def hidden_match_counts(self, pattern: str, path: str, file_glob: Optional[str],
@@ -1231,7 +1244,7 @@ class Searcher:
         """Name the hidden or gitignored matching files on an answer that gets no ``complete`` line
         (cut, a later page, or one of several folders). Zero-match answers have their own hint."""
         if (result.error or result.limit_reason or not result.total_count
-                or _heavy_filename_root(self.shell.env, [path], self.shell.init_cwd)):
+                or _heavy_filename_root(self.shell.env, [path], self.shell.cwd)):
             return
         shown = {m.path for m in result.matches} | set(result.files) | set(result.counts)
         try:
@@ -1402,7 +1415,7 @@ class Searcher:
         roots = [path] if isinstance(path, str) else path
         if not roots:
             return SearchResult(error="File search requires at least one search root in 'path'.")
-        heavy = _heavy_filename_root(self.shell.env, roots, self.shell.init_cwd)
+        heavy = _heavy_filename_root(self.shell.env, roots, self.shell.cwd)
         if heavy:
             return SearchResult(error=_HEAVY_FILENAME_ROOT_REFUSAL.format(root=heavy))
 
@@ -1415,7 +1428,7 @@ class Searcher:
                 capability_error = self._modified_rg_capability_error(rg_executable)
                 if capability_error:
                     return SearchResult(error=capability_error)
-            keys = _filename_search_root_keys(self.shell.env, roots, self.shell.init_cwd)
+            keys = _filename_search_root_keys(self.shell.env, roots, self.shell.cwd)
             if not _acquire_filename_search_roots(keys):
                 return SearchResult(error=_ADMISSION_INTERRUPTED_ERROR)
             try:
@@ -1473,7 +1486,7 @@ class Searcher:
         else:
             cmd = _rows_command(base + f" -print0 | {_head_records(fetch_limit, True)}")
 
-        keys = _filename_search_root_keys(self.shell.env, roots, self.shell.init_cwd)
+        keys = _filename_search_root_keys(self.shell.env, roots, self.shell.cwd)
         if not _acquire_filename_search_roots(keys):
             return SearchResult(error=_ADMISSION_INTERRUPTED_ERROR)
         try:

@@ -2320,8 +2320,7 @@ class ContextCompressor(
             self._save_prepared_summary()
         if persistence is None and session_db is not None and session_db is getattr(self, "_session_db", None):
             persistence = getattr(self, "_persistence", None)
-        self._session_db, self._persistence = session_db, persistence
-        self._session_id = session_id or ""
+        super().bind_session_state(session_db, session_id, persistence=persistence)
         self._summary_failure_cooldown_until = 0.0
         self._cooldown_persist_failed = False
         self._last_summary_error = None

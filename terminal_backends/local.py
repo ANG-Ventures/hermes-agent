@@ -39,7 +39,7 @@ from terminal_backends.local_env_policy import (
     _is_hermes_internal_secret, _is_provider_env_blocklisted, _is_terminal_first_party_env,
     _home_adapter_secret_env, _home_declared_key_env, _matches_terminal_first_party_prefix,
     _plugin_terminal_env_strip_folded, _plugin_terminal_env_strip_keys,
-    _bootstrap_token_env_now, _per_call_secret_env,
+    _bootstrap_token_env_now, _per_call_secret_env, loop_secret_env,
     _registered_adapter_secret_env, _registry_adapter_secret_env, _secret_source_bootstrap_env,
     DASHBOARD_LAUNCH_LOGIN_ENV, DEPLOYMENT_STAMP_ENV, strip_profile_gate_env, strip_supervised_process_identity)
 from terminal_backends.plugin_secret_env import plugin_secret_env
@@ -332,7 +332,8 @@ def _filter_secret_env(
     plugin_strip_folded = frozenset(k.upper() for k in plugin_strip)
     registered = _per_call_secret_env()
     # Exact names only (no numbered siblings); unlike provider keys, env_passthrough may register them.
-    plugin_secrets = plugin_secret_env()
+    # A host loop's sent secrets are held the same way: its commands get what a Studio loop's get over ssh.
+    plugin_secrets = plugin_secret_env() | loop_secret_env()
     for key, value in items.items():
         if key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX):
             if not unwrap_force:
@@ -1510,6 +1511,28 @@ def sweep_dead_foreground_scopes() -> int:
     return swept
 
 
+def _names_starting_with(folder: str, prefix: str) -> list[str]:
+    """Names in *folder* that start with *prefix*, globbed by a shell outside this process.
+
+    ``os.listdir`` hands the GIL over at every entry: on macOS, Python 3.11, 44k entries take 17 ms idle,
+    4 s beside two CPU-bound threads and 28 s beside four. Gateway shutdown paid that once per environment
+    under its 50 s watchdog (t_ea52c190). A glob, not ``find``: on macOS that stats every entry (0.09 s against 0.47 s). Best effort:
+    a shell that fails or times out leaves the leftovers behind; without a match it echoes the pattern.
+    """
+    try:
+        if _IS_WINDOWS:
+            return os.listdir(folder)
+        found = subprocess.run(["/bin/sh", "-c", 'printf "%s\\n" "$1"*', "sh", os.path.join(folder, prefix)],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Could not list leftover files in %s, they stay behind: %s", folder, exc)
+        return []
+    if found.returncode:
+        logger.warning("Could not list all leftover files in %s, some may stay behind: shell exited %d: %s", folder,
+                       found.returncode, found.stderr.decode("utf-8", "replace").strip()[:200])
+    return [os.path.basename(path) for path in os.fsdecode(found.stdout).splitlines()]
+
+
 def stop_foreground_scopes() -> None:
     """Stop this process's foreground scopes at host exit, once any was issued.
 
@@ -1885,14 +1908,9 @@ class LocalEnvironment(BaseEnvironment):
         self.stop_all_processes()
         # See #38249.
         # Our temps, plus delegated children's per-task snapshots (``_task_snapshot_path``) and theirs.
-        # One listing: a temp dir can hold 56k entries (~90 ms a read), and gateway shutdown runs this
-        # for every environment under a 50 s watchdog (t_57c86369).
         folder, own = os.path.split(self._snapshot_path)
         child = re.compile(re.escape(own[:-len(".sh")]) + r"-[0-9a-f]{16}\.sh(?:\.tmp\..*)?$")
-        try:
-            names = os.listdir(folder or ".")
-        except OSError:
-            names = []
+        names = _names_starting_with(folder or ".", own[:-len(".sh")])
         stale = [os.path.join(folder, n) for n in names
                  if n.startswith(f"{own}.tmp.") or child.match(n)]
         for f in (self._snapshot_path, self._cwd_file, *stale):

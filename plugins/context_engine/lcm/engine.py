@@ -446,6 +446,11 @@ def _is_codex_interim(msg: Dict[str, Any]) -> bool:
     )
 
 
+def _sent_text(msg: dict[str, Any]) -> Any:
+    """What the host sends for ``msg``: its ``api_content`` sidecar when it has one, else ``content``."""
+    return msg.get("api_content") or msg.get("content") or ""
+
+
 def _merge_adjacent_assistant_messages(
     messages: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
@@ -494,6 +499,12 @@ def _merge_adjacent_assistant_messages(
                 )
             elif not prev_content and new_content is not None:
                 prev["content"] = new_content
+            # The sidecar replays in place of ``content``: join what each row sent, or the second row is lost.
+            if collapsed[-1].get("api_content") or msg.get("api_content"):
+                sent = [_sent_text(collapsed[-1]), _sent_text(msg)]
+                drop_stale_api_content(prev)
+                if all(isinstance(part, str) for part in sent):
+                    prev["api_content"] = "\n".join(part.strip() for part in sent if part.strip())
             if not prev.get("reasoning_content") and msg.get("reasoning_content"):
                 prev["reasoning_content"] = msg["reasoning_content"]
             collapsed[-1] = prev
@@ -926,6 +937,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._current_compress_placeholder_identity_counts: dict[tuple[str, str, str, str], int] = {}
         self._last_active_replay_source_identities: list[tuple[Any, ...]] = []
         self._last_active_replay_messages: list[Dict[str, Any]] = []
+        self._last_active_replay_source_sidecars: list[Any] = []
         self._generated_ignored_active_replay_placeholder_message_ids: set[int] = set()
         self._logged_filter_config = False
         self._pending_reset_session_id: str = ""
@@ -5418,9 +5430,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return status
 
     def update_model(self, model: str, context_length: int,
-                     base_url: str = "", api_key: str = "",
-                     provider: str = "",
-                     api_mode: str = "") -> None:
+                     base_url: str = "", api_key: str = "", provider: str = "", api_mode: str = "") -> None:
         parent_session_id = self._in_process_parent_session_id({})
         if parent_session_id:
             logger.debug(
@@ -5428,12 +5438,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 parent_session_id,
             )
             return
+        previous_route = self.skew_calibration_key()
         self.model = str(model or "")
         self.base_url = str(base_url or "")
         self.api_key = str(api_key or "")
         self.provider = str(provider or "")
         self.api_mode = str(api_mode or "")
         self._set_context_length(context_length, source="update_model")
+        self.reseed_last_compaction_size(previous_route)
         self._update_model_pending_session_start = True
 
     def _refresh_session_filters(self) -> None:
@@ -5658,6 +5670,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._last_active_replay_source_identities = [
             self._message_replay_identity(message) for message in original_messages
         ]
+        self._last_active_replay_source_sidecars = [message.get("api_content") for message in original_messages]
         self._last_active_replay_messages = self._copy_active_replay_messages_preserving_generated_ids(
             active_replay_messages
         )
@@ -5672,13 +5685,32 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     def _cached_active_replay_messages(
         self,
         original_messages: List[Dict[str, Any]],
+        replay_messages: list[dict[str, Any]],
     ) -> Optional[List[Dict[str, Any]]]:
         identities = [self._message_replay_identity(message) for message in original_messages]
         if identities == getattr(self, "_last_active_replay_source_identities", None):
             cached = getattr(self, "_last_active_replay_messages", None)
             if cached is not None:
-                return self._copy_active_replay_messages_preserving_generated_ids(cached)
+                return self._reuse_active_replay(cached, original_messages, replay_messages)
         return None
+
+    def _reuse_active_replay(
+        self,
+        cached: list[dict[str, Any]],
+        original_messages: list[dict[str, Any]],
+        replay_messages: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Copy of the ``cached`` rows for ``original_messages``. Their identity leaves out ``api_content``, which
+        the host stamps after the turn, so a row whose sidecar changed since takes this pass's (redacted) one. A
+        row whose cached content is a stand-in for the original keeps no sidecar."""
+        reused = self._copy_active_replay_messages_preserving_generated_ids(cached)
+        known = self._last_active_replay_source_sidecars
+        for row, original, fresh, sidecar in zip(reused, original_messages, replay_messages, known):
+            if original.get("api_content") != sidecar and row.get("content") == fresh.get("content"):
+                drop_stale_api_content(row)
+                if fresh.get("api_content"):
+                    row["api_content"] = fresh["api_content"]
+        return reused
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
         """Return true for active-context scaffolding that should not be re-ingested."""
@@ -6315,8 +6347,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     ]
                     if current_prefix_identities == cached_source_identities[:cursor]:
                         replay_messages = (
-                            self._copy_active_replay_messages_preserving_generated_ids(
-                                cached_active_replay_messages[:cursor]
+                            self._reuse_active_replay(
+                                cached_active_replay_messages[:cursor], messages, replay_messages
                             )
                             + replay_messages[cursor:]
                         )
@@ -6329,7 +6361,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         original_new_messages = messages[cursor:] if cursor < n else []
 
         if not new_messages:
-            cached_replay = self._cached_active_replay_messages(messages)
+            cached_replay = self._cached_active_replay_messages(messages, replay_messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
             self._compression_boundary_active_placeholder_digest_ordinals = {}

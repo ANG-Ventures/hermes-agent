@@ -2346,7 +2346,7 @@ def _build_child_agent(
     )
     if mode == "fork":
         # _apply_child_cache_ttl and _regate_inherited_child_tier are SKIPPED: both rewrite request bytes.
-        _fork.apply_fork_overlay(child, parent_agent)
+        _fork.install_fork(child, parent_agent)
         _parent_fp = _fork.request_fingerprint(parent_agent)
         _diff = [k for k, v in _fork.request_fingerprint(child).items() if v != _parent_fp[k]]
         _no_key = getattr(child, "_bridge_fork_key_missing", False) is True   # t_39f96e9c
@@ -4247,6 +4247,9 @@ def build_recovered_delegation_runner(
 
         route = record.get("route") or {}
         execution = record.get("execution") or {}
+        # "default" is also how a session with no profile name is stored: bind it unnamed, as its chat was, so
+        # readers resolve the profile from this process's home (a named-profile gateway's unit, t_57f23232).
+        session_profile = str(route.get("profile") or record.get("profile") or "")
         tokens = set_session_vars(
             platform=str(route.get("platform") or ""),
             source=session_source,
@@ -4256,7 +4259,7 @@ def build_recovered_delegation_runner(
             user_name=str(route.get("user_name") or ""),
             session_key=str(route.get("session_key") or ""),
             session_id=str(route.get("parent_session_id") or ""),
-            profile=str(route.get("profile") or record.get("profile") or "default"),
+            profile="" if session_profile == "default" else session_profile,
             cwd=str(execution.get("workspace_hint") or ""),
             async_delivery=True,
             ui_session_id=str(route.get("origin_ui_session_id") or ""),
@@ -5683,7 +5686,7 @@ def _delegate_task_impl(
                         with _quiet("kanban: gateway child close failed", exc_info=True):
                             _teardown(_c, "kanban_spawned")
 
-                _kanban = {"profile": _durable_spec.get("profile") or "default", "cwd": _unit_cwd,
+                _kanban = {"cwd": _unit_cwd,
                            "session_id": _parent_session_id, "on_spawned": _on_kanban_spawned,
                            "flagship_reason": audit_reason}
             else:

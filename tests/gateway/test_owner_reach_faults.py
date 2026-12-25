@@ -6,6 +6,7 @@ The stall tests run the real ``owner_reach.watch`` over real adapters whose tran
 import asyncio
 import errno
 import json
+import multiprocessing
 import os
 import threading
 import time
@@ -387,6 +388,157 @@ def test_a_full_disk_does_not_cost_the_agent_his_answer(fleet, loop, monkeypatch
     thread.join()
     assert armed and reply == {"answers": {"q0": "yes, ship"}, "outcome": "submitted"}
     assert reach.questions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_row_cut_short_by_a_full_disk_is_an_error_and_costs_no_question(fleet, monkeypatch):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    before = reach.ledger.read_bytes()
+    with monkeypatch.context() as full:  # the disk takes 30 more bytes, which is no error to the kernel
+        full.setattr(owner_reach, "os", SimpleNamespace(**{**vars(os), "write": lambda fd, data: os.write(fd, data[:30])}))
+        with pytest.raises(OSError, match="cut short"):
+            reach._append("cancelled", "other", why="x")
+    assert reach.ledger.read_bytes()[:-30] == before
+    await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
+    assert [kind for kind, *_ in fleet.sent] == ["text", "call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut,kept", [(1, 0), (30, 0), (-2, 0), (-1, 1)])  # -1: only the line end is missing
+async def test_a_row_whose_writer_died_does_not_spoil_the_next_one(fleet, cut, kept):
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    row = (json.dumps({"at": 1, "local": "2020-01-01 00:00:00", "event": "asked", "id": "dead"}) + "\n").encode()
+    with reach.ledger.open("ab") as fh:
+        fh.write(row[:cut])
+    before = reach.ledger.read_bytes()
+    await fleet.ask(key="k2", text="Pay?")
+    assert reach.ledger.read_bytes().startswith(before + b"\n{")
+    assert [r["id"] for r in owner_reach._rows(reach.ledger)] == ["k1", *["dead"] * kept, "k2"]
+    await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
+    assert sorted(kind for kind, *_ in fleet.sent) == ["call", "call", "text", "text"]
+
+
+def _write_rows(root, name, count):
+    reach = owner_reach.OwnerReach(root, root, {})
+    for n in range(count):
+        reach._append("asked", f"{name}-{n}", why="é" * 40)
+
+
+def test_no_row_of_four_writers_is_lost_beside_one_that_leaves_torn_rows(fleet):
+    reach, spawn, torn = fleet.start(), multiprocessing.get_context("spawn"), 0
+    reach._append("asked", "first")
+    writers = [spawn.Process(target=_write_rows, args=(fleet.root, name, 5000)) for name in "abcd"]
+    for writer in writers:
+        writer.start()
+    fd = os.open(reach.ledger, os.O_WRONLY | os.O_APPEND)
+    try:
+        while any(writer.is_alive() for writer in writers):
+            size = os.fstat(fd).st_size
+            os.write(fd, b'{"at": 1, "id": "dead')
+            torn += 1
+            while os.fstat(fd).st_size < size + 1000 and any(writer.is_alive() for writer in writers):
+                pass  # torn rows only among good ones, not a file full of them
+    finally:
+        os.close(fd)
+        for writer in writers:
+            writer.join()
+    assert [writer.exitcode for writer in writers] == [0] * 4 and torn > 100
+    ids = [row["id"] for row in owner_reach._rows(reach.ledger)]
+    assert len(ids) == 20_001 and set(ids) == {"first", *(f"{name}-{n}" for name in "abcd" for n in range(5000))}
+
+
+@pytest.mark.asyncio
+async def test_a_busy_ledger_lock_during_the_text_does_not_cost_the_call(fleet):
+    from pm.filesystem import lock_path
+    reach, held = fleet.start(), []
+    door = reach._door
+
+    async def door_while_locked(kind, *args):
+        if kind == "text":
+            held.append(lock_path(reach.dir / "lock", timeout=0))
+        return await door(kind, *args)
+
+    reach._door = door_while_locked
+    await fleet.run(60)
+    await fleet.ask()
+    while not held:
+        await fleet.run(TICK_S)  # returns once the ``texted`` row is written, or was given up
+    os.close(held[0])
+    await fleet.run(CALL_AFTER_TEXT_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ["text", "call"]
+
+
+@pytest.mark.asyncio
+async def test_closing_a_chat_does_not_wait_for_the_ledger_lock(fleet):
+    from pm.filesystem import lock_path
+    reach = fleet.start()
+    for n in range(20):
+        await reach.arm(f"k{n}", "Ship it?", SOURCE, since=fleet.clock(), message_id="55", asks=[], session_key="s")
+    fd = lock_path(reach.dir / "lock", timeout=0)
+    try:
+        began = time.monotonic()
+        reach.close("s")
+        assert time.monotonic() - began < 1
+    finally:
+        os.close(fd)
+    assert reach.questions == {} and fleet.why() == ["the question was closed"] * 20
+
+
+def test_an_append_does_not_read_the_whole_ledger(fleet):
+    reach = fleet.start()
+    reach.dir.mkdir(parents=True)
+    line, best = b'{"x": "' + b"x" * 1000 + b'"}\n', []
+    for size in (1_000_000, 50_000_000):
+        reach.ledger.write_bytes(line * (size // len(line)))
+        took = []
+        for _ in range(30):
+            began = time.perf_counter()
+            reach._append("asked", "k1")
+            took.append(time.perf_counter() - began)
+        best.append(min(took))
+    assert best[1] < 10 * best[0]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_beat_keeps_the_questions(fleet, monkeypatch):
+    """Raised out of ``tick``, it would end ``watch``; the supervisor's next one starts without questions."""
+    write, failed = owner_reach.atomic_json_write, []
+
+    def full_once(*args, **kwargs):
+        if fleet.sent == [] and reach.questions and not failed:
+            failed.append(True)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write(*args, **kwargs)
+
+    watchers = Watchers(fleet, monkeypatch)
+    try:
+        reach = await watchers.start(_gateway({}))
+        monkeypatch.setattr(owner_reach, "atomic_json_write", full_once)
+        await fleet.ask()
+        for _ in range((TEXT_AFTER_S + CALL_AFTER_TEXT_S) // TICK_S + 8):
+            fleet.clock.now += TICK_S
+            await watchers.tick()
+        assert failed and [kind for kind, *_ in fleet.sent] == ["text", "call"]
+    finally:
+        watchers.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_beat_after_his_answer_still_records_the_answer(fleet, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    reach = fleet.start()
+    await fleet.run(60)
+    await fleet.ask()
+    monkeypatch.setattr(owner_reach, "atomic_json_write", full)
+    reach.saw("discord", "message")
+    await fleet.settle()
+    assert reach.questions == {} and fleet.why() == ["owner event: discord message on default"]
 
 
 def test_no_hook_raises_into_its_caller_and_each_logs_once(monkeypatch, caplog):
