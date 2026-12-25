@@ -205,7 +205,7 @@ def test_a_running_search_holds_up_no_push(central, monkeypatch):
     inside, go = threading.Event(), threading.Event()
     real = SearchableStore.search
     monkeypatch.setattr(SearchableStore, "search",
-                        lambda self, args: (inside.set(), go.wait(20), real(self, args))[2])
+                        lambda self, args: (inside.set(), go.wait(60), real(self, args))[2])
     with _served(central) as url:
         searching = threading.Thread(target=call, args=(url, "search", {"query": "zebra"}, *KEY))
         searching.start()
@@ -213,8 +213,7 @@ def test_a_running_search_holds_up_no_push(central, monkeypatch):
             assert inside.wait(20)
             host = Host("ci-box", 1, session="s-new")
             host.write("n1", "pushed during the search")
-            assert call(url, "push", host.batch(whole=True), *KEY)["result"] == "applied"
-            assert not go.is_set()
+            assert call(url, "push", host.batch(whole=True), *KEY, timeout_s=10)["result"] == "applied"
         finally:
             go.set()
             searching.join()

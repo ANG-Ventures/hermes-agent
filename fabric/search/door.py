@@ -6,8 +6,8 @@ read-only fallback copy.
 - ``heads``: every session's epoch and chain head.
 - ``behind``: which of another store's ``heads`` this store does not hold.
 
-At the receiver every call of ``fabric.receiver`` stays one at a time, its body included: they share the one writer.
-The four calls here read through connections of their own, so a long search delays no push.
+At the receiver every call of ``fabric.receiver`` reaches the store one at a time: they share the one writer. The four
+calls here run outside its lock, through connections of their own, so a long search delays no push.
 
 A fallback copy is opened read-only for each call and let go before the answer is sent: the process that lays the
 receiver's pages into the copy waits for its readers. ``push``, ``keep`` and ``purge`` are refused there.
@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import asdict
-from http.server import HTTPServer, ThreadingHTTPServer
+from http.server import HTTPServer
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,8 +32,6 @@ from persistence_assembly import open_persistence_reader
 from . import index
 
 MAX_HITS = 1_000
-#: ``behind`` carries one head per session, about 150 bytes each.
-MAX_READ_BODY_BYTES = 32 * 1024 ** 2
 _PAGE = 500
 _PATIENCE_S = 5.0
 _READ_ONLY = "this is a read-only fallback copy of the central store: nothing is written here"
@@ -223,11 +221,12 @@ class FallbackCopy(_Reads, CentralStore):
         raise ValueError(_READ_ONLY)
 
 
+#: Each hands back the read to run: the receiver makes a call under its one writer's lock, and these need no writer.
 _CALLS: dict[str, Callable[[Any, Mapping[str, Any]], Any]] = {
-    "search": lambda store, args: store.search(args),
-    "age": lambda store, args: store.age(),
-    "heads": lambda store, args: store.heads(),
-    "behind": lambda store, args: store.behind(args["heads"]),
+    "search": lambda store, args: lambda: store.search(args),
+    "age": lambda store, args: store.age,
+    "heads": lambda store, args: store.heads,
+    "behind": lambda store, args: lambda: store.behind(args["heads"]),
 }
 
 
@@ -235,25 +234,19 @@ def listen(store: SearchableStore | FallbackCopy, host: str, port: int) -> HTTPS
     """``service.listen`` for *store* with the read calls added; the caller runs ``serve_forever()``. The calls join the
     receiver's table for the whole process, so each of them passes the receiver's own check of a call."""
     service.CALLS.update(_CALLS)
-    receiver = service.listen(store, host, 0)
-    receiver.server_close()     # only its handler is used: how a call is checked stays the receiver's
-    base: Any = receiver.RequestHandlerClass
-    is_copy, writer = isinstance(store, FallbackCopy), threading.Lock()
+    server = service.listen(store, host, port)
+    base: Any = server.RequestHandlerClass
 
     class Handler(base):
-        def do_POST(self) -> None:
-            if not is_copy and self.path.lstrip("/") not in _CALLS:
-                with writer:
-                    return super().do_POST()
-            length = self.headers.get("Content-Length", "")
-            if length.isascii() and length.isdigit() and int(length) > MAX_READ_BODY_BYTES:
-                return self._refuse_unread(413, f"Content-Length: at most {MAX_READ_BODY_BYTES} bytes are read")
-            return super().do_POST()
-
         def _answer(self, status: int, value: Any) -> None:
-            if is_copy:
+            """Run a read that ``_CALLS`` handed back, now that the writer's lock is free, and let go of a copy."""
+            try:
+                value = value() if callable(value) else value
+            except (ValueError, KeyError, TypeError) as error:
+                status, value = 400, {"error": f"{type(error).__name__}: {error}"}
+            if isinstance(store, FallbackCopy):
                 store.close()
             super()._answer(status, value)
 
-    handler: Any = Handler
-    return ThreadingHTTPServer((host, port), handler)
+    server.RequestHandlerClass = Handler
+    return server
