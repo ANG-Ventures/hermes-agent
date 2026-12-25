@@ -13,10 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 from websockets.asyncio.client import connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 
 from tests.gateway.test_normal_runtime_boot import control
 from tests.fixtures.child_env import hermes_child_env
+from hermes_cli.web_server_session_relay import CLOSE_GATEWAY_UNAVAILABLE
 
 
 async def _rpc_result(ws, rid):
@@ -27,6 +28,30 @@ async def _rpc_result(ws, rid):
             if reply.get('id') == rid:
                 assert 'result' in reply, reply
                 return reply['result']
+
+
+async def _relayed_results(port, requests):
+    """Every request's result over one ``serve`` socket.
+
+    The first dial makes ``serve`` start this home's gateway, and the relay answers a client within
+    10 s (``_CLIENT_DIAL_S``): a slower cold boot closes the socket with 4513 ``gateway_starting``
+    or ``dial_timeout``. Dial again then, as the real clients do; any other close fails the test.
+    """
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            async with connect(f'ws://127.0.0.1:{port}/api/ws?token=disposable-discovery-token') as ws:
+                results = []
+                for rid, (method, params) in enumerate(requests):
+                    await ws.send(json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}))
+                    results.append(await _rpc_result(ws, rid))
+                return results
+        except ConnectionClosedError as exc:
+            starting = exc.rcvd is not None and exc.rcvd.code == CLOSE_GATEWAY_UNAVAILABLE \
+                and any(why in exc.rcvd.reason for why in ('gateway_starting', 'dial_timeout'))
+            if not starting or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(.5)
 
 
 async def _legacy_ws_snapshot(root, home, env, requests):
@@ -54,11 +79,7 @@ async def _legacy_ws_snapshot(root, home, env, requests):
                     break
                 await asyncio.sleep(.1)
             assert port, output
-            results = []
-            async with connect(f'ws://127.0.0.1:{port}/api/ws?token=disposable-discovery-token') as ws:
-                for rid, (method, params) in enumerate(requests):
-                    await ws.send(json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params}))
-                    results.append(await _rpc_result(ws, rid))
+            results = await _relayed_results(port, requests)
             process.send_signal(signal.SIGINT)
             assert process.wait(timeout=20) == 0
             return results, {'legacy_ws_pid': process.pid, 'legacy_ws_port': port,
@@ -74,6 +95,8 @@ async def _legacy_ws_snapshot(root, home, env, requests):
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(180, reason="four cold boots in sequence (gateway, tui_gateway, serve and the gateway serve "
+                                   "starts): 21 to 40 s on a 4-CPU runner, past 60 s on a loaded host")
 def test_ordinary_daemon_discovery_matches_legacy_extensions(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
