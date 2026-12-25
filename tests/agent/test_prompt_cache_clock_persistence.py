@@ -220,3 +220,34 @@ def test_a_managed_worker_clock_carries_the_owner_generation(tmp_path, monkeypat
             store.close()
     finally:
         db.close()
+
+
+def test_the_context_generation_is_counted_without_reading_a_message_row(tmp_path):
+    """Read about eight times per model call, so it must not visit one table row per archived message. A store
+    without the index (an older build's, opened read-only) still gets the same count."""
+    import sqlite3
+    from persistence.sqlite.conversation._store import usage
+
+    db = _open(tmp_path)
+    try:
+        seed_session(db, "s1", "cli")
+        seed_messages(db, "s1", *({"role": "user", "content": f"m{i}"} for i in range(6)))
+        db.messages.compact("s1", [NewMessage("user", "summary")])
+        assert db.usage.prompt_cache_generation("s1") == 6
+    finally:
+        db.close()
+
+    conn = sqlite3.connect(tmp_path / "state.db")
+    root = dict(conn.execute("SELECT name, rootpage FROM sqlite_master WHERE rootpage > 0"))["messages"]
+
+    def table_reads(sql):
+        program = [tuple(row)[1:4] for row in conn.execute("EXPLAIN " + sql, ("s1",))]
+        table = {p1 for op, p1, p2 in program if op == "OpenRead" and p2 == root}
+        return [op for op, p1, _ in program if op == "Column" and p1 in table]
+
+    assert table_reads(usage._ARCHIVED_ROWS_UNINDEXED_SQL)  # the probe sees a row lookup where there is one
+    assert not table_reads(usage._ARCHIVED_ROWS_SQL)
+
+    conn.execute("DROP INDEX idx_messages_display_page")
+    assert usage.with_archived_rows_sql(lambda sql: conn.execute(sql, ("s1",)).fetchone()[0]) == 6
+    conn.close()
