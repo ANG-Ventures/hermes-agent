@@ -13,6 +13,7 @@ from gateway.owner_reach import _intake
 from gateway.platform_registry import PlatformEntry, platform_registry
 
 _LATE, _BLOCKED = "latechat", "blockedchat"
+_IDS = {name: frozenset({"42"}) for name in ("webhook", "buzz", _BLOCKED)}
 
 
 def _boot(home, monkeypatch, *, env=""):
@@ -60,10 +61,10 @@ def test_adapters_loaded_without_being_configured_do_not_make_the_gateway_deaf(t
     runner = _boot(tmp_path / "home", monkeypatch)
     assert {"buzz", _BLOCKED} <= {entry.name for entry in platform_registry.loaded_entries()}
     assert runner._primary_platform_states() == {"webhook": "connected"}
-    assert _intake(runner, {}) == ("", 0.0)
+    assert _intake(runner, _IDS) == ("", 0.0)
 
 
 def test_a_configured_platform_whose_dependency_is_missing_still_reads_unavailable(tmp_path, monkeypatch, plugins):
     runner = _boot(tmp_path / "home", monkeypatch, env=f"{_BLOCKED.upper()}_TOKEN=x\n")
     assert runner._primary_platform_states() == {"webhook": "connected", _BLOCKED: "unavailable"}
-    assert _intake(runner, {}) == (f"{_BLOCKED} is unavailable", 0.0)
+    assert _intake(runner, _IDS) == (f"{_BLOCKED} is unavailable", 0.0)
