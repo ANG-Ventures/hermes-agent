@@ -59,7 +59,6 @@ class FakeStore:
 def make_worker(q, store, **kw):
     defaults = dict(
         gate="GATE_V3",
-        model="gpt-5.4-mini",
         write_filters={"user_id": "ace"},
         max_attempts=3,
         backoff_base_s=1.0,
@@ -94,12 +93,12 @@ def test_happy_path_extracts_and_marks_done(q):
     assert w.drain_once() is True
     assert q.counts()["done"] == 1
     assert store.add_calls == 1
-    # the add carried the gate + model + capture_idem
+    # the add carried the gate + capture_idem
     assert store.rows[0]["capture_idem"] == k
     assert w.stats["drained"] == 1
 
 
-def test_gate_and_model_threaded_into_add(q):
+def test_only_the_gate_is_threaded_into_add(q):
     captured = {}
     store = FakeStore()
     orig = store.add
@@ -110,7 +109,7 @@ def test_gate_and_model_threaded_into_add(q):
     _enq(q, "User runs QMD on the Mac Studio.")
     w.drain_once()
     assert captured["prompt"] == "GATE_V3"
-    assert captured["model"] == "gpt-5.4-mini"
+    assert "model" not in captured  # the client never sent it; the store picks the model
     assert captured["metadata"]["capture_idem"]
     assert captured["user_id"] == "ace"
 

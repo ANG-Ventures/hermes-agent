@@ -31,9 +31,9 @@ Verdict (exit 0 = PASS, 1 = FAIL, 2 = setup error): note counts 0/1/0/1 on steps
 model per step as above, the expected note texts, transcript and audit log agree.
 
   python3 scripts/route_notes_e2e_probe.py --scratch [--out DIR] [--seat sub-vps-N] [--port P]
-      [--pinned-model claude-sonnet-5]   # pin/cap another model while fable is capped fleet-wide
+      [--pinned-model sonnet]   # pin/cap another model while fable is capped fleet-wide
 
-"fable" above stands for --pinned-model (default claude-fable-5-1); the expected note texts follow it.
+"fable" above stands for --pinned-model (default: the fable slot's id); the expected note texts follow it.
 The scratch relay counts as ready on /health status ok OR degraded with eligible_count >= 1.
 
 Dumps under --out: report.json, step<N>.json (every outbound call: model, ok, tail notes, messages),
@@ -58,8 +58,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve()
 REPO = HERE.parent.parent
 HOME_ENV = "HERMES" + "_HOME"
-FABLE = "claude-fable-5-1"
-OPUS = "claude-opus-5-5"
+FABLE = "fable"  # slot names; main() turns them into the ids the registry gives today
+OPUS = "opus"
 DEFAULT_PORT = 18898
 PROMPT = "Reply with exactly the text ROUTE-PROBE-OK and nothing else. Do not use tools."
 NOTE_OPENER = "[Route note:"
@@ -72,12 +72,12 @@ def model_label(model: str) -> str:
     return model[len("claude-"):] if model.startswith("claude-") and len(model) > 7 else model
 
 
-def steps_for(pinned: str) -> tuple:
+def steps_for(pinned: str, opus: str) -> tuple:
     """step -> (session /model override, expected note count, expected served model, note must contain)."""
     return (
-        (0, None, 0, OPUS, None),
-        (1, pinned, 1, OPUS, f"the user selected {model_label(pinned)}"),
-        (2, None, 0, OPUS, None),
+        (0, None, 0, opus, None),
+        (1, pinned, 1, opus, f"the user selected {model_label(pinned)}"),
+        (2, None, 0, opus, None),
         (3, None, 1, pinned, f"{model_label(pinned)} restored"),
     )
 
@@ -147,7 +147,7 @@ class CapRelay:
         self.inner.stop()
 
 
-def pick_seat(rig, port: int, work: Path, pinned: str) -> str:
+def pick_seat(rig, port: int, work: Path, pinned: str, opus: str) -> str:
     """The first worker seat the relay calls eligible for BOTH models (never sub 0)."""
     d = json.loads(rig.PROD_REGISTRY.read_text(encoding="utf-8-sig"))
     d["subs"] = [s for s in d["subs"] if str(s.get("label", "")).split(" ")[0] not in rig.SUB0_KEYS
@@ -159,23 +159,23 @@ def pick_seat(rig, port: int, work: Path, pinned: str) -> str:
     relay = CapRelay(rig, port, sel, reg)
     try:
         relay.start()
-        elig = {m: relay.eligible(m) for m in (pinned, OPUS)}
+        elig = {m: relay.eligible(m) for m in (pinned, opus)}
     finally:
         relay.stop()
         reg.unlink()
-    return choose_seat(elig, pinned)
+    return choose_seat(elig, pinned, opus)
 
 
-def choose_seat(elig: dict, pinned: str) -> str:
-    """First seat in ``elig[pinned]`` also in ``elig[OPUS]``; the refusal names the model(s) at fault."""
-    both = [k for k in elig[pinned] if k in set(elig[OPUS])]
+def choose_seat(elig: dict, pinned: str, opus: str) -> str:
+    """First seat in ``elig[pinned]`` also in ``elig[opus]``; the refusal names the model(s) at fault."""
+    both = [k for k in elig[pinned] if k in set(elig[opus])]
     if not both:
         empty = [m for m, keys in elig.items() if not keys]
         why = (f"no eligible seat for {', '.join(empty)}" if empty else
-               f"{pinned} eligible on {elig[pinned]}, {OPUS} on {elig[OPUS]}, no seat in both")
+               f"{pinned} eligible on {elig[pinned]}, {opus} on {elig[opus]}, no seat in both")
         hint = " (try --pinned-model with an uncapped model)" if pinned in empty else ""
-        raise SystemExit(f"no worker seat is eligible for both {pinned} and {OPUS}: {why}{hint}")
-    log(f"seat eligible for {pinned}+{OPUS}: {both[0]} (of {both})")
+        raise SystemExit(f"no worker seat is eligible for both {pinned} and {opus}: {why}{hint}")
+    log(f"seat eligible for {pinned}+{opus}: {both[0]} (of {both})")
     return both[0]
 
 
@@ -274,22 +274,22 @@ def main() -> int:
         return turn_main(a)
     if not a.scratch:
         ap.error("--scratch is required (the probe never runs against live relays or homes)")
-    pinned = a.pinned_model
-    if pinned == OPUS:
-        ap.error(f"--pinned-model must differ from the fallback {OPUS}")
-    steps_spec = steps_for(pinned)
-
     rig = _load_drain_rig()
+    pinned, opus = rig.slot_id(a.pinned_model), rig.slot_id(OPUS)
+    if pinned == opus:
+        ap.error(f"--pinned-model must differ from the fallback {opus}")
+    steps_spec = steps_for(pinned, opus)
+
     tree = a.runtime_tree.resolve()
     live = (Path.home() / ".hermes/runtime/hermes-agent").resolve()
     scratch_root = Path(tempfile.gettempdir())  # honours TMPDIR, same fallback, no literal
     work = claim_out(a.out, scratch_root)
     log(f"tree={tree} (live runtime tree: {'YES, read-only' if tree == live else 'no'}) out={work} pinned={pinned}")
 
-    seat = a.seat or pick_seat(rig, a.port, work, pinned)
+    seat = a.seat or pick_seat(rig, a.port, work, pinned, opus)
     registry = work / "registry.json"
     rig.one_seat_registry(seat, registry)
-    home = rig.scratch_home(work, a.port, OPUS, OPUS, None)
+    home = rig.scratch_home(work, a.port, opus, opus, None)
     # Fallback ladder: the pinned model -> opus. capacity wait off; sticky off so R3 re-tries.
     cfg = (home / "config.yaml").read_text(encoding="utf-8-sig")
     cfg += "agent:\n  capacity_retry_attempts: 0\n  api_max_retries: 1\nfallback:\n  sticky_policy: false\n"
