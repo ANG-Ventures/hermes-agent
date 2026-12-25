@@ -312,22 +312,34 @@ def client_gone_limits(authority, session_id):
                  for key in ('ws_orphan_reap_grace_s', 'ws_orphan_activity_stale_s'))
 
 
+# A check that raised is tried again after 2, 4, 8... graces; this many in a row that fail end the watch
+# (85 minutes at the default 20 s grace).
+CLIENT_GONE_TRIES = 8
+
+
 class _ClientGoneWatch:
     """One detachment's limits and clocks, kept across its checks."""
-    __slots__ = ('awake_idle', 'generation', 'grace', 'seen_at', 'stale')
+    __slots__ = ('awake_idle', 'failed', 'generation', 'grace', 'seen_at', 'stale')
 
     def __init__(self, grace, stale):
         from agent.session_activity import AwakeIdleMeter
         self.grace, self.stale = grace, stale
+        self.failed = 0  # checks in a row that raised
         self.generation = self.seen_at = None  # the turn last checked, and when a check first saw it
         self.awake_idle = AwakeIdleMeter()  # host sleep is not idleness
 
 
-def _owner_stopping(authority):
-    """A draining, restarting or retiring owner hands its turns on; a Stop now would end them for good."""
+def _owner_ending(authority):
+    """A stop or retirement that has begun is never called off: the owner hands its turns on, and a Stop now
+    would end them for good."""
+    return _retired(authority) or authority._stopping or getattr(authority.runner, '_stop_task', None) is not None
+
+
+def _owner_draining(authority):
+    """A drain, or a restart waiting for idle, may still be called off: nothing is stopped meanwhile, but the
+    checks go on, so the turns it leaves behind are not unwatched."""
     runner = authority.runner
-    return (_retired(authority) or authority._stopping
-            or getattr(runner, '_draining', False) or getattr(runner, '_restart_requested', False))
+    return getattr(runner, '_draining', False) or getattr(runner, '_restart_requested', False)
 
 
 async def arm_client_gone_stop(connection, session_id):
@@ -339,7 +351,7 @@ async def arm_client_gone_stop(connection, session_id):
         live = authority.sessions.get(session_id)
         return (live is not None and not live.subscribers
                 and getattr(getattr(live, 'source', None), 'platform', None) == Platform.LOCAL
-                and not _owner_stopping(authority))
+                and not _owner_ending(authority))
     if not unwatched():
         return
     try:
@@ -354,7 +366,7 @@ async def arm_client_gone_stop(connection, session_id):
 def _check_client_gone_later(connection, session_id, watch):
     cancel_client_gone_stop(connection.authority, session_id)
     connection.authority.client_gone_stops[session_id] = asyncio.get_running_loop().call_later(
-        watch.grace, _fire_client_gone_stop, connection, session_id, watch)
+        watch.grace * 2 ** watch.failed, _fire_client_gone_stop, connection, session_id, watch)
 
 
 def cancel_client_gone_stop(authority, session_id):
@@ -366,7 +378,11 @@ def cancel_client_gone_stop(authority, session_id):
 def _fire_client_gone_stop(connection, session_id, watch):
     from gateway.session_runtime_workers import track_mutation
     connection.authority.client_gone_stops.pop(session_id, None)
-    if not _owner_stopping(connection.authority):
+    if _owner_ending(connection.authority):
+        return
+    if _owner_draining(connection.authority):
+        _check_client_gone_later(connection, session_id, watch)
+    else:
         track_mutation(connection.authority, _stop_client_gone(connection, session_id, watch))
 
 
@@ -418,28 +434,55 @@ def _already_stopped(authority, session_id, generation):
 
 
 def record_client_gone(authority, row, captured):
-    """Settlement: name the cause on the result of a turn ``_stop_client_gone`` interrupted."""
+    """Settlement (worker thread): name the cause on the result of a turn ``_stop_client_gone`` interrupted.
+    An owner that adopted the turn after the one that stopped it exited reads the cause from the ledger."""
     turns = getattr(authority, 'client_gone_turns', None)
-    settled = {row['admission_id'], *row.get('batch_ids', ())} & turns if turns else None
-    if not settled:
-        return
-    turns.difference_update(settled)
+    settled = {row['admission_id'], *row.get('batch_ids', ())} & turns if turns else set()
+    if settled:
+        turns.difference_update(settled)
     result = (captured or {}).get('result') or {}
     if result.get('interrupted') and not result.get('interrupt_message'):
-        result['interrupt_message'] = CLIENT_GONE
+        if cause := CLIENT_GONE if settled else _stored_stop_cause(authority, row['admission_id']):
+            result['interrupt_message'] = cause
+
+
+def _stored_stop_cause(authority, admission_id):
+    try:
+        return authority_persistence(authority).admissions.stop_cause(admission_id=admission_id)
+    except Exception:  # a label only: the settlement goes on without it
+        logger.debug('client_gone cause unread admission=%s', admission_id, exc_info=True)
+        return None
+
+
+async def _store_client_gone(authority, session_id, admission_id, generation):
+    """Keep the cause with the claim, for a gateway that exits before the turn settles."""
+    try:
+        await asyncio.to_thread(partial(
+            authority_persistence(authority).admissions.record_stop_cause, epoch=authority.epoch,
+            admission_id=admission_id, generation=generation, cause=CLIENT_GONE))
+    except AuthorityRefusal as exc:  # already settled, with the cause from ``client_gone_turns``
+        logger.debug('client_gone cause not stored session=%s: %s', session_id, exc.reason)
+    except Exception:
+        logger.warning('client_gone cause not stored session=%s', session_id, exc_info=True)
 
 
 async def _stop_client_gone(connection, session_id, watch):
     """The Stop a person's client sends, queued messages held (never run unread, never dropped: a returning
     client's new message or Resume releases them) and background work left alone. The session then ends as
     any orphan does, without waiting out the rest of ``orphan_end_grace_s``. A turn active within
-    ``watch.stale``, or one with live async delegations, is left running and checked again a grace later."""
+    ``watch.stale``, or one with live async delegations, is left running and checked again a grace later.
+    A check that raises is tried again too, ``CLIENT_GONE_TRIES`` times in a row at most."""
     from gateway.session_authority import admission_row
     from gateway.session_contract import SessionRef
     authority, live = connection.authority, connection.authority.sessions.get(session_id)
     if live is None:
         return
     ref, viewers, stopping = SessionRef(authority.profile_id, session_id), live.viewer_revision, set()
+    generation = None
+
+    def unwatched():  # False once a client came: if it left again, its own detach armed a check
+        return (not live.subscribers and live.viewer_revision == viewers
+                and authority.sessions.get(session_id) is live and not _owner_ending(authority))
 
     def read():
         return (authority_persistence(authority).admissions.list(session_id=session_id),
@@ -447,32 +490,45 @@ async def _stop_client_gone(connection, session_id, watch):
     try:
         rows, parents = await asyncio.to_thread(read)
         started = [admission_row(row) for row in rows if row.status == 'started']
-        if (live.subscribers or live.viewer_revision != viewers  # one came and left: its own detach armed a check
-                or authority.sessions.get(session_id) is not live or _owner_stopping(authority)):
+        if not unwatched():
+            return
+        if _owner_draining(authority):
+            _check_client_gone_later(connection, session_id, watch)
             return
         if not started or not all(map(_person_turn, started)):
             if live.task is not None and not live.task.done():  # a person's message may be queued behind it
+                watch.failed = 0
                 _check_client_gone_later(connection, session_id, watch)
             return
         generation = started[0]['generation']
         if (_delegating(live, session_id, parents)
                 or _turn_idle_s(authority, ref, generation, watch) < watch.stale):
             logger.debug('client_gone session=%s action=defer', session_id)
+            watch.failed = 0
             _check_client_gone_later(connection, session_id, watch)
             return
-        if not _already_stopped(authority, session_id, generation):
-            stopping = {row['admission_id'] for row in started}
+        ids = {row['admission_id'] for row in started}
+        if not _already_stopped(authority, session_id, generation) or ids & authority.client_gone_turns:
+            stopping = ids
             authority.client_gone_turns.update(stopping)
         # No await between the check above and the Stop: a client cannot attach in between.
         await connection.interrupt(ref, {'execution_generation': generation, 'hold_queue': True})
     except Exception:
-        authority.client_gone_turns.difference_update(stopping)
-        logger.warning('client_gone stop failed session=%s', session_id, exc_info=True)
+        if stopping and not _already_stopped(authority, session_id, generation):
+            authority.client_gone_turns.difference_update(stopping)
+        watch.failed += 1
+        again = watch.failed < CLIENT_GONE_TRIES
+        logger.warning('client_gone stop failed session=%s failures=%d%s', session_id, watch.failed,
+                       '' if again else ', giving up', exc_info=True)
+        if again and unwatched():
+            _check_client_gone_later(connection, session_id, watch)
         return
     logger.info('client_gone session=%s action=interrupt', session_id)
     if session_id in authority.orphan_closes:  # unarmed: ``orphan_end_grace_s: 0`` never ends it
         cancel_orphan_close(authority, session_id)
         _fire_orphan_close(authority, session_id, 'ws_orphan_reap')
+    if stopping:
+        await _store_client_gone(authority, session_id, started[0]['admission_id'], generation)
 
 
 def queue_close(authority, session_id, close, settle):
