@@ -7,9 +7,10 @@ It reads which sessions were written (``SessionCopyReader``, by a version per ro
   offered again, one batch at a time between the live sessions;
 * a push carries the rows written since the last acknowledged version. The whole session goes only when the copy holds
   none of it, when a row was deleted, when its epoch is new, or when the receiver answers ``resend``;
-* the order inside a push: the rows, oldest write first, cut into batches of ``CHUNK_BYTES``; with the last of them the
+* the order inside a push: the rows, oldest first, cut into batches of ``CHUNK_BYTES``; with the last of them the
   LCM summary tree when a compaction is among the rows. LCM writes its nodes before the store archives the rows they
-  stand for, so a copy that holds a compaction is sent the tree that goes with it in the same transaction.
+  stand for, so a copy that holds a compaction is sent the tree that goes with it in the same transaction. A tree
+  that cannot be read then is owed: the rows go without it and each sweep tries again.
 
 Nothing here is on the path of a reply: the loop is its own process, opens the store read-only, and a receiver that
 does not answer only leaves sessions waiting.
@@ -26,7 +27,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from functools import partial
-from typing import Any, NamedTuple, Optional
+from typing import Any, Optional
 
 from fabric.contracts import wire
 from fabric.receiver.service import MAX_BODY_BYTES, call
@@ -49,18 +50,8 @@ _SLOWEST_BYTES_PER_S = 2 * 1024 * 1024      # how long a big batch may take befo
 Send = Callable[[str, Mapping[str, Any], int], Any]
 #: ``before_push(session id) -> its carry manifest``, or None for an empty one. Card FAB-L1's hook.
 BeforePush = Callable[[str], Optional[dict[str, Any]]]
-
-
-class Lease(NamedTuple):
-    """The grant a session is pushed under. ``base_epoch`` and ``base_version`` are the ``position`` of the copy this
-    computer pulled when it took the session over; 0 when it began here."""
-
-    grant: Mapping[str, Any]
-    base_epoch: int = 0
-    base_version: int = 0
-
-
-Leases = Callable[[str], Optional[Lease]]
+#: ``leases(session id) -> the grant it is pushed under``.
+Leases = Callable[[str], Mapping[str, Any]]
 
 
 def _now_ms() -> int:
@@ -70,10 +61,9 @@ def _now_ms() -> int:
 def single_writer(host: str, key_id: str, key: bytes, now_ms: Callable[[], int] = _now_ms) -> Leases:
     """Leases for stores only this computer writes, until the coordinator grants them: epoch 1 for every session (the
     contract has no epoch 0), signed here with the fleet key."""
-    def lease(session_id: str) -> Lease:
-        return Lease(wire.sign_grant({"session_id": session_id, "host": host, "epoch": 1,
-                                      "expires_at_ms": now_ms() + 60_000, "coordinator_epoch": 1, "held_until_ms": 0,
-                                      "hold_reason": ""}, key_id, key))
+    def lease(session_id: str) -> Mapping[str, Any]:
+        return wire.sign_grant({"session_id": session_id, "host": host, "epoch": 1, "expires_at_ms": now_ms() + 60_000,
+                                "coordinator_epoch": 1, "held_until_ms": 0, "hold_reason": ""}, key_id, key)
     return lease
 
 
@@ -125,6 +115,7 @@ class SyncLoop:
         self._answered: dict[Key, int] = {}
         self._tree: Optional[tuple[str, dict[str, Any]]] = None    # the tree whose pieces are being sent
         self._sweep_at = self._retry_at = clock()
+        self._live_first = True
 
     @property
     def behind(self) -> bool:
@@ -141,11 +132,7 @@ class SyncLoop:
                 self.sweep()
             for index, source in enumerate(self._sources):
                 self._notice(index, source, now)
-            for key in [key for key in self._waiting if self._due(key, now)]:
-                self._offer(key)
-            key = next(iter(self._behind), None)
-            if key is not None:
-                self._offer(key)
+            self._offer_due(now)
         except OSError as error:
             self._retry_at = now + WITHIN_S
             logger.warning("the receiver did not answer, %d session(s) wait: %s", len(self._waiting) + len(self._behind),
@@ -154,6 +141,19 @@ class SyncLoop:
             self._retry_at = now + WITHIN_S
             logger.warning("a store could not be read: %s", error)
             self.close()
+
+    def _offer_due(self, now: float) -> None:
+        """The live sessions, then one batch of the backlog. After a push got no answer its half goes last, so a
+        session the receiver chokes on cannot hold the other half back for good."""
+        for live in (self._live_first, not self._live_first):
+            keys = [key for key in self._waiting if self._due(key, now)] if live else list(self._behind)[:1]
+            try:
+                for key in keys:
+                    self._offer(key)
+            except OSError:
+                self._live_first = not live
+                raise
+        self._live_first = True
 
     def close(self) -> None:
         for source in self._sources:
@@ -165,8 +165,8 @@ class SyncLoop:
         self.close()
         for index, source in enumerate(self._sources):
             versions, settled = source.reader.session_versions(), self._state.settled(source.name)
-            if source.seen is None:
-                source.seen = max(versions.values(), default=0)
+            newest = max(versions.values(), default=0)
+            source.seen = newest if source.seen is None else min(source.seen, newest)   # lower: an older store is back
             for session_id, version in versions.items():
                 if settled.get(session_id) != version and (index, session_id) not in self._waiting:
                     self._behind[index, session_id] = None
@@ -218,14 +218,12 @@ class SyncLoop:
     def _push(self, source: Source, session_id: str, waited_s: float) -> bool:
         """Send the next batch of what the copy lacks; whether there is more to send."""
         lease = self._leases(session_id)
-        if lease is None:
-            return False
         sent = self._state.get(session_id)
         if sent is not None and sent.home != source.name:
             logger.error("push session=%s: skipped, the copy is of the one in %s, not of %s", session_id, sent.home,
                          source.name)
             return False
-        if sent is None or not sent.sure or sent.epoch != lease.grant["epoch"]:
+        if sent is None or not sent.sure or sent.epoch != lease["epoch"]:
             sent = self._locate(source, session_id, lease, sent)
         for _ in range(3):
             if sent is None:
@@ -235,7 +233,10 @@ class SyncLoop:
             if delta is None:
                 self._state.put(session_id, sent)
                 return False
-            batch, after = self._batch(source, session_id, lease, sent, delta)
+            batch, after, more = self._batch(source, session_id, lease, sent, delta)
+            if after.tree_due and not more and not delta.rows and delta.version == sent.version:
+                self._state.put(session_id, sent)       # only its tree is missing, and that cannot be read now
+                return False
             size = len(json.dumps(batch))
             if size > MAX_BODY_BYTES:
                 raise ValueError(f"a batch of {size} bytes, the receiver takes {MAX_BODY_BYTES}")
@@ -260,21 +261,20 @@ class SyncLoop:
                 sent = self._locate(source, session_id, lease, None)
                 continue
             self._state.put(session_id, after)
-            return not delta.complete or after.tree_due
+            return more
         logger.error("push session=%s: given up until the next sweep", session_id)
         return False
 
     @staticmethod
-    def _mine(position: Optional[Mapping[str, Any]], lease: Lease) -> bool:
-        return position is not None and (position["host"], position["epoch"]) == (
-            lease.grant["host"], lease.grant["epoch"])
+    def _mine(position: Optional[Mapping[str, Any]], lease: Mapping[str, Any]) -> bool:
+        return position is not None and (position["host"], position["epoch"]) == (lease["host"], lease["epoch"])
 
-    def _locate(self, source: Source, session_id: str, lease: Lease, sent: Optional[Sent]) -> Optional[Sent]:
+    def _locate(self, source: Source, session_id: str, lease: Mapping[str, Any], sent: Optional[Sent]) -> Optional[Sent]:
         """Ask the receiver where the copy stands. None when this session cannot be pushed as it is here."""
-        epoch = lease.grant["epoch"]
+        epoch = lease["epoch"]
         position = self._send("position", {"session_id": session_id}, 0)
         same = sent if sent is not None and sent.epoch == epoch else None
-        fresh = Sent(source.name, epoch, lease.base_epoch, lease.base_version)
+        fresh = Sent(source.name, epoch)
         if position is None:
             return fresh
         if self._mine(position, lease):
@@ -287,22 +287,9 @@ class SyncLoop:
             found = same or fresh
             found.sure, found.tail, found.tree_due = True, True, False
             return found
-        fresh.replaces = True
-        if lease.base_epoch < position["epoch"]:
-            pulled = self._send("session", {"session_id": session_id}, position["row_count"] * 4096)
-            if not self._holds(source, session_id, pulled["messages"]):
-                logger.error("push session=%s: held back, the copy (epoch %d) has rows this store does not: import it "
-                             "here first", session_id, position["epoch"])
-                return None
-            fresh.base_epoch, fresh.base_version = pulled["position"]["epoch"], pulled["position"]["version"]
-        return fresh
-
-    @staticmethod
-    def _holds(source: Source, session_id: str, messages: Sequence[Mapping[str, Any]]) -> bool:
-        delta = source.reader.session_delta(session_id, after=0)
-        said = ("message_uid", "content", "tool_calls")
-        here = {tuple(row.get(name) for name in said) for _, _, row in delta.rows} if delta else set()
-        return all(tuple(row.get(name) for name in said) in here for row in messages)
+        logger.error("push session=%s: held back, the copy is of epoch %d: import it here first", session_id,
+                     position["epoch"])     # card FAB-S2's grants lead here; ``single_writer``'s never do
+        return None
 
     def _read(self, source: Source, session_id: str, sent: Sent) -> Optional[SessionCopyDelta]:
         """What to send next, or None when the copy lacks nothing (or the session is gone from the store)."""
@@ -316,9 +303,10 @@ class SyncLoop:
             delta = read(after=0)
         return delta if delta is None or delta.version > sent.version or sent.tree_due else None
 
-    def _batch(self, source: Source, session_id: str, lease: Lease, sent: Sent,
-               delta: SessionCopyDelta) -> tuple[dict[str, Any], Sent]:
-        """The batch for *delta*, and the state once it is applied."""
+    def _batch(self, source: Source, session_id: str, lease: Mapping[str, Any], sent: Sent,
+               delta: SessionCopyDelta) -> tuple[dict[str, Any], Sent, bool]:
+        """The batch for *delta*, the state once it is applied, and whether another batch can follow it at once. A
+        tree that cannot be read stays due for the next sweep."""
         rows = [{"row_id": row_id, "version": version, "row": wire.row_to_wire(row)}
                 for row_id, version, row in delta.rows]
         parts = {"session": wire.row_to_wire(delta.session), "system_prompt": delta.system_prompt,
@@ -329,32 +317,35 @@ class SyncLoop:
         if compacted:
             self._tree = None       # a tree read before this compaction lacks its nodes
         tree, tree_due = sent.tree, not sent.tail and (sent.tree_due or compacted)
+        more = not delta.complete
         if tree_due and delta.complete:
-            piece, tree, done = self._tree_piece(source, session_id, tree)
-            tree_due = not done
-            if piece is not None:
-                export["lcm"] = piece
-        batch = {"v": wire.VERSION, "session_id": session_id, "host": lease.grant["host"], "epoch": sent.epoch,
-                 "base_epoch": sent.base_epoch, "base_version": sent.base_version, "prev_hash": sent.head,
+            try:
+                piece, tree, done = self._tree_piece(source, session_id, tree)
+            except Exception as error:  # health: allow BLE001 -- a plugin's store; the rows go without the tree
+                logger.error("push session=%s: its summary tree cannot be sent yet: %s", session_id, error)
+                self._tree = None
+            else:
+                tree_due = more = not done
+                if piece is not None:
+                    export["lcm"] = piece
+        batch = {"v": wire.VERSION, "session_id": session_id, "host": lease["host"], "epoch": sent.epoch,
+                 "base_epoch": 0, "base_version": 0, "prev_hash": sent.head,
                  "after_version": sent.version, "through_version": max(delta.through, sent.version),
                  "row_count": sent.rows + delta.new, "rows": rows, "session_export": export,
-                 "manifest": self._manifest(session_id), "grant": dict(lease.grant)}
-        return batch, Sent(sent.home, sent.epoch, sent.base_epoch, sent.base_version, sent.head,
-                           batch["through_version"], batch["row_count"], digests, tree, tree_due, tail=sent.tail)
+                 "manifest": self._manifest(session_id), "grant": dict(lease)}
+        after = Sent(sent.home, sent.epoch, sent.head, batch["through_version"], batch["row_count"], digests, tree,
+                     tree_due, tail=sent.tail)
+        return batch, after, more
 
     def _tree_piece(self, source: Source, session_id: str,
                     sent: Optional[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], bool]:
         """``tree.next_piece`` of the session's tree. It is read once for all its pieces."""
-        try:
-            read_for, whole = self._tree or ("", None)
-            if read_for != session_id:
-                whole = source.tree(session_id)
-            if whole is None:
-                return None, sent, True
-            piece, now_sent, done = next_piece(whole, sent, self._chunk)
-        except Exception as error:  # health: allow BLE001 -- a plugin's store; the rows go without the tree
-            logger.error("push session=%s: its summary tree cannot be sent: %s", session_id, error)
+        read_for, whole = self._tree or ("", None)
+        if read_for != session_id:
+            whole = source.tree(session_id)
+        if whole is None:
             return None, sent, True
+        piece, now_sent, done = next_piece(whole, sent, self._chunk)
         self._tree = None if done else (session_id, whole)
         return piece, now_sent, done
 
@@ -382,10 +373,12 @@ class SyncLoop:
 
     def counts(self) -> list[dict[str, Any]]:
         """Per store: its sessions and rows, and what the receiver holds of them. ``behind``: the sessions whose
-        copy is not the store's (a store in use moves on while it is counted)."""
+        copy is not the store's, or whose last push or summary tree is not all acknowledged (a store in use moves on
+        while it is counted)."""
         found = []
         for source in self._sources:
             total = {"home": source.name, "sessions": 0, "rows": 0, "copied_sessions": 0, "copied_rows": 0, "behind": 0}
+            settled = self._state.settled(source.name)
             for session_id in source.reader.session_versions():
                 position = self._send("position", {"session_id": session_id}, 0)
                 version, copied = (position["version"], position["row_count"]) if position else (0, 0)
@@ -396,6 +389,7 @@ class SyncLoop:
                 total["rows"] += delta.held + delta.new
                 total["copied_sessions"] += position is not None
                 total["copied_rows"] += copied
-                total["behind"] += delta.version != version or delta.held != copied
+                total["behind"] += (
+                    delta.version != version or delta.held != copied or settled.get(session_id) != version)
             found.append(total)
         return found

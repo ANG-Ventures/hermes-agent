@@ -23,8 +23,6 @@ class Sent:
 
     home: str
     epoch: int
-    base_epoch: int = 0
-    base_version: int = 0
     head: str = ""
     version: int = 0
     rows: int = 0

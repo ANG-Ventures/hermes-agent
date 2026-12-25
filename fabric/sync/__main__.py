@@ -27,7 +27,7 @@ import threading
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from persistence import PersistenceError
 from persistence.core.admin import AdminUnsupported, ProfileRepairAdmin
@@ -46,12 +46,16 @@ def _admin(home: Path, *, read_only: bool) -> ProfileRepairAdmin:
     return admin
 
 
+def _tree(home: Path, session_id: str) -> Optional[dict[str, Any]]:
+    """Looks for LCM's store at each call: the gateway may create it while the loop runs."""
+    if not (home / "lcm.db").is_file():
+        return None
+    from plugins.context_engine.lcm.session_move import export_session_tree
+    return export_session_tree(home / "lcm.db", home / "lcm-large-outputs", session_id)
+
+
 def _source(home: Path) -> Source:
-    source = Source(str(home), _admin(home, read_only=True))
-    if (home / "lcm.db").is_file():
-        from plugins.context_engine.lcm.session_move import export_session_tree
-        source.tree = partial(export_session_tree, home / "lcm.db", home / "lcm-large-outputs")
-    return source
+    return Source(str(home), _admin(home, read_only=True), partial(_tree, home))
 
 
 def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, SyncState]:

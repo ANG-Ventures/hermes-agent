@@ -56,8 +56,8 @@ class SessionRecoverySourceError(SessionRecoveryError):
 class SessionCopyDelta:
     """What one session wrote after a version, read in one snapshot.
 
-    ``rows`` is ``(row id, version, row)`` in the order of their versions; ``complete`` is False when a byte limit cut
-    the list, and ``through`` is then the last row's version, else ``version``, the session's own. ``held`` is how many
+    ``rows`` is ``(row id, version, row)``; ``complete`` is False when a byte limit cut the list. ``through`` is the
+    version a copy is at once it has them: ``version``, the session's own, when complete. ``held`` is how many
     of the session's rows were there at the version asked after: a copy at that version that holds more missed a delete.
     ``new`` is how many of ``rows`` came after it; the others are older rows written again."""
 

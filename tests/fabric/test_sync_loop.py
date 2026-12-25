@@ -10,14 +10,15 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 
 import pytest
 
 from fabric.contracts import wire
 from fabric.receiver import CentralStore, call, listen
-from fabric.sync import Lease, Source, StateLocked, SyncLoop, SyncState, sender, single_writer
-from fabric.sync.__main__ import main
+from fabric.sync import Source, StateLocked, SyncLoop, SyncState, sender, single_writer
+from fabric.sync.__main__ import _source, main
 from fabric.sync.tree import next_piece
 from persistence import PermanentStoreError, ProfileScope
 from persistence.conversation.messages import NewMessage
@@ -200,6 +201,21 @@ def test_big_sessions_go_in_batches_and_survive_a_stop_between_two_of_them(rig):
     assert max(len(batch["rows"]) for batch, _ in rig.pushes()) < 10
 
 
+def test_rows_written_again_before_they_were_ever_sent_do_not_pass_for_deleted_ones(rig):
+    rig.stop()
+    rig.options = {"chunk_bytes": 3000}
+    rig.start()
+    _begin(rig, *(said("user", f"m{i} " + "x" * 700) for i in range(20)))
+    for row_id in (1, 2, 9):        # their last write is now after every other row's
+        rig.host.sql("UPDATE messages SET content = content || ' again' WHERE id = ?", row_id)
+    rig.run(3)
+    rig.host.sql("UPDATE messages SET content = content || ' and once more' WHERE id IN (1, 20)")  # one sent, one not
+    rig.run(30)
+    assert rig.same() and rig.central.tails() == []
+    assert [batch["after_version"] for batch, _ in rig.pushes()].count(0) == 1
+    assert {answer["result"] for _, answer in rig.pushes()} == {"applied"}
+
+
 # ---- kills and silences
 
 def test_killed_at_any_point_of_a_push_it_loses_nothing_and_doubles_nothing(rig):
@@ -254,6 +270,37 @@ def test_a_session_the_receiver_cannot_take_does_not_hold_the_others(rig, monkey
     rig.loop._send = send
     rig.run(320)
     assert rig.same("big")
+
+
+def test_a_live_session_the_receiver_never_answers_does_not_hold_the_backlog(rig):
+    rig.stop()
+    rig.options = {"chunk_bytes": 1500}
+    rig.start()
+    _begin(rig, *(said("user", f"m{i} " + "x" * 700) for i in range(8)), session="quiet")
+    rig.run(1)
+    assert 0 < len(rig.copy("quiet")) < 8
+    send = rig.send
+
+    def choke(name, args, size):
+        if args["session_id"] == SID:
+            raise TimeoutError("no answer")
+        return send(name, args, size)
+    rig.loop._send = choke
+    _begin(rig)
+    for _ in range(20):
+        seed_messages(rig.host.store, SID, said("user", "and it goes on"))
+        rig.run(15)
+    assert rig.same("quiet") and rig.copy() == []
+
+
+def test_a_store_put_back_from_an_older_copy_is_live_again_after_the_next_sweep(rig):
+    _begin(rig)
+    rig.run(2)
+    rig.source.seen += 1000             # what the loop had seen of the newer store
+    rig.run(300)
+    seed_messages(rig.host.store, SID, said("assistant", "written in the older one"))
+    rig.run(2)
+    assert rig.same()
 
 
 def test_the_sweep_offers_what_a_push_missed(rig):
@@ -315,18 +362,17 @@ def test_a_real_receiver_that_does_not_answer_does_not_hold_the_store_and_its_wr
 
 def _granted(host, epoch):
     def lease(session_id):
-        grant = wire.sign_grant({"session_id": session_id, "host": host, "epoch": epoch, "hold_reason": "",
-                                 "expires_at_ms": 1_800_000_000_000, "coordinator_epoch": 1, "held_until_ms": 0},
-                                "test-1", KEYS["test-1"])
-        return Lease(grant)
+        return wire.sign_grant({"session_id": session_id, "host": host, "epoch": epoch, "hold_reason": "",
+                                "expires_at_ms": 1_800_000_000_000, "coordinator_epoch": 1, "held_until_ms": 0},
+                               "test-1", KEYS["test-1"])
     return lease
 
 
-def test_a_session_that_moved_away_is_filed_as_a_tail_and_one_that_came_back_is_not_pushed_blind(rig):
+def test_a_session_that_moved_away_is_filed_as_a_tail_and_one_that_came_back_is_held_back(rig):
     _begin(rig)
     rig.run(1)
     taken = dict(rig.pushes()[0][0], host="gpu-box", epoch=2, base_epoch=1, prev_hash="",
-                 base_version=rig.central.position(SID)["version"], grant=dict(_granted("gpu-box", 2)(SID).grant))
+                 base_version=rig.central.position(SID)["version"], grant=dict(_granted("gpu-box", 2)(SID)))
     there = [dict(entry, row_id=entry["row_id"] + 100) for entry in taken["rows"]]
     there.append({"row_id": 200, "version": taken["through_version"], "row": dict(there[0]["row"], message_uid="g1")})
     assert rig.central.push(dict(taken, rows=there, row_count=3))["result"] == "applied"
@@ -339,11 +385,7 @@ def test_a_session_that_moved_away_is_filed_as_a_tail_and_one_that_came_back_is_
     before, rig.loop._leases = rig.central.position(SID), _granted("ci-box", 3)
     seed_messages(rig.host.store, SID, said("user", "granted again, but g1 was never imported here"))
     rig.run(20)
-    assert rig.central.position(SID) == before
-    rig.host.sql("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
-                 "VALUES (?, 'user', 'u1', 1, 'g1')", SID)
-    rig.run(20)
-    assert rig.central.position(SID)["epoch"] == 3 and rig.same()
+    assert rig.central.position(SID) == before and rig.loop.counts()[0]["behind"] == 1
 
 
 # ---- the summary tree and the carry hook
@@ -391,6 +433,44 @@ def test_a_compaction_while_a_big_tree_is_on_its_way_sends_the_newer_tree(rig):
     rig.run(40)
     held = rig.central.export_session(SID)["lcm"]
     assert (held["messages"], held["nodes"]) == (trees[-1]["messages"], trees[-1]["nodes"]) and rig.same()
+
+
+def test_a_tree_that_could_not_be_read_or_sent_is_owed_until_it_is_there(rig, caplog):
+    tree, broken = _tree(40, 2), [True]
+
+    def read(_sid):
+        if broken[0]:
+            raise PermissionError("not now")
+        return tree
+    rig.stop()
+    rig.tree, rig.options = read, {"chunk_bytes": 1000}
+    rig.start()
+    _begin(rig)
+    rig.run(400)                        # the rows go at once; the sweep tries the tree again, and sends nothing without it
+    assert rig.same() and len(rig.pushes()) == 1 and caplog.text.count("cannot be sent yet") == 2
+    assert rig.loop.counts()[0]["behind"] == 1
+    broken[0], send = False, rig.send
+
+    def one_piece(name, args, size):    # a tree-only batch after the first piece is not let in
+        if name == "push" and args["after_version"] and len(rig.pushes()) >= 2:
+            raise urllib.error.HTTPError("", 413, "too large", None, None)
+        return send(name, args, size)
+    rig.loop._send = one_piece
+    assert rig.loop.drain() and rig.loop.counts()[0]["behind"] == 1
+    rig.loop._send = send
+    assert rig.loop.drain() and rig.loop.counts()[0]["behind"] == 0
+    assert rig.central.export_session(SID)["lcm"]["messages"] == tree["messages"]
+
+
+def test_an_lcm_store_made_while_the_loop_runs_is_read(rig):
+    source = _source(rig.host.home)
+    assert source.tree(SID) is None
+    with sqlite3.connect(rig.host.home / "lcm.db") as conn:
+        conn.executescript("CREATE TABLE messages (store_id INTEGER, session_id TEXT, content TEXT, tool_calls TEXT);"
+                           "CREATE TABLE summary_nodes (node_id INTEGER, session_id TEXT);"
+                           "CREATE TABLE lcm_lifecycle_state (current_session_id TEXT);")
+        conn.execute("INSERT INTO summary_nodes VALUES (7, ?)", (SID,))
+    assert [node["node_id"] for node in source.tree(SID)["nodes"]] == [7]
 
 
 def test_a_big_tree_goes_in_pieces_and_one_that_cannot_be_read_does_not_stop_the_rows(rig):

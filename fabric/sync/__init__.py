@@ -10,7 +10,7 @@ It is its own process, not part of the gateway. Nothing runs it: ``run`` exits a
 ``"enabled": true``, and a store it was not prepared for is refused. Card FAB-L1 passes ``SyncLoop`` its
 ``before_push`` hook, and the coordinator's grants take the place of ``single_writer`` through ``Leases``.
 """
-from .loop import Lease, Source, SyncLoop, sender, single_writer
+from .loop import Source, SyncLoop, sender, single_writer
 from .state import StateLocked, SyncState
 
-__all__ = ["Lease", "Source", "StateLocked", "SyncLoop", "SyncState", "sender", "single_writer"]
+__all__ = ["Source", "StateLocked", "SyncLoop", "SyncState", "sender", "single_writer"]

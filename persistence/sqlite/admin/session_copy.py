@@ -170,15 +170,20 @@ class SQLiteSessionCopyReader:
             pending = _pending(conn, session_id, after, base, start)
             total = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)).fetchone()[0]
             held = total - sum(1 for _, created, _ in pending if created > after)
-            rows, size, new = [], 0, 0
-            for row_id, created, at in pending:
+            read, size = [], 0
+            for row_id, _, _ in pending:
                 row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (row_id,)).fetchone())
                 size += _size(row)
-                if rows and max_bytes is not None and size > max_bytes:
+                if read and max_bytes is not None and size > max_bytes:
                     break
-                rows.append((row_id, at, row))
-                new += created > after
-            complete = len(rows) == len(pending)
+                read.append(row)
+            complete = len(read) == len(pending)
+            through = version if complete else _place(after, *pending[len(read) - 1][1:])
+            # A row written again beyond the cut goes at the version it came in with, and once more when the reader
+            # gets to its last write: so a reader at version V holds every row created up to V, wherever it was cut.
+            rows = [(row_id, at if at <= through else created, row)
+                    for (row_id, created, at), row in zip(pending, read)]
+            new = sum(1 for _, created, _ in pending[:len(read)] if created > after)
 
             def text(prompt_hash: Optional[str]) -> Optional[str]:
                 row = conn.execute("SELECT prompt FROM system_prompts WHERE hash = ?", (prompt_hash,)).fetchone()
@@ -186,18 +191,25 @@ class SQLiteSessionCopyReader:
             usage = [dict(row) for row in conn.execute(
                 "SELECT * FROM session_model_usage WHERE session_id = ?", (session_id,))]
             return SessionCopyDelta(
-                version=version, through=version if complete else rows[-1][1], held=held, new=new, rows=rows,
+                version=version, through=through, held=held, new=new, rows=rows,
                 complete=complete, session=dict(session), system_prompt=text(session["system_prompt_hash"]),
                 tool_pin=text(session["tool_names"]), usage=usage)
 
 
+def _place(after: int, created: int, version: int) -> int:
+    """Where a row stands in what a reader at version *after* is sent: at its creation when it lacks the row, else at
+    the row's last write."""
+    return created if created > after else version
+
+
 def _pending(conn: sqlite3.Connection, session_id: str, after: int, base: int, start: int) -> list[tuple[int, int, int]]:
-    """``(row id, created, version)`` of the session's rows written after version *after*, oldest write first: the
-    rows not stamped yet, whose versions are all below the clock's start, then the stamped ones."""
+    """``(row id, created, version)`` of the session's rows written after version *after*, in the order of their
+    ``_place``: the rows not stamped yet, whose versions are all below the clock's start, and the stamped ones."""
     unstamped = [(row[0], base + row[0], base + row[0]) for row in conn.execute(
         "SELECT id FROM messages m WHERE session_id = ? AND id > ? "
         "AND NOT EXISTS (SELECT 1 FROM session_copy_rows c WHERE c.row_id = m.id) ORDER BY id",
         (session_id, after - base))] if after < start else []
-    return unstamped + [tuple(row) for row in conn.execute(
-        "SELECT row_id, created, version FROM session_copy_rows WHERE session_id = ? AND version > ? ORDER BY version",
+    stamped = [tuple(row) for row in conn.execute(
+        "SELECT row_id, created, version FROM session_copy_rows WHERE session_id = ? AND version > ?",
         (session_id, after))]
+    return sorted(unstamped + stamped, key=lambda row: _place(after, *row[1:]))
