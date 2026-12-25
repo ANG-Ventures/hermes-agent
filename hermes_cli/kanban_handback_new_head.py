@@ -27,8 +27,9 @@ today). None is also the answer for every case it cannot prove: no seen head, a 
 file list at the REST cap, a file with no blob sha, an unreadable mode or main compare, and a seen head that is an
 abbreviation the reader could not resolve to a full sha (Prism c804beeb6820: a new commit sharing the reviewed
 commit's 7-char prefix is not the reviewed commit). A ``merge_only`` head also routes when the pending send-back
-asked for that merge (``request-changes --merge-main``, t_ad65d464); an unchanged head still bounces. Inside
-pytest there is no default reader; tests pass a stub.
+asked for that merge (``request-changes --merge-main``, t_ad65d464); an unchanged head still bounces. Either
+no-op routes when the send-back accepts an answer (``--answer-ok``, t_f410ff4a) and the worker commented after it.
+Inside pytest there is no default reader; tests pass a stub.
 """
 from __future__ import annotations
 
@@ -265,12 +266,28 @@ def _pending_send_back(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return int(row[0]) if row is not None and row[1] == "changes_requested" else None
 
 
-def merge_main_asked(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when the newest send-back asked for a merge of main (``merge_main`` on its event)."""
+def _send_back_payload(conn: sqlite3.Connection, task_id: str) -> dict:
+    """The newest send-back's event payload (``merge_main`` / ``answer_ok`` say what it asked for)."""
     from hermes_cli import kanban_db as kb
 
     event = kb._latest_event(conn, task_id, "changes_requested")
-    return event is not None and kb._json_dict(event["payload"]).get("merge_main") is True
+    return kb._json_dict(event["payload"]) if event is not None else {}
+
+
+def answered(conn: sqlite3.Connection, task_id: str, send_back: dict) -> bool:
+    """True when ``send_back`` accepts an answer and a WORKER run of this card commented after it.
+
+    The CLI posts the send-back text itself after the event, bound to the review run, so a comment counts only
+    when it is bound to a run that is not a review run.
+    """
+    from hermes_cli import kanban_db as kb
+
+    bound = send_back.get("after_comment_id")
+    if send_back.get("answer_ok") is not True or not isinstance(bound, int):
+        return False
+    runs = conn.execute("SELECT DISTINCT run_id FROM task_comments WHERE task_id = ? AND id > ? "
+                        "AND run_id IS NOT NULL", (task_id, bound)).fetchall()
+    return any(kb._retry_status_for_run(conn, task_id, int(r[0])) != "review" for r in runs)
 
 
 def bounces_since(conn: sqlite3.Connection, task_id: str, event_id: int) -> int:
@@ -318,7 +335,8 @@ def verdict(conn: sqlite3.Connection, task_id: str, refs: Iterable, *,
         reasons[f"{ref.repo}#{ref.number}"] = reason
         heads[f"{ref.repo}#{ref.number}"] = str(view["head"]).lower()
     overall = "unchanged" if all(r == "unchanged" for r in reasons.values()) else "merge_only"
-    if overall == "merge_only" and merge_main_asked(conn, task_id):
+    asked = _send_back_payload(conn, task_id)
+    if (overall == "merge_only" and asked.get("merge_main") is True) or answered(conn, task_id, asked):
         return None
     return {"seen": seen, "reason": overall, "prs": reasons, "heads": heads}
 
@@ -402,7 +420,8 @@ def bounced_note(conn: sqlite3.Connection, task_id: str, expected_run_id: Option
     if run is None or run.task_id != task_id or run.outcome != OUTCOME:
         return None
     first = (run.summary or "").splitlines()[0] if run.summary else "no new head"
-    return f"NOT handed back: {first}. Push the requested changes, then complete again."
+    answer = " or post the answer as a card comment" if _send_back_payload(conn, task_id).get("answer_ok") else ""
+    return f"NOT handed back: {first}. Push the requested changes{answer}, then complete again."
 
 
 def bounce_receipt(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> Optional[dict]:
