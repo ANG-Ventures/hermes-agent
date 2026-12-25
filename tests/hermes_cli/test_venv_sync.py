@@ -175,3 +175,25 @@ class TestCliContract:
 
         assert proc.returncode == 1
         assert json.loads(proc.stdout)["state"] == "failed"
+
+
+def test_the_desktop_update_probe_never_syncs_a_stale_checkout(tmp_path, monkeypatch):
+    from hermes_cli import venv_sync
+
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'probe'\nversion = '1'\n", encoding="utf-8")
+    (tmp_path / "install-stamp.json").write_text('{"updateMechanism": "self"}', encoding="utf-8")
+
+    class Judged(Exception):
+        pass
+
+    def judged(root):
+        raise Judged
+
+    monkeypatch.setattr(venv_sync, "_launch_venv_is_current", judged)
+    probe = ["--run-module", "hermes_cli.source_check", "--install-root", str(tmp_path)]
+    assert venv_sync.prepare_launch(tmp_path, probe) is None
+    # Any other launch of the same checkout still owes its dependency check.
+    with pytest.raises(Judged):
+        venv_sync.prepare_launch(tmp_path, ["chat"])
