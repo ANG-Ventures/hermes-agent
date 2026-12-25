@@ -318,9 +318,11 @@ def clarify_context_sink(runner) -> Optional[Callable[..., None]]:
                 or not automatic_notices_allowed(ctx.source)
                 or nobody_can_answer(runner)):  # no question follows, so no explanation of one either
             return
+        from agent.redact_cards import mask_reply_text
         from gateway.run import _interim_metadata
         fut = runner._schedule(
-            adapter.send(ctx._status_chat_id, text, metadata=_interim_metadata(ctx._status_thread_metadata)),
+            adapter.send(ctx._status_chat_id, mask_reply_text(text),
+                         metadata=_interim_metadata(ctx._status_thread_metadata)),
             "clarify context send failed to schedule")
         if fut is None:
             return

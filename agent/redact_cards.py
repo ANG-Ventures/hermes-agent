@@ -36,7 +36,7 @@ import logging
 import os
 import re
 import subprocess
-from typing import Any, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +378,19 @@ def mask_reply_text(text: Any) -> Any:
     if not card_knob("mask_card_numbers_replies"):
         return text
     return mask_card_numbers(text, json_quoting=False)
+
+
+def scrub_reply(text: str, scrub: Callable[[str], str]) -> str:
+    """``scrub(text)``, except when the scrub would hide a card from ``mask_reply_text`` at the send:
+    ``+<15 digits>`` is also a phone number, ``password: <card>`` a secret. The CVC and expiry beside such a
+    card would then go out readable, so it is masked before the scrub (t_060fd625). A card the send can still
+    find stays as written: the replies mask belongs to the send, not to the transcript."""
+    out = scrub(text)
+    masked = mask_reply_text(text)
+    if masked == text:
+        return out
+    masked_first = scrub(masked)
+    return out if mask_reply_text(out) == masked_first else masked_first
 
 
 def mask_tool_display_value(value: Any) -> Any:
