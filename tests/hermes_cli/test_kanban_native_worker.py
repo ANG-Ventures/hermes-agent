@@ -270,8 +270,22 @@ def test_runner_blocks_when_lane_exits_without_reporting(monkeypatch, tmp_path):
     assert "setup: foreign_lane.harness missing" in reason
 
 
-def test_runner_blocks_card_without_test_command_and_never_starts_lane(monkeypatch, tmp_path):
+def test_card_without_a_test_command_is_worked(monkeypatch, tmp_path):
+    kb, tid, _ = _board_with_running_card(monkeypatch, tmp_path, _REVIEW_LANE, "no command")
+    from hermes_cli import kanban_native_worker as nw
+
+    assert nw.run() == 0
+    conn = kb.connect()
+    try:
+        assert kb.latest_run(conn, tid).summary.strip() == "lane ok:"
+    finally:
+        conn.close()
+
+
+def test_runner_blocks_card_without_test_command_when_the_profile_requires_one(monkeypatch, tmp_path):
     kb, tid, lane = _board_with_running_card(monkeypatch, tmp_path, _REVIEW_LANE, "no command")
+    config = tmp_path / ".hermes" / "profiles" / "lane-worker" / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8") + "  require_tests_cmd: true\n", encoding="utf-8")
     lane.unlink()  # starting it would now fail loudly with a different reason
     from hermes_cli import kanban_native_worker as nw
 
@@ -292,3 +306,86 @@ def test_runner_refuses_a_handback_tool_outside_the_allowlist(monkeypatch, tmp_p
     assert nw.run() == 0
     task, _ = _card(kb, tid)
     assert task.status == "blocked"
+
+
+def test_a_block_posts_the_workers_message_as_a_comment_first(monkeypatch, tmp_path):
+    kb, tid, _ = _board_with_running_card(monkeypatch, tmp_path, """
+        import json
+        print(json.dumps({"handback": {"tool": "kanban_block", "args": {"reason": "push refused"},
+                                       "comment": "what I did and could not do"}}))
+    """, "")
+    from hermes_cli import kanban_native_worker as nw
+
+    assert nw.run() == 0
+    conn = kb.connect()
+    try:
+        assert [c.body for c in kb.list_comments(conn, tid)] == ["what I did and could not do"]
+        assert kb.get_task(conn, tid).status == "blocked"
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------
+# A run placed on a pool host
+# --------------------------------------------------------------------------
+
+_POOL_LANE = """
+    import json, sys
+    if sys.argv[-1] == "--export-job":
+        print("setup-warning: noise", file=sys.stderr)
+        print(json.dumps({"task_id": sys.argv[1], "from": "studio"}))
+    else:
+        job = json.loads(sys.stdin.readline())
+        if job["from"] != "studio" or sys.argv[-1] != "--job":
+            sys.exit(2)
+        print(json.dumps({"handback": {"tool": "kanban_request_review",
+            "args": {"summary": "worked on the host: " + job["task_id"]}}}))
+"""
+
+
+def _placed_on(monkeypatch, tmp_path, remote_argv):
+    from hermes_cli import kanban_native_worker as nw
+
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps({"host": "gpu-box", "env": {}}))
+    monkeypatch.setattr(nw, "host_argv", lambda argv, task_id: remote_argv)
+    return nw
+
+
+def test_placed_run_sends_the_exported_job_and_hands_back_the_hosts_receipt(monkeypatch, tmp_path):
+    kb, tid, lane = _board_with_running_card(monkeypatch, tmp_path, _POOL_LANE, "")
+    nw = _placed_on(monkeypatch, tmp_path, [sys.executable, str(lane), "--job"])
+    assert nw.run() == 0
+    conn = kb.connect()
+    try:
+        assert kb.latest_run(conn, tid).summary == f"worked on the host: {tid}"
+    finally:
+        conn.close()
+
+
+def test_lost_connection_writes_nothing_on_the_board(monkeypatch, tmp_path):
+    kb, tid, _ = _board_with_running_card(monkeypatch, tmp_path, _POOL_LANE, "")
+    nw = _placed_on(monkeypatch, tmp_path, [sys.executable, "-c", "raise SystemExit(255)"])
+    assert nw.run() == 1
+    assert _card(kb, tid)[0].status == "running"
+
+
+def test_host_argv_runs_the_hosts_copy_of_the_same_script(monkeypatch):
+    from hermes_cli.kanban_native_worker import host_argv
+
+    monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps(
+        {"host": "gpu-box", "env": {"TERMINAL_SSH_HOST": "gpu-box", "TERMINAL_SSH_USER": "ace"}}))
+    argv = host_argv(["/usr/bin/python3", "/Users/x/.hermes/skills-shared/kanban/lane/scripts/run_lane.py", "--task-id", "t_1"], "t_1")
+    assert "ace@gpu-box" in argv
+    assert '"$HOME/.hermes-worker/skills-shared/"kanban/lane/scripts/run_lane.py --job' in argv[-1]
+    with pytest.raises(ValueError):
+        host_argv(["/opt/lane.py"], "t_1")
+
+
+@pytest.mark.parametrize("extra,placeable", [("", False), ("  pool_host: true\n", True)])
+def test_only_a_profile_with_the_switch_is_placeable(monkeypatch, tmp_path, extra, placeable):
+    root = tmp_path / ".hermes"
+    _profile(root, "foreign_lane:\n  worker_command: [/bin/true]\n" + extra)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    from hermes_cli.kanban_db_dispatch import _native_command_profile
+
+    assert _native_command_profile("lane-worker", {}) is not placeable

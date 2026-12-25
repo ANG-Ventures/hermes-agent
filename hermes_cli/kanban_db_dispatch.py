@@ -4823,14 +4823,14 @@ def _reroute_placement_blocks(conn, result) -> None:
 
 
 def _native_command_profile(assignee: str, cache: dict) -> bool:
-    """The assignee's profile sets ``foreign_lane.worker_command``: its lane
-    runs as a LOCAL Popen, so it can never be placed (cached per tick)."""
+    """The assignee's profile sets ``foreign_lane.worker_command`` and not ``pool_host: true``:
+    its lane runs as a LOCAL Popen, so it can never be placed (cached per tick)."""
     if assignee not in cache:
-        from hermes_cli.kanban_native_worker import worker_command
+        from hermes_cli.kanban_native_worker import runs_on_pool, worker_command
         from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
         try:
-            cache[assignee] = worker_command(
-                resolve_profile_env(normalize_profile_name(assignee))) is not None
+            home = resolve_profile_env(normalize_profile_name(assignee))
+            cache[assignee] = worker_command(home) is not None and not runs_on_pool(home)
         except FileNotFoundError:
             cache[assignee] = False   # no such profile: the spawn itself fails
         except Exception:
