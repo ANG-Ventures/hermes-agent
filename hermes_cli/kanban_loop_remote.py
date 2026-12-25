@@ -210,6 +210,8 @@ def main() -> None:
     ended: Optional[BaseException] = None
     try:
         from hermes_cli import main as cli
+        from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
+        os.environ[LOOP_SECRET_NAMES_ENV] = " ".join(start["secret_names"])    # before the loop's first command
         forward_board(link)
         cli.main()
     except BaseException as exc:

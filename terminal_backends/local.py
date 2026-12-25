@@ -39,7 +39,7 @@ from terminal_backends.local_env_policy import (
     _is_hermes_internal_secret, _is_provider_env_blocklisted, _is_terminal_first_party_env,
     _home_adapter_secret_env, _home_declared_key_env, _matches_terminal_first_party_prefix,
     _plugin_terminal_env_strip_folded, _plugin_terminal_env_strip_keys,
-    _bootstrap_token_env_now, _per_call_secret_env,
+    _bootstrap_token_env_now, _per_call_secret_env, loop_secret_env,
     _registered_adapter_secret_env, _registry_adapter_secret_env, _secret_source_bootstrap_env,
     DASHBOARD_LAUNCH_LOGIN_ENV, DEPLOYMENT_STAMP_ENV, strip_profile_gate_env, strip_supervised_process_identity)
 from terminal_backends.plugin_secret_env import plugin_secret_env
@@ -332,7 +332,8 @@ def _filter_secret_env(
     plugin_strip_folded = frozenset(k.upper() for k in plugin_strip)
     registered = _per_call_secret_env()
     # Exact names only (no numbered siblings); unlike provider keys, env_passthrough may register them.
-    plugin_secrets = plugin_secret_env()
+    # A host loop's sent secrets are held the same way: its commands get what a Studio loop's get over ssh.
+    plugin_secrets = plugin_secret_env() | loop_secret_env()
     for key, value in items.items():
         if key.startswith(_HERMES_PROVIDER_ENV_FORCE_PREFIX):
             if not unwrap_force:
