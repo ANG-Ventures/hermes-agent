@@ -19,6 +19,7 @@ class ModelPeer(ThreadingHTTPServer):
     requests: list[dict]
 
 
+@pytest.mark.slow_test(180, reason='two real daemon boots: 44 s at load 80, past 60 s under CI load')
 @pytest.mark.platforms('linux')
 @pytest.mark.parametrize(('committed', 'worker_dies'), [(False, False), (True, False), (True, True)],
                          ids=['before-commit', 'after-commit', 'dead-worker'])

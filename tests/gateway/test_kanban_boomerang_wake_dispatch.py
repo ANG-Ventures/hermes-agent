@@ -1449,9 +1449,6 @@ def test_child_crash_posts_warning_and_resurfaces_the_wake(env):
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"
 
 
-_BOUND = "live parent not forkable after 300 s (mid-turn with no complete turn, or still starting); no fold of a live parent"
-
-
 @pytest.mark.parametrize("path", ["fork_enabled", "warm", "same_request_params:tools", "bound"])
 def test_refused_live_parent_fork_takes_the_bound_path(env, path):
     """t_f53b9671: the refused fork's wake is delivered without a failure line (RED at 2471cc88ca).
@@ -1470,7 +1467,7 @@ def test_refused_live_parent_fork_takes_the_bound_path(env, path):
         raise LiveParentForkRefused(path)
 
     async def bound(*_a, **_k):
-        raise RuntimeError(_BOUND)
+        raise ah.ParentStillBusy(300.0)
 
     env["monkeypatch"].setattr(ah, "parent_resolver", bound if path == "bound" else (lambda *_a, **_k: _resolved()))
     env["monkeypatch"].setattr(ah, "run_child", refused)
@@ -1478,9 +1475,10 @@ def test_refused_live_parent_fork_takes_the_bound_path(env, path):
     assert children == ([] if path == "bound" else ["fork"])
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     # t_f53b9671: a refused fork (any eligibility reason, incl. the switch off) delivers the wake with no
-    # failure line; only the bound (no parent to fork) still posts one.
-    failed = [s for s in env["adapter"].sent if s.startswith(f"⚠️ boomerang-wake failed {tid}")]
-    assert len(failed) == (1 if path == "bound" else 0), failed
+    # failure line. t_71436b28: nor does the bound; its one line says the wake was delivered.
+    lines = [s for s in env["adapter"].sent if "boomerang-wake" in s]
+    assert lines == ([f"boomerang-wake {tid}: no helper ran (this session was busy for 300 s); the wake was "
+                      "delivered here instead"] if path == "bound" else [])
     assert not any("boomerang.live_parent_no_fork" in s for s in env["adapter"].sent)
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim["outcome"] == "failed"

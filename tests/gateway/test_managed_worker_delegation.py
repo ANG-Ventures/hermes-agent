@@ -125,6 +125,7 @@ def test_managed_worker_delegates_through_an_owner_reserved_child(tmp_path):
 
 
 @pytest.mark.platforms("linux")
+@pytest.mark.slow_test(180, reason='two daemon boots around a delegated child: 43 s at load 150, past 60 s on CI')
 def test_owner_restart_mid_child_retires_the_child_and_never_replays_it(tmp_path):
     home, peer, url, env = _setup(tmp_path)
 

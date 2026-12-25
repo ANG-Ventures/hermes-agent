@@ -439,8 +439,9 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     (profile / ".env").write_text("SOME_TOOL_KEY=v1\nCLAUDE_ALR_KEY=v2\nKANBAN_OPERATOR_TOKEN=no\n", encoding="utf-8")
     (profile / "auth.json").write_text("{}", encoding="utf-8")
     monkeypatch.setenv("HERMES_KANBAN_LINEAGE", f"{card}:1")
-    env = stub_mod.loop_env(profile)
+    env, secrets = stub_mod.loop_env(profile)
     assert (env["SOME_TOOL_KEY"], env["CLAUDE_ALR_KEY"], env["HERMES_KANBAN_TASK"]) == ("v1", "v2", card)
+    assert secrets == ["CLAUDE_ALR_KEY", "SOME_TOOL_KEY"]             # the env file's names, none of the card's own
     assert env["TERMINAL_ENV"] == "local"
     assert not {"KANBAN_OPERATOR_TOKEN", "HERMES_KANBAN_OWNER_PID", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB",
                 "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_LINEAGE", "KANBAN_WORKER_PLACEMENT"} & set(env)
@@ -448,6 +449,128 @@ def test_the_whole_env_file_is_sent_and_board_authority_is_not(card, home, monke
     import tarfile
     with tarfile.open(fileobj=io.BytesIO(stub_mod.home_tar(profile))) as tar:
         assert set(tar.getnames()) == {"config.yaml", "SOUL.md"}      # neither .env nor auth.json
+
+
+# -- group 2b: what the loop's commands inherit (t_f66f431c) --------------------------------------------------------
+
+# The first host-loop canary's key families (t_1c1a3dba: 69 key names in a command's env), a setting that is no key,
+# one name the terminal's own scrub already withholds, and one the card's spawn values replace.
+_ENV_FILE = {
+    "CLAUDE_API_PROXY_F3_KEY": "s1", "HERMES_CLAUDE_BRIDGE_F3_API_KEY": "s2", "CPA_KEY": "s3", "KIMI_CODE_KEY": "s4",
+    "YUNWU_API_KEY": "s5", "CLAUDE_DUET_API_KEY": "s6", "GEMINI_BRIDGE_KEY": "s7", "OPENAI_ELR_KEY": "s8",
+    "CLAUDE_POOL_BASE_URL": "http://pool.invalid", "OPENAI_API_KEY": "s9", "GH_CALLER": "from-the-env-file"}
+_SENT_SECRETS = {k: v for k, v in _ENV_FILE.items() if k != "GH_CALLER"}
+# What the host's worker shell gives the loop's connection: there before the stub's first line, never sent.
+_HOST_OWN = {"GIT_AUTHOR_NAME": "Host Worker", "GIT_AUTHOR_EMAIL": "worker@host.invalid",
+             "GIT_COMMITTER_NAME": "Host Worker", "GIT_COMMITTER_EMAIL": "worker@host.invalid"}
+
+_HOST_LOOP = """
+import json, os, sys, time, types
+sys.path.insert(0, @REPO@)
+import hermes_cli
+from hermes_cli import kanban_loop_remote as r
+
+def loop():     # in place of the agent: a foreground and a background command through the terminal tool
+    from agent.secret_scope import get_secret
+    from terminal_backends import local_env_policy as policy
+    from tools.terminal_tool import terminal_tool
+    seen = {"results": [terminal_tool(command=@DUMP@ + " fg.json"),
+                        terminal_tool(command=@DUMP@ + " bg.json", background=True)]}
+    for _ in range(300):
+        if os.path.exists("bg.json"):
+            break
+        time.sleep(0.1)
+    for name in ("fg", "bg"):
+        with open(name + ".json", encoding="utf-8") as f:
+            seen[name] = json.load(f)
+    mark = getattr(policy, "LOOP_SECRET_NAMES_ENV", None)
+    seen["marked"] = os.environ.get(mark, "").split() if mark else []
+    seen["loop"] = {n: get_secret(n) for n in @NAMES@}
+    seen["home"] = os.environ["HERMES_HOME"]
+    with open(@OUT@, "w", encoding="utf-8") as f:
+        json.dump(seen, f)
+
+r.check_ready = lambda start: None      # the commit check: test_the_host_refuses_another_commit
+hermes_cli.main = types.SimpleNamespace(main=loop)
+r.main()
+"""
+
+
+@pytest.fixture
+def host_loop(card, home, tmp_path, monkeypatch):
+    """One run of the real loop-side ``main()`` under the real stub, with the agent replaced by two commands: what a
+    foreground and a background command's environment held, and what the loop process itself could still read."""
+    import base64
+    profile = home / "profiles" / "alpha"
+    (profile / ".env").write_text("".join(f"{k}={v}\n" for k, v in _ENV_FILE.items()), encoding="utf-8")
+    monkeypatch.setenv("GH_CALLER", "worker")
+    env, secrets = stub_mod.loop_env(profile)
+    start = {"commit": COMMIT, "task": card, "argv": [], "env": env, "secret_names": secrets, "profile": "alpha",
+             "home": base64.b64encode(stub_mod.home_tar(profile)).decode(), "slots": {}}
+    dump, out, script = tmp_path / "dump.py", tmp_path / "seen.json", tmp_path / "loop.py"
+    dump.write_text("import json, os, sys\nwith open(sys.argv[1] + '.tmp', 'w') as f:\n    json.dump(dict(os.environ), f)\n"
+                    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n", encoding="utf-8")    # whole before the loop sees it
+    script.write_text(_HOST_LOOP.replace("@REPO@", repr(str(REPO))).replace("@OUT@", repr(str(out)))
+                      .replace("@DUMP@", repr(f"{sys.executable} {dump}")).replace("@NAMES@", repr(sorted(_ENV_FILE))),
+                      encoding="utf-8")
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    host_env = {k: v for k, v in os.environ.items()
+                if not k.startswith(("HERMES_KANBAN_", "KANBAN_")) and k not in ("HERMES_HOME", "GH_CALLER")}
+    assert not set(_ENV_FILE) & set(host_env)           # the loop gets the env file's names from the stub alone
+    proc = subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env={**host_env, **_HOST_OWN, "HOME": str(host_home)})
+    try:
+        code = stub_mod.serve(proc, start, stub_mod.Stub(COMMIT))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    assert code == 0 and out.exists(), "the loop did not run its two commands"
+    seen = json.loads(out.read_text(encoding="utf-8"))
+    assert seen["home"].startswith(str(host_home / ".hermes-worker" / "runs")), seen["home"]
+    return seen
+
+
+def test_a_host_loops_command_inherits_no_name_the_stub_sent_as_a_secret(host_loop):
+    for command in (host_loop["fg"], host_loop["bg"]):
+        assert sorted(set(_SENT_SECRETS) & set(command)) == []
+        assert not [n for n in command if "LOOP_SECRET" in n]         # nor the list of their names
+
+
+def test_the_host_loop_itself_still_reads_every_secret_its_commands_do_not_get(host_loop):
+    """The model call's key is read in the loop process (``get_secret``): withheld from a command, not removed."""
+    assert host_loop["marked"] == sorted(_SENT_SECRETS)
+    assert {n: host_loop["loop"][n] for n in host_loop["marked"]} == _SENT_SECRETS
+
+
+def test_a_host_loops_command_keeps_the_hosts_and_the_cards_own_variables(host_loop):
+    """Git identity, home and PATH are the host's; the workspace and ``GH_CALLER`` are the card's spawn values, which
+    win over the env file's: none of them is marked as a secret."""
+    assert host_loop["marked"] and not set(host_loop["marked"]) & ({"GH_CALLER", "TERMINAL_CWD", *_HOST_OWN})
+    for command in (host_loop["fg"], host_loop["bg"]):
+        assert {k: command.get(k) for k in _HOST_OWN} == _HOST_OWN
+        assert command["GH_CALLER"] == "worker"
+        assert command["HERMES_KANBAN_WORKSPACE"] == os.environ["HERMES_KANBAN_WORKSPACE"]
+        assert command["HERMES_HOME"] == host_loop["home"]
+        assert command["HOME"] and command["PATH"]
+
+
+def test_a_declared_passthrough_name_still_reaches_a_host_loops_command(monkeypatch):
+    """As over ssh, where only ``terminal.env_passthrough`` and a loaded skill's declared names cross: a sent name one
+    of them declares is passed, every other sent name is withheld."""
+    from terminal_backends import env_passthrough
+    from terminal_backends.local import _make_run_env
+    from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
+    monkeypatch.setattr(env_passthrough, "_allowed_env_vars", set())
+    monkeypatch.setenv("SOME_TOOL_KEY", "v1")
+    monkeypatch.setenv("CPA_KEY", "s3")
+    assert {"SOME_TOOL_KEY", "CPA_KEY"} <= set(_make_run_env({}))    # no loop: the terminal is unchanged
+    monkeypatch.setenv(LOOP_SECRET_NAMES_ENV, "CPA_KEY SOME_TOOL_KEY")
+    assert not {"SOME_TOOL_KEY", "CPA_KEY", LOOP_SECRET_NAMES_ENV} & set(_make_run_env({}))
+    assert env_passthrough.register_env_passthrough(["SOME_TOOL_KEY"]) == []
+    run_env = _make_run_env({})
+    assert run_env.get("SOME_TOOL_KEY") == "v1" and "CPA_KEY" not in run_env
 
 
 def test_a_link_out_of_the_sent_files_is_skipped_and_named(card, home, tmp_path, capsys):

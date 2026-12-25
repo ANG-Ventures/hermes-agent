@@ -174,7 +174,8 @@ unless the wake needs human judgment.
   head and zero open P0/P1. Any miss surfaces it.
 - **Chat lines:** `[boomerang-wake] <card> — <Outcome>` (one per handled wake; read it, act only if
   wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
-  …)` → the original wake was re-surfaced; handle it like any wake.
+  …)` → the original wake was re-surfaced; handle it like any wake. `boomerang-wake <card>: no helper
+  ran (this session was busy for 300 s); the wake was delivered here instead` → nothing failed.
 - **Gateway restart:** a child killed by a restart is re-run once on the new boot, silently (one
   INFO line `redispatched after gateway restart` in the gateway log), when the card has not moved,
   its D-13 retry is unspent and the claim is inside `max_minutes`. That spends the retry: a failure

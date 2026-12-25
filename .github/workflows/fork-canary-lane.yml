@@ -4,9 +4,10 @@
 # Rules + rationale: scripts/hermes_parity/canary_lane.py. On a parity/upstream sync PR, parity-pr-check also
 # requires every fork fix/restore commit on the branch to add or update a registry row naming its test.
 #
-# On a parity/upstream sync PR a RED lane fails the check, so the lander, which reads failed jobs, sees it.
-# Elsewhere it is ADVISORY until the operator sets the repository variable FORK_CANARY_GATE=required: a RED lane
-# prints a warning and its JSON record, and the check stays green. With `required` a RED lane fails the check.
+# A RED lane fails the check on a parity/upstream sync PR (`parity-classify` decides, t_01e8acf0). Anywhere else it
+# is ADVISORY: it prints a warning and its JSON record, and the check stays green. Repository variable
+# FORK_CANARY_GATE: `required` = a RED lane fails the check everywhere; `advisory-all` = the kill switch, advisory
+# on sync PRs too; unset or any other value = the rule above.
 name: fork-canary-lane
 
 # path-filter-exempt: a registry `paths` glob can match any file, so every pull request runs the whole lane.
@@ -78,11 +79,14 @@ jobs:
           "$HERMES_PYTHON" -m scripts.hermes_parity canary-lane --group "$group" ${part:+--part "$part"} --jobs 4 --json canary-lane.json || rc=$?
           { echo "### fork canaries ($LANE), gate: $FORK_CANARY_GATE, exit $rc"; echo '```json'
             cat canary-lane.json || echo "no record: the lane did not finish"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          # only a plain "no" keeps a RED lane advisory: a classifier that fails must not hide it
-          sync=$("$HERMES_PYTHON" -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS") || true
-          if [ "$rc" != 0 ] && [ "$FORK_CANARY_GATE" != required ] && [ "$sync" = no ]; then
-            echo "::warning title=fork canaries ($LANE) RED::advisory; the failed ids are in this job's log and summary"
-            exit 0
+          if [ "$rc" != 0 ] && [ "$FORK_CANARY_GATE" != required ]; then
+            parity=no
+            [ "$FORK_CANARY_GATE" = advisory-all ] ||
+              parity=$("$HERMES_PYTHON" -m scripts.hermes_parity parity-classify --title "$TITLE" --head-ref "$HEAD_REF" --commits "$COMMITS")
+            if [ "$parity" != yes ]; then
+              echo "::warning title=fork canaries ($LANE) RED::advisory; the failed ids are in this job's log and summary"
+              exit 0
+            fi
           fi
           exit "$rc"
 
@@ -124,8 +128,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: every fork fix/restore commit on the sync branch adds or updates a registry row naming its test
+        # this job runs on sync PRs only, so only the kill switch makes it advisory
         # step level, not job level: a failed job would still show a red check while advisory
-        continue-on-error: ${{ vars.FORK_CANARY_GATE != 'required' }}
+        continue-on-error: ${{ vars.FORK_CANARY_GATE == 'advisory-all' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |

@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from scripts.hermes_parity import canary_lane, cli, parity_pr_check
 
@@ -373,41 +374,10 @@ def test_the_workflow_runs_every_part():
     assert sorted(set(lanes) - {f"files {part}" for part in parts}) == ["dir", "ptb"]
 
 
-def _workflow_step(job, name):
-    yaml = pytest.importorskip("yaml")
-    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
-    return next(step["run"] for step in jobs[job]["steps"] if step.get("name") == name)
-
-
-@pytest.mark.platforms("posix")
-@pytest.mark.parametrize("title, gate, lane_rc, step_rc", [
-    ("parity: upstream sync 2026-12-22 (NousResearch 8868ca7 into fork)", "advisory", 1, 1),
-    ("parity: upstream sync 2026-12-22 (NousResearch 8868ca7 into fork)", "advisory", 0, 0),
-    ("fix(gateway): one thing", "advisory", 1, 0),
-    ("fix(gateway): one thing", "required", 1, 1),
-    ("CLASSIFIER BROKEN", "advisory", 1, 1),
-])
-def test_a_red_lane_fails_the_check_of_a_sync_pr(tmp_path, title, gate, lane_rc, step_rc):
-    """The lander reads failed jobs: on a sync PR a RED lane must be one. The stand-in python answers for the lane and
-    passes parity-classify to the real one."""
-    python = tmp_path / "python"
-    python.write_text(
-        "#!/usr/bin/env bash\n"
-        f'[ "$3" = canary-lane ] && exit {lane_rc}\n'
-        '[ "$5" = "CLASSIFIER BROKEN" ] && exit 1\n'
-        f'cd "{REPO_ROOT}" && exec "{sys.executable}" "$@"\n', encoding="utf-8")
-    python.chmod(0o755)
-    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "HERMES_PYTHON": str(python), "LANE": "files 2/6",
-           "TITLE": title, "HEAD_REF": "some-branch", "COMMITS": "3", "FORK_CANARY_GATE": gate,
-           "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
-    proc = subprocess.run(["bash", "-e", "-c", _workflow_step("canary-lane", "run the canaries")], cwd=tmp_path, env=env,
-                          capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
-    assert proc.returncode == step_rc, proc.stdout + proc.stderr
-
-
 @pytest.mark.platforms("posix")
 def test_a_pull_request_with_an_unlisted_manifest_fails_and_names_the_line(tmp_path):
-    script = _workflow_step("scope", "every lane manifest is on the list")
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
+    script = next(s["run"] for s in jobs["scope"]["steps"] if s.get("name") == "every lane manifest is on the list")
     other = LANE_01.replace("lane-01", "lane-02-new")
     for rel, text in ((LANE_01, "[]"), (canary_lane.MANIFEST_LIST, f"# why\n{LANE_01}\n")):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -681,8 +651,42 @@ def test_parity_classifier_reads_the_conventions_past_syncs_used():
     assert parity_pr_check.is_parity_pr("Merge upstream parity into sync/upstream-x", "", 0)
     assert parity_pr_check.is_parity_pr("big", "feature/x", 1001)
     for title, head in (("deploy-parity: record lane", "fix/x"), ("fix(pool): pool_parity lint", "a/b"),
-                        ("test(parity): pin claude-apx label", "t/y")):
+                        ("test(parity): pin claude-apx label", "t/y"),
+                        # repair PRs after a sync: #1385, #1435, #1324
+                        ("Fix the deploy-grade reds since the parity merge (t_873fc84c)", "d/x"),
+                        ("fix: leftovers of the 2026-12-22 parity merge (t_b174d602)", "d/y"),
+                        ("tests: drop the row the parity merge made unreachable", "parity/fix-atomic-write")):
         assert not parity_pr_check.is_parity_pr(title, head, 5), title
+
+
+SYNC_PR = ("Upstream parity: merge NousResearch main at 8868ca718caa into the fork", "sync/upstream-parity-20261222", 10000)
+ORDINARY_PR = ("fix: leftovers of the 2026-12-22 parity merge", "daedalus/leftovers", 1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the workflow step's bash")
+@pytest.mark.parametrize("pr, gate, lane_rc, want, warns", [
+    (SYNC_PR, "advisory", 1, 1, False),
+    (ORDINARY_PR, "advisory", 1, 0, True),
+    (SYNC_PR, "advisory-all", 1, 0, True),
+    (ORDINARY_PR, "required", 1, 1, False),
+    (("", "", 0), "advisory", 1, 0, True),  # a push event has no PR fields
+    (SYNC_PR, "advisory", 0, 0, False),
+])
+def test_workflow_gate_blocks_a_red_lane_on_sync_prs_only(tmp_path, pr, gate, lane_rc, want, warns):
+    """Runs the workflow's own step body: only the canary run is faked, the PR classifier is the real one."""
+    root = Path(parity_pr_check.__file__).resolve().parents[2]
+    jobs = yaml.safe_load((root / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
+    step = next(s for s in jobs["canary-lane"]["steps"] if s.get("name") == "run the canaries")
+    fake = tmp_path / "python"
+    fake.write_text(f'#!/usr/bin/env bash\n[ "$3" = canary-lane ] && exit {lane_rc}\n'
+                    f'PYTHONPATH="{root}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    title, head, commits = pr
+    out = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True, env={
+        **os.environ, "HERMES_PYTHON": str(fake), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "LANE": "files 1/6",
+        "FORK_CANARY_GATE": gate, "TITLE": title, "HEAD_REF": head, "COMMITS": str(commits)}, check=False)
+    assert out.returncode == want, out.stdout + out.stderr
+    assert ("::warning" in out.stdout) is warns
 
 
 def test_only_fork_side_repair_commits_count(tmp_path):
