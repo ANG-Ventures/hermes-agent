@@ -13,3 +13,4 @@ docs/sync/review/canary-lanes-20261222/lane-10-hygiene-loop.json
 docs/sync/review/canary-lanes-20261222/lane-11-agent-builds.json
 docs/sync/review/canary-lanes-20261222/lane-11-bot-dm.json
 docs/sync/review/canary-lanes-20261222/lane-12-tool-sidecars.json
+docs/sync/review/canary-lanes-20261222/lane-13-client-gone.json
