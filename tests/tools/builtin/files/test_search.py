@@ -641,8 +641,8 @@ def test_a_readable_file_with_a_newline_in_its_name_is_found_by_its_real_name(tm
 def test_a_backend_that_drops_nul_bytes_fails_without_quoting_its_output(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
     home = tmp_path / ".hermes"
-    (home / "vault").mkdir(parents=True)
-    (home / "vault" / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
+    home.mkdir()
+    (home / "x.txt").write_text("needle SECRET\n", encoding="utf-8")
     ops = _lane_ops(monkeypatch, "shell", "t-dropnul")
     real = ops.shell.env.execute
 
