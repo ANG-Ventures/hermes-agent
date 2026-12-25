@@ -40,20 +40,30 @@ def test_refusal_names_the_status_and_count_it_saw(h):
 
 def test_seat_refusal_names_the_model_with_no_eligible_seat():
     with pytest.raises(SystemExit) as e:
-        probe.choose_seat({probe.FABLE: [], probe.OPUS: ["sub-vps-3"]}, probe.FABLE)
+        probe.choose_seat({probe.FABLE: [], probe.OPUS: ["sub-vps-3"]}, probe.FABLE, probe.OPUS)
     msg = str(e.value)
     assert f"no eligible seat for {probe.FABLE}" in msg and "--pinned-model" in msg
 
 
 def test_seat_is_eligible_for_both_models():
     elig = {"claude-sonnet-5": ["sub-vps-2", "sub-vps-11"], probe.OPUS: ["sub-vps-11"]}
-    assert probe.choose_seat(elig, "claude-sonnet-5") == "sub-vps-11"
+    assert probe.choose_seat(elig, "claude-sonnet-5", probe.OPUS) == "sub-vps-11"
 
 
 @pytest.mark.parametrize("pinned", [probe.FABLE, "claude-sonnet-5", "claude-haiku-5"])
 def test_expected_note_text_follows_the_pinned_model_label(pinned):
-    steps = {s[0]: s for s in probe.steps_for(pinned)}
+    steps = {s[0]: s for s in probe.steps_for(pinned, "claude-opus-9")}
     assert steps[1][1] == pinned and steps[3][3] == pinned
+    assert [steps[n][3] for n in (0, 1, 2)] == ["claude-opus-9"] * 3
     # the probe's stdlib label must equal the label the runtime renders into the note
     assert steps[1][4] == f"the user selected {runtime_label(pinned)}"
     assert steps[3][4] == f"{runtime_label(pinned)} restored"
+
+
+def test_the_default_slots_become_the_registrys_ids(tmp_path, monkeypatch):
+    """The defaults named retired ids, which the relay refuses (400 model_retired)."""
+    view = tmp_path / "model-slots.json"
+    view.write_text('{"slots": {"fable": "claude-fable-9", "opus": "claude-opus-9"}}', encoding="utf-8")
+    monkeypatch.setattr(rig, "PROD_SLOTS", view)
+    assert [rig.slot_id(m) for m in (probe.FABLE, probe.OPUS)] == ["claude-fable-9", "claude-opus-9"]
+    assert rig.slot_id("claude-sonnet-5") == "claude-sonnet-5"

@@ -46,6 +46,7 @@ from boomerang_v2_probe_replay import (  # noqa: E402  (sibling dev probe, not a
     _prompt_tokens,
     normalise,
     post,
+    slot_id,
 )
 
 SENTINEL_TOKEN = "7F3A"
@@ -194,7 +195,7 @@ def cmd_plan(a) -> int:
 
 def cmd_run(a) -> int:
     nonce = secrets.token_hex(6)
-    warm_body, final, plant_idx, extra = build_prefix(a.request, a.cut, a.plant_frac, a.model, nonce)
+    warm_body, final, plant_idx, extra = build_prefix(a.request, a.cut, a.plant_frac, slot_id(a.model), nonce)
     session = f"boomerang-inv4-{secrets.token_hex(6)}"
     headers = dict(extra, **{"x-hermes-session": session, "x-hermes-lane": "background"})
     warm_bytes = _dumps(warm_body)
@@ -293,7 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--framing", choices=("user", "ack"), default="user")
     pr.add_argument("--n", type=int, default=4)
     pr.add_argument("--plant-frac", type=float, default=0.4, help="plant depth as a fraction of the cut")
-    pr.add_argument("--model", default="claude-opus-5-5")
+    pr.add_argument("--model", default="opus")
     pr.add_argument("--url", default=DEFAULT_URL)
     pr.add_argument("--timeout", type=float, default=600)
     pr.set_defaults(func=cmd_run)

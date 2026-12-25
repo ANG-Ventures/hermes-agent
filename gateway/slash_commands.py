@@ -4272,7 +4272,7 @@ class GatewaySlashCommandsMixin(
             model = (
                 (model_cfg.get("default") if isinstance(model_cfg, dict) else None)
                 or runtime.get("model")
-                or "gpt-4o-mini"
+                or "gpt-6-luna"
             )
             return ContextCompressor(
                 model=model,

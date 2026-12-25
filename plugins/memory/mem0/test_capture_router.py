@@ -843,3 +843,18 @@ def test_router_config_error_names_first_missing_key_only_when_enabled():
     for key in RK:
         block = {**RK, "enabled": True, key: ""}
         assert cr.router_config_error({"mem0_capture_router": block}).key == f"mem0_capture_router.{key}"
+
+
+def test_build_router_without_a_model_sends_the_astra_slot(tmp_path):
+    """The default was an exact id the door stopped serving, so every primary call failed."""
+    ex = build_router_from_config({"mem0_capture_router": {
+        "enabled": True, "staging_dir": str(tmp_path / "s"), "staging_mode": True, **RK}})._extractor
+    ex._auth = lambda ref: "k"
+    sent = []
+
+    def http(url, body, headers, timeout):
+        sent.append(json.loads(body)["model"])
+        return json.dumps({"choices": [{"message": {"content": '{"candidates": []}'}}]})
+    ex._http = http
+    ex.extract("prompt", "u", "a")
+    assert sent == ["astra"]

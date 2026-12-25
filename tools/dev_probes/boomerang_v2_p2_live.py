@@ -243,7 +243,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("cache", "cost"):
         p = sub.add_parser(name)
-        p.add_argument("--model", default="claude-sonnet-5-5")
+        p.add_argument("--model", default="sonnet")
         p.add_argument("--prefix-tokens", type=int, default=210_000)
         p.add_argument("--toolsets", nargs="*", default=["file"])
         p.add_argument("--out", required=True)
@@ -251,6 +251,9 @@ def main():
     sub.choices["cost"].add_argument("--tasks", nargs="*")
     sub.choices["cost"].add_argument("--max-iterations", type=int, default=6)
     a = ap.parse_args()
+    from boomerang_v2_probe_replay import slot_id  # sibling dev probe, not a package
+
+    a.model = slot_id(a.model)
     _install_capture()
     {"cache": cmd_cache, "cost": cmd_cost}[a.cmd](a)
 

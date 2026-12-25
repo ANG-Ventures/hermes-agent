@@ -3223,7 +3223,7 @@ def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
     if custom_base.lower().startswith(_CODEX_AUX_BASE_URL.lower()):
         return None, None
     from hermes_cli.model_registry import slot_resolve
-    model = slot_resolve(_read_main_model_for_aux() or "gpt-4o-mini")[0]
+    model = slot_resolve(_read_main_model_for_aux() or "gpt-6-luna")[0]
     logger.debug("Auxiliary client: custom endpoint (%s, api_mode=%s)", model, custom_mode or "chat_completions")
     _clean_base, _dq = _extract_url_query_params(custom_base)
     _extra = {"default_query": _dq} if _dq else {}
