@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import logging
 import time
+from typing import Any
 
 from cron import store_health
 from cron.constants import is_recurring
@@ -32,7 +33,7 @@ def _log_tick_yield_once(reason: str) -> None:
 
 
 def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None,
-         headless: bool = False, lane="all", report=None, scan_report=None, named_rows_only: bool = False):
+         headless: bool = False, lane="all", report=None, scan_report=None, named_rows_only=False):
     """``lane`` (cron/lanes.py): ``"all"`` (default, both lanes), ``"agent"`` or ``"script"``.
     ``report``: optional callable that receives exactly one ``cron.lanes.TickOutcome`` per call
     that returns. ``scan_report``: optional callable that receives the lane this tick holds the
@@ -163,6 +164,17 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     _sched._maybe_reap_dead_owners()
 
 
+def _due_scan_kwargs(scan_lane: str, named_rows_only: bool) -> dict[str, Any]:
+    """The due scan's arguments: only what differs from its defaults."""
+    from hermes_cli import studio_agent_pause
+    scan: dict[str, Any] = {} if scan_lane == "all" else {"lane": scan_lane}
+    if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
+        scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
+    if named_rows_only:
+        scan["named_rows_only"] = True
+    return scan
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
     headless: bool = False, lane: str = "all", report=lambda _outcome: None, scan_report=None,
@@ -239,13 +251,7 @@ def _tick_admitted(
             except Exception as _wt_exc:
                 _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
-        from hermes_cli import studio_agent_pause
-        _scan = {} if scan_lane == "all" else {"lane": scan_lane}
-        if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
-            _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
-        if named_rows_only:
-            _scan["named_rows_only"] = True
-        due_jobs = _sched.get_due_jobs(**_scan)
+        due_jobs = _sched.get_due_jobs(**_due_scan_kwargs(scan_lane, named_rows_only))
         report(TickOutcome.ADMITTED)
         # LOUD missed one-shot notices (fork #1087): a one-shot past its grace window is reported
         # to its delivery target instead of silently expiring.

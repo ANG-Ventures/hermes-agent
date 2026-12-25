@@ -10,9 +10,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-import cron.jobs as jobs
-import cron.scheduler as scheduler
-from cron import runs_on
+from cron import jobs, runs_on, scheduler
 from fabric.contracts import wire
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -104,6 +102,27 @@ def test_an_unreadable_registry_never_moves_a_row_to_a_second_computer(rig):
         (home / rel).write_text("{", encoding="utf-8")
     assert rig.due("mac-studio-m3u", home) == []
     assert rig.due("msa2-1", home) == ["named"]
+
+
+def test_a_malformed_registry_entry_reads_as_absent(rig, caplog):
+    home = rig.store("shared", [row("plain"), row("named", runs_on="msa2-1"), row("board-job", runs_on="coordinator")])
+    hosts = {**HOSTS, "ci-box": "active", "mac-studio": {"aliases": "studio", "lifecycle": "active"}}
+    (home / runs_on.HOSTS_REL).write_text(json.dumps({"hosts": hosts}), encoding="utf-8")
+    for role in ("on", {"enabled": True, "chain": "msa2-1"}):
+        (home / runs_on.ROLES_REL).write_text(json.dumps({"roles": {"coordinator": role}}), encoding="utf-8")
+        assert rig.due("mac-studio", home) == ["plain"]
+        assert rig.due("msa2-1", home, named_rows_only=True) == ["named"]
+    assert "malformed entries, read as absent: ci-box" in caplog.text
+
+
+@pytest.mark.parametrize("registry", ["an alias", "no file"])
+def test_a_row_whose_host_is_not_in_the_registry_says_so_once(rig, caplog, registry):
+    owner = "studio" if registry == "an alias" else "mac-studio"
+    home = rig.store("shared", [row("lost", runs_on=owner)])
+    if registry == "no file":
+        (home / runs_on.HOSTS_REL).unlink()
+    assert rig.due("mac-studio-m3u", home) == rig.due("mac-studio-m3u", home) == []
+    assert [r.getMessage().endswith(f": {owner}") for r in caplog.records if "not a host id" in r.getMessage()] == [True]
 
 
 def test_a_value_that_is_not_a_host_id_reads_as_unset(rig):
