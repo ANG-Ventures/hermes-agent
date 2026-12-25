@@ -827,7 +827,7 @@ function ReviewRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex gap-3">
       <span className="w-24 shrink-0 text-muted-foreground">{label}</span>
-      <span className="flex-1 break-words">{value}</span>
+      <span className="min-w-0 flex-1 break-words">{value}</span>
     </div>
   );
 }
