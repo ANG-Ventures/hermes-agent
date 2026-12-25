@@ -390,12 +390,14 @@ gateway:
 ```
 
 - Any message, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
-  So does input from the desktop app, web dashboard or CLI.
+  So does input from the desktop app, web dashboard, CLI or API server. What a client sends by itself does not count, and
+  neither does a request that was refused. Opening a chat in the terminal or web dashboard without typing does not count.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
 - Open questions are kept in memory: a restart forgets them. If a gateway on the host restarted, reconnected or
   stopped reporting since the question, nothing is sent.
 - Nothing is sent either while a gateway runs a platform that cannot report every inbound event. Discord, Telegram,
-  Matrix, the API server and webhooks can; Discord cannot while the bot is in a voice channel. Discord, Telegram and
+  Matrix, the API server and webhooks can; Discord cannot while the bot is in a voice channel,
+  and Telegram cannot in [webhook mode](telegram.md#webhook-mode). Discord, Telegram and
   Matrix each need an id in `owner_ids` if a gateway uses them.
 - Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
   nothing is sent.

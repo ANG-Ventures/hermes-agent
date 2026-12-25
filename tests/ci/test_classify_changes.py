@@ -302,6 +302,10 @@ CASES = {
         ["scripts/desktop-update/ui.html"],
         _lanes(os_tests=True, windows_arm64=True, python=True, frontend=True, desktop_updater=True, e2e_desktop_update=True, desktop=True),
     ),
+    # tests-js/owner-reach-client-polls.test.ts compares it with the clients' timers.
+    "owner reach request list → python + frontend": (
+        ["gateway/owner_reach_requests.py"], _lanes(python=True, frontend=True, scan=True),
+    ),
     # tests-js/desktop-build-cache-inputs.test.mjs checks the key owner against the Node graph.
     "desktop cache key owner → python + frontend": (
         ["scripts/ci/desktop_build_cache.py"], _lanes(python=True, frontend=True, scan=True),

@@ -79,7 +79,7 @@ def ask_session_client(session_id, params, *, timeout):
     reconnecting viewer, for the same reason."""
     import time
 
-    from gateway.session_server_requests import _DECLINE_CODES, ask_transport
+    from gateway.session_server_requests import DECLINE_CODES, ask_transport
     from tools.context import is_interrupted
     found = _find_live(session_id)
     if found is None:
@@ -96,7 +96,7 @@ def ask_session_client(session_id, params, *, timeout):
                                       cancelled=is_interrupted, timeout=remaining)
         if result is not None:
             return result
-        if error is not None and error.get("code") not in _DECLINE_CODES:
+        if error is not None and error.get("code") not in DECLINE_CODES:
             return {"ok": False, "error": str(error.get("message") or "the window refused the request")}
         if error is None:
             return None  # stopped, out of time, or disconnected while it may still be acting

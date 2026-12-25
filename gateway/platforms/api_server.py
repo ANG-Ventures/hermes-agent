@@ -111,6 +111,7 @@ except ImportError:
 
 from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
+from gateway.owner_reach import reports_admitted
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
 from gateway.platforms import api_server_drain as _api_drain, docker_media_paths as _docker_media
@@ -1061,7 +1062,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     # restored — what next?", so a resumed turn should complete the interrupted work rather than acknowledge
     # (#57056).
     interactive_resume: bool = False
-    intake_age = 0.0  # ``owner_intake_middleware`` sees every request
+    intake_age = 0.0  # ``_check_auth`` reports every request it lets in
     # Opt-in cap (chars) on tool outputs / tool-call arguments in the stored /v1/responses
     # transcript; 0 = store verbatim (gateway.api_server.history_tool_output_max_chars, #82513).
     _history_tool_output_max_chars: int = 0
@@ -1460,6 +1461,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                        "code": "gateway_auth_failed"}},
             status=401)
 
+    @reports_admitted
     def _check_auth(self, request: web.Request) -> Optional[web.Response]:
         """Validate the Bearer token; None when OK, else a 401. The no-key branch (connect()
         refuses to start without API_SERVER_KEY) exists for tests/manual wiring on the default
@@ -1469,10 +1471,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if not expected_key:
             if not (profile and profile != "default"):
                 return None
-            logger.warning(
-                "API server rejected request for profile %r: no profile-scoped "
-                "API_SERVER_KEY is configured; %s",
-                profile, self._request_audit_log_suffix(request))
+            logger.warning("API server rejected request for profile %r: no profile-scoped API_SERVER_KEY is configured; %s",
+                           profile, self._request_audit_log_suffix(request))
             return self._auth_failed_response()
         if secrets_match(bearer_token(request.headers.get("Authorization", "")), expected_key):
             return None
@@ -3942,8 +3942,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 retryable=False)
             return False
         try:
-            from gateway.platforms.api_server_config_guard import config_unavailable_middleware, owner_intake_middleware
-            mws = [mw for mw in (owner_intake_middleware, config_unavailable_middleware, self._make_profile_prefix_middleware(),
+            from gateway.platforms.api_server_config_guard import config_unavailable_middleware
+            mws = [mw for mw in (config_unavailable_middleware, self._make_profile_prefix_middleware(),
                                  cors_middleware, body_limit_middleware, security_headers_middleware) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
             assert self._app is not None

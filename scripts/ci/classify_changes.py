@@ -135,6 +135,7 @@ _DOCS_APP = "apps/docs/"
 # key owner is checked by tests-js/desktop-build-cache-inputs.test.mjs against the Node graph.
 # Every package's vitest config loads the worker-slot pool; tests-js covers it.
 _FRONTEND_FILES = {
+    "gateway/owner_reach_requests.py",  # tests-js/owner-reach-client-polls.test.ts reads it
     "scripts/desktop-update/ui.html",
     "scripts/ci/desktop_build_cache.py",
     "scripts/ci/oxlint-check.mjs",
