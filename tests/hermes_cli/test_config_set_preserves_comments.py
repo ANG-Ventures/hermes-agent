@@ -190,3 +190,12 @@ def test_set_replaces_a_quoted_value_that_contains_a_hash(_isolated_hermes_home)
     config.write_text("updates:\n  parked_branch_strategy: 'x # y'  # why\n", encoding="utf-8")
     set_config_value("updates.parked_branch_strategy", "switch")
     assert config.read_text(encoding="utf-8") == "updates:\n  parked_branch_strategy: switch  # why\n"
+
+
+def test_set_edits_in_place_in_a_file_only_the_shared_yaml_policy_accepts(_isolated_hermes_home):
+    """The in-place edit composes with ``hermes_yaml``, the policy the config loader reads by. ruamel's own 1.2
+    composer refuses this list, and the write then re-renders lines nobody asked to change."""
+    text = 'custom_note: ["x":1]\nagent:\n  reasoning_effort:   medium  # why\n'
+    _write(_isolated_hermes_home, text)
+    set_config_value("agent.reasoning_effort", "high")
+    assert _cfg(_isolated_hermes_home).read_text(encoding="utf-8") == text.replace("medium", "high")

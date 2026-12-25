@@ -109,6 +109,8 @@ def default_entries() -> list:
     """Catalog entries marked default that this OS and this Hermes can run (live catalog, else in-tree);
     none on the fork (``INSTALL_CATALOG_DEFAULTS``).
     The tier is checked here too: the live/in-tree merge can carry ``default`` onto a community entry."""
+    if not INSTALL_CATALOG_DEFAULTS:
+        return []  # before the load: a stale cache makes it a network read
     from hermes_cli.plugin_catalog import load_catalog_live
     return _filter_defaults(load_catalog_live())
 

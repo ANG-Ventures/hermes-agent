@@ -29,6 +29,9 @@ _CLEANUPS = {}
 # (not the timed-out rung's own, already spent, budget). A loaded host needs more than 50 ms.
 _REAP_GRACE = 5.0
 _STDERR_TAIL = 300
+# The request's shape. The parent loaded this module at worker boot, its child reads the checkout as it is now:
+# raise this when a request field changes meaning or becomes required. A request without one is format 1.
+_REQUEST_FORMAT = 1
 
 
 def _label(value):
@@ -148,7 +151,7 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
         # child and the payload on stdin never reaches it. The judge child never owes
         # that tail (and has no budget for it); the gateway unit already sets this.
         env['HERMES_DISABLE_LAZY_INSTALLS'] = '1'
-        payload = json.dumps(dict(route=route, messages=messages, max_tokens=max_tokens,
+        payload = json.dumps(dict(format=_REQUEST_FORMAT, route=route, messages=messages, max_tokens=max_tokens,
                                   affinity_scope=get_affinity_scope(), conversation=get_conversation_context(),
                                   session_id=_runtime_main_value('session_id'),
                                   cache_scope=_runtime_main_value('cache_scope'))).encode('utf-8')
@@ -190,6 +193,7 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
                     outcome = json.loads(out)
                     if not isinstance(outcome, dict) or outcome.get('category') not in {
                         'ok', 'unavailable', 'timeout', 'invalid_output', 'configuration', 'request_error',
+                        'version_mismatch',
                     } or (outcome.get('category') == 'ok' and not isinstance(outcome.get('content'), str)):
                         outcome = dict(category='worker_error')
                 from agent.aux_accounting import replay_aux_accounting
@@ -262,6 +266,7 @@ def judge_chain(policy, system_prompt, prompt, max_tokens, parse, cancel_check=N
         last_category = category
         # cleanup_pending: a reap still owed (ours, or another judge's for this home) is
         # an unavailable rung, not a verdict; the next rung runs while budget remains.
+        # version_mismatch: every rung's child reads the same moved checkout, so stop.
         if category not in {'unavailable', 'timeout', 'invalid_output', 'configuration', 'worker_error',
                             'cleanup_pending'}:
             break
@@ -269,6 +274,12 @@ def judge_chain(policy, system_prompt, prompt, max_tokens, parse, cancel_check=N
 
 
 def _worker(payload):
+    theirs = payload.get('format', 1)
+    if theirs != _REQUEST_FORMAT:
+        # stderr too: a parent older than this category reports a worker_error with the stderr tail.
+        print(f'goal judge version_mismatch: request format {theirs}, this checkout reads {_REQUEST_FORMAT}; '
+              'the checkout moved under the worker', file=sys.stderr)
+        return dict(category='version_mismatch')
     from agent.aux_accounting import capture_aux_accounting
     from agent.auxiliary_client import scoped_runtime_main
     from agent.portal_tags import (

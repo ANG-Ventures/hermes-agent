@@ -543,7 +543,7 @@ class GatewaySecondaryReconnectMixin:
                                             first: _DeferredFirstStart) -> None:
         from dataclasses import replace
         from gateway.platform_registry import platform_registry
-        from gateway.run import _profile_runtime_scope
+        from gateway.run import _profile_runtime_scope, _reconnect_backoff
         current = asyncio.current_task()
         try:
             # One install at a time with every other boot install (a lazy install refuses after 10 s on the
@@ -560,7 +560,19 @@ class GatewaySecondaryReconnectMixin:
                 return  # retired, unserved or replaced meanwhile: its result is not used
             if not deps_ok:
                 self._release_secondary_reconnect_slot(profile_name, platform, current)
-                self._note_unbuilt_secondary_platform(profile_name, platform, False)  # as boot's inline failure
+                with _profile_runtime_scope(first.profile_home, hydrate_secrets=False):
+                    heals = self._adapter_may_heal(platform, first.config, False)
+                if not heals:
+                    self._note_unbuilt_secondary_platform(profile_name, platform, False)  # as boot's inline failure
+                    return
+                # As the launch profile's (t_ea52c190): the install can succeed once another process lets go of
+                # the dependency lock. After a back-off, so the retry does not run beside the next boot install.
+                logger.warning("[MULTIPLEX] Profile '%s': the dependency install for %s failed; retrying in the "
+                               "background", profile_name, platform.value)
+                self._mark_adapter_unavailable(
+                    f"{profile_name}:{platform.value}", platform, retrying=True, needs_attention=True)
+                self._schedule_secondary_profile_reconnect(
+                    profile_name, platform, None, delay=_reconnect_backoff(1, platform))
                 return
             await self._run_secondary_profile_reconnect(profile_name, platform, None,
                                                         first_start=replace(first, deps_ok=True))

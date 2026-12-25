@@ -178,3 +178,24 @@ def test_the_token_counter_prices_what_is_sent():
             {**plain, "content": content})
     for ignored in ("", None, ["x"]):  # shapes the host does not substitute
         assert count_message_tokens(_tool(long, ignored)) == count_message_tokens({**plain, "content": long})
+
+
+def test_two_merged_assistant_rows_send_both_texts():
+    """The first row's sidecar replays in place of the merged ``content``: the second row's text never went out."""
+    from plugins.context_engine.lcm.engine import _merge_adjacent_assistant_messages
+
+    first = {"role": "assistant", "content": "one", "api_content": "one, as sent"}
+    merged = _merge_adjacent_assistant_messages([first, {"role": "assistant", "content": "two"}])
+    assert _sent(merged) == ["one, as sent\ntwo"]
+    assert first["api_content"] == "one, as sent", "the caller's row was mutated"
+
+
+def test_a_sidecar_stamped_after_the_row_was_cached_is_sent(tmp_path):
+    """Prism 4fd3aaf48231: the host stamps ``api_content`` once the turn has run; the cached replay kept the old one."""
+    engine = _engine(tmp_path)
+    rows = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "ok"}]
+    engine._ingest_messages([dict(row) for row in rows])
+    rows[0]["api_content"] = "go\n\n[context added for this turn]"
+    assert _sent(engine._ingest_messages([dict(row) for row in rows]))[0] == rows[0]["api_content"]
+    rows.append({"role": "user", "content": "more"})
+    assert _sent(engine._ingest_messages([dict(row) for row in rows]))[0] == rows[0]["api_content"]

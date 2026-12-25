@@ -193,7 +193,7 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
         # is not this gateway now. Replace it, so one captured there never opens this gateway; the
         # tabs sign in again once the Webapp is back.
         try:
-            browser_session_token(home, rotate=True)
+            await asyncio.to_thread(browser_session_token, home, rotate=True)
         except OSError as write_error:
             logger.warning("Could not replace the Webapp's browser credential: %s", write_error)
         fallback = await _start_private_listener(run_api, runner)

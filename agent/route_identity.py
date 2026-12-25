@@ -504,6 +504,8 @@ def _persist_note(agent: Any, s: Any, note: str) -> None:
     if db is not None:
         if agent._flush_messages_to_session_db(messages, getattr(s, "conversation_history", None)) is False:
             raise TranscriptWriteFailed("route note: session flush failed")
+    from agent.usage_anchor import reanchor_after_note
+    reanchor_after_note(agent, messages)
 
 
 def _observed_tier(agent: Any, known_obs: Optional[Tuple[str, str]], requested: str) -> Optional[Tuple[str, str]]:

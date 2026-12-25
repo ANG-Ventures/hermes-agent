@@ -659,6 +659,25 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     return undo
 
 
+#: Set by a caller whose fork may only call these names (gateway/session_ask.py); None = the leaf policy.
+FORK_TOOL_ALLOWLIST: contextvars.ContextVar[Optional[frozenset]] = contextvars.ContextVar(
+    "fork_tool_allowlist", default=None)
+#: The one thing the allow-list may add to a leaf's own set (children lose the whole kanban toolset): board reads.
+_ALLOWLIST_BOARD_READS = frozenset({"kanban_show", "kanban_attachments", "kanban_attachment_read"})
+
+
+def install_fork(child: Any, parent: Any) -> None:
+    """:func:`apply_fork_overlay`, then the caller's allow-list: every other name is denied like a leaf-denied one.
+    The request bytes do not change (t_ca2719f5)."""
+    apply_fork_overlay(child, parent)
+    allowed = FORK_TOOL_ALLOWLIST.get()
+    if allowed is None:
+        return
+    schema_names = {t["function"]["name"] for t in child.tools if isinstance(t, dict) and "function" in t}
+    child.valid_tool_names = allowed & (set(child.valid_tool_names or ()) | (schema_names & _ALLOWLIST_BOARD_READS))
+    child._fork_denied_tool_names = frozenset(schema_names - child.valid_tool_names)
+
+
 def revert_fork_overlay(child: Any, undo: Dict[str, Any]) -> None:
     for attr, value in undo.items():
         setattr(child, attr, value)

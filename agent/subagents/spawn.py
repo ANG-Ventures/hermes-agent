@@ -2346,7 +2346,7 @@ def _build_child_agent(
     )
     if mode == "fork":
         # _apply_child_cache_ttl and _regate_inherited_child_tier are SKIPPED: both rewrite request bytes.
-        _fork.apply_fork_overlay(child, parent_agent)
+        _fork.install_fork(child, parent_agent)
         _parent_fp = _fork.request_fingerprint(parent_agent)
         _diff = [k for k, v in _fork.request_fingerprint(child).items() if v != _parent_fp[k]]
         _no_key = getattr(child, "_bridge_fork_key_missing", False) is True   # t_39f96e9c

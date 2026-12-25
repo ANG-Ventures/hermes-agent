@@ -506,7 +506,7 @@ def host_loop(card, home, tmp_path, monkeypatch):
     monkeypatch.setenv("GH_CALLER", "worker")
     env, secrets = stub_mod.loop_env(profile)
     start = {"commit": COMMIT, "task": card, "argv": [], "env": env, "secret_names": secrets, "profile": "alpha",
-             "home": base64.b64encode(stub_mod.home_tar(profile)).decode(), "slots": {}}
+             "home": base64.b64encode(stub_mod.home_tar(profile)).decode(), "slots": {}, "registry": ""}
     dump, out, script = tmp_path / "dump.py", tmp_path / "seen.json", tmp_path / "loop.py"
     dump.write_text("import json, os, sys\nwith open(sys.argv[1] + '.tmp', 'w') as f:\n    json.dump(dict(os.environ), f)\n"
                     "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n", encoding="utf-8")    # whole before the loop sees it
@@ -540,8 +540,8 @@ def test_a_host_loops_command_inherits_no_name_the_stub_sent_as_a_secret(host_lo
 
 def test_the_host_loop_itself_still_reads_every_secret_its_commands_do_not_get(host_loop):
     """The model call's key is read in the loop process (``get_secret``): withheld from a command, not removed."""
-    assert host_loop["marked"] == sorted(_SENT_SECRETS)
-    assert {n: host_loop["loop"][n] for n in host_loop["marked"]} == _SENT_SECRETS
+    assert sorted(host_loop["marked"]) == sorted([*_SENT_SECRETS, "HERMES_USAGE_REGISTRY"])
+    assert {n: host_loop["loop"][n] for n in _SENT_SECRETS} == _SENT_SECRETS
 
 
 def test_a_host_loops_command_keeps_the_hosts_and_the_cards_own_variables(host_loop):
@@ -698,6 +698,88 @@ def test_the_per_run_home_marks_the_same_cache_breakpoints_as_the_profile(card, 
     own = request(profile)
     assert str(own).count("'cache_control': {'type': 'ephemeral', 'ttl': '1h'}") == 2
     assert request(kanban_loop_remote.make_home(sent[0], tmp_path / "runs")) == own
+
+
+# The fleet's lane plugins are not in this repo. As theirs does, this one offers ``claude-alr`` only where a readable
+# registry has a row that serves it, and refuses the name by that rule everywhere else.
+_LANE_PLUGIN = """
+import json, os
+from pathlib import Path
+from providers import register_provider
+from providers.base import ProviderProfile
+path = os.environ.get("HERMES_USAGE_REGISTRY") or Path.home() / ".hermes" / "config" / "usage-registry.json"
+try:
+    rows = json.loads(Path(path).read_text(encoding="utf-8"))["subs"]
+except OSError:
+    rows = []
+if any(row.get("studio_apx_url") for row in rows):
+    register_provider(ProviderProfile(name="claude-alr", api_mode="anthropic_messages", auth_type="api_key",
+                                      env_vars=("LANE_KEY",), base_url=@DOOR@))
+    from hermes_cli import model_normalize
+    model_normalize._MATCHING_PREFIX_STRIP_PROVIDERS |= {"claude-alr"}      # ``claude-alr/opus`` is this lane's ``opus``
+"""
+
+_REAL_START = """
+import os, sys
+os.environ["HOME"] = @HOME@
+for name in [n for n in os.environ if n.startswith(("HERMES_", "KANBAN_"))]:
+    del os.environ[name]
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_loop_remote as r
+r.check_ready = lambda start: None      # the commit check: test_the_host_refuses_another_commit
+r.main()
+"""
+
+
+def test_a_host_loops_own_start_reaches_the_profiles_lane_with_cache_markers(card, home, tmp_path, monkeypatch, capfd):
+    """Both real halves, ``hermes_cli.main`` included, up to the first model request. On a host that declares no lanes
+    itself the loop ended before it: "Unknown provider 'claude-alr'" (t_a56f6ef2)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    asked = []
+
+    class Door(BaseHTTPRequestHandler):
+        def do_POST(self):
+            asked.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            body = b'{"type": "error", "error": {"type": "authentication_error", "message": "enough"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    door = HTTPServer(("127.0.0.1", 0), Door)
+    threading.Thread(target=door.serve_forever, daemon=True).start()
+    profile, host_home, script = home / "profiles" / "alpha", tmp_path / "host-home", tmp_path / "loop.py"
+    host_home.mkdir()
+    (profile / "config.yaml").write_text("model:\n  default: claude-alr/opus\n  provider: claude-alr\n", encoding="utf-8")
+    (profile / ".env").write_text("LANE_KEY=lane-key-for-this-test\n", encoding="utf-8")
+    lane = profile / "plugins" / "model-providers" / "claude-alr"
+    lane.mkdir(parents=True)
+    (lane / "__init__.py").write_text(
+        _LANE_PLUGIN.replace("@DOOR@", repr(f"http://127.0.0.1:{door.server_port}/anthropic")), encoding="utf-8")
+    (home / "config").mkdir(exist_ok=True)
+    (home / "config" / "model-slots.json").write_text('{"slots": {"opus": "claude-opus-5-6"}}', encoding="utf-8")
+    registry = tmp_path / "usage-registry.json"
+    registry.write_text('{"subs": [{"key": "local", "studio_apx_url": "http://127.0.0.1:9"}]}', encoding="utf-8")
+    monkeypatch.setenv("HERMES_USAGE_REGISTRY", str(registry))
+    script.write_text(_REAL_START.replace("@HOME@", repr(str(host_home))).replace("@REPO@", repr(str(REPO))),
+                      encoding="utf-8")
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: [sys.executable, str(script)])
+    monkeypatch.setattr(sys, "argv", ["stub", "-p", "alpha", "--cli", "chat", "-q", "work the card"])
+    try:
+        stub_mod.main()
+    finally:
+        door.shutdown()
+        door.server_close()
+    log = "".join(capfd.readouterr())
+    assert "Unknown provider" not in log and asked, log[-3000:]
+    path, body = asked[0]
+    assert (path.split("?")[0], body["model"]) == ("/anthropic/v1/messages", "claude-opus-5-6")
+    assert "cache_control" in json.dumps(body)
 
 
 def test_one_connection_names_the_commit(monkeypatch, tmp_path):

@@ -75,8 +75,9 @@ _FIRE_SAMPLE_BUDGET_S = 2.0
 _DECISION_LOCK_S = 0.1  # commit-vs-stand-down lock: held only for a flag check
 # Bound on the pre-``os._exit`` drain of the async file-log queue (both watchdogs).
 _LOG_DRAIN_S = 1.0
-# Thread and frame counts for the Python-rendered stacks, the same counts faulthandler's file copy
-# stops at: the stderr copy then grows with these caps, not with how many threads the gateway runs.
+# Thread and frame counts for the stderr copy's Python-rendered stacks, the same counts faulthandler
+# stops at: that copy then grows with these caps, not with how many threads the gateway runs. The
+# file copy's Python-rendered section has the frame cap only.
 _STDERR_STACK_THREADS = 100
 _STDERR_STACK_FRAMES = 100
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
@@ -751,7 +752,8 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
                          loop_thread_id: Optional[int] = None,
                          loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
     """Best-effort metadata + all-thread stack dump before hard-exit: the file copy via
-    faulthandler plus ``loop``'s task stacks (``_format_asyncio_tasks``), then the stderr copy rendered in Python (``_format_thread_stacks``).
+    faulthandler plus ``loop``'s task stacks (``_format_asyncio_tasks``) and every thread rendered in Python
+    (``_format_thread_stacks``), then the stderr copy, rendered in Python and capped.
 
     ``loop_thread_id`` names the monitored event loop's thread, whose own stack is written before
     the all-threads dump: that dump does not say which thread runs the loop, which is the first
@@ -780,6 +782,10 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
             fh.write(_format_asyncio_tasks(loop))
         except Exception:
             fh.write("(asyncio task dump failed)\n")
+        fh.flush()
+        # faulthandler stops at 100 threads, newest first: the four shutdown dumps of 2026-12-24 all missed
+        # the thread that hung (t_b3762cd4).
+        fh.write(_format_thread_stacks(limit=None))
         fh.write("--- end dump ---\n")
         fh.flush()
     with contextlib.suppress(Exception):  # stderr too: journald/launchd get it if disk is wedged
@@ -791,7 +797,7 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
         # Not faulthandler: it writes with the GIL held, so a full supervisor pipe would freeze
         # every thread, the deadline that bounds this worker included. Python stream writes
         # release the GIL while they block (#148853).
-        sys.stderr.write(_format_thread_stacks())
+        sys.stderr.write(_format_thread_stacks(_STDERR_STACK_THREADS))
         sys.stderr.flush()
 
 
@@ -808,17 +814,17 @@ def _format_frame_stack(frame: Any) -> str:
     return "".join(reversed(lines))
 
 
-def _format_thread_stacks() -> str:
-    """Every thread's stack (``_format_frame_stack``) for the stderr copy, at most
-    ``_STDERR_STACK_THREADS`` threads, like the file copy's faulthandler dump. Never raises."""
+def _format_thread_stacks(limit: Optional[int] = _STDERR_STACK_THREADS) -> str:
+    """Every thread's stack (``_format_frame_stack``), at most ``limit`` threads (None: all of them).
+    Never raises."""
     try:
         frames = sys._current_frames()
         names = {thread.ident: thread.name for thread in threading.enumerate()}  # one snapshot
         out = ["--- Python thread stacks (innermost frame last) ---\n"]
-        for ident, frame in itertools.islice(frames.items(), _STDERR_STACK_THREADS):
+        for ident, frame in itertools.islice(frames.items(), limit):
             out.append(f"\nThread {ident:#x} ({names.get(ident)}):\n" + _format_frame_stack(frame))
-        if len(frames) > _STDERR_STACK_THREADS:
-            out.append(f"\n({len(frames) - _STDERR_STACK_THREADS} more threads not shown)\n")
+        if limit is not None and len(frames) > limit:
+            out.append(f"\n({len(frames) - limit} more threads not shown)\n")
         return "".join(out)
     except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
         return f"(thread stacks unavailable: {type(exc).__name__})\n"

@@ -9,7 +9,7 @@ import pytest
 
 from hermes_cli.codex_models import DEFAULT_CODEX_MODELS
 from hermes_cli.fast_mode_contracts import ULTRAFAST_CAPABILITY_CONTRACT, ULTRAFAST_NOT_SUPPORTED
-from hermes_cli.models import resolve_fast_mode_overrides
+from hermes_cli.models import resolve_fast_mode_capability, resolve_fast_mode_overrides
 from hermes_cli.models_catalog_static import _OPENAI_ULTRAFAST_MODELS, _PROVIDER_MODELS
 
 
@@ -43,3 +43,11 @@ def test_every_gpt6_catalog_model_has_an_ultrafast_decision(model):
         f"{model}: add it to ULTRAFAST_CAPABILITY_CONTRACT (+ _OPENAI_ULTRAFAST_MODELS) or to "
         "ULTRAFAST_NOT_SUPPORTED with a reason, never both and never neither"
     )
+
+
+def test_a_codex_route_with_no_api_mode_still_sends_the_ultrafast_tier():
+    """``/fast ultrafast`` was accepted for a Codex session whose route carried no API mode, and the turn then sent
+    no tier (parity slice 1): Codex has one mode, so an unset one is that mode."""
+    capability = resolve_fast_mode_capability(
+        model="gpt-6.2-sol", provider="openai-codex", api_mode=None, tier="ultrafast")
+    assert capability.request_overrides == {"service_tier": "ultrafast"}, capability.reason

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from agent.turn_context import drop_stale_api_content
+
 from .escalation import _strip_reasoning_blocks
 
 
@@ -167,6 +169,7 @@ def _clean_active_assistant_message(msg: Dict[str, Any]) -> Dict[str, Any] | Non
         return msg
     cleaned = dict(msg)
     cleaned["content"] = cleaned_content
+    drop_stale_api_content(cleaned)
     return cleaned
 
 
