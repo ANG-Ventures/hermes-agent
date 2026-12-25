@@ -9265,7 +9265,8 @@
     "paths": [
       "gateway/run_platform_reconcile.py",
       "gateway/run_profile_reconcile.py",
-      "gateway/run_adapters.py"
+      "gateway/run_adapters.py",
+      "gateway/run_adapters_*.py"
     ],
     "why": "2026-12-24: three edits of the discord: block in config.yaml restarted the live Discord adapter and cut 41 running turns; 31 final answers never reached the chat and one message was refused after the 30-minute turn-lease wait. The retire path cancelled the adapter's turn tasks while their agents ran on. Card t_f92448df.",
     "lifecycle": "upstream-intended",
