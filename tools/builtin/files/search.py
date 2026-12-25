@@ -730,6 +730,12 @@ def _file_facts(found: Any) -> Any:
     return found.content, found.file_size, found.is_binary, found._too_large  # not_found: a dangling link is there
 
 
+def unknown_cwd_error(path: str) -> str:
+    return (f"The working directory on the active terminal backend is not known (it did not report its home directory, "
+            f"or the one it named is not where ~ leads), so {path!r} was not searched. cd to a directory with the "
+            f"terminal tool first.")
+
+
 class Searcher:
     """File-name and content search via rg with find/grep fallbacks, backed by a ``Shell``."""
 
@@ -1112,14 +1118,17 @@ class Searcher:
             parts = path.split()
         if len(parts) < 2:
             return None
+        placed = [p for p in parts if self.shell.cwd_known or p.startswith("/")]
         existing, missing, unresolved = [], [], []
-        for p in parts:
+        for p in placed:
             expanded = self.shell.expand_path(p)
             probe = self._path_exists_probe(expanded)
             # With the session directory gone a part that needs it is not "missing": it was never looked up.
             (unresolved if probe.cwd_error else existing if "exists" in probe.stdout else missing).append(expanded)
         if not existing:
             return None
+        if len(placed) < len(parts):
+            return SearchResult(error=unknown_cwd_error(path))
         if target == "files":
             # One global traversal across roots so modified ordering and pagination
             # are exact; root admission wraps the actual rg/find invocation.
@@ -1213,7 +1222,7 @@ class Searcher:
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
         try:
-            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path), rules))
+            return "\ufffd" in path or any(get_read_block_error(p, rules) for p in self.shell.judged_paths(path))
         except RuntimeError:  # a link loop, on Python before 3.13
             return True
 

@@ -82,3 +82,25 @@ def test_an_unknown_turn_is_resolved_with_the_cause_of_its_stop(backend, scope_a
         else:
             assert saved is None
         assert _cause(store, member) is None
+
+
+@pytest.mark.parametrize("stored", [
+    b"secret{", b"\xff\xfesecret", b"null", b'["secret"]', b'{"cause": "secret"}', b'{"generation": 1}',
+    b'{"cause": ["secret"], "generation": 1}', b'{"cause": "", "generation": 1}',
+], ids=["not json", "not utf-8", "null", "list", "no generation", "no cause", "cause not text", "empty cause"])
+def test_an_unreadable_cause_never_blocks_the_resolution(backend, scope_a, caplog, stored):
+    store = backend.open(scope_a)
+    epoch, row = _claimed(store)
+    assert row.generation == 1
+    _record(store, epoch, row)
+    store.admissions.seed_stop_cause(row.admission_id, stored)
+    fresh = store.runtime.begin_epoch(instance_id="instance-cause-2")
+    store.admissions.recover(epoch=fresh)
+    caplog.clear()
+    # CONTRACT: a value no owner wrote is no cause: the turn is discarded as one whose Stop recorded none.
+    store.admissions.resolve_unknown(epoch=fresh, admission_id=row.admission_id, generation=row.generation)
+    warned = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warned) == 1 and row.admission_id in warned[0] and "secret" not in caplog.text
+    assert store.admissions.get(admission_id=row.admission_id).outcome == "interrupted"
+    assert store.admissions.settled_result(admission_id=row.admission_id) is None and _cause(store, row) is None
+    assert store.admissions.claim(epoch=fresh, session_id=SESSION) is None

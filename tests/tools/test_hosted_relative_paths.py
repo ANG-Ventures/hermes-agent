@@ -119,13 +119,13 @@ _RELATIVE_CALLS = [
     ("write_file", {"path": "rel.txt", "content": "x\n"}, "'rel.txt'"),
     ("read_file", {"path": "rel.txt"}, "'rel.txt'"),
     ("patch", {"path": "rel.txt", "old_string": "x", "new_string": "y"}, "'rel.txt'"),
-    ("search_files", {"pattern": "x", "path": "."}, "'.'"),
 ]
 
 
 def test_hosted_relative_path_with_no_known_sandbox_cwd_is_sent_as_written(provider, host_paths, unknown_sandbox_cwd):
-    """With no known sandbox directory a relative path is the sandbox's to anchor: every file tool sends it as written,
-    never joined to this host's process cwd or HOME, refuses nothing, and looks nothing up on this host."""
+    """With no known sandbox directory a relative path is the sandbox's to anchor: read, write and patch send it as
+    written, never joined to this host's process cwd or HOME, refuse nothing, and look nothing up on this host. A
+    search is refused instead: ``test_a_hosted_search_does_not_run_in_a_directory_that_may_not_be_its_own``."""
     from pathlib import Path
 
     host_home, host_cwd = host_paths
@@ -152,19 +152,27 @@ def test_hosted_relative_path_with_no_known_sandbox_cwd_is_sent_as_written(provi
             assert host_path not in commands and host_path not in returned, (name, host_path, commands, result)
 
 
-@pytest.mark.parametrize("shell_cwd", ["~", "/other"])
+@pytest.mark.parametrize("container, terminal_cwd", [(True, None), (False, None), (False, "proj")])
+@pytest.mark.parametrize("shell_cwd", ["~", "/other", ".", "relative-cwd"])
 def test_a_hosted_search_does_not_run_in_a_directory_that_may_not_be_its_own(provider, host_paths, unknown_sandbox_cwd,
-                                                                             monkeypatch, shell_cwd):
-    """The shared shell is in ``~``, which the read checks cannot place, or where another task's ``cd`` left it."""
+                                                                             monkeypatch, shell_cwd, container,
+                                                                             terminal_cwd):
+    """The shared shell is in ``~`` or a relative directory, which the read checks cannot place (a refused file found
+    there would be quoted), or where another task's ``cd`` left it."""
+    monkeypatch.setattr(c.RecordingSandboxProvider, "is_container", container)
+    if terminal_cwd:
+        monkeypatch.setenv("TERMINAL_CWD", terminal_cwd)
     envs, create = [], c.RecordingSandboxProvider.create_environment
     monkeypatch.setattr(c.RecordingSandboxProvider, "create_environment",
                         lambda self, **kw: envs.append(create(self, **kw)) or envs[-1])
     with c._bind(A):
         c.call_tool("read_file", {"path": "/workspace/abs.txt"}, task_id="t")  # brings the sandbox up
         envs[-1].cwd = shell_cwd
-        result = c.call_tool("search_files", {"pattern": "x", "path": "."}, task_id="t")
-    assert "not known" in result["error"], result
-    assert "'.'" not in _sent(provider)
+        results = [c.call_tool("search_files", {"pattern": "x", "path": path}, task_id="t") for path in (".", ".hermes")]
+        absolute = c.call_tool("search_files", {"pattern": "x", "path": "/workspace"}, task_id="t")
+    assert all("not known" in result["error"] for result in results), results
+    assert "'.'" not in _sent(provider) and "'.hermes'" not in _sent(provider)
+    assert "not known" not in json.dumps(absolute) and "'/workspace'" in _sent(provider), absolute
 
 
 def test_hosted_relative_write_then_read_address_the_same_sandbox_file(provider, host_paths, unknown_sandbox_cwd,

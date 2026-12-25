@@ -145,6 +145,10 @@ jobs:
           # Set it only while runner group 15 admits that file at refs/heads/main:
           # otherwise those slices wait for a runner that never comes.
           CI_PR_SELF_HOSTED_SLICES: ${{ vars.CI_PR_SELF_HOSTED_SLICES }}
+          # Which of our machines may take them: comma-separated host labels, used in turn.
+          # Unset = none, so both variables must be set. Leave out a host that is slower than
+          # GitHub's machines: its slices fail on test time limits (t_459e5e20).
+          CI_PR_OWN_RUNNER_HOSTS: ${{ vars.CI_PR_OWN_RUNNER_HOSTS }}
           CI_FREE_SLOTS: ${{ vars.CI_FREE_SLOTS }}
           CI_RUNNER_LABELS: ${{ vars.CI_RUNNER_LABELS }}
           # Optional trial: overrides routing for the N lightest non-core slices.
@@ -199,6 +203,7 @@ jobs:
             --self-hosted-last-n="$CI_SELF_HOSTED_LAST_N" \
             --self-hosted-slots "$CI_SELF_HOSTED_SLOTS" \
             --pr-own-slices="$CI_PR_SELF_HOSTED_SLICES" \
+            --pr-own-hosts="$CI_PR_OWN_RUNNER_HOSTS" \
             --free-slots="$CI_FREE_SLOTS" \
             --self-hosted-labels "$CI_RUNNER_LABELS" \
             --arm-hosted-slices="$CI_ARM_HOSTED_SLICES" \

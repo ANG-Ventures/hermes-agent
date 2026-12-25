@@ -389,10 +389,20 @@ def _drop_claim_records(conn, *admission_ids: str) -> None:
 
 
 def _held_stop_cause(conn, row) -> str | None:
-    """The cause recorded for *row*'s own generation; its epoch may have moved on (an adopted turn)."""
-    held = _meta_row(conn, STOP_CAUSE_PREFIX + row['admission_id'])
-    held = None if held is None else json.loads(held[0])
-    return held['cause'] if held is not None and held['generation'] == row['generation'] else None
+    """The cause recorded for *row*'s own generation; its epoch may have moved on (an adopted turn). A value that
+    does not read is no cause: it labels a turn, and must not keep an unknown one from being discarded."""
+    # As bytes: text that is not UTF-8 would fail the fetch itself.
+    held = conn.execute('SELECT CAST(value AS BLOB) FROM state_meta WHERE key=?',
+                        (STOP_CAUSE_PREFIX + row['admission_id'],)).fetchone()
+    if held is None:
+        return None
+    try:
+        record = json.loads(held[0])
+        generation, cause = record['generation'], _text(record['cause'])
+    except (ValueError, TypeError, KeyError, RecursionError, AuthorityRefusal):
+        logger.warning('Stop cause of admission %s is unreadable; read as none', row['admission_id'])
+        return None
+    return cause if generation == row['generation'] else None
 
 
 def record_session_stop_cause(holder, *, epoch: int, admission_id: str, generation: int, cause: str) -> None:

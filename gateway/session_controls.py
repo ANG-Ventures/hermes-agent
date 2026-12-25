@@ -1294,7 +1294,8 @@ class AuthorityConnection:
             # Stopped in this RPC: an editor that exits right after its cancel never sends a follow-up
             # interrupt. A stale generation means the turn already settled.
             try:
-                await self.interrupt(ref, {'execution_generation': receipt.execution_generation})
+                await self.interrupt(ref, {'execution_generation': receipt.execution_generation,
+                                           'terminal_error': params.get('terminal_error')})
             except AuthorityRefusal as exc:
                 if exc.reason != 'stale_generation':
                     raise
@@ -1305,7 +1306,8 @@ class AuthorityConnection:
         # API and ACP do) instead of refusing while the withdrawn prompt runs.
         row = await self.authority.cancel_or_claimed(self.actor, ref, admission_id)
         if row is not None:
-            await self.interrupt(ref, {'execution_generation': row['generation']})
+            await self.interrupt(ref, {'execution_generation': row['generation'],
+                                       'terminal_error': params.get('terminal_error')})
         return asdict(await self.authority.receipt(self.actor, ref, admission_id))
 
     async def resolve_unknown(self, ref, params):
@@ -1323,7 +1325,6 @@ class AuthorityConnection:
         from gateway.session_queue_hold import hold, store_hold
         generation = params.get('execution_generation')
         hold_queue = params.get('hold_queue') is True
-        killed = {'terminal_error': params['terminal_error']} if params.get('terminal_error') else {}
         store_task = None
 
         def arm_hold(_stopped=None):  # also on_stopped: the hold is armed whether or not it landed
@@ -1341,13 +1342,15 @@ class AuthorityConnection:
                 arm_hold()
         elif hold_queue:
             try:
-                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold, **killed)
+                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold,
+                                                        terminal_error=params.get('terminal_error'))
             except BaseException:
                 if store_task is not None:
                     await asyncio.shield(store_task)
                 raise
         else:
-            handle = await self.authority.interrupt(self.actor, ref, generation, **killed)
+            handle = await self.authority.interrupt(self.actor, ref, generation,
+                                                    terminal_error=params.get('terminal_error'))
         result = asdict(handle)
         if store_task is not None and not await asyncio.shield(store_task):
             result['hold_stored'] = False

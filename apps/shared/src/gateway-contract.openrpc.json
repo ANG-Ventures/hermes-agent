@@ -37867,6 +37867,19 @@
             ],
             "default": null,
             "title": "Input Ids"
+          },
+          "terminal_error": {
+            "anyOf": [
+              {
+                "pattern": "^signal_[1-9][0-9]?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Terminal Error"
           }
         },
         "required": [
