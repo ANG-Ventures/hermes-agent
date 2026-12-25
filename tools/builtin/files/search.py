@@ -5,7 +5,6 @@ helpers are pure (no I/O).
 """
 
 import base64
-import fnmatch
 import math
 import os
 import posixpath
@@ -19,8 +18,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
-from agent.file_safety import (
-    _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, _resolve_target, deny_key, get_read_block_error, read_denied_places)
+from agent.file_safety import _guard_homes, get_read_block_error
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 import pm
@@ -34,6 +32,8 @@ from terminal_backends.local import (
 )
 from tools import context as tool_interrupt
 from tools.builtin.files.models import ExecuteResult, SearchMatch, SearchResult, normalize_search_pagination
+from tools.builtin.files.refused import (
+    REFUSED_NAME_GLOBS, find_refused_prune, refused_below, rg_refused_args)
 from tools.terminal_tool_guards import _effective_local_run_env
 
 if TYPE_CHECKING:
@@ -317,7 +317,7 @@ def _read_allowed(run: Callable[[int, int], _Rows], split: Callable[[str], tuple
                   limit: int, refused: Refused) -> tuple[_Rows, list[tuple[str, str]], int]:
     """``(last run, its first ``limit`` records the read rules allow, records left out as unreadable)``.
     ``run(fetch, timeout)`` runs the engine for its first ``fetch`` records. Refused ones (few: the engine
-    skips what ``Searcher._refused_below`` lists) are dropped before anything is counted or cut, and a longer
+    skips what ``refused_below`` lists) are dropped before anything is counted or cut, and a longer
     list is read when they took places in it: whether a refused file matches must not show in a total, a page
     or a "truncated". ``_SEARCH_SECONDS`` covers the engine runs and the read checks together."""
     fetch, deadline = limit, time.monotonic() + _SEARCH_SECONDS
@@ -736,27 +736,6 @@ def named_files(paths: list[str], number: bool = True) -> str:
     return ", ".join(shown) + (more if extra > 0 else "")
 
 
-# The file names the read rules refuse anywhere, as globs that match them in any case.
-_REFUSED_NAME_GLOBS = [re.sub("[a-z]", lambda c: f"[{c[0]}{c[0].upper()}]", name)
-                       for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES)]
-# A file type, not a glob: a glob would also skip a readable folder of that name (a ``.env`` virtualenv).
-# A ``file_glob`` outranks a file type: see ``Searcher._rg_refused_args``.
-_REFUSED_TYPE = [*(f"--type-add 'refusedenv:{name}'" for name in _REFUSED_NAME_GLOBS), "--type-not refusedenv"]
-_FOLDS_CASE = sys.platform in ("darwin", "win32")  # as ``deny_key`` compares
-
-
-def _may_name_refused(file_glob: str) -> bool:
-    """Whether ``file_glob`` could select a file of a refused name. Braces, classes and escapes count as yes."""
-    last = file_glob.casefold().rsplit("/", 1)[-1]
-    return bool(re.search(r"[\[{\\]", last)) or any(
-        fnmatch.fnmatchcase(name, last) for name in _BLOCKED_PROJECT_ENV_BASENAMES)
-
-
-def _below(root: str, relative: str) -> str:
-    """The path an engine prints for ``relative`` below the search ``root`` it was given."""
-    return f"{root.rstrip('/')}/{relative}"
-
-
 _HIDDEN_MATCH_BOUND = 1000  # files; a list this long proves nothing about the rest
 
 
@@ -1082,60 +1061,9 @@ class Searcher:
             out.extend(["--glob", self.shell.quote(f"!{item}/**")])
         return out
 
-    # --- places the read rules refuse ------------------------------------------
-    #
-    # The engine must not read them at all: dropping their rows afterwards costs time per refused match, and a
-    # full output buffer or an early stop would show that there were some. What no path can state is left to the
-    # ``refused`` check on every row: device and process files, an env name spelled with a Unicode letter that
-    # folds to ASCII, and files reached through a link (a ``--follow`` in the user's ripgrep config).
-
     def _refused_below(self, root: str, refused: Refused) -> Optional[list[str]]:
-        """The refused places below ``root``, relative to it; None when ``root`` itself is refused."""
-        if refused is _nothing_refused:
-            return []
-        native = self.shell.native_path(root)
-        if self._read_refused(root) and not (self.shell.host_fs and os.path.isdir(native)):
-            return None
-        target = _resolve_target(native)
-        if target is None:
-            return []
-        top = [deny_key(part) for part in target.parts]
-        found = []
-        for place in read_denied_places():
-            parts = [deny_key(part) for part in place.parts]
-            if top[:len(parts)] == parts:
-                return None
-            if parts[:len(top)] == top and (not self.shell.host_fs or os.path.lexists(place)):
-                found.append("/".join(place.parts[len(top):]))
-        return found
-
-    def _rg_refused_args(self, skip: dict[str, list[str]], file_glob: Optional[str],
-                         cwd: Optional[str] = None) -> list[str]:
-        """rg arguments that leave out every refused name and, for each root in ``skip``, the places
-        ``_refused_below`` found there. They go behind the caller's ``file_glob``: the last matching glob
-        decides. ``cwd`` is where rg runs, when that is not the session directory."""
-        globs = []
-        if file_glob and file_glob[0] != "!" and file_glob[-1] != "/" and _may_name_refused(file_glob):
-            # The names are skipped as globs, then the folders ``file_glob`` had selected are let in again.
-            globs += [("--glob", f"!{name}") for name in _REFUSED_NAME_GLOBS] + [("--glob", f"{file_glob}/")]
-        cwd = cwd or self.shell.lookup_cwd() or self.shell.cwd
-        # rg matches a glob against the path as printed, but without a leading ``./`` or its own directory.
-        bases = {base.rstrip("/") + "/" for base in (cwd, os.path.realpath(cwd))}
-        for path in (_below(root, place) for root, places in skip.items() for place in places):
-            for text in (path.removeprefix("./"), *(path[len(base):] for base in bases if path.startswith(base))):
-                # The first ``/`` anchors the glob at the start of that path and is not part of it.
-                literal = re.sub(r"[\[\]*?{}\\\s]", lambda c: f"[{c[0]}]", text)
-                globs.append(("--iglob" if _FOLDS_CASE else "--glob", f"!/{literal}"))
-        return [*_REFUSED_TYPE, *(word for flag, glob in globs for word in (flag, self.shell.quote(glob)))]
-
-    def _find_refused_prune(self, skip: dict[str, list[str]]) -> str:
-        """``_prune_expr`` for every refused name and, for each root in ``skip``, its refused places."""
-        flag = "-ipath" if _FOLDS_CASE else "-path"
-        paths = [re.sub(r"([\[\]*?\\])", r"\\\1", _below(root, place))
-                 for root, places in skip.items() for place in places]
-        refused_paths = "".join(f"{flag} {self.shell.quote(path)} -o " for path in paths)
-        names = " -o ".join(f"-iname {name}" for name in sorted(_BLOCKED_PROJECT_ENV_BASENAMES))
-        return f"\\( {refused_paths}! -type d \\( {names} \\) \\) -prune"
+        """``refused_below``, or nothing for a caller that brings no read rules."""
+        return [] if refused is _nothing_refused else refused_below(self.shell, root)
 
     def _path_exists_probe(self, path: str) -> ExecuteResult:
         """Existence probe; stdout contains "exists" or "not_found" (or the probe's
@@ -1301,7 +1229,7 @@ class Searcher:
         skip = self._refused_below(path, self._read_refused)
         if skip is None:
             return None
-        args = self._rg_refused_args({self._unquoted(self.shell.quote_native(path)): skip}, file_glob)
+        args = rg_refused_args(self.shell, {self._unquoted(self.shell.quote_native(path)): skip}, file_glob)
         return " ".join([f" --glob {self.shell.quote(file_glob)}" if file_glob else "", *args])
 
     def _read_refused(self, path: str) -> bool:
@@ -1503,7 +1431,7 @@ class Searcher:
         q_roots = [escaped_path]
         hidden_prune = self._hidden_prune_expr(q_roots)
         if skip := self._refused_below(path, refused):
-            hidden_prune = f"{self._find_refused_prune({path: skip})} -o {hidden_prune}"
+            hidden_prune = f"{find_refused_prune(self.shell, {path: skip})} -o {hidden_prune}"
         base = f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d ! -name '.*' -name {escaped_pattern}"
         result = self.shell.run(
             _rows_command(f"{base} -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | {_SWAP_NUL_NEWLINE}"),
@@ -1560,7 +1488,7 @@ class Searcher:
                 return SearchResult(error=_ADMISSION_INTERRUPTED_ERROR)
             try:
                 return self._search_files_rg(search_pattern, path, limit, offset, order,
-                                             rg_executable=rg_executable, refused=refused, skip=skip)
+                                             rg_executable=rg_executable, refused=refused)
             finally:
                 _release_filename_search_roots(keys)
 
@@ -1587,7 +1515,7 @@ class Searcher:
         protected_prune = f" {self._prune_expr(protected_paths)} -o" if protected_paths else ""
         if refused is not _nothing_refused:
             in_find = {root: skip[given] for root, given in zip(find_roots, roots)}
-            protected_prune += f" {self._find_refused_prune(in_find)} -o"
+            protected_prune += f" {find_refused_prune(self.shell, in_find)} -o"
         fetch_limit = offset + limit + 1
         # ``-H`` follows a symlink handed in as an OPERAND, and only an operand: without
         # it ``find <link> -type f`` tests the link itself, so ``target="files"`` listed
@@ -1651,8 +1579,7 @@ class Searcher:
 
     def _search_files_rg(self, pattern: str, path: str | list[str], limit: int, offset: int,
                          order: str = "discovery", rg_executable: Optional[str] = None,
-                         refused: Refused = _nothing_refused,
-                         skip: Optional[dict[str, list[str]]] = None) -> SearchResult:
+                         refused: Refused = _nothing_refused) -> SearchResult:
         """File-name search via ``rg --files`` (respects .gitignore, skips hidden dirs,
         parallel walk). Discovery order stays bounded and fast; exact modification-time
         ordering is explicit because it scans globally."""
@@ -1679,10 +1606,10 @@ class Searcher:
             exclusion_terms = [
                 f"--glob {self.shell.quote(f'!{relative}/**')}"
                 for _r, relative, _abs in effective_exclusions]
-        if skip and refused is not _nothing_refused:
-            in_rg = {self._unquoted(self.shell.quote_native(root)): skip[given]
+        if refused is not _nothing_refused:
+            in_rg = {self._unquoted(self.shell.quote_native(root)): self._refused_below(given, refused) or []
                      for root, given in zip(command_roots, roots)}
-            exclusion_terms.append(" ".join(self._rg_refused_args(in_rg, glob_pattern, cwd=scoped_common)))
+            exclusion_terms.append(" ".join(rg_refused_args(self.shell, in_rg, glob_pattern, cwd=scoped_common)))
         exclusion_globs = " ".join(dict.fromkeys(exclusion_terms))
         exclusion_args = f" {exclusion_globs}" if exclusion_globs else ""
         rg_executable = rg_executable or self.shell.resolve_command("rg")
@@ -1903,7 +1830,7 @@ class Searcher:
         # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
         native_root = self.shell.quote_native(path)
         if refused is not _nothing_refused:
-            cmd_parts.extend(self._rg_refused_args({self._unquoted(native_root): list(skip)}, file_glob))
+            cmd_parts.extend(rg_refused_args(self.shell, {self._unquoted(native_root): list(skip)}, file_glob))
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
         # Quoting protects shell syntax, not rg's option parser (also on native argv).
@@ -1995,7 +1922,7 @@ class Searcher:
         # mirrors rg's hidden-dir default (.git/, .hub/index-cache/, ...).
         cmd_parts = self._grep_cmd(["grep", "-rnHE", "--exclude-dir='.*'"], pattern, output_mode, context, file_glob)
         if refused is not _nothing_refused:  # behind --include: the last match decides
-            cmd_parts[-3:-3] = [f"--exclude='{name}'" for name in _REFUSED_NAME_GLOBS]
+            cmd_parts[-3:-3] = [f"--exclude='{name}'" for name in REFUSED_NAME_GLOBS]
         # --exclude-dir applies to the root too, so "." would be excluded by '.*';
         # anchor relative paths at the shell's live $PWD.
         is_absolute = path.startswith(("/", "\\\\")) or bool(re.match(r"^[A-Za-z]:[\\/]", path))
@@ -2029,7 +1956,7 @@ class Searcher:
         if protected_paths:
             find_parts.extend([self._prune_expr(protected_paths), "-o"])
         if refused is not _nothing_refused:
-            find_parts.extend([self._find_refused_prune({path or ".": list(skip)}), "-o"])
+            find_parts.extend([find_refused_prune(self.shell, {path or ".": list(skip)}), "-o"])
         find_parts.extend([self._hidden_prune_expr([q_root]), "-o", "-type f"])
         if file_glob:
             find_parts.extend(["-name", self.shell.quote(file_glob)])

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -1512,29 +1513,32 @@ def test_a_search_that_spends_its_time_on_refused_rows_says_it_was_cut(tmp_path,
     assert result.truncated and result.limit_reason == "search_timeout" and result.total_count == 0
 
 
+def _slow_read_check(monkeypatch):
+    """A list of read checks; each one appended takes 0.05 s of the search's clock, out of 10."""
+    from tools.builtin.files import search as file_search
+
+    calls = []
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 0.05 * len(calls))
+    monkeypatch.setattr(file_search, "time", clock)
+    monkeypatch.setattr(file_search, "_SEARCH_SECONDS", 10)
+    return calls
+
+
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("mode", ["content", "files_only", "count"])
 @pytest.mark.parametrize("lane", ["native", "shell", "grep"])
 def test_the_time_limit_covers_the_read_checks(tmp_path, monkeypatch, lane, mode):
-    from tools.builtin.files import search as file_search
-
     _bind_local(monkeypatch, tmp_path)
     work = tmp_path / "work"
     work.mkdir()
-    for i in range(100):
+    for i in range(300):
         (work / f"{i}.txt").write_text("needle\n", encoding="utf-8")
     ops = _lane_ops(monkeypatch, lane, f"t-limit-{lane}")
-    monkeypatch.setattr(file_search, "_SEARCH_SECONDS", 1)
-    checks = []
-
-    def slow(path):
-        checks.append(path)
-        time.sleep(0.05)
-        return True
-
-    result = ops.search("needle", path=str(work), output_mode=mode, limit=50, refused=slow)
+    checks = _slow_read_check(monkeypatch)
+    result = ops.search("needle", path=str(work), output_mode=mode, limit=250,
+                        refused=lambda path: checks.append(path) is None)
     assert result.truncated and result.limit_reason == "search_timeout" and result.total_count == 0
-    assert len(checks) <= 21
+    assert 0 < len(checks) <= 200  # 10 s of 0.05 s each
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -1542,13 +1546,13 @@ def test_the_time_limit_of_a_hint_covers_its_read_checks(tmp_path, monkeypatch):
     _bind_local(monkeypatch, tmp_path)
     work = tmp_path / "work"
     work.mkdir()
-    for i in range(100):
+    for i in range(300):
         (work / f"{i}.txt").write_text("needle\n", encoding="utf-8")
     searcher = _lane_ops(monkeypatch, "native", "t-hint-limit").searcher
-    checks = []
-    monkeypatch.setattr(searcher, "_read_refused", lambda path: checks.append(path) or time.sleep(0.05))
-    assert searcher.hidden_match_counts("needle", str(work), None, timeout=1) is None
-    assert len(checks) <= 25
+    checks = _slow_read_check(monkeypatch)
+    monkeypatch.setattr(searcher, "_read_refused", checks.append)
+    assert searcher.hidden_match_counts("needle", str(work), None, timeout=10) is None
+    assert 0 < len(checks) <= 200
 
 
 # --- the engines never read a refused place (t_ed480ab5) -----------------------------------------
