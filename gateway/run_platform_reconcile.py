@@ -341,12 +341,14 @@ def _dependency_blocked(config: Any) -> dict:
     """Blocking. Configured plugin platforms (activation evidence present) the config sweep left out
     because their dependency probe fails in this process: ``{name: why}``. A dependency installed after
     the gateway started is not importable here until it restarts, so the save is not live."""
-    from gateway.platform_activation import configured_plugin_entries
+    from gateway.platform_activation import activation_predicate
     from gateway.platform_registry import platform_registry
     names = {p.value for p in config.platforms}
+    configured = activation_predicate(registry=platform_registry, yaml_cfg={}, platform_names=config.platforms)
     blocked = {}
-    for entry in configured_plugin_entries(platform_registry, yaml_cfg={}, platform_names=config.platforms):
-        if entry.name in names:
+    for entry in platform_registry.configured_entries(configured):
+        # Adapters some other lookup loaded are returned too; one this profile does not configure is not blocked.
+        if entry.source != "plugin" or entry.name in names or not configured(entry.name):
             continue
         with _log_suppressed(logging.DEBUG, "check_fn for %s raised", entry.name, exc_info=True):
             if entry.check_fn():

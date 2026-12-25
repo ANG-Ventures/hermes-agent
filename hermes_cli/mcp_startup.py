@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 from contextlib import contextmanager, nullcontext
@@ -298,6 +299,21 @@ def join_mcp_discovery(timeout: float | None = None) -> bool:
         return True
     thread.join(timeout=timeout)
     return not thread.is_alive()
+
+
+def turn_has_mcp_tools(agent) -> bool:
+    """Whether any MCP tools are registered for this turn's refresh. On an agent's first turn, first give a
+    gateway's startup discovery ``mcp_discovery_timeout`` to connect the servers this agent uses, and log
+    one line naming those that did not. Later turns never wait."""
+    from tools.mcp.manager import await_startup_servers, has_registered_mcp_tools
+    if not getattr(agent, "_mcp_startup_checked", False):
+        agent._mcp_startup_checked = True
+        missing = await_startup_servers(getattr(agent, "enabled_toolsets", None), _resolve_discovery_timeout(None))
+        if missing:
+            logging.getLogger(__name__).warning(
+                "Session %s starts without the tools of MCP server(s) %s: not connected. They join a later turn "
+                "once connected.", getattr(agent, "session_id", None), ", ".join(missing))
+    return has_registered_mcp_tools()
 
 
 def ensure_mcp_discovery_before_agent_build(

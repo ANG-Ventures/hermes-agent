@@ -1421,6 +1421,7 @@ class AuthorityConnection:
             # A sibling's teardown runs under the primary socket's scope: detach as this owner, as dispatch does.
             if self.subscriptions or self.handed_back:
                 from gateway.session_authorities import async_owner_scope
+                from gateway.session_viewer_close import arm_client_gone_stop, arm_detached_orphan_close
                 async with async_owner_scope(self.authority):
                     for session_id, subscription in list(self.subscriptions.items()):
                         live = self.authority.sessions.get(session_id)
@@ -1428,16 +1429,17 @@ class AuthorityConnection:
                             if set(live.subscribers) == {subscription}:
                                 await self._stop_orphaned_oneshot(SessionRef(self.authority.profile_id, session_id), subscription)
                             await self.authority.detach(self.actor, subscription, orphaned=True)
+                            await arm_client_gone_stop(self, session_id)
                     # Kept in the background by this client: losing it orphans them too, unless another viewer holds one.
-                    from gateway.session_viewer_close import arm_detached_orphan_close
                     for session_id in self.handed_back:
                         await arm_detached_orphan_close(self.authority, session_id)
+                        await arm_client_gone_stop(self, session_id)
         finally:
             self._release()
 
     async def _stop_orphaned_oneshot(self, ref, subscription):
         """A one-shot run's only client dropped without a Stop (SIGKILL, crash): it never reattaches,
-        so stop the running turn as its Ctrl+C would. Interactive sessions keep running detached."""
+        so stop the running turn as its Ctrl+C would, with no grace (interactive: ``arm_client_gone_stop``)."""
         try:
             live = self.authority.sessions.get(ref.session_id)
             source = getattr(live, 'source', None)

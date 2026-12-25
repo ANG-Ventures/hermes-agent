@@ -36,7 +36,7 @@ from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
-from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd
+from terminal_backends.config import _is_container_backend, _is_unusable_container_cwd, plugin_sandbox_home
 from terminal_backends.workspace_paths import (
     _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task)
@@ -1138,6 +1138,26 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
+def _any_read_refused(path_to_resolved: dict) -> bool:
+    return any(get_read_block_error(resolved or path) for path, resolved in path_to_resolved.items())
+
+
+def _withhold_refused_content(result_dict: dict, refused: bool) -> None:
+    """Take the file's text out of a patch reply when ``refused``. The write rules let some files the read rules refuse be
+    edited (a project ``.env``, ``auth.json``), but the diff and the near-match hints quote lines around the
+    edit. An error keeps its first line and one line per file: neither holds file text."""
+    if not refused or str(result_dict.get("error")).startswith("Write denied:"):
+        return
+    for key in ("diff", "lint", "lsp_diagnostics", "_hint"):
+        result_dict.pop(key, None)
+    if error := result_dict.get("error"):
+        first, *rest = str(error).split("\n")
+        result_dict["error"] = "\n".join([first, *(row for row in rest if row.startswith("  \u2022 "))])
+    result_dict["_withheld"] = ("The diff, any matching lines and any lint or diagnostics output are left out, for "
+                                "every file of this patch: the read rules refuse the content of one of them. "
+                                "Ask the user to check that file if the edit has to be confirmed.")
+
+
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
                new_string: str | None = None, replace_all: bool = False, patch: str | None = None,
                task_id: str = "default", cross_profile: bool = False,
@@ -1173,6 +1193,8 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
+        # As the headers stand now; ``PatchResult._read_refused`` judges each file again when it is read.
+        _read_refused = _any_read_refused(_path_to_resolved)
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
                 _locks.enter_context(file_state.lock_path(_r))
@@ -1248,6 +1270,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
+        _withhold_refused_content(result_dict, _read_refused or getattr(result, "_read_refused", False) is True)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
@@ -1257,7 +1280,8 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     """The directory this task's search runs in: its own, never the one another task's command left the
     shared shell in. It is the base a relative ``read_file`` path resolves against; in a container, where
     that base can be a host path the sandbox does not have, the directory the task's next terminal command
-    would run in. The shared shell's directory only when the task has no known absolute one."""
+    would run in. The shared shell's directory only when the task has no known one. A leading ``~`` is the remote
+    home, which only the backend can name: ``_absolute_search_cwd``."""
     from tools.terminal_tool import (  # health: allow PLC0415 -- the file tools load without it, like every import of it here
         _get_env_config, _resolve_command_cwd, resolve_task_overrides, session_cwd_key)
 
@@ -1270,6 +1294,8 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
             start = config["cwd"]
         cwd = _resolve_command_cwd(workdir=None, default_cwd=start, session_key=session_cwd_key(task_id),
                                    env_type=env_type, mounted_host=mounted, env=ops.env)
+        if cwd == "~":  # a plugin backend's default: the home that sandbox resolved
+            return plugin_sandbox_home(ops.env) or cwd
         if cwd.startswith("/"):
             return cwd
     try:
@@ -1277,7 +1303,27 @@ def _search_cwd(ops: ShellFileOperations, task_id: str) -> str:
     except (OSError, ValueError, RuntimeError):
         return ops.shell.cwd
     # A sandbox path is absolute without a drive letter, also when this host is Windows.
-    return cwd if cwd.startswith("/") or os.path.isabs(cwd) else ops.shell.cwd
+    return cwd if cwd.startswith(("/", "~")) or os.path.isabs(cwd) else ops.shell.cwd
+
+
+def _absolute_search_cwd(ops: ShellFileOperations, task_id: str, path: str) -> str | None:
+    """``_search_cwd`` as one absolute path, so the search and the read checks on what it found mean the same place:
+    the backend's shell expands ``~`` to the remote home, the checks to this process's. None when the backend does
+    not say where its home is and ``path`` needs it."""
+    cwd = _search_cwd(ops, task_id)
+    if not cwd.startswith("~"):
+        return cwd
+    with hold_cwd(ops.shell, "~"):  # the shared shell's own directory may be gone
+        cwd = ops.shell.expand_path(cwd)
+    if cwd.startswith("/") and cwd.splitlines() == [cwd]:
+        return cwd
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
+    if hosted_scope() is not None and not ops.shell.cwd.startswith(("~", "/")):
+        # The hosted sandbox anchors a relative path itself, as for the other file tools. An absolute directory can
+        # be one another task's command left the shared shell in.
+        return ops.shell.cwd
+    roots = path.replace(",", " ").split()  # one string can name several paths
+    return "/" if roots and all(root.startswith("/") for root in roots) else None
 
 
 def search_tool(pattern: str, target: str = "content", path: str = ".",
@@ -1334,7 +1380,11 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         ops = _get_file_ops(task_id)
-        ran_in = _search_cwd(ops, task_id)
+        ran_in = _absolute_search_cwd(ops, task_id, path)
+        if ran_in is None:
+            return tool_error(
+                f"The working directory on the active terminal backend is not known (it did not report its home "
+                f"directory), so {path!r} was not searched. cd to a directory with the terminal tool first.")
         with hold_cwd(ops.shell, ran_in):
             result = ops.search(
                 pattern=pattern, path=path, target=target, file_glob=file_glob,
