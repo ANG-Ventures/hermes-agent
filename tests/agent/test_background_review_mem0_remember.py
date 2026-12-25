@@ -235,6 +235,9 @@ LASTING = [
     "As of 2026-12-22 iCloud3 is held at v3.8.3 because an update forces a fresh Apple sign-in.",
     "Read gateway_state.json twice: one read on 2026-12-20 returned another gateway's sha.",
     "Ace lives in Los Osos, CA. " + "He likes it there. " * 8 + "Move status 2026-12-24: open.",
+    "The gate state now lives in state/x.json",
+    "Build status at marker 3 means done",
+    "The status on decision 4 is settled",
 ]
 
 
@@ -255,6 +258,16 @@ def test_dated_status_is_refused_with_the_knob_on(mem0_home, tmp_path):
     assert [_dispatch(f)["verdict"] for f in LASTING] == ["stored"] * len(LASTING)
     rows = [json.loads(l) for l in (tmp_path / "state" / "background-review-mem0.jsonl").read_text().splitlines()]
     assert [r["verdict"] for r in rows] == ["refused_status"] * 4 + ["stored"] * len(LASTING)
+
+
+def test_refused_correction_says_the_older_fact_is_still_stored(mem0_home, tmp_path):
+    fake = mem0_home(knob=True)
+    (tmp_path / "mem0.json").write_text(json.dumps({"review_refuse_dated_status": True}))
+    note = "The older fact named in supersedes is still stored."
+    out = _dispatch(DATED_STATUS[0], supersedes="The call box runs REVISION 1.")
+    assert out["verdict"] == "refused_status" and note in out["error"]
+    assert note not in _dispatch(DATED_STATUS[0])["error"]
+    assert fake.calls == []
 
 
 def test_foreground_call_is_refused(mem0_home):
