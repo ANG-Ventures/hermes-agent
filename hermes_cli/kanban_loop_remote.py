@@ -25,6 +25,7 @@ from typing import Any, Optional
 
 TICK_SECONDS = 20.0         # one request for the operator's new comments and the heartbeat
 END_GRACE_SECONDS = 30.0    # after the input closes: SIGTERM, this long to finish, SIGKILL
+REGISTRY = "usage-registry.json"
 NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and creates nothing
 
 
@@ -177,6 +178,8 @@ def make_home(start: dict, runs: Path) -> Path:
     slots = home.parents[1] / "config" / "model-slots.json"     # the run directory is this home's root
     slots.parent.mkdir()
     slots.write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
+    if start["registry"]:       # none on the Studio: what this host declares itself (``pool-faces.json``) still counts
+        (slots.parent / REGISTRY).write_text(start["registry"], encoding="utf-8")
     return home
 
 
@@ -202,7 +205,8 @@ def main() -> None:
     os.environ.update(start["env"])
     # Set here, not sent: the marker only tells this process apart from its children. The grant is the stub's.
     os.environ.update(HERMES_HOME=str(home), HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=NO_BOARD,
-                      HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub")
+                      HERMES_KANBAN_EXIT_FILE="forwarded-to-the-stub",
+                      HERMES_USAGE_REGISTRY=str(home.parents[1] / "config" / REGISTRY))
     os.chdir(os.environ["HERMES_KANBAN_WORKSPACE"])
     link.watch()
     link.request("hello", home=str(home), transcript=str(home / "state.db"))
@@ -211,7 +215,8 @@ def main() -> None:
     try:
         from hermes_cli import main as cli
         from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
-        os.environ[LOOP_SECRET_NAMES_ENV] = " ".join(start["secret_names"])    # before the loop's first command
+        os.environ[LOOP_SECRET_NAMES_ENV] = " ".join(     # before the loop's first command
+            [*start["secret_names"], "HERMES_USAGE_REGISTRY"])
         forward_board(link)
         cli.main()
     except BaseException as exc:
