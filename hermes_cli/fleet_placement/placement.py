@@ -1969,7 +1969,7 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
             - fp.scratch_gb
         if left < 0:
             return False, f"saturated:scratch_gb {left:+.2f}"
-    held = edit_gpu_refusal(table, hid, raw.leases, ctx.need(hid), job)
+    held = edit_gpu_refusal(table, hid, raw.leases, ctx.need(hid), fp, job)
     if held:
         return False, f"closed:{held}"
     # demand restricted to any member of hid's resource domain is queued load on this box (Prism d26743a7e1e6)
@@ -2439,7 +2439,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
         seen.add(hid)
         hc = ctx.for_host(table, hid)
         need = hc.need(hid) if util else ctx.seed
-        shut = excl.get(hid) or edit_gpu_refusal(table, hid, ctx.leases, need, job)
+        shut = excl.get(hid) or edit_gpu_refusal(table, hid, ctx.leases, need, fp, job)
         if util:
             rows.append(headroom(table.hosts[hid], folded.get(hid), fp, consumer=consumer,
                                  closed_when=table.closed_when, excluded=shut, reserved=hc.reserved_on(hid),
@@ -2752,12 +2752,14 @@ def _with_edit_hold(reserved: Optional[Footprint], leases, hid: str, sample: Opt
     return reserved.plus(fp) if reserved else fp
 
 
-def edit_gpu_refusal(table: HostTable, hid: str, leases, need: "admission.Estimate",
+def edit_gpu_refusal(table: HostTable, hid: str, leases, need: "admission.Estimate", fp: Footprint,
                      job: Optional["Job"]) -> Optional[str]:
     """Why a GPU job may not start on ``hid``: editing holds the card it names, or holds one and the job names none.
-    Else None. ``leases`` keep their own host ids: a hold on any venue of the same machine counts (domain_of)."""
+    Else None. ``leases`` keep their own host ids: a hold on any venue of the same machine counts (domain_of).
+    A GPU job is one that names a card, declares gpu_mb (``fp``) or measured GPU use (``need``): a class whose recorded
+    runs used none has a measured 0 that replaces the declaration in ``need`` (t_b14bed57)."""
     gpu = job.gpu if job else None
-    if gpu is None and need.gpu_mib <= 0:
+    if gpu is None and need.gpu_mib <= 0 and fp.gpu_mb <= 0:
         return None
     dom = domain_of(table, hid)
     held = [table.hosts[le.host].video_edit.gpu for le in leases if le.consumer == EDIT_CLASS and le.host in dom
