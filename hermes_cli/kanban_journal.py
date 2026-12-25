@@ -114,6 +114,7 @@ def append(
     *,
     actor: Optional[str] = None,
     run_id: Optional[int] = None,
+    ts: Optional[float] = None,
 ) -> bool:
     """Append one mutation record. Returns True when it reached the disk.
 
@@ -121,11 +122,14 @@ def append(
     triggered it -- the journal is a safety net, and a safety net that can
     break the thing it protects is a liability. Failures are counted and
     surfaced through :func:`journal_health`.
+
+    ``ts``: the clock reading the event row was stamped with. Replay matches rows by their second, so a
+    second reading taken here could fall into the next one and restore the event twice.
     """
     if disabled():
         return False
     record = {
-        "ts": time.time(),
+        "ts": time.time() if ts is None else ts,
         "board": (board or "default"),
         "kind": kind,
         "task_id": task_id,

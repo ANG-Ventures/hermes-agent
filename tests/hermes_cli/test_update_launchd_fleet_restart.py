@@ -292,6 +292,9 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
         rec.kickstarts.append(f"{domain}/{label}")
 
     monkeypatch.setattr(gw, "_launchd_kickstart", fake_kickstart)
+    # The invented PIDs can be live processes of the test host (300 was, on some macOS runners); a gateway that
+    # outlived its drain wait is left running, so say here that these are gone (t_2530efed).
+    monkeypatch.setattr("hermes_cli.update_cmd_drain_report.restart_left_pending", lambda *_a, **_k: False)
 
     def fake_wait(label, old_pid, timeout, domain):
         rec.waits.append(f"{domain}/{label}")

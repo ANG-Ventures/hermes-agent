@@ -30,6 +30,23 @@ def test_the_job_picks_up_a_test_that_needs_a_library_and_leaves_the_others_to_t
         "tests/gateway/test_new.py", "tests/x/test_mem.py", "tests/x/test_reason.py"}
 
 
+@pytest.mark.parametrize("reason", [
+    "discord.py not installed", "python-telegram-bot not installed", "PyNaCl not installed", "mautrix not installed",
+    "numpy is a lazy voice dependency, absent in hermetic CI", "slack-bolt not installed", "slack_bolt not found",
+    "slack_sdk not installed", "slack-sdk not installed", "mem0 not installed", "mem0ai not installed",
+    "aiohttp-socks not installed", "aiohttp_socks not installed", "requires discord.py",
+    "needs the real python-telegram-bot",
+])
+def test_a_skip_reason_naming_a_library_selects_the_file_and_is_red_in_the_job(tmp_path, reason):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_x.py").write_text(f'import pytest\npytest.skip("{reason}")\n', encoding="utf-8")
+    assert "tests/test_x.py" in messaging_lane.select(tmp_path)
+    (tmp_path / "a.xml").write_text(
+        f'<testsuite><testcase classname="tests.x" name="test_a"><skipped message="{reason}"/></testcase></testsuite>',
+        encoding="utf-8")
+    assert messaging_lane.missing_library_skips(tmp_path)
+
+
 def test_every_file_the_job_names_exists():
     assert [f for f in messaging_lane.select(_REPO) if not (_REPO / f).is_file()] == []
 
@@ -38,6 +55,7 @@ def test_every_file_the_job_names_exists():
     ('<skipped message="could not import &apos;mem0&apos;: No module named &apos;mem0&apos;"/>', True),
     # a whole-file skip: pytest puts the reason in the text
     ("<skipped message=\"collection skipped\">('/w/tests/x.py', 9, 'Skipped: discord.py not installed')</skipped>", True),
+    ('<skipped message="discord.py/PyNaCl not installed"/>', True),
     ('<skipped message="platforms(windows); host is linux">/w/tests/test_discord_x.py:3: other</skipped>', False),
     ("", False),
 ])

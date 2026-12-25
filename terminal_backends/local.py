@@ -50,7 +50,7 @@ from terminal_backends.environment_session_env import (
 from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
-from tools.spawn_nofork import spawn_popen
+from tools.spawn_nofork import run_nofork, spawn_popen
 
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -1522,8 +1522,8 @@ def _names_starting_with(folder: str, prefix: str) -> list[str]:
     try:
         if _IS_WINDOWS:
             return os.listdir(folder)
-        found = subprocess.run(["/bin/sh", "-c", 'printf "%s\\n" "$1"*', "sh", os.path.join(folder, prefix)],
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False)
+        found = run_nofork(["/bin/sh", "-c", 'printf "%s\\n" "$1"*', "sh", os.path.join(folder, prefix)],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("Could not list leftover files in %s, they stay behind: %s", folder, exc)
         return []
