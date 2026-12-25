@@ -1189,13 +1189,23 @@ class Mem0MemoryProvider(MemoryProvider):
         a full _load_config() env-default reconstruction, because this is on the per-turn
         hot path (queue_prefetch + every mem0_search). Fail-open: a missing file / read /
         parse error never forces rerank off and never crashes recall."""
+        return "rerank" in self._killed_legs("retrieval_kill")
+
+    def _killed_legs(self, block: str) -> set:
         try:
             from hermes_constants import get_hermes_home
             cfg_path = get_hermes_home() / "mem0.json"
-            kill = (json.loads(cfg_path.read_text(encoding="utf-8-sig")).get("retrieval_kill") or {})
-            return self._truthy(kill.get("rerank", False))
+            kill = (json.loads(cfg_path.read_text(encoding="utf-8-sig")).get(block) or {})
+            return {leg for leg, on in kill.items() if self._truthy(on)}
         except Exception:
-            return False
+            return set()
+
+    def _hindsight_switches(self) -> Dict[str, bool]:
+        """Search arguments for the legs mem0.json `hindsight_kill` turns off, read fresh like
+        `retrieval_kill`. A block of its own: the canary sets `retrieval_kill` from mem0's results."""
+        if self._recall_backend != "hindsight":
+            return {}
+        return {f"{leg}_off": True for leg in self._killed_legs("hindsight_kill") & {"rerank", "keyword"}}
 
     # -- Prefetch relevance floor (INV-1..7; spec 2026-07-06 prefetch-relevance-floor v0.6) --
     #
@@ -2356,7 +2366,7 @@ class Mem0MemoryProvider(MemoryProvider):
         response = client.search(
             query=query[:self._prefetch_query_chars or None], filters=self._read_filters(), rerank=_pf_rerank,
             rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
-            keyword_search=self._keyword_search, top_k=5, **_bound)
+            keyword_search=self._keyword_search, top_k=5, **self._hindsight_switches(), **_bound)
         self._observe_rerank_response(response, requested=_pf_rerank)
         results = self._drop_forgotten(self._unwrap_results(response))
         # `floor_outcome` is kept for the daily digest, whose pattern needs the field:
@@ -2901,7 +2911,7 @@ class Mem0MemoryProvider(MemoryProvider):
             deep_k = max(top_k, self._temporal_overfetch) if window else top_k
             native: Dict[str, Any] = {}
             if self._recall_backend == "hindsight":  # ranks by the window itself: no deep pool, no boost
-                deep_k, native = top_k, {"temporal_window": window}
+                deep_k, native = top_k, {"temporal_window": window, **self._hindsight_switches()}
             # One question = one recall_events row set: the deep leg is sent with
             # X-Mem0-No-Recall-Log, and runs only when the store is known to honour it for
             # this key (admin key). Otherwise it is skipped and the reranked search stands
