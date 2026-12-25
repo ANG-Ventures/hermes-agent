@@ -1,0 +1,387 @@
+"""Discord's outbound side: what a session host asks for (contract section 4), done with our Discord adapter's calls.
+
+The adapter keeps its own rules: splitting, reply anchors, forum posts, upload limits, dead channels. Added here is
+what the relay leaves to the connector: uploaded files, buttons whose press goes back as an event, private answers to
+slash commands, and one message for the images of one album.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+import secrets
+import shutil
+import tempfile
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from agent.i18n import t
+from fabric.connector.core.auth import LinkRefused
+from fabric.connector.core.server import ConnectorServer, Frame, Link
+from fabric.connector.discord.inbound import InboundEvent, Sink
+from gateway.config import Platform
+from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
+from gateway.platforms.event import clean_attachment_filename
+from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
+from gateway.relay.media import MEDIA_MAX_BYTES
+from gateway.slash_access import _coerce_id_list
+
+logger = logging.getLogger(__name__)
+
+#: The operations :class:`DiscordOutbound` carries out, for ``discord_descriptor``.
+DISCORD_OPS = ("send", "edit", "typing", "follow_up", "send_media", "prompt", "react", "thread_create")
+
+# The adapter's "send_path_degraded" makes a session host's ledger wait for the *relay* to reconnect, but here the
+# relay is up and Discord is not. The word "network" makes the host retry, then its ledger redeliver on a timer.
+_DISCORD_DOWN = "the connector's network connection to Discord is down"
+_MEDIA_PATH = "/relay/media/"
+_UPLOAD_KEEP_S = 3600.0
+_TYPING_EVERY_S = 5.0  # the adapter's own refresh; a host sends a frame every 2 s
+_ALBUM_FILES, _ALBUM_GAP_S = 10, 10.0
+_COMMAND_WAIT_S, _COMMANDS_KEPT = 60.0, 256
+_LABEL_LIMIT, _TITLE_LIMIT = 80, 256
+_BUTTON_STYLES = {"primary": "success", "success": "success", "danger": "danger"}  # else secondary, as natively
+
+
+@dataclass(frozen=True)
+class _Album:
+    message_id: str
+    files: int
+    at: float
+
+
+@dataclass(frozen=True)
+class _Command:
+    """A slash command whose private "thinking" reply is open. *answer* ends it: with the text to show there, or
+    None when the answer comes in the channel."""
+
+    session_key: str
+    interaction: Any
+    answer: asyncio.Future[Optional[str]] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
+
+    def settle(self, text: Optional[str]) -> bool:
+        if self.answer.done():
+            return False
+        self.answer.set_result(text)
+        return True
+
+
+def _failed(error: str) -> dict[str, Any]:
+    return {"success": False, "error": error}
+
+
+def _answer(result: SendResult) -> dict[str, Any]:
+    error = _DISCORD_DOWN if result.error == "send_path_degraded" else result.error
+    return {"success": result.success, "message_id": result.message_id, "error": error}
+
+
+def _target(action: Frame) -> str:
+    return str((action.get("metadata") or {}).get("thread_id") or action["chat_id"])
+
+
+class DiscordOutbound:
+    """Serves *server*'s outbound frames with *adapter*. Build it before ``server.start`` and ``adapter.connect``."""
+
+    def __init__(self, adapter: Any, server: ConnectorServer, now: Callable[[], float] = time.monotonic) -> None:
+        self._adapter, self._server, self._now = adapter, server, now
+        self._ops: dict[str, Callable[[Frame], Awaitable[dict[str, Any]]]] = {
+            "send": self._send, "edit": self._edit, "typing": self._typing, "follow_up": self._follow_up,
+            "send_media": self._send_media, "prompt": self._prompt, "react": self._react,
+            "thread_create": self._thread_create}
+        self._albums: dict[str, _Album] = {}
+        self._commands: OrderedDict[str, _Command] = OrderedDict()  # by interaction id
+        self._typing_at: dict[str, float] = {}
+        self._heard: Any = None
+        self._uploads = Path(tempfile.mkdtemp(prefix="connector-uploads-"))
+        server.outbound = self.handle
+        server.app.router.add_post("/relay/media", self._receive_file)
+        self._listen_for_presses()
+
+    async def handle(self, _link: Link, frame: Frame) -> dict[str, Any]:
+        action = frame["action"]
+        carry_out = self._ops.get(str(action.get("op")))
+        if carry_out is None:
+            return _failed(f"unsupported op {action.get('op')}")
+        if self._adapter._client is None:
+            return _failed(_DISCORD_DOWN)
+        return await carry_out(action)
+
+    # -- text ---------------------------------------------------------------------------------------------------------
+    async def _send(self, action: Frame) -> dict[str, Any]:
+        metadata, reply_to = action.get("metadata") or {}, action.get("reply_to")
+        self._albums.pop(_target(action), None)
+        if (command := self._commands.get(str(reply_to))) is not None:
+            reply_to = None  # an interaction id, not a message Discord could quote
+            streamed = bool(metadata.get("expect_edits"))
+            if command.settle(None if streamed else action["content"]) and not streamed:
+                return {"success": True}
+        return _answer(await self._adapter.send(action["chat_id"], action["content"], reply_to=reply_to,
+                                                metadata=metadata))
+
+    async def _edit(self, action: Frame) -> dict[str, Any]:
+        # The frame does not say whether this is the last edit. The adapter would cut an oversized preview short and
+        # report success; refused, the host sends the text it has not shown yet as a new message.
+        if len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
+            return _failed("the edit does not fit one Discord message")
+        return _answer(await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
+                                                        metadata=action.get("metadata")))
+
+    async def _typing(self, action: Frame) -> dict[str, Any]:
+        """One POST. The adapter's ``send_typing`` starts a loop that only ``stop_typing`` ends, and no frame says
+        stop for Discord."""
+        import discord
+
+        client, chat_id = self._adapter._client, str(action["chat_id"])
+        if self._typing_at.get(chat_id, float("-inf")) > self._now() - _TYPING_EVERY_S:
+            return {"success": True}
+        self._typing_at[chat_id] = float("inf")  # one request at a time: discord.py sleeps through a rate limit
+        try:
+            await client.http.request(discord.http.Route("POST", "/channels/{channel_id}/typing", channel_id=chat_id))
+        except Exception as exc:  # health: allow BLE001 -- a typing bubble must not cost anything else
+            return _failed(f"typing: {exc}")
+        finally:
+            self._typing_at[chat_id] = self._now()
+        return {"success": True}
+
+    # -- slash commands -----------------------------------------------------------------------------------------------
+    def answering(self, sink: Sink) -> Sink:
+        """*sink*, with a slash command's answer brought back to the adapter, which shows it to its user only.
+
+        As without a relay, that is the answer a busy session gives at once. A command the host runs as a turn is
+        answered in the channel; the host marks a turn's start with a reaction on the event's message id.
+        """
+        async def take(inbound: InboundEvent) -> None:
+            event = inbound.event
+            if not event.suppress_public_echo:  # the adapter sets it on a slash command it has deferred
+                return await sink(inbound)
+            interaction = event.raw_message
+            command = _Command(inbound.session_key, interaction)
+            inbound.wire["message_id"] = str(interaction.id)  # the host names it in what it sends for this command
+            self._commands[str(interaction.id)] = command
+            if len(self._commands) > _COMMANDS_KEPT:
+                self._commands.popitem(last=False)
+            await sink(inbound)
+            try:
+                event.deferred_reply_text = await asyncio.wait_for(command.answer, _COMMAND_WAIT_S)
+            except TimeoutError:
+                logger.info("connector: no answer yet to slash command %s; a later one goes to the channel",
+                            interaction.id)
+        return take
+
+    async def _follow_up(self, action: Frame) -> dict[str, Any]:
+        command = next((c for c in reversed(self._commands.values()) if c.session_key == action["session_key"]), None)
+        if command is None or action["kind"] != "discord.interaction_token":
+            return _failed("no such capability for this session")
+        if command.settle(action["content"]):
+            return {"success": True}
+        first = None
+        try:
+            for part in self._adapter.truncate_message(self._adapter.format_message(action["content"]),
+                                                       self._adapter.MAX_MESSAGE_LENGTH):
+                sent = await command.interaction.followup.send(part, ephemeral=True, wait=True)
+                first = first or str(sent.id)
+        except Exception as exc:  # health: allow BLE001 -- an expired token is the usual case; the host decides
+            return _failed(f"follow_up: {exc}")
+        return {"success": True, "message_id": first}
+
+    # -- files --------------------------------------------------------------------------------------------------------
+    async def _receive_file(self, request: web.Request) -> web.StreamResponse:
+        """``POST /relay/media``: a session host's file, kept until Discord has it."""
+        try:
+            self._server.authenticate(request)
+        except LinkRefused as refused:
+            return web.json_response({"error": str(refused)}, status=401)
+        data = bytearray()
+        async for chunk in request.content.iter_chunked(1 << 16):
+            data += chunk
+            if len(data) > MEDIA_MAX_BYTES:
+                return web.json_response({"error": "file too large"}, status=413)
+        path = await asyncio.to_thread(
+            self._store, clean_attachment_filename(request.headers.get("X-Media-Filename")) or "file", bytes(data))
+        return web.json_response({"id": self._server.media.put(path), "size": len(data)})
+
+    def _store(self, name: str, data: bytes) -> Path:
+        for old in self._uploads.iterdir():  # uploads that were never sent
+            with contextlib.suppress(FileNotFoundError):  # sent, and removed, since it was listed
+                if old.stat().st_mtime < time.time() - _UPLOAD_KEEP_S:
+                    shutil.rmtree(old, ignore_errors=True)
+        folder = self._uploads / secrets.token_hex(8)  # the file keeps its own name: Discord shows it
+        folder.mkdir()
+        (folder / name).write_bytes(data)
+        return folder / name
+
+    async def _send_media(self, action: Frame) -> dict[str, Any]:
+        source, kind = action["source_url"], action["media_kind"]
+        _, uploaded, media_id = urlsplit(source).path.rpartition(_MEDIA_PATH)
+        if not uploaded:
+            if kind != "image":
+                return _failed(f"{kind} by public URL is not supported")
+            self._albums.pop(_target(action), None)
+            send = self._adapter.send_animation if self._adapter._is_animation_url(source) else self._adapter.send_image
+            return _answer(await send(action["chat_id"], source, action.get("content") or None,
+                                      metadata=action.get("metadata")))
+        path = self._server.media.get(media_id)
+        if path is None:
+            return _failed("the uploaded file is no longer here")
+        answer = await self._send_file(action, kind, path)
+        if answer["success"] and path.parent.parent == self._uploads:  # else the same frame may come again
+            await asyncio.to_thread(shutil.rmtree, path.parent, True)
+        return answer
+
+    async def _send_file(self, action: Frame, kind: str, path: Path) -> dict[str, Any]:
+        adapter, target, caption = self._adapter, _target(action), action.get("content") or None
+        album = self._albums.pop(target, None)
+        if kind == "image" and album is not None and not caption and await self._add_to(album, target, path):
+            self._albums[target] = _Album(album.message_id, album.files + 1, self._now())
+            return {"success": True, "message_id": album.message_id}
+        where: dict[str, Any] = {"metadata": action.get("metadata")}
+        if kind == "image":
+            result = await adapter.send_image_file(action["chat_id"], str(path), caption, **where)
+            if result.success and result.message_id:
+                self._albums[target] = _Album(result.message_id, 1, self._now())
+        elif kind == "video":
+            result = await adapter.send_video(action["chat_id"], str(path), caption, **where)
+        elif kind in {"voice", "audio"}:
+            result = await adapter.send_voice(action["chat_id"], str(path), caption, is_voice=kind == "voice", **where)
+        else:
+            result = await adapter.send_document(action["chat_id"], str(path), caption,
+                                                 file_name=action.get("filename"), **where)
+        return _answer(result)
+
+    async def _add_to(self, album: _Album, target: str, path: Path) -> bool:
+        """Put *path* into the message of the image before it. A host sends an album's images one frame after the
+        other; the adapter alone would post them as one message."""
+        import discord
+
+        if album.files >= _ALBUM_FILES or self._now() - album.at > _ALBUM_GAP_S:
+            return False
+        try:
+            channel = await self._adapter._resolve_channel(target)
+            if await asyncio.to_thread(os.path.getsize, path) > self._adapter._discord_upload_limit_bytes(channel):
+                return False  # the adapter's own send says so in the channel
+            message = await channel.fetch_message(int(album.message_id))
+            await message.edit(attachments=[*message.attachments, discord.File(str(path), filename=path.name)])
+        except Exception as exc:  # health: allow BLE001 -- it then goes out as a message of its own
+            logger.warning("connector: image not added to message %s: %s", album.message_id, exc)
+            return False
+        return True
+
+    # -- buttons ------------------------------------------------------------------------------------------------------
+    async def _prompt(self, action: Frame) -> dict[str, Any]:
+        import discord
+
+        content, clarify = action["content"], action["prompt_kind"] == "clarify"
+
+        def build(_channel: Any) -> tuple[dict[str, Any], None]:
+            view = discord.ui.View(timeout=None)
+            for option in action["options"]:
+                style = _BUTTON_STYLES.get(option.get("style"), "secondary")
+                if clarify and option["id"] != "other":
+                    style = "primary"
+                view.add_item(discord.ui.Button(
+                    label=_prefix_within_utf16_limit(option["label"], _LABEL_LIMIT),
+                    style=getattr(discord.ButtonStyle, style),
+                    custom_id=f"hp1:{action['prompt_id']}:{option['id']}"))
+            # discord.py stores no finished view, so presses reach on_interaction only and survive a restart.
+            view.stop()
+            title = _prefix_within_utf16_limit(self._card_title(action), _TITLE_LIMIT)
+            return {"content": content, "embed": discord.Embed(title=title, color=discord.Color.orange()),
+                    "view": view}, None
+
+        self._albums.pop(_target(action), None)
+        return _answer(await self._adapter._send_prompt(action["chat_id"], action.get("metadata"), build,
+                                                        fail_log="relay prompt"))
+
+    @staticmethod
+    def _card_title(action: Frame) -> str:
+        """The adapter's own card titles. A slash confirmation carries its title as a bold first line."""
+        if action["prompt_kind"] == "clarify":
+            return f"❓ {t('platform.discord.prompt.clarify_title')}"
+        if bold := re.match(r"\*\*(.+?)\*\*\n", action["content"]):
+            return bold[1]
+        return f"⚠️ {t('gateway.exec_approval.header')}"
+
+    def _listen_for_presses(self) -> None:
+        """Add our listener to each client the adapter connects, where it wires its plugins' listeners."""
+        wire = self._adapter._wire_plugin_handlers
+
+        def wire_and_listen(native: Any = None) -> None:
+            wire(native)
+            if native is not self._heard:  # called again when a plugin loads later
+                self._heard = native
+                native.add_listener(self.on_interaction, "on_interaction")
+        self._adapter._wire_plugin_handlers = wire_and_listen
+
+    async def on_interaction(self, interaction: Any) -> None:
+        """A press on one of our buttons becomes an inbound event with ``prompt_response``; the host that asked
+        checks who may answer, and says so in the channel."""
+        pressed = RelayDiscordInteractionMixin._decode_prompt_token(
+            str((interaction.data or {}).get("custom_id") or ""))
+        if pressed is None:
+            return
+        try:
+            await interaction.response.defer()
+        except Exception as exc:  # health: allow BLE001 -- the answer still counts when the acknowledgement is late
+            logger.warning("connector: press on %s not acknowledged: %s", pressed[0], exc)
+        if not self._may_press(interaction):
+            return await self._tell(interaction, unauthorized_action_notice(Platform.DISCORD))
+        event = self._adapter._build_slash_event(interaction, f"/{pressed[1]}")
+        event.prompt_response = {"prompt_id": pressed[0], "option_id": pressed[1],
+                                 "prompt_message_id": str(interaction.message.id)}
+        try:
+            await self._adapter.handle_message(event)
+        except Exception:  # health: allow BLE001 -- whatever kept it from the host, the user must hear of it
+            logger.exception("connector: press on %s not delivered", pressed[0])
+        if not event._gateway_accepted:
+            await self._tell(interaction, t("platform.discord.prompt.clarify_not_delivered"))
+
+    def _may_press(self, interaction: Any) -> bool:
+        """The adapter's rules for a typed command, and its admins-only switch for approval cards."""
+        if not self._adapter._evaluate_slash_authorization(interaction)[0]:
+            return False
+        extra = self._adapter.config.extra or {}
+        if str(extra.get("require_admin_for_exec_approval", False)).strip().lower() not in {"true", "1", "yes"}:
+            return True
+        buttons = [str(button.custom_id) for row in interaction.message.components for button in row.children]
+        is_approval = any(custom_id.endswith(":deny") for custom_id in buttons)
+        return not is_approval or str(interaction.user.id) in _coerce_id_list(extra.get("allow_admin_from"))
+
+    @staticmethod
+    async def _tell(interaction: Any, text: str) -> None:
+        try:
+            await interaction.followup.send(text, ephemeral=True)
+        except Exception as exc:  # health: allow BLE001 -- a notice only
+            logger.info("connector: notice not shown: %s", exc)
+
+    # -- reactions and threads ----------------------------------------------------------------------------------------
+    async def _react(self, action: Frame) -> dict[str, Any]:
+        adapter, message_id = self._adapter, str(action["message_id"])
+        if (command := self._commands.get(message_id)) is not None:
+            command.settle(None)  # the host runs it as a turn; an interaction has no message to react to
+            return {"success": True}
+        if not adapter._reactions_enabled():
+            return _failed("reactions are switched off for this bot")
+        try:
+            channel = await adapter._resolve_channel(action["chat_id"])
+            if message_id == str(action["chat_id"]):  # the message a thread was made from is in the parent channel
+                channel = adapter._thread_parent_channel(channel)
+            message = channel.get_partial_message(int(message_id))
+        except Exception as exc:  # health: allow BLE001 -- reactions are cosmetic by contract
+            return _failed(f"react: {exc}")
+        change = adapter._remove_reaction if action.get("remove") else adapter._add_reaction
+        return {"success": True} if await change(message, action["emoji"]) else _failed("Discord refused the reaction")
+
+    async def _thread_create(self, action: Frame) -> dict[str, Any]:
+        if action.get("message_id"):
+            return _failed("a thread on a message is not supported")  # no session host asks for one
+        thread_id = await self._adapter.create_handoff_thread(str(action["chat_id"]), action["thread_name"])
+        return {"success": True, "thread_id": thread_id} if thread_id else _failed("Discord created no thread")
