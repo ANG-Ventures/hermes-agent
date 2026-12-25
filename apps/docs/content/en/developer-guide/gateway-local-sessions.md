@@ -175,8 +175,10 @@ listener keeps working.
   Hermes-Relay mobile app sends). Both are created as `gui` and grant nothing `gui` does not
   (`gateway.session_policy.CREATE_SOURCE_ALIASES`). They are not advertised:
   `runtime.describe` lists only the canonical sources under `session_create.sources`, and
-  any other label is refused with `invalid_params` (`fields: ["source"]`).
-- The CLI thin client sends only a label the owner advertises. A label its shell inherited
+  any other label is refused with `invalid_params` (`fields: ["source"]`), except a client's own
+  label (`gateway.session_policy.client_label`: up to 24 characters, `[a-z][a-z0-9_-]*`, not a
+  messaging platform or an automation name), which is stored as given.
+- The CLI sends a label the owner advertises or a client's own label from `--source`. A label its shell inherited
   from the session that spawned it (a Kanban worker's `kanban`, `cron`, `webui`) is not that
   run's own, so a finite `chat -q` / `-Q` run falls back to `oneshot` and an interactive run
   to `cli`. An explicit `--source` the owner cannot serve is refused by the client before
