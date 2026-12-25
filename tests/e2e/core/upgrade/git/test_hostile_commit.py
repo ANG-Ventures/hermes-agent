@@ -70,15 +70,27 @@ def provider():
         yield srv
 
 
-@pytest.fixture()
-def world(tmp_path_factory, provider):
-    root = tmp_path_factory.mktemp("hostile-commit")
+@pytest.fixture(scope="module")
+def installed(tmp_path_factory, provider):
+    """One real install of HEAD and an untouched copy of it. An install takes minutes, a copy seconds."""
+    base = tmp_path_factory.mktemp("hostile-commit")
+    root, pristine = base / "live", base / "pristine"
+    root.mkdir()
     sb, origin = P.install_head(root)
     P.configure(sb, provider.base_url)
+    root.rename(pristine)
+    return sb, origin, root, pristine
+
+
+@pytest.fixture()
+def world(installed):
+    """The fresh install, put back whole for each cell at the path it was installed at (launchers, the
+    venv and the install key all name that path)."""
+    sb, origin, root, pristine = installed
+    subprocess.run(["rm", "-rf", "--", str(root)], check=True)
+    subprocess.run(["cp", "-a", "--reflink=auto", "--", str(pristine), str(root)], check=True)
     shim = sb.root / "wrap" / "git"
-    world = {"sb": sb, "origin": origin, "root": root, "shim": shim, "shim_text": shim.read_text(encoding="utf-8-sig"), "n": 0}
-    yield world
-    shim.write_text(world["shim_text"], encoding="utf-8")
+    return {"sb": sb, "origin": origin, "root": root, "shim": shim, "shim_text": shim.read_text(encoding="utf-8-sig"), "n": 0}
 
 
 def _hostile_git(world, body: str) -> None:
