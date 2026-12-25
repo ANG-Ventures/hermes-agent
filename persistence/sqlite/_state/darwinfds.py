@@ -29,6 +29,7 @@ _DARWIN_ALL_PIDS = 1
 _DARWIN_PIDLISTFDS = 1
 _DARWIN_PIDFDVNODEPATHINFO = 2
 _DARWIN_PROC_FD_INFO_SIZE = 8  # struct proc_fdinfo { int32 proc_fd; uint32 proc_fdtype; }
+_DARWIN_FDTYPE_VNODE = 1  # PROX_FDTYPE_VNODE: sockets, pipes, kqueues... have no vnode to ask about
 _DARWIN_FD_RECORD_SIZE = 1200  # PROC_PIDFDVNODEPATHINFO_SIZE
 # Field offsets inside that 1200-byte record.  libproc does not lay the header's structs out
 # verbatim (it pads ``vnode_info`` and sizes the record to 1200, not to ``sizeof``'s 1192), so
@@ -47,6 +48,10 @@ _DARWIN_LIBPROC = None
 # no second walk starts while it is alive.
 _DARWIN_FD_SCAN_TIMEOUT_SECONDS = 5.0
 _DARWIN_FD_SCAN_RETRY_DELAY_SECONDS = 1.0
+
+
+class UnfinishedScan(list):
+    """The empty verdict of a scan that gave up or failed: callers fail open on it, but it cleared nothing."""
 
 
 class _ScanRequest:
@@ -141,7 +146,7 @@ class _DarwinHolderScan:
             # One warning per walk; a walk stuck in the kernel would otherwise warn on every open.
             log = logger.warning if loud else logger.debug
             log("deleted-WAL holder scan skipped for %s: %s; continuing fail-open", db_path, skip)
-            return []
+            return UnfinishedScan()
         if not request.done.wait(max(0.0, deadline - time.monotonic())):
             finished = self._give_up(request)
             if not finished:
@@ -153,7 +158,7 @@ class _DarwinHolderScan:
                     _DARWIN_FD_SCAN_TIMEOUT_SECONDS,
                     db_path,
                 )
-                return []
+                return UnfinishedScan()
         if request.error is not None and not request.holders:
             raise request.error
         return request.holders  # a holder judged before the walk failed is still real
@@ -263,7 +268,10 @@ def iter_darwin_fd_targets():
     import ctypes
 
     lib = _darwin_libproc()
-    for pid in _darwin_all_pids(lib):
+    pids = _darwin_all_pids(lib)
+    if not pids:
+        raise OSError("proc_listpids named no process")  # not even this one: the walk saw nothing
+    for pid in pids:
         size = 4096
         while True:
             listing = ctypes.create_string_buffer(size)
@@ -276,7 +284,9 @@ def iter_darwin_fd_targets():
         else:
             continue
         for offset in range(0, used - _DARWIN_PROC_FD_INFO_SIZE + 1, _DARWIN_PROC_FD_INFO_SIZE):
-            fd = struct.unpack_from("<i", listing.raw, offset)[0]
+            fd, fd_type = struct.unpack_from("<iI", listing, offset)
+            if fd_type != _DARWIN_FDTYPE_VNODE:
+                continue
             record = ctypes.create_string_buffer(_DARWIN_FD_RECORD_SIZE)
             if lib.proc_pidfdinfo(pid, fd, _DARWIN_PIDFDVNODEPATHINFO, record,
                                   _DARWIN_FD_RECORD_SIZE) <= 0:
