@@ -5947,6 +5947,7 @@
       "gateway/kanban_wake_defer.py",
       "gateway/kanban_wake_disposition.py",
       "gateway/kanban_wake_freshness.py",
+      "gateway/kanban_wake_live_parent.py",
       "gateway/kanban_watchers.py",
       "gateway/kanban_watchers_*.py",
       "gateway/kanban_watchers_common.py",

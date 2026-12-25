@@ -13,6 +13,8 @@ import ast
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from gateway import kanban_boomerang_wake as ah
 from tests.gateway import test_kanban_boomerang_wake_dispatch as wd
 
@@ -61,11 +63,45 @@ def test_a_wake_that_hits_the_parent_wait_bound_leaves_one_log_line(env, caplog)
     entry = wd._claimed_entry(env, tid)
 
     async def bound(*_a, **_k):
-        raise RuntimeError("live parent not forkable after 300 s")
+        raise ah.ParentStillBusy(300.0)
 
     env["monkeypatch"].setattr(ah, "parent_resolver", bound)
     with caplog.at_level("WARNING", logger=ah.logger.name):
         asyncio.run(wd._REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
     assert [r.getMessage() for r in caplog.records if "not forkable" in r.getMessage()] == [
         f"kanban boomerang-wake: {tid} dispatch failed: live parent not forkable after 300 s "
+        "(mid-turn with no complete turn, or still starting); no fold of a live parent "
         f"delegation={entry['delegation_id']}"]
+
+
+@pytest.mark.parametrize("turn", ["refused", "dead_lettered"])
+def test_bound_line_says_failed_when_the_wake_was_not_delivered(env, turn):
+    """t_71436b28: the plain line claims a delivery, so a turn still owed, or given up on before the line went
+    out, keeps the ``failed`` line."""
+    tid = wd._card(env)
+    wd._worker_close(tid)
+    entry = wd._claimed_entry(env, tid)
+    env["adapter"].fail_turns = 1
+
+    async def bound(*_a, **_k):
+        raise ah.ParentStillBusy(300.0)
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", bound)
+    state = ah.BoomerangWakeState()
+    if turn == "dead_lettered":
+        async def no_line(*_a, **_k):
+            return False
+
+        real = ah.post_line
+        env["monkeypatch"].setattr(ah, "post_line", no_line)
+        asyncio.run(wd._REAL_RUN_ENTRY(env["runner"], entry, state))
+        env["monkeypatch"].setattr(ah, "post_line", real)
+        state.update_handback(entry["delegation_id"], parts=[ah.PART_LINE])   # what _dead_letter leaves
+        asyncio.run(ah.deliver_handbacks(env["runner"], state))
+        assert state.handbacks() == {}
+    else:
+        asyncio.run(wd._REAL_RUN_ENTRY(env["runner"], entry, state))
+        assert ah.PART_TURN in state.handbacks()[entry["delegation_id"]]["parts"]
+    assert env["adapter"].handled == []
+    lines = [s for s in env["adapter"].sent if "boomerang-wake" in s]
+    assert len(lines) == 1 and lines[0].startswith(f"⚠️ boomerang-wake failed {tid}: child failed: dispatch failed: live")
