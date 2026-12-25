@@ -826,7 +826,8 @@ def _finish_codex_turn(agent, turn, messages: list[dict[str, Any]], *, original_
     ``persistent``: no background review fork ever, and external memory sync only for a turn that ended
     ``completed`` (no auxiliary inference on a failed, silent or interrupted persistent turn, t_470c9456)."""
     # run_conversation() already bumped _turns_since_memory / _user_turn_count; only _iters_since_skill is ours.
-    agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
+    if getattr(agent, "_turn_counts_for_review", True):
+        agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + turn.tool_iterations
     _record_codex_app_server_compaction(agent, turn)
     usage_result = _record_codex_app_server_usage(agent, turn, messages=messages)
     # Skill nudge check AFTER iters were incremented (same as chat_completions).

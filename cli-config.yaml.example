@@ -1128,6 +1128,9 @@ compression:
 #   # Usage is recorded under session_model_usage task='background_review'.
 #   background_review:
 #     enabled: true            # false = skip automatic forks (/refine still works)
+#     quiet_seconds: 0         # wait until the chat has had no turn for N s, so the next message
+#                              # does not cancel the review (0 = start when the turn ends)
+#     count_machine_turns: true  # false = goal/wake/delegation/job turns do not advance the nudge counters
 #     provider: "auto"         # or pin a cheaper model (see memory.md)
 #     model: ""
 

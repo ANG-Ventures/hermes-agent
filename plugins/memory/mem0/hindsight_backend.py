@@ -40,6 +40,9 @@ _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at mo
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
 
 
+NOT_FOUND = "no live stored fact has that text"  # find_superseded
+
+
 def _bank(config: Dict[str, Any], user_id: str) -> str:
     """The bank IS the user scope: another user_id is another bank, never a filter to forget.
     `hindsight_bank` renames the bank of the one user mem0.json pins; unpinned, one fixed bank would
@@ -369,7 +372,7 @@ class HindsightClient(_DirectRestMem0Client):
                   and (" ".join(f["text"].split()) + " | ").startswith(want + " | ")]
         if len(named) != 1:
             return [], (f"{len(named)} stored memories have that text" if named
-                        else "no live stored fact has that text")
+                        else NOT_FOUND)
         if turns:
             return [], "that text joins several facts of one captured turn: name the one fact"
         return named[0], ""

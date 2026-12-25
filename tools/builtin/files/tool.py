@@ -24,7 +24,8 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Optional
 
 from agent.file_safety import (
-    _classify_write_denial, get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path)
+    _classify_write_denial, get_nt_namespace_error, get_read_block_error, get_write_denied_error, is_blocked_device_path,
+    read_rules_for_pass)
 from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.user_device.routes import current_machine_shell
 from tools.builtin.files.v4a import PATCH_SHAPE_ERROR, OperationType, PatchShape, parse_v4a_patch, patch_shape
@@ -240,11 +241,17 @@ def _filter_read_blocked_search_results(result, task_id: str = "default", ran_in
     search ran in, which can differ from the task cwd (``_search_cwd``).
     """
     omitted = 0
+    found = any(getattr(result, kind, None) for kind in ("matches", "files", "counts"))
+    rules = read_rules_for_pass() if found else None
+
+    @functools.cache  # one verdict per file for this pass: a result has many rows per file
+    def _refused(path: str) -> bool:
+        return bool(get_read_block_error(_resolved_match_path(path, task_id), rules) or (
+            ran_in and get_read_block_error(os.path.join(ran_in, path), rules)))
 
     def _allowed(path: str) -> bool:
         nonlocal omitted
-        if get_read_block_error(_resolved_match_path(path, task_id)) or (
-                ran_in and get_read_block_error(os.path.join(ran_in, path))):
+        if _refused(path):
             omitted += 1
             return False
         return True
@@ -1499,7 +1506,8 @@ def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, 
     if everywhere is None:
         note += ". Hidden and gitignored files were not verified."
     else:
-        if any(get_read_block_error(_resolved_match_path(p, task_id)) for p in everywhere):
+        rules = read_rules_for_pass() if everywhere else None
+        if any(get_read_block_error(_resolved_match_path(p, task_id), rules) for p in everywhere):
             return  # same policy as the primary rows: an omitted match means no completeness claim
         skipped = sorted(p for p in everywhere if p not in visible)
         note += (" (hidden and gitignored files checked too, except dependency/build trees such as "

@@ -1604,6 +1604,11 @@ class GatewayAgentCacheMixin:
         from gateway.run import _AGENT_CACHE_IDLE_TTL_SECS
         return self._agent_cache_bounds().idle_ttl_secs or _AGENT_CACHE_IDLE_TTL_SECS
 
+    def _idle_compacts_in_background(self, idle_after: int) -> bool:
+        """Whether a chat's idle compaction runs in the background, never in front of its reply. False when
+        the cache drops the agent before the chat is due: the background run never sees it, so turn start does."""
+        return idle_after <= self._agent_cache_idle_ttl()
+
     def _sweep_agent_cache_under_pressure(self) -> int:
         """Shed cached transcripts once the gateway heap nears its budget; returns count evicted.
 

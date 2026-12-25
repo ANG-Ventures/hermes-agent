@@ -821,8 +821,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # global value). The <512K floor (0.75) still applies raise-only on top.
         "model_thresholds": {},
         # Opt-in idle compaction (0 = off): a session resuming after this many idle seconds compacts up
-        # front, before the first reply. Time-based complement to `threshold`; skipped when already at/below
-        # threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
+        # front, before the reply (gateway: in the background, unless above agent_cache.idle_ttl_secs). Skipped when
+        # at/below threshold × target_ratio; honors the same cooldown/anti-thrash/lock guards. Example: 1800 = 30 min.
         "idle_compact_after_seconds": 0,
         # -- Context-engine plugin knobs -------------------------------
         # Read by the LCM plugin's own config loader
@@ -1031,15 +1031,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "monitor": _aux(60),   # important-mail 0-10 scorer; high-volume, small model fine
         # Post-turn self-improvement fork (save memory / patch skill). "auto" = main model replaying
         # the full conversation (warm cache); other models replay a compact digest (~3-5x cheaper).
-        # enabled=false skips auto spawns (/refine still works). An explicit max_input_tokens caps
-        # the SUM of replayed input tokens over the review loop (iterations capped at 16); the loop
-        # stops before crossing it. When unset, the runtime derives a budget from the active model
-        # context window. <= 0 = unlimited.
-        # reasoning_effort is IGNORED while the review stays on the main model: the fork inherits the
-        # conversation's reasoning config verbatim so its request bytes keep the parent's warm
-        # prompt-cache prefix (#30532). Set provider/model below to route the review to another model
-        # if you want a different effort level; a one-time warning says so when the key is set.
-        "background_review": {"enabled": True, **_aux(120)},
+        # enabled=false skips auto spawns (/refine still works). quiet_seconds: wait until the chat has had
+        # no turn for N s, so the next message does not cancel the review (0 = start at turn end).
+        # count_machine_turns=false: goal/wake/delegation/job turns do not advance the nudge counters.
+        # max_input_tokens caps the SUM of replayed input tokens over the review loop (max 16 iterations);
+        # unset = derived from the active model's context window, <= 0 = unlimited.
+        # reasoning_effort is IGNORED while the review stays on the main model: the fork keeps the parent's
+        # reasoning config so its request bytes hit the warm prompt cache (#30532). Route the review to
+        # another provider/model for a different effort; a one-time warning says so when the key is set.
+        "background_review": {"enabled": True, "quiet_seconds": 0, "count_machine_turns": True, **_aux(120)},
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset
         # (moa.presets.<name>.reference_models[].reasoning_effort / aggregator.reasoning_effort).
         "moa_reference": _aux(900, reasoning_effort=False),
@@ -1758,18 +1758,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "write_approval": False,
         # Audit ledger: every skill mutation appends to ~/.hermes/skills/.curator_ledger.jsonl with
         # before/after hashes (blobs under ~/.hermes/.curator_backups/blobs/); powers `hermes
-        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block.
-        # See #79686.
+        # curator ledger` / `rollback <entry-id>`. Never a gate — failures can't block (#79686).
         "ledger": True,
-        # Size cap for that ledger: once the file grows past this, the next append rewrites it
-        # through the unchanged-file dedup and, if still over, drops the oldest entries (0 = keep
-        # the ledger append-only forever, the previous behaviour).
+        # Size cap for that ledger: past it, the next append rewrites the file through the
+        # unchanged-file dedup and, if still over, drops the oldest entries (0 = append-only forever).
         "ledger_max_bytes": 5 * 1024 * 1024,
-        # Local BM25 skill discovery (tools/skill_search.py), two independent switches; only a
-        # literal true in config.yaml turns either on. search: the skill_search tool.
-        # suggestions: up to 3 optional skill hints on each incoming user message (never loads).
+        # Local BM25 skill discovery (tools/skill_search.py), on only with a literal true. search: the
+        # skill_search tool. suggestions: up to 3 optional hints on each user message (never loads).
         "search": {"enabled": False},
         "suggestions": {"enabled": False},
+        # One thread keeps the skill index and hint index current for every turn (agent/skills_refresh.py).
+        # false = each turn walks the skill folders itself, slower. Applies without a restart.
+        "background_refresh": True,
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks

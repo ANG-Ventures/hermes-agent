@@ -170,3 +170,126 @@ def test_provider_tool_url_argument_reaches_the_provider_unmasked():
     for url in urls:
         mgr.handle_tool_call("rec_tool", {"url": url})
     assert provider.seen == [{"url": url} for url in urls]
+
+
+class _TextOnly(_Recorder):
+    """Takes the two turn texts and no transcript, like the mem0 plugin."""
+
+    def sync_turn(self, user_content, assistant_content, *, session_id=""):
+        self.seen.append((user_content, assistant_content))
+
+
+def _synced(provider, user, assistant, transcript):
+    mgr = MemoryManager()
+    mgr.add_provider(provider)
+    mgr.sync_all(user, assistant, messages=transcript)
+    mgr.flush_pending(timeout=5.0)
+    return provider.seen[0][:2]
+
+
+def test_a_provider_without_the_transcript_gets_the_same_texts_as_one_with_it():
+    """The transcript still teaches which bare tokens are secrets when nobody receives it."""
+    import random
+
+    rng = random.Random(7)
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    keys = ["".join(rng.choices(alphabet, k=n)) for n in (18, 24, 32, 40)] + ["sk-proj-" + "".join(rng.choices(alphabet, k=40))]
+    keys.append(keys[1] + keys[0])  # one secret inside another
+    shapes = ["{}", "see {} there", "prefix/{}/suffix", "Authorization: Bearer {}", '{{"api_key": "{}"}}',
+              "export OPENAI_API_KEY={}", "https://x.test/?token={}", "no key, /a/plain/path/to/some/file.py"]
+    changed = 0
+    for _ in range(300):
+        text = lambda: " ".join(rng.choice(shapes).format(rng.choice(keys)) for _ in range(rng.randint(1, 3)))
+        user, assistant = text(), text()
+        transcript = [{"role": "tool", "content": text()}, {"role": "user", "content": [{"type": "text", "text": text()}]},
+                      {"role": "assistant", "tool_calls": [{"function": {"arguments": text()}}]}]
+        with_it = _synced(_Recorder(), user, assistant, transcript)
+        assert _synced(_TextOnly(), user, assistant, transcript) == with_it
+        changed += _synced(_TextOnly(), user, assistant, []) != with_it
+    assert changed > 30  # the transcript decided the masking often enough for the comparison to mean something
+
+
+def test_a_mask_in_the_reply_is_compared_with_the_transcript_as_masked():
+    """A masked key can form a new token with the text around it; the transcript may hold that very text."""
+    key = "sk-proj-" + "a1B2c3D4" * 5
+    masked = _synced(_TextOnly(), f"keys/prod/{key}", "ok", [])[0]
+    transcript = [{"role": "tool", "content": f"Authorization: Bearer {masked}"}]
+    assert (_synced(_TextOnly(), f"keys/prod/{key}", "ok", transcript)
+            == _synced(_Recorder(), f"keys/prod/{key}", "ok", transcript))
+
+
+def test_a_transcript_no_provider_takes_is_not_scrubbed(monkeypatch):
+    from agent import memory_manager
+
+    scrubbed = []
+    real = memory_manager._scrub
+    monkeypatch.setattr(memory_manager, "_scrub", lambda text, **kw: scrubbed.append(text) or real(text, **kw))
+    rows = [{"role": "tool", "content": f"output {i} of /some/long/path/number/{i}"} for i in range(50)]
+    _synced(_TextOnly(), "what changed in the report", "two lines changed", rows)
+    assert scrubbed == ["what changed in the report", "two lines changed"]
+
+
+_BARE = "Zq7Rw2Lm9Xc4Vb6Nt8Yp"  # recognisable only beside its label
+_LABELLED = [{"role": "tool", "content": f"Authorization: Bearer {_BARE}"}]
+
+
+def test_a_bare_key_in_list_shaped_turn_text_is_masked():
+    """Text parts are walked like plain text. (A list-shaped user text is never synced; a reply's is.)"""
+    parts = [{"type": "text", "text": f"use {_BARE} for the call"}, _IMAGE]
+    assert _BARE in json.dumps(_synced(_TextOnly(), "go", parts, []))  # only the transcript gives it away
+    got = _synced(_TextOnly(), "go", parts, _LABELLED)
+    assert _BARE not in json.dumps(got) and got[1][1] == _IMAGE
+    assert got == _synced(_Recorder(), "go", parts, _LABELLED)
+
+
+def test_long_turn_text_scrubs_the_whole_transcript_instead_of_searching_it(monkeypatch):
+    from agent import memory_manager
+
+    scrubbed = []
+    real = memory_manager._scrub
+    monkeypatch.setattr(memory_manager, "_scrub", lambda text, **kw: scrubbed.append(text) or real(text, **kw))
+    rows = [{"role": "tool", "content": f"output of /some/long/path/number/{i}"} for i in range(20)] + _LABELLED
+    contents = {row["content"] for row in rows}
+    short = f"{_BARE} " + "logs/of/another/run.txt " * 10
+    assert _BARE not in _synced(_TextOnly(), short, "ok", rows)[0]
+    assert contents & set(scrubbed) == {_LABELLED[0]["content"]}
+    scrubbed.clear()
+    pasted = f"{_BARE} " + "logs/of/another/run.txt " * (memory_manager._SENT_SEARCH_MAX // 20)
+    assert _BARE not in _synced(_TextOnly(), pasted, "ok", rows)[0]
+    assert contents <= set(scrubbed)
+
+
+def _real_shaped_turns():
+    """(user, assistant, transcript) in the shapes chats produce: env dumps, JSON tool results and arguments, diffs,
+    logs, URLs with credentials, connection strings, text parts, pasted logs."""
+    keys = ["sk-proj-" + "a1B2c3D4" * 5, "ghp_" + "Ab3dE6gH9" * 4, "AKIA" + "Q7RW2LM9XC4VB6NT", _BARE, "0f9e8d7c6b5a4938" * 2]
+    path = "/srv/app/releases/2026-12-25/config.yaml"
+    for key in keys:
+        tools = [f"$ env\nHOME=/home/ace\nOPENAI_API_KEY={key}\nPATH=/usr/local/bin:/usr/bin",
+                 json.dumps({"output": f"api_key: {key}\npath: {path}", "exit_code": 0}),
+                 f"--- a{path}\n+++ b{path}\n@@ -1 +1 @@\n-token: {key}\n+token: ${{TOKEN}}",
+                 f"GET https://api.example.test/v1/items?access_token={key}&page=2 200",
+                 f"postgres://svc:{key}@db.internal.example:5432/app", f"Authorization: Bearer {key}",
+                 f"2026-12-25T06:00:00Z INFO loaded {path} in 12 ms"]
+        users = [f"why does {key} not work?", f"look at {path}", "thanks, ship it", f"prefix/{key}/suffix",
+                 [{"type": "text", "text": f"is {key} right?"}, _IMAGE],
+                 f"{key}\n" + f"2026-12-25 worker/run/{path} finished\n" * 900]
+        for i, tool in enumerate(tools):
+            for user in users:
+                yield user, f"I read {path} and used {key}.", [
+                    {"role": "user", "content": user},
+                    {"role": "assistant", "content": None, "tool_calls": [
+                        {"id": f"c{i}", "function": {"name": "terminal", "arguments": json.dumps({"command": f"cat {path}"})}}]},
+                    {"role": "tool", "tool_call_id": f"c{i}", "content": tool},
+                    {"role": "assistant", "content": "Done."}]
+
+
+def test_real_shaped_turns_come_out_as_the_full_scrub_leaves_them():
+    from agent.memory_manager import _redact_for_provider
+
+    taught = 0
+    for user, assistant, transcript in _real_shaped_turns():
+        full = _redact_for_provider(user, assistant, transcript)[:2]  # every string of the transcript scrubbed
+        assert _redact_for_provider(user, assistant, unsent=transcript) == full
+        taught += full != _redact_for_provider(user, assistant)
+    assert taught > 30  # turns whose masking only the transcript decided

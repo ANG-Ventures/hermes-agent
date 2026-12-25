@@ -1,0 +1,172 @@
+"""Answers about the skill folders, kept in the process and refreshed off the turn's path.
+
+A turn needs two of them: the skills index the session would build now
+(``agent.skills_index_delta``) and the search index behind the optional skill hints
+(``tools.skill_search``). Working either out walks every skill folder. In a busy gateway each file
+call hands the GIL to another thread, so a walk of 0.02 s alone took over 10 s in front of the
+reply. A turn therefore only :func:`read`\\ s the newest kept answer; one background thread works
+all of them out again every ``REFRESH_SECONDS``, and at once after an in-process skill write
+(:func:`expire`). Within one pass every skill folder is walked once, whoever asks (:data:`WALKED`).
+``skills.background_refresh: false`` turns the background work off for a profile: each turn then
+works both answers out itself.
+"""
+from __future__ import annotations
+
+import contextvars
+import functools
+import logging
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Callable, Optional, TypeVar
+
+from agent.skill_utils import _skills_cfg_get
+
+logger = logging.getLogger(__name__)
+
+# A skill added or edited by another process is seen by the turns that start this much later, plus one pass.
+REFRESH_SECONDS = 30.0
+KEPT_MAX = 64
+
+_T = TypeVar("_T")
+
+# Folder manifests already walked in the running pass; None outside one (every walk is then real).
+WALKED: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("skills_refresh_walked", default=None)
+
+
+class _Kept:
+    """One answer, and how its newest caller works it out: the callable and that caller's
+    contextvars (profile home, session)."""
+
+    __slots__ = ("asked", "failures", "started", "value")
+
+    def __init__(self) -> None:
+        self.value: Any = None
+        self.started = 0.0
+        self.failures = 0  # passes failed in a row
+
+    def publish(self, value: Any, started: float) -> None:
+        """An answer begun earlier never replaces a newer one (a prompt built while a pass runs)."""
+        self.failures = 0
+        if started >= self.started:
+            self.value, self.started = value, started
+
+
+_lock = threading.Lock()  # the state below; never held while computing
+_pass_lock = threading.Lock()  # one pass at a time
+_kept: OrderedDict[tuple, _Kept] = OrderedDict()
+_wake = threading.Event()
+_thread: Optional[threading.Thread] = None
+_next_pass = 0.0
+
+
+def _entry(key: tuple, compute: Callable[[], Any]) -> _Kept:
+    """The entry for *key*, most recently used; caller holds ``_lock``. It always takes the newest
+    caller's way to work the answer out: an earlier caller's context may have stopped working."""
+    global _thread, _next_pass
+    item = _kept.setdefault(key, _Kept())
+    _kept.move_to_end(key)
+    item.asked = (compute, contextvars.copy_context())
+    while len(_kept) > KEPT_MAX:
+        _kept.popitem(last=False)
+    if _thread is None or not _thread.is_alive():
+        _next_pass = time.monotonic() + REFRESH_SECONDS
+        # Not bound to this caller's context: every entry brings its own (``_Kept.context``).
+        _thread = threading.Thread(target=_loop, name="skills-refresh", daemon=True)
+        _thread.start()
+    return item
+
+
+def enabled() -> bool:
+    """False only when the active profile's config.yaml says ``skills.background_refresh: false``."""
+    return _skills_cfg_get("background_refresh") is not False
+
+
+def read(key: tuple, compute: Callable[[], Any]) -> Any:
+    """The newest answer kept for *key*, or None when there is none yet; then the background thread
+    works it out. Never computes and never waits, unless the background refresh is switched off."""
+    if not enabled():
+        return fresh(key, compute)
+    with _lock:
+        value = _entry(key, compute).value
+    if value is None:
+        _wake.set()
+    return value
+
+
+def fresh(key: tuple, compute: Callable[[], Any]) -> Any:
+    """Work the answer out now, on this thread, and keep it for later :func:`read`\\ s."""
+    started = time.monotonic()
+    value = compute()
+    with _lock:
+        _entry(key, compute).publish(value, started)
+    return value
+
+
+def once_per_pass(walk: Callable[[Path], _T]) -> Callable[[Path], _T]:
+    """Within one background pass, *walk* a folder once and hand every asker that result."""
+
+    @functools.wraps(walk)
+    def walked(folder: Path) -> _T:
+        done = WALKED.get()
+        if done is None:
+            return walk(folder)
+        if str(folder) not in done:
+            done[str(folder)] = walk(folder)
+        return done[str(folder)]
+
+    return walked
+
+
+def expire() -> None:
+    """Skill files changed in this process: start the next pass now instead of at its time."""
+    global _next_pass
+    with _lock:
+        _next_pass = 0.0
+    _wake.set()
+
+
+def refresh(*, everything: bool = True) -> None:
+    """One pass on the calling thread: every kept answer, or only the missing ones."""
+    with _pass_lock:
+        with _lock:
+            # The prompt index first ("index" < "search"): it is cheap, a search index rebuild takes seconds.
+            items = [(key, item, *item.asked) for key, item in sorted(_kept.items(), key=lambda kept: kept[0][0])
+                     if everything or item.value is None]
+        started, walked = time.monotonic(), {}
+        for key, item, compute, asked_in in items:
+            context = asked_in.copy()
+            context.run(WALKED.set, walked)
+            try:
+                if not context.run(enabled):
+                    continue
+                value = context.run(compute)
+            except Exception:
+                item.failures += 1
+                # The 2nd, 4th, 8th ... failure in a row: visible, without a line every pass.
+                loud = item.failures > 1 and item.failures & (item.failures - 1) == 0
+                logger.log(logging.WARNING if loud else logging.DEBUG,
+                           "skills refresh: %s for %s failed %d time(s) in a row; turns keep reading the previous answer",
+                           key[0], key[1], item.failures, exc_info=True)
+                continue
+            with _lock:
+                item.publish(value, started)
+
+
+def clear() -> None:
+    """Test / maintenance hook: drop every kept answer once a running pass is done."""
+    with _pass_lock, _lock:
+        _kept.clear()
+
+
+def _loop() -> None:
+    global _next_pass
+    while True:
+        _wake.wait(max(0.0, _next_pass - time.monotonic()))
+        _wake.clear()
+        with _lock:
+            everything = time.monotonic() >= _next_pass
+            if everything:
+                _next_pass = time.monotonic() + REFRESH_SECONDS
+        refresh(everything=everything)

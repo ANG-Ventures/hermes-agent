@@ -230,8 +230,7 @@ def _arm_first_request_pin(child, parent, mode) -> None:
 
     Every attempt of that call carries it (``consume_first_request_headers``) until the turn loop accepts
     a response (``note_first_request_served``, t_855481e7), so later turns are unpinned; a fresh child is
-    never armed (INV-3). P2 calls this from
-    ``_build_child_agent`` once ``inherit_mode`` exists.
+    never armed (INV-3).
     """
     if not _should_pin_first_request(parent, mode):
         return
@@ -2362,10 +2361,10 @@ def _build_child_agent(
                               else "same_request_params:" + ",".join(_diff), parent_agent,
                               delegation_id=delegation_id, task_index=task_index)
         _arm_first_request_pin(child, parent_agent, "fork")
-        # A built fork child: its first request carries the seat pin when one is known, and until that call is
-        # served it never falls back (raise_if_fork_pin_refused, raise_if_fork_unserved; t_855481e7).
+        # Its first request carries the seat pin when known; until served, no fallback (raise_if_fork_*, t_855481e7).
         child._fork_pin_armed = True
         child._context_inherited = "fork"
+        child._idle_gap_anchor_ts = time.time()  # ty: ignore[missing-attribute] -- else old rows idle-compact: cold
         child._boomerang_fork_log_pending = True   # one `boomerang.fork served_by=…` line
         _fork.note_child_route(child, "fork", requested_mode)
     else:
@@ -2660,8 +2659,8 @@ def _run_single_child(
     # last_activity_ts is the same liveness signal the async stall monitor
     # already uses (streamed chunks + direct_api_call mid-wait heartbeats).
     _last_seen_iter = [0]
-    _last_seen_tool = [None]  # type: list
-    _last_seen_activity_ts = [None]  # type: list
+    _last_seen_tool: list = [None]
+    _last_seen_activity_ts: list = [None]
     _stale_count = [0]
     _checkpoint: list[Any] = [None]  # the run's durable cwd checkpoint, set once its record exists
 
