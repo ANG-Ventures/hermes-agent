@@ -8,6 +8,9 @@ call's name, its body and the time, made with a key of the keyring the receiver 
 without one is answered 401 and reaches nothing in the store. The trusted computers hold the keys; the network the
 door listens on also carries computers that are not trusted. The calls travel as plain HTTP: the credential says who
 may call, it hides nothing from a computer that can read the wire.
+
+The credential is made over the body, so the body is read before it can be checked. A call therefore says how long
+its body is, and one that does not, or names more than ``MAX_BODY_BYTES``, is refused before a byte of it is read.
 """
 from __future__ import annotations
 
@@ -25,6 +28,11 @@ from fabric.contracts import wire
 from .store import CentralStore
 
 logger = logging.getLogger(__name__)
+
+#: The longest body the door reads: 2 GiB. The largest whole session on the Studio is 495 MB of message columns
+#: (measured 2026-12-25 over the default profile's store; the next is 375 MB). Four times that is the room left
+#: for what JSON adds to it and for the summary tree a whole-session batch carries beside the rows.
+MAX_BODY_BYTES = 2 * 1024 ** 3
 
 #: call name -> what it does with the store and the call's JSON object.
 CALLS: dict[str, Callable[[CentralStore, Mapping[str, Any]], Any]] = {
@@ -64,8 +72,13 @@ def listen(store: CentralStore, host: str, port: int) -> HTTPServer:
             call = CALLS.get(name)
             if call is None:
                 return self._answer(404, {"error": f"no such call: {self.path}"})
+            length = self.headers.get("Content-Length", "")
+            if not (length.isascii() and length.isdigit()):
+                return self._refuse_unread(400, f"Content-Length: must be the body's length in bytes, not {length!r}")
+            if int(length) > MAX_BODY_BYTES:
+                return self._refuse_unread(413, f"Content-Length: at most {MAX_BODY_BYTES} bytes are read")
             try:
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = self.rfile.read(int(length))
                 refused = store.refuses_call(self.headers.get(wire.CALL_HEADER), name, body)
                 if refused:
                     logger.warning("call %s from %s not let in: %s", name, self.client_address[0], refused[0])
@@ -78,6 +91,11 @@ def listen(store: CentralStore, host: str, port: int) -> HTTPServer:
                 session = args.get("session_id") if isinstance(args, dict) else None
                 logger.warning("push for session %s %s: %s", session, answer["result"], answer["reason"])
             return self._answer(200, answer)
+
+        def _refuse_unread(self, status: int, why: str) -> None:
+            logger.warning("call %s from %s not read: %s", self.path, self.client_address[0], why)
+            self.close_connection = True    # the body was not read: nothing more is taken from this caller
+            self._answer(status, {"error": why})
 
         def _answer(self, status: int, value: Any) -> None:
             body = json.dumps(value).encode("ascii")
