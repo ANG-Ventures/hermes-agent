@@ -169,3 +169,5 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 | `providers/` | `providers/README.md` | `ProviderProfile` registry and ABC |
 
 PR workflow: `CONTRIBUTING.md` (maintainers: the `hermes-agent-dev` skill, not shipped here).
+
+Before you hand back a change to this repo, prove it end to end with `.agents/skills/verify/SKILL.md`.
