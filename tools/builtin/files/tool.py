@@ -38,7 +38,7 @@ from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
 from terminal_backends.workspace_paths import (
-    _expand_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
+    _expand_tilde, _hosted_tilde, _path_resolution_warning, _resolve_base_dir, _resolve_entry_for_task,
     _resolve_path_for_task, backend_path, names_a_home)
 from tools.builtin.files.guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
@@ -637,7 +637,7 @@ def _also_a_host_name(path: str, target: str) -> bool:
 
 
 def _read_target(path: str, task_id: str) -> str:
-    """The path a read or search of *path* judges and opens (``backend_path``). ``PermissionError`` for a ``~`` path
+    """The path a read of *path* judges and opens (``backend_path``). ``PermissionError`` for a ``~`` path
     refused under this host's home (``_also_a_host_name``)."""
     target = backend_path(path, task_id)
     if _also_a_host_name(path, target):
@@ -1309,7 +1309,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         nt_err = get_nt_namespace_error(path, verb="Search")
         if nt_err:
             return tool_error(nt_err)
-        path = _read_target(path, task_id) if path.startswith("~") else path
+        path = _hosted_tilde(path, task_id)
         try:
             resolved_search_path = str(_resolve_path_for_task(path, task_id))
         except (OSError, ValueError, RuntimeError) as exc:

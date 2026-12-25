@@ -341,3 +341,26 @@ def test_every_path_the_patch_parser_opens_is_judged(dirs, tmp_path):
     _cd(_OTHER, vault)
     reply = _call(_MINE, "patch", patch="*** Begin Patch\n*** Update File:\n*** Delete File: k.txt\n*** End Patch\n")
     assert "names no path" in reply.get("error", "") and (vault / "k.txt").exists(), reply
+
+
+@pytest.mark.parametrize("spelled", ["link", "link/", "{mine}/link"])
+def test_a_delete_or_move_of_a_link_leaves_the_file_it_leads_to(dirs, spelled):
+    mine, other = dirs
+    name, link = spelled.format(mine=mine), mine / "link"
+    link.symlink_to(other / "f.txt")
+    assert "already exists" in _call(_MINE, "patch", patch=_v4a(f"Move File: f.txt -> {name}")).get("error", "")
+    assert not _call(_MINE, "patch", patch=_v4a(f"Move File: {name} -> moved")).get("error")
+    assert (mine / "moved").readlink() == other / "f.txt" and not link.is_symlink()
+    (mine / "moved").rename(link)
+    assert not _call(_MINE, "patch", patch=_v4a(f"Delete File: {name}")).get("error")
+    assert not link.is_symlink() and _tree(other) == {"f.txt": "text other\n"}
+
+
+def test_a_link_into_a_protected_folder_is_refused(dirs, tmp_path):
+    mine, _ = dirs
+    vault = _vault(tmp_path, **{"k.txt": "SECRET\n"})
+    (mine / "link").symlink_to(vault / "k.txt")
+    for body in (_v4a("Delete File: link"), _v4a("Move File: link -> moved"),
+                 _v4a("Update File: link", "@@\n-SECRET\n+changed\n")):
+        assert "protected system/credential file" in _call(_MINE, "patch", patch=body).get("error", ""), body
+    assert (mine / "link").readlink() == vault / "k.txt" and _tree(vault) == {"k.txt": "SECRET\n"}
