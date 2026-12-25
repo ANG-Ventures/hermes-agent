@@ -1,0 +1,520 @@
+"""The sync loop (card t_5a2fe582): what reaches the copy, when, and what a kill, a silent receiver, a delete or a
+move leaves behind. Real stores, the real receiver, an injected clock."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from fabric.contracts import wire
+from fabric.receiver import CentralStore, call, listen
+from fabric.sync import Lease, Source, StateLocked, SyncLoop, SyncState, sender, single_writer
+from fabric.sync.__main__ import main
+from fabric.sync.tree import next_piece
+from persistence import PermanentStoreError, ProfileScope
+from persistence.conversation.messages import NewMessage
+from persistence.sqlite import SQLiteBackend
+from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from tests.fixtures.storage_seed import seed_admission, seed_messages, seed_session
+
+REPO = Path(wire.__file__).resolve().parents[2]
+KEYS = {"test-1": b"the sync loop's test key, 32 byte"}
+SID = "20261225_130000_0c2c2c2c"
+
+
+def said(role, text, **more):
+    return {"role": role, "content": text, **more}
+
+
+class Computer:
+    """A session host: one real store that stays open for writing, as a gateway keeps it, and the loop beside it."""
+
+    def __init__(self, home: Path, prepared=True):
+        home.mkdir(parents=True)
+        self.home, self.db = home, home / "state.db"
+        scope = ProfileScope(profile_dir=home, name="default")
+        self.backend = SQLiteBackend({scope.hermes_home_key: self.db})
+        self.store = self.backend.open(scope)
+        self.store.ready()
+        if prepared:
+            assert SQLiteProfileRepairAdmin(self.db, read_only=False).prepare_session_copy()
+
+    def rows(self, session=SID):
+        with sqlite3.connect(f"file:{self.db}?mode=ro", uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            return [wire.row_to_wire(dict(row)) for row in conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session,))]
+
+    def sql(self, statement, *args):
+        with sqlite3.connect(self.db, timeout=10) as conn:
+            conn.execute(statement, args)
+
+
+class Rig:
+    """The central store behind a ``send`` that can be told to fail, one computer, a clock, and the loop."""
+
+    def __init__(self, tmp_path):
+        self.tmp, self.now, self.calls, self.fail = tmp_path, 1000.0, [], None
+        self.central = CentralStore(tmp_path / "central.db", KEYS)
+        self.host = Computer(tmp_path / "home")
+        self.options, self.leases, self.tree = {}, single_writer("ci-box", "test-1", KEYS["test-1"]), lambda _sid: None
+        self.start()
+
+    def start(self, name="sync.db"):
+        self.state = SyncState(self.tmp / name)
+        self.source = Source("home", SQLiteProfileRepairAdmin(self.host.db), self.tree)
+        self.loop = SyncLoop([self.source], self.state, self.send, self.leases, clock=lambda: self.now, **self.options)
+
+    def stop(self):
+        self.loop.close()
+        self.state.close()
+
+    def send(self, name, args, size):
+        if self.fail == "down":
+            raise ConnectionRefusedError("no receiver")
+        args = json.loads(json.dumps(args))
+        answer = {"push": self.central.push, "position": lambda a: self.central.position(a["session_id"]),
+                  "session": lambda a: self.central.export_session(a["session_id"])}[name](args)
+        self.calls.append((name, args, answer))
+        if self.fail == "answer lost" and name == "push":
+            raise TimeoutError("the answer never came")
+        return answer
+
+    def pushes(self):
+        return [(args, answer) for name, args, answer in self.calls if name == "push"]
+
+    def run(self, seconds):
+        for _ in range(int(seconds)):
+            self.loop.tick()
+            self.now += 1
+
+    def copy(self, session=SID):
+        held = self.central.export_session(session)
+        return held["messages"] if held else []
+
+    def same(self, session=SID):
+        assert self.copy(session) == self.host.rows(session)
+        return True
+
+
+@pytest.fixture
+def rig(tmp_path):
+    rig = Rig(tmp_path)
+    yield rig
+    rig.stop()
+    rig.host.backend.close()
+    rig.central.close()
+
+
+def _begin(rig, *messages, session=SID):
+    seed_session(rig.host.store, session, "cli", system_prompt="sys")
+    seed_messages(rig.host.store, session, *(messages or (said("user", "u1"), said("assistant", "a1"))))
+
+
+def _compact(rig):
+    rig.host.store.messages.compact(SID, [NewMessage.from_live(said("user", "summary"))], carried_tail_count=0)
+
+
+# ---- when a row reaches the copy
+
+def test_every_row_of_a_running_turn_is_in_the_copy_within_15_s_and_its_last_row_at_once(rig):
+    _begin(rig)
+    rig.run(1)
+    assert rig.same()
+    written, worst = {}, 0.0
+    for second in range(60):            # a long turn: a tool call every 2 s, never an answer
+        if second % 2 == 0:
+            call_ = {"id": f"c{second}", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
+            seed_messages(rig.host.store, SID, said("assistant", f"step {second}", tool_calls=[call_]))
+            written[f"step {second}"] = rig.now
+        rig.run(1)
+        held = {row["content"] for row in rig.copy()}
+        for text in [text for text in written if text in held]:
+            worst = max(worst, rig.now - written.pop(text))
+    assert 5 < worst < 15 and len(rig.pushes()) <= 1 + 60 / 12 + 1
+    seed_messages(rig.host.store, SID, said("assistant", "the answer"))
+    rig.run(1)
+    assert rig.same()                   # the end of the turn is not held to the interval
+    before = len(rig.pushes())
+    rig.run(200)
+    assert len(rig.pushes()) == before  # and an idle session costs nothing
+
+
+def test_a_push_carries_only_what_changed_and_a_compaction_matches(rig, caplog):
+    _begin(rig, *(said("user" if i % 2 == 0 else "assistant", f"m{i}") for i in range(20)))
+    seed_admission(rig.host.store, SID, "r1")       # the gateway's ledger names it: no move could export it
+    rig.run(1)
+    whole = rig.pushes()[-1][0]
+    assert (whole["after_version"], len(whole["rows"]), whole["row_count"]) == (0, 20, 20)
+    assert set(whole["session_export"]) == {"session", "system_prompt", "tool_pin", "usage"}
+    seed_messages(rig.host.store, SID, said("user", "one more"))
+    with caplog.at_level("INFO"):
+        rig.run(15)
+    small = rig.pushes()[-1][0]
+    assert len(small["rows"]) == 1 and small["row_count"] == 21 and "system_prompt" not in small["session_export"]
+    assert re.search(r"result=applied rows=1 bytes=\d{3,} seconds=\d+\.\d+ waited=", caplog.text)
+    _compact(rig)
+    seed_messages(rig.host.store, SID, said("assistant", "after it"))
+    rig.run(15)
+    assert rig.same() and {row["active"] for row in rig.copy()} == {0, 1}
+    assert all(answer["result"] == "applied" for _, answer in rig.pushes())
+    rig.host.sql("UPDATE messages SET content = 'redacted' WHERE id = 3")   # moves no count and no row id
+    rig.run(15)
+    assert rig.same() and len(rig.pushes()[-1][0]["rows"]) == 1
+
+
+def test_a_deleted_row_sends_the_whole_session_again_and_the_copy_keeps_the_row_in_a_tail(rig):
+    _begin(rig, *(said("user", f"m{i}") for i in range(6)))
+    rig.run(1)
+    rig.host.sql("DELETE FROM messages WHERE id = 2")
+    seed_messages(rig.host.store, SID, said("assistant", "same count as before"))
+    rig.run(15)
+    assert rig.same() and rig.pushes()[-1][0]["after_version"] == 0
+    [tail] = rig.central.tails()
+    assert [row["content"] for row in rig.central.tail_rows(tail["tail_id"])] == ["m1"]
+    rig.host.store.sessions.delete(SID, media_root=str(rig.tmp))         # a store may evict a session; the copy is what keeps it
+    rig.run(320)
+    assert len(rig.copy()) == 6
+
+
+def test_big_sessions_go_in_batches_and_survive_a_stop_between_two_of_them(rig):
+    rig.stop()
+    rig.options = {"chunk_bytes": 3000}
+    rig.start()
+    _begin(rig, *(said("user", f"m{i} " + "x" * 700) for i in range(20)))
+    rig.run(1)
+    assert 0 < len(rig.copy()) < 20
+    rig.host.sql("UPDATE messages SET content = 'rewritten' WHERE id = 1")
+    rig.stop()
+    rig.start("another-state-file.db")          # even without its state it asks, and goes on from there
+    rig.run(20)
+    assert rig.same() and rig.central.tails() == []
+    assert max(len(batch["rows"]) for batch, _ in rig.pushes()) < 10
+
+
+# ---- kills and silences
+
+def test_killed_at_any_point_of_a_push_it_loses_nothing_and_doubles_nothing(rig):
+    _begin(rig)
+    for lost in ("answer lost", "down", "answer lost"):
+        seed_messages(rig.host.store, SID, said("user", f"before {lost}"), said("assistant", "ok"))
+        rig.fail = lost
+        rig.run(2)
+        rig.stop()                              # what a kill leaves: the state as of the send, no answer noted
+        seed_messages(rig.host.store, SID, said("user", "while it was dead"))
+        rig.fail = None
+        rig.start()
+        rig.run(2)
+        assert rig.same()
+    assert rig.central.tails() == [] and {answer["result"] for _, answer in rig.pushes()} == {"applied"}
+    with pytest.raises(StateLocked):
+        SyncState(rig.tmp / "sync.db")
+
+
+def test_a_silent_receiver_leaves_the_writer_alone_and_gets_the_backlog_when_it_is_back(rig):
+    _begin(rig)
+    rig.run(1)
+    rig.fail = "down"
+    for i in range(30):
+        seed_messages(rig.host.store, SID, said("user", f"q{i}"), said("assistant", f"a{i}"))
+        rig.run(10)
+    _begin(rig, said("user", "a new session"), session="other")
+    rig.run(20)
+    assert len(rig.copy()) == 2
+    rig.fail = None
+    rig.run(16)
+    assert rig.same() and rig.same("other") and rig.central.tails() == []
+
+
+def test_the_sweep_offers_what_a_push_missed(rig):
+    _begin(rig)
+    rig.run(2)
+    seed_messages(rig.host.store, SID, said("user", "missed"))
+    rig.source.seen = max(rig.source.reader.session_versions().values())    # the write went by unnoticed
+    rig.run(250)
+    assert len(rig.copy()) == 2
+    rig.run(60)
+    assert rig.same()
+
+
+def test_a_real_receiver_that_does_not_answer_does_not_hold_the_store_and_its_writer(tmp_path):
+    """Over HTTP, on real time: while the loop is stuck in a push, the store takes its writes at once."""
+    central, host = CentralStore(tmp_path / "central.db", KEYS), Computer(tmp_path / "home")
+    stuck, release = threading.Event(), threading.Event()
+    push = central.push
+
+    def slow_push(batch):
+        stuck.set()
+        release.wait(20)
+        return push(batch)
+    central.push = slow_push
+    server = listen(central, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    state = SyncState(tmp_path / "sync.db")
+    loop = SyncLoop([Source("home", SQLiteProfileRepairAdmin(host.db))], state, sender(url, "test-1", KEYS["test-1"]),
+                    single_writer("ci-box", "test-1", KEYS["test-1"]))
+    seed_session(host.store, SID, "cli")
+    seed_messages(host.store, SID, said("user", "u1"))
+    took = []
+
+    def write():
+        if stuck.wait(20):
+            started = time.monotonic()
+            seed_messages(host.store, SID, said("assistant", "a1"))
+            took.append(time.monotonic() - started)
+        release.set()
+    writer = threading.Thread(target=write)
+    try:
+        writer.start()
+        loop.tick()                                             # returns only once the write is done
+        assert took and took[0] < 2
+        assert call(url, "position", {"session_id": SID}, "test-1", KEYS["test-1"])["row_count"] == 1
+    finally:
+        release.set()
+        writer.join(20)
+        server.shutdown()
+        server.server_close()
+        loop.close()
+        state.close()
+        host.backend.close()
+        central.close()
+
+
+# ---- the epoch
+
+def _granted(host, epoch):
+    def lease(session_id):
+        grant = wire.sign_grant({"session_id": session_id, "host": host, "epoch": epoch, "hold_reason": "",
+                                 "expires_at_ms": 1_800_000_000_000, "coordinator_epoch": 1, "held_until_ms": 0},
+                                "test-1", KEYS["test-1"])
+        return Lease(grant)
+    return lease
+
+
+def test_a_session_that_moved_away_is_filed_as_a_tail_and_one_that_came_back_is_not_pushed_blind(rig):
+    _begin(rig)
+    rig.run(1)
+    taken = dict(rig.pushes()[0][0], host="gpu-box", epoch=2, base_epoch=1, prev_hash="",
+                 base_version=rig.central.position(SID)["version"], grant=dict(_granted("gpu-box", 2)(SID).grant))
+    there = [dict(entry, row_id=entry["row_id"] + 100) for entry in taken["rows"]]
+    there.append({"row_id": 200, "version": taken["through_version"], "row": dict(there[0]["row"], message_uid="g1")})
+    assert rig.central.push(dict(taken, rows=there, row_count=3))["result"] == "applied"
+
+    seed_messages(rig.host.store, SID, said("user", "written after the move"))
+    rig.run(20)
+    [tail] = rig.central.tails()
+    assert (tail["host"], tail["epoch"], tail["rows"]) == ("ci-box", 1, 1) and len(rig.copy()) == 3
+
+    before, rig.loop._leases = rig.central.position(SID), _granted("ci-box", 3)
+    seed_messages(rig.host.store, SID, said("user", "granted again, but g1 was never imported here"))
+    rig.run(20)
+    assert rig.central.position(SID) == before
+    rig.host.sql("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                 "VALUES (?, 'user', 'u1', 1, 'g1')", SID)
+    rig.run(20)
+    assert rig.central.position(SID)["epoch"] == 3 and rig.same()
+
+
+# ---- the summary tree and the carry hook
+
+def _tree(messages, nodes, **files):
+    return {"v": 1, "session_id": SID, "lifecycle": {"frontier": messages}, "files": files,
+            "messages": [{"store_id": 10 + i, "content": f"row {i} " + "y" * 50} for i in range(messages)],
+            "nodes": [{"node_id": 5 + i, "summary": f"node {i}"} for i in range(nodes)]}
+
+
+def test_the_summary_tree_follows_a_compaction_and_only_its_new_rows_go(rig):
+    trees = [_tree(3, 1)]
+    rig.source.tree = lambda _sid: trees[-1]
+    _begin(rig)
+    rig.run(1)
+    held = lambda: {name: value for name, value in trees[-1].items() if name not in ("v", "session_id")}  # noqa: E731
+    copied = lambda: {name: value for name, value in rig.central.export_session(SID)["lcm"].items()  # noqa: E731
+                      if name != "whole"}
+    assert copied() == held()
+    trees.append(_tree(6, 2, **{"big.json": {"content": "z"}}))
+    seed_messages(rig.host.store, SID, said("assistant", "no compaction yet"))
+    rig.run(15)
+    assert "lcm" not in rig.pushes()[-1][0]["session_export"]
+    _compact(rig)
+    rig.run(15)
+    piece = rig.pushes()[-1][0]["session_export"]["lcm"]
+    assert (piece["whole"], len(piece["messages"]), len(piece["nodes"])) == (False, 3, 1) and copied() == held()
+    trees.append(_tree(6, 2))
+    trees[-1]["messages"][0]["content"] = "externalized since"
+    _compact(rig)
+    rig.run(15)
+    assert rig.pushes()[-1][0]["session_export"]["lcm"]["whole"] and copied() == held()
+
+
+def test_a_big_tree_goes_in_pieces_and_one_that_cannot_be_read_does_not_stop_the_rows(rig):
+    tree, sent, got, done = _tree(40, 9, **{"a.json": {"c": 1}}), None, {"messages": [], "nodes": [], "files": {}}, False
+    pieces = 0
+    while not done:
+        piece, sent, done = next_piece(tree, sent, 600)
+        assert piece["whole"] == (pieces == 0) and (piece["lifecycle"] is not None) == done
+        got["messages"] += piece["messages"]
+        got["nodes"] += piece["nodes"]
+        got["files"].update(piece["files"])
+        pieces += 1
+    assert pieces > 3 and got == {name: tree[name] for name in got}
+    assert next_piece(tree, sent, 600)[0] is None
+
+    def encrypted(_sid):
+        raise ValueError("its rows are encrypted with this home's key")
+    rig.source.tree = encrypted
+    _begin(rig)
+    rig.run(1)
+    assert rig.same()
+
+
+def test_the_hook_runs_before_each_push_and_its_failure_does_not_stop_one(rig):
+    manifest = json.loads((REPO / "fabric/contracts/vectors.json").read_text(encoding="utf-8"))[
+        "shapes"]["carry_manifest"]["valid"]
+    rig.stop()
+    asked = []
+    rig.options = {"before_push": lambda sid: asked.append(sid) or manifest}
+    rig.start()
+    _begin(rig)
+    rig.run(1)
+    assert asked == [SID] and rig.central.manifest(SID)["manifest"] == manifest
+    rig.loop._before_push = lambda _sid: 1 / 0
+    seed_messages(rig.host.store, SID, said("assistant", "a2"))
+    rig.run(1)
+    assert rig.same() and rig.central.manifest(SID)["manifest"]["trees"] == []
+
+
+# ---- the store: prepared on request, then only read
+
+def test_a_store_nobody_prepared_has_no_stamp_and_is_refused(tmp_path):
+    host = Computer(tmp_path / "home", prepared=False)
+    try:
+        with sqlite3.connect(host.db) as conn:
+            assert conn.execute("SELECT name FROM sqlite_schema WHERE name GLOB 'session_copy*'").fetchall() == []
+        with pytest.raises(PermanentStoreError, match="not prepared"):
+            Source("home", SQLiteProfileRepairAdmin(host.db)).reader  # noqa: B018
+        seed_session(host.store, SID, "cli")
+        seed_messages(host.store, SID, said("user", "older than the stamps"))
+        admin = SQLiteProfileRepairAdmin(host.db, read_only=False)
+        assert admin.prepare_session_copy() and not admin.prepare_session_copy()
+        with admin.session_copy_reader() as reader:
+            first = reader.session_delta(SID, after=0)
+        assert (first.held, first.new, first.complete) == (0, 1, True)
+        host.sql("DROP TRIGGER session_copy_message_update")        # an interrupted rebuild of the table
+        with pytest.raises(PermanentStoreError):
+            Source("home", SQLiteProfileRepairAdmin(host.db)).reader  # noqa: B018
+        assert admin.prepare_session_copy()
+        with admin.session_copy_reader() as reader:                 # every version is above the ones it gave before
+            again = reader.session_delta(SID, after=first.version)
+        assert (again.held, again.new) == (0, 1)
+        assert admin.prepare_session_copy(remove=True) and not admin.prepare_session_copy(remove=True)
+        seed_messages(host.store, SID, said("assistant", "and the store still takes writes"))
+    finally:
+        host.backend.close()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root writes through file modes")
+def test_the_loop_reads_a_store_it_has_no_right_to_write(rig):
+    """The store's folder and files are read-only to the loop, as on a read-only mount; the gateway's open handle is
+    what still writes it."""
+    _begin(rig)
+    files = [path for path in rig.host.home.iterdir() if path.name.startswith("state.db")]
+    try:
+        for path in files:
+            path.chmod(0o444)
+        rig.host.home.chmod(0o555)
+        with pytest.raises(sqlite3.OperationalError):
+            sqlite3.connect(rig.host.db).execute("CREATE TABLE t (x)")
+        rig.run(1)
+        assert len(rig.copy()) == 2
+        assert sorted(path.name for path in rig.host.home.iterdir() if path in files) == sorted(p.name for p in files)
+    finally:
+        rig.host.home.chmod(0o755)
+        for path in files:
+            path.chmod(0o644)
+    assert rig.same()
+
+
+# ---- the commands
+
+def _config(tmp_path, url, homes, **changed):
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps({"test-1": KEYS["test-1"].hex()}))
+    config = {"enabled": True, "host": "ci-box", "receiver": url, "keys": str(keys), "state": str(tmp_path / "s.db"),
+              "homes": [str(home) for home in homes], "single_writer": True, **changed}
+    path = tmp_path / "session-sync.json"
+    path.write_text(json.dumps(config))
+    return path
+
+
+def test_switched_off_it_opens_nothing_and_calls_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("fabric.sync.__main__._loop", lambda *_: pytest.fail("the loop was built"))
+    assert main(["run", "--config", str(tmp_path / "absent.json")]) == 0
+    for enabled in (False, "true", None):
+        config = _config(tmp_path, "http://127.0.0.1:9", [tmp_path / "home"], enabled=enabled)
+        assert main(["run", "--config", str(config)]) == 0
+    assert capsys.readouterr().out.count("switched off") == 4 and not (tmp_path / "s.db").exists()
+
+
+def test_the_seed_of_three_stores_is_stopped_resumed_and_ends_with_equal_counts(tmp_path, capsys):
+    central = CentralStore(tmp_path / "central.db", KEYS)
+    hosts = [Computer(tmp_path / f"home{n}", prepared=False) for n in range(3)]
+    server = listen(central, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    push, left = central.push, [4]
+
+    def push_four(batch):
+        left[0] -= 1
+        if left[0] < 0:
+            raise ConnectionAbortedError("the receiver goes away")
+        return push(batch)
+    try:
+        for n, host in enumerate(hosts):
+            for s in range(3):
+                seed_session(host.store, f"s{n}{s}", "cli")
+                seed_messages(host.store, f"s{n}{s}", *(said("user", f"m{i}") for i in range(n + s + 1)))
+            assert main(["prepare", "--home", str(host.home)]) == 0
+        config = _config(tmp_path, f"http://127.0.0.1:{server.server_address[1]}", [host.home for host in hosts])
+        central.push = push_four
+        assert main(["seed", "--config", str(config)]) == 1
+        central.push = push
+        capsys.readouterr()
+        assert main(["seed", "--config", str(config)]) == 0
+        counts = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [(c["sessions"], c["rows"], c["copied_sessions"], c["copied_rows"], c["behind"]) for c in counts] == [
+            (3, 6, 3, 6, 0), (3, 9, 3, 9, 0), (3, 12, 3, 12, 0)]
+        for n, host in enumerate(hosts):
+            assert central.export_session(f"s{n}2")["messages"] == host.rows(f"s{n}2")
+        assert central.tails() == []
+
+        # The loop as a process goes on from the seed, and a killed one is replaced by the next.
+        env = {**os.environ, "PYTHONPATH": str(REPO)}
+        for text in ("first", "second"):
+            process = subprocess.Popen([sys.executable, "-m", "fabric.sync", "run", "--config", str(config)], env=env,
+                                       cwd=tmp_path, stderr=subprocess.DEVNULL)
+            try:
+                seed_messages(hosts[0].store, "s00", said("assistant", text))
+                deadline = time.monotonic() + 20
+                while len(central.export_session("s00")["messages"]) < len(hosts[0].rows("s00")):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+            finally:
+                process.kill()
+                process.wait(10)
+        assert central.export_session("s00")["messages"] == hosts[0].rows("s00") and central.tails() == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        central.close()
+        for host in hosts:
+            host.backend.close()

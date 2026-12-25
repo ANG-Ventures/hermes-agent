@@ -11,7 +11,8 @@ from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Op
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
-    "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError", "StoreAdmin",
+    "SessionCopyDelta", "SessionCopyReader", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "StoreAdmin",
 ]
 
 # The capability both admin doors answer for.
@@ -49,6 +50,43 @@ class SessionRecoverySafetyError(SessionRecoveryError):
 
 class SessionRecoverySourceError(SessionRecoveryError):
     """Raised when the source cannot provide the required canonical tables."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCopyDelta:
+    """What one session wrote after a version, read in one snapshot.
+
+    ``rows`` is ``(row id, version, row)`` in the order of their versions; ``complete`` is False when a byte limit cut
+    the list, and ``through`` is then the last row's version, else ``version``, the session's own. ``held`` is how many
+    of the session's rows were there at the version asked after: a copy at that version that holds more missed a delete.
+    ``new`` is how many of ``rows`` came after it; the others are older rows written again."""
+
+    version: int
+    through: int
+    held: int
+    new: int
+    rows: list[tuple[int, int, dict[str, Any]]]
+    complete: bool
+    session: dict[str, Any]
+    system_prompt: Optional[str]
+    tool_pin: Optional[str]
+    usage: list[dict[str, Any]]
+
+
+class SessionCopyReader(Protocol):
+    """Reads what changed in a store prepared by ``ProfileRepairAdmin.prepare_session_copy``."""
+
+    def session_versions(self, after: Optional[int] = None) -> dict[str, int]:
+        """Session id -> the version of its last write: every session, or those written after version ``after``, oldest write first (a session deleted since may be named)."""
+        ...
+
+    def answer_row(self, session_id: str) -> Optional[int]:
+        """The id of the session's last live row when that is an assistant's answer that calls no tool: the turn has ended. Else None."""
+        ...
+
+    def session_delta(self, session_id: str, *, after: int, max_bytes: Optional[int] = None) -> Optional[SessionCopyDelta]:
+        """What the session wrote after version ``after`` (0: all of it), inactive and compacted rows included; None when it is not there. ``max_bytes`` ends the list at the first row that passes it, never before one row. Unlike ``export_session_for_move`` it serves a session the gateway's ledger references: nothing is taken from this store."""
+        ...
 
 
 class AdminLockHandle(Protocol):
@@ -294,6 +332,14 @@ class ProfileRepairAdmin(Protocol):
 
     def export_session_for_move(self, session_id: str) -> dict[str, Any] | None:
         """The session with its messages, for import into another profile's store; None when absent."""
+        ...
+
+    def prepare_session_copy(self, *, remove: bool = False) -> bool:
+        """Make the store stamp every message and session write with a version, or with ``remove`` stop it and drop the stamps; whether anything changed. No other verb does this and no open does: an operator asks for it."""
+        ...
+
+    def session_copy_reader(self) -> ContextManager[SessionCopyReader]:
+        """A reader of those versions on its own read-only connection; ``PermanentStoreError`` for a store not prepared."""
         ...
 
     def import_moved_session(self, payload: Mapping[str, Any], *, profile_name: str) -> Literal["present", "imported"]:

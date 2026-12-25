@@ -17,7 +17,8 @@ empty (no rows, no messages, no payload) without opening anything.
 from __future__ import annotations
 
 import json
-from typing import Any, Iterable, Literal, Mapping, Optional
+from contextlib import contextmanager
+from typing import Any, Iterable, Iterator, Literal, Mapping, Optional
 
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
@@ -35,6 +36,8 @@ from .._last_active import (
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.local import API_BINDING_PREFIX, POLICY_PREFIX
 from ..gateway._local_lineage import _receipt
+from .._backend import translated
+from . import session_copy
 from ._base import AdminFile
 
 __all__ = ["SQLiteProfileRepairAdmin"]
@@ -363,6 +366,27 @@ class SQLiteProfileRepairAdmin(AdminFile):
             # the session in both stores once the ledger's RESTRICT FK refuses the source delete.
             raise SessionLedgered(SessionId(session_id))
         return payload
+
+    def prepare_session_copy(self, *, remove: bool = False) -> bool:
+        def _do(conn) -> bool:
+            if remove:
+                there = session_copy.prepared(conn)
+                session_copy.drop(conn)
+                return there
+            return session_copy.prepare(conn)
+        with self._writer("prepare_session_copy") as holder:
+            return holder._execute_write(_do)
+
+    @contextmanager
+    def session_copy_reader(self) -> Iterator[session_copy.SQLiteSessionCopyReader]:
+        with translated():
+            holder = StoreHolder(self.db_path, read_only=True)
+        try:
+            with translated():
+                reader = session_copy.SQLiteSessionCopyReader(holder)
+            yield reader
+        finally:
+            holder.close()
 
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str,

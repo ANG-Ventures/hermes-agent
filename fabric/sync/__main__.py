@@ -1,0 +1,135 @@
+"""``python -m fabric.sync``: copy this computer's conversations to the central store.
+
+  prepare --home DIR [--remove]   make DIR's state.db stamp each write with a version (once, before the first copy);
+                                  --remove takes the stamps and triggers out again. The only verb that writes a store.
+  run --config FILE               the loop. Exits 0 at once when FILE is absent or does not say "enabled": true
+  seed --config FILE [--home DIR ...]
+                                  copy every session once, then print one JSON line per store with the row counts of
+                                  both sides. Stopped at any point, it goes on where it was when it is run again
+
+FILE is JSON:
+  {"enabled": false, "host": "ci-box", "receiver": "http://nas:18830", "keys": "/etc/fabric/keys.json",
+   "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true}
+``homes`` are profile homes, each with its state.db. ``keys`` is the receiver's key file (key id -> hex); its first key
+signs. ``single_writer`` says that no other computer writes these conversations: the loop then signs its own grants,
+all of epoch 1. It must be true until the coordinator's grants reach this process.
+
+Exit: 0 done or switched off | 1 not everything is copied, or a store or the receiver failed | 2 a bad config.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import signal
+import sys
+import threading
+from collections.abc import Sequence
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from persistence import PersistenceError
+from persistence.core.admin import AdminUnsupported, ProfileRepairAdmin
+from persistence_assembly import open_profile_repair, profile_scope
+
+from .loop import TICK_S, Source, SyncLoop, sender, single_writer
+from .state import StateLocked, SyncState
+
+
+def _admin(home: Path, *, read_only: bool) -> ProfileRepairAdmin:
+    if not (home / "state.db").is_file():
+        raise ValueError(f"{home} has no state.db")
+    admin = open_profile_repair(profile_scope(home=home), read_only=read_only)
+    if isinstance(admin, AdminUnsupported):
+        raise ValueError(f"{home}: the {admin.backend_kind} store cannot be copied")
+    return admin
+
+
+def _source(home: Path) -> Source:
+    source = Source(str(home), _admin(home, read_only=True))
+    if (home / "lcm.db").is_file():
+        from plugins.context_engine.lcm.session_move import export_session_tree
+        source.tree = partial(export_session_tree, home / "lcm.db", home / "lcm-large-outputs")
+    return source
+
+
+def _loop(config: dict[str, Any], homes: Sequence[Path]) -> tuple[SyncLoop, SyncState]:
+    if config.get("single_writer") is not True:
+        raise ValueError('"single_writer" must be true: no other source of grants reaches this process yet')
+    keys = json.loads(Path(config["keys"]).read_text(encoding="utf-8"))
+    key_id, key = next(iter(keys.items()), ("", ""))
+    sources = [_source(home) for home in homes]
+    state = SyncState(Path(config["state"]))
+    return SyncLoop(sources, state, sender(config["receiver"], key_id, bytes.fromhex(key)),
+                    single_writer(config["host"], key_id, bytes.fromhex(key))), state
+
+
+def _prepare(args: argparse.Namespace) -> int:
+    changed = _admin(args.home, read_only=False).prepare_session_copy(remove=args.remove)
+    done = "no longer stamps its writes" if args.remove else "stamps its writes"
+    print(f"{args.home}: {done}" + ("" if changed else " (nothing to change)"))
+    return 0
+
+
+def _run(args: argparse.Namespace) -> int:
+    config = json.loads(args.config.read_text(encoding="utf-8")) if args.config.is_file() else {}
+    if config.get("enabled") is not True:
+        print(f"session-sync: switched off ({args.config})")
+        return 0
+    stop = threading.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop.set())
+    loop, state = _loop(config, [Path(home) for home in config["homes"]])
+    try:
+        while not stop.wait(0 if loop.behind else TICK_S):
+            loop.tick()
+    finally:
+        loop.close()
+        state.close()
+    return 0
+
+
+def _seed(args: argparse.Namespace) -> int:
+    config = json.loads(args.config.read_text(encoding="utf-8"))
+    loop, state = _loop(config, args.home or [Path(home) for home in config["homes"]])
+    try:
+        answered = loop.drain()
+        counts = loop.counts() if answered else []
+    finally:
+        loop.close()
+        state.close()
+    for count in counts:
+        print(json.dumps(count), flush=True)
+    return 0 if answered and not any(count["behind"] for count in counts) else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m fabric.sync", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    prepare = verbs.add_parser("prepare")
+    prepare.add_argument("--home", type=Path, required=True)
+    prepare.add_argument("--remove", action="store_true")
+    prepare.set_defaults(run=_prepare)
+    run = verbs.add_parser("run")
+    run.add_argument("--config", type=Path, required=True)
+    run.set_defaults(run=_run)
+    seed = verbs.add_parser("seed")
+    seed.add_argument("--config", type=Path, required=True)
+    seed.add_argument("--home", type=Path, action="append")
+    seed.set_defaults(run=_seed)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+    try:
+        return args.run(args)
+    except (KeyError, ValueError) as error:
+        print(f"{args.verb}: bad config: {type(error).__name__}: {error}", file=sys.stderr)
+        return 2
+    except (OSError, PersistenceError, StateLocked) as error:
+        print(f"{args.verb}: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
