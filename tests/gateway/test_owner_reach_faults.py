@@ -6,6 +6,7 @@ The stall tests run the real ``owner_reach.watch`` over real adapters whose tran
 import asyncio
 import errno
 import json
+import multiprocessing
 import os
 import threading
 import time
@@ -419,6 +420,35 @@ async def test_a_row_whose_writer_died_does_not_spoil_the_next_one(fleet, cut, k
     assert [r["id"] for r in owner_reach._rows(reach.ledger)] == ["k1", *["dead"] * kept, "k2"]
     await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S + 120)
     assert sorted(kind for kind, *_ in fleet.sent) == ["call", "call", "text", "text"]
+
+
+def _write_rows(root, name, count):
+    reach = owner_reach.OwnerReach(root, root, {})
+    for n in range(count):
+        reach._append("asked", f"{name}-{n}", why="é" * 40)
+
+
+def test_no_row_of_four_writers_is_lost_beside_one_that_leaves_torn_rows(fleet):
+    reach, spawn, torn = fleet.start(), multiprocessing.get_context("spawn"), 0
+    reach._append("asked", "first")
+    writers = [spawn.Process(target=_write_rows, args=(fleet.root, name, 5000)) for name in "abcd"]
+    for writer in writers:
+        writer.start()
+    fd = os.open(reach.ledger, os.O_WRONLY | os.O_APPEND)
+    try:
+        while any(writer.is_alive() for writer in writers):
+            size = os.fstat(fd).st_size
+            os.write(fd, b'{"at": 1, "id": "dead')
+            torn += 1
+            while os.fstat(fd).st_size < size + 1000 and any(writer.is_alive() for writer in writers):
+                pass  # torn rows only among good ones, not a file full of them
+    finally:
+        os.close(fd)
+        for writer in writers:
+            writer.join()
+    assert [writer.exitcode for writer in writers] == [0] * 4 and torn > 100
+    ids = [row["id"] for row in owner_reach._rows(reach.ledger)]
+    assert len(ids) == 20_001 and set(ids) == {"first", *(f"{name}-{n}" for name in "abcd" for n in range(5000))}
 
 
 @pytest.mark.asyncio

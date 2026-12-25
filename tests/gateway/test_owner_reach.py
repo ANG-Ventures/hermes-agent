@@ -84,7 +84,8 @@ class Fleet:
         await self.gateways[name].arm(key, text, SOURCE, since=self.clock(), message_id="55", asks=[], session_key="")
 
     def ledger(self):
-        return [json.loads(line) for line in (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()]
+        lines = (self.root / "state/owner-reach/ledger.jsonl").read_text().splitlines()
+        return [json.loads(line) for line in lines if line]
 
     def why(self):
         return [r["why"] for r in self.ledger() if r["event"] == "cancelled"]

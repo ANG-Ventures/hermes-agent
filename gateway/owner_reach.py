@@ -393,14 +393,11 @@ class OwnerReach:
         now = self.clock()
         row = {"at": now, "local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "event": event,
                "id": key, "gateway": self.profile, **fields}
-        data = (json.dumps(row, ensure_ascii=False) + "\n").encode()
+        # The line end in front: a row that another writer left unfinished must not take this one with it.
+        data = ("\n" + json.dumps(row, ensure_ascii=False) + "\n").encode()
         self.dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.ledger, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+        fd = os.open(self.ledger, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
         try:
-            if os.lseek(fd, 0, os.SEEK_END):
-                os.lseek(fd, -1, os.SEEK_END)
-                if os.read(fd, 1) != b"\n":  # an unfinished row: ours must not join it
-                    data = b"\n" + data
             if os.write(fd, data) != len(data):  # a disk that fills up takes a part and reports no error
                 raise OSError(f"owner reach: the {event} row was cut short")
         finally:
