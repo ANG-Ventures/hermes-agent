@@ -375,6 +375,7 @@ def main() -> int:
     home = Path(os.environ["HERMES_HOME"])
     from hermes_cli.config import load_config_readonly
     from hermes_cli.env_loader import load_hermes_dotenv
+    from hermes_cli.model_registry import slot_view
     from hermes_cli.process_env_files import apply_process_env_files
     env = loop_env(home)                # before this process loads the profile's .env for its own handlers
     load_hermes_dotenv(hermes_home=home)
@@ -386,7 +387,8 @@ def main() -> int:
     stub.on_tick({})                    # seeds the comment watermark: what is on the card now is in kanban_show
     _log(f"loop on {stub.host} at {commit[:12]}; environment names sent: {' '.join(sorted(env))}")
     start = {"commit": commit, "task": stub.task, "argv": sys.argv[1:], "env": env,
-             "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode()}
+             "profile": os.environ["HERMES_PROFILE"], "home": base64.b64encode(home_tar(home)).decode(),
+             "slots": slot_view()}      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
     proc = subprocess.Popen(ssh_argv(commit, stub.task), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     code = serve(proc, start, stub)
     if stub.code is None:

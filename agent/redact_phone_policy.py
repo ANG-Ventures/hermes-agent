@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 
 from agent.redact import redact_for_egress, redact_sensitive_text
+from agent.redact_cards import scrub_reply
 
 logger = logging.getLogger(__name__)
 _WARNED: set[str] = set()
@@ -42,4 +43,5 @@ def redact_for_chat_egress(text: str) -> str:
 
 def redact_assistant_reply(text: str) -> str:
     """The stored assistant reply's scrub (follows ``security.redact_secrets``), with the same opt-in."""
-    return redact_sensitive_text(text, keep_phone_numbers=chat_keeps_phone_numbers())
+    keep = chat_keeps_phone_numbers()
+    return scrub_reply(text, lambda value: redact_sensitive_text(value, keep_phone_numbers=keep))

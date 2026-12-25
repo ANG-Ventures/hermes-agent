@@ -2641,6 +2641,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 # Done-row retention (capture_retention.py), mem0.json `capture_retention`;
                 # absent or enabled=false (the default) => done rows are kept as today.
                 retention=self._config.get("capture_retention"),
+                # mem0 keeps its one row at a time whatever the key says.
+                drain_workers=(self._config.get("capture_drain_workers")
+                               if self._backend == "hindsight" else None),
             )
             self._capture_pipeline = pipe
             return pipe

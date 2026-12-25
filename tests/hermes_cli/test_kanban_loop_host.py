@@ -544,6 +544,39 @@ def test_a_soul_linked_to_another_profiles_soul_is_sent_and_auth_through_it_is_n
     refused()
 
 
+def test_the_per_run_home_marks_the_same_cache_breakpoints_as_the_profile(card, home, tmp_path, monkeypatch):
+    """The first canary sent the bare slot name ``opus``: not a Claude id to the cache policy, so no request carried a
+    marker and 1.15M input tokens went uncached (t_d16f3669)."""
+    from agent.turn_request_assembly import plan_request_cache
+    from hermes_cli import kanban_loop_remote
+    from hermes_cli.config import load_config
+    from run_agent import AIAgent
+    profile = home / "profiles" / "alpha"
+    (profile / "config.yaml").write_text(
+        "model:\n  default: claude-alr/opus\n  provider: claude-alr\nprompt_caching:\n  cache_ttl: 1h\n", encoding="utf-8")
+    (home / "config").mkdir(exist_ok=True)
+    (home / "config" / "model-slots.json").write_text('{"slots": {"opus": "claude-opus-5-6"}}', encoding="utf-8")
+
+    def request(at):
+        monkeypatch.setenv("HERMES_HOME", str(at))
+        agent = AIAgent(model=load_config()["model"]["default"].partition("/")[2], provider="claude-alr", api_key="k",
+                        base_url="http://127.0.0.1:9/anthropic", api_mode="anthropic_messages", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, enabled_toolsets=[])
+        messages = [{"role": "system", "content": "rules"}, {"role": "user", "content": "go"}]
+        if agent._use_prompt_caching:                   # the gate the request assembly applies
+            messages = plan_request_cache(agent, messages, []).messages
+        return agent.model, messages
+
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    sent = []
+    monkeypatch.setattr(stub_mod, "ssh_argv", lambda *a: ["true"])
+    monkeypatch.setattr(stub_mod, "serve", lambda proc, start, stub: sent.append(start) or proc.wait())
+    assert stub_mod.main() == 0
+    own = request(profile)
+    assert str(own).count("'cache_control': {'type': 'ephemeral', 'ttl': '1h'}") == 2
+    assert request(kanban_loop_remote.make_home(sent[0], tmp_path / "runs")) == own
+
+
 def test_one_connection_names_the_commit(monkeypatch, tmp_path):
     key = tmp_path / "key"
     key.write_text("k", encoding="utf-8")
