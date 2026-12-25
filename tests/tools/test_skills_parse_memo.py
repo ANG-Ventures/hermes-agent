@@ -72,3 +72,32 @@ def test_memo_served_description_is_isolated_from_caller_mutation(skills_home, m
     st._SKILLS_CACHE.clear()
     assert st.find_all_skills()[0]["description"] == ["initial"]
     assert seen == []  # served from the memo, yet untouched by the earlier caller's mutation
+
+
+def test_a_lookup_opens_only_the_files_that_changed(skills_home, monkeypatch):
+    others = [_write(skills_home, f"cat/dir-{i}", f"declared-{i}") for i in range(5)]
+    monkeypatch.setattr(st, "mtime_is_racy", lambda ns: False)  # settled, without waiting two seconds
+    reads = []
+    real = st.skills_tool_plugin._read_skill_text
+    monkeypatch.setattr(st.skills_tool_plugin, "_read_skill_text", lambda path: reads.append(path) or real(path))
+    dirs = [skills_home]
+    find = lambda name: [md for _dir, md in st._collect_skill_candidates(name, None, dirs)]
+    assert find("declared-3") == [others[3]]
+    reads.clear()
+    assert find("declared-4") == [others[4]] and reads == []
+
+    others[2].write_text("---\nname: renamed\ndescription: d\n---\n\nBody\n", encoding="utf-8")
+    assert find("renamed") == [others[2]] and reads == [others[2]]
+    others[1].unlink()
+    assert find("declared-1") == []
+    st.clear_skills_cache()
+    reads.clear()
+    find("declared-0")
+    assert len(reads) == 4  # an explicit reload reads every file again
+
+
+def test_a_file_written_within_the_clock_tick_is_read_every_time(skills_home, monkeypatch):
+    md = _write(skills_home, "cat/dir-a", "alpha")
+    monkeypatch.setattr(st, "mtime_is_racy", lambda ns: True)
+    assert st._declared_skill_name(md) == "alpha"
+    assert str(md) not in st._DECLARED_NAMES
