@@ -221,7 +221,7 @@ def sudo_scan_incomplete(command: str) -> bool:
     try:
         if not _guard_applies(command):
             return False
-    except _parser_budget.ParserBudgetExceeded:
+    except (RecursionError, _parser_budget.ParserBudgetExceeded):
         return True
     complete = _parser_budget.recorded_scan(command, "sudo")
     if complete is None:

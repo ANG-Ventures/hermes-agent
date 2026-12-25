@@ -1053,6 +1053,57 @@ def _route_self_hosted_last_n(matrix: dict, raw: str | None, event: str | None, 
         )
 
 
+_OWN_POOL_LABELS = '["self-hosted","universal-ci"]'
+_FREE_SLOTS_MAX_AGE_S = 600  # the publisher rewrites its figure at least every 5 minutes
+
+
+def _own_pool_free_slots(raw: str) -> int:
+    """Free runners in the published CI_FREE_SLOTS figure; 0 when it is stale or unreadable."""
+    try:
+        figure = json.loads(raw)
+        age = time.time() - figure["at"]
+        return max(0, int(figure["free"])) if -60 <= age <= _FREE_SLOTS_MAX_AGE_S else 0
+    except (ValueError, TypeError, KeyError):
+        return 0
+
+
+def _own_hosts(raw: str | None) -> list[str]:
+    """Runner labels in the comma-separated ``--pr-own-hosts``; none at all when one is malformed."""
+    hosts = [h.strip() for h in (raw or "").split(",") if h.strip()]
+    return hosts if all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", h) for h in hosts) else []
+
+
+def _route_pr_own_slices(matrix: dict, raw: str | None, hosts: str | None, free_slots: str | None,
+                         event: str | None, same_repo: str | None) -> None:
+    """Give the last N slices of a same-repo pull request to our runners (t_799f973b).
+
+    Those slices run through pr-slices-own-runners.yml@main, the one definition runner group
+    `universal-ci-public` admits for a pull request. Unset, 0 or malformed N, a fork, and every other
+    event leave the matrix alone. A published free-slot figure lowers N, to 0 when it is stale: a slice
+    queued on a pool nobody has heard from would wait. The first slice always stays on GitHub's machines.
+
+    Each slice also asks for one label from ``hosts``, in turn, and no hosts means no slices. ``universal-ci``
+    alone lands on any of our machines, and some are too slow for the per-test time limits: on 2026-12-25 one
+    host took 3 times GitHub's time and failed 18 of 36 slices (t_459e5e20).
+    """
+    if (event or "").strip() != "pull_request" or (same_repo or "").strip().lower() != "true":
+        return
+    try:
+        count = int(raw or 0)
+    except ValueError:
+        count = 0
+    if (free_slots or "").strip():
+        count = min(count, _own_pool_free_slots(free_slots))
+    count = min(count, len(matrix["slice"]) - 1)
+    labels = _own_hosts(hosts)
+    if count <= 0 or not labels:
+        return
+    for i, slice_ in enumerate(sorted(matrix["slice"], key=lambda s: s["index"])[-count:]):
+        slice_["runs_on"] = _OWN_POOL_LABELS
+        slice_["own_host"] = labels[i % len(labels)]
+    print(f"Our runners: last {count} slice(s) of this pull request, on {', '.join(labels[:count])}", file=sys.stderr)
+
+
 def _scoped_plugin_matrix(
     scope: str,
     repo_root: Path,
@@ -2239,6 +2290,9 @@ def _print_slice_matrix(
     _route_self_hosted_last_n(
         matrix, args.self_hosted_last_n, args.event, args.same_repo, args.ref
     )
+    _route_pr_own_slices(
+        matrix, args.pr_own_slices, args.pr_own_hosts, args.free_slots, args.event, args.same_repo
+    )
     print(json.dumps(matrix))
 
 
@@ -2723,6 +2777,18 @@ def main() -> int:
         help="Hosted first; last N trusted slices use universal-ci. Empty keeps legacy; 0 disables.",
     )
     parser.add_argument(
+        "--pr-own-slices", default=None, metavar="N",
+        help="Same-repo pull_request: last N slices use universal-ci. Empty or 0 disables.",
+    )
+    parser.add_argument(
+        "--pr-own-hosts", default=None, metavar="LABELS",
+        help="Comma-separated runner labels the --pr-own-slices slices ask for, in turn. Empty disables.",
+    )
+    parser.add_argument(
+        "--free-slots", default=None, metavar="JSON",
+        help='Published {"at": epoch, "free": n}; caps --pr-own-slices. Empty = no cap, stale = 0.',
+    )
+    parser.add_argument(
         "--arm-hosted-slices",
         metavar="N",
         default=None,
@@ -2869,7 +2935,8 @@ def main() -> int:
         "--write-slice-weights", "--files", "--files-from", "--fail-on-skip", "--require-paths", "--pooled",
         "--no-pooled", "--split-over", "--batch-size", "--shuffle", "--strict-pooled",
         "--changed-files-scope", "--test-scope",
-        "--self-hosted-slots", "--self-hosted-labels", "--self-hosted-last-n", "--arm-hosted-slices",
+        "--self-hosted-slots", "--self-hosted-labels", "--self-hosted-last-n", "--pr-own-slices",
+        "--pr-own-hosts", "--free-slots", "--arm-hosted-slices",
         "--x64-hosted-min", "--blacksmith-slices", "--event", "--same-repo", "--ref",
         "--min-tests", "--strict-noop", "--no-strict-noop",
         "--junit-dir", "--result-file",
@@ -3063,6 +3130,9 @@ def main() -> int:
             )
             _route_self_hosted_last_n(
                 scoped_matrix, args.self_hosted_last_n, args.event, args.same_repo, args.ref
+            )
+            _route_pr_own_slices(
+                scoped_matrix, args.pr_own_slices, args.pr_own_hosts, args.free_slots, args.event, args.same_repo
             )
             print(
                 f"Test scope: {args.test_scope} + core smoke"

@@ -1476,6 +1476,135 @@ def kind_exclusions(table: "HostTable", consumer: str, path=None, *, now: float,
     return out
 
 
+# ── FAB-X1 (t_ea5cc359): exclude for every computer, and the pin ─────────────────────────────────────────────────────
+# `fleet-pause kind pause <host> --work agents` closes one computer to new agent work. For a pool host it writes an fwa
+# hold on lane kanban (owner "agents-exclude:<host>:<epoch>"), which fwa_hold above already reads. For the Studio it writes
+# the Studio agent pause file, which admission reads ONLY while the switch file exists (shipped absent: no read, the
+# path before). Both are read per start, never cached.
+AGENT_PAUSE_HOST = "mac-studio"
+AGENT_PAUSE_REL = Path("state") / "studio-agent-pause.json"
+AGENT_PAUSE_SWITCH_REL = Path("state") / "fleet-pause" / "allocator-reads-agent-pause"
+
+
+def _exclude_until(until) -> str:
+    return "resumed" if until is None else time.strftime("%m-%d %H:%M", time.localtime(float(until)))
+
+
+def _agent_pause(base: Path, now: float):
+    """The Studio agent pause on disk -> (live record or None, error or None). Absent or past its ``until`` = no
+    pause; a file that cannot be read or parsed is an error (the caller closes the host: an exclude never fails open)."""
+    p = base / AGENT_PAUSE_REL
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            raise ValueError("not a JSON object")
+        until = doc.get("until")
+        if isinstance(until, str):
+            import datetime  # noqa: PLC0415
+            until = datetime.datetime.fromisoformat(until.strip().replace("Z", "+00:00")).timestamp()
+        elif until is not None and not _num(until):
+            raise ValueError(f"until is {until!r}")
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as exc:
+        return None, f"{p.name} unreadable: {exc}"
+    if until is not None and now >= float(until):
+        return None, None
+    return {"until": until, "reason": str(doc.get("reason") or ""), "by": doc.get("by")}, None
+
+
+def agent_pause_exclusion(table: "HostTable", consumer: str, *, now: float, root: Optional[Path] = None) -> Dict[str, str]:
+    """{Studio id: why} while the Studio agent pause closes ``consumer`` (a kanban-kind consumer: cards, delegated
+    children and sessions lease as kanban), else {}. Switch AGENT_PAUSE_SWITCH_REL absent = {} without reading the
+    pause file. An unreadable pause file closes the Studio (fail closed), and only the Studio."""
+    if CONSUMER_KIND.get(consumer) != "kanban":
+        return {}
+    base = fleet_root(root=root)
+    if not (base / AGENT_PAUSE_SWITCH_REL).exists():
+        return {}
+    hid = table.resolve(AGENT_PAUSE_HOST)
+    if hid is None:
+        return {}
+    doc, err = _agent_pause(base, _now(now))
+    if err:
+        return {hid: f"agents:{err}"}
+    if doc is None:
+        return {}
+    return {hid: f"agents:paused by {doc['by'] or '?'} until {_exclude_until(doc['until'])}: {doc['reason']}"}
+
+
+def agent_exclude(table: "HostTable", host: str, consumer: str, *, now: float, root: Optional[Path] = None) -> Optional[dict]:
+    """The operator exclude that closes ``host`` to ``consumer``, as {host, until, reason, by, line}, else None.
+    ``until`` is the exclude's own end (the hold's ``exclude.until`` when fleet-pause wrote one: a pool-host hold is
+    renewed every 24 h, its exclude may end later or never), None = until resumed. ``line`` is the sentence every
+    refusal shows: "<host> is excluded until <time> (<reason>)". Same reads as the gate (fwa_hold, the agent pause)."""
+    hid = table.resolve(host) or str(host)
+    now = _now(now)
+    base = fleet_root(root=root)
+    why = fwa_hold(hid, consumer, now=now, root=root)
+    out = None
+    if why:
+        out = {"host": hid, "until": None, "reason": why, "by": None, "known": False}
+        try:
+            try:
+                from . import fwa  # noqa: PLC0415
+            except ImportError:
+                import fwa  # noqa: PLC0415
+            lane = CONSUMER_KIND.get(consumer, consumer)
+            for h in fwa.read_dir(fwa.canon(hid, base), base):
+                if h.live(now) and (lane in h.lanes() or fwa.is_fence(h.doc)):
+                    ex = h.doc.get("exclude") if isinstance(h.doc.get("exclude"), dict) else {}
+                    until = ex["until"] if "until" in ex else fwa.effective_end(h.doc)
+                    # of several holds the one that ends LAST (None = never): the host is closed until then
+                    if not out["known"] or (out["until"] is not None and (until is None or until > out["until"])):
+                        out.update(until=until, known=True, reason=str(h.doc.get("reason") or ""),
+                                   by=h.doc.get("by") or h.doc.get("owner"))
+        except Exception:  # noqa: BLE001 - the gate already closed the host; the detail is best effort
+            pass
+    else:
+        why = agent_pause_exclusion(table, consumer, now=now, root=root).get(hid)
+        if why:
+            doc, _err = _agent_pause(base, now)
+            out = {"host": hid, "until": (doc or {}).get("until"), "reason": (doc or {}).get("reason", why),
+                   "by": (doc or {}).get("by"), "known": doc is not None}
+    if out is None:
+        return None
+    until = _exclude_until(out["until"]) if out.pop("known") else "its record reads again"
+    out["line"] = f"{hid} is excluded until {until} ({out['reason']})"
+    return out
+
+
+def _pin_scope(table: "HostTable", pin: Optional[str], names: List[str], job) -> tuple:
+    """choose()'s pin, before any gate: (pin id, refusal, names). No pin = (None, None, names) unchanged. With one,
+    names is the pinned host alone, and capability comes first: a pin the table does not know, one outside the
+    request's candidates, or one against the job's affinity is a refusal."""
+    if pin is None:
+        return None, None, names
+    pin_id, want = table.resolve(pin), table.resolve((job.affinity if job else None) or "")
+    refusal = None
+    if pin_id is None:
+        refusal = f"pin_unknown_host: {pin} is not in config/fleet-hosts.json"
+    elif pin_id not in {table.resolve(n) for n in names}:
+        refusal = f"pin_not_capable: {pin_id} is not a candidate for this start"
+    elif want and want != pin_id:
+        refusal = f"pin_not_capable: this start needs {want} (affinity), the pin is {pin_id}"
+    return pin_id, refusal, [pin_id or str(pin)]
+
+
+def _pin_verdict(d: "Decision", table: "HostTable", pin_id, refusal, excluded: bool, now: float, root) -> "Decision":
+    """choose()'s decision over the pinned host alone, as a pin verdict: capability first, then the pin (rule
+    ``pin``), else why that one host cannot take it. Never another host."""
+    if refusal:
+        d.host, d.reason, d.rule = None, refusal, ""
+    elif d.host:
+        d.rule, d.kept_previous = "pin", False
+    else:
+        x = agent_exclude(table, pin_id, d.consumer, now=now, root=root) if excluded else None
+        row = next((r for r in d.rows if not r.eligible), None)
+        d.reason = f"{x['line']}. Pin not set." if x else f"pin_host_closed: {pin_id} {row.reason if row else d.reason}"
+    return d
+
+
 def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consumer: str,
              closed_when: Mapping[str, float], excluded: Optional[str] = None,
              reserved: Optional[Footprint] = None, require_axes: Iterable[str] = REQUIRED_AXES,
@@ -1938,6 +2067,7 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
     held = fwa_hold(hid, consumer, now=now, root=base)   # FWA §5.3: the ONE hold record (B5-P3: no exclusions.json)
     if held:
         return False, f"closed:fwa {held}"
+    excl = {**agent_pause_exclusion(table, consumer, now=now, root=root), **excl}   # FAB-X1: the Studio exclude
     if admitted is None:
         try:          # the count admit() hands choose() (live_admissions), so a full allocation refuses here too
             admitted = live_admissions(consumer, base / RESERVATIONS_REL, now=now, table=table, root=root).get(hid, 0)
@@ -2368,8 +2498,14 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
            admitted: Optional[Mapping[str, float]] = None, stale_after_s: Optional[float] = DEFAULT_STALE_AFTER_S,
            mode: Optional[str] = None, leases: Optional[Iterable["admission.Lease"]] = None,
            history: Optional[List[dict]] = None,
-           kinds_path=None, root: Optional[Path] = None) -> Decision:
+           kinds_path=None, root: Optional[Path] = None, pin: Optional[str] = None) -> Decision:
     """The three layers over ``candidates`` (default: every host in the table).
+
+    ``pin`` (FAB-X1, t_ea5cc359; None = the path before): that host or nothing, in the order capability, pin,
+    previous, free choice. A pin outside ``candidates``, or against the job's ``affinity``, is refused
+    (``pin_not_capable``); a pinned host an operator excluded is refused with "<host> is excluded until <time>
+    (<reason>). Pin not set."; a pinned host closed for any other reason is ``pin_host_closed`` (the caller waits).
+    A pin never falls back to another host.
 
     1. gate: a candidate with no sample, a stale/absent one, an unmeasured axis, a tripped closed_when axis,
        not eligible, a positive ceiling already reached by ``admitted`` live admissions of this consumer,
@@ -2390,6 +2526,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
     fp = table.footprint(consumer, footprint if footprint is not None else (job.footprint if job else None),
                          profile=job.profile if job else None)
     names = list(candidates) if candidates is not None else list(table.hosts)
+    pin_id, pin_refusal, names = _pin_scope(table, pin, names, job)
     folded: Dict[str, Optional[Sample]] = {}
     for k, v in samples.items():
         hid = table.resolve(k)
@@ -2412,6 +2549,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
         held = fwa_hold(hid, consumer, now=now, root=root, memo=memo)
         if held:
             excl.setdefault(hid, f"fwa {held}")
+    excl = {**agent_pause_exclusion(table, consumer, now=now, root=root), **excl}   # FAB-X1: the Studio exclude
     resv: Dict[str, Footprint] = {}
     for k, v in (reservations or {}).items():      # aliases of one host SUM, never overwrite (Prism P1 8b7fd838)
         hid = table.resolve(k) or k
@@ -2460,7 +2598,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
 
     def done(d: Decision) -> Decision:
         d.scorer, d.mode = table.scorer, mode
-        return d
+        return d if pin is None else _pin_verdict(d, table, pin_id, pin_refusal, pin_id in excl, now, root)
     if not rows:
         return done(Decision(None, "no_candidates", rows, consumer, fp))
     if not eligible:
@@ -3638,6 +3776,10 @@ def admit(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sample
                 # holder must not get the fence back (Prism b6542bbfc43b on #5643)
                 if _row_live(row, now) and row["consumer"] == consumer and row.get("job_id") == job_id \
                         and row["host"] != COORDINATION_HOST:
+                    pin = choose_kw.get("pin")              # FAB-X1: a pin is that host or nothing, a held row included
+                    if pin is not None and (table.resolve(pin) or pin) != (table.resolve(row["host"]) or row["host"]):
+                        return Decision(None, f"pin_job_live_elsewhere: this job holds a live row on {row['host']}, "
+                                              f"the pin is {pin}", [], consumer, _row_footprint(row)), None
                     return Decision(row["host"], "", [], consumer, _row_footprint(row), rule="reuse"), row["id"]
         resv = live_reservations(p, now=now, table=table, cpu_seen_after_s=LOAD1_WINDOW_S, root=root)
         for k, v in extra_reserved.items():

@@ -392,6 +392,9 @@ class CanonicalInterruptParams(CanonicalSessionParams):
     # A person's Stop pauses the running goal. True also parks queued input until ``prompt.resume_queue``
     # or their next ``prompt.submit``; false leaves it flowing. Non-Stop interrupts (send-now) omit it.
     hold_queue: bool | None = None
+    # Fork: the signal that killed the client whose turn this is (``signal_15``); the turn's record names it.
+    # Refused as ``invalid_params`` by an owner that predates it.
+    terminal_error: str | None = Field(default=None, pattern=r'^signal_[1-9][0-9]?$')
 
 
 class CanonicalCorrectionParams(CanonicalControlParams):

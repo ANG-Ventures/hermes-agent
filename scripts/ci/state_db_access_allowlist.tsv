@@ -21,6 +21,7 @@ plugins/context_engine/lcm/ingest_protection.py	lcm.db, the LCM engine's own dat
 plugins/context_engine/lcm/lifecycle_state.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/query_view_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/retrieval_core.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
+plugins/context_engine/lcm/session_move.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/tools.py	lcm.db, the LCM engine's own database, whose tables share names with state.db
 plugins/context_engine/lcm/vector_store.py	lcm.db, the LCM engine's own database, whose tables share names with state.db

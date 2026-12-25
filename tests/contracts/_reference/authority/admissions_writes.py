@@ -9,7 +9,7 @@ from typing import Any, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
     ANY_HEAD, AdmissionRecord, AdmissionWait, CapturedResult, AdmissionGate, ClaimedAdmission, SteerTransfers,
-    TurnBoundary, check_batch, check_return_batch, merged_wait, raise_gate, steer_replayed, wait_values, wait_view)
+    TurnBoundary, check_batch, check_return_batch, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
@@ -63,7 +63,7 @@ class AdmissionWritesMixin:
             mark = rows.max_message_id(staged.scope)
             for row in (first, *siblings):
                 row.update(status="started", owner_epoch=epoch, generation=entry["generation"], transcript_mark=mark)
-            rows.drop_wait(authority, *(row["admission_id"] for row in (first, *siblings)))
+            rows.drop_claim_records(authority, *(row["admission_id"] for row in (first, *siblings)))
             claimed_siblings = tuple(rows.claimed(row, mark, queued_epoch) for row, queued_epoch in zip(siblings, queued_epochs[1:]))
             return rows.claimed(first, mark, queued_epochs[0], claimed_siblings)
 
@@ -92,7 +92,7 @@ class AdmissionWritesMixin:
                 member.update(status="queued", owner_epoch=batch[member["admission_id"]], generation=None, transcript_mark=None)  # type: ignore[index]
             row.update(status="queued", owner_epoch=queued_owner_epoch, generation=None, transcript_mark=None)
             session_runtime(authority, target)["generation"] = generation - 1
-            rows.drop_wait(authority, row["admission_id"], *(member["admission_id"] for member in others))
+            rows.drop_claim_records(authority, row["admission_id"], *(member["admission_id"] for member in others))
             return rows.record(row)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: str, result: Mapping[str, Any] | None = None,
@@ -115,7 +115,7 @@ class AdmissionWritesMixin:
                 if result is not None:
                     self._store_result(authority, member, result)
                 member.update(status="terminal", outcome=str(outcome))
-            rows.drop_wait(authority, *(member["admission_id"] for member in members))
+            rows.drop_claim_records(authority, *(member["admission_id"] for member in members))
             rows.settle_transfers(authority, epoch=epoch, generation=generation, transfers=transfers, outcome=outcome)
             rows.bump_revision(authority, target)
             return rows.record(row)
@@ -144,6 +144,16 @@ class AdmissionWritesMixin:
                 return False
             rows.drop_wait(authority, admission_id)
             return True
+
+    def record_stop_cause(self, *, epoch: int, admission_id: str, generation: int, cause: str) -> None:
+        rows.text(cause)
+        state = self._state()
+        with state.transaction() as staged:
+            authority = staged.authority
+            state.require_epoch(authority, epoch)
+            row = rows.current_claim(authority, staged.scope, epoch, admission_id, generation)
+            for member in rows.execution_rows(authority, row):
+                authority["meta"][rows._stop_cause_key(member["admission_id"])] = (generation, cause)
 
     @staticmethod
     def _store_result(authority: dict[str, Any], row: Mapping[str, Any], result: Any) -> None:
@@ -318,6 +328,10 @@ class AdmissionWritesMixin:
                     raise AuthorityRefusal("invalid_params")
                 for member in members:
                     self._store_result(authority, member, dict(captured.result))
+            else:
+                for member in members:
+                    if (cause := rows.held_stop_cause(authority, member)) is not None:
+                        self._store_result(authority, member, stopped_result(cause))
             target = row["target_session_id"]
             close_discarded_turn(staged.scope, self._turn_target(authority, staged.scope, target), None if committed else notice,
                                  transcript_mark=row.get("transcript_mark"))
@@ -325,7 +339,7 @@ class AdmissionWritesMixin:
             state.failpoints.hit(SETTLE_FAILPOINT)
             for member in members:
                 member.update(status="terminal", outcome=outcome)
-            rows.drop_wait(authority, *(member["admission_id"] for member in members))
+            rows.drop_claim_records(authority, *(member["admission_id"] for member in members))
             rows.bump_revision(authority, target)
             return rows.record(row)
 

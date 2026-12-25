@@ -82,6 +82,8 @@ class PatchResult:
     # bytes the edit read ("" when it created the file, None when unknown) and of the bytes it
     # wrote (None when unknown). patch_tool carries a task's full-file baseline across them.
     _writes: list[tuple[str, Optional[str], Optional[str]]] = field(default_factory=list)
+    # The read rules refuse a file this edit read: patch_tool leaves its text out of the reply.
+    _read_refused: bool = False
 
     # Emission order is part of the output contract.
     _DICT_FIELDS: ClassVar[tuple] = (
