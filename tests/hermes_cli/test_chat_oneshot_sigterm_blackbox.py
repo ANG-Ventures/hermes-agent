@@ -102,10 +102,10 @@ def test_caller_deadline_kill_mid_retry_leaves_an_interrupted_turns_row(tmp_path
     while True:
         with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
             calls = conn.execute("SELECT turn_id, http_status FROM turn_api_calls ORDER BY seq").fetchall()
-            turns = conn.execute("SELECT turn_id, interrupted FROM turns").fetchall()
+            turns = conn.execute("SELECT turn_id, interrupted, terminal_error FROM turns").fetchall()
         if turns or time.monotonic() > deadline:
             break
         time.sleep(0.1)
     assert [status for _tid, status in calls] == [502, 502], calls
-    assert turns == [(calls[0][0], 1)], (turns, proc.stderr.read()[-2000:])
+    assert turns == [(calls[0][0], 1, "signal_15")], (turns, proc.stderr.read()[-2000:])
     assert orphans.scan([str(db)], since=0, settle_before=1e12) == {str(db): []}
