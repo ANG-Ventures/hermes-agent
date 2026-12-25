@@ -71,7 +71,8 @@ def merge(local: Sequence[Hit], central: Sequence[Hit], held: Callable[[str], bo
 
 
 def _hit(value: Mapping[str, Any]) -> SearchHit:
-    return SearchHit(**{**value, "context": tuple(SearchContext(**row) for row in value["context"])})
+    fields: dict[str, Any] = {**value, "context": tuple(SearchContext(**row) for row in value["context"])}
+    return SearchHit(**fields)
 
 
 def _lcm_row(hit: Mapping[str, Any]) -> dict[str, Any]:

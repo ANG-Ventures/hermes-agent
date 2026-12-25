@@ -40,9 +40,11 @@ _READ_ONLY = "this is a read-only fallback copy of the central store: nothing is
 #: Arguments of ``search`` handed to the store's ``search_messages`` as they came.
 _FILTERS = ("source_filter", "exclude_sources", "role_filter", "after_ts", "before_ts", "session_ids")
 _TAIL_ROWS = """
-SELECT t.tail_id, t.session_id, t.host, t.epoch, r.row, s.source, s.user_id, s.chat_id, s.chat_type, s.started_at
+SELECT t.tail_id, t.session_id, t.host, t.epoch, r.row, json_extract(s.export, '$.session.source'),
+       json_extract(s.export, '$.session.user_id'), json_extract(s.export, '$.session.chat_id'),
+       json_extract(s.export, '$.session.chat_type'), json_extract(s.export, '$.session.started_at')
 FROM copy_tails t JOIN copy_rows r ON r.session_id = t.session_id AND r.tail_id = t.tail_id
-LEFT JOIN sessions s ON s.id = t.session_id"""
+JOIN copy_sessions s ON s.session_id = t.session_id"""
 _HEADS = """
 SELECT s.session_id, s.epoch,
        (SELECT batch_hash FROM copy_chain c WHERE c.session_id = s.session_id ORDER BY seq DESC LIMIT 1)
@@ -115,7 +117,7 @@ class _Reads:
         ``tails``: the matching rows of the tails, which are in no conversation."""
         unknown = set(args) - {"query", "limit", "sort", "sender_scope", "message_from", "message_to", *_FILTERS}
         if unknown:
-            raise ValueError(f"{sorted(unknown)[0]}: unknown argument")
+            raise ValueError(f"{min(unknown)}: unknown argument")
         query, limit, sort = args["query"], args.get("limit", 20), SearchSort(args.get("sort") or "relevance")
         if type(limit) is not int or not 0 < limit <= MAX_HITS:
             raise ValueError(f"limit: must be a whole number from 1 to {MAX_HITS}")
@@ -252,4 +254,5 @@ def listen(store: SearchableStore | FallbackCopy, host: str, port: int) -> HTTPS
                 store.close()
             super()._answer(status, value)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    handler: Any = Handler
+    return ThreadingHTTPServer((host, port), handler)
