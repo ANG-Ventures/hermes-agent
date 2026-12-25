@@ -121,3 +121,100 @@ def test_rebuilt_agent_does_not_recompact_a_session_that_barely_grew(compacted, 
     assert rebuilt.context_compressor is not agent.context_compressor
     admitted = idle_compaction_admission(rebuilt, _grown(messages), SYSTEM, IDLE_GAP)
     assert admitted is None, f"re-admitted after a pass that produced {produced}: {admitted}"
+
+
+def test_rebuilt_agent_still_compacts_once_a_floor_of_new_content_arrived(compacted, home, engine_name):
+    """The seeded figure delays the next pass; it never turns idle compaction off."""
+    agent, messages, produced = compacted
+    _restart(agent, messages)
+
+    rebuilt = _build(home, engine_name)
+
+    admitted = idle_compaction_admission(rebuilt, messages + _transcript(turns=6), SYSTEM, IDLE_GAP)
+    assert admitted is not None and admitted.last_compaction_tokens == produced
+
+
+def test_written_figure_is_the_one_the_next_agent_reads(compacted, home, engine_name):
+    agent, messages, produced = compacted
+    _restart(agent, messages)
+
+    assert _build(home, engine_name).context_compressor.last_compression_rough_tokens == produced
+
+
+@pytest.mark.parametrize("route", [{"model": "other/model"}, {"provider": "openrouter"}])
+def test_agent_rebuilt_on_another_route_starts_without_the_figure(compacted, home, engine_name, route):
+    agent, messages, _ = compacted
+    _restart(agent, messages)
+
+    assert _build(home, engine_name, **route).context_compressor.last_compression_rough_tokens == 0
+
+
+def test_switch_after_the_rebuild_drops_the_seeded_figure(compacted, home, engine_name):
+    agent, messages, produced = compacted
+    _restart(agent, messages)
+    engine = _build(home, engine_name).context_compressor
+    assert engine.last_compression_rough_tokens == produced
+
+    engine.update_model("other/model", 100_000)
+
+    assert engine.last_compression_rough_tokens == 0
+
+
+def test_new_session_on_the_same_agent_does_not_inherit_the_figure(compacted, home, engine_name):
+    engine = compacted[0].context_compressor
+
+    engine.on_session_reset()
+
+    assert engine.last_compression_rough_tokens == 0
+
+
+@pytest.mark.parametrize("stored", [
+    None, "138466", 138_466, {}, {"tokens": 138_466},
+    {"tokens": "138466", "provider": "", "model": "test/model"},
+    {"tokens": True, "provider": "", "model": "test/model"},
+    {"tokens": -5, "provider": "", "model": "test/model"},
+])
+def test_malformed_row_leaves_the_old_behaviour(compacted, home, engine_name, stored):
+    from persistence.workers.vocabulary import LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY
+
+    agent, messages, _ = compacted
+    _restart(agent, messages)
+    storage_handle(home).sessions.patch_model_config(SID, {LAST_COMPACTION_SIZE_MODEL_CONFIG_KEY: stored})
+
+    rebuilt = _build(home, engine_name)
+
+    assert rebuilt.context_compressor.last_compression_rough_tokens == 0
+    assert idle_compaction_admission(rebuilt, _grown(messages), SYSTEM, IDLE_GAP) is not None
+
+
+def test_store_failures_reach_neither_the_pass_nor_the_rebuild(home, engine_name, monkeypatch):
+    from agent.context_engine import ContextEngine
+
+    def broken(*_args):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(ContextEngine, "_session_row_verb", lambda self, method: broken)
+    seed_session(storage_handle(home), SID, "discord")
+    agent = _build(home, engine_name)
+    messages, _ = _compact(agent, _transcript())
+    _restart(agent, messages)
+
+    rebuilt = _build(home, engine_name)
+
+    assert rebuilt.context_compressor.last_compression_rough_tokens == 0
+    assert idle_compaction_admission(rebuilt, _grown(messages), SYSTEM, IDLE_GAP) is not None
+
+
+def test_a_pass_that_folds_nothing_still_moves_the_baseline(compacted, home, engine_name, monkeypatch):
+    """Such a pass proves the transcript does not get smaller, so its size is the honest baseline."""
+    agent, messages, produced = compacted
+    grown = _grown(messages)
+    monkeypatch.setattr(type(agent.context_compressor), "compress",
+                        lambda self, rows, *a, **k: [{**row, "content": row["content"] + " "} for row in rows])
+    after, _ = agent._compress_context(grown, SYSTEM, approx_tokens=produced, trigger="idle", force=True)
+    assert len(after) == len(grown), "premise: nothing was folded"
+    size = agent.context_compressor.last_compression_rough_tokens
+    assert size > produced
+    _restart(agent, after)
+
+    assert _build(home, engine_name).context_compressor.last_compression_rough_tokens == size

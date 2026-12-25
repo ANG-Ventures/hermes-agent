@@ -3709,6 +3709,10 @@ def _finish_compaction_boundary(
         compressed, system_prompt=new_system_prompt or "", tools=agent.tools or None
     )
     compressor.last_compression_rough_tokens = _compressed_est
+    # A pass that folded nothing records its size too: this transcript does not get below it.
+    _persist_size = getattr(type(compressor), "persist_last_compaction_size", None)
+    if callable(_persist_size):
+        _persist_size(compressor, agent.session_id or "")
     compressor.last_prompt_tokens = -1
     compressor.last_completion_tokens = 0
     compressor.awaiting_real_usage_after_compression = True
