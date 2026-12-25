@@ -1448,6 +1448,8 @@ class RequestChangesBody(BaseModel):
     # ``"<who: why>"``: operator send-back without a review (coverage waived, recorded as an
     # ``operator_override`` event). Operator profiles only.
     operator: Optional[str] = None
+    # The change asked for is a merge of main (CLI ``--merge-main``).
+    merge_main: bool = False
 
 
 @router.post("/tasks/{task_id}/request-changes")
@@ -1461,7 +1463,7 @@ def request_changes_endpoint(task_id: str, payload: RequestChangesBody, board: O
         _require_task(conn, task_id)
         ok, detail = kanban_db.request_changes(
             conn, task_id, reason=payload.reason, claimer=(payload.author or "dashboard"),
-            coverage=payload.coverage, operator=payload.operator)
+            coverage=payload.coverage, operator=payload.operator, merge_main=payload.merge_main)
         if not ok:
             raise _conflict(f"cannot request changes for {task_id}: {detail or 'invalid review state'}")
         return {"ok": True, "task_id": task_id, "implementer": detail}

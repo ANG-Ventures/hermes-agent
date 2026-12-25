@@ -653,6 +653,57 @@ def test_cli_what_the_send_back_asked_for_reaches_the_event(
         assert _changes_requested_payload(conn, tid).get(field) is asked
 
 
+@pytest.mark.parametrize("args,asked", [({"merge_main": True}, True), ({}, False)])
+def test_tool_merge_main_reaches_the_event(
+    board: Path, monkeypatch: pytest.MonkeyPatch, args, asked,
+) -> None:
+    """t_2c01c948: a reviewer run sending back through the tool can ask for a merge of main."""
+    from tools import kanban_tools as tools
+
+    with kb.connect() as conn:
+        tid = _parked_review(conn)
+        review = kb.claim_review_task(conn, tid, claimer="argus:1")
+    monkeypatch.setenv("HERMES_PROFILE", "argus")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(review.current_run_id))
+    out = json.loads(tools._handle_request_changes(
+        {"reason": "merge main in", "coverage": COVERAGE, **args}))
+    assert out.get("ok") is True, out
+    with kb.connect() as conn:
+        payload = _changes_requested_payload(conn, tid)
+    assert ("merge_main" in payload) is asked
+    assert payload.get("merge_main", True) is True
+
+
+def test_tool_schema_offers_merge_main() -> None:
+    from tools.kanban_tools_schemas import KANBAN_REQUEST_CHANGES_SCHEMA as schema
+
+    assert schema["parameters"]["properties"]["merge_main"]["type"] == "boolean"
+    assert "merge_main" not in schema["parameters"]["required"]
+
+
+@pytest.mark.parametrize("body,asked", [({"merge_main": True}, True), ({}, False)])
+def test_dashboard_merge_main_reaches_the_event(board: Path, body, asked) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from plugins.kanban.dashboard import plugin_api
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/kanban")
+    client = naming_board(TestClient(app))
+    with kb.connect() as conn:
+        tid = _parked_review(conn)
+    sent = client.post(f"/api/plugins/kanban/tasks/{tid}/request-changes", json={
+        "reason": "merge main in", "author": "apollo", "coverage": COVERAGE, **body})
+    assert sent.status_code == 200, sent.text
+    with kb.connect() as conn:
+        payload = _changes_requested_payload(conn, tid)
+    assert ("merge_main" in payload) is asked
+    assert payload.get("merge_main", True) is True
+
+
 def test_cli_without_operator_still_needs_coverage(
     board: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
