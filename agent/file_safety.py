@@ -15,7 +15,7 @@ import socket
 from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from hermes_cli.home_data_layout import (
     CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES)
@@ -598,7 +598,50 @@ def is_project_env_basename(name: str) -> bool:
     return name.casefold() in _BLOCKED_PROJECT_ENV_BASENAMES
 
 
-def get_read_block_error(path: str) -> Optional[str]:
+class ReadRules(NamedTuple):
+    """Where the refused Hermes files are, looked up once (``read_rules``): ``deny_key`` text, a folder with its
+    closing separator so that one ``startswith`` covers every home."""
+    hubs: tuple[str, ...]
+    files: frozenset[str]
+    dirs: tuple[tuple[tuple[str, ...], str, str], ...]  # (folders, message for one, message for a file inside)
+    parents: dict[str, str]  # real path of each folder ``resolve`` met
+
+    def resolve(self, path: str) -> str:
+        """``Path.resolve()`` that looks each folder up once: many names in a listing share a few."""
+        path = os.path.expanduser(path)
+        hop = path
+        for _ in range(40 if os.name != "nt" else 0):  # Windows: only resolve() undoes short names and prefixes
+            parent, leaf = os.path.split(hop)
+            if leaf in ("", ".", ".."):
+                break
+            if parent not in self.parents:
+                self.parents[parent] = str(Path(parent).resolve())
+            hop = os.path.join(self.parents[parent], leaf)
+            try:
+                target = os.readlink(hop)
+            except OSError:  # no link
+                return hop
+            hop = os.path.join(self.parents[parent], target)
+        return str(Path(path).resolve())
+
+
+def read_rules() -> ReadRules:
+    """A snapshot for ``get_read_block_error``. Taking it resolves every store of every profile home, which is
+    nearly the whole cost of a check, so a caller that checks many paths takes it once."""
+    homes = _credential_store_dirs()
+
+    def folders(paths) -> tuple[str, ...]:
+        return tuple(deny_key(p).rstrip(os.sep) + os.sep for p in paths)
+
+    return ReadRules(
+        hubs=folders(home / "skills" / ".hub" for home in homes),
+        files=frozenset(map(deny_key, _resolve_each(home / name for name in _CREDENTIAL_FILE_NAMES for home in homes))),
+        dirs=tuple((folders(_resolve_each(home / name for home in homes)), dir_msg, file_msg)
+                   for name, dir_msg, file_msg in _READ_DENIED_DIRS),
+        parents={})
+
+
+def get_read_block_error(path: str, rules: Optional[ReadRules] = None) -> Optional[str]:
     """Return an error message when a read targets a denied Hermes path.
 
     Blocked: device/fd/proc files that hang reads or leak process state (``/dev/zero``,
@@ -610,6 +653,8 @@ def get_read_block_error(path: str) -> Optional[str]:
     Callers that resolve relative paths against a non-process cwd (e.g.
     ``TERMINAL_CWD``) MUST pass an absolute path: ``resolve()`` here anchors at
     the process cwd, so a relative ``"auth.json"`` would miss the denylist.
+
+    ``rules``: a ``read_rules()`` snapshot, for a caller that checks many paths in one go.
     """
     # NT/device-namespace check runs on the RAW string, before resolve():
     # on Windows, resolving \??\UNC\host\share (or \\?\UNC\, GLOBALROOT)
@@ -622,34 +667,35 @@ def get_read_block_error(path: str) -> Optional[str]:
     from terminal_backends.hosted_scope import sandbox_lexical_path
     local = local_drive_spelling(path)
     lexical = sandbox_lexical_path(local)
-    resolved = Path(lexical) if lexical is not None else Path(local).expanduser().resolve()
-    hermes_dirs = _credential_store_dirs()
+    if lexical is not None:
+        resolved = lexical
+    else:
+        resolved = rules.resolve(local) if rules else str(Path(local).expanduser().resolve())
+    rules = rules or read_rules()
+    key = deny_key(resolved)
+    inside = key + os.sep
     reason = None
-    if is_blocked_device_path(os.path.expanduser(local)) or is_blocked_device_path(str(resolved)):
+    if is_blocked_device_path(os.path.expanduser(local)) or is_blocked_device_path(resolved):
         reason = (
             "is a device or process file: reading it can hang or leak process state "
             "(environment, command line, memory layout)." + _DID_SUFFIX
         )
-    elif any(deny_path_under(resolved, hd / "skills" / ".hub") for hd in hermes_dirs):
+    elif inside.startswith(rules.hubs):
         reason = (
             "is an internal Hermes cache file and cannot be read directly to prevent "
             "prompt injection. Use the skills_list or skill_view tools instead."
         )
-    elif any(deny_key(resolved) in map(deny_key, _resolve_each(hd / name for hd in hermes_dirs))
-             for name in _CREDENTIAL_FILE_NAMES):
+    elif key in rules.files:
         reason = (
             "is a Hermes credential store and cannot be read directly. Provider tools "
             "consume these credentials through internal channels." + _DID_SUFFIX
         )
     else:
-        for subdir, dir_msg, file_msg in _READ_DENIED_DIRS:
-            for blocked_dir in _resolve_each(hd / subdir for hd in hermes_dirs):
-                if deny_path_under(resolved, blocked_dir):
-                    reason = (dir_msg if deny_key(resolved) == deny_key(blocked_dir) else file_msg) + _DID_SUFFIX
-                    break
-            if reason:
+        for folders, dir_msg, file_msg in rules.dirs:
+            if inside.startswith(folders):
+                reason = (dir_msg if inside in folders else file_msg) + _DID_SUFFIX
                 break
-        if reason is None and is_project_env_basename(resolved.name):
+        if reason is None and is_project_env_basename(os.path.basename(resolved)):
             reason = (
                 "is a secret-bearing environment file and cannot be read to prevent credential "
                 "leakage. If you need to check the file structure, read .env.example instead." + _DID_SUFFIX

@@ -20,8 +20,7 @@ import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
-from itertools import islice
-from typing import Iterator, Optional, Dict
+from typing import Callable, Iterator, Optional, Dict
 from pathlib import Path
 
 from pm import paths as pm_paths, user_facing
@@ -36,9 +35,11 @@ from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
+from tools.builtin.files.fuzzy import (
+    boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.search import Searcher, _bundled_rg
-from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
+from tools.builtin.files.v4a import JudgedReads, OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
 logger = logging.getLogger(__name__)
@@ -1295,9 +1296,10 @@ class ShellFileOperations(FileOperations):
         (NFC/NFD, confusable spaces/quotes) render identically, so the model can never
         discover the byte mismatch by retyping — retrying is the tool's job. No
         equivalent spelling → suggest similar files."""
-        names = self.searcher.whole_names(os.path.dirname(path) or ".")
-        variant = self._unicode_variant_match(path, names)
-        if variant is not None:
+        refused = self.searcher.read_check()
+        names = self.searcher.whole_names(os.path.dirname(path) or ".", refused)
+        variant = self._unicode_variant_match(path, names, refused)
+        if variant is not None and self.searcher.may_open(variant):
             result = self.read_file(variant, offset=offset, limit=limit)
             note = (
                 f"Note: '{path}' not found byte-for-byte; resolved to "
@@ -1305,8 +1307,9 @@ class ShellFileOperations(FileOperations):
                 "encoding difference: NFC/NFD or special space/quote "
                 "characters).")
             result.hint = f"{note} {result.hint}" if result.hint else note
-            return result
-        return self._suggest_similar_files(path, names)
+            if self.searcher.may_open(variant):  # asked again: it may have become a refused file before it was opened
+                return result
+        return self._suggest_similar_files(path, names, refused)
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
                           file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
@@ -1416,7 +1419,8 @@ class ShellFileOperations(FileOperations):
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
 
-    def _unicode_variant_match(self, path: str, names: list[str]) -> Optional[str]:
+    def _unicode_variant_match(self, path: str, names: list[str],
+                               refused: Callable[[str], bool]) -> Optional[str]:
         """On-disk spelling, among its folder's ``names``, of a file whose name is unicode-equivalent
         to ``path`` (``filename_match_key``). Returns the entry only when EXACTLY one matches —
         several candidates = homoglyph collision, guessing would read the wrong file."""
@@ -1428,12 +1432,12 @@ class ShellFileOperations(FileOperations):
         candidates = [
             entry for entry in names
             if entry != filename and filename_match_key(entry) == target
-            and not self.searcher.read_refused(os.path.join(dir_path, entry))]
+            and not refused(os.path.join(dir_path, entry))]
         if len(candidates) == 1:
             return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
         return None
 
-    def _suggest_similar_files(self, path: str, names: list[str]) -> ReadResult:
+    def _suggest_similar_files(self, path: str, names: list[str], refused: Callable[[str], bool]) -> ReadResult:
         """"File not found" result listing up to 5 similar ones of its folder's ``names``."""
         dir_path = os.path.dirname(path) or "."
         filename = os.path.basename(path)
@@ -1464,9 +1468,9 @@ class ShellFileOperations(FileOperations):
             if score > 0:
                 scored.append((score, os.path.join(dir_path, f)))
         scored.sort(key=lambda x: -x[0])
-        # Best first and only until five pass: with many profiles one read check takes tens of milliseconds.
-        shown = islice((fp for _, fp in scored if not self.searcher.read_refused(fp)), 5)
-        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=list(shown))
+        # Every match is checked, not only until five pass: the time taken must not tell how many are refused.
+        shown = self.searcher.first_allowed([fp for _, fp in scored if not refused(fp)])
+        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=shown)
 
     def read_file_raw(self, path: str) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping)."""
@@ -1858,7 +1862,6 @@ class ShellFileOperations(FileOperations):
         most common production failure is a re-send of an edit that already landed,
         and a success-shaped no-op stops the model burning turns on re-reads.
         Otherwise attach a best-effort "Did you mean?" snippet to the error."""
-        from tools.builtin.files.fuzzy import format_no_match_hint, is_already_applied
         if is_already_applied(content, old_string, new_string):
             return PatchResult(
                 success=True, no_change=True,
@@ -1902,17 +1905,21 @@ class ShellFileOperations(FileOperations):
         denied = get_write_denied_error(path)
         if denied:
             return PatchResult(error=denied)
-        data, failed = self._read_exact_bytes(path)
+        (data, failed), refused = self.searcher.read_judged(path, self._read_exact_bytes)
         if data is None:
             return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
+        result = self._replace_in(path, data, old_string, new_string, replace_all)
+        result._read_refused = refused
+        return result
+
+    def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool) -> PatchResult:
+        """``patch_replace`` on the file's exact bytes."""
         # Every line the replacement does not touch is written back, so read the exact bytes;
         # surrogateescape lets write_file restore any byte UTF-8 cannot decode (#79178).
         # Match and diff on BOM-stripped content (a phantom U+FEFF defeats an exact
         # first-line match); the raw read becomes write_file's pre_content.
         raw_content = data.decode("utf-8", "surrogateescape")
         content, _ = _strip_bom(raw_content)
-
-        from tools.builtin.files.fuzzy import boundary_note, fuzzy_find_and_replace
         correction_notes = []
         new_content, match_count, strategy, error = fuzzy_find_and_replace(
             content, old_string, new_string, replace_all, correction_notes=correction_notes,
@@ -1972,7 +1979,10 @@ class ShellFileOperations(FileOperations):
             if op.operation in (OperationType.ADD, OperationType.UPDATE):
                 if denied := get_write_denied_error(self._expand_path(op.file_path)):
                     return PatchResult(error=denied)
-        return apply_v4a_operations(operations, self)
+        judged = JudgedReads(self)
+        result = apply_v4a_operations(operations, judged)
+        result._read_refused = judged.refused
+        return result
 
     # --- SEARCH -------------------------------------------------------------
 
