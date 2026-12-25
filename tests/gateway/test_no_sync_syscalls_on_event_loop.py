@@ -175,7 +175,6 @@ PER_MESSAGE_BASELINE = frozenset({
     # wecom adapter -> wecom/media.py). 20 -> 14: qqbot _load_media, line send_*, run.py
     # _launch_detached_restart_command and start_gateway read_raw_config no longer resolve on
     # the loop in upstream's structure. Nothing new reaches the loop.
-    "gateway/platforms/api_server.py _handle_toolsets -> config-lock:load_config",
     "gateway/run_startup.py _start_log_startup_environment -> config-lock:load_config",
     "gateway/run_topics.py _send_telegram_topic_setup_image -> realpath:.resolve",
     "gateway/slash_commands_model.py _handle_codex_runtime_command -> config-lock:load_config",

@@ -1778,6 +1778,27 @@ def test_compaction_commit_after_a_resume_leaves_the_resumed_route_and_usage(tmp
         reopened.close_all_db_handles()
 
 
+@pytest.mark.parametrize("agent_sid", ["parent", "child"], ids=["in-place", "rotated"])
+def test_a_route_that_moves_during_the_summary_is_neither_rewritten_nor_repointed(agent_sid):
+    """The entry is live: when /resume moves it mid-summary, its new id is not the session that was compressed."""
+    from gateway.slash_commands_session import GatewaySessionCommandsMixin
+
+    entry = SessionEntry(session_key="k", session_id="newer", created_at=datetime.now(), updated_at=datetime.now(),
+                         platform=Platform.TELEGRAM, chat_type="dm")  # was "parent" when the summary began
+    sessions = SimpleNamespace(persist_rotated_compression_child=AsyncMock(return_value=True),
+                               adopt_compression_child=AsyncMock(side_effect=lambda key, old, new: old == "newer"),
+                               update_session=AsyncMock())
+    runner = SimpleNamespace(async_session_store=sessions, _sync_telegram_topic_binding=MagicMock())
+    committed = asyncio.run(GatewaySessionCommandsMixin._persist_manual_compression(
+        runner, SimpleNamespace(session_id=agent_sid, _last_compaction_in_place=agent_sid == "parent"),
+        entry, _make_source(), [], started_id="parent"))
+    assert committed is False and entry.session_id == "newer"
+    runner._sync_telegram_topic_binding.assert_not_called()
+    sessions.update_session.assert_not_awaited()
+    assert [c.args[:2] for c in sessions.persist_rotated_compression_child.await_args_list] == (
+        [] if agent_sid == "parent" else [("parent", "child")])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger, expect_touch", [("cache_expiry", False), ("idle", False), (None, True)])
 async def test_run_manual_compression_skips_session_store_activity_bump_for_background_triggers(

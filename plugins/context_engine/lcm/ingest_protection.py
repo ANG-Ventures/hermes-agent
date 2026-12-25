@@ -21,6 +21,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List
 
+from agent.redact import _PRIVATE_KEY_CUT_RE
+from agent.turn_context import drop_stale_api_content
+
 from .externalize import (
     externalize_ingest_payload,
     extract_externalized_ref,
@@ -283,24 +286,28 @@ def _redact_private_key_blocks(text: str) -> str:
 
     This keeps large valid keys protected even when the optional ``regex``
     package is unavailable, without running the stdlib DOTALL private-key
-    pattern over a pathological multi-MB input. Unmatched BEGIN headers are
-    left intact; there is no complete key block to redact.
+    pattern over a pathological multi-MB input. A BEGIN with no END (a spill
+    preview cut the key) is redacted with the key lines that follow it; a bare
+    header with no key line after it is left intact.
     """
     if "private key-----" not in text.lower():
         return text
     parts: list[str] = []
     cursor = 0
     changed = False
+    end = True  # once no END is left, the remaining headers are not searched again
     while True:
         begin = _PRIVATE_KEY_BEGIN_RE.search(text, cursor)
         if begin is None:
             parts.append(text[cursor:])
             break
-        end = _PRIVATE_KEY_END_RE.search(text, begin.end())
-        if end is None:
-            parts.append(text[cursor:])
-            break
-        block_end = end.end()
+        end = end and _PRIVATE_KEY_END_RE.search(text, begin.end())
+        block = end or _PRIVATE_KEY_CUT_RE.match(text, begin.start())
+        if not block:
+            parts.append(text[cursor:begin.end()])
+            cursor = begin.end()
+            continue
+        block_end = block.end()
         secret = text[begin.start():block_end]
         parts.append(text[cursor:begin.start()])
         parts.append(_sensitive_placeholder("private_key", secret))
@@ -1570,6 +1577,7 @@ def quarantine_suspicious_assistant_message(
     if not placeholder:
         return msg
     msg["content"] = placeholder
+    drop_stale_api_content(msg)
     return msg
 
 

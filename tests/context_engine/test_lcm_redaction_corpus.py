@@ -140,3 +140,14 @@ def test_redaction_corpus_is_removed_from_raw_dag_summary_and_fts(tmp_path):
 
     store.close()
     dag.close()
+
+
+def test_a_private_key_cut_by_a_spill_preview_is_redacted_whole():
+    """The preview ends inside the key, so there is no END line to match; a bare header is prose."""
+    from plugins.context_engine.lcm.ingest_protection import _redact_private_key_blocks
+
+    dashes = "-" * 5
+    begin = f"{dashes}BEGIN RSA PRIVATE KEY{dashes}"
+    line = "MIIEpAIBAAKCAQEA" + "q7Zk9XcVbN2mLp4RtYhGfD8s" * 2
+    out = _redact_private_key_blocks(f"grep '{begin}' found\nnotes\n{begin}\n{line}\n{line}\n{line[:9]}")
+    assert line[:16] not in out and "notes" in out and out.startswith("grep '")

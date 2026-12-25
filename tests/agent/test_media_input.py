@@ -1,5 +1,6 @@
 """Native audio/video user-turn parts (agent/media_input.py): wire shape and context pricing."""
 
+import base64
 import shutil
 import subprocess
 
@@ -191,3 +192,19 @@ def test_video_goes_to_a_seeing_main_model_even_with_an_auxiliary_vision_backend
     cfg = {"auxiliary": {"vision": {"provider": "nous", "model": "google/gemini-3.8-flash"}}}
     assert image_routing.decide_image_input_mode("openai-api", "gpt-6.3-astra", cfg) == "text"
     assert decide_media_input_mode("video", "openai-api", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "native"
+
+
+def test_an_mp3_part_keeps_its_length_in_a_new_process():
+    """A resumed chat replays the part, but the probed length lived in the process that built it."""
+    from agent.media_tokens import media_part_token_cost
+    from plugins.context_engine.lcm import tokens as lcm_tokens
+
+    def part(seconds):  # MPEG-2 layer III, 64 kbps: 8,000 bytes a second
+        return {"type": "input_audio", "input_audio": {
+            "data": base64.b64encode(b"\xff\xf3\x84\xc4" + bytes([7]) * (8_000 * seconds)).decode(), "format": "mp3"}}
+
+    for seconds in (4, 400):
+        assert mi.known_audio_part_seconds(part(seconds)) is None
+        assert mi.mp3_part_seconds(part(seconds)) == pytest.approx(seconds, rel=0.05)
+    for cost in (media_part_token_cost, lcm_tokens.media_part_token_cost):
+        assert 0 < cost(part(4)) < 200 and 3_000 < cost(part(400)) < 5_000

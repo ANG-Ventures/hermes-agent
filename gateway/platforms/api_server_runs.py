@@ -1194,7 +1194,8 @@ async def _build_run_agent(self, run: _RunLaunch, loop, **callbacks: Any) -> Any
 
     future = _submit_api_worker(loop, partial(copy_context().run, _build))
     try:
-        return await asyncio.shield(future)
+        await asyncio.wait({future})  # not shield: on 3.14 that logs the error of a build that fails after a cancel
+        return future.result()
     except asyncio.CancelledError:
         def _release(done) -> None:
             if not done.cancelled() and done.exception() is None:

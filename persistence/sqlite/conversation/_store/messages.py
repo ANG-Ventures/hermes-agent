@@ -2341,7 +2341,7 @@ def purge_stale_tool_call_markers(holder: StoreHolder, *, dry_run: bool = False,
     def _do(conn):
         ids = _find_affected(conn)
         if ids:
-            conn.execute(f"UPDATE messages SET content = '' WHERE id IN ({_placeholders(ids)})", ids)
+            conn.execute(f"UPDATE messages SET content = '' WHERE id IN ({_placeholders(ids)})", ids)  # sidecar-exempt: clears only the stale marker
         return ids
     affected_ids = holder._execute_write(_do)
     if affected_ids:

@@ -1006,8 +1006,11 @@ class GatewayInboundMixin(
             return False
         outcome = await self._resolve_busy_steer_or_redirect(event, _quick_key, mode, running_agent)
         note_busy_outcome(event, outcome)
+        taken = bool(outcome.steered or outcome.redirected)
+        if not taken and await asyncio.to_thread(self._retry_authority_refusal, source) is not None:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return False  # a full or closing FIFO turns it away: nothing to end the turn for, or to ack
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
-        return bool(outcome.steered or outcome.redirected)
+        return taken
 
     async def _hm_handle_running_session_message(
         self, event: MessageEvent, source: SessionSource, _quick_key: str
