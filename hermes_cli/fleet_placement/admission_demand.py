@@ -55,9 +55,10 @@ except ImportError:  # native Windows
     pwd = None
 
 try:
-    from . import admission
+    from . import admission, work_estimate
 except ImportError:  # scripts/lib on sys.path
     import admission
+    import work_estimate
 
 SCHEMA = 1
 PRIORITY_REL = Path("fleet") / "admission-priority.json"
@@ -1375,4 +1376,4 @@ def published_unified(workload: str, *, root=None, now: Optional[float] = None,
 
 def workload_of(consumer: str) -> str:
     """placement consumer -> admission workload class (the names in fleet/admission-priority.json)."""
-    return {"athena": "kanban", "factory": "kanban"}.get(consumer, consumer)
+    return work_estimate.CONSUMER_KIND.get(consumer, consumer)

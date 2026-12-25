@@ -100,7 +100,7 @@ TABLE_REL = Path("config") / "fleet-hosts.json"
 # Fleet-wide work-kind switches (t_47109d72, `fleet pause <host|all> --work <kind>`), written only by
 # scripts/lib/fleet_kinds.py. A live row closes its kind's consumers on its scope (one host, or every host).
 KINDS_REL = Path("state") / "fleet-pause" / "kinds.json"
-CONSUMER_KIND = {"kanban": "kanban", "athena": "kanban", "prism": "prism", "ci": "ci"}
+CONSUMER_KIND = work_estimate.CONSUMER_KIND   # consumer -> work kind; re-exported for callers
 RESERVATIONS_REL = Path("var") / "placement" / "headroom-reservations.json"
 ADMISSIONS_REL = Path("var") / "placement" / "admissions.jsonl"
 # Utilization admission (t_dc960eab R2 / t_da6f84f7; Ace 2026-10-18 14:33 / 15:5x): the kill switch is config.yaml
@@ -281,6 +281,21 @@ class Footprint:
         return Footprint(*(getattr(self, k) + getattr(other, k) for k in FOOTPRINT_KEYS))
 
 
+EDIT_KEY = "video_edit"          # config/fleet-hosts.json: the top-level switch and the per-host share
+EDIT_CLASS = "video-edit"        # the hold's consumer and job_class in the ledger
+EDIT_TTL_S = 300.0               # a hold whose keeper went silent (host down, allocd unreachable) lapses after this
+EDIT_MAX_S = 86400.0             # the longest time limit one hold may carry
+_GPU_UUID = re.compile(r"GPU-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+@dataclasses.dataclass(frozen=True)
+class EditShare:
+    """What one host sets aside while video editing holds it (hosts.<id>.video_edit)."""
+    gpu: str                     # the card's UUID (nvidia-smi -L)
+    cpus: float                  # CPUs (threads), the unit admission.Estimate.cpus uses
+    ram_gb: float
+
+
 @dataclasses.dataclass(frozen=True)
 class HostSpec:
     name: str
@@ -338,6 +353,8 @@ class HostSpec:
     # t_6eb55df0: a managed-only row (_admitted_to_no_work) kept only because another row takes pressure from it: a
     # pressure source, never a placement target (policy_refusal ``closed:managed-only``, Prism 96cc3be46241)
     managed_only: bool = False
+    # t_e8cdb5f4: hosts.<id>.video_edit while the top-level video_edit switch is on; None = no such reservation here
+    video_edit: Optional["EditShare"] = None
 
     @property
     def cpu_capacity(self) -> float:
@@ -487,10 +504,36 @@ def _swap_return_errors(doc) -> List[str]:
             if isinstance(h, dict) and "mem_swap_return" in h and not isinstance(h["mem_swap_return"], bool)]
 
 
+def _edit_errors(doc) -> Dict[str, str]:
+    """The video-editing reservation's settings (t_e8cdb5f4): {"" (the top-level switch) | host id: what is wrong}."""
+    out: Dict[str, str] = {}
+    top = doc.get(EDIT_KEY, {"enabled": False})
+    if not isinstance(top, dict) or not isinstance(top.get("enabled"), bool):
+        out[""] = f"{EDIT_KEY} must be {{enabled: true|false}}"
+    for hid, h in (doc.get("hosts") if isinstance(doc.get("hosts"), dict) else {}).items():
+        if not isinstance(h, dict) or EDIT_KEY not in h:
+            continue
+        v = h[EDIT_KEY]
+        if (not isinstance(v, dict) or {k for k in v if not k.startswith("_")} - {"gpu", "cpus", "ram_gb"}
+                or not (isinstance(v.get("gpu"), str) and _GPU_UUID.fullmatch(v["gpu"]))
+                or not all(_num(v.get(k)) and v[k] > 0 for k in ("cpus", "ram_gb"))):
+            out[hid] = f"hosts.{hid}.{EDIT_KEY} must be {{gpu: \"GPU-<uuid>\" (nvidia-smi -L), cpus > 0, ram_gb > 0}}"
+    return out
+
+
+def _edit_share(doc, hid: str) -> Optional["EditShare"]:
+    """hosts.<hid>.video_edit, or None while the switch is off or a setting is malformed."""
+    v = doc["hosts"][hid].get(EDIT_KEY)
+    bad = _edit_errors(doc)
+    if v is None or "" in bad or hid in bad or (doc.get(EDIT_KEY) or {}).get("enabled") is not True:
+        return None
+    return EditShare(v["gpu"], float(v["cpus"]), float(v["ram_gb"]))
+
+
 def validate(doc) -> List[str]:
     if not isinstance(doc, dict):
         return ["top level must be an object"]
-    errs = []
+    errs = list(_edit_errors(doc).values())
     if doc.get("schema") != SCHEMA or isinstance(doc.get("schema"), bool):
         errs.append(f"schema must be {SCHEMA}, not {doc.get('schema')!r}")
     for hit in _walk_rank_keys(doc):
@@ -812,6 +855,12 @@ def load_errors(doc) -> List[str]:
     trips another rule (a rank key inside it) never refuses the table (F68 #1)."""
     if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), dict):
         return validate(doc)
+    # a malformed video_edit setting reads as off, never as a refused table (t_e8cdb5f4)
+    for e in _edit_errors(doc).values():
+        _print_once((EDIT_KEY, e), f"placement: {e}; read as off")
+    doc = {**{k: v for k, v in doc.items() if k != EDIT_KEY},
+           "hosts": {hid: {k: v for k, v in h.items() if k != EDIT_KEY} if isinstance(h, dict) else h
+                     for hid, h in doc["hosts"].items()}}
     settle = _settle_s_errors(doc)
     for e in settle:
         _print_once(("settle_s", e), f"placement: {e}; read as {admission.DEFAULT_SETTLE_S:g} s")
@@ -924,7 +973,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
             settle_s=_settle_s_of(h), mem_swap_return=h.get("mem_swap_return") is True,
-            ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True)
+            ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True, video_edit=_edit_share(doc, hid))
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
         # machine never bypasses the AC-only gate (Prism ed3ec771df33)
@@ -1174,7 +1223,7 @@ def _reach_fields(r) -> dict:
 
 
 #: consumers whose runs are fleet workers: they mint credentials and read state through the operator host (t_89e21f3d)
-REACH_CONSUMERS = ("kanban", "athena", "factory")
+REACH_CONSUMERS = tuple(c for c, kind in CONSUMER_KIND.items() if kind == "kanban")
 
 
 def reach_refusal(consumer: str, sample: Sample) -> Optional[str]:
@@ -1360,7 +1409,7 @@ def fwa_fence(host: str, *, now: float, root=None, memo=None) -> Optional[str]:
 
 def fwa_hold(host: str, consumer: str, *, now: float, root=None, memo=None) -> Optional[str]:
     """FWA §5.3 (t_d759c539): the why of a live fwa hold on ``host`` covering ``consumer``'s lane, else None. The lane
-    is the consumer's work kind (CONSUMER_KIND: athena is a kanban worker), else the consumer name itself (§5.1: the
+    is the consumer's work kind (CONSUMER_KIND: athena and factory are kanban workers), else the consumer name itself (§5.1: the
     may_start consumer names ARE fwa lanes). Fails CLOSED on an unreadable hold file, like the exclusions file.
     Kill switch FWA_READERS=0 (scripts/lib/fwa_readers.py): None, the legacy reads alone decide. A copy installed
     WITHOUT fwa (fleet/placement/install.sh -> /usr/local/lib/placement on ace-ai/ace-media) is a REMOTE consumer
@@ -1672,7 +1721,8 @@ def history_snapshot(root=None) -> tuple:
     ``root`` resolves exactly as admit_context(root=) does (default fleet_root(); Prism b57fa1f567bc).
     """
     path = class_usage_path(Path(root) / CLASS_USAGE_REL if root is not None else None, root=root)
-    return admission.read_history_frozen(path)     # t_71ff933a: copied once per row, the same tuple until it grows
+    # t_30e2bf1f: only the rows an estimate can read (its newest WINDOW per class and host); the same tuple until it grows
+    return admission.read_history_tail(path, work_estimate.WINDOW)
 
 
 # t_71ff933a: per-snapshot memos, process-wide (allocd serves each request on a new thread, so the per-thread memo of
@@ -1919,6 +1969,9 @@ def may_start(host: str, consumer: str, footprint: Optional[Mapping] = None, *, 
             - fp.scratch_gb
         if left < 0:
             return False, f"saturated:scratch_gb {left:+.2f}"
+    held = edit_gpu_refusal(table, hid, raw.leases, ctx.need(hid), job)
+    if held:
+        return False, f"closed:{held}"
     # demand restricted to any member of hid's resource domain is queued load on this box (Prism d26743a7e1e6)
     demand = list(demand) if demand is not None else dmd.read_demand(hid, root=root, now=now,
                                                                      resolve=domain_resolve(table, hid))
@@ -2208,6 +2261,7 @@ class Job:
     footprint: Optional[Mapping] = None  # overrides the class default (card/body ``footprint:`` line)
     profile: Optional[str] = None        # picks the consumer's per-profile class when the table has one (t_edc220cc)
     job_class: Optional[str] = None      # utilization: the measured class (e.g. kanban-worker-pytest-heavy)
+    gpu: Optional[str] = None            # the UUID of the card the job will use (edit_gpu_refusal, t_e8cdb5f4)
 
 
 _FOOTPRINT_LINE = re.compile(r"^[ \t>*-]*footprint\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
@@ -2371,7 +2425,7 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
     # leases replace ``reservations`` for cpu/ram on the utilization path (a lease ages out of the count once the
     # sample shows its job); both paths read every host-attributed input through ONE per-host fold (for_host)
     ctx = (admit_context(consumer, fp, now=now, job=job, history=history, leases=leases, table=table, root=root) if util
-           else AdmitContext("", need_of(fp), (), ()))
+           else AdmitContext("", need_of(fp), (), _legacy_leases(leases, None, table, now, root)))
     ctx = dataclasses.replace(ctx, reservations=tuple(resv.items()))
     rows: List[Headroom] = []
     seen = set()
@@ -2385,16 +2439,18 @@ def choose(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sampl
         seen.add(hid)
         hc = ctx.for_host(table, hid)
         need = hc.need(hid) if util else ctx.seed
+        shut = excl.get(hid) or edit_gpu_refusal(table, hid, ctx.leases, need, job)
         if util:
             rows.append(headroom(table.hosts[hid], folded.get(hid), fp, consumer=consumer,
-                                 closed_when=table.closed_when, excluded=excl.get(hid), reserved=hc.reserved_on(hid),
+                                 closed_when=table.closed_when, excluded=shut, reserved=hc.reserved_on(hid),
                                  require_axes=require_axes, admitted=used.get(hid, 0.0), now=now,
                                  stale_after_s=stale_after_s, mode="utilization",
                                  need=need,
                                  leases=hc.leases))
         else:
             rows.append(headroom(table.hosts[hid], folded.get(hid), fp, consumer=consumer,
-                                 closed_when=table.closed_when, excluded=excl.get(hid), reserved=hc.reserved_on(hid),
+                                 closed_when=table.closed_when, excluded=shut,
+                                 reserved=_with_edit_hold(hc.reserved_on(hid), hc.leases, hid, folded.get(hid)),
                                  require_axes=require_axes, admitted=used.get(hid, 0.0),
                                  now=now, stale_after_s=stale_after_s))
     eligible = [r for r in rows if r.eligible]
@@ -2638,6 +2694,9 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
         if not _row_live(row, now):
             continue
         host = (table.resolve(row["host"]) or row["host"]) if table else row["host"]
+        if _is_edit_row(row):
+            out.append(_edit_lease(row, host, table))
+            continue
         need = admission.Estimate(cpus=float(row["threads"]), ram_gb=float(row["ram_gb"]),
                                   gpu_mib=float(row.get("gpu_mb") or 0.0), source="lease")
         out.append(admission.Lease(host=host, job_class=str(row.get("job_class") or job_class_for(row["consumer"])), need=need,
@@ -2645,6 +2704,141 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
                                    job_id=row.get("job_id"), consumer=row["consumer"], **_commit_fields(row),
                                    **_growth_fields(row)))
     return out
+
+
+# ── the video-editing reservation (t_e8cdb5f4; owner ruling 2026-12-23, Discord 1585298650634920148) ───────────────
+# While someone edits on a GPU box, a share of it (hosts.<id>.video_edit) is held as ONE row of this same ledger. It is
+# a lease that never settles (at = inf, as held_leases) and is charged what editing is NOT using yet: Resolve's own CPU
+# and memory are already in the host's sample. RAM nets through admission.commit_balance, as a VM commitment's does.
+# So every door that reads the ledger places new work against the rest of the host; running jobs are never touched.
+# The row ends by /release, by its time limit, or EDIT_TTL_S after its keeper (scripts/video-edit-hold.py) goes silent.
+def _is_edit_row(row: Mapping) -> bool:
+    return row.get("consumer") == EDIT_CLASS and row.get("job_class") == EDIT_CLASS and _num(row.get("limit"))
+
+
+def edit_lease(host: str, cpus: float, ram_gb: float, *, used=(), holder=None) -> "admission.Lease":
+    """``used`` = [[at, cpus, ram_gb], ...], the keeper's readings, credited against each sample by admission."""
+    return admission.Lease(host=host, job_class=EDIT_CLASS, at=float("inf"), job_id=holder, consumer=EDIT_CLASS,
+                           need=admission.Estimate(cpus=cpus, ram_gb=ram_gb, source="reservation"),
+                           commit_gb=ram_gb, resident=tuple((at, gb) for at, _, gb in used),
+                           cpu_seen=tuple((at, c) for at, c, _ in used))
+
+
+def _edit_lease(row: Mapping, host: str, table: Optional[HostTable]) -> "admission.Lease":
+    """A live row's lease. Switched off, it still answers one lease (callers pair leases with rows), holding nothing."""
+    spec = table.hosts.get(host) if table else None
+    if table is not None and (spec is None or spec.video_edit is None):
+        return admission.Lease(host=host, job_class=EDIT_CLASS, need=admission.Estimate(), at=float(row["at"]),
+                               job_id=row.get("job_id"), consumer=EDIT_CLASS)
+    return edit_lease(host, float(row["threads"]), float(row["ram_gb"]), used=row.get("used") or (),
+                      holder=row.get("job_id"))
+
+
+def _legacy_leases(leases, path, table: HostTable, now: float, root) -> tuple:
+    """choose()'s legacy mode reads leases for one thing, the video-editing holds: the caller's, else the ledger's.
+    No ledger read while no host has a share."""
+    if leases is None and any(s.video_edit for s in table.hosts.values()):
+        leases = ledger_leases(path, now=now, table=table, root=root)
+    return tuple(leases or ())
+
+
+def _with_edit_hold(reserved: Optional[Footprint], leases, hid: str, sample: Optional[Sample]) -> Optional[Footprint]:
+    """Legacy mode's ``reserved`` plus ``hid``'s video-editing hold, less what this sample already shows editing using."""
+    holds = [le for le in leases if le.consumer == EDIT_CLASS and le.host == hid]
+    if not holds or sample is None:
+        return reserved
+    left = admission.live_leases(holds, hid, sample.at)
+    fp = Footprint(ram_gb=left.ram_gb, threads=left.cpus)
+    return reserved.plus(fp) if reserved else fp
+
+
+def edit_gpu_refusal(table: HostTable, hid: str, leases, need: "admission.Estimate",
+                     job: Optional["Job"]) -> Optional[str]:
+    """Why a GPU job may not start on ``hid``: editing holds the card it names, or holds one and the job names none.
+    Else None. ``leases`` keep their own host ids: a hold on any venue of the same machine counts (domain_of)."""
+    gpu = job.gpu if job else None
+    if gpu is None and need.gpu_mib <= 0:
+        return None
+    dom = domain_of(table, hid)
+    held = [table.hosts[le.host].video_edit.gpu for le in leases if le.consumer == EDIT_CLASS and le.host in dom
+            and le.host in table.hosts and table.hosts[le.host].video_edit]
+    if not held:
+        return None
+    if isinstance(gpu, str) and _GPU_UUID.fullmatch(gpu):
+        return f"video-edit holds {gpu}" if gpu.lower() in map(str.lower, held) else None
+    return f"video-edit holds {', '.join(held)} and the job does not name its card by UUID"
+
+
+def edit_holds(*, now: Optional[float] = None, table: Optional[HostTable] = None, path=None,
+               root: Optional[Path] = None) -> List[dict]:
+    """The live holds: {reservation_id, host, holder, cpus, ram_gb, at, until, limit, used (latest reading | None)}."""
+    now = _now(now)
+    return [{"reservation_id": r["id"], "host": (table.resolve(r["host"]) or r["host"]) if table else r["host"],
+             "holder": r.get("job_id"), "cpus": r["threads"], "ram_gb": r["ram_gb"], "at": r["at"], "until": r["until"],
+             "limit": r["limit"], "used": (r.get("used") or [None])[-1]}
+            for r in _read_ledger(reservations_path(path, root=root))["rows"] if _row_live(r, now) and _is_edit_row(r)]
+
+
+def edit_hold(host: str, holder: str, *, for_s: float, now: Optional[float] = None, table: Optional[HostTable] = None,
+              path=None, root: Optional[Path] = None) -> tuple:
+    """Take ``host``'s video-editing share for at most ``for_s`` seconds. -> (hold | None, why). One hold per host; the
+    same holder asking again gets its own hold back. A busy host still grants it: nothing running is stopped, the
+    share fills as jobs end."""
+    if not (_num(for_s) and 0 < for_s <= EDIT_MAX_S):
+        raise PlacementError(f"for_s must be a number in (0, {EDIT_MAX_S:g}], not {for_s!r}")
+    table = table if table is not None else load_hosts(root=root)
+    hid = table.resolve(host)
+    share = table.hosts[hid].video_edit if hid else None
+    if share is None:
+        return None, f"closed:no video-editing share on {host} ({EDIT_KEY} in config/fleet-hosts.json is off or unset)"
+    p = reservations_path(path, root=root)
+    with _locked(p, root=root):
+        now = _now(now)
+
+        def mine():
+            return next((h for h in edit_holds(now=now, table=table, path=p) if h["host"] == hid), None)
+        have = mine()
+        if have is None:
+            _reserve_unlocked(p, hid, EDIT_CLASS, Footprint(ram_gb=share.ram_gb, threads=share.cpus),
+                              ttl_s=min(EDIT_TTL_S, for_s), job_id=holder, now=now, admissions_path=None, decision=None,
+                              job_class=EDIT_CLASS, root=root, extra={"limit": now + float(for_s), "used": []})
+            return mine(), "taken"
+        if have["holder"] != holder:
+            return None, f"held:{have['holder']} holds {hid}"
+        return have, "already held"
+
+
+def edit_update(reservation_id: str, *, owner: str, used=None, for_s: Optional[float] = None,
+                now: Optional[float] = None, path=None, root: Optional[Path] = None) -> Optional[dict]:
+    """The keeper's beat: keep the hold alive, never past its limit; ``used`` = (cpus, ram_gb) editing uses now;
+    ``for_s`` moves the limit out to now + for_s. None = the hold is over, or the switch went off."""
+    if for_s is not None and not (_num(for_s) and 0 < for_s <= EDIT_MAX_S):
+        raise PlacementError(f"for_s must be a number in (0, {EDIT_MAX_S:g}], not {for_s!r}")
+    if used is not None and not (len(used) == 2 and all(_num(v) and v >= 0 for v in used)):
+        raise PlacementError(f"used must be (cpus, ram_gb), two numbers >= 0, not {used!r}")
+    table = load_hosts(root=root)
+    p = reservations_path(path, root=root)
+    with _locked(p, root=root):
+        now = _now(now)
+        doc = _read_ledger(p)
+        _check_owner(doc["rows"], reservation_id, owner)
+        row = next((r for r in doc["rows"] if r["id"] == reservation_id and _row_live(r, now) and _is_edit_row(r)), None)
+        if row is None:
+            return None
+        spec = table.hosts.get(table.resolve(row["host"]) or "")
+        if spec is None or spec.video_edit is None:
+            # end it here: the keeper stops at this answer, and the switch may be on again before the row would lapse
+            row["until"] = now
+            _write_ledger(p, {"schema": doc.get("schema", SCHEMA), "rows": doc["rows"]}, root=root)
+            return None
+        if for_s is not None:
+            row["limit"] = max(row["limit"], now + float(for_s))
+        if used is not None:
+            # stamped on this clock, like a commitment's readings (commit_observe)
+            row["used"] = [u for u in row["used"] if u[0] >= now - COMMIT_KEEP_S] + [[now, *map(float, used)]]
+        row["until"] = min(row["limit"], now + EDIT_TTL_S)
+        _write_ledger(p, {"schema": doc.get("schema", SCHEMA), "rows": doc["rows"]}, root=root)
+        return next(h for h in edit_holds(now=now, table=table, path=p) if h["reservation_id"] == reservation_id)
 
 
 # ── delayed VM memory commitments (t_1e926b86, CI 256 GB trial) ─────────────────────────────────
@@ -3304,12 +3498,13 @@ def live_reservations(path=None, *, now: Optional[float] = None, table: Optional
     With ``table`` the keys are canonical host ids (aliases summed). Raises LedgerError on a corrupt ledger.
     ``cpu_seen_after_s`` (the scorer passes LOAD1_WINDOW_S): a row booked at least that long ago contributes
     0 threads, because its process is in the sampled load1 already (t_bfb88c23); a row with no ``at`` keeps
-    its threads. Memory, scratch and gpu are never aged. None = every live row in full (the promise)."""
+    its threads. Memory, scratch and gpu are never aged. None = every live row in full (the promise).
+    A video-editing hold is left out: its charge depends on the host's sample, so choose() adds it (_with_edit_hold)."""
     now = _now(now)
     doc = _read_ledger(reservations_path(path, root=root))
     out: Dict[str, Footprint] = {}
     for row in doc["rows"]:          # every row validated by _read_ledger
-        if _row_live(row, now):
+        if _row_live(row, now) and not _is_edit_row(row):
             key = (table.resolve(row["host"]) or row["host"]) if table else row["host"]
             fp = _row_footprint(row)
             if cpu_seen_after_s is not None and _num(row.get("at")) and now - float(row["at"]) >= cpu_seen_after_s:
@@ -3452,6 +3647,8 @@ def admit(table: HostTable, consumer: str, samples: Mapping[str, Optional[Sample
             base = choose_kw.get("leases")
             choose_kw["leases"] = (list(base) if base is not None else ledger_leases(p, now=now, table=table, root=root)) \
                 + held_leases(extra_reserved, table)
+        else:
+            choose_kw["leases"] = _legacy_leases(choose_kw.get("leases"), p, table, now, root)     # this ledger's
         d = choose(table, consumer, samples, reservations=resv, admitted=used, now=now,
                    stale_after_s=stale_after_s, mode=mode, **choose_kw, root=root)
         if not d.host:
@@ -3553,6 +3750,8 @@ def _renew_row(r: dict, now: float, ttl_s: float) -> bool:
             return False
         r["commit_until"] = max(_commit_until(r), now + float(ttl_s))
     r["until"] = max(float(r["until"]), now + float(ttl_s))
+    if _is_edit_row(r):
+        r["until"] = min(r["until"], float(r["limit"]), now + EDIT_TTL_S)
     return True
 
 
