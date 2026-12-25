@@ -20,8 +20,7 @@ import time
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
-from itertools import islice
-from typing import Iterator, Optional, Dict
+from typing import Callable, Iterator, Optional, Dict
 from pathlib import Path
 
 from pm import paths as pm_paths, user_facing
@@ -1295,8 +1294,9 @@ class ShellFileOperations(FileOperations):
         (NFC/NFD, confusable spaces/quotes) render identically, so the model can never
         discover the byte mismatch by retyping — retrying is the tool's job. No
         equivalent spelling → suggest similar files."""
-        names = self.searcher.whole_names(os.path.dirname(path) or ".")
-        variant = self._unicode_variant_match(path, names)
+        refused = self.searcher.read_check()
+        names = self.searcher.whole_names(os.path.dirname(path) or ".", refused)
+        variant = self._unicode_variant_match(path, names, refused)
         if variant is not None:
             result = self.read_file(variant, offset=offset, limit=limit)
             note = (
@@ -1306,7 +1306,7 @@ class ShellFileOperations(FileOperations):
                 "characters).")
             result.hint = f"{note} {result.hint}" if result.hint else note
             return result
-        return self._suggest_similar_files(path, names)
+        return self._suggest_similar_files(path, names, refused)
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
                           file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
@@ -1416,7 +1416,8 @@ class ShellFileOperations(FileOperations):
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
 
-    def _unicode_variant_match(self, path: str, names: list[str]) -> Optional[str]:
+    def _unicode_variant_match(self, path: str, names: list[str],
+                               refused: Callable[[str], bool]) -> Optional[str]:
         """On-disk spelling, among its folder's ``names``, of a file whose name is unicode-equivalent
         to ``path`` (``filename_match_key``). Returns the entry only when EXACTLY one matches —
         several candidates = homoglyph collision, guessing would read the wrong file."""
@@ -1428,12 +1429,12 @@ class ShellFileOperations(FileOperations):
         candidates = [
             entry for entry in names
             if entry != filename and filename_match_key(entry) == target
-            and not self.searcher.read_refused(os.path.join(dir_path, entry))]
+            and not refused(os.path.join(dir_path, entry))]
         if len(candidates) == 1:
             return os.path.join(dir_path, candidates[0]) if dir_path != "." or "/" in path else candidates[0]
         return None
 
-    def _suggest_similar_files(self, path: str, names: list[str]) -> ReadResult:
+    def _suggest_similar_files(self, path: str, names: list[str], refused: Callable[[str], bool]) -> ReadResult:
         """"File not found" result listing up to 5 similar ones of its folder's ``names``."""
         dir_path = os.path.dirname(path) or "."
         filename = os.path.basename(path)
@@ -1464,9 +1465,9 @@ class ShellFileOperations(FileOperations):
             if score > 0:
                 scored.append((score, os.path.join(dir_path, f)))
         scored.sort(key=lambda x: -x[0])
-        # Best first and only until five pass: with many profiles one read check takes tens of milliseconds.
-        shown = islice((fp for _, fp in scored if not self.searcher.read_refused(fp)), 5)
-        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=list(shown))
+        # Every match is checked, not only until five pass: the time taken must not tell how many are refused.
+        shown = [fp for _, fp in scored if not refused(fp)][:5]
+        return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=shown)
 
     def read_file_raw(self, path: str) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping)."""
