@@ -329,9 +329,11 @@ def test_string_items_of_a_list_under_a_secret_key_are_masked(key, wrap):
 
 
 def test_structured_masks_each_item_and_keeps_shape_and_neighbours():
-    payload = {"api_key": ["short7", (_OPAQUE, {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]], "n": [1]}
+    payload = {"credentials": ["short7"], "n": [1],
+               "api_key": ["short7", (_OPAQUE, {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]]}
     assert redact_structured(payload) == {
-        "api_key": ["***", ("***", {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]], "n": [1]}
+        "credentials": ["***"], "n": [1],
+        "api_key": ["***", ("***", {"name": "prod", "tags": ["blue"]})], "tags": ["blue", ["green"]]}
 
 
 @pytest.mark.parametrize("key, value", [
@@ -342,7 +344,8 @@ def test_reference_or_masked_list_item_is_kept(key, value):
     for payload in ({key: [value, [value]]}, *([{key: value}] if key == "x-api-key" else [])):
         assert redact_structured(payload) == payload
         for shape, out in _every_pass(payload).items():
-            assert value in out or json.dumps(value)[1:-1] in out, (shape, out)
+            plain = out.replace("\\", "")  # any escape depth
+            assert value in plain or json.dumps(value)[1:-1].replace("\\", "") in plain, (shape, out)
 
 
 def test_plural_key_masks_only_items_that_look_like_a_credential():

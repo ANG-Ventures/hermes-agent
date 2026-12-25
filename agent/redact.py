@@ -1700,9 +1700,8 @@ def _json_affixed_key_secret(key: str, value: str) -> bool:
 def list_item_key(key: str) -> str:
     """The credential key a list's items are checked under: a plural key (``api_keys``) holds that credential.
     Plural ``*tokens`` lists are token-id arrays (stop_tokens, input_tokens) and keep their name."""
-    if not key.endswith(("s", "S")) or key[:-1].casefold().endswith("token") or not _is_numeric_secret_key(key[:-1]):
-        return key
-    return key[:-1]
+    plural = key.endswith(("s", "S")) and not key[:-1].casefold().endswith("token") and not _is_numeric_secret_key(key)
+    return key[:-1] if plural and _is_numeric_secret_key(key[:-1]) else key
 
 
 def is_secret_list_key(key: str) -> bool:
