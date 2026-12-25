@@ -570,6 +570,27 @@ async def _start_gateway_start_control_socket(runner):
                     "error": f"wake not dispatched within {WAKE_SERVER_TIMEOUT:.0f}s",
                 }
 
+        def _b1_probe_handler(params: dict) -> dict:
+            async def _go():
+                from gateway.kanban_boomerang_wake import _live_agent
+                key = next((k for k in runner.session_store._entries if params["chat"] in k), None)
+                if key is None:
+                    return {"error": "no session"}
+                entry = runner.session_store._entries[key]
+                out = {"key": key, "sid": entry.session_id}
+                async with runner._async_profile_scope_for_source(entry.origin):
+                    if params.get("text"):
+                        try:
+                            out["row"] = int(await runner.persistence.aio.messages.append_completion_note(
+                                entry.session_id, params["id"], params["text"], "internal_notification", {}))
+                            if params.get("refresh"):
+                                await runner._refresh_agent_cache_message_count(key, entry.session_id)
+                        except Exception as exc:
+                            out["error"] = f"{type(exc).__name__}: {exc}"
+                agent, busy = _live_agent(runner, key)
+                return {**out, "agent": id(agent) if agent is not None else None, "busy": busy}
+            return asyncio.run_coroutine_threadsafe(_go(), _main_loop).result(timeout=30)
+
         _control_server = GatewayControlServer(
             verb_handlers={"pause-for-update": _pause_for_update_handler,
                            "cancel-update-pause": _cancel_update_pause_handler,
@@ -595,7 +616,7 @@ async def _start_gateway_start_control_socket(runner):
                            FIRE_VERB: cron_fire_verb(runner, _main_loop),
                            # Its Run now, while serve relays its chats here (dashboard.sessions: gateway).
                            RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop)},
-            request_handlers={"wake": _wake_handler})
+            request_handlers={"wake": _wake_handler, "b1-probe": _b1_probe_handler})
         _control_server.ticket_store = runner.session_ticket_store
         _control_server.private_handlers["replace-listener"] = replace_listener_verb(runner, _main_loop)
         # The public client lookup answers from the same descriptor ``identify`` does.
