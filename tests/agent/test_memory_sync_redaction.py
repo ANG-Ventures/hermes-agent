@@ -104,6 +104,55 @@ def test_key_detected_in_a_json_tool_result_is_also_masked_where_the_model_repea
     assert user == "show my ov.conf" and json.loads(json.loads(messages[0]["content"])["output"])["model"] == "gemini"
 
 
+class _TextsOnly(_Recorder):
+    """A provider that takes the two turn texts and not the transcript rows (mem0's signature)."""
+
+    def sync_turn(self, user_content, assistant_content, *, session_id=""): self.seen.append((user_content, assistant_content))
+
+
+def test_a_provider_without_rows_gets_the_same_masking_and_old_rows_are_not_scrubbed_again(monkeypatch):
+    # The transcript grows every turn; scrubbing all of it again for a provider that never receives it took a tenth
+    # of a busy gateway. The key a tool result showed on turn 1 must still be masked in the prose of a later turn.
+    from agent import memory_manager
+
+    key = "Ab8RN6Jx2kq9Zs0VwT4yLm3PbQe7HcUfGdA1nX5oIr"
+    rows = [{"role": "user", "content": "show my ov.conf"},
+            {"role": "tool", "content": json.dumps({"output": json.dumps({"embedding": {"api_key": key}})})}]
+    later = [*rows, {"role": "assistant", "content": "done"}, {"role": "user", "content": "say it again"}]
+    managers = []
+    for provider in (_TextsOnly(), _Recorder()):
+        mgr = MemoryManager()
+        mgr.add_provider(provider)
+        managers.append((mgr, provider))
+        mgr.sync_all("show my ov.conf", f"Your key is {key}.", messages=rows)
+        mgr.flush_pending(timeout=5.0)
+
+    scrubbed, real = [], memory_manager._scrub
+    monkeypatch.setattr(memory_manager, "_scrub", lambda text, **kw: scrubbed.append(text) or real(text, **kw))
+    managers[0][0].sync_all("say it again", f"It is {key}.", messages=later)
+    managers[0][0].flush_pending(timeout=5.0)
+    assert scrubbed.count(rows[1]["content"]) == 0 and "done" in scrubbed
+    managers[1][0].sync_all("say it again", f"It is {key}.", messages=later)
+    managers[1][0].flush_pending(timeout=5.0)
+
+    texts_only, with_rows = managers[0][1].seen, managers[1][1].seen
+    assert key not in repr(texts_only) and len(texts_only) == 2
+    assert texts_only == [(user, assistant) for user, assistant, _rows in with_rows]
+
+
+def test_a_failed_scrub_teaches_nothing_about_the_text_for_later_turns(monkeypatch):
+    from agent import memory_manager
+
+    mgr = MemoryManager()
+    mgr.add_provider(_TextsOnly())
+    word = "ordinary-long-identifier"
+    real = memory_manager._scrub
+    monkeypatch.setattr(memory_manager, "_scrub", lambda text, **kw: memory_manager.REDACTION_UNAVAILABLE)
+    mgr.sync_all("hi", "ok", messages=[{"role": "tool", "content": word}])
+    monkeypatch.setattr(memory_manager, "_scrub", real)
+    assert mgr._transcript_tokens([{"role": "tool", "content": word}]) == set()
+
+
 def test_phone_numbers_reach_the_provider_as_typed_on_save_and_search():
     """Fork contract: contacts are stored in memory on purpose. Only the number is exempt, never the key beside it."""
     phone = "+14155550123"
