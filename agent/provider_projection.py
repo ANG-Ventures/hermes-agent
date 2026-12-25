@@ -41,7 +41,7 @@ def splice_provider_projection(agent: Any, response: Any, messages: list[dict[st
         iterations = int(getattr(response, "hermes_provider_tool_iterations", 0) or 0)
     except (TypeError, ValueError):
         iterations = 0
-    if iterations > 0:
+    if iterations > 0 and getattr(agent, "_turn_counts_for_review", True):
         agent._iters_since_skill = getattr(agent, "_iters_since_skill", 0) + iterations
 
     return len(rows)

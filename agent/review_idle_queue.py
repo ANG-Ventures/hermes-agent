@@ -9,6 +9,11 @@ the whole conversation, so coalescing is dedup, not loss); aged-out items (defer
 default 30 min) dispatch regardless of idleness; in-memory best-effort like the immediate
 fork. Idle truth is the supervisor's /slots held for a settle window.
 
+``auxiliary.background_review.quiet_seconds`` (default 0 = off) queues every other automatic review
+here too, on its OWN session's quiet clock: the next message of a chat cancels a running review, so
+the review starts only once that session has been turn-free that long. Such an item ignores the other
+sessions and the local server; aged out, it starts as soon as its session has no live turn.
+
 The Studio agent pause (t_e48a3549) holds everything here, aged-out items too, and sends every other review here. On
 resume those reviews start one per poll interval, not all at once.
 """
@@ -21,6 +26,7 @@ import logging
 import threading
 import time
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
@@ -43,6 +49,20 @@ def defer_max_age_s(task_cfg: Optional[dict[str, Any]]) -> float:
     except (TypeError, ValueError):
         return _MAX_AGE_DEFAULT_S
     return value if value > 0 else _MAX_AGE_DEFAULT_S
+
+
+def review_quiet_seconds(task_cfg: Optional[dict[str, Any]]) -> float:
+    """Session quiet time an automatic review waits for; 0 (unset, malformed, negative) = spawn at turn end."""
+    try:
+        value = float((task_cfg or {}).get("quiet_seconds") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+def _turn_keys(agent: Any) -> tuple[str, ...]:
+    """What a live turn holds: its session id, and its agent (compaction can rotate the id mid-wait)."""
+    return () if agent is None else (str(getattr(agent, "session_id", None) or id(agent)), f"agent:{id(agent)}")
 
 
 def review_targets_managed_local(agent: Any, task_cfg: Optional[dict[str, Any]]) -> bool:
@@ -73,6 +93,11 @@ class _PendingReview:
     # of the agent's review spawn. ``kwargs["task_cfg"]`` still drives the age-out.
     dispatch: Optional[Callable[[], None]] = None
     studio_paused: bool = False  # queued by the Studio agent pause: due as soon as it ends, idle or not
+    quiet_s: float = 0.0  # > 0: due once this item's own session has been turn-free this long
+    quiet_since: float = 0.0
+
+    def turn_keys(self) -> tuple[str, ...]:
+        return (self.session_key, *_turn_keys(self.agent))
 
 
 class ReviewIdleQueue:
@@ -84,32 +109,50 @@ class ReviewIdleQueue:
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._live_turns = 0
+        self._live_keys: Counter[str] = Counter()  # _turn_keys of the live turns
         self._quiet_since: Optional[float] = None
         # Test seams — replaced by unit tests, never in production.
         self._now: Callable[[], float] = time.monotonic
         self._server_idle: Callable[[], bool] = _managed_server_idle
 
-    def note_turn_started(self) -> None:
+    def note_turn_started(self, agent: Any = None) -> tuple[str, ...]:
+        """Count a live turn; hand the result to :meth:`note_turn_finished`. ``agent`` is None for a
+        detached fork: it shares its parent's session id but is not a turn of that chat."""
+        keys = _turn_keys(agent)
         with self._lock:
             self._live_turns += 1
             self._quiet_since = None
+            self._live_keys.update(keys)
+        return keys
 
-    def note_turn_finished(self) -> None:
+    def note_turn_finished(self, keys: tuple[str, ...] = ()) -> None:
         with self._lock:
+            now = self._now()
             self._live_turns = max(0, self._live_turns - 1)
             if self._live_turns == 0:
-                self._quiet_since = self._now()
+                self._quiet_since = now
+            self._live_keys -= Counter(keys)  # drops the keys that reach zero
+            for item in self._pending.values():
+                if item.quiet_s and not set(keys).isdisjoint(item.turn_keys()):
+                    item.quiet_since = now
         self._wake.set()
 
     def enqueue(self, agent: Any, session_key: str, kwargs: dict[str, Any],
-                dispatch: Optional[Callable[[], None]] = None, *, studio_paused: bool = False) -> None:
+                dispatch: Optional[Callable[[], None]] = None, *, studio_paused: bool = False,
+                quiet_s: float = 0.0) -> None:
         """Add (or replace — newest snapshot wins) a session's pending review, keeping the ORIGINAL
-        enqueue time on coalesce so a busy session cannot push its age-out forever."""
+        enqueue time on coalesce so a busy session cannot push its age-out forever. Two reviews waiting
+        for the same quiet become one that covers what either was due for."""
         with self._lock:
             existing = self._pending.get(session_key)
-            enqueued_at = existing.enqueued_at if existing is not None else self._now()
+            now = self._now()
+            enqueued_at = existing.enqueued_at if existing is not None else now
+            if quiet_s and existing is not None and existing.quiet_s:
+                kwargs = {**kwargs, **{due: bool(kwargs.get(due) or existing.kwargs.get(due))
+                                       for due in ("review_memory", "review_skills")}}
             self._pending[session_key] = _PendingReview(
-                agent, session_key, kwargs, enqueued_at, contextvars.copy_context(), dispatch, studio_paused)
+                agent, session_key, kwargs, enqueued_at, contextvars.copy_context(), dispatch, studio_paused,
+                quiet_s, now)
         self._ensure_thread()
         self._wake.set()
         logger.info("Background review deferred (session=%s, queued=%d)", session_key[-12:], len(self._pending))
@@ -144,8 +187,18 @@ class ReviewIdleQueue:
         """Seconds this process has been turn-free (0 while a turn runs)."""
         return self.quiet_period()[0]
 
+    def _due(self, item: _PendingReview, now: float) -> bool:
+        """Due without the machine-idle gate. A ``quiet_s`` item never starts inside its session's live turn."""
+        aged = item.studio_paused or now - item.enqueued_at >= defer_max_age_s(item.kwargs.get("task_cfg"))
+        if not item.quiet_s:
+            return aged
+        if any(key in self._live_keys for key in item.turn_keys()):
+            return False
+        return aged or now - item.quiet_since >= item.quiet_s
+
     def _pop_dispatchable(self) -> Optional[_PendingReview]:
-        """Oldest aged-out item, else the oldest item once quiet+idle hold; nothing under the Studio agent pause."""
+        """Oldest due item (:meth:`_due`), else the oldest one waiting for machine idle once quiet+idle hold;
+        nothing under the Studio agent pause."""
         from hermes_cli import studio_agent_pause
 
         paused = studio_agent_pause.state() is not None
@@ -158,16 +211,18 @@ class ReviewIdleQueue:
             if not self._pending:
                 return None
             now = self._now()
-            aged = [p for p in self._pending.values()
-                    if p.studio_paused or now - p.enqueued_at >= defer_max_age_s(p.kwargs.get("task_cfg"))]
-            candidate = min(aged, key=lambda p: p.enqueued_at) if aged else None
+            due = [p for p in self._pending.values() if self._due(p, now)]
+            candidate = min(due, key=lambda p: p.enqueued_at) if due else None
+            if candidate is None and all(p.quiet_s for p in self._pending.values()):
+                return None
         if candidate is None and (self._quiet_for() < _IDLE_SETTLE_S or not self._server_idle()):
             return None
         with self._lock:
             if candidate is None:
-                if not self._pending:
+                waiting = [p for p in self._pending.values() if not p.quiet_s]
+                if not waiting:
                     return None
-                candidate = min(self._pending.values(), key=lambda p: p.enqueued_at)
+                candidate = min(waiting, key=lambda p: p.enqueued_at)
             return self._pending.pop(candidate.session_key, None)
 
     def _run(self) -> None:

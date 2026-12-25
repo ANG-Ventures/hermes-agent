@@ -107,6 +107,7 @@ class TurnFacadeMixin:
         # Scope tokens start None: early returns leave the try before the set_*() calls and
         # the finally resets each one unconditionally.
         token = affinity_token = acct_token = bb_token = None
+        review_turn_keys: tuple[str, ...] = ()
         task_started = task_finished = False
         relay_outcome = "failed"
 
@@ -116,7 +117,8 @@ class TurnFacadeMixin:
         enter_turn(self)
         try:
             # First statement of the try so the finally's note_turn_finished balances every exit.
-            _review_queue.note_turn_started()
+            review_turn_keys = _review_queue.note_turn_started(
+                None if getattr(self, "_turn_origin", None) else self)
             admission = admit_durable_turn_lease(
                 self, session_id=session_id, relay_turn_id=relay_turn_id, task_context=task_context,
                 conversation_history=conversation_history,
@@ -288,7 +290,7 @@ class TurnFacadeMixin:
                         reset_affinity_scope(affinity_token)
                     # Balance note_turn_started so the idle queue's live-turn count cannot leak.
                     with suppress(Exception):
-                        _review_queue.note_turn_finished()
+                        _review_queue.note_turn_finished(review_turn_keys)
                     # Signing grants minted for delegate children end with this turn, on EVERY exit
                     # (finalize_turn, early returns such as a content_filter refusal, exceptions):
                     # this finally is the one place they all pass (t_19c567a8, Prism d8077e51e319).
