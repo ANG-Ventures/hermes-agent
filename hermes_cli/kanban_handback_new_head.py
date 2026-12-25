@@ -277,17 +277,17 @@ def _send_back_payload(conn: sqlite3.Connection, task_id: str) -> dict:
 def answered(conn: sqlite3.Connection, task_id: str, send_back: dict) -> bool:
     """True when ``send_back`` accepts an answer and a WORKER run of this card commented after it.
 
-    The CLI posts the send-back text itself after the event, bound to the review run, so a comment counts only
-    when it is bound to a run that is not a review run.
+    The CLI posts the send-back text itself after the event, bound to the review run, and another card's worker can
+    comment here under its own run, so a comment counts only when bound to a run of this card that is not a review.
     """
     from hermes_cli import kanban_db as kb
 
     bound = send_back.get("after_comment_id")
     if send_back.get("answer_ok") is not True or not isinstance(bound, int):
         return False
-    runs = conn.execute("SELECT DISTINCT run_id FROM task_comments WHERE task_id = ? AND id > ? "
-                        "AND run_id IS NOT NULL", (task_id, bound)).fetchall()
-    return any(kb._retry_status_for_run(conn, task_id, int(r[0])) != "review" for r in runs)
+    runs = {c.run_id for c in kb.list_comments_after(conn, task_id, after_id=bound)}
+    return any(r.id in runs and kb._retry_status_for_run(conn, task_id, r.id) != "review"
+               for r in kb.list_runs(conn, task_id))
 
 
 def bounces_since(conn: sqlite3.Connection, task_id: str, event_id: int) -> int:

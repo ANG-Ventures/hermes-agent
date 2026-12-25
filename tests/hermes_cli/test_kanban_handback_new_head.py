@@ -175,9 +175,10 @@ def _review_after_comment(tid, monkeypatch, *, answer_ok, by, scenario="unchange
     with kb.connect() as conn:
         review_run = kb.latest_run(conn, tid).id
         run = kb.claim_task(conn, tid).current_run_id
+        other = kb.claim_task(conn, kb.create_task(conn, title="other", assignee="builder")).current_run_id
         if by is not None:
             kb.add_comment(conn, tid, by, "main 4.1 s, head 4.0 s: not slower",
-                           run_id={"builder": run, "apollo": review_run}.get(by))
+                           run_id={"builder": run, "apollo": review_run, "other_card": other}.get(by))
         ok, note = kb.request_review(conn, tid, summary=f"answered; {PR}", expected_run_id=run, with_reason=True)
         assert ok
         return kb.get_task(conn, tid).status, note
@@ -190,9 +191,10 @@ def test_an_answer_the_send_back_accepts_is_a_handback(sent_back, monkeypatch, s
     assert status == "review" and "NOT handed back" not in note
 
 
-@pytest.mark.parametrize("by", [None, "apollo", "someone"])
+@pytest.mark.parametrize("by", [None, "apollo", "someone", "other_card"])
 def test_answer_ok_still_needs_the_workers_comment(sent_back, monkeypatch, by):
-    """``apollo`` is the CLI's own send-back comment, bound to the review run; ``someone`` has no run."""
+    """``apollo`` is the CLI's own send-back comment, bound to the review run; ``someone`` has no run;
+    ``other_card`` is a worker run of a second card (Prism 3c670319bdf9)."""
     status, note = _review_after_comment(sent_back, monkeypatch, answer_ok=True, by=by)
     assert status == "ready"
     assert note.startswith("NOT handed back") and "or post the answer as a card comment" in note
