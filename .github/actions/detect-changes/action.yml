@@ -36,6 +36,9 @@ outputs:
   e2e_upgrade:
     description: Run the N-1 to HEAD `hermes update` suites (tests/e2e/core/upgrade).
     value: ${{ steps.classify.outputs.e2e_upgrade }}
+  windows_install:
+    description: Run the Windows install + update journeys and the install.ps1 job on a pull request.
+    value: ${{ steps.classify.outputs.windows_install }}
   e2e_desktop_core:
     description: Run the Desktop core Electron suite (apps/desktop/e2e/core).
     value: ${{ steps.classify.outputs.e2e_desktop_core }}
