@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent import conversation_loop as CL
+from agent.fork_ext.relay_headers import _POOL_SERVED_BY_HEADER, note_main_turn_served_by
 from agent.conversation_loop import _INTERRUPT_SCAFFOLD_MARKER
 from gateway import kanban_boomerang_wake as ah
 from run_agent import AIAgent
@@ -185,6 +186,19 @@ def _child_prefix(child):
     """The child's first request rows minus the trailing frame row."""
     cm = _strip_cc(_child_first_request(child))["messages"]
     return cm[:-1], cm[-1]
+
+
+_real_build = _build
+
+
+def _wire_blocks(messages):
+    """``[(role, block json)]``: the content blocks a prompt cache matches on, row boundaries flattened."""
+    out = []
+    for m in messages:
+        content = m["content"]
+        for b in [{"type": "text", "text": content}] if isinstance(content, str) else content:
+            out.append((m["role"], json.dumps(b, sort_keys=True)))
+    return out
 
 
 def _close(rec, parent):
@@ -378,6 +392,84 @@ def test_mid_turn_compaction_child_gets_a_finished_turn_prefix_either_side(tmp_p
             assert post[-1]["role"] == "assistant" and not post[-1].get("tool_calls")
             assert not fork._has_orphan_tool_calls(post)
     finally:
+        _close(rec, parent)
+
+
+@pytest.mark.parametrize("history", ["no_finished_answer", "finished_answer"])
+def test_busy_wake_after_a_compaction_that_left_no_finished_answer_is_a_fork(tmp_path, history):
+    """t_cba09fbc: one long tool-calling turn is compacted and the summary swallows the turn's opening ask, so no
+    finished answer is left to cut at. The wake resolver still gets a fork, cut at the compacted rows of the
+    parent's first request after the compaction, and that cut does not move for the rest of the turn.
+    revert-fails: on main resolve_parent waits out its bound ("live parent not forkable").
+    ``finished_answer`` is the control: a surviving answer keeps the finished-turn cut."""
+    import asyncio
+
+    rounds, compact_at = 12, 8
+    parent = _parent(tmp_path, f"compact_{history}")
+    parent.compression_in_place = True
+    parent.context_compressor.protect_last_n = 4
+    parent.context_compressor.protect_first_n = 0
+    hist = [] if history == "no_finished_answer" else HIST["control"]
+    resolved, children, unserved = {}, [], []
+
+    def reply(i):
+        # Runs while the parent's request i is out. The first one after the compaction has cached nothing yet.
+        if i == compact_at + 1:
+            unserved.append(ah._busy_fork_parent(parent))
+        # The stubbed transport has no HTTP response to read the seat header from: record the serve directly.
+        note_main_turn_served_by(parent, parent.provider, {_POOL_SERVED_BY_HEADER: _SEAT})
+        return _tool_use(i)
+
+    seq = [functools.partial(reply, i) for i in range(1, rounds + 1)] + [lambda: _anthropic_response("done")]
+
+    def on_tool(agent, rnd):
+        if rnd <= compact_at:
+            return
+        home = SimpleNamespace(session_key="k", session_id=agent.session_id)
+        with patch.object(ah, "resolve_home", lambda *a: home), \
+                patch.object(ah, "_live_agent", lambda *a: (agent, True)), \
+                patch.object(ah, "_gateway_stopping", lambda runner: False):
+            resolved[rnd] = asyncio.run(ah.resolve_parent(SimpleNamespace(), {}, wait_s=2))
+
+    # ``_drive`` also cuts a delegate fork each round; before the compaction the control-less turn has none.
+    def build(agent, **kw):
+        try:
+            return _real_build(agent, **kw)
+        except fork.ForkRefused as exc:
+            return SimpleNamespace(_inherit_mode=exc.reason, close=lambda: None)
+
+    with patch.dict(globals(), {"_build": build}):
+        rec = _drive(parent, hist, seq, on_tool=on_tool, compact_after_round=compact_at, tool_result="r " * 400)
+    try:
+        assert rec.get("compacted") and sorted(resolved) == list(range(compact_at + 1, rounds + 1))
+        modes = [r["child_mode"] for r in rec["rounds"]]
+        assert [v is None for v in unserved] == [history == "no_finished_answer"]
+        if history == "no_finished_answer":
+            assert modes[:compact_at] == ["turn_complete"] * compact_at   # nothing finished, nothing compacted
+        assert modes[compact_at:] == ["fork"] * (rounds - compact_at)
+        cuts = []
+        for rnd, (view, mode) in resolved.items():
+            assert mode == "fork" and view._fork_turn_in_flight is True
+            child = _wake_child(view)
+            children.append(child)
+            assert child._inherit_mode == "fork" and not fork._has_orphan_tool_calls(child._fork_history)
+            frame, _ = fork.fork_run_inputs(child, "verify the canary")
+            mid = "The turns above stop partway through a turn the parent is still running"
+            compacted = history == "no_finished_answer"
+            assert (mid in frame, _IN_FLIGHT_SENTENCE in frame) == (compacted, not compacted)
+            # Block by block: a cut that ends on a tool result shares its last user row with the frame.
+            blocks = _wire_blocks(_strip_cc(_child_first_request(child))["messages"])
+            assert frame in json.loads(blocks[-1][1])["text"]
+            sent = _wire_blocks(rec["sent"][compact_at])   # the parent's first request after the compaction
+            assert len(blocks) > 1 and blocks[:-1] == sent[:len(blocks) - 1], rnd
+            cuts.append(blocks[:-1])
+        assert all(c == cuts[0] for c in cuts)
+        if history == "no_finished_answer":
+            assert "Summarized the earlier work." in json.dumps(cuts[0])
+        assert parent._fork_compacted_prefix is None   # cleared at turn end, as the finished-turn capture is
+    finally:
+        for c in children:
+            c.close()
         _close(rec, parent)
 
 

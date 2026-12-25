@@ -3432,19 +3432,18 @@ def _db_parent(runner: Any, home: Any) -> Any:
 
 def _busy_fork_parent(live_parent: Any) -> Any:
     """A fork parent cut from a MID-TURN agent (t_8e5ac5a5): a route snapshot whose transcript is
-    the live history frozen at its last COMPLETE assistant turn, i.e. the prefix of the request
-    the parent already cached. None when no such prefix can be taken now (no complete turn yet, or
-    the history moved under the copy); the caller then queues until the parent is idle.
+    the live history frozen at ``fork_cut``, a prefix of a request the parent already cached. None when
+    there is none now (or the history moved under the copy); the caller then queues.
 
     Probe 2026-12-08 (ace-media, claude-apr relay): a child cut this way while the parent sat in a
     40 s tool call read 16,022 of 16,166 prompt tokens on its first call, same seat as the parent."""
     from agent.route_snapshot import snapshot_parent
-    from tools.delegate_tool_fork import _parent_history, fork_prefix_messages
+    from tools.delegate_tool_fork import _parent_history, fork_cut
 
     try:
         turns = getattr(live_parent, "_fork_turn_prefix", None)   # t_e2e44436: read once (finalizer clears it)
         captured = list(turns if isinstance(turns, list) else (_parent_history(live_parent) or []))
-        prefix = fork_prefix_messages(captured)
+        prefix, compacted = fork_cut(live_parent, captured)
         if not prefix:
             return None
         frozen = copy.deepcopy(prefix)
@@ -3455,9 +3454,8 @@ def _busy_fork_parent(live_parent: Any) -> Any:
         return None
     view._session_messages = frozen   # never the live list: the parent keeps appending to it
     view._fork_turn_prefix = None     # the view's history is the frozen copy, never the live capture
-    # t_b32a173f: the frame says a turn is hidden only when rows were actually cut. In the turn tail
-    # the final answer is already the last row while the slot is still held: nothing is hidden.
-    # t_e2e44436: the capture holds finished turns only, so the turn in flight is always cut.
+    view._fork_compacted_prefix = frozen if compacted else None   # t_cba09fbc
+    # t_b32a173f: the frame says a turn is hidden only when rows were cut (in the turn tail none are).
     view._fork_turn_in_flight = isinstance(turns, list) or len(prefix) < len(captured)
     return view
 
@@ -4095,6 +4093,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         status, final = HOOK_REFUSED, exc.line   # no child, no override rerun: one plain notice below
     except Exception as exc:
         status, final = "failed", f"dispatch failed: {exc}"
+        logger.warning("kanban boomerang-wake: %s %s delegation=%s", entry.get("task_id"), _first_line(final, 300),
+                       entry.get("delegation_id"))
     live = await asyncio.to_thread(state.get_claim, key) or entry
     if route and route.get("fell_back") and not live.get("wake_model_fallback_ran"):
         # The gate's note write failed: the home still hears why the override did not run it.

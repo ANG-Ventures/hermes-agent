@@ -10,10 +10,15 @@ override-fold list, t_cbd87e59).
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
+
+from gateway import kanban_boomerang_wake as ah
+from tests.gateway import test_kanban_boomerang_wake_dispatch as wd
 
 ROOT = Path(__file__).resolve().parents[2]
 WAKE = ROOT / "gateway" / "kanban_boomerang_wake.py"
+env = wd.env   # the dispatch suite's fixture
 
 
 def _tree(path: Path) -> ast.Module:
@@ -47,3 +52,20 @@ def test_resolve_parent_forks_every_live_parent():
     sources = [a for a in ast.walk(fn) if isinstance(a, ast.Assign)
                and any(isinstance(t, ast.Name) and t.id == name for t in a.targets)]
     assert sources and all("_db_parent" in ast.unparse(a.value) for a in sources), [ast.unparse(a) for a in sources]
+
+
+def test_a_wake_that_hits_the_parent_wait_bound_leaves_one_log_line(env, caplog):
+    """t_cba09fbc: the bound posted a chat line and logged nothing. One WARNING names card, reason, delegation."""
+    tid = wd._card(env)
+    wd._worker_close(tid)
+    entry = wd._claimed_entry(env, tid)
+
+    async def bound(*_a, **_k):
+        raise RuntimeError("live parent not forkable after 300 s")
+
+    env["monkeypatch"].setattr(ah, "parent_resolver", bound)
+    with caplog.at_level("WARNING", logger=ah.logger.name):
+        asyncio.run(wd._REAL_RUN_ENTRY(env["runner"], entry, ah.BoomerangWakeState()))
+    assert [r.getMessage() for r in caplog.records if "not forkable" in r.getMessage()] == [
+        f"kanban boomerang-wake: {tid} dispatch failed: live parent not forkable after 300 s "
+        f"delegation={entry['delegation_id']}"]
