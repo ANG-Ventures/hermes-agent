@@ -564,7 +564,11 @@ def _refusal_retry_hint() -> str:
 
     if nix_package() is not None:
         return ""  # a Nix refusal names its own remedy; `hermes pm install` cannot add to the package
-    if (move := python_move()) is not None:
+    try:
+        move = python_move()
+    except Exception:  # advice only: it must never replace the refusal being reported
+        move = None
+    if move is not None:
         before, after = move
         return (f" `hermes pm install` would move this install from Python {before} to {after}, and gateways on "
                 f"{before} will not use the result: run it only to make that move, then retry.")
