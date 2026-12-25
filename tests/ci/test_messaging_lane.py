@@ -71,6 +71,15 @@ def test_no_report_at_all_fails_the_job(tmp_path):
     assert messaging_lane.main(["check", str(tmp_path)]) == 1
 
 
+def test_the_e2e_job_runs_the_e2e_files_this_job_leaves_out_with_the_libraries():
+    steps = yaml.safe_load((_REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]["e2e"]["steps"]
+    extras = next(s["with"]["extras"] for s in steps if "setup-pm" in s.get("uses", ""))
+    assert "messaging" in yaml.safe_load(extras)
+    run = next(s for s in steps if "find tests/e2e -name 'test_*.py'" in s.get("run", ""))
+    # tests/e2e/core/platforms/_sdk.py: with this set, a missing library fails there instead of skipping
+    assert run["env"]["HERMES_E2E_REQUIRE_TUI"] == "1"
+
+
 def test_the_job_installs_the_libraries_and_is_required():
     jobs = yaml.safe_load((_REPO / ".github/workflows/tests.yml").read_text(encoding="utf-8"))["jobs"]
     extras = next(s["with"]["extras"] for s in jobs["messaging-tests"]["steps"] if "setup-pm" in s.get("uses", ""))
