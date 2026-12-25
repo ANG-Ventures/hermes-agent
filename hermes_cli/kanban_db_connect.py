@@ -88,6 +88,10 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
 
     busy_timeout_ms = _resolve_busy_timeout_ms()
     before = _kb._path_identity(path)
+    if before is None:
+        # sqlite creates a missing file. The board may have been archived since connect() checked it
+        # (that call can wait on the init lock), so look again right before the open (t_617f08d8).
+        _refuse_archived_tombstone(path)
     conn = connect_tracked(
         path,
         connect_fn=sqlite3.connect,
@@ -1263,6 +1267,22 @@ def read_scope(enabled=True):
         _READ_ONLY.reset(token)
 
 
+def _refuse_archived_tombstone(path: Path) -> None:
+    """Raise when the ``board.json`` beside ``path`` says the board is archived."""
+    tombstone = path.parent / "board.json"
+    if tombstone.exists():
+        import json
+        try:
+            raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return
+        if isinstance(raw, dict) and raw.get("archived"):
+            raise ValueError(
+                f"kanban board {path.parent.name!r} is archived; "
+                "refusing to recreate its database"
+            )
+
+
 def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
     """Refuse to create a fresh DB for a board that is not live.
 
@@ -1285,18 +1305,7 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
         # context board, not by this slug: refuse only an ``archived``
         # tombstone beside it (a fresh home has no board.json next to its
         # kanban.db, so creation still self-heals).
-        tombstone = path.parent / "board.json"
-        if tombstone.exists():
-            import json
-            try:
-                raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
-                return
-            if isinstance(raw, dict) and raw.get("archived"):
-                raise ValueError(
-                    f"kanban board {path.parent.name!r} is archived; "
-                    "refusing to recreate its database"
-                )
+        _refuse_archived_tombstone(path)
         return
     try:
         slug = _kb._normalize_board_slug(board)
@@ -1468,6 +1477,19 @@ def connect(
                 _kb._discard_stub_db(path)
             raise
     return conn
+
+
+def board_db_has_no_runs(path: Path) -> bool:
+    """True when the database at ``path`` was READ and has no ``task_runs`` table (a zero-byte file
+    included), so no worker run can be recorded there. False when it cannot be read."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    try:
+        with contextlib.closing(connect_tracked(f"{path.resolve().as_uri()}?mode=ro", tracking_path=path,
+                                                uri=True, timeout=1.0)) as conn:
+            return conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'task_runs'").fetchone() is None
+    except (OSError, sqlite3.Error):
+        return False
 
 
 @contextlib.contextmanager
