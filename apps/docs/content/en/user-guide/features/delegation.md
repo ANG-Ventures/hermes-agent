@@ -83,6 +83,26 @@ delegate_task(
 
 Keep schemas forgiving: require only the fields you will actually read. Tasks without an `output_schema` are unaffected.
 
+## Keeping Result Files (`results_folder`)
+
+A subagent's workspace can be deleted when its run ends (on a pool host it always is). Give a task a `results_folder` name to keep the files it produces:
+
+```python
+delegate_task(tasks=[{
+    "goal": "Probe the merge gate and write one verdict per case",
+    "results_folder": "gate-reader",
+}])
+```
+
+The subagent is told where to write. When it ends, its files are in `~/.hermes/cache/delegation-results/<name>-<time>-<id>/` on the machine that runs Hermes, and its result lists the path and the files. This also applies to a subagent that failed, timed out or was stopped.
+
+- The limit is 20 MB and 200 files per subagent. Smaller files are kept first, and the result names every file left out (the first 20). Symbolic links are not kept.
+- Folders are deleted 14 days after their last change, at a later `delegate_task` call.
+- If the files cannot be copied from a pool host, the subagent's workspace is left on that host and the result says where.
+- A subagent resumed with `action="continue"` does not get a new folder or a new listing.
+
+Tasks without a `results_folder` are unaffected.
+
 ## How Subagent Context Works
 
 :::warning[Critical: Subagents Know Nothing]

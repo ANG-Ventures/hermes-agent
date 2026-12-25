@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import child_run as _child_run  # a run's knobs are read, and patched, there
 from agent.subagents import config as delegate_tool_config
+from agent.subagents import results_folder
 from agent.subagents import live_log  # called through its owner so a rebinding of live_log.create_live_transcripts applies
 from agent.subagents.auto_resume import refuse_waiting_duplicates
 from agent.subagents.dispatch_receipts import admit
@@ -101,7 +102,7 @@ from agent.subagents.config import _RUNTIME_PROVIDER_CUSTOM
 # Sibling-owned helpers the fork's inline _run_single_child / delegate_task still call directly.
 from agent.subagents.registry import _close_subagent_steering
 from agent.subagents.results import (
-    _extract_output_tail, _finalize_child_results, _looks_like_error_output, _stringify_tool_content,
+    _extract_output_tail, _finalize_child_results, _looks_like_error_output, _public_entry, _stringify_tool_content,
 )
 from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate_batch_tasks
 from tools.registry import tool_error
@@ -1033,16 +1034,6 @@ def _late_results_dir():
     return get_hermes_dir("cache/delegation", "delegation_cache") / "late"
 
 
-def _public_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    """JSON-safe copy of a result entry without private ``_`` keys."""
-    out = {k: v for k, v in entry.items() if not str(k).startswith("_")}
-    try:
-        json.dumps(out, ensure_ascii=False)
-        return out
-    except (TypeError, ValueError):
-        return json.loads(json.dumps(out, ensure_ascii=False, default=str))
-
-
 def _record_late_result(
     handle: "_LateCompletion",
     entry: dict[str, Any],
@@ -1163,6 +1154,7 @@ def _owned_late_results(parent_agent: Any) -> list[dict[str, Any]]:
             "schema_valid",
             "schema_retries",
             "schema_errors",
+            "results_folder",
         ):
             if k in entry:
                 item[k] = entry[k]
@@ -1783,6 +1775,7 @@ def _start_late_completion(
             entry.update(_check_receipts(child, result))
         _mark_fenced_attempt(entry, getattr(child, "session_id", None))
         status = entry["status"]
+        results_folder.attach(entry, child)
         _settle_run(child, entry, result)
         # Parent copy: same projection as the normal path; the file copy is forced (_record_late_result).
         entry = redact_child_result(entry, getattr(child, "_delegate_output_schema", None), force=False)
@@ -1851,7 +1844,7 @@ def _start_late_completion(
                 f"finished: status={status}."
                 + (f" Result: {path}." if path else "")
                 + (f" Transcript: {transcript}." if transcript else "")
-                + f"\n{body}"
+                + "\n" + "\n".join([body, *results_folder.lines(entry)])
             )
             steer = getattr(parent_agent, "steer", None)
             if callable(steer):
@@ -1934,6 +1927,7 @@ def _start_late_completion(
                     "late_result_id": late_id,
                     "error": f"late-completion thread failed: {type(exc).__name__}: {exc}",
                 }
+                results_folder.attach(entry, child)
                 # Close steering first, then report what was accepted and never
                 # delivered, as the normal completion path does (Prism 2138d65fa1cf).
                 try:
@@ -2777,6 +2771,7 @@ def _run_single_child(
         if _route is not None:
             entry_dict["route"] = _route
         _attach_worktree(entry_dict)
+        results_folder.attach(entry_dict, child)
         run.settle(entry_dict)
         return redact_child_result(entry_dict, getattr(child, "_delegate_output_schema", None), force=False)
 
@@ -2912,8 +2907,7 @@ def _run_single_child(
                     _rsc_pool(_pool_lease.env_key, _pool_lease.workspace)  # the key the child's bound turn reads
             except Exception as e:
                 logger.debug("pool cwd seed failed: %s", e)
-        if _pool_note:
-            goal = goal + "\n\n" + _pool_note
+        goal += (f"\n\n{_pool_note}" if _pool_note else "") + results_folder.prepare(child, child_task_id)
 
         # Opt-in worktree isolation (delegation.worktree_isolation, inspired
         # by Muse Code's --subagent-worktree-isolation): give this child its
@@ -3668,6 +3662,7 @@ def _release_child_handles(
     # Pool-placement host lease (delegation.pool_placement); idempotent, never raises.
     from tools.delegate_pool_placement import release as _release_pool_lease
 
+    results_folder.collect(child)  # a run that ended without a result entry: before its workspace goes
     _release_pool_lease(getattr(child, "_pool_lease", None))
 
     # The child's run is over: drop its shell-scope snapshot now, not at the shared env's cleanup().
@@ -4394,7 +4389,10 @@ def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) 
 
 
 def _attach_placement(child: Any, task: Any) -> None:
-    """Carry the task's ``placement`` and ``studio_reason`` (delegation.pool_placement) onto the built child for _run_single_child."""
+    """Carry the task's ``placement``, ``studio_reason`` (delegation.pool_placement) and ``results_folder`` onto the
+    built child for _run_single_child."""
+    if isinstance(task, dict) and task.get("results_folder"):
+        child._delegate_results_name = task["results_folder"]
     if isinstance(task, dict) and task.get("placement") is not None:
         with _quiet("Could not attach placement to child"):
             child._delegate_placement = task.get("placement")
@@ -4417,7 +4415,8 @@ def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credential
 
 # Per-task fields the fork's delegate_task owns beside upstream's RESERVED_TASK_PARAMETERS: core reads them, so a
 # delegation provider never sees them (and never refuses the task as carrying an undeclared parameter).
-_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "studio_reason", "sign_grant"})
+_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "studio_reason", "sign_grant",
+                               "results_folder"})
 
 
 def _hot_path_routes(task_list: list[dict[str, Any]], cfg: dict[str, Any], routing_cfg: dict[str, Any],
@@ -4811,7 +4810,7 @@ def _delegate_task_impl(
         from tools.delegate_pool_placement import settle_tasks
 
         task_list, _placement_err = settle_tasks(task_list, studio_reason)
-        if _placement_err:
+        if _placement_err := _placement_err or results_folder.name_error(task_list):
             return tool_error(_placement_err)
 
     # Batch-only quality gate: catch malformed fan-outs (placeholder goals,
