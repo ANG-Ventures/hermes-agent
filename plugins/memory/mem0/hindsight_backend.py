@@ -4,8 +4,10 @@ Never imported while both are ``mem0``. ``HindsightClient`` has the ``_DirectRes
 over Hindsight v1.3.2 plus our ``POST /ext/fleet/recall`` route (mem0-selfhost-deploy ``hindsight/``),
 so the provider's recall, capture queue, forget and delete code runs unchanged against it.
 
-Every id is a Hindsight document id. A row imported from mem0 keeps its mem0 id as document id, so an
-id from before the switch needs no map.
+A memory's id is its Hindsight document id. A row imported from mem0 keeps its mem0 id as document id, so an
+id from before the switch needs no map. With mem0.json ``hindsight_curate`` a search also names each fact it
+found, ``fact:<uuid>``, and forget, restore and delete take either kind of id: one captured turn is one
+document with several facts.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.parse
+import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only
@@ -38,8 +41,11 @@ _MAX_TOKENS = 4096      # of fact text in one answer, for up to 20 documents; mo
 _FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and every imported row also has as a tag
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
+_FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
+# the 409 of a retain whose document lost a fact (hindsight/ext/fleet_tables.py, CLOSED)
+_LOST_A_FACT = re.compile(r"document .+ lost a fact to a delete and takes no new text; delete the document to write it again", re.S)
 NOT_FOUND = "no live stored fact has that text"  # find_superseded
 
 
@@ -57,6 +63,24 @@ def target(config: Dict[str, Any], user_id: str) -> str:
     return f"{str(config.get('hindsight_host') or '').strip().rstrip('/')}#{_bank(config, user_id)}"
 
 
+def curates(config: Dict[str, Any]) -> bool:
+    """mem0.json ``hindsight_curate`` (default off): needs an app with POST /ext/fleet/memory-delete."""
+    return Mem0MemoryProvider._truthy(config.get("hindsight_curate", False))
+
+
+class Closed(RuntimeError):
+    """The store refused a retain: a fact of its document was deleted, and that document takes no text any more."""
+
+
+class FactGone(RuntimeError):
+    """A ``fact:`` id that names nothing any more. Not a success: a document that is written anew gives its facts new ids."""
+
+    gone = not_applied = True   # for the tools' replies
+
+    def __init__(self):
+        super().__init__("this fact id does not exist any more and nothing was changed: search again")
+
+
 class RecallBreaker:
     """The provider's circuit breaker with a count of its own."""
 
@@ -67,8 +91,9 @@ class RecallBreaker:
     _record_failure = Mem0MemoryProvider._record_failure
 
 
-def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0) -> List[dict]:
-    """Facts -> one mem0-shaped row per document, in fact order; a document's facts are joined."""
+def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0, named: bool = False) -> List[dict]:
+    """Facts -> one mem0-shaped row per document, in fact order; a document's facts are joined, and
+    ``named`` also lists them one by one with their own ids."""
     rows: Dict[str, dict] = {}
     for f in facts:
         doc = f.get("document_id") or f.get("id")
@@ -80,9 +105,12 @@ def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0) -> List[
                 "id": doc, "created_at": f.get("mentioned_at"), "metadata": f.get("metadata") or {},
                 "score": (f.get("scores") or {}).get("final") or 0, "_facts": []}
         if not per_row or len(row["_facts"]) < per_row:
-            row["_facts"].append(f.get("text") or "")
+            row["_facts"].append({"id": f"{_FACT}{f.get('id')}", "memory": f.get("text") or ""})
     for row in rows.values():
-        row["memory"] = " ".join(t for t in row.pop("_facts") if t)
+        kept = row.pop("_facts")
+        row["memory"] = " ".join(f["memory"] for f in kept if f["memory"])
+        if named:
+            row["facts"] = kept
     return list(rows.values())
 
 
@@ -106,6 +134,7 @@ class HindsightClient(_DirectRestMem0Client):
         self.bank = _bank(config, user_id)
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
+        self._curate = curates(config)
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, **extra):
@@ -118,12 +147,16 @@ class HindsightClient(_DirectRestMem0Client):
         except urllib.error.HTTPError as e:
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
+            if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
+                raise Closed("HTTP 409") from None
             if e.code in (401, 403, 404):
                 # A wrong key, bank or route is ours to fix, not a verdict on the payload. Worded
                 # without "HTTP <code>" and "refused": the drain gives up on a row for either.
-                raise RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})") from None
-            # No response body: a 422 echoes the text it rejected.
-            raise RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}") from None
+                error = RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})")
+            else:   # No response body: a 422 echoes the text it rejected.
+                error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
+            error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
+            raise error from None
 
     def _pages_credential(self):
         """Hindsight serves mem0's ``GET /pages`` to its admin key only, the key whose no-log header it honours.
@@ -134,11 +167,14 @@ class HindsightClient(_DirectRestMem0Client):
     def _object_missing(error: urllib.error.HTTPError) -> bool:
         """True for v1.3.2's own "no such document / memory unit" 404. An unknown route or bank, or a
         proxy, answers 404 too, and reading that as "already gone" would leave the fact live."""
+        return HindsightClient._detail(error).startswith(("Document ", "Memory unit "))
+
+    @staticmethod
+    def _detail(error: urllib.error.HTTPError) -> str:
         try:
-            detail = json.loads(error.read())["detail"]
+            return str(json.loads(error.read())["detail"])
         except Exception:
-            return False
-        return str(detail).startswith(("Document ", "Memory unit "))
+            return ""
 
     def _doc_path(self, doc: str) -> str:
         return f"{self._bank_path}/documents/{urllib.parse.quote(doc, safe='')}"
@@ -195,7 +231,8 @@ class HindsightClient(_DirectRestMem0Client):
             deadline = own if deadline is None else min(deadline, own)
         response = self._request("POST", "/ext/fleet/recall", body=body, deadline=deadline,
                                  headers={"X-Mem0-No-Recall-Log": "1"} if no_recall_log else None)
-        return {"results": _fact_rows(response.get("results") or [], int(top_k or 0), _FACTS_PER_ROW)}
+        return {"results": _fact_rows(response.get("results") or [], int(top_k or 0), _FACTS_PER_ROW,
+                                      named=self._curate)}
 
     def search_meta_filtered(self, query, meta_filters, top_k=5):
         """The two metadata lookups the plugin makes: one row per live fact, id = document id."""
@@ -238,6 +275,8 @@ class HindsightClient(_DirectRestMem0Client):
     def get(self, memory_id):
         """The document as one row, {} when there is none. Forgotten = its facts are all invalidated."""
         doc = str(memory_id)
+        if self._is_fact(doc):
+            return self._get_fact(doc)
         facts, _ = self._facts(document_id=doc)
         forgotten = False
         if not facts:
@@ -251,6 +290,28 @@ class HindsightClient(_DirectRestMem0Client):
         if forgotten:
             meta.update(forgotten=True, original_text=row["memory"])
         return {**row, "id": memory_id, "metadata": meta}
+
+    def _is_fact(self, memory_id: Any) -> bool:
+        return self._curate and str(memory_id).startswith(_FACT)
+
+    def _fact(self, memory_id: str) -> Optional[dict]:
+        """The stored fact a ``fact:`` id names, live or not; None when there is none."""
+        try:
+            fact = str(uuid.UUID(str(memory_id)[len(_FACT):]))
+        except ValueError:
+            return None
+        got = self._request("GET", f"{self._bank_path}/memories/{fact}", missing_ok=True)
+        return got if got and got.get("type") != "observation" else None
+
+    def _get_fact(self, memory_id: str) -> dict:
+        f = self._fact(memory_id)
+        if not f:
+            return {}
+        meta = dict(f.get("metadata") or {})
+        if f.get("state") == "invalidated" and self._forgotten_fact(f):
+            meta.update(forgotten=True, original_text=f.get("text") or "")
+        return {"id": memory_id, "document_id": f.get("document_id"), "memory": f.get("text") or "",
+                "created_at": f.get("mentioned_at"), "metadata": meta}
 
     @staticmethod
     def _forgotten_fact(fact: dict) -> bool:
@@ -287,8 +348,16 @@ class HindsightClient(_DirectRestMem0Client):
                              for k, v in meta.items() if v is not None}}
         if meta.get("source_turn_at"):
             item["timestamp"] = meta["source_turn_at"]
-        self._request("POST", f"{self._bank_path}/memories", body={"items": [item], "async": not wait},
-                      timeout=_RETAIN_TIMEOUT_S if wait else 30)
+        try:
+            self._request("POST", f"{self._bank_path}/memories", body={"items": [item], "async": not wait},
+                          timeout=_RETAIN_TIMEOUT_S if wait else 30)
+        except Closed as e:
+            if not turn:
+                raise RuntimeError(f"nothing was stored ({e}): a fact of this memory was deleted. Until all of it is deleted the "
+                                   f"store takes no text under this id, the old or a new one, and that does not expire. The way "
+                                   f"out: mem0_delete memory_id={doc}, then save it again. Without that tool, ask the operator "
+                                   f"to delete memory {doc}.") from None
+            # A turn sent again: what was left of it when the fact went is stored, and nothing more may be.
         if not wait:
             return {"results": [{"id": doc, "event": "ADD"}]}
         facts, _ = self._facts(document_id=doc)
@@ -299,44 +368,109 @@ class HindsightClient(_DirectRestMem0Client):
         meta = metadata or {}
         if meta.get("capture_scrubbed"):
             # Invalidating would keep the secret in the archive and in the document's own text.
-            return self._delete_document(memory_id)
-        if meta.get("forgotten") is True:
-            self._drop_queued(memory_id, erase=False)
-            facts = self._facts(document_id=memory_id)[0]
-            change = {"state": "invalidated", "reason": text or _FORGOTTEN_PREFIX}
-        elif meta.get("forgotten") is False:
-            # Only what a forget hid: a fact Hindsight superseded stays superseded.
-            facts = [f for f in self._facts(document_id=memory_id, state="invalidated")[0]
-                     if self._forgotten_fact(f)]
-            change = {"state": "valid"}
-        else:
-            raise ValueError("Hindsight update supports forget and restore only")
-        for f in facts:
-            self._set_state(f, change)
-        return {"id": memory_id, "facts": len(facts)}
+            return self.delete(memory_id) if self._is_fact(memory_id) else self._delete_document(memory_id)
+        # A fact id: that fact alone, and only from the state a document's facts are read in below.
+        one = self._fact(memory_id) if self._is_fact(memory_id) else None
+        if one is None and self._is_fact(memory_id):
+            raise FactGone
+
+        def facts_in(state: str) -> List[dict]:
+            if one is not None:
+                return [one] if one.get("state", "valid") == state else []
+            return self._facts(document_id=memory_id, **({} if state == "valid" else {"state": state}))[0]
+        dropped, facts, changed = False, [], []
+        try:
+            if meta.get("forgotten") is True:
+                # Also when nothing is live: a save that still waits would land later.
+                dropped = self._drop_queued(one["document_id"] if one else memory_id, erase=False)
+                facts = facts_in("valid")
+                change = {"state": "invalidated", "reason": text or _FORGOTTEN_PREFIX}
+            elif meta.get("forgotten") is False:
+                # Only what a forget hid: a fact Hindsight superseded stays superseded.
+                facts = [f for f in facts_in("invalidated") if self._forgotten_fact(f)]
+                change = {"state": "valid"}
+            else:
+                raise ValueError("Hindsight update supports forget and restore only")
+            for at, f in enumerate(facts):
+                try:
+                    changed += [f] if self._set_state(f, change) else []
+                except Exception as e:
+                    e.facts = self._split(facts, changed, at, e)
+                    raise
+            if facts and not changed:   # written anew since they were read: the same words are live under other ids
+                if one:
+                    raise FactGone
+                raise RuntimeError("nothing was changed: this memory was written anew meanwhile, try again")
+        except Exception as e:
+            e.queued_save_dropped = dropped   # that much was done
+            raise
+        return {"id": memory_id, "facts": len(changed), **({"queued_save_dropped": True} if dropped else {})}
+
+    @staticmethod
+    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception) -> Dict[str, List[str]]:
+        """The ids of ``facts`` when the change of number ``at`` failed: those ``changed``, the ``unchanged``, and the one whose
+        state is ``unknown`` because the store may have done it before the answer was lost."""
+        from .capture_drain import _classify_add_error, _status_from_msg
+        refused = (getattr(e, "rejected", False) or _classify_add_error(e) == "not_sent"
+                   or _status_from_msg(str(e).lower()) == 503)
+
+        def ids(fs):
+            return [f"{_FACT}{f['id']}" for f in fs]
+        return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + 1:]),
+                "unknown": [] if refused else ids(facts[at:at + 1])}
 
     def delete(self, memory_id, delete_linked=False):
+        if self._curate:
+            fact = self._fact(memory_id) if self._is_fact(memory_id) else None
+            if self._is_fact(memory_id) and not fact:
+                raise FactGone
+            # A queued turn may still wait for its secret scrub: its whole document may go, one fact of it not yet.
+            self._drop_queued(fact["document_id"] if fact else memory_id, erase=not fact)
+            done = self._request("POST", "/ext/fleet/memory-delete", missing_ok=True, body={
+                "bank_id": self.bank, "id": f"{_FACT}{fact['id']}" if fact else str(memory_id)})
+            if done is None and fact:   # its document was written anew since: the same words, live, under another id
+                raise FactGone
+            return done or {}
         self._drop_queued(memory_id, erase=True)
         self._delete_document(memory_id)
         return {}
 
-    def _drop_queued(self, doc: str, *, erase: bool) -> None:
-        """A write of this document that is still queued (its first try may have landed, or it was
-        re-issued since) would bring back what is being forgotten or deleted: drop it. Raise while
-        one is being sent, or when a forget would drop a turn whose secret scrub is unfinished."""
+    # The rows of the queue that are a write of document (:doc) into this bank on this host; one queued before targets were
+    # recorded is any host's (capture_queue._scope_clause). The queue file is shared by every profile.
+    _QUEUED = "FROM capture_queue WHERE idem_key=:doc AND target IN ('', :target) AND "
+
+    def has_queued(self, doc: str) -> bool:
+        """A write of this document waits here or is being sent. A captured turn counts with ``hindsight_curate`` only:
+        without it the tools say of a turn that is not stored yet that it is not found, as they always did."""
+        return bool(self._on_queue(doc, "SELECT 1 " + self._QUEUED + "status IN ('pending','inflight') AND (:turns OR kind=:save)",
+                                   turns=self._curate))
+
+    def save_waits(self, doc: str) -> bool:
+        return bool(self._on_queue(doc, "SELECT 1 " + self._QUEUED + "status='pending' AND kind=:save"))
+
+    def drop_waiting_save(self, doc: str) -> bool:
+        """A deliberate save of this document that still waits would bring back what is being forgotten: drop it."""
         self._require_writable()  # the queue holds other profiles' saves too
+        return bool(self._on_queue(doc, "DELETE " + self._QUEUED + "status='pending' AND kind=:save RETURNING 1"))
+
+    def _on_queue(self, doc: str, sql: str, **values) -> list:
         if not os.path.exists(path := default_queue_path()):
-            return
+            return []
         conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
         try:
-            conn.execute("DELETE FROM capture_queue WHERE idem_key=? AND status='pending' AND (? OR kind=?)",
-                         (doc, erase, KIND_CONCLUDE))
-            left = conn.execute("SELECT 1 FROM capture_queue WHERE idem_key=? AND status IN "
-                                "('pending','inflight')", (doc,)).fetchone()
+            return conn.execute(sql, {"doc": doc, "target": self._target, "save": KIND_CONCLUDE, **values}).fetchall()
         finally:
             conn.close()
-        if left:
+
+    def _drop_queued(self, doc: str, *, erase: bool) -> bool:
+        """A write of this document that is still queued (its first try may have landed, or it was
+        re-issued since) would bring back what is being forgotten or deleted: drop it, and say whether
+        there was one. Raise while one is being sent, or when a forget would drop a turn whose secret scrub is unfinished."""
+        self._require_writable()
+        dropped = self._on_queue(doc, "DELETE " + self._QUEUED + "status='pending' AND (:erase OR kind=:save) RETURNING 1", erase=erase)
+        if self._on_queue(doc, "SELECT 1 " + self._QUEUED + "status IN ('pending','inflight')"):
             raise RuntimeError("this memory is still being written: try again in a few minutes")
+        return bool(dropped)
 
     def _set_state(self, fact: dict, change: dict) -> bool:
         """False: the store no longer has the fact."""
@@ -421,7 +555,8 @@ class RecallClient(_DirectRestMem0Client):
 
     def __init__(self, config: Dict[str, Any], *, user_id: str, agent_id: str,
                  mem0_client: Callable[[], Any], turn_wait_s: float):
-        self.hindsight = HindsightClient(config, user_id=user_id, agent_id=agent_id)
+        # its ids are mem0's, so it never names single facts
+        self.hindsight = HindsightClient({**config, "hindsight_curate": False}, user_id=user_id, agent_id=agent_id)
         self._mem0_client = mem0_client
         self._turn_try_s = min(_RECALL_TRY_S, 0.6 * turn_wait_s)
         self._breaker = RecallBreaker()
