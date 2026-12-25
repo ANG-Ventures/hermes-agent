@@ -8,6 +8,7 @@ invariant is the one ``blackbox-orphan-guard`` pages on: every turn_id in
 from __future__ import annotations
 
 import sqlite3
+import time
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -111,3 +112,27 @@ def test_provider_error_turn_leaves_a_turns_row(home, err):
     assert turn_id in {t for t, _ in calls}, "the failed call was ledgered"
     assert orph == [], f"orphaned turn(s): {orph}"
     assert [t for t, _ in turns] == [turn_id]
+
+
+def test_a_turn_whose_store_was_locked_gets_its_row_late(home, monkeypatch):
+    """12-25 04:36: another writer held turns.db for over 30 s, the one insert failed and the turn kept its calls
+    with no row (t_0c87f047). The lock is real here; only sqlite's 30 s patience is shortened."""
+    real = sqlite3.connect
+    monkeypatch.setattr(store.sqlite3, "connect", lambda *a, **kw: real(*a, **{**kw, "timeout": 0.05}))
+    monkeypatch.setattr(blackbox, "_LATE_ROW_WAITS_S", (0.2,) * 50, raising=False)
+    end = dict(session_id="s", model="m", platform="discord", provider="p", chat_id="c", final_response="done")
+    holder = real(str(home / "blackbox" / "turns.db"), isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    blackbox._on_session_end(turn_id="locked", **end)
+    holder.execute("ROLLBACK")
+    holder.close()
+    blackbox._on_session_end(turn_id="newer", **end)
+
+    def read(sql):
+        with real(str(home / "blackbox" / "turns.db")) as conn:
+            return conn.execute(sql).fetchall()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not read("SELECT 1 FROM turns WHERE turn_id = 'locked'"):
+        time.sleep(0.05)
+    assert read("SELECT final_text, interrupted FROM turns WHERE turn_id = 'locked'") == [("done", 0)]
+    assert read("SELECT turn_id FROM last_turn") == [("newer",)]

@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -747,3 +751,50 @@ def test_unit_records_the_host_each_child_ran_on(unit, monkeypatch):
         {"host": "mac-studio-m3u", "requested": False, "reason": None, "studio_reason": None},
         {"host": "ace-ai", "requested": True, "reason": None, "studio_reason": None}]
     assert dpp.child_host_recorder is None
+
+
+_KILLED_UNIT = '''
+import os, signal, sys, threading, time
+from types import SimpleNamespace
+from tools import delegation_unit_worker as duw
+
+duw._isolate_process_checkpoint = lambda task_id: None
+from plugins.blackbox import _on_session_start, _on_turn_abandoned, store
+from agent.usage_pricing import CanonicalUsage
+from hermes_cli.plugins import get_plugin_manager
+
+get_plugin_manager()._hooks["on_turn_abandoned"] = [_on_turn_abandoned]
+
+
+def lane(name, ended=False):
+    store.insert_api_call(name, 1, ts=time.time(), provider="p", model="m",
+                          usage=CanonicalUsage(input_tokens=10, output_tokens=2), sub_key=None, attribution="wire",
+                          http_status=200, relay_synthetic=False, route_id=None)
+    return SimpleNamespace(session_id="s-" + name, _current_turn_id=name, model="m", provider="p",
+                           _blackbox_is_subagent=True, _session_end_emitted_turn_id=name if ended else None)
+
+
+def factory(record, parent):
+    def runner():
+        os.kill(os.getpid(), signal.SIGTERM)   # the kernel, after the card was archived
+        time.sleep(30)
+        return {"status": "completed", "summary": "never"}
+    return runner
+
+
+parent = SimpleNamespace(interrupt=lambda msg: None, _active_children_lock=threading.Lock(),
+                         _active_children=[lane("live-1"), lane("live-2"), lane("finished", ended=True)])
+sys.exit(duw.run(runner_factory=factory, parent_factory=lambda record: parent))
+'''
+
+
+def test_a_killed_unit_records_the_turn_of_every_live_lane(unit, home):
+    """12-24 17:30, card t_fe9789da: six lanes left billed calls and no turns row (t_0c87f047)."""
+    (home / "config.yaml").write_text("blackbox:\n  enabled: true\n")
+    root = Path(duw.__file__).resolve().parents[1]
+    done = subprocess.run([sys.executable, "-c", _KILLED_UNIT], cwd=root, timeout=120, capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": str(root)})
+    assert done.returncode == -signal.SIGTERM, done.stderr  # the kernel still reads a death by its own signal
+    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
+        rows = conn.execute("SELECT turn_id, interrupted, is_subagent, input_tokens FROM turns ORDER BY 1").fetchall()
+    assert rows == [("live-1", 1, 1, 10), ("live-2", 1, 1, 10)]

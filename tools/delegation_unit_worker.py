@@ -29,6 +29,7 @@ logger = logging.getLogger("tools.delegation_unit_worker")
 
 HEARTBEAT_SECONDS = 60.0
 CARD_POLL_SECONDS = 5.0
+SIGNAL_RECORD_SECONDS = 10.0
 
 
 def _log(msg: str) -> None:
@@ -321,6 +322,37 @@ def _envelope_status(result: Dict[str, Any]) -> str:
     return classify(result)
 
 
+def _record_lanes_on_signal(parent_box: Dict[str, Any]) -> Dict[int, Any]:
+    """SIGTERM/SIGHUP: record the interrupted turn of every live lane, then die of the same signal.
+
+    The kernel signals this process when its card is archived or reclaimed. The default action ended it at once and
+    its lanes left billed calls with no ``turns`` row (12-24 17:30, card t_fe9789da: 6 lanes, t_0c87f047). Returns the
+    handlers it replaced."""
+    import signal
+
+    from agent.turn_finalizer import emit_abandoned_session_ends  # now: an import in the handler can deadlock
+
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+
+    def _handler(signum, _frame):
+        for sig in previous:  # a second signal ends the process at once
+            signal.signal(sig, signal.SIG_DFL)
+        # A helper thread: the interrupted main thread may hold a lock the record takes. The kernel follows with
+        # SIGKILL after 5 s.
+        recorder = threading.Thread(target=emit_abandoned_session_ends, daemon=True, name="delegation-unit-record",
+                                    args=([parent_box.get("parent")], f"signal_{int(signum)}"))
+        recorder.start()
+        recorder.join(timeout=SIGNAL_RECORD_SECONDS)
+        os.kill(os.getpid(), signum)
+
+    previous: Dict[int, Any] = {}
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            previous[sig] = signal.signal(sig, _handler)
+    return previous
+
+
 def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[], Any]]] = None,
         parent_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
         code_moved: Optional[str] = None) -> int:
@@ -359,9 +391,11 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat.start()
     status = "error"
     from tools import delegate_pool_placement
+    from hermes_cli.cron import _restore_signal_handlers
 
     child_hosts: list = []  # where each child's commands ran; the card's run names only this process's host
     delegate_pool_placement.child_host_recorder = child_hosts.append
+    replaced = _record_lanes_on_signal(parent_box)
     try:
         _isolate_process_checkpoint(task_id)
         # A fresh process: the gateway's per-home plugin manager (and its config.yaml shell hooks)
@@ -417,6 +451,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         status = "error"
     finally:
         beat.stop.set()
+        _restore_signal_handlers(replaced)
         delegate_pool_placement.child_host_recorder = None
     complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
                                     "child_placement": [o._asdict() for o in child_hosts]})
