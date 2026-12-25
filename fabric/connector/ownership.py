@@ -1,0 +1,298 @@
+"""Which session host has which chat: the holder's side (fabric spec v2.1, sections 4.3 and 4.6; card t_f9d70212).
+
+A chat belongs to at most one session host, and the proof is the session's signed lease grant. Everything here
+rides the relay contract as it is: a host's calls are ``outbound`` actions, the holder's word is in their result.
+
+**Hold** (``{"op": "fabric_hold", "holds": [{"grant", "chat": {"scope_id", "chat_id"} or null}], "release":
+[grant]}``, sent by a host every few seconds for the sessions that may work). Each grant is checked against the
+keyring. The result is ``{"success": true, "word": "nothing" | "coordinator_unreachable", "held": {session_id: ""
+or why not}}``.
+
+* The holder keeps the highest epoch it has seen per session. A grant below it is refused: the session moved.
+* A higher epoch takes the session, and its chat, from the computer that had it. A grant that takes or begins a
+  session must not have run out; the computer that already holds one may keep showing it (frozen, below).
+* A chat that another computer's session holds is refused to a different session. That computer ``release``s it
+  when the session's loop has ended.
+
+**Frames.** Every other action but a read carries ``frame_header`` (the contract's shape: session, epoch, key). A
+header below the session's epoch, from another computer, or for a session that showed no grant is refused and
+logged, so a stale computer cannot speak. A ``send``, ``send_media`` or ``prompt`` whose key was already sent is
+answered with the first one's result and not sent again.
+
+**Inbound.** ``take`` is the adapter's sink. An event is buffered, then written to its chat's host with its
+``bufferId``; ``inbound_ack`` forgets it. A host that dials again gets what it has not acknowledged, in order.
+
+**The coordinator.** ``check_coordinator`` asks the injected probe. While it fails, every hold is answered
+``coordinator_unreachable`` ("keep what you have"), and a chat with no session gets ``COORDINATOR_DOWN_LINE`` once.
+
+**Quiet.** ``POST /fabric/quiet {"v": 1, "session_id", "host"}`` with a door-call credential (``wire.sign_call``,
+call name ``holder_quiet``) answers ``{"v": 1, "session_id", "host", "quiet_s"}``: how long since this holder last
+heard that computer for that session, in a hold or a frame. A computer it never heard counts from the holder's
+start. The coordinator grants a chat to another computer only with 45 s of it (``holder_quiet_s``), so a computer
+that keeps answering through its holder keeps its chat. The clock counts the time the holder's computer sleeps.
+
+In memory. A holder that restarts hears each host's next hold; its own lease and its move are FAB-H4.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Mapping, Optional
+
+from aiohttp import web
+
+from fabric.contracts import wire
+from fabric.lease.clock import sleep_counting_clock
+
+from .buffer import Buffer, Chat
+from .core.contract import FrameTooLarge
+from .core.server import ConnectorServer, Frame, Link, OutboundHandler
+
+logger = logging.getLogger(__name__)
+
+HOLD_OP = "fabric_hold"
+QUIET_CALL, QUIET_PATH = "holder_quiet", "/fabric/quiet"
+#: The values of ``fabric.lease.HolderWord`` a holder can say; a host works out LOST itself.
+WORD_NOTHING, WORD_UNREACHABLE = "nothing", "coordinator_unreachable"
+#: A refused frame's ``code``. Not the egress decline: the chat is fine, this session may not speak.
+FENCED = "fenced"
+COORDINATOR_DOWN_LINE = "The coordinator is down. Conversations already running continue; this one waits."
+#: Actions that change nothing on the platform and so need no frame header.
+READ_ONLY_OPS = frozenset({"get_chat_info"})
+#: Actions that post a new message: a repeat of one is dropped by its key.
+KEYED_OPS = frozenset({"send", "send_media", "prompt"})
+#: Keys remembered for the repeat check, oldest dropped first.
+MAX_KEYS = 4096
+
+
+def chat_of(platform: str, where: Mapping[str, Any]) -> Chat:
+    return platform, str(where.get("scope_id") or ""), str(where["chat_id"])
+
+
+@dataclass
+class _Held:
+    host: str
+    epoch: int
+    chat: Optional[Chat]
+
+
+class ChatOwnership:
+    """Plugs into *server*. *send* carries out an allowed outbound frame on the platform; *say* posts one line
+    in the chat an inbound event came from; *coordinator_up* answers whether the coordinator can be reached."""
+
+    def __init__(self, server: ConnectorServer, keys: Mapping[str, bytes], send: OutboundHandler, *,
+                 say: Callable[[Mapping[str, Any], str], Awaitable[None]],
+                 coordinator_up: Callable[[], Awaitable[bool]],
+                 clock: Optional[Callable[[], float]] = None,
+                 wall_ms: Callable[[], int] = lambda: int(time.time() * 1000)) -> None:
+        self._server, self._keys, self._send, self._say = server, keys, send, say
+        self._coordinator_up, self._clock, self._wall_ms = coordinator_up, clock or sleep_counting_clock(), wall_ms
+        self.buffer = Buffer()
+        self.coordinator_reachable = True
+        self._started = self._clock()
+        self._sessions: dict[str, _Held] = {}
+        self._owners: dict[Chat, str] = {}  # chat -> session id
+        self._heard: dict[tuple[str, str], float] = {}  # (session id, host) -> when
+        self._told: set[Chat] = set()
+        self._idle: set[str] = set()
+        self._draining: dict[str, asyncio.Lock] = {}
+        self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
+        server.outbound = self._outbound
+        server.on_link_ready = self._on_link_ready
+        server.handlers.update(inbound_ack=self._on_ack, going_idle=self._on_going_idle)
+        server.app.router.add_post(QUIET_PATH, self._quiet)
+
+    # -- the coordinator ----------------------------------------------------------------------------------------------
+    async def check_coordinator(self) -> bool:
+        """Ask the probe; call it every few seconds. No answer is "unreachable"."""
+        try:
+            reachable = bool(await self._coordinator_up())
+        except OSError:
+            reachable = False
+        if reachable and not self.coordinator_reachable:
+            self._told.clear()
+        self.coordinator_reachable = reachable
+        return reachable
+
+    # -- who holds what -----------------------------------------------------------------------------------------------
+    def owner(self, chat: Chat) -> Optional[str]:
+        """The computer whose session holds *chat*."""
+        session_id = self._owners.get(chat)
+        return self._sessions[session_id].host if session_id is not None else None
+
+    def quiet_s(self, session_id: str, host: str) -> float:
+        return self._clock() - self._heard.get((session_id, host), self._started)
+
+    def _claim(self, host: str, platform: str, hold: Any) -> str:
+        """Take one hold of *host*. "" when it holds the session (and the chat), else why not."""
+        hold = hold if isinstance(hold, dict) else {}
+        grant: Any = hold.get("grant")
+        where: Any = hold.get("chat")
+        errors = wire.verify_grant(grant, self._keys)
+        if errors:
+            return "grant refused: " + "; ".join(errors[:3])
+        session_id, epoch = grant["session_id"], grant["epoch"]
+        known = self._sessions.get(session_id)
+        if grant["host"] != host:
+            return f"the grant is for {grant['host']}"
+        if known is not None and (epoch < known.epoch or (epoch == known.epoch and known.host != host)):
+            return f"moved: the session is held at epoch {known.epoch}"
+        if (known is None or epoch > known.epoch) and grant["expires_at_ms"] + wire.CALL_FRESH_MS < self._wall_ms():
+            return "the grant ran out: renew it first"
+        try:
+            chat = chat_of(platform, where) if where is not None else known.chat if known is not None else None
+        except (AttributeError, KeyError):
+            return "chat: must be {scope_id, chat_id} or null"
+        held_by = self._owners.get(chat) if chat is not None else None
+        if held_by not in (None, session_id):
+            if self._sessions[held_by].host != host:
+                return f"the chat is {self._sessions[held_by].host}'s"
+            self._sessions[held_by].chat = None  # this computer's earlier session in the chat
+        if known is not None and known.chat not in (None, chat):
+            del self._owners[known.chat]
+        self._sessions[session_id] = _Held(host, epoch, chat)
+        if chat is not None:
+            self._owners[chat] = session_id
+        self._heard[(session_id, host)] = self._clock()
+        return ""
+
+    def _release(self, host: str, grant: Any) -> None:
+        held = self._sessions.get(grant["session_id"]) if not wire.verify_grant(grant, self._keys) else None
+        if held is None or (held.host, held.epoch) != (host, grant["epoch"]) or grant["host"] != host:
+            return
+        del self._sessions[grant["session_id"]]
+        self._heard.pop((grant["session_id"], host), None)
+        if held.chat is not None:
+            del self._owners[held.chat]
+
+    async def _hold(self, link: Link, action: Mapping[str, Any], platform: str) -> dict[str, Any]:
+        held: dict[str, str] = {}
+        for grant in action.get("release") or ():
+            self._release(link.gateway_id, grant)
+        for hold in action.get("holds") or ():
+            refusal = self._claim(link.gateway_id, platform, hold)
+            grant = hold.get("grant") if isinstance(hold, dict) else None
+            session_id = grant.get("session_id") if isinstance(grant, dict) else None
+            if refusal:
+                logger.warning("connector: hold of %s by %s refused: %s", session_id, link.gateway_id, refusal)
+            if isinstance(session_id, str):
+                held[session_id] = refusal
+        await self._drain(link.gateway_id)
+        return {"success": True, "held": held,
+                "word": WORD_NOTHING if self.coordinator_reachable else WORD_UNREACHABLE}
+
+    # -- outbound: the epoch check and the key ------------------------------------------------------------------------
+    def _fence(self, host: str, header: Any) -> str:
+        """Why a frame with *header* from *host* may not pass; "" when it may."""
+        if wire.validate("frame_header", header):
+            return "no frame header"
+        held = self._sessions.get(header["session_id"])
+        if held is None:
+            return "the session showed no grant here"
+        if header["epoch"] < held.epoch:
+            return f"stale epoch {header['epoch']}: the session is held at epoch {held.epoch}"
+        if header["epoch"] > held.epoch or held.host != host:
+            return "not the grant this session showed"
+        self._heard[(header["session_id"], host)] = self._clock()
+        return ""
+
+    async def _outbound(self, link: Link, frame: Frame) -> dict[str, Any]:
+        action = frame.get("action")
+        if not isinstance(action, dict):
+            action = {}
+        op: Any = action.get("op")
+        header: Any = action.get("frame_header")
+        if op == HOLD_OP:
+            return await self._hold(link, action, str(frame.get("platform") or next(iter(link.fronts), "")))
+        if op in READ_ONLY_OPS:
+            return await self._send(link, frame)
+        refusal = self._fence(link.gateway_id, header)
+        if refusal:
+            logger.warning("connector: %s frame from %s refused: %s", op, link.gateway_id, refusal)
+            return {"success": False, "error": refusal, "code": FENCED}
+        frame = dict(frame, action={name: value for name, value in action.items() if name != "frame_header"})
+        if op not in KEYED_OPS:
+            return await self._send(link, frame)
+        first = self._sent.get(header["key"])
+        if first is not None:
+            logger.info("connector: %s frame from %s is a repeat of key %s, not sent again", op, link.gateway_id,
+                        header["key"][:12])
+            return dict(await asyncio.shield(first), repeat=True)
+        first = self._sent[header["key"]] = asyncio.ensure_future(self._send(link, frame))
+        if len(self._sent) > MAX_KEYS:
+            self._sent.popitem(last=False)
+        result = await asyncio.shield(first)
+        if not result.get("success") and not result.get("ambiguous"):  # it did not land: a retry may send
+            self._sent.pop(header["key"], None)
+        return result
+
+    # -- inbound: the buffer and its acknowledgements -----------------------------------------------------------------
+    async def take(self, inbound: Any) -> None:
+        """The sink of an inbound adapter (``DiscordInbound``): *inbound* has the event's ``wire`` form."""
+        event = inbound.wire
+        chat = chat_of(event["source"]["platform"], event["source"])
+        self.buffer.add(chat, event)
+        host = self.owner(chat)
+        if host is not None:
+            await self._drain(host)
+        elif not self.coordinator_reachable and chat not in self._told:
+            await self._say(event, COORDINATOR_DOWN_LINE)
+            self._told.add(chat)
+
+    async def _drain(self, host: str) -> None:
+        """Write to *host*'s link, in order, what its chats are owed and this link has not carried."""
+        async with self._draining.setdefault(host, asyncio.Lock()):
+            link = self._server.link_for(host)
+            if link is None or host in self._idle:
+                return
+            chats = {chat for chat, session_id in self._owners.items() if self._sessions[session_id].host == host}
+            for entry in self.buffer.unacked(chats):
+                if entry.sent_on is link or self.buffer.get(entry.buffer_id) is not entry:
+                    continue
+                try:
+                    written = await self._server.deliver(host, entry.event, entry.buffer_id)
+                except FrameTooLarge as too_large:  # no link can ever carry it, and it would hold back the rest
+                    logger.error("connector: event %s of %s is dropped: %s", entry.buffer_id, entry.chat, too_large)
+                    self.buffer.ack(entry.buffer_id)
+                    continue
+                if not written or self._server.link_for(host) is not link:
+                    return  # the link went; the next one drains
+                entry.sent_on = link
+
+    async def _on_ack(self, link: Link, frame: Frame) -> None:
+        entry = self.buffer.get(str(frame.get("bufferId")))
+        if entry is None:
+            return
+        if self.owner(entry.chat) != link.gateway_id:
+            logger.warning("connector: %s acknowledged %s, which is not its chat's", link.gateway_id, entry.buffer_id)
+            return
+        self.buffer.ack(entry.buffer_id)
+
+    async def _on_going_idle(self, link: Link, _frame: Frame) -> None:
+        self._idle.add(link.gateway_id)
+        await link.send({"type": "going_idle_ack"})
+
+    async def _on_link_ready(self, link: Link, _platform: str) -> None:
+        self._idle.discard(link.gateway_id)
+        await self._drain(link.gateway_id)
+
+    # -- the coordinator's question -----------------------------------------------------------------------------------
+    async def _quiet(self, request: web.Request) -> web.Response:
+        body = await request.read()
+        errors = wire.verify_call(request.headers.get(wire.CALL_HEADER), QUIET_CALL, body, self._keys, self._wall_ms())
+        if errors:
+            return web.json_response({"error": "; ".join(errors)}, status=401)
+        try:
+            asked = json.loads(body)
+            session_id, host = asked["session_id"], asked["host"]
+        except (ValueError, TypeError, KeyError):
+            return web.json_response({"error": "body: must be {v, session_id, host}"}, status=400)
+        if not isinstance(session_id, str) or not isinstance(host, str):
+            return web.json_response({"error": "session_id and host must be strings"}, status=400)
+        return web.json_response({"v": wire.VERSION, "session_id": session_id, "host": host,
+                                  "quiet_s": round(self.quiet_s(session_id, host), 3)})
