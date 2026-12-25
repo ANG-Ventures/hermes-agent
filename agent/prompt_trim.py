@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from hermes_cli.config import cfg_get, load_config_readonly
-from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from hermes_cli.config import cfg_get
+from hermes_cli.config_store import ConfigStore
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -37,13 +37,7 @@ class PromptTrim:
 
 def profile_prompt_trim(home: Path) -> Optional[PromptTrim]:
     """The trim a session started now under profile ``home`` runs with, or None when it is off."""
-    if not home.is_dir():      # load_config would create it
-        return None
-    token = set_hermes_home_override(home)
-    try:
-        raw = cfg_get(load_config_readonly(), "agent", "prompt_trim")
-    finally:
-        reset_hermes_home_override(token)
+    raw = cfg_get(ConfigStore.for_home(home).read(readonly=True), "agent", "prompt_trim")
     if not isinstance(raw, Mapping) or not is_truthy_value(raw.get("enabled")) or (home / OFF_FILE).exists():
         return None
     sections = raw.get("drop_soul_sections")
