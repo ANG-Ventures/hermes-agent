@@ -258,11 +258,11 @@ def test_live_voice_kept_a_frozen_computer_keeps_answering_until_its_own_renewal
     a.word["s1"] = HolderWord.NOTHING
     assert b.ask("s1", holder_quiet_s=1.0) is None
     assert a.client.may_work("s1")                         # still frozen: its own renewal is not answered yet
-    world.real = 210.0
+    world.real = 215.0
     a.second()
     assert renewals(coordinator, "ace-ai")[-1]["grants"][0]["epoch"] == 1
     assert a.client.may_work("s1") and not a.client.sessions()["s1"]["frozen"] and a.stops == []
-    assert coordinator.rows["s1"] == {"host": "ace-ai", "epoch": 1, "renewed": 210.0}
+    assert coordinator.rows["s1"] == {"host": "ace-ai", "epoch": 1, "renewed": 215.0}
 
 
 def test_live_voice_kept_frozen_ends_when_the_holder_is_lost(world, coordinator):

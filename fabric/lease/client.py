@@ -87,7 +87,7 @@ class LeaseClient:
         self._holder_word, self._on_stop, self._keys = holder_word, on_stop, keys
         self._held: dict[str, _Held] = {}
         self._lock = threading.Lock()
-        self._renewed_at = self._clock() - RENEW_EVERY_S
+        self._renewed_at = self._clock()
 
     def now(self) -> float:
         """The lease clock. Read it BEFORE sending a grant request and pass it to ``adopt``."""
