@@ -1848,15 +1848,15 @@ class _CompressionActivityHeartbeat:
         # A new compression episode always republishes agent.compression even
         # if a prior timeout/cooldown stamp is still on the agent.
         self._suppressed = False
-        # Make this compaction visible to the gateway's restart drain. Bracketed by start/stop so it
-        # covers exactly the window where a restart would amputate real work. ``_counted`` guards
-        # against a double-decrement if stop() is called more than once (it is, on some timeout paths).
+        self._touch("context compression started", allow_terminal_overwrite=True)
+        self._thread.start()
+        # Make this compaction visible to the gateway's restart drain. Bracketed by start/stop so it covers
+        # the window where a restart would amputate real work; last, because a start() that raises gives the
+        # caller nothing to stop(). ``_counted`` guards against a double-decrement on a repeated stop().
         global _COMPACTIONS_IN_FLIGHT
         with _COMPACTIONS_IN_FLIGHT_LOCK:
             _COMPACTIONS_IN_FLIGHT += 1
             self._counted = True
-        self._touch("context compression started", allow_terminal_overwrite=True)
-        self._thread.start()
         return self
 
     def _release_in_flight(self) -> None:
