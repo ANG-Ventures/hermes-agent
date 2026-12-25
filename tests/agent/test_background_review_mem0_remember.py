@@ -270,3 +270,12 @@ def test_provider_switched_away_from_mem0_refuses(mem0_home, tmp_path):
         "memory:\n  provider: holographic\n  background_review_mem0_write: true\n")
     out = _dispatch("Ace prefers tea.")
     assert "error" in out and fake.rows == []
+
+
+def test_read_only_profile_is_not_offered_the_tool(mem0_home, tmp_path):
+    mem0_home(True)
+    assert "mem0_remember" in _names(_parent_tools())
+    (tmp_path / "mem0.json").write_text(json.dumps({"read_only": True}))
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
+    assert "mem0_remember" not in _names(_parent_tools())

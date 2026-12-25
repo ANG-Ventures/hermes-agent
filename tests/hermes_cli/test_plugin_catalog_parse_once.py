@@ -96,3 +96,30 @@ def test_a_same_size_edit_inside_one_timestamp_tick_is_read_again(tmp_path, monk
                      encoding="utf-8")
 
     assert [e.description for e in catalog.load_catalog(tmp_path)] == ["two"]
+
+
+def test_a_gateway_start_with_installs_off_parses_only_the_shipped_platform_entries(monkeypatch):
+    """The start waits on this read, and its callers use platform entries only."""
+    from hermes_cli.catalog_platforms import _catalog_entries
+
+    parsed: list[str] = []
+    real = catalog.yaml.safe_load
+    monkeypatch.setattr(catalog, "_YAML_CACHE", {})
+    monkeypatch.setattr(catalog.yaml, "safe_load", lambda text: parsed.append(text) or real(text))
+    platforms = _catalog_entries(allow_network=False)
+    platform_parses = len(parsed)
+    everything = catalog.load_catalog()
+
+    assert platforms and platforms == [entry for entry in everything if entry.category == "platform"]
+    assert platform_parses < len(everything) / 4
+
+
+@pytest.mark.parametrize("line", ["category: platform", 'category:   "platform"', "'category': 'platform'",
+                                  "category:\n  platform", "category: platform  # a comment"])
+def test_a_category_read_accepts_every_spelling_of_the_category(tmp_path, line):
+    body = f"repo: https://example.invalid/x\nsha: {'a' * 40}\n"
+    (tmp_path / "chat.yaml").write_text(f"name: chat\n{body}{line}\n", encoding="utf-8")
+    (tmp_path / "tool.yaml").write_text(f"name: tool\n{body}category: general\ndescription: 'not category: platform'\n",
+                                        encoding="utf-8")
+
+    assert [entry.name for entry in catalog.load_catalog(tmp_path, category="platform")] == ["chat"]

@@ -793,6 +793,8 @@ include = [
   "bots.*",
   "terminal_backends",
   "terminal_backends.*",
+  "fabric",
+  "fabric.*",
 ]
 
 [tool.setuptools.package-data]

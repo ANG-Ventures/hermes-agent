@@ -88,14 +88,18 @@ def test_a_guarded_deferred_pick_is_asked_again_after_an_owner_restart(tmp_path)
     cfg = {'gateway': {'multiplex_profiles': False},
            'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'switch_context_confirm_tokens': 1},
            'compression': {'enabled': False},
-           'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []}}
+           'auxiliary': {'title_generation': {'enabled': False}}, 'platform_toolsets': {'cli': []},
+           # No board here: each dispatcher tick reads every process on the host.
+           'kanban': {'dispatch_in_gateway': False}}
     (home / 'config.yaml').write_text(json.dumps(cfg))
     (home / 'models_dev_cache.json').write_text(json.dumps({'custom': {'id': 'custom', 'models': {
         name: {'id': name, 'name': name, 'limit': {'context': 1000000, 'output': 4000}}
         for name in ('original', 'switched')}}}))
     env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
-               OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
+               OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1',
+               # Two boots; the import-everything preload is the largest part of each and is not under test here.
+               HERMES_GATEWAY_BOOT_PRELOAD='0')
 
     def terminal(name):
         with sqlite3.connect(home / 'state.db') as db:

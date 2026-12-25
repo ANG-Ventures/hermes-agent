@@ -663,10 +663,10 @@ async def test_live_delegations_keep_an_idle_turn(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('flag', ['_draining', '_restart_requested', '_stopping', 'retiring'])
+@pytest.mark.parametrize('flag', ['_stop_task', '_stopping', 'retiring'])
 @pytest.mark.parametrize('when', ['before the drop', 'inside the grace'])
 async def test_a_stopping_gateway_never_stops_a_clientless_turn(tmp_path, monkeypatch, flag, when):
-    """A drain drops every client at once; the turns it waits for or hands on are not Stopped."""
+    """A stop drops every client at once; the turns it waits for or hands on are not Stopped."""
     authority, viewer, _sid, _stop, stops = await _claimed_turn(tmp_path, monkeypatch)
     owner = authority if hasattr(authority, flag) else authority.runner
     if when == 'before the drop':
@@ -676,6 +676,104 @@ async def test_a_stopping_gateway_never_stops_a_clientless_turn(tmp_path, monkey
     setattr(owner, flag, True)
     await _grace_over(authority)
     assert stops == [] and authority.client_gone_stops == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('when', ['before the drop', 'inside the grace'])
+async def test_a_restart_that_is_called_off_leaves_no_turn_unwatched(tmp_path, monkeypatch, when):
+    """While a restart waits for idle no turn is Stopped; once it is withdrawn, the turns whose clients
+    dropped meanwhile are checked again."""
+    from gateway import session_viewer_close
+    from gateway.restart_when_idle import cancel_update_pause
+
+    authority, viewer, _sid, stop, stops = await _claimed_turn(tmp_path, monkeypatch)
+    runner, fired, fire = authority.runner, [], session_viewer_close._fire_client_gone_stop
+    monkeypatch.setattr(session_viewer_close, '_fire_client_gone_stop', lambda *a: (fired.append(1), fire(*a)))
+    runner._serving_state, runner._scale_to_zero_status = lambda: 'running', lambda *a: None
+    if when == 'inside the grace':
+        await viewer.close()
+    runner._draining = runner._restart_requested = True  # request_restart
+    if when == 'before the drop':
+        await viewer.close()
+    assert authority.client_gone_stops
+    await async_wait_until(lambda: len(fired) > 2)  # graces run out while the restart waits
+    assert stops == []
+    assert cancel_update_pause(runner)['cancelled']
+    await async_wait_until(lambda: stops)
+    await _grace_over(authority)
+    assert stops == stop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failures, stopped', [(1, True), (2, True), (3, False)])
+async def test_a_failed_check_is_tried_again_a_bounded_number_of_times(tmp_path, monkeypatch, failures, stopped):
+    from gateway import session_viewer_close
+
+    monkeypatch.setattr(session_viewer_close, 'CLIENT_GONE_TRIES', 3, raising=False)
+    authority, viewer, _sid, stop, stops = await _claimed_turn(tmp_path, monkeypatch)
+    store, tried = authority.persistence.admissions, []
+    read = store.list
+
+    def failing(self, **kw):
+        tried.append(1)
+        if len(tried) <= failures:
+            raise OSError('disk I/O error')
+        return read(**kw)
+    monkeypatch.setattr(type(store), 'list', failing)
+    await viewer.close()
+    await async_wait_until(lambda: stops or len(tried) == 3)
+    await _grace_over(authority)
+    assert stops == (stop if stopped else []) and (stopped or len(tried) == 3)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_keeps_failing_is_given_up(tmp_path, monkeypatch):
+    from gateway import session_viewer_close
+    from gateway.session_controls import AuthorityConnection
+
+    monkeypatch.setattr(session_viewer_close, 'CLIENT_GONE_TRIES', 3)
+    authority, viewer, _sid, _stop, _stops = await _claimed_turn(tmp_path, monkeypatch)
+    tried = []
+
+    async def refused(self, ref, params):
+        tried.append(1)
+        raise RuntimeError('stop refused')
+    monkeypatch.setattr(AuthorityConnection, 'interrupt', refused)
+    await viewer.close()
+    await async_wait_until(lambda: len(tried) == 3)
+    await _grace_over(authority)
+    assert len(tried) == 3 and authority.client_gone_turns == set()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_check_leaves_a_returned_client_alone(tmp_path, monkeypatch):
+    authority, viewer, sid, _stop, stops = await _claimed_turn(tmp_path, monkeypatch)
+    live, store = authority.sessions[sid], authority.persistence.admissions
+
+    def failing(self, **kw):  # a client came and left during the read: its own detach arms the next check
+        live.viewer_revision += 1
+        raise OSError('disk I/O error')
+    monkeypatch.setattr(type(store), 'list', failing)
+    await viewer.close()
+    await _grace_over(authority)
+    assert authority.client_gone_stops == {} and stops == []
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_takes_its_grace_from_config_as_documented(tmp_path, monkeypatch):
+    """``HERMES_TUI_WS_ORPHAN_REAP_GRACE_S`` is the launch environment's: it cannot answer for the profile that
+    owns the session, so the gateway ignores it, and the docs must not offer it for the gateway."""
+    from pathlib import Path
+    from gateway.session_viewer_close import client_gone_limits
+
+    authority, _viewer_conn, sid, _stop, _stops = await _claimed_turn(tmp_path, monkeypatch, stale=7)
+    monkeypatch.setenv('HERMES_TUI_WS_ORPHAN_REAP_GRACE_S', '99')
+    assert client_gone_limits(authority, sid) == (0.05, 7)
+    root = Path(__file__).resolve().parents[2]
+    for name in ('apps/docs/content/en/user-guide/configuration.mdx', 'hermes_cli/config_defaults.py'):
+        text = ' '.join((root / name).read_text(encoding='utf-8').replace('#', ' ').split())
+        _, _, after = text.partition('HERMES_TUI_WS_ORPHAN_REAP_GRACE_S')
+        assert 'the gateway ignores it' in after[:160], name
 
 
 @pytest.mark.asyncio
@@ -698,6 +796,40 @@ async def test_the_turn_record_names_the_vanished_client(tmp_path, monkeypatch, 
     stored = store.settled_result(admission_id=row['admission_id'])
     assert stored.record.outcome == 'interrupted' and stored.result['result'].get('interrupt_message') == cause
     assert authority.client_gone_turns == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('person_stopped_first, cause', [(False, 'client_gone'), (True, None)])
+@pytest.mark.parametrize('ending', ['settled by the next owner', 'discarded as unknown'])
+async def test_the_cause_outlives_the_gateway_that_sent_the_stop(tmp_path, monkeypatch, person_stopped_first, cause, ending):
+    """The gateway exits between the Stop and the settlement: a turn the next owner settles (its worker lived
+    on) or its user discards still names the vanished client."""
+    from gateway.session_authority import admission_row
+    from gateway.session_contract import SessionRef
+    from gateway.session_settlement_recovery import commit_and_publish
+
+    first, viewer, sid, stop, stops = await _claimed_turn(tmp_path, monkeypatch)
+    generation = stop[0][1]['execution_generation']
+    if person_stopped_first:
+        first.delivered_stops[sid] = generation
+    await viewer.close()
+    await _grace_over(first)
+    assert stops == stop
+    row = admission_row(first.persistence.admissions.list(session_id=sid)[0])
+
+    if ending == 'settled by the next owner':
+        first.client_gone_turns.clear()  # what the exit loses; the ledger row is adopted as it stands
+        authority = first
+        commit_and_publish(authority, authority.sessions[sid], SessionRef(authority.profile_id, sid), row, '', 'interrupted',
+                           {'result': {'final_response': '', 'messages': [], 'interrupted': True}}, {})
+    else:
+        authority, _ = await _owner(tmp_path, monkeypatch)
+        assert authority.persistence.admissions.get(admission_id=row['admission_id']).status == 'unknown'
+        await authority.resolve_unknown_as_owner(SessionRef(authority.profile_id, sid), row['admission_id'], generation)
+    store = authority.persistence.admissions
+    assert store.get(admission_id=row['admission_id']).outcome == 'interrupted'
+    stored = store.settled_result(admission_id=row['admission_id'])
+    assert (stored.result['result'].get('interrupt_message') if stored else None) == cause
 
 
 @pytest.mark.asyncio
