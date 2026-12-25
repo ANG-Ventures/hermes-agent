@@ -8,7 +8,7 @@ first and turn ``20261211_023007_1ae447:...:080446ec`` kept two ``turn_api_calls
 ``turns`` row (blackbox-orphan-guard 12-10/12-11, t_6d360c1b).
 
 Since the v0.23.0 merge the turn runs on the shared gateway, which outlives the kill and writes the
-row itself, after the caller is gone. The dying client names its signal on ``session.interrupt``
+row itself, after the caller is gone. The dying client names its signal on ``prompt.cancel``
 (``terminal_error``), so the row still says ``signal_15`` and a killed run is told from a stopped one
 (t_b687e9bd). A kanban worker's in-process turn: tests/cli/test_kanban_signal_blackbox_turn.py.
 
@@ -222,9 +222,10 @@ def test_a_gateway_older_than_the_field_still_gets_the_stop():
             raise GatewayRPCError("invalid_params", 4001)
 
     agent = GatewayAgent.__new__(GatewayAgent)
-    agent.__dict__.update(connection=SimpleNamespace(call=call), _generation=3, _interrupt_sent_at=None)
+    agent.__dict__.update(connection=SimpleNamespace(call=call), _generation=3, _interrupt_sent_at=None,
+                          _own_input={"input_id": "i"})
     agent.session_id = "s"
     agent._turn_terminal_error = ("", "signal_15")
     agent.interrupt()
-    plain = {"session_id": "s", "execution_generation": 3, "timeout": 5}
+    plain = {"session_id": "s", "input_id": "i", "timeout": 5}
     assert calls == [{**plain, "terminal_error": "signal_15"}, plain]

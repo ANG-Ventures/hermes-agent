@@ -31,7 +31,8 @@ class Owner:
             return {"admission_id": "a", "status": "started"}
         print(method, params.get("terminal_error"), flush=True)
         if mode == "silent":
-            await asyncio.sleep(60)
+            await asyncio.sleep(params.get("_timeout") or 30)
+            raise TimeoutError
         return {"admission_id": "a", "status": "started"}  # stopping, never settles
 
 def running():
