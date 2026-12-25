@@ -1295,8 +1295,10 @@ def _absolute_search_cwd(ops: ShellFileOperations, task_id: str, path: str) -> s
     if cwd.startswith("/") and cwd.splitlines() == [cwd]:
         return cwd
     from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like every import of it here
-    if hosted_scope() is not None and not ops.shell.cwd.startswith("~"):
-        return ops.shell.cwd  # the hosted sandbox anchors a relative path itself, as for the other file tools
+    if hosted_scope() is not None and not ops.shell.cwd.startswith(("~", "/")):
+        # The hosted sandbox anchors a relative path itself, as for the other file tools. An absolute directory can
+        # be one another task's command left the shared shell in.
+        return ops.shell.cwd
     roots = path.replace(",", " ").split()  # one string can name several paths
     return "/" if roots and all(root.startswith("/") for root in roots) else None
 
