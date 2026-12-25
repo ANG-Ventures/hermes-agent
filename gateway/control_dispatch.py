@@ -22,6 +22,7 @@ class ControlRequestDispatcher:
             # A wake parks its thread for up to WAKE_SERVER_TIMEOUT on a loop coroutine that may need
             # the loop's default executor itself; a burst must starve neither that nor identify (t_51b6e95f).
             'wake': ThreadPoolExecutor(thread_name_prefix='gw-control-wake'),
+            'ask': ThreadPoolExecutor(thread_name_prefix='gw-control-ask'),   # parks like a wake (t_ca2719f5)
         }
 
     async def dispatch(
