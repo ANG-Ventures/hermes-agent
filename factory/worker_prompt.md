@@ -45,7 +45,9 @@ to you: tests may listen there). A tool that needs anything else fails; work aro
   `success` with a test you ran failing. `blocked` (skill §7) stays for one test case only: the change's own tests
   cannot run in the sandbox, and the question is which dependency or limit stops them.
 - No network to GitHub and no git credential. Do not fetch or push (skill §1 fetch, §2.2, §2.5): the job already
-  fetched, and the job pushes `HEAD` to the issue branch after you exit, without force.
+  fetched, and the job pushes `HEAD` to the issue branch after you exit, without force. So skill §5's
+  `HEAD == origin/<branch>` and §8's "each `fixed` sha on the remote" do not apply: verify on your last commit with a
+  clean `git status`, and give the sha of your local commit in a `fixed` verdict.
 - Commit as you go instead of pushing: at the §2 cadence (every 10 minutes and before every long step), staged by
   path, each commit with the §2.4 trailers. Only committed work survives you. Never rewrite or drop a commit that
   existed when the job started: a push that is not a fast-forward of the branch is refused and the run is a crash.
@@ -55,7 +57,9 @@ to you: tests may listen there). A tool that needs anything else fails; work aro
 - The result (§7) goes to `$FACTORY_OUT/result.json`, with `pr_number` null.
 - The write scope is enforced after you exit: the job lists every path the branch changes against the default branch
   and every path each of your commits touches, and compares them with `## Write scope`. One path outside it, or a merge
-  commit, turns the run into `blocked` and nothing is pushed. The job reads the section as `factory/write_scope.py`
+  commit, turns the run into `blocked` and nothing is pushed. So does any path under `.github/workflows/`, even a
+  granted one: the job's token cannot push it, so leave it out and say so (`blocked` when an AC needs it).
+  The job reads the section as `factory/write_scope.py`
   does: each line is blank, the first-line `Repo:` line, or one entry `- <path or glob>` (`* ` and `+ ` also mark
   one; backticks optional; a file is granted by its path, a directory by a trailing slash or `/**`; a backticked `**`
   is every path), optionally followed by one `(note)`. The job does not

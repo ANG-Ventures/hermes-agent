@@ -29,7 +29,7 @@ def _inline_script(lines: int) -> str:
     pytest.param(_inline_script(80), 4, id="table-7k"),
     pytest.param(_inline_script(340), 14, id="table-29k"),
     pytest.param("echo a\n" + "\n" * 1000 + "echo b", 4, id="blank-lines"),
-    pytest.param("`" * 4000 + "\n", 6, id="backticks"),
+    pytest.param("`" * 4000 + "\n", 3, id="backticks"),  # each word was read again from every backtick in it: 6 s
     pytest.param("echo x > .env" + ".a" * 40 + "/b", 2, id="dotted-env-name"),  # doubled with each part
     pytest.param("kill -a " * 12_000 + "\n", 14, id="kills"),
     pytest.param("sudo " * 4000 + "ls\n", 4, id="wrappers"),  # the rest was lexed again from every word: 20 s
@@ -322,3 +322,23 @@ def test_fast_readers_agree_with_the_lexer():
         for pos in range(len(text)):
             assert detection._read_shell_word(text, pos) == _slow_word(text, pos), (text, pos)
             assert detection._scan_dollar_paren_end(text, pos) == _slow_paren_end(text, pos), (text, pos)
+
+
+def test_a_word_read_again_from_inside_gives_the_same_word_and_costs_the_same_steps():
+    """The step budget decides which commands are too complex, so the shortcut must not change what a read costs."""
+    rnd = random.Random(20261224)
+    pieces = ["`", "`", "`a b`", "$(", "$(a)", ")", "${x}", "${", "$", "'", '"', "\\", "word", " ", "\n", ";", "x" * 40]
+    for _ in range(1500):
+        text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 30)))
+        order = rnd.choices(range(len(text)), k=2 * len(text))
+        spent = []
+        for shortcut in (True, False):
+            with parser_budget.parser_budget(text):
+                budget, words = parser_budget.active(), []
+                for pos in order:
+                    if not shortcut:
+                        budget.memo.pop((detection._read_shell_word, text), None)
+                    words.append((detection._read_shell_word(text, pos), budget.remaining))
+            spent.append(words)
+        assert spent[0] == spent[1], repr(text)
+        assert [word for word, _ in spent[0]] == [_slow_word(text, pos) for pos in order], repr(text)

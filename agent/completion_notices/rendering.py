@@ -287,6 +287,21 @@ def _recovery_lines(evt: dict) -> list[str]:
     return lines
 
 
+_INSTANT_DEATH_SECONDS = 10.0
+
+
+def _shared_instant_death(results: list) -> str | None:
+    """The one error every child of a batch died on within ``_INSTANT_DEATH_SECONDS``, else None."""
+    errors = {str(r.get("error") or "").strip() for r in results}
+    if len(results) < 2 or len(errors) != 1 or "" in errors:
+        return None
+    if any(r.get("status") not in ("error", "failed") or r.get("summary") or r.get("auto_resume")
+           or not isinstance(r.get("duration_seconds"), (int, float))
+           or r["duration_seconds"] >= _INSTANT_DEATH_SECONDS for r in results):
+        return None
+    return " ".join(errors.pop().split())
+
+
 def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> str:
     """Consolidated block for a delegate_task fan-out that finished as one unit."""
     results, goals = evt.get("results") or [], evt.get("goals") or []
@@ -315,6 +330,10 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
     # Config-level rejection notice BEFORE the per-task wall — a rejected
     # delegation model fails every task identically and must not stay buried.
     lines += _notice_lines(results)
+    if (death := _shared_instant_death(results)) is not None:
+        slowest = max(r["duration_seconds"] for r in results)
+        lines += ["", f"✗ ALL {len(results)} SUBAGENTS FAILED within {slowest}s on the same error: {death}"]
+        return "\n".join(lines + _failure_recovery_lines(results[0]))
     for r in sorted(results, key=lambda x: x.get("task_index", 0)):
         idx, r_truncated = r.get("task_index", 0), _is_truncated(r)
         r_status, r_summary, r_error = r.get("status", "?"), r.get("summary"), r.get("error")

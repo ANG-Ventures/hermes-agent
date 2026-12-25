@@ -1432,7 +1432,7 @@ def _redecorate_prompt_cache_for_provider(
     elif agent._use_prompt_caching:
         _ensure_cached_system_prompt_static(agent, system_message=system_message)
         static = getattr(agent, "_cached_system_prompt_static", None)
-        from agent.prompt_caching import envelope_tool_part_cache_markers_supported
+        from agent.prompt_caching import envelope_tool_part_cache_markers_supported, session_tail_split_prompt
         plan = build_prompt_cache_plan(
             messages,
             planned_tools,
@@ -1443,7 +1443,7 @@ def _redecorate_prompt_cache_for_provider(
                                           auto=getattr(agent, "_cache_ttl_auto", False)),
             native_anthropic=agent._use_native_cache_layout,
             static_system_prefix=static if isinstance(static, str) else None,
-            session_system_prompt=agent._cached_system_prompt,
+            session_system_prompt=session_tail_split_prompt(agent),
             direct_native_tool_cache=getattr(
                 agent, "_direct_native_anthropic_tool_cache_capability", lambda: False
             )(),
@@ -2705,7 +2705,7 @@ def run_conversation(
                 )
             finally:
                 # t_e2e44436: every exit drops the turn's fork capture; a later fork takes main's path.
-                agent._fork_turn_prefix = None
+                agent._fork_turn_prefix = agent._fork_compacted_prefix = None
                 # Exit paths that skip finalize_turn (which drains and closes) still close steering
                 # (t_2b16f0e6). No drain here: anything already buffered keeps main's behaviour.
                 _close_steer = getattr(agent, "_close_steer", None)

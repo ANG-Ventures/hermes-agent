@@ -164,13 +164,13 @@ async def test_voice_delivery(two_homes, flow, monkeypatch):
             agent = MagicMock()
             steer = agent.steer = MagicMock(return_value=flow != 'decline')  # the gateway wraps agent.steer
             outcome = await runner._resolve_busy_steer_or_redirect(event, 'key', 'steer', agent)
-            assert outcome.steered == (flow != 'decline')
-            text = steer.call_args.args[0]
-            if flow == 'failed_steer':
-                assert 'summary' in text and 'unavailable in this sandbox' in text
-                assert path.name not in text and 'saved at:' not in text and stt.call_count == 2
-                return
-            assert path.name not in text and 'two cartons' in text
+            assert outcome.steered == (flow == 'steer')
+            if flow == 'failed_steer':   # not steered: its queued turn below retries STT
+                steer.assert_not_called()
+                assert stt.call_count == 2
+            else:
+                text = steer.call_args.args[0]
+                assert path.name not in text and 'two cartons' in text
         if flow == 'queued':
             preview = runner._busy_interrupt_text(event)
             assert preview and path.name not in preview and 'summary' in preview
@@ -192,7 +192,8 @@ async def test_voice_delivery(two_homes, flow, monkeypatch):
         return
     assert 'unavailable in this sandbox' in text
     assert path.name not in text and 'saved at:' not in text
-    if flow == 'stt_failure':
+    if flow in ('stt_failure', 'failed_steer'):
         assert 'could not be transcribed' in text
+        assert flow == 'stt_failure' or stt.call_count == 4
     elif flow != 'missing':
         assert 'two cartons' in text and stt.call_count == 1

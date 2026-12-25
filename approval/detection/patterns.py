@@ -1420,20 +1420,48 @@ _WORD_RUN_RE = re.compile(r"[^\s;&|<>()'\"\\$`]*+")
 
 
 def _read_shell_word(command: str, pos: int) -> tuple[int, int, str]:
-    """Read one shell word without executing expansions."""
+    """Read one shell word without executing expansions.
+
+    A word of hundreds of substitutions is read again from each one inside it (every backtick is a command start).
+    A repeat jumps to the end that the first read found and charges the steps it skipped: the step budget decides
+    which commands are too complex, so what a read costs there must not depend on this shortcut."""
     start = end = _skip_shell_whitespace(command, pos)
-    while (end := _next_unquoted_stop(command, end, _WORD_RUN_RE)) < len(command):
+    budget = _parser_budget.active()
+    ends: dict[int, tuple[int, int]] = {}  # offset in a word -> (end of the word, steps to read on from there)
+    if budget is not None:
+        ends = budget.memo.setdefault((_read_shell_word, command), ends)  # ty: ignore[invalid-assignment]  # memo holds any value
+    walked: list[tuple[int, int]] = []  # (offset, steps a repeat takes from it to the next one)
+    rest = 0
+    while True:
+        if budget is not None and (known := ends.get(end)):
+            at, (end, rest) = end, known
+            budget.spend(rest)
+            break
+        at, before = end, budget.remaining if budget is not None else 0
+        end = _next_unquoted_stop(command, end, _WORD_RUN_RE)
+        steps = before - budget.remaining if budget is not None else 0
+        close = None
+        if end >= len(command):
+            rest = steps
+            break
         if command[end] == "`":
             close = _scan_backtick_end(command, end)
+            steps += 1  # what memo() charges for an answer it has
         elif command.startswith("$(", end):
             close = _scan_dollar_paren_end(command, end)
+            steps += 1
         elif command.startswith("${", end):
             close = command.find("}", end + 2) + 1
-        elif command[end] == "$":
-            close = None
-        else:
+        elif command[end] != "$":
+            rest = steps
             break
         end = close or end + 1  # an unterminated substitution is plain text
+        walked.append((at, steps))
+    if walked and budget is not None:
+        ends[at] = (end, rest)
+        for at, steps in reversed(walked):
+            rest += steps
+            ends[at] = (end, rest)
     return (start, end, command[start:end])
 
 

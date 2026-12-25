@@ -63,3 +63,15 @@ def test_a_process_whose_environment_raises_systemerror_is_skipped_not_fatal(tmp
     procs = [_proc(101, _unreadable), _proc(102, lambda: {"HERMES_HOME": str(home)})]
     monkeypatch.setattr(psutil, "process_iter", lambda: procs)
     assert suite_conftest._processes_with_hermes_home_under([tmp_path]) == [102]
+
+
+@pytest.mark.platforms("posix")
+def test_a_process_of_the_real_home_is_passed_over_without_touching_that_home(tmp_path, monkeypatch):
+    # A host that also runs a real gateway or worker: resolving its home mid-test is the guard's TEST BUG.
+    import psutil
+
+    real = suite_conftest._REAL_HERMES_ROOT_CANDIDATES[0] / "cache"
+    procs = [SimpleNamespace(pid=pid, environ=lambda home=home: {"HERMES_HOME": str(home)})
+             for pid, home in ((101, real), (102, tmp_path / "hermes"))]
+    monkeypatch.setattr(psutil, "process_iter", lambda: procs)
+    assert suite_conftest._processes_with_hermes_home_under([tmp_path]) == [102]

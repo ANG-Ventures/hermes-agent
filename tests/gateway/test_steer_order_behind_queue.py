@@ -658,6 +658,81 @@ async def test_image_with_two_voice_clips_one_untranscribed_queues_the_whole_mes
     assert adapter._pending_messages[SK] is msg
 
 
+@pytest.fixture
+def voice_rig(tmp_path, monkeypatch):
+    """The rig with the real STT pipeline; only the provider call is faked (results per clip name)."""
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    runner = GatewayRunner(config=GatewayConfig())
+    adapter = _Adapter()
+    runner.adapters = {Platform.DISCORD: adapter}
+    monkeypatch.setattr(runner, "_should_echo_stt_transcripts", lambda: False)
+    agent = _Agent()
+    runner._session_state(SK).turn.agent = agent
+    results: dict[str, dict] = {}
+    monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio",
+                        lambda path, *_a, **_k: results[path.rsplit("/", 1)[-1]])
+    monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio_local_fallback",
+                        lambda *_a, **_k: {"success": False, "transcript": "", "error": "no local STT"})
+
+    def note(*clips: tuple[str, bytes]) -> MessageEvent:
+        for name, data in clips:
+            (tmp_path / name).write_bytes(data)
+        # Discord fills an empty message with this placeholder: it is what used to be steered.
+        return MessageEvent(text=runner._EMPTY_TEXT_PLACEHOLDER, source=_source(), message_id="v",
+                            message_type=MessageType.VOICE, media_urls=[str(tmp_path / n) for n, _ in clips],
+                            media_types=["audio/ogg"] * len(clips))
+
+    return runner, adapter, agent, results, note
+
+
+_STT_FAILED = {"success": False, "transcript": "", "error": "invalid audio"}
+_STT_EMPTY = {"success": True, "transcript": "  "}
+
+
+def _heard(text: str) -> dict:
+    return {"success": True, "transcript": text}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [_STT_FAILED, _STT_EMPTY], ids=["failed", "empty"])
+async def test_untranscribed_voice_note_queues_and_its_turn_retries_stt(voice_rig, bad):
+    runner, adapter, agent, results, note = voice_rig
+    voice = note(("a.ogg", b"a"))
+    results["a.ogg"] = bad
+    out = await _busy(runner, voice, "steer", agent)
+    assert out.steered is False and agent.steered == []
+    assert adapter._pending_messages[SK] is voice
+    results["a.ogg"] = _heard("check the paddle")       # STT works again when the queued turn runs
+    text, transcripts = await runner._transcribe_pending_audio_event_once(voice)
+    assert transcripts == ["check the paddle"] and "check the paddle" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["a.ogg", "b.ogg"])
+async def test_two_voice_notes_one_untranscribed_queue_together(voice_rig, bad):
+    runner, adapter, agent, results, note = voice_rig
+    voice = note(("a.ogg", b"a"), ("b.ogg", b"b"))
+    results.update({"a.ogg": _heard("first"), "b.ogg": _heard("second"), bad: _STT_FAILED})
+    out = await _busy(runner, voice, "steer", agent)
+    assert out.steered is False and agent.steered == []
+    assert adapter._pending_messages[SK] is voice
+    results.update({"a.ogg": _heard("first"), "b.ogg": _heard("second")})
+    _text_out, transcripts = await runner._transcribe_pending_audio_event_once(voice)
+    assert transcripts == ["first", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", [b"other", b"same"], ids=["two-clips", "one-clip-under-two-paths"])
+async def test_transcribed_voice_notes_still_steer(voice_rig, second):
+    """STT drops a clip repeated under a second path, so one transcript for it is complete."""
+    runner, adapter, agent, results, note = voice_rig
+    results.update({"a.ogg": _heard("first"), "b.ogg": _heard("second")})
+    out = await _busy(runner, note(("a.ogg", b"same"), ("b.ogg", second)), "steer", agent)
+    assert out.steered is True and "first" in agent.steered[0]
+    assert ("second" in agent.steered[0]) == (second == b"other")
+    assert adapter._pending_messages == {}
+
+
 @pytest.mark.asyncio
 async def test_pinned_native_image_mode_queues_the_image_without_auxiliary_vision(rig, monkeypatch, caplog):
     """Prism f49146cc9631: agent.image_input_mode: native means never pre-describe with auxiliary

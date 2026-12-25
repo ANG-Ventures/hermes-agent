@@ -312,6 +312,30 @@ def _has_orphan_tool_calls(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
+def closed_round_prefix(messages: list[dict[str, Any]]) -> Optional[list[dict[str, Any]]]:
+    """A new list of the same rows through the last tool result that leaves no call unanswered, or None."""
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "tool" and not _has_orphan_tool_calls(messages[: idx + 1]):
+            return messages[: idx + 1]
+    return None
+
+
+def fork_cut(parent: Any, history: Any) -> tuple[Optional[list[dict[str, Any]]], bool]:
+    """``(prefix, compacted)``: the rows a fork of *parent* inherits. ``history`` is the caller's ONE read of
+    ``_parent_history`` (the finalizer may clear the capture). Its last finished turn when there is one; else,
+    mid-turn after a compaction that left none, the compacted rows (t_cba09fbc), once a call was served
+    after their capture: before that no cache holds them and the fork would write the whole context cold."""
+    prefix = fork_prefix_messages(history)
+    if prefix:
+        return prefix, False
+    compacted = getattr(parent, "_fork_compacted_prefix", None)
+    on = getattr(parent, "last_served_on", None)   # OpenAI-seat and direct lanes stamp this one
+    served = max(getattr(parent, "last_served_at", None) or 0.0, on[1] if isinstance(on, tuple) else 0.0)
+    if isinstance(compacted, list) and compacted and served >= getattr(parent, "_fork_compacted_at", 0.0):
+        return compacted, True
+    return None, False
+
+
 def _parent_history(parent: Any) -> Any:
     # t_e2e44436: mid-turn, the finished-turn rows the parent's own request is built from (by identity).
     turns = getattr(parent, "_fork_turn_prefix", None)
@@ -400,7 +424,7 @@ def fork_eligible(
         ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)
         if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_for(provider, ttl_s, getattr(parent, "model", None)):
             return False, "warm"
-    prefix = fork_prefix_messages(_parent_history(parent))
+    prefix, _ = fork_cut(parent, _parent_history(parent))
     if not prefix or _has_orphan_tool_calls(prefix):
         return False, "turn_complete"
     if not isinstance(getattr(parent, "_cached_system_prompt", None), str):
@@ -590,7 +614,8 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     # t_e2e44436: read the capture once (the finalizer may clear it); a fork cut from it hides the turn in
     # flight, so its frame says so (#816). The sentence is in the frame, never the cached prefix.
     turns = getattr(parent, "_fork_turn_prefix", None)
-    child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
+    prefix, child._fork_cut_compacted = fork_cut(parent, turns if isinstance(turns, list) else _parent_history(parent))
+    child._fork_history = copy.deepcopy(prefix)
     child._fork_parent_session_id = getattr(parent, "session_id", None)
     from agent.fork_ext.relay_headers import (
         OPENAI_SEAT_PROVIDERS, _on_lane_relay, direct_api_lane, direct_lane_cache_class, fork_seat_lane,
@@ -732,11 +757,14 @@ def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_
 # Spec §5.2 + the v1 autonomous-execution contract (boomerang skill); this exact framing
 # passed the INV-4 gate (AC-5, docs/boomerang-v2/evidence/inv4-probes, 19/20, 0/20).
 def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
-                     turn_in_flight: bool = False, max_iterations: Any = None) -> str:
+                     turn_in_flight: bool = False, max_iterations: Any = None, compacted: bool = False) -> str:
     # t_b32a173f: a fork cut from a mid-turn parent (_busy_fork_parent) is told so; the idle frame
     # is unchanged byte for byte. The sentence is in the frame, never the cached prefix.
     in_flight = ("A turn is in flight in the parent and its content is not visible to you.\n"
                  if turn_in_flight else "")
+    if compacted:   # t_cba09fbc: the cut is inside the turn in flight, so part of it IS above
+        in_flight = ("The turns above stop partway through a turn the parent is still running; its later content is "
+                     "not visible to you. That work is the parent's: do not continue it.\n")
     # The fork's iteration cap: the inherited prompt is the parent's, so the frame (uncached) says it.
     from agent.subagents.progress import iteration_cap_note
     cap_note = iteration_cap_note(max_iterations)
@@ -762,7 +790,8 @@ def fork_run_inputs(child: Any, goal: Any) -> Tuple[Any, Optional[List[Dict[str,
         return goal, None
     frame = build_fork_frame(goal, getattr(child, "_fork_parent_session_id", None), getattr(child, "_delegation_id", None),
                              turn_in_flight=getattr(child, "_fork_turn_in_flight", False) is True,
-                             max_iterations=getattr(child, "max_iterations", None))
+                             max_iterations=getattr(child, "max_iterations", None),
+                             compacted=getattr(child, "_fork_cut_compacted", False) is True)
     return frame, copy.deepcopy(history)
 
 

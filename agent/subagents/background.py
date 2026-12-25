@@ -1891,12 +1891,17 @@ def _launch_kanban_unit(delegation_id: str, record: dict[str, Any], kanban: dict
     the card is unfenced, or the host cannot detach a child and the kill switch is off)."""
     from tools import async_delegation_kanban as _akb
 
+    from hermes_constants import profile_name_for_home
+
     profile_home = _record_profile_home(record) or _registry_path().parent.parent
+    # The home that owns the unit names the profile its worker runs as. The record's own ``profile`` is the
+    # chat's delivery stamp, empty (stored "default") on a gateway launched as a named profile (t_57f23232).
+    owner_profile = profile_name_for_home(profile_home)
     old_attempt = str(record["attempt_id"])
     for delay in (*_KANBAN_LAUNCH_RETRY_DELAYS, None):
         launched = _akb.launch_unit(
             delegation_id=delegation_id, attempt_id=old_attempt, profile_home=Path(profile_home),
-            profile=str(kanban.get("profile") or "default"), goal=str(record.get("goal") or ""),
+            profile=owner_profile, goal=str(record.get("goal") or ""),
             cwd=str(kanban.get("cwd") or ""), session_id=kanban.get("session_id"),
             spawn_fn=kanban.get("spawn_fn"), slot_key=record.get("slot_key"),
             flagship_reason=kanban.get("flagship_reason"))

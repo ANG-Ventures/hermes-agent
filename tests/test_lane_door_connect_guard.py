@@ -57,9 +57,9 @@ def test_private_lan_and_link_local_addresses_are_refused(_no_lane_door_connect,
     _no_lane_door_connect.clear()
 
 
-def test_ec2_metadata_lookup_stays_off_between_tests(monkeypatch):
+def test_ec2_metadata_lookup_stays_off_between_tests(_ec2_metadata_off):
     """A background thread that outlives its test runs AWS detection after the per-test env is restored."""
-    monkeypatch.undo()  # the env a leftover thread sees in the gap before the next test
+    _ec2_metadata_off.undo()  # the env a leftover thread sees in the gap before the next test
     assert os.environ.get("AWS_EC2_METADATA_DISABLED") == "true"
 
 

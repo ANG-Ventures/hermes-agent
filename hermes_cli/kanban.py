@@ -4607,8 +4607,8 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
             tid,
             reason=reason,
             expected_run_id=held_run,
-            operator=operator,
-            operator_kind=getattr(args, "operator_kind", None), merge_main=getattr(args, "merge_main", False),
+            operator=operator, operator_kind=getattr(args, "operator_kind", None),
+            merge_main=getattr(args, "merge_main", False), answer_ok=getattr(args, "answer_ok", False),
             # The coverage comment is written inside the transition's
             # transaction, so a refused send-back rolls it back. ``claimer``
             # authors it; on a parked card it also opens the review run.

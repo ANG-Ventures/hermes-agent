@@ -674,11 +674,14 @@ def test_spawned_worker_is_marked_to_boot_pm_dependencies(_isolated, tmp_path, m
     booted: list = []
     import pm.environments
     monkeypatch.setattr(pm.environments, "activate_dependencies", booted.append)
-    monkeypatch.setattr(dd, "_child_main", lambda job_dir: booted.append(("child_main", job_dir)) or 0)
+    monkeypatch.setattr("tools.delegation_code_pin.pin_code", lambda: "moved")
+    monkeypatch.setattr(dd, "_child_main",
+                        lambda job_dir, code_moved: booted.append(("child_main", job_dir, code_moved)) or 0)
     monkeypatch.setenv(dd.WORKER_BOOT_MARKER, "1")
 
     assert dd.main(["--job", str(tmp_path / "j")]) == 0
     assert booted[0] == dd._RUNTIME_ROOT and booted[1][0] == "child_main", "deps must activate before the run"
+    assert booted[1][2] == "moved", "a refused code pin must reach the child's result"
     assert dd.WORKER_BOOT_MARKER not in os.environ, "the worker's own children must not re-boot"
 
 

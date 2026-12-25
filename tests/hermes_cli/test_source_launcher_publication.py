@@ -620,6 +620,8 @@ def _torn_by_a_killed_merge(tmp_path, monkeypatch):
                       encoding="utf-8", newline="")
     constants.unlink()
     (repo / ".git" / "index.lock").touch()
+    # Under umask 0002 another account's git whose cwd is unreadable may own the lock, and the repair waits.
+    (repo / ".git").chmod(0o755)
     select_generation(repo, "one", "repaired")
     return repo, home, interpreter, pre, original, marker
 

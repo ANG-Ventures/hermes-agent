@@ -208,6 +208,32 @@ def test_local_gate_re_dates_resident_and_growth_times_with_the_lease(lease, cha
     assert allowance == allowed, why     # admitted exactly when MemAvailable covers the charge + the 3 GiB start
 
 
+@pytest.mark.parametrize("cpu_busy, allowed", [(0.70, 1), (0.82, 0)], ids=["room", "no-room"])
+def test_local_gate_re_dates_the_cpu_a_video_edit_hold_already_uses(cpu_busy, allowed, monkeypatch):
+    """Prism 6c2cdfbdaa05: a hold's cpu_seen readings stayed on wall time, read as newer than the monotonic sample, and
+    the gate charged the hold's 8 CPUs in full on top of a cpu_busy that already shows 6 of them. 2 are left to charge:
+    of 32 CPUs, 2 + 1 fit under the 0.90 line at 70% busy (8 + 1 do not) and not at 82%."""
+    from hermes_cli import kanban_headroom
+    from hermes_cli.fleet_placement import placement
+
+    monkeypatch.setattr(klg.time, "time", lambda: WALL)
+    monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
+    monkeypatch.setattr(klg, "sample_psi", lambda: {})
+    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
+    monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
+    monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority(line=0.9)))
+    monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
+    hold = placement.edit_lease("studio", 8.0, 16.0, used=((WALL - 1, 6.0, 16.0),))
+    monkeypatch.setattr(klg, "shared_leases", lambda _: [hold])
+    monkeypatch.setattr(klg, "utilization_context", lambda: {
+        "host": "studio", "need": admission.Estimate(cpus=1.0, ram_gb=3.0), "ceiling": None,
+        "mem_available_gb": 32.0, "mem_total_gb": 64.0,
+        "limits": admission.Limits(unmeasurable=admission.DARWIN_UNMEASURABLE)})
+    gate = klg.LoadGate({"max_spawn_per_tick": 1}, 32)
+    allowance, why = gate.admit(1.0, now=1000.0, running=0, cpu_busy=cpu_busy)
+    assert allowance == allowed, why
+
+
 def test_local_gate_credits_no_resident_reading_newer_than_its_ram_read(monkeypatch):
     """Prism bf9ef2464745 (t_9c0ad011): utilization_context() reads MemAvailable, and ``wall`` (the re-date cutoff)
     was captured after it. A resident reading landing in between was credited against RAM measured before it: 14 GiB

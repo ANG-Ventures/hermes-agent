@@ -131,11 +131,11 @@ def test_no_new_head_is_not_a_handback(sent_back, monkeypatch, scenario):
     assert comments[-1] == f"no new head since {A[:10]}; the send-back stands"
 
 
-def _send_back_again(tid, *, merge_main):
+def _send_back_again(tid, **asked):
     """A later send-back on the same card, its coverage still at head A."""
     with kb.connect() as conn:
         assert kb.request_changes(conn, tid, reason="again", claimer="apollo", coverage=_coverage(A).split(": ", 1)[1],
-                                  merge_main=merge_main)[0]
+                                  **asked)[0]
 
 
 @pytest.mark.parametrize("scenario", ["fold_merge", "fold_same_base"])
@@ -163,6 +163,57 @@ def test_only_the_newest_send_back_can_ask_for_the_merge(sent_back, monkeypatch)
     _send_back_again(sent_back, merge_main=False)
     status, kinds, _ = _complete_as_worker(sent_back, monkeypatch, "fold_merge")
     assert status == "ready" and nh.EVENT in kinds
+
+
+def _review_after_comment(tid, monkeypatch, *, answer_ok, by, scenario="unchanged"):
+    """Send back at head A, comment as ``by`` (None = nobody), hand back through request_review as a slice card."""
+    assert _complete_as_worker(tid, monkeypatch, "new_commit")[0] == "review"
+    _send_back_again(tid, answer_ok=answer_ok)
+    monkeypatch.setattr(kb, "configured_review_policy", lambda: "none")
+    monkeypatch.setattr(kb, "configured_max_review_rounds", lambda: 0)
+    monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS[scenario])
+    with kb.connect() as conn:
+        review_run = kb.latest_run(conn, tid).id
+        run = kb.claim_task(conn, tid).current_run_id
+        other = kb.claim_task(conn, kb.create_task(conn, title="other", assignee="builder")).current_run_id
+        if by is not None:
+            kb.add_comment(conn, tid, by, "main 4.1 s, head 4.0 s: not slower",
+                           run_id={"builder": run, "apollo": review_run, "other_card": other}.get(by))
+        ok, note = kb.request_review(conn, tid, summary=f"answered; {PR}", expected_run_id=run, with_reason=True)
+        assert ok
+        return kb.get_task(conn, tid).status, note
+
+
+@pytest.mark.parametrize("scenario", ["unchanged", "fold_merge"])
+def test_an_answer_the_send_back_accepts_is_a_handback(sent_back, monkeypatch, scenario):
+    """t_f410ff4a: t_76e06664 was asked for timings and "change nothing", answered, and was bounced."""
+    status, note = _review_after_comment(sent_back, monkeypatch, answer_ok=True, by="builder", scenario=scenario)
+    assert status == "review" and "NOT handed back" not in note
+
+
+@pytest.mark.parametrize("by", [None, "apollo", "someone", "other_card"])
+def test_answer_ok_still_needs_the_workers_comment(sent_back, monkeypatch, by):
+    """``apollo`` is the CLI's own send-back comment, bound to the review run; ``someone`` has no run;
+    ``other_card`` is a worker run of a second card (Prism 3c670319bdf9)."""
+    status, note = _review_after_comment(sent_back, monkeypatch, answer_ok=True, by=by)
+    assert status == "ready"
+    assert note.startswith("NOT handed back") and "or post the answer as a card comment" in note
+
+
+def test_a_comment_without_answer_ok_is_not_a_handback(sent_back, monkeypatch):
+    status, note = _review_after_comment(sent_back, monkeypatch, answer_ok=False, by="builder")
+    assert status == "ready"
+    assert note.startswith("NOT handed back") and "answer" not in note
+
+
+def test_a_comment_before_the_send_back_does_not_answer_it(sent_back, monkeypatch):
+    monkeypatch.setattr(nh, "_default_reader", lambda: lambda repo, n, seen: VIEWS["new_commit"])
+    with kb.connect() as conn:
+        run = kb.claim_task(conn, sent_back).current_run_id
+        kb.add_comment(conn, sent_back, "builder", "numbers for the last round", run_id=run)
+        assert kb.complete_task(conn, sent_back, summary=f"r2 {PR}", expected_run_id=run)
+    _send_back_again(sent_back, answer_ok=True)
+    assert _complete_as_worker(sent_back, monkeypatch, "unchanged")[0] == "ready"
 
 
 def test_bounced_run_keeps_the_workers_handoff(sent_back, monkeypatch):

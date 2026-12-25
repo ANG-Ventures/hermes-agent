@@ -406,6 +406,39 @@ def test_due_work_on_a_shared_board_holds_only_a_gateway_that_answers_for_it(
     assert (reason or "").startswith("kanban work on board") if held else reason is None, reason
 
 
+@pytest.mark.parametrize("owner, multiplex, held", [
+    ("default", False, False),  # another gateway runs the default profile's loop
+    ("momus", False, True),     # its own loop: nothing else would wake it
+    ("default", True, True),    # a multiplexer runs the loops of every profile it serves
+])
+def test_an_active_loop_holds_only_a_gateway_that_would_run_it(tmp_path, monkeypatch, owner, multiplex, held):
+    """Real stores: a one-profile gateway was held forever by a /loop in another profile's store."""
+    from cron import scheduler
+    from gateway import run_idle_exit
+    from hermes_cli import loops
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    root = tmp_path / "root"
+    homes = {"default": root, "momus": root / "profiles" / "momus"}
+    homes["momus"].mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(homes["momus"]))
+    token = set_hermes_home_override(str(homes[owner]))
+    try:
+        loops.save_loop("s1", loops.LoopState(prompt="tick", status="active"))
+        assert [sid for sid, _state in loops.list_active_loops()] == ["s1"]
+    finally:
+        reset_hermes_home_override(token)
+    monkeypatch.setattr("gateway.run._cron_tick_profile_homes", lambda config: list(homes.items()))
+    monkeypatch.setattr(run_idle_exit, "_ledger_busy", lambda r: None)
+    monkeypatch.setattr(scheduler, "get_running_job_ids", lambda: set())
+    runner = _idle_runner(tmp_path)
+    runner.config = SimpleNamespace(platforms={}, multiplex_profiles=multiplex)
+    if multiplex:
+        runner.config._runtime_profile_homes = tuple(homes.items())
+    run_sessions_only.enable_sessions_only(runner)
+    reason = run_idle_exit.busy_reason(runner, window=60.0)
+    assert reason == (f"active loop in {homes[owner]}" if held else None)
+
+
 def test_sessions_only_boot_skips_platform_plugin_recovery(monkeypatch):
     from gateway import run_platform_reconcile as reconcile
 

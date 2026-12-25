@@ -18,7 +18,9 @@ import logging
 import secrets
 import time
 from abc import ABC, abstractmethod
-from typing import Optional, Dict
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Iterator, Optional, Dict
 from pathlib import Path
 
 from pm import paths as pm_paths, user_facing
@@ -219,6 +221,21 @@ def _refuse_introduced_json_constant(path: str, content: str,
         "string instead and retry."))
 
 
+# ``(shell, directory)`` inside ``hold_cwd``. A context variable, because threads share one Shell.
+_held_cwd: ContextVar[Optional[tuple["Shell", str]]] = ContextVar("held_cwd", default=None)
+
+
+@contextmanager
+def hold_cwd(shell: "Shell", cwd: str) -> Iterator[None]:
+    """Make ``shell.cwd`` read ``cwd`` for this caller. Tasks share one shell, so another task's ``cd`` could
+    otherwise land between a search and the read checks on what it found."""
+    token = _held_cwd.set((shell, cwd))
+    try:
+        yield
+    finally:
+        _held_cwd.reset(token)
+
+
 class Shell:
     """Backend command transport and path/environment primitives shared by FileOps, Linter, and Searcher.
 
@@ -243,12 +260,15 @@ class Shell:
 
     @property
     def cwd(self) -> str:
-        """Live backend working directory (never cached across commands).
+        """Live backend working directory (never cached across commands, except inside ``hold_cwd``).
 
         Outside named SSH machines, ``run`` prefers the LIVE ``env.cwd`` so a terminal ``cd`` is
         picked up immediately; ``init_cwd`` is only a fallback for envs that don't track cwd
         (using it for every call once made patches "succeed" with a plausible diff while
         landing in the wrong directory)."""
+        held = _held_cwd.get()
+        if held is not None and held[0] is self:
+            return held[1]
         # A shared SSH environment's live cwd may belong to a sibling command.
         if (shell := current_machine_shell.get()) and getattr(self.env, "env_type", None) == "ssh":
             return shell.cwd

@@ -281,8 +281,8 @@ def test_remote_roots_are_normalized_lexically_against_backend_cwd(monkeypatch):
         lambda path: (_ for _ in ()).throw(AssertionError("controller resolution used")),
     )
 
-    relative = _normalized_filename_search_root(env, "repo/../repo", "/controller")
-    absolute = _normalized_filename_search_root(env, "/workspace/repo", "/controller")
+    relative = _normalized_filename_search_root(env, "repo/../repo", env.cwd)
+    absolute = _normalized_filename_search_root(env, "/workspace/repo", env.cwd)
 
     assert relative == "/workspace/repo"
     assert absolute == relative

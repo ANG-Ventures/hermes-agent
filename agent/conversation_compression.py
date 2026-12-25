@@ -3700,8 +3700,8 @@ def _finish_compaction_boundary(
 
     # Rotation-independent flag: the gateway uses it (not an id diff) to re-baseline
     # transcript handling (history_offset=0 + rewrite on the same id) in-place.
-    agent._last_compression_attempt_in_place = compacted_in_place
-    agent._last_compaction_in_place = compacted_in_place
+    agent._last_compression_attempt_in_place = agent._last_compaction_in_place = compacted_in_place
+    agent._fork_compaction_pending = True   # t_cba09fbc: prepare_iteration captures the compacted rows
 
     # Diagnostics only, not provider usage: schema-heavy rough estimates can stay
     # above threshold even after the next real request fits.

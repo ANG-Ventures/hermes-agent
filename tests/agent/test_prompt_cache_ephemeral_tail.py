@@ -6,6 +6,8 @@ re-wrote the skills index on every first call. These tests pin where the breakpo
 that the request still carries the same bytes.
 """
 
+import pytest
+
 from agent.prompt_caching import apply_anthropic_cache_control, strip_anthropic_cache_control
 
 STATIC = "You are Hermes.\n"
@@ -108,3 +110,46 @@ def test_real_agent_keeps_one_split_and_marks_the_session_prompt_on_the_first_ca
         assert "task text" in parts[2]["text"] and "cache_control" in parts[0] and "cache_control" in parts[2]
     assert ["cache_control" in parts[1] for parts in systems] == [True, False, False]
     assert all(str(r).count("cache_control") <= 4 for r in requests)
+
+
+HISTORY = [{"role": "user", "content": "goal"}, {"role": "assistant", "content": "working"},
+           {"role": "user", "content": "more"}, {"role": "assistant", "content": "still"},
+           {"role": "user", "content": "go"}]
+
+
+def _sent_system(sender, provider, native, history):
+    """The system parts a real send path plans for one agent."""
+    from types import SimpleNamespace
+
+    from agent.conversation_loop import _redecorate_prompt_cache_for_provider
+    from agent.turn_request_assembly import plan_request_cache
+
+    agent = SimpleNamespace(
+        provider=provider, model="claude-test", base_url="http://127.0.0.1:9/anthropic", tools=[],
+        _cache_ttl="5m", _cache_ttl_auto=False, _use_prompt_caching=True, _use_native_cache_layout=native,
+        _cached_system_prompt=SESSION, _cached_system_prompt_static=STATIC,
+        _direct_native_anthropic_tool_cache_capability=lambda: False)
+    messages = [{"role": "system", "content": SYSTEM}] + [dict(m) for m in history]
+    if sender == "assembly":
+        return plan_request_cache(agent, messages, []).messages[0]["content"]
+    return _redecorate_prompt_cache_for_provider(agent, messages)[0][0]["content"]
+
+
+@pytest.mark.parametrize("sender", ["assembly", "failover"])
+@pytest.mark.parametrize("provider,native", [
+    ("claude-alr", True), ("claude-alx-4", True), ("custom", True), ("claude-dtlr", False)])
+def test_no_unmarked_system_part_on_an_anthropic_wire_or_relay_route(sender, provider, native):
+    """claude-apx moves an unmarked system part into the latest user message, uncached on every call,
+    and wraps each part on its own: all parts are marked and the split never changes (t_88f71d6b)."""
+    for n in (1, 2, 3, 5):
+        parts = _sent_system(sender, provider, native, HISTORY[:n])
+        assert all("cache_control" in p for p in parts), n
+        assert [p["text"] for p in parts] == [STATIC, SYSTEM[len(STATIC):]], n
+
+
+@pytest.mark.parametrize("value,parts", [(True, 3), (False, 2), ("off", 2)])
+@pytest.mark.parametrize("sender", ["assembly", "failover"])
+def test_session_tail_split_switch_restores_the_two_part_layout(monkeypatch, sender, value, parts):
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly",
+                        lambda: {"prompt_caching": {"session_tail_split": value}})
+    assert len(_sent_system(sender, "openrouter", False, HISTORY)) == parts

@@ -673,13 +673,19 @@ def _live_generated_time(data: dict[str, Any]) -> Optional[float]:
         return None
 
 
+_OWN_REPOS = "github.com/ang-ventures/"
+
+
 def _prefer_in_tree_entry(tree: PluginCatalogEntry, live: PluginCatalogEntry, tree_is_newer: Optional[bool]) -> bool:
     """For one entry present in both sources with a different pin: the newer catalog wins. Newer is
     decided by the checkout's catalog commit time vs the doc's ``generated_at`` when both resolve;
     otherwise by the entries' ``version`` labels when both parse; otherwise the live doc wins (a release
-    install's in-tree copy is frozen at release time)."""
+    install's in-tree copy is frozen at release time). Fork: an entry this checkout pins to one of our own
+    repos always wins, because the published doc never carries it."""
     if tree.sha == live.sha:
         return False
+    if _normalize_repo(tree.repo).startswith(_OWN_REPOS):
+        return True
     if tree_is_newer is not None:
         return tree_is_newer
     if tree.version and live.version:

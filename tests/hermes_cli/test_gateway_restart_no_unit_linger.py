@@ -124,6 +124,8 @@ def test_detached_restart_all_never_runs_the_host_gateway_in_the_caller(monkeypa
     monkeypatch.setattr(gw, "_refuse_from_inside_gateway", lambda *a, **k: None)
     monkeypatch.setattr(gw, "_dispatch_all_via_service_manager_if_s6", lambda verb: False)
     monkeypatch.setattr(gw, "_host_multiplexer_for_all_verb", lambda: None)
+    # In a container this asks `systemctl` through subprocess.run, which the Popen stand-in below cannot serve.
+    monkeypatch.setattr(gw, "supports_systemd_services", lambda: False)
     monkeypatch.setattr(gw, "_stop_installed_service", lambda system: False)
     monkeypatch.setattr(gw, "kill_gateway_processes", lambda **k: 1)
     monkeypatch.setattr(gw, "_wait_for_gateway_exit", lambda **k: None)

@@ -277,3 +277,34 @@ def test_common_statuses_alone_never_reach_the_threshold():
     r1 = kov.features("grok down", "426 on grok since 18:00")
     r2 = kov.features("grok client", "426 on grok after the bump")
     assert kov.score_pair(r1, r2)[0] >= kov.OVERLAP_THRESHOLD
+
+
+@pytest.mark.parametrize("unit", ["a.", "a-", "a./"])
+def test_features_is_bounded_on_one_long_word(unit):
+    """t_3b7d4023: 100k chars of "a.a.a." took 85 s in the PR-ref scan."""
+    body = unit * (100_000 // len(unit))
+    start = time.process_time()
+    kov.features("title", body)
+    assert time.process_time() - start < 5.0
+
+
+def test_pr_ref_keeps_the_longest_github_name():
+    repo = "r" * 100
+    assert kov.features("", f"see {'o' * 39}/{repo}#12")["refs"] == {f"pr:{repo}#12"}
+
+
+def test_status_lane_pairs_is_bounded_on_one_repetitive_line():
+    line = "502 grok " * (100_000 // 9)
+    start = time.process_time()
+    assert kov._status_lane_pairs(line) == {("502", "grok")}
+    assert time.process_time() - start < 2.0
+
+
+@pytest.mark.parametrize("gap, paired", [(116, True), (117, False)])
+def test_status_lane_span_edges(gap, paired):
+    """Starts exactly 120 chars apart pair up, 121 do not, in either order."""
+    after = "502" + " " * (gap + 1) + "grok"
+    before = "grok" + " " * gap + "502"
+    want = {("502", "grok")} if paired else set()
+    assert kov._status_lane_pairs(after) == want
+    assert kov._status_lane_pairs(before) == want

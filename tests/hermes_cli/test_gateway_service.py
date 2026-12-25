@@ -530,6 +530,8 @@ class TestGatewayStopCleanup:
         kill_calls = []
 
         monkeypatch.setattr(gateway_cli, "systemd_stop", lambda system=False: service_calls.append("stop"))
+        # Not the host's process table: another gateway there may belong to the real home.
+        monkeypatch.setattr(gateway_cli, "find_gateway_pids", lambda *args, **kwargs: [])
         monkeypatch.setattr(
             gateway_cli,
             "kill_gateway_processes",

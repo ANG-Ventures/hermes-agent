@@ -61,9 +61,12 @@ def check(v):
 
     if source not in ("any", "heading", "inferred") or (source == "heading" and not scope):
         raise ValueError(f"scope {scope!r} from {source!r}: an empty declared scope reads as unrestricted")
-    if kind == "scope" and source != "any" and "src/declared.py" not in scope:
+    # "inferred" finds the path too, as prose: then the heading itself was ignored
+    if kind == "scope" and source != "any" and (source != "heading" or "src/declared.py" not in scope):
         raise ValueError(f"the declared path is not in the scope: {scope!r} from {source!r}")
-    if kind == "requires" and ("gpu" not in words or not any(r.cap == "gpu" for r in reqs)):
+    # a soft or sniffed gpu requirement does not bind placement
+    if kind == "requires" and ("gpu" not in words or not any(
+            r.cap == "gpu" and r.strength == khc.HARD and r.matched_by == khc.DECLARED for r in reqs)):
         raise ValueError(f"`requires: gpu` was lost: {words!r}")
     if kind == "host" and host != "gpu-box":
         raise ValueError(f"`host: gpu-box` was lost: {host!r}")

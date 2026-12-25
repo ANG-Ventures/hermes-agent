@@ -30,6 +30,7 @@ import logging
 import re
 import subprocess
 import sys
+from bisect import bisect_left, bisect_right
 from typing import Iterable, Optional
 
 _log = logging.getLogger(__name__)
@@ -78,7 +79,9 @@ LANE_TOKENS = frozenset({
 _STATUS_RE = re.compile(r"(?<![\w.:#/$-])([45]\d\d)(?![\w%]|\.\d)")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _LANE_WORD_RE = re.compile(r"[a-z][a-z0-9]*")
-_PR_REF_RE = re.compile(r"\b([A-Za-z0-9][\w.-]*(?:/[\w.-]+)?)#(\d{1,6})\b")
+# Names are capped at GitHub's 100 chars: uncapped, "a.a.a..." is rescanned to
+# its end from every "a" (100k chars took 85 s).
+_PR_REF_RE = re.compile(r"\b([A-Za-z0-9][\w.-]{0,99}(?:/[\w.-]{1,100})?)#(\d{1,6})\b")
 _PR_URL_RE = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 _CARD_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
 # 7-40 hex with at least one digit and one letter; not part of a card id.
@@ -159,10 +162,12 @@ def _status_lane_pairs(text: str) -> set[tuple[str, str]]:
             (m.start(), m.group(0)) for m in _LANE_WORD_RE.finditer(low)
             if m.group(0) in LANE_TOKENS
         ]
+        lane_starts = [lpos for lpos, _ in lanes]
         for spos, status in statuses:
-            for lpos, lane in lanes:
-                if abs(spos - lpos) <= _STATUS_LANE_SPAN:
-                    pairs.add((status, lane))
+            # Only the lanes inside the span: all of them is quadratic in the line.
+            first = bisect_left(lane_starts, spos - _STATUS_LANE_SPAN)
+            last = bisect_right(lane_starts, spos + _STATUS_LANE_SPAN)
+            pairs.update((status, lane) for _, lane in lanes[first:last])
     return pairs
 
 

@@ -22,6 +22,29 @@
     ]
   },
   {
+    "feature": "Claude relay lanes read the previous prompt back from cache on every request, end to end (agent request assembly, relay system relocation, provider cache rule)",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_relay_cache_readback.py"
+    ],
+    "paths": [
+      "agent/prompt_caching.py",
+      "agent/turn_request_assembly.py",
+      "agent/conversation_loop.py",
+      "agent/anthropic_message_convert.py",
+      "agent/anthropic_adapter.py"
+    ],
+    "why": "2026-12-23, parity merge #1312: a three-part system split left the skills index without a cache marker; the relay moves an unmarked system part into the latest user message, so ~43k tokens per call were re-sent uncached and real_miss on claude-alr went from under 2% to 12.7%. No unit test saw it because each side was right alone. A red here means a prompt layout change costs cache on the relay lanes: fix the sender, do not lower FLOOR. Card t_c3902c1d.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_relay_cache_readback.py (RED-proven t_c3902c1d: red on 44c11209411, green on its parent 82f2edfcfe5)"
+  },
+  {
     "feature": "wake headers name their kind from producer metadata: '🔔 kanban wake · review · t_X', '🔔 goal wake · check-in 1/3', loop/delegation/process/restart/watcher/heartbeat/webhook; the card id comes only from card_id metadata, never the wake text",
     "tests": [
       "tests/fork_canaries/test_fork_canary_wake_kind_headers.py",
@@ -8165,5 +8188,27 @@
     "surfaces": [
       "gateway"
     ]
+  },
+  {
+    "feature": "Anthropic-wire routes and Claude relay lanes send the system prompt as two marked parts on every call (static prefix, session rest + ephemeral tail); prompt_caching.session_tail_split: false does it on every route",
+    "tests": [
+      "tests/agent/test_prompt_cache_ephemeral_tail.py::test_no_unmarked_system_part_on_an_anthropic_wire_or_relay_route",
+      "tests/agent/test_prompt_cache_ephemeral_tail.py::test_session_tail_split_switch_restores_the_two_part_layout"
+    ],
+    "paths": [
+      "agent/prompt_caching.py",
+      "agent/turn_request_assembly.py",
+      "agent/conversation_loop.py"
+    ],
+    "why": "2026-12-23, parity merge #1312: upstream's three-part system split leaves the session part unmarked from the second message on. claude-apx moves an unmarked system entry into the latest user message, so every claude-alr call re-sent the skills index (~43k tokens) uncached; lane real_miss went from under 2% to 12.7%. On a merge keep session_tail_split_prompt() at BOTH senders (plan_request_cache and _redecorate_prompt_cache_for_provider). Card t_88f71d6b.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway",
+      "cron"
+    ],
+    "proposed_canary": "the two tests above (RED-proven t_88f71d6b: session_system_prompt=agent._cached_system_prompt restored at the two senders)"
   }
 ]

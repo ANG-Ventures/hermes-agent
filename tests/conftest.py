@@ -692,7 +692,7 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     #     (e.g. provider auto-detect, status command, cron run_job) burns
     #     ~2s waiting for the metadata service at 169.254.169.254 to time
     #     out. Tests don't run on EC2 — IMDS is always unreachable here.
-    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    #     (AWS_EC2_METADATA_DISABLED itself: _ec2_metadata_off below.)
     monkeypatch.setenv("AWS_METADATA_SERVICE_TIMEOUT", "1")
     monkeypatch.setenv("AWS_METADATA_SERVICE_NUM_ATTEMPTS", "1")
     # On-demand extras (pm.sync_venv) install mid-test-run by design —
@@ -788,6 +788,15 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # the generic credential-shaped env-var filter above.
     monkeypatch.delenv("GMI_API_KEY", raising=False)
     monkeypatch.delenv("GMI_BASE_URL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _ec2_metadata_off(_hermetic_environment):
+    """AWS_EC2_METADATA_DISABLED for this test, on a MonkeyPatch of its own: a test can undo it without
+    undoing the home and live-system guards that share the ``monkeypatch`` fixture."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        yield patch
 
 
 @pytest.fixture(autouse=True)
@@ -2370,7 +2379,9 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
         return []
     import psutil
 
-    resolved = [Path(r).resolve() for r in roots if r]
+    # Compared as text, against each root as given and as resolved: another process's home may be the
+    # real one, which nothing here may touch (the home-I/O guard refuses even resolving it mid-test).
+    spellings = {spelling for r in roots if r for spelling in (Path(os.path.abspath(r)), Path(r).resolve())}
     me = os.getpid()
     found = []
     for proc in psutil.process_iter():
@@ -2384,11 +2395,8 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
             continue
         if not home:
             continue
-        try:
-            path = Path(home).resolve()
-        except (OSError, ValueError):
-            continue
-        if any(path == root or path.is_relative_to(root) for root in resolved):
+        path = Path(os.path.normpath(home))
+        if any(path.is_relative_to(root) for root in spellings):
             found.append(proc.pid)
     return found
 

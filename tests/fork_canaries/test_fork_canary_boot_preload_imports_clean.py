@@ -5,7 +5,9 @@ NameError: name 'HermesCLI' is not defined``. A bare annotation named a ``TYPE_C
 Python 3.11, which evaluates annotations when the ``def`` runs; CI runs 3.14, which does not, so CI was green.
 
 The probe imports the tree in a fresh interpreter. From 3.14 on it also evaluates each annotation right before its
-``def``, where 3.11 does. An absent optional extra is a skip, not a failure.
+``def``, where 3.11 does. An absent optional extra is a skip, not a failure. Only a module with a deferred annotation
+is parsed and rewritten; the others load from ordinary bytecode, because compiling the whole tree again took most of
+the 60 s limit.
 
 RED: unquote ``cli: "HermesCLI"`` in ``tui_gateway/slash_worker.py::_run_for_surface``.
 """
@@ -19,51 +21,57 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _PROBE = r'''
-import ast, json, sys, threading
+import __future__
+import ast, gc, json, os, sys, threading
 from importlib.machinery import SourceFileLoader
 
-root, cache = sys.argv[1:3]
-sys.pycache_prefix = cache  # no bytecode compiled without the rewrite
+gc.disable()  # a short-lived import run: collections only rescan the growing module graph
+root = sys.argv[1]
 
 
-class Eager(ast.NodeTransformer):
-    """Annotations of a def or a class/module variable as plain expressions at the place 3.11 evaluates them."""
-
-    def _def(self, node):
-        in_function, self.in_function = self.in_function, True
-        self.generic_visit(node)
-        self.in_function = in_function
-        a = node.args
-        args = [*a.posonlyargs, *a.args, *a.kwonlyargs, *filter(None, (a.vararg, a.kwarg))]
-        notes = [x.annotation for x in args if x.annotation] + ([node.returns] if node.returns else [])
-        return [ast.copy_location(ast.Expr(n), n) for n in notes] + [node]
-
-    visit_FunctionDef = visit_AsyncFunctionDef = _def
-
-    def visit_ClassDef(self, node):
-        in_function, self.in_function = self.in_function, False
-        self.generic_visit(node)
-        self.in_function = in_function
-        return node
-
-    def visit_AnnAssign(self, node):
-        return node if self.in_function else [node, ast.copy_location(ast.Expr(node.annotation), node)]
+def first_party(path):
+    return path.startswith(root) and f"{os.sep}site-packages{os.sep}" not in path
 
 
-def source_to_code(self, data, path, *, _optimize=-1, _real=SourceFileLoader.source_to_code):
-    if not str(path).startswith(root):
-        return _real(self, data, path)
-    tree = ast.parse(data, path)
-    if any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
-           and any(x.name == "annotations" for x in n.names) for n in tree.body):
-        return _real(self, data, path)
-    rewrite = Eager()
-    rewrite.in_function = False
-    return compile(ast.fix_missing_locations(rewrite.visit(tree)), path, "exec", dont_inherit=True)
+def evaluated(body, in_function=False):
+    """``body`` with the annotations of each def and class/module variable as expressions where 3.11 evaluates them."""
+    out = []
+    for node in body:
+        notes = []
+        is_def = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if is_def:
+            a = node.args
+            args = [*a.posonlyargs, *a.args, *a.kwonlyargs, *filter(None, (a.vararg, a.kwarg))]
+            notes = [x.annotation for x in args if x.annotation] + ([node.returns] if node.returns else [])
+        inside = is_def or (in_function and not isinstance(node, ast.ClassDef))
+        for field in ("body", "orelse", "finalbody"):
+            if getattr(node, field, None):
+                setattr(node, field, evaluated(getattr(node, field), inside))
+        for part in (*getattr(node, "handlers", ()), *getattr(node, "cases", ())):
+            part.body = evaluated(part.body, inside)
+        out += [ast.copy_location(ast.Expr(n), n) for n in notes] + [node]
+        if isinstance(node, ast.AnnAssign) and not in_function:
+            out.append(ast.copy_location(ast.Expr(node.annotation), node))
+    return out
+
+
+def annotated(code):
+    """Whether 3.14 deferred an annotation anywhere in ``code``."""
+    return code.co_name == "__annotate__" or any(annotated(c) for c in code.co_consts if hasattr(c, "co_consts"))
+
+
+def get_code(self, fullname, _real=SourceFileLoader.get_code):
+    code, path = _real(self, fullname), self.get_filename(fullname)
+    # Under the __future__ import 3.11 does not evaluate annotations either.
+    if not first_party(path) or code.co_flags & __future__.annotations.compiler_flag or not annotated(code):
+        return code
+    tree = ast.parse(self.get_data(path), path)
+    tree.body = evaluated(tree.body)
+    return compile(tree, path, "exec", dont_inherit=True)  # never written to a bytecode cache
 
 
 if sys.version_info >= (3, 14):
-    SourceFileLoader.source_to_code = source_to_code
+    SourceFileLoader.get_code = get_code
 sys.path.insert(0, root)
 from gateway import boot_preload
 
@@ -80,7 +88,7 @@ def test_every_preloaded_module_imports_with_annotations_evaluated(tmp_path):
     home = tmp_path / ".hermes"
     home.mkdir()
     proc = subprocess.run(
-        [sys.executable, "-c", _PROBE, str(REPO_ROOT) + os.sep, str(tmp_path / "pycache")],
+        [sys.executable, "-c", _PROBE, str(REPO_ROOT) + os.sep],
         capture_output=True, text=True, timeout=300, cwd=tmp_path, check=False,
         env={**os.environ, "HOME": str(tmp_path), "HERMES_HOME": str(home)})
     assert proc.returncode == 0, proc.stderr[-3000:]

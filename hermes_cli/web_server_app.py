@@ -4,11 +4,15 @@ from contextlib import asynccontextmanager
 import asyncio
 import logging
 import threading
+import time
 
 from fastapi import FastAPI
 from hermes_cli.pty_session import run_reaper
 
 logger = logging.getLogger("hermes_cli.web_server")
+
+# How long after its start the free-tier bootstrap may still hold up a shutdown (it takes well under a second).
+_BOOTSTRAP_JOIN_SECONDS = 2.0
 
 
 def _unlink_pty_markers(app: FastAPI) -> None:
@@ -151,7 +155,8 @@ async def standalone_lifespan(app: "FastAPI"):
     # record (bounded) instead.
     from hermes_cli.free_tier_bootstrap import start_background_bootstrap
 
-    start_background_bootstrap()
+    bootstrap_thread = start_background_bootstrap()
+    bootstrap_join_by = time.monotonic() + _BOOTSTRAP_JOIN_SECONDS
 
     # Shared-checkout admission hold (gateway/checkout_admission.py). Only
     # when config.yaml enables it for kind "serve": install the RPC gate and
@@ -216,6 +221,11 @@ async def standalone_lifespan(app: "FastAPI"):
             logger.warning("managed local runtime shutdown failed", exc_info=True)
         if desktop_owned:
             _terminate_desktop_managed_gateway()
+        # Last, so it delays no other teardown. Counted from the thread's start: an app that stops right after
+        # boot waits for it, one that ran longer than that with the thread stuck does not wait at all. Off the
+        # loop, because the thread's setup.ready broadcast may need the loop to finish.
+        if bootstrap_thread.is_alive() and (left := bootstrap_join_by - time.monotonic()) > 0:
+            await asyncio.to_thread(bootstrap_thread.join, left)
 
 
 @asynccontextmanager
