@@ -483,8 +483,14 @@ def _refresh_resolved_tail_orphans(history: Any, reloaded: Any) -> Any:
 
 def _apply_reloaded_history(
     admission: TurnLeaseAdmission, conversation_history: Any, reloaded: Any, *,
-    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str],
+    reload_needed: bool, durable: Any, adoption: Any, stale_orphan_ids: set[str], inherited: Any = None,
 ) -> None:
+    if reload_needed and isinstance(inherited, list) and inherited:
+        # A fork child's session holds its own rows only, never the parent's it runs over (t_13875be7): a
+        # reload replaces the child's rows after the inherited ones, and an empty one replaces nothing.
+        if not reloaded:
+            return
+        reloaded = [*(conversation_history or [])[:len(inherited)], *reloaded]
     if reload_needed:
         if durable or reloaded or adoption:
             from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
@@ -654,6 +660,7 @@ def admit_durable_turn_lease(
         _apply_reloaded_history(
             admission, conversation_history, reloaded,
             reload_needed=reload_needed, durable=durable, adoption=adoption, stale_orphan_ids=stale_orphan_ids,
+            inherited=getattr(agent, "_fork_history", None),
         )
         lease.build_threads()
     except BaseException:
