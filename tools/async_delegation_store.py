@@ -36,6 +36,11 @@ from agent.subagents.runner_output import (
     isinstance_safe,
 )
 from hermes_constants import get_hermes_home
+from tools.delegation_store import spill
+from tools.delegation_store.sidecars import (
+    PLACEMENT_KEYS, fsync_directory, prepare_sidecar_dir, preview, preview_execution, preview_result, preview_source,
+    read_offloaded_record, sidecar_body, sidecar_path, write_sidecar,
+)
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -442,7 +447,7 @@ def _write(path: Path, registry: dict[str, Any]) -> None:
             record["integrity"] = _sha256_hex(canonical)
             written[delegation_id] = (record["integrity"], canonical)
     try:
-        atomic_json_write(path, registry, mode=0o600)
+        atomic_json_write(path, registry, mode=0o600, indent=None)
     except BaseException:
         _invalidate_cache(path)
         raise
@@ -767,36 +772,6 @@ def _compact_terminal_result(record: dict[str, Any], now: float, *, dry_run: boo
     return changed
 
 
-# errnos meaning "this platform/filesystem cannot fsync a directory", not an I/O failure.
-_DIR_FSYNC_UNSUPPORTED = frozenset(
-    e for e in (getattr(errno, n, None) for n in ("EINVAL", "ENOTSUP", "EOPNOTSUPP", "EBADF"))
-    if e is not None)
-
-
-def _fsync_directory(directory: Path) -> bool:
-    """fsync ``directory`` so a rename inside it is durable. True when synced or when the platform
-    cannot fsync a directory at all (Windows, EINVAL/ENOTSUP); False on any real error (EIO...)."""
-    if os.name == "nt":
-        return True
-    try:
-        dir_fd = os.open(directory, os.O_RDONLY)
-    except OSError as exc:
-        if exc.errno in _DIR_FSYNC_UNSUPPORTED:
-            return True
-        logger.warning("could not open %s to fsync it", directory, exc_info=True)
-        return False
-    try:
-        os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno in _DIR_FSYNC_UNSUPPORTED:
-            return True
-        logger.warning("directory fsync failed for %s", directory, exc_info=True)
-        return False
-    finally:
-        os.close(dir_fd)
-    return True
-
-
 def _backup_before_first_compaction(path: Path) -> bool:
     """One-time ``<registry>.pre-compact-<ts>`` copy (0600) of the file as it was on disk.
 
@@ -810,7 +785,7 @@ def _backup_before_first_compaction(path: Path) -> bool:
         if any(path.parent.glob(f"{path.name}.pre-compact-*")):
             # A leftover name proves no durable directory entry (crash before the dir fsync, or a
             # failed unlink on the EIO path): re-sync and require success (Prism 0bd3c496e10a).
-            return _fsync_directory(path.parent)
+            return fsync_directory(path.parent)
         if not path.exists():
             return False
         backup = path.with_name(f"{path.name}.pre-compact-{int(time.time())}")
@@ -822,7 +797,7 @@ def _backup_before_first_compaction(path: Path) -> bool:
             os.fsync(out.fileno())
         os.replace(tmp, backup)
         tmp = None
-        if not _fsync_directory(path.parent):
+        if not fsync_directory(path.parent):
             # The rename is not durable: unpublish it so no later run trusts a backup that may
             # vanish on crash, and compact nothing (Prism 101f4851d89a).
             try:
@@ -849,93 +824,83 @@ def _backup_before_first_compaction(path: Path) -> bool:
 #: holder loads, and every writer rewrites + fsyncs, the WHOLE registry, so one 6 MB record taxes
 #: every dispatch in every gateway sharing the profile.
 OFFLOAD_RECORD_BYTES = 32 * 1024
-#: Characters kept of each offloaded free-text field (summary, error, context).
-OFFLOAD_PREVIEW_CHARS = 2000
+#: Above this registry size ``shrink_registry`` moves every settled body over ``SHRINK_RECORD_BYTES`` out.
+#: 256 full records of ~22 KB were an 8.7 MB file that every state change rewrote (t_d9505bf9).
+SHRINK_REGISTRY_BYTES = 1_000_000
+SHRINK_RECORD_BYTES = 8 * 1024
 #: Records offloaded per locked write; the rest wait for the next one. Each costs two fsyncs under the
 #: registry lock, and in a busy gateway 44 at once held it for 9 s against a 5 s lock wait (t_ea364620).
 MAX_OFFLOADS_PER_WRITE = 4
-_SIDECAR_ID_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
+def _trim_offloaded(record: dict[str, Any]) -> None:
+    """Reduce a record whose full body is in its sidecar to identity + previews, in place."""
+    terminal = record.get("terminal")
+    if isinstance(terminal, dict):
+        if "result" in terminal:
+            terminal["result"] = preview_result(terminal["result"])
+        if "error" in terminal:
+            terminal["error"] = preview(terminal["error"])
+    record["source"] = preview_source(record.get("source"))
+    record["execution"] = preview_execution(record.get("execution"))
+    for event in record.get("outbox") or []:
+        _compact_delivered_event(record, event)
 
 
-def sidecar_dir(path: Path) -> Path:
-    """Where offloaded record bodies live: ``<registry>.sidecars/`` next to the registry."""
-    return path.with_name(f"{path.name}.sidecars")
+def _stub_record(record: dict[str, Any], path: Path, target: Path, body: bytes) -> None:
+    """Trim ``record`` in place; ``target`` already holds ``body``, the full record."""
+    _trim_offloaded(record)
+    record["offloaded"] = {
+        "sidecar": str(target.relative_to(path.parent)),
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "bytes": len(body),
+    }
 
 
-def _sidecar_path(path: Path, delegation_id: str) -> Path:
-    safe = _SIDECAR_ID_UNSAFE.sub("_", str(delegation_id))[:200] or "_"
-    return sidecar_dir(path) / f"{safe}.json"
+def shrink_registry(path: Path) -> int:
+    """Move the bodies of settled records out of a registry over ``SHRINK_REGISTRY_BYTES``; how many moved.
 
-
-def read_offloaded_record(path: Path, record: dict[str, Any]) -> dict[str, Any] | None:
-    """The full record an ``offloaded`` stub points at, or None (missing / hash mismatch)."""
-    marker = record.get("offloaded") if isinstance(record, dict) else None
-    if not isinstance(marker, dict) or not isinstance(marker.get("sidecar"), str):
-        return None
+    Runs BEFORE a caller takes the lock. The sidecars are written and fsynced without it; the lock is held
+    once, to swap in the stubs of the records that did not change meanwhile. Sidecars are named by content,
+    so two processes shrinking at once never overwrite each other's body. Best effort: never raises."""
     try:
-        raw = (path.parent / marker["sidecar"]).read_bytes()
-    except OSError:
-        return None
-    if hashlib.sha256(raw).hexdigest() != marker.get("sha256"):
-        return None
-    try:
-        full = json.loads(raw.decode("utf-8"))
-    except ValueError:
-        return None
-    return full if isinstance(full, dict) else None
-
-
-def _preview(value: Any) -> Any:
-    if isinstance(value, str) and len(value) > OFFLOAD_PREVIEW_CHARS:
-        return value[:OFFLOAD_PREVIEW_CHARS] + f"... [{len(value) - OFFLOAD_PREVIEW_CHARS} chars offloaded]"
-    return value
-
-
-#: What a batch result says about children that fell back from the pool to this host (delegate_pool_placement).
-PLACEMENT_KEYS = ("placement_warning", "local_fallbacks")
-_PREVIEW_CHILD_FIELDS = ("task_index", "status", "summary", "error", "model", "role", "goal",
-                         "exit_reason", "api_calls", "duration_seconds", "placement")
-_PREVIEW_RESULT_FIELDS = ("status", "summary", "error", "exit_reason", "api_calls",
-                          "duration_seconds", "total_duration_seconds", "model", *PLACEMENT_KEYS)
-
-
-def _preview_result(result: Any) -> Any:
-    """``terminal.result`` reduced to its scalar facts + per-child previews (still a dict, so
-    canonical_terminal accepts it)."""
-    if not isinstance(result, dict):
-        return result
-    out = {k: _preview(result[k]) for k in _PREVIEW_RESULT_FIELDS if k in result}
-    children = result.get("results")
-    if isinstance(children, list):
-        out["results"] = [
-            {k: _preview(child[k]) for k in _PREVIEW_CHILD_FIELDS if k in child}
-            if isinstance(child, dict) else None
-            for child in children
-        ]
-    out["preview"] = True
-    return out
-
-
-def _preview_source(source: Any) -> Any:
-    """``source`` without the materialized prefill (the inherited parent transcript) and with
-    bounded free text. Only a settled record is offloaded: nothing re-dispatches it."""
-    if not isinstance(source, dict):
-        return source
-    out = dict(source)
-    if "shared_context" in out:
-        out["shared_context"] = _preview(out["shared_context"])
-    tasks = out.get("tasks")
-    if isinstance(tasks, list):
-        slim = []
-        for task in tasks:
-            if isinstance(task, dict):
-                task = {k: v for k, v in task.items() if k != "materialized_prefill_messages"}
-                for key in ("context", "goal"):
-                    if key in task:
-                        task[key] = _preview(task[key])
-            slim.append(task)
-        out["tasks"] = slim
-    return out
+        if path.stat().st_size < SHRINK_REGISTRY_BYTES:
+            return 0
+        registry = _load(path, allow_invalid_records=True)  # replaced atomically, so readable unlocked
+        invalid = set(registry.get("_invalid_record_ids", []))
+        moved: dict[str, tuple[str, Path, bytes]] = {}
+        for delegation_id, record in registry["records"].items():
+            # A cancelled record without ``terminal`` keeps its body: salvage sweeps still read it.
+            if (delegation_id in invalid or not isinstance(record, dict) or "offloaded" in record
+                    or record.get("state") not in _TERMINAL_STATES
+                    or not isinstance(record.get("terminal"), dict) or _terminal_pending(record)):
+                continue
+            body = sidecar_body(record)
+            if body is not None and len(body) > SHRINK_RECORD_BYTES:
+                name = f"{delegation_id}.{hashlib.sha256(body).hexdigest()[:16]}"
+                moved[delegation_id] = (record["integrity"], sidecar_path(path, name), body)
+        if not moved or not _backup_before_first_compaction(path) or not prepare_sidecar_dir(path):
+            return 0
+        moved = {rid: item for rid, item in moved.items() if write_sidecar(item[1], item[2])}
+        done = 0
+        with locked_registry(path=path) as registry:
+            invalid = set(registry.get("_invalid_record_ids", []))
+            for delegation_id, record in registry["records"].items():
+                if delegation_id not in invalid and isinstance(record, dict) and "offloaded" in record:
+                    _trim_offloaded(record)  # a stub from before the previews were this short
+            for delegation_id, (integrity, target, body) in moved.items():
+                record = registry["records"].get(delegation_id)
+                if (delegation_id not in invalid and isinstance(record, dict)
+                        and record.get("integrity") == integrity):
+                    _stub_record(record, path, target, body)
+                    done += 1
+                else:  # changed, pruned or already moved: unlinked after the write unless referenced
+                    registry.setdefault(_SIDECAR_UNLINKS_KEY, []).append(str(target))
+        logger.info("async_delegation_registry_shrunk records=%d bytes=%d path=%s", done, path.stat().st_size, path)
+        return done
+    except FileNotFoundError:
+        return 0
+    except Exception:
+        logger.warning("async_delegation_registry_shrink_failed path=%s", path, exc_info=True)
+        return 0
 
 
 def _offload_oversized(registry: dict[str, Any], path: Path, deferred: set[str] | None = None) -> int:
@@ -951,67 +916,20 @@ def _offload_oversized(registry: dict[str, Any], path: Path, deferred: set[str] 
                 or "offloaded" in record
                 or record.get("state") not in _TERMINAL_STATES or _terminal_pending(record)):
             continue
-        try:
-            # ensure_ascii=True: pure ASCII escapes a lone surrogate too, so the strict UTF-8
-            # read in read_offloaded_record always decodes what was written (Prism).
-            body = json.dumps(record, sort_keys=True, separators=(",", ":"),
-                              ensure_ascii=True).encode("ascii")
-        except (TypeError, ValueError):
-            continue
-        if len(body) > OFFLOAD_RECORD_BYTES:
+        body = sidecar_body(record)
+        if body is not None and len(body) > OFFLOAD_RECORD_BYTES:
             if len(big) < MAX_OFFLOADS_PER_WRITE:
                 big.append((str(delegation_id), record, body))
             elif deferred is not None:
                 deferred.add(str(delegation_id))
-    if not big or not _backup_before_first_compaction(path):
-        return 0
-    # The sidecar directory's own entry in the registry's parent must be durable before any stub
-    # replaces a full record; otherwise a crash can lose the directory and every body in it.
-    try:
-        sidecar_dir(path).mkdir(mode=0o700, exist_ok=True)
-    except OSError:
-        logger.warning("async_delegation_offload_failed sidecar_dir=%s", sidecar_dir(path),
-                       exc_info=True)
-        return 0
-    if not _fsync_directory(path.parent):
+    if not big or not _backup_before_first_compaction(path) or not prepare_sidecar_dir(path):
         return 0
     changed = 0
     for delegation_id, record, body in big:
-        target = _sidecar_path(path, delegation_id)
-        try:
-            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
-            try:
-                with os.fdopen(fd, "wb") as out:
-                    out.write(body)
-                    out.flush()
-                    os.fsync(out.fileno())
-                os.replace(tmp, target)
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
-                raise
-            if not _fsync_directory(target.parent):
-                continue
-        except OSError:
-            logger.warning("async_delegation_offload_failed delegation_id=%s sidecar=%s",
-                           delegation_id, target, exc_info=True)
+        target = sidecar_path(path, delegation_id)
+        if not write_sidecar(target, body):
             continue
-        terminal = record.get("terminal")
-        if isinstance(terminal, dict):
-            if "result" in terminal:
-                terminal["result"] = _preview_result(terminal["result"])
-            if "error" in terminal:
-                terminal["error"] = _preview(terminal["error"])
-        record["source"] = _preview_source(record.get("source"))
-        for event in record.get("outbox") or []:
-            if (isinstance(event, dict) and event.get("state") == "delivered"
-                    and _compact_delivered_event(record, event, dry_run=True)):
-                _compact_delivered_event(record, event)
-        record["offloaded"] = {
-            "sidecar": str(target.relative_to(path.parent)),
-            "sha256": hashlib.sha256(body).hexdigest(),
-            "bytes": len(body),
-        }
+        _stub_record(record, path, target, body)
         changed += 1
         logger.info("async_delegation_record_offloaded delegation_id=%s bytes=%d sidecar=%s",
                     delegation_id, len(body), target)
@@ -1298,8 +1216,9 @@ def admission_refusal(*, profile_home: Path | None = None, max_records: int | No
     registry refuses the call with zero child sessions. ``persist_dispatch`` stays the binding check."""
     record_limit = MAX_REGISTRY_RECORDS if max_records is None else max_records
     path = registry_path(profile_home)
+    shrink_registry(path)
     try:
-        with locked_registry(path=path) as registry:
+        with locked_registry(path=path, timeout=spill.DISPATCH_BUDGET_SECONDS) as registry:
             # Same eviction as persist_dispatch (cap-1, settled terminal records only), so the preflight
             # never refuses a full-but-evictable registry the binding check would accept (Prism
             # c-e0bb5594880eff70: that would bring the 2026-11-08 registry_cap degradation back).
@@ -1321,7 +1240,9 @@ def persist_dispatch(
     profile_home: Path | None = None,
     max_records: int | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Persist generation-zero intent. Returns (record, rejection_reason)."""
+    """Persist generation-zero intent. Returns (record, rejection_reason).
+
+    ``registry_busy`` is a lock timeout: nothing was written and the caller may try again."""
     now = time.time()
     record_limit = MAX_REGISTRY_RECORDS if max_records is None else max_records
     path = registry_path(profile_home)
@@ -1376,6 +1297,9 @@ def persist_dispatch(
             record["profile"],
         )
         return record, None
+    except TimeoutError as exc:
+        logger.warning("async_delegation_persist_busy delegation_id=%s: %s", delegation_id, exc)
+        return None, "registry_busy"
     except Exception as exc:
         logger.error(
             "async_delegation_persist_failed delegation_id=%s path=%s reason=%s",
@@ -1554,12 +1478,18 @@ def append_terminal(
     *,
     profile_home: Path | None = None,
     queued_boot_id: Any = _OWNER_BOOT,
+    budget_seconds: float | None = None,
 ) -> dict[str, Any] | None:
     """Write the attempt's terminal result + outbox event; None when the attempt is not current.
 
     ``queued_boot_id=None`` (a kanban unit's runner, another process than any gateway) leaves
     the event unqueued, so the owning profile's gateway queues it (boot replay or the card-end
-    drain); the default stamps the attempt's owner boot."""
+    drain); the default stamps the attempt's owner boot.
+
+    A lock timeout never drops the result (t_d9505bf9: 81 minutes of work lost to one 5 s wait). After the
+    first one the redacted result goes to a spill file, then the lock is retried until ``budget_seconds``
+    (default ``spill.TERMINAL_BUDGET_SECONDS``) is spent; ``spill.ResultSpilled`` then names the file, which the
+    gateway's drain delivers. ``budget_seconds=0``: one attempt and no spill, for a caller that comes back."""
     result = unwrap_parent_copies(result)
     # Everything that depends only on the result happens before the lock (see _redacted_output).
     output = _redacted_output(result)
@@ -1567,7 +1497,27 @@ def append_terminal(
     # envelope. Unsupported extras must not discard a valid flattened answer.
     archived_result = exact_json_archive(result)
     redacted_archive = redact_child_result(archived_result) if type(archived_result) is dict else None
-    with locked_registry(profile_home) as registry:
+    budget = spill.TERMINAL_BUDGET_SECONDS if budget_seconds is None else budget_seconds
+    path = registry_path(profile_home)
+    if budget > 0:
+        shrink_registry(path)
+
+    def write(timeout: float) -> dict[str, Any] | None:
+        return _append_terminal_once(
+            delegation_id, attempt_id, result, status, output, archived_result, redacted_archive,
+            path=path, queued_boot_id=queued_boot_id, timeout=timeout)
+
+    kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
+            "result": redacted_archive if redacted_archive is not None else output}
+    return spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
+                                lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget)
+
+
+def _append_terminal_once(
+    delegation_id: str, attempt_id: str, result: Any, status: Any, output: dict[str, Any], archived_result: Any,
+    redacted_archive: dict[str, Any] | None, *, path: Path, queued_boot_id: Any, timeout: float,
+) -> dict[str, Any] | None:
+    with locked_registry(path=path, timeout=timeout) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
         record = registry["records"].get(delegation_id)
@@ -1648,14 +1598,19 @@ def fail_attempt(
     *,
     profile_home: Path | None = None,
     queued_boot_id: Any = _OWNER_BOOT,
+    budget_seconds: float = 0,
 ) -> dict[str, Any] | None:
+    """End the attempt with ``error``, unless it left a spilled result: that one is written instead."""
+    spilled = spill.read_spill(spill.spill_path(registry_path(profile_home), attempt_id))
+    result = spilled["result"] if spilled else {"status": "error", "error": error, "summary": None}
     return append_terminal(
         delegation_id,
         attempt_id,
-        {"status": "error", "error": error, "summary": None},
-        "error",
+        result,
+        spilled["status"] if spilled else "error",
         profile_home=profile_home,
         queued_boot_id=queued_boot_id,
+        budget_seconds=budget_seconds,
     )
 
 
@@ -2085,6 +2040,8 @@ def claim_recoveries(
                 continue  # a stood-down child not yet confirmed dead: never run a second generation beside it
             if is_kanban_record(record):
                 continue  # its own process outlives the owner; never re-dispatched (I3)
+            if spill.spill_path(registry_path(profile_home), str(attempt.get("attempt_id") or "")).exists():
+                continue  # it finished: the drain delivers the spilled result, never a second run
             owner = str(attempt.get("owner_boot_id") or "")
             if state == "running" and owner == current_boot_id:
                 continue
@@ -2558,6 +2515,26 @@ def canonical_terminal(registry, delegation_id, path: Path | None = None):
         if not isinstance(result, dict):
             result = None
     return {**entry, "execution_result": result}
+
+
+def cancel_terminal_evidence(canonical: dict[str, Any]) -> dict[str, Any] | None:
+    """Terminal facts of a durably ``cancelled`` record, which the runner never finalizes: the
+    cancel time from ``cancel_attribution`` (else the last ``cancelled`` lifecycle event), or None
+    when the record carries neither. Derived here, not written into ``terminal``: the fleet's
+    self-heal sweep reads a dict ``terminal`` as "delivered" and would stop salvaging the child."""
+    if canonical.get("state") != "cancelled":
+        return None
+    attribution = canonical.get("cancel_attribution")
+    attribution = attribution if isinstance(attribution, dict) else {}
+    cancelled_at = attribution.get("cancelled_at")
+    if type(cancelled_at) not in (int, float):
+        trail = canonical.get("lifecycle")
+        cancelled_at = next((entry.get("ts") for entry in reversed(trail if isinstance(trail, list) else [])
+                             if isinstance(entry, dict) and entry.get("event") == "cancelled"), None)
+        if type(cancelled_at) not in (int, float):
+            return None
+    return {"status": "cancelled", "completed_at": cancelled_at,
+            "error": str(attribution.get("reason") or "unspecified")}
 
 
 def enqueue_pending_outbox(

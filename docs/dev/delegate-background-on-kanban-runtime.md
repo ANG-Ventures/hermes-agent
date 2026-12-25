@@ -255,6 +255,11 @@ by `_default_spawn` with the standard worker env (owner grant pending, board pin
    leaves the card to the crash sweep (K2 parks it `blocked`), which the gateway also drains on.
 7. Any exception after step 2 -> `fail_attempt(...)` with the traceback tail, card complete, exit 0.
    The runner never exits with a requeue code.
+8. A held registry lock never drops the result. After the first 5 s timeout `append_terminal` keeps the
+   redacted result in `state/async-delegations.json.undelivered/<attempt>.json` and retries for 5 min. Still
+   held: the runner logs that path, completes the card and exits 1. The gateway's drain (§5.4) writes and
+   queues the file on its next tick, a runner that died meanwhile is failed with the file's result, not an
+   error, and a restart never re-runs a unit that has one.
 
 ### 5.4 Delivery (gateway)
 

@@ -378,7 +378,7 @@ def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypa
     evt = process_registry.completion_queue.get(timeout=30)
     assert evt["local_fallbacks"] == 1
     assert _format_async_delegation(evt).splitlines()[1].startswith("POOL FALLBACK: 1 of 2 children ran on ")
-    assert store._preview_result({"results": [], "local_fallbacks": 1})["local_fallbacks"] == 1
+    assert store.preview_result({"results": [], "local_fallbacks": 1})["local_fallbacks"] == 1
 
 
 def test_one_task_can_take_the_studio_override(monkeypatch):

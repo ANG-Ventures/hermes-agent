@@ -19,6 +19,7 @@ import pytest
 from tests.tools import test_async_delegation_terminal_receipts as helpers
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
+from tools.delegation_store import sidecars
 from agent.completion_notices.rendering import format_process_notification
 from tests._delegation_ledger import ledger_transaction
 
@@ -300,7 +301,7 @@ def test_compaction_leaves_recent_terminal_bodies_alone():
     record = store.read_registry()["records"]["deleg_00000005"]  # 1 h old, delivered
     # Past the size bound the body moves to its sidecar (t_86324a22); D5 still never strips a
     # recent record's tool_trace, wherever the body lives.
-    full = store.read_offloaded_record(path, record) or record
+    full = sidecars.read_offloaded_record(path, record) or record
     assert "tool_trace" in full["terminal"]["result"]["results"][0]
     assert _compacted(record["outbox"][0]["payload"])
 
@@ -396,7 +397,7 @@ def test_backup_directory_fsync_eio_blocks_compaction(monkeypatch):
     real_fsync = os.fsync
 
     def dir_eio(fd):
-        if (sys._getframe(1).f_code.co_name in {"_backup_before_first_compaction", "_fsync_directory"}
+        if (sys._getframe(1).f_code.co_name in {"_backup_before_first_compaction", "fsync_directory"}
                 and stat.S_ISDIR(os.fstat(fd).st_mode)):
             raise OSError(errno.EIO, "Input/output error")
         return real_fsync(fd)
@@ -421,7 +422,7 @@ def test_backup_directory_fsync_unsupported_is_tolerated(monkeypatch):
     real_fsync = os.fsync
 
     def dir_einval(fd):
-        if (sys._getframe(1).f_code.co_name in {"_backup_before_first_compaction", "_fsync_directory"}
+        if (sys._getframe(1).f_code.co_name in {"_backup_before_first_compaction", "fsync_directory"}
                 and stat.S_ISDIR(os.fstat(fd).st_mode)):
             raise OSError(errno.EINVAL, "Invalid argument")
         return real_fsync(fd)
