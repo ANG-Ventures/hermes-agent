@@ -4,8 +4,8 @@
 that slept for ten minutes would then still believe its last renewal was seconds ago, and take its first step
 after the wake while the session had long been granted to another computer.
 
-Linux: CLOCK_BOOTTIME. macOS: ``clock_gettime(CLOCK_MONOTONIC)``, which Apple documents as continuing to
-increment while the system is asleep (unlike CLOCK_UPTIME_RAW). Elsewhere: ``time.monotonic``.
+Linux: CLOCK_BOOTTIME. macOS: ``clock_gettime(CLOCK_MONOTONIC)``, which clock_gettime(3) there describes as
+continuing to increment while the system is asleep (unlike CLOCK_UPTIME_RAW). Elsewhere: ``time.monotonic``.
 
 ``python -m fabric.lease.clock --watch 180`` is the check for a computer that sleeps: start it, sleep the computer
 for a minute, wake it. It reports how much of the sleep each clock counted.

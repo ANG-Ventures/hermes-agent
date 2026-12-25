@@ -41,6 +41,7 @@ ORPHAN_GRACE_S = 10.0
 CONFIRM_WITHIN_S = 15.0
 RENEW_PATH, RELEASE_PATH, PROGRESS_PATH = "/session/renew", "/session/release", "/session/progress"
 
+#: ``post(path, body) -> the answer``; raises OSError (no answer, or not a 2xx) or ValueError (not JSON).
 Post = Callable[[str, dict], Any]
 
 
@@ -67,7 +68,7 @@ class _Held:
 
 
 def http_post(base_url: str, token: str = "", timeout_s: float = 5.0) -> Post:
-    """A ``post`` that sends JSON to the coordinator at *base_url*. Any answer but a 2xx raises."""
+    """A ``post`` that sends JSON to the coordinator at *base_url* (urllib's errors are OSErrors)."""
     def post(path: str, body: dict) -> Any:
         headers = {"Content-Type": "application/json"}
         if token:
@@ -191,7 +192,7 @@ class LeaseClient:
             return
         try:
             answer = self._post(RENEW_PATH, {"v": wire.VERSION, "host": self.host, "grants": list(shown.values())})
-        except Exception as exc:  # the coordinator did not answer: nothing is acknowledged
+        except (OSError, ValueError) as exc:  # the coordinator did not answer: nothing is acknowledged
             logger.warning("lease renewal for %d session(s) got no answer: %s", len(shown), exc)
             return
         errors = wire.validate("renew_answer", answer)
@@ -219,7 +220,7 @@ class LeaseClient:
         if progress:
             try:
                 self._post(PROGRESS_PATH, {"host": self.host, "progress_ms": progress})
-            except Exception as exc:  # shown only; the lease does not depend on it
+            except (OSError, ValueError) as exc:  # shown only; the lease does not depend on it
                 logger.debug("progress times not sent: %s", exc)
 
     def _is_mine(self, grant: Mapping[str, Any], old: Mapping[str, Any]) -> bool:

@@ -170,7 +170,7 @@ def test_one_host_runs_the_computer_stops_at_45_s_and_the_new_grant_comes_at_75_
 @pytest.mark.parametrize("rate", [0.8, 1.25])
 def test_one_host_runs_with_a_computer_clock_that_runs_slow_or_fast(world, coordinator, rate):
     """At 0.8 the computer's 45 s take 56.25 real seconds, and its 10 s of grace end at 68.75 s: before 75 s."""
-    last, stopped, granted, a, _b = cut_off_run(world, coordinator, rate)
+    last, stopped, granted, _a, _b = cut_off_run(world, coordinator, rate)
     assert stopped is not None and stopped + ORPHAN_GRACE_S / rate < granted
     assert granted - last == pytest.approx(75.0, abs=1.0)
 
