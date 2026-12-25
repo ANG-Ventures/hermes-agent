@@ -6,6 +6,7 @@ and let the held ``CVC: 417`` beside it out. Every number here is made up.
 
 import asyncio
 import random
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -146,15 +147,17 @@ _EXITS = (_cancel, _cancel_nothing_acked, _finish, _finish_edits_refused, _segme
 @pytest.mark.parametrize("transport", _TRANSPORTS)
 @pytest.mark.parametrize("leave", _EXITS, ids=lambda f: f.__name__.strip("_"))
 async def test_no_way_out_shows_a_held_cvc(leave, transport):
-    for card in _FORMS:
-        for held in ("CVC: 417", "Expiry: 08/29", "token=\"x CVC: 417"):
-            frames = []
-            consumer = _consumer(frames, transport)
-            task = await _feed(consumer, ["hello there\n", f"Card: {card}\n", held])
-            assert not _shown(frames)  # held back while it streams
-            assert consumer._accumulated.endswith(held[-3:])
-            await leave(consumer, task)
-            assert not _shown(frames), (card, held, frames[-1])
+    async def one(card: str, held: str) -> None:
+        frames = []
+        consumer = _consumer(frames, transport)
+        task = await _feed(consumer, ["hello there\n", f"Card: {card}\n", held])
+        assert not _shown(frames)  # held back while it streams
+        assert consumer._accumulated.endswith(held[-3:])
+        await leave(consumer, task)
+        assert not _shown(frames), (card, held, frames[-1])
+
+    await asyncio.gather(*(one(card, held) for card in _FORMS
+                           for held in ("CVC: 417", "Expiry: 08/29", "token=\"x CVC: 417")))
 
 
 @pytest.mark.asyncio
@@ -178,9 +181,7 @@ async def test_a_cancel_after_any_chunk_never_shows_a_cvc_or_expiry(transport, b
         text = "note\n" * rng.choice([2, rng.randint(780, 810)])
         at = len(text)
         text += f"Card: {rng.choice(_FORMS)}\n{_CVC}{_EXPIRY}"
-        # Cut between the two values or after them: a value cut mid-digits is not a whole CVC yet.
-        ends = [text.index(_CVC) + len("CVC: 417"), len(text) - 1, len(text)]
-        text = text[:rng.choice(ends)]
+        text = text[:rng.randint(text.index(_CVC) + 4, len(text))]  # mid-digits too
         deltas, i = [], 0
         while i < len(text):
             size = rng.choice([1, 3, 7, 16, 40]) if i >= at - 5 else at - rng.randint(0, 5) - i
@@ -193,6 +194,40 @@ async def test_a_cancel_after_any_chunk_never_shows_a_cvc_or_expiry(transport, b
         assert not _shown(frames), f"seed {seed} {transport}: {deltas[1:]}"
 
     await asyncio.gather(*(one(seed) for seed in range(block * 25, block * 25 + 25)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["CVC: 4", "CVC: 41", "Expiry: 0", "Expiry: 08/", "Expiry: 08/2", "exp 202"])
+async def test_a_cancel_masks_a_value_cut_mid_digits_only_beside_a_card(held):
+    for first, masked in ((f"Card: {_VISA}\n", True), ("no number here\n", False)):
+        frames = []
+        consumer = _consumer(frames)
+        task = await _feed(consumer, ["hello there\n", first, held])
+        await _cancel(consumer, task)
+        assert frames[-1].endswith(re.sub(r"\d", "X", held) if masked else held)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_resumed_after_a_refused_upload_masks_a_cvc_whose_card_is_in_an_earlier_message():
+    frames = []
+    consumer = _consumer(frames)
+
+    async def refuse_upload(self, *args, **kw):
+        return SimpleNamespace(success=False, message_id=None, error="refused", raw_response=None)
+
+    type(consumer.adapter).MAX_SPLIT_MESSAGES = 2
+    type(consumer.adapter).send_document = refuse_upload
+    text = f"hello there\nCard: {_VISA}\nCVC: 417 thanks"
+    at = text.index("CVC")
+    # The state a handoff leaves: the head up to the card is sealed, the raw rest is what resumes.
+    consumer._len_fn, consumer._safe_limit = len, 3900
+    consumer._stream_ledger, consumer._accumulated = text, text[at:]
+    consumer._turn_split_delivery = True
+    consumer._begin_handoff(final=True)
+    assert consumer._handoff_consumed == at
+    consumer.finish()
+    await consumer.run()
+    assert frames == ["CVC: XXX thanks"]
 
 
 @pytest.mark.asyncio
