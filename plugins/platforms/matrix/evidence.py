@@ -6,6 +6,7 @@ never speaker proof. No SDK objects or crypto material leave this module.
 """
 from __future__ import annotations
 
+import html as html_lib
 import re
 import time
 from typing import Any
@@ -69,6 +70,8 @@ def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
 
 
 _REPLY_HTML = re.compile(r"\A\s*<mx-reply>.*?</mx-reply>", re.DOTALL | re.IGNORECASE)
+_LINE_TAG = re.compile(r"<(?:br|/?(?:p|div|li|[uo]l|pre|h\d))\b[^<>]*>", re.IGNORECASE)
+_TAG = re.compile(r"<[^<>]*>")
 
 
 def is_forwarded(content: dict) -> bool:
@@ -79,10 +82,13 @@ def is_forwarded(content: dict) -> bool:
 def typed_text(content: dict, text: str) -> str:
     """*text* when the sender typed all of it, else "". A quotation that only the HTML marks (``| `` lines, or a
     second line without ``> ``) cannot be told from his words in the body, so a ``<blockquote>`` outside the leading
-    reply fallback leaves none of them."""
+    reply fallback leaves none of them. Beside that fallback his words are read from the HTML after it: the body's
+    copy of the quote can hold lines without ``> `` too."""
     html = content.get("formatted_body")
-    own = _REPLY_HTML.sub("", html) if isinstance(html, str) else ""
-    return "" if "<blockquote" in own.lower() else text
+    own, fallback = _REPLY_HTML.subn("", html) if isinstance(html, str) else ("", 0)
+    if "<blockquote" in own.lower():
+        return ""
+    return html_lib.unescape(_TAG.sub("", _LINE_TAG.sub("\n", own))) if fallback else text
 
 
 def media_caption(content: dict, text: str) -> str:

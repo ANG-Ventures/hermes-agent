@@ -142,19 +142,28 @@ class Said(NamedTuple):
     heard: tuple = ()
 
 
-# A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message. The first one may
-# follow the command that leads the message (``/queue > ...``, ``/queue edit 1 > ...``).
-_LEAD = r"\A\s*/\S+\s+(?:add\s+|(?:edit|set)\s+\d+\s+)?"
-_QUOTED = re.compile(rf"(?:^[ \t]*|{_LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
+# A quoted line in typed text (``> ``). The first one may follow the bot's address and the command that lead the
+# message (``@bot > ...``, ``/queue > ...``, ``/queue @bot > ...``, ``/queue edit 1 > ...``).
+_ADDRESS = r"@[^\s>@]+\s*"
+_LEAD = rf"\A\s*(?:{_ADDRESS})*(?:[/!]\S+\s+(?:{_ADDRESS}|(?:add|(?:edit|set)\s+\d+)\s+)*)?"
+_QUOTED = re.compile(rf"(?:^[ \t]*|{_LEAD})>.*", re.MULTILINE | re.IGNORECASE)
+# Discord alone: ``>>> `` quotes to the end of the message, but not inside a closed code block (a Python prompt).
+_DISCORD_QUOTED = re.compile(rf"(?P<code>(?<!\\)```[\s\S]*?```)|(?:^[ \t]*|{_LEAD})>(?:>>[\s\S]*|.*)",
+                             re.MULTILINE | re.IGNORECASE)
 
 
-def _own_text(typed: Any) -> str:
-    return _QUOTED.sub("", typed or "")
+def _own_text(typed: Any, discord: bool) -> str:
+    typed = typed or ""
+    if discord:
+        typed = _DISCORD_QUOTED.sub(lambda m: m["code"] or "", typed)
+    return _QUOTED.sub("", typed)
 
 
-def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
-    """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words."""
-    return () if forwarded else (Said(_own_text(typed), tuple(os.path.basename(str(p)) for p in own_media or ())),)
+def said(typed: Any, own_media: Any = (), *, forwarded: Any = False, discord: bool = True) -> tuple:
+    """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words.
+    ``discord``: read ``>>>`` as Discord does."""
+    return () if forwarded else (
+        Said(_own_text(typed, discord), tuple(os.path.basename(str(p)) for p in own_media or ())),)
 
 
 def heard(event: Any, clips: Any) -> None:
@@ -168,13 +177,13 @@ def heard(event: Any, clips: Any) -> None:
 def retyped(event: Any, by: Any) -> Any:
     """``_said`` of a queued *event* whose text ``/queue edit`` replaced: what the editing message *by* recorded as
     typed, if the item's own sender sent it; anyone else's edit, or one nobody recorded, leaves no typed words. The
-    clips that were his own still are. No consent (a merged batch, a forward) stays no consent, and an event nobody
-    recorded stays unrecorded."""
+    clips that were his own still are, each an earlier message than the edit. No consent (a merged batch, a forward)
+    stays no consent, and an event nobody recorded stays unrecorded."""
     old = getattr(event, "_said", None)
     if getattr(event, "inbound_merged", False) or not old:
         return old and ()
     his = by is not None and by.sender_id() and str(by.sender_id()) == str(event.sender_id())
-    return (Said("\n".join(sender_words(by)) if his else "", tuple(c for part in old for c in part[1])),)
+    return (*(Said("", part[1], part[2]) for part in old if part[1]), Said("\n".join(sender_words(by)) if his else ""))
 
 
 def sender_words(event: Any) -> tuple:

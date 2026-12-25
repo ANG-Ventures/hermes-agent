@@ -117,6 +117,11 @@ def _turn_texts(runner, session_key: str) -> list:
 
 # Each setting's own nouns: a steer that names only the noun decides only when it declines the setting.
 _SETTING_NOUNS = {"speed": r"speed|priority|fast mode", "effort": r"reasoning|effort|thinking", "model": r"model"}
+# A whole message that only takes the request back ("don't switch", "/queue edit 1 no, do not change it yet"): it names
+# no setting.
+_BARE_DECLINE = re.compile(r"^\s*(?:@\S+\s+)*(?:/\S+\s+(?:(?:edit|set)\s+\d+\s+)?)?"
+                           r"(?:(?:no|wait|actually|sorry|please)[\s,.!]+)*(?:don['\u2019]?t|do not)\s+(?:switch|change)"
+                           r"(?:\s+(?:it|that|this|anything|yet|now|please))*[\s.!]*$", re.I)
 _LEFT_ALONE = re.compile(r"^\s*(?:\w+\s+)?(?:alone|as[- ]is|unchanged|the same)\b", re.I)
 
 
@@ -128,11 +133,13 @@ def _deciding_text(setting: str, words: str, texts: list) -> str:
     """The latest steer about ``setting`` decides, else the opener (``texts[0]``, read as on main). A steer
     is about it when it names one of ``words`` (for speed and effort not when it names only another
     setting's noun: "set the model to normal" is not about speed), or when it declines the setting by its
-    noun ("do not change the speed", "leave the model alone"): then '' (refused)."""
+    noun ("do not change the speed", "leave the model alone") or bare ("don't switch"): then '' (refused)."""
     own = _SETTING_NOUNS[setting]
     other = "|".join(v for k, v in _SETTING_NOUNS.items() if k != setting)
     for text in reversed(texts[1:]):
         flat = re.sub(r"\s+", " ", text)
+        if _BARE_DECLINE.match(flat):
+            return ""
         valued = _names(words, flat) and (setting == "model" or _names(own, flat) or not _names(other, flat))
         if not valued and not _names(own, flat):
             continue

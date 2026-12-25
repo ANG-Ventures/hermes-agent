@@ -2441,6 +2441,8 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         # First await: mark a voice that may park in-flight so a concurrent bare mention waits for it.
         gate = self._parked_voices.begin(room_id, sender) if self._voice_may_park(
             room_id, body, source_content, relates_to, mention_claimed) else None
+        if gate is not None and record and record["forwarded"]:   # a parked clip keeps its content, not its record
+            source_content = {**source_content, "forwarded": True}
         try:
             ctx = await self._resolve_message_context(
                 room_id, sender, event_id, body, source_content, relates_to, mention_claimed=mention_claimed,
@@ -2472,8 +2474,12 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
         if msg_event is not None:
             # The record's raw body still holds the reply quote. A claimed parked voice has no record: read its content.
-            msg_event.record_said(lambda: media_caption(source_content, msg_event.text), media_urls,
-                                  forwarded=record["forwarded"] if record else is_forwarded(source_content))
+            # A caption that shows a card number is dropped, and the clip with it: the caption may have withdrawn it.
+            rec = record or {}
+            msg_event.record_said(
+                lambda: media_caption(source_content, msg_event.text), media_urls,
+                forwarded=lambda: (inbound_record.seal_normalized(rec, msg_event.text) is not rec
+                                   or (record["forwarded"] if record else is_forwarded(source_content))))
             await self.handle_message(msg_event)
 
     @staticmethod
