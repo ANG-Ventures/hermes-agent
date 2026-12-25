@@ -8,6 +8,7 @@
   "refuses with exactly [reason].",
   "`keys` are test keys (UTF-8 text), public on purpose; the valid grant is signed with test-1.",
   "`known` holds fixed answers of the hash functions; `switches` rows are read_switch(name, config) == value.",
+  "known.wire_row is a store row as a batch carries it: its display_identity is the bytes 00 ff 10 a3 in the store.",
   "The frame header's `key` here is 64 zeros, a placeholder of the right shape: a real one is",
   "frame_key(session_id, message_uid, part), whose fixed answers are known.frame_keys[].digest."
  ],
@@ -659,6 +660,12 @@
    }
   ],
   "rows_digest": "82cdddc61e3c8fbb43cf68a5846483d809ffd4535a57ab3997546c3b42c85d62",
+  "wire_row": {
+   "message_uid": "000000000000000000000000000000a3",
+   "content": "Fixed in fix-x.",
+   "display_identity": {"bytes_hex": "00ff10a3"},
+   "token_count": null
+  },
   "no_rows_digest": "dc57ec752d635716e39a009209a44eaece90add8f162797ea16d8123866f7511",
   "push_batch_hash": "c2b84ff447407b405ac80b9beb918df197d9e21bc508ccee8ebac3575e1a8f80",
   "frame_keys": [

@@ -1,0 +1,529 @@
+"""The receiver (card t_8269172e): the central store's one writer. What a push must pass to be applied, what is
+filed as a tail instead, what a kill leaves behind, and how a tail ends."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from fabric.contracts import wire
+from fabric.receiver import CentralStore, StoreLocked, call, listen
+from fabric.receiver.__main__ import main
+from persistence import ProfileScope
+from persistence.conversation.messages import NewMessage
+from persistence.sqlite import SQLiteBackend
+from persistence.sqlite.admin import SQLiteProfileRepairAdmin
+from tests.fixtures.storage_seed import seed_messages, seed_session
+
+REPO = Path(wire.__file__).resolve().parents[2]
+VECTORS = json.loads((Path(wire.__file__).parent / "vectors.json").read_text(encoding="utf-8"))
+KEYS = {key_id: text.encode("utf-8") for key_id, text in VECTORS["keys"].items()}
+MANIFEST = VECTORS["shapes"]["carry_manifest"]["valid"]
+SESSION = "20261225_063000_0c1c1c1c"
+DAY_MS = 86_400_000
+T0 = 1_798_200_000_000
+
+
+class Host:
+    """A session host's side of the copy stream: its own row ids, a write counter that stamps every row it writes,
+    and the position the receiver last answered with."""
+
+    def __init__(self, name, epoch, *, first_row_id=1, key_id="test-1", session=SESSION):
+        self.name, self.epoch, self.key_id, self.session = name, epoch, key_id, session
+        self.rows, self.writes, self.next_id = {}, 0, first_row_id
+        self.head, self.sent, self.title = "", 0, "flaky test"
+
+    def write(self, uid, content="", **columns):
+        self.writes, row_id, self.next_id = self.writes + 1, self.next_id, self.next_id + 1
+        self.rows[row_id] = {"row_id": row_id, "version": self.writes, "row": {
+            "message_uid": uid, "role": "user", "content": content or uid, "active": 1, "compacted": 0, **columns}}
+        return row_id
+
+    def change(self, row_id, **columns):
+        self.writes += 1
+        self.rows[row_id] = dict(self.rows[row_id], version=self.writes, row=dict(self.rows[row_id]["row"], **columns))
+
+    def compact(self):
+        """In-place compaction as the store does it: every live row is archived, a summary is written, and the
+        newest live row is written again under its own message_uid."""
+        live = [entry for _, entry in sorted(self.rows.items()) if entry["row"]["active"]]
+        for entry in live:
+            self.change(entry["row_id"], active=0, compacted=1)
+        self.write(f"summary-{self.writes}", "[CONTEXT COMPACTION] summary")
+        self.write(live[-1]["row"]["message_uid"], live[-1]["row"]["content"])
+
+    def adopt(self, history):
+        """Take over a conversation pulled from the central copy: the same messages under this store's row ids."""
+        for row in history:
+            self.write(row["message_uid"], **{name: value for name, value in row.items() if name != "message_uid"})
+
+    def history(self):
+        return [entry["row"] for _, entry in sorted(self.rows.items())]
+
+    def batch(self, *, whole=False, **changed):
+        after = 0 if whole else self.sent
+        grant = wire.sign_grant({"session_id": self.session, "host": self.name, "epoch": self.epoch,
+                                 "expires_at_ms": T0 + 60_000, "coordinator_epoch": 3, "held_until_ms": 0,
+                                 "hold_reason": ""}, self.key_id, KEYS[self.key_id])
+        batch = {"v": 1, "session_id": self.session, "host": self.name, "epoch": self.epoch, "prev_hash": self.head,
+                 "after_version": after, "through_version": self.writes, "row_count": len(self.rows),
+                 "rows": [entry for _, entry in sorted(self.rows.items()) if entry["version"] > after],
+                 "session_export": {"session": {"id": self.session, "title": self.title}, "system_prompt": "sys"},
+                 "manifest": MANIFEST, "grant": grant}
+        return dict(batch, **changed)
+
+    def send(self, store, **how):
+        answer = store.push(self.batch(**how))
+        assert wire.validate("push_answer", answer) == []
+        if answer["result"] == "applied":
+            self.head, self.sent = answer["position"]["head"], answer["position"]["version"]
+        return answer
+
+
+@pytest.fixture
+def clock():
+    return [T0]
+
+
+@pytest.fixture
+def store(tmp_path, clock):
+    opened = CentralStore(tmp_path / "central.db", KEYS, now_ms=lambda: clock[0])
+    yield opened
+    opened.close()
+
+
+def _held(store, session=SESSION):
+    """What the copy holds of a conversation: its message rows in order."""
+    return store.export_session(session)["messages"]
+
+
+def _first_push(store, *uids, name="gpu-box", epoch=7):
+    host = Host(name, epoch)
+    for uid in uids:
+        host.write(uid)
+    assert host.send(store, whole=True)["result"] == "applied"
+    return host
+
+
+# ---- a conversation restored from the copy equals its source
+
+def _real_store(path: Path):
+    path.parent.mkdir(parents=True)
+    scope = ProfileScope(profile_dir=path.parent, name="default")
+    return SQLiteBackend({scope.hermes_home_key: path}), scope
+
+
+def _comparable(payload):
+    """A move payload's message rows without the per-store counters ``import_moved_session`` itself leaves out."""
+    return [wire.row_to_wire({name: value for name, value in row.items() if name not in ("id", "display_order")})
+            for row in payload["messages"]]
+
+
+def test_a_real_session_pushed_and_restored_into_an_empty_store_has_the_same_rows(tmp_path, store):
+    """export_session_for_move on a compacted session -> one whole-session batch -> the receiver -> the copy's
+    export -> import_moved_session into an empty store: the rows there are the source's, by message_uid and by
+    digest. The compaction makes one message_uid name two rows, so the uid cannot be the receiver's key."""
+    source, restored = tmp_path / "source" / "state.db", tmp_path / "restored" / "state.db"
+    backend, scope = _real_store(source)
+    try:
+        opened = backend.open(scope)
+        seed_session(opened, SESSION, "cli", system_prompt="sys")
+        seed_messages(opened, SESSION, *({"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i} caf\u00e9"}
+                                         for i in range(4)))
+        opened.messages.compact(SESSION, [NewMessage.from_live({"role": "user", "content": "summary"})],
+                                carried_tail_count=0)
+        seed_messages(opened, SESSION, {"role": "assistant", "content": "after the compaction"})
+    finally:
+        backend.close()
+    sent = SQLiteProfileRepairAdmin(source, read_only=True).export_session_for_move(SESSION)
+    uids = [row["message_uid"] for row in sent["messages"]]
+    assert len(sent["messages"]) >= 6 and {row["active"] for row in sent["messages"]} == {0, 1}
+
+    host = Host("gpu-box", 7)
+    assert all(isinstance(row["display_identity"], bytes) for row in sent["messages"])
+    rows = [{"row_id": row["id"], "version": at, "row": wire.row_to_wire(row)}
+            for at, row in enumerate(sent["messages"], start=1)]
+    export = {name: sent[name] for name in wire.SESSION_EXPORT_KEYS}
+    batch = host.batch(whole=True, rows=rows, through_version=len(rows), row_count=len(rows), session_export=export)
+    answer = store.push(batch)
+    assert answer["result"] == "applied", answer["reason"]
+
+    backend, scope = _real_store(restored)
+    backend.close()
+    target = SQLiteProfileRepairAdmin(restored, read_only=False)
+    copy = store.export_session(SESSION)
+    copy["messages"] = [wire.row_from_wire(row) for row in copy["messages"]]
+    assert target.import_moved_session(copy, profile_name="default") == "imported"
+    back = target.export_session_for_move(SESSION)
+    assert [row["message_uid"] for row in back["messages"]] == uids
+    assert wire.rows_digest(_comparable(back)) == wire.rows_digest(_comparable(sent))
+    assert back["system_prompt"] == sent["system_prompt"] == "sys"
+    assert back["session"]["id"] == SESSION
+
+
+def test_a_compaction_sends_the_rows_it_wrote_and_the_copy_matches(store):
+    host = _first_push(store, "u1", "u2", "u3", "u4")
+    host.compact()
+    batch = host.batch()
+    assert len(batch["rows"]) == 6 and batch["row_count"] == 6      # 4 archived, the summary, the copy of u4
+    assert [entry["row"]["message_uid"] for entry in batch["rows"]].count("u4") == 2
+    assert host.send(store)["result"] == "applied"
+    assert _held(store) == host.history()
+    assert wire.rows_digest(_held(store)) == wire.rows_digest(host.history())
+
+    host.write("u5")
+    assert len(host.batch()["rows"]) == 1                           # the next batch is the one new row
+    position = host.send(store)["position"]
+    assert wire.validate("copy_position", position) == []
+    assert position == {"v": 1, "session_id": SESSION, "host": "gpu-box", "epoch": 7, "head": host.head,
+                        "version": host.writes, "row_count": 7}
+    assert position == store.position(SESSION) and _held(store) == host.history()
+    assert store.export_session(SESSION)["session"] == {"id": SESSION, "title": "flaky test"}
+    assert store.position("no-such-session") is None and store.export_session("no-such-session") is None
+
+
+# ---- the epoch
+
+def test_a_push_under_an_old_epoch_lands_as_a_tail_and_the_conversation_is_unchanged(store):
+    old = _first_push(store, "u1", "u2")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(old.history())
+    new.write("u3-on-ci-box")
+    assert new.send(store, whole=True)["result"] == "applied"
+    before = (_held(store), store.position(SESSION))
+    assert before[0] == new.history() and before[1]["epoch"] == 8 and before[1]["host"] == "ci-box"
+
+    old.write("late-1")
+    old.write("late-2")
+    answer = old.send(store)
+    assert answer["result"] == "tail" and "epoch 7 is below the current epoch 8" in answer["reason"]
+    assert answer["position"] == before[1]                          # the stale host is told who holds it now
+    assert (_held(store), store.position(SESSION)) == before
+    [tail] = store.tails()
+    assert (tail["session_id"], tail["host"], tail["epoch"], tail["rows"], tail["kept"]) == (
+        SESSION, "gpu-box", 7, 2, False)
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["late-1", "late-2"]
+
+    old.write("late-3")
+    assert old.send(store)["result"] == "tail"
+    [again] = store.tails()                                         # one tail per host and epoch
+    assert again["tail_id"] == tail["tail_id"] and again["rows"] == 3
+    assert (_held(store), store.position(SESSION)) == before
+
+
+def test_one_epoch_has_one_host_and_a_new_epoch_starts_with_the_whole_session(store):
+    held = _first_push(store, "u1", "u2")
+    before = (_held(store), store.position(SESSION))
+
+    rival = Host("ci-box", 7, first_row_id=100)
+    rival.write("from-a-second-host")
+    answer = rival.send(store, whole=True)
+    assert answer["result"] == "tail" and "epoch 7 is held by gpu-box" in answer["reason"]
+
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(held.history())
+    new.sent = new.writes - 1
+    answer = new.send(store)
+    assert answer["result"] == "resend" and "epoch 8 starts with the whole session" in answer["reason"]
+    assert (_held(store), store.position(SESSION)) == before
+    assert new.send(store, whole=True)["result"] == "applied"
+
+
+def test_a_new_epoch_replaces_the_history_and_files_what_it_does_not_carry(store):
+    """The old host's last rows reach the copy after the new host pulled: they are in the copy, not in the new
+    history. The new history replaces the old one whole, and those rows go to the old host's tail."""
+    old = _first_push(store, "u1", "u2")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(old.history())
+    old.write("u3-never-pulled")
+    assert old.send(store)["result"] == "applied"                   # epoch 7 is still the current one
+    new.write("u4-on-ci-box")
+    assert new.send(store, whole=True)["result"] == "applied"
+    assert _held(store) == new.history()
+    assert [row["message_uid"] for row in _held(store)] == ["u1", "u2", "u4-on-ci-box"]
+    [tail] = store.tails()
+    assert (tail["host"], tail["epoch"]) == ("gpu-box", 7) and "epoch 8's history does not carry" in tail["reason"]
+    assert [row["message_uid"] for row in store.tail_rows(tail["tail_id"])] == ["u3-never-pulled"]
+
+
+def test_a_batch_that_does_not_fit_the_copy_is_not_applied_and_the_whole_session_is_asked_for(store):
+    host = _first_push(store, "u1", "u2", "u3")
+    before = (_held(store), store.position(SESSION))
+
+    deleted = host.rows.pop(2)["row"]                               # a delete: no version sees it
+    host.write("u4")
+    answer = host.send(store)
+    assert answer["result"] == "resend" and "would hold 4 rows, the session holds 3" in answer["reason"]
+    assert (_held(store), store.position(SESSION)) == before == (_held(store), answer["position"])
+
+    host.sent += 1                                                  # a sender that skipped a write
+    host.write("u5")
+    answer = host.send(store)
+    assert answer["result"] == "resend" and "the batch follows 4" in answer["reason"]
+    assert (_held(store), store.position(SESSION)) == before
+
+    assert host.send(store, whole=True)["result"] == "applied"
+    assert _held(store) == host.history() and store.position(SESSION)["row_count"] == 4
+    [tail] = store.tails()                                          # what the whole batch dropped is filed, not lost
+    assert store.tail_rows(tail["tail_id"]) == [deleted] and (tail["host"], tail["epoch"]) == ("gpu-box", 7)
+
+
+# ---- the hash chain
+
+def test_a_dropped_batch_is_named_by_the_chain_and_asked_for_again(store):
+    host = _first_push(store, "u1")
+    at_first = store.position(SESSION)
+    host.write("u2")
+    dropped = host.batch()                                          # never reaches the receiver
+    host.head, host.sent = wire.batch_hash(dropped), dropped["through_version"]
+    host.write("u3")
+    answer = host.send(store)
+    assert answer["result"] == "gap" and answer["position"] == at_first
+    assert _held(store) == host.history()[:1]
+
+    host.head, host.sent = answer["position"]["head"], answer["position"]["version"]
+    assert [entry["row"]["message_uid"] for entry in host.batch()["rows"]] == ["u2", "u3"]
+    assert host.send(store)["result"] == "applied"
+    assert _held(store) == host.history()
+
+
+def test_two_batches_after_the_same_one_give_one_applied_and_one_tail(store):
+    host = _first_push(store, "u1")
+    fork_point = host.head
+    host.write("u2")
+    first = host.batch()
+    assert store.push(first)["result"] == "applied"
+    before = (_held(store), store.position(SESSION))
+
+    second = dict(first, rows=[dict(first["rows"][0], row=dict(first["rows"][0]["row"], content="the other u2"))])
+    assert second["prev_hash"] == first["prev_hash"] == fork_point
+    answer = store.push(second)
+    assert answer["result"] == "tail" and "a second batch after " + fork_point in answer["reason"]
+    assert (_held(store), store.position(SESSION)) == before
+    [tail] = store.tails()
+    assert [row["content"] for row in store.tail_rows(tail["tail_id"])] == ["the other u2"]
+
+    assert store.push(first) == {"v": 1, "result": "repeat", "reason": "", "position": before[1]}
+    assert (_held(store), store.position(SESSION)) == before and len(store.tails()) == 1
+
+
+# ---- the grant
+
+def test_a_grant_signed_with_the_wrong_key_is_refused_and_nothing_is_written(store):
+    host = Host("gpu-box", 7)
+    host.write("u1")
+    good = host.batch(whole=True)
+    forged = dict(good, grant=wire.sign_grant(
+        {name: value for name, value in good["grant"].items() if name not in ("v", "alg", "key_id", "signature")},
+        "test-1", KEYS["test-2"]))
+    unknown_key = dict(good, grant=dict(good["grant"], key_id="test-9"))
+    for another_session in (dict(good, session_id=SESSION + "x"), dict(good, epoch=8), dict(good, host="ci-box")):
+        assert store.push(another_session)["reason"] == (
+            "grant: must be the grant for this batch's session_id, host and epoch")
+    assert store.push(forged) == {"v": 1, "result": "refused", "reason": "signature: does not match",
+                                  "position": None}
+    assert store.push(unknown_key)["reason"] == "key_id: no such key"
+    assert store.push({"v": 1})["result"] == "refused"
+    assert store.position(SESSION) is None and store.tails() == []
+    assert store.push(good)["result"] == "applied"
+
+
+# ---- one writer, and a kill
+
+_OPEN = "import sys; from pathlib import Path; from fabric.receiver import CentralStore; CentralStore(Path(sys.argv[1]), {})"
+
+
+def _child(script, *args):
+    return subprocess.run([sys.executable, "-c", script, *map(str, args)], cwd=REPO, capture_output=True, text=True,
+                          timeout=30, check=False)
+
+
+def test_a_second_writer_is_refused_at_start(tmp_path, store):
+    path = tmp_path / "central.db"
+    with pytest.raises(StoreLocked):
+        CentralStore(path, KEYS)
+    refused = _child(_OPEN, path)
+    assert refused.returncode != 0 and "StoreLocked" in refused.stderr
+    store.close()
+    assert _child(_OPEN, path).returncode == 0
+
+
+_DIE_BETWEEN_ROWS = """
+import json, os, signal, sys
+from pathlib import Path
+from fabric.receiver import CentralStore
+
+class Dying(CentralStore):
+    written = 0
+    def _put_row(self, *args):
+        super()._put_row(*args)
+        Dying.written += 1
+        if Dying.written == 2:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+keys = {key_id: text.encode() for key_id, text in json.loads(sys.argv[2]).items()}
+Dying(Path(sys.argv[1]), keys).push(json.loads(Path(sys.argv[3]).read_text()))
+"""
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("already_held", [True, False], ids=["a session already held", "a new session"])
+def test_a_receiver_killed_between_rows_leaves_no_half_session(tmp_path, already_held):
+    path, host = tmp_path / "central.db", Host("gpu-box", 7)
+    before = (None, None)
+    if already_held:
+        opened = CentralStore(path, KEYS)
+        host = _first_push(opened, "u1", "u2")
+        before = (opened.export_session(SESSION), opened.position(SESSION))
+        opened.close()
+    for uid in ("u3", "u4", "u5"):
+        host.write(uid)
+    host.title = "a title only the killed batch carries"
+    batch = host.batch(whole=not already_held)
+    assert len(batch["rows"]) == 3
+    (tmp_path / "batch.json").write_text(json.dumps(batch), encoding="utf-8")
+
+    killed = _child(_DIE_BETWEEN_ROWS, path, json.dumps(VECTORS["keys"]), tmp_path / "batch.json")
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+
+    opened = CentralStore(path, KEYS)                               # the dead writer's lock went with it
+    try:
+        assert (opened.export_session(SESSION), opened.position(SESSION)) == before
+        assert opened.tails() == []
+        assert opened.push(batch)["result"] == "applied"
+        assert opened.export_session(SESSION)["messages"] == host.history()
+    finally:
+        opened.close()
+
+
+# ---- tails have an end
+
+def test_a_tail_older_than_thirty_days_is_purged_unless_it_is_kept(store, clock):
+    sessions = [f"{SESSION}-{name}" for name in ("old", "kept", "refiled", "young")]
+    stale = {}
+    for session in sessions:
+        Host("ci-box", 8, session=session).send(store, whole=True)
+        stale[session] = Host("gpu-box", 7, session=session)
+
+    def file_tail(session):
+        stale[session].write(f"late-{clock[0]}")
+        assert stale[session].send(store, whole=True)["result"] == "tail"
+
+    for session in sessions[:3]:
+        file_tail(session)
+    old, kept, refiled = (tail["tail_id"] for tail in store.tails())
+    assert store.keep_tail(kept) is True and store.keep_tail(999) is False
+    clock[0] = T0 + 25 * DAY_MS
+    file_tail(sessions[2])                                          # more late rows reach an old tail
+    file_tail(sessions[3])
+    clock[0] = T0 + 31 * DAY_MS
+
+    listed = {tail["tail_id"]: tail for tail in store.tails()}
+    assert [(tail["age_ms"] // DAY_MS, tail["kept"]) for tail in listed.values()] == [
+        (31, False), (31, True), (6, False), (6, False)]
+    assert store.purge_tails(30 * DAY_MS) == 1
+    assert [tail["tail_id"] for tail in store.tails()] == [kept, refiled, max(listed)]
+    assert store.tail_rows(old) == [] and len(store.tail_rows(kept)) == 1 and len(store.tail_rows(refiled)) == 2
+    assert all(store.position(session)["epoch"] == 8 for session in sessions)
+    assert store.purge_tails(30 * DAY_MS) == 0
+
+    clock[0] = T0 + 400 * DAY_MS
+    assert store.purge_tails(30 * DAY_MS) == 2
+    assert [tail["tail_id"] for tail in store.tails()] == [kept]    # a kept tail is never deleted
+
+
+# ---- the carry manifest
+
+def test_the_last_carry_manifest_of_each_epoch_is_returned(store):
+    def manifest(at):
+        return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at)
+
+    old = _first_push(store, "u1")
+    old.write("u2")
+    assert old.send(store, manifest=manifest(1))["result"] == "applied"
+    assert store.manifest(SESSION) == {"session_id": SESSION, "epoch": 7, "host": "gpu-box", "manifest": manifest(1)}
+
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(old.history())
+    assert new.send(store, whole=True, manifest=manifest(2))["result"] == "applied"
+    old.write("late")
+    assert old.send(store, manifest=manifest(3))["result"] == "tail"
+    # The move note is written from what the computer that held the session carried off: epoch 7's, latest.
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(3) and store.manifest(SESSION, 7)["host"] == "gpu-box"
+    assert store.manifest(SESSION) == {"session_id": SESSION, "epoch": 8, "host": "ci-box", "manifest": manifest(2)}
+    assert store.manifest(SESSION, 9) is None and store.manifest("no-such-session") is None
+
+
+# ---- the door and the commands
+
+@pytest.fixture
+def url(store):
+    server = listen(store, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=10)
+
+
+def test_the_door_takes_a_push_and_answers_for_the_store(store, url):
+    host = Host("gpu-box", 7)
+    host.write("u1")
+    answer = call(url, "push", host.batch(whole=True))
+    assert wire.validate("push_answer", answer) == [] and answer["result"] == "applied"
+    assert call(url, "position", {"session_id": SESSION}) == answer["position"] == store.position(SESSION)
+    assert call(url, "session", {"session_id": SESSION})["messages"] == host.history()
+    assert call(url, "manifest", {"session_id": SESSION})["manifest"] == MANIFEST
+    assert call(url, "position", {"session_id": "no-such-session"}) is None
+    assert call(url, "push", {"v": 1})["result"] == "refused"
+    for name, args, status in (("position", {}, 400), ("drop-everything", {}, 404)):
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            call(url, name, args)
+        assert refused.value.code == status
+
+
+def test_the_tails_commands_list_keep_and_purge(store, url, clock, capsys):
+    Host("ci-box", 8).send(store, whole=True)
+    stale = Host("gpu-box", 7)
+    stale.write("late")
+    assert stale.send(store, whole=True)["result"] == "tail"
+    clock[0] = T0 + 45 * DAY_MS
+
+    assert main(["tails", "list", "--url", url]) == 0
+    listed = capsys.readouterr().out
+    assert listed.startswith("1\t45.0d\t-\t1 rows\ttail from gpu-box, epoch 7\t" + SESSION)
+    assert main(["tails", "keep", "1", "--url", url]) == 0 and main(["tails", "keep", "7", "--url", url]) == 1
+    assert main(["tails", "purge", "--older-than", "30d", "--url", url]) == 0
+    assert "0 tails deleted" in capsys.readouterr().out and store.tails()[0]["kept"] is True
+
+    stale.session = other = SESSION + "-other"
+    Host("ci-box", 8, session=other).send(store, whole=True)
+    assert stale.send(store, whole=True)["result"] == "tail"
+    clock[0] += 31 * DAY_MS
+    assert main(["tails", "purge", "--older-than", "30d", "--url", url]) == 0
+    assert "1 tails deleted" in capsys.readouterr().out
+    assert main(["tails", "list", "--url", url]) == 0
+    assert capsys.readouterr().out.startswith("1\t76.0d\tkept\t")
+    with pytest.raises(SystemExit):
+        main(["tails", "purge", "--older-than", "soon", "--url", url])
+
+
+def test_nothing_runs_until_serve_is_started(tmp_path):
+    """The receiver ships off: no caller exists until card FAB-C2, and without `serve` the module opens no file and
+    binds no port."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    done = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                           "import fabric.receiver.__main__ as m; sys.exit(m.main(sys.argv[2:]))", str(REPO)],
+                          cwd=cwd, capture_output=True, text=True, timeout=30, check=False)
+    assert done.returncode == 2 and "serve" in done.stderr
+    assert main(["tails", "list", "--url", "http://127.0.0.1:9"]) == 1      # no receiver: said, not started
+    assert list(cwd.iterdir()) == []

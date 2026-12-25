@@ -297,7 +297,8 @@ SCHEMAS: dict[str, dict[str, Check]] = {
     # does not see a delete, so `row_count` is how many rows the session holds after this batch. `prev_hash` is
     # batch_hash() of the batch before, "" for the first of this session and epoch.
     # A `message_uid` names a message, not a row: a compaction keeps the archived row and writes its copy under the
-    # same uid. A row is named by `row_id`, the source store's row id, within the batch's host and epoch.
+    # same uid. A row is named by `row_id`, the source store's row id, within the batch's host and epoch. `row` is
+    # row_to_wire() of the store's row.
     "push_batch": {"v": _V, "session_id": _ID, "host": _HOST, "epoch": _EPOCH, "prev_hash": _HEX64_OR_EMPTY,
                    "after_version": _int(0), "through_version": _int(0), "row_count": _int(0),
                    "rows": _list(_obj({"row_id": _int(1), "version": _int(1), "row": _ROW})),
@@ -379,7 +380,20 @@ def verify_grant(grant: Any, keys: Mapping[str, bytes]) -> list[str]:
     return []
 
 
-# ---- the copy stream: digests and the hash chain ---------------------------------------------------------------------
+# ---- the copy stream: rows, digests and the hash chain ---------------------------------------------------------------
+
+def row_to_wire(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A store row (column -> value) as a batch carries it. JSON cannot say bytes, and every message row holds some
+    (``display_identity``), so a bytes value travels as ``{"bytes_hex": "<hex>"}``."""
+    return {name: {"bytes_hex": bytes(value).hex()} if isinstance(value, (bytes, bytearray, memoryview)) else value
+            for name, value in row.items()}
+
+
+def row_from_wire(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The store row a batch's row stands for: ``row_to_wire`` undone."""
+    return {name: bytes.fromhex(value["bytes_hex"]) if isinstance(value, dict) and set(value) == {"bytes_hex"}
+            else value for name, value in row.items()}
+
 
 def rows_digest(rows: Sequence[Mapping[str, Any]]) -> str:
     """The digest of *rows* in order: two copies of a session hold the same rows when their digests are equal."""

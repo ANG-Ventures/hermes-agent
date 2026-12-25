@@ -154,6 +154,18 @@ def test_digests_and_the_batch_hash_are_fixed():
                 wire.rows_digest(rows[:1])}) == 4
 
 
+def test_a_row_with_bytes_travels_as_hex_and_comes_back_as_bytes():
+    carried = KNOWN["wire_row"]
+    stored = wire.row_from_wire(carried)
+    assert stored == dict(carried, display_identity=bytes.fromhex("00ff10a3"))
+    assert wire.row_to_wire(stored) == wire.row_to_wire(dict(stored, display_identity=memoryview(b"\x00\xff\x10\xa3"))) \
+        == carried
+    assert wire.validate("push_batch", dict(BATCH, rows=[dict(BATCH["rows"][0], row=carried)], row_count=1)) == []
+    # A text column that holds the same JSON is text: only a bytes value was ever turned into the object.
+    text = dict(stored, content=json.dumps(carried["display_identity"]))
+    assert wire.row_from_wire(wire.row_to_wire(text)) == text
+
+
 def test_a_compaction_is_a_batch_of_the_rows_it_wrote():
     """In-place compaction archives a row (active 0) and writes its copy under the same message_uid: the uid names
     the message, the row id names the row. The batch after it carries the archived rows and the copies, not the
