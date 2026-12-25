@@ -34,11 +34,11 @@ from approval.detection.ansi_c import _is_shell_comment_start
 # normalized text never closes a `$(` (one `\"` per line) stay inside it for ~300 lines. Only the
 # super-linear rescans the #7485 stalls need (thousands of steps per char) run it out.
 MAX_SCAN_UNITS, SCAN_UNITS_PER_CHAR = 4_000_000, 16
-# CPU seconds all scans of one command may use together (``time_limit``), or one detection call made on its own. Rule
-# searches are not steps, so the budget above does not see them. CPU and not wall clock: a busy host must not change a
-# verdict. Checked between searches, every few thousand steps and once per round of each loop that re-reads the
-# command, so a scan can overrun by one such piece of work.
-SCAN_CPU_SECONDS = 10.0
+# CPU seconds one check of a command may use, and all checks of one command together (``time_limit``). Rule searches
+# are not steps, so the budget above does not see them. CPU and not wall clock: a busy host must not change a verdict.
+# Checked between searches, every few thousand steps and once per round of each loop that re-reads the command, so a
+# check can overrun by one such piece of work. Ordinary 100 KB scripts take 4 to 9 s over all checks.
+SCAN_CPU_SECONDS, COMMAND_CPU_SECONDS = 10.0, 20.0
 
 _active: contextvars.ContextVar[_Budget | None] = contextvars.ContextVar("approval_parser_budget", default=None)
 # (thread, its thread_time() at which the scans of the current command stop). Another thread has another clock.
@@ -54,14 +54,18 @@ class ScanTimeExceeded(ParserBudgetExceeded):
     """One detection call used up its CPU time. How far it got depends on the host, so the floors refuse."""
 
 
+def _deadline(seconds: float) -> float:
+    """The ``thread_time()`` *seconds* from now, or the enclosing :func:`time_limit`'s if that comes first."""
+    deadline, shared = time.thread_time() + seconds, _shared_deadline.get()
+    return min(deadline, shared[1]) if shared is not None and shared[0] == threading.get_ident() else deadline
+
+
 class _Budget:
     __slots__ = ("deadline", "memo", "remaining")
 
     def __init__(self, limit: int) -> None:
         self.remaining = limit
-        self.deadline = time.thread_time() + SCAN_CPU_SECONDS
-        if (shared := _shared_deadline.get()) is not None and shared[0] == threading.get_ident():
-            self.deadline = min(self.deadline, shared[1])
+        self.deadline = _deadline(SCAN_CPU_SECONDS)
         # (fn, *args) -> result of a pure scanner call: every command-start and word pass re-asks
         # for the same substitution ends and command words, and only a fresh call is real work.
         self.memo: dict[tuple, object] = {}
@@ -80,15 +84,11 @@ class _Budget:
 
 
 @contextlib.contextmanager
-def time_limit():
-    """Give every scan run inside, one after another, a single ``SCAN_CPU_SECONDS`` (each keeps its own step
-    budget). Without it each scan starts a fresh one. Nested, the outer limit holds. Scans only: do not hold it
-    while a person or a model answers."""
-    shared = _shared_deadline.get()
-    if shared is not None and shared[0] == threading.get_ident():
-        yield
-        return
-    token = _shared_deadline.set((threading.get_ident(), time.thread_time() + SCAN_CPU_SECONDS))
+def time_limit(*, whole_command: bool = False):
+    """One CPU limit for every scan run inside (each keeps its own step budget), never past an outer one. Scans
+    only: do not hold it while a person or a model answers."""
+    deadline = _deadline(COMMAND_CPU_SECONDS if whole_command else SCAN_CPU_SECONDS)
+    token = _shared_deadline.set((threading.get_ident(), deadline))
     try:
         yield
     finally:

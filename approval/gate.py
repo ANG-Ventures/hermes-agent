@@ -1819,7 +1819,7 @@ def _floor_verdict(command: str, env_type: str, has_host_access: bool) -> dict |
     return _floor_block(command, sudo_guard=True)
 
 
-@_parser_budget.time_limit()
+@_parser_budget.time_limit(whole_command=True)
 def check_preconfirmed_command_guards(command: str, env_type: str, has_host_access: bool = False) -> dict:
     """Guards for a command its caller already confirmed (``terminal_tool(force=True)``): a
     confirmation cannot outrank what YOLO and ``approvals.mode: off`` cannot, so the floor still
@@ -1844,7 +1844,7 @@ def check_all_command_guards(command: str, env_type: str,
 def _command_guards(command: str, env_type: str, approval_callback, has_host_access: bool, *,
                     use_prepared: bool) -> dict:
     # One CPU limit for all checks of the command, released before anyone is asked.
-    with _parser_budget.time_limit():
+    with _parser_budget.time_limit(whole_command=True):
         verdict = _scan_verdict(command, env_type, approval_callback, has_host_access, use_prepared=use_prepared)
     return verdict() if callable(verdict) else verdict
 

@@ -19,6 +19,7 @@ import stat
 from pathlib import Path
 from typing import Any, Optional
 
+from approval.detection.parser_budget import time_limit
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
 logger = logging.getLogger("tools.terminal_tool")
@@ -496,6 +497,7 @@ def _approval_identity(command: str) -> tuple:
     )
 
 
+@time_limit(whole_command=True)  # both spellings together
 def trailing_amp_background_command(command: str) -> str | None:
     """The command without its trailing `&` when that `&` is its ONLY backgrounding, else None.
 
