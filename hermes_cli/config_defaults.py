@@ -203,6 +203,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # read-only commands) into one batched turn; the runtime already runs them concurrently. ~70
         # cached tokens. False disables.
         "parallel_tool_call_guidance": True,
+        # Shorter system prompt for this profile (agent/prompt_trim.py). While enabled, one line naming
+        # skill_search replaces the skills index, the two guidance blocks above are left out, and so are
+        # the SOUL.md "## " sections listed here by exact heading. A `prompt-trim.off` file in the
+        # profile home turns it off without a config edit. Read when a session starts.
+        "prompt_trim": {"enabled": False, "drop_soul_sections": []},
         # Toolchain probe: surfaces Python/pip/uv/PEP-668 state in the system prompt only when
         # something non-default is detected (no pip module, pip/python mismatch, PEP 668 without
         # uv); zero tokens when clean. Skipped for docker/modal/ssh backends (own probe).

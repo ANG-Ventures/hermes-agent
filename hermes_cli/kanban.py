@@ -1341,6 +1341,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
         scope_warning = kb.inferred_scope_warning(task.body)
         if scope_warning:
             print(f"\n⚠  {task_id}: {scope_warning}", file=sys.stderr)
+        from hermes_cli.kanban_skill_hint import missing_skill_note
+        if (skill_note := missing_skill_note(task)):
+            print(f"\n⚠  {task_id}: {skill_note}", file=sys.stderr)
         for _note in _placement_notes:
             print(f"placement: {task_id}: {_note}", file=sys.stderr)
         if placement_line:  # t_0a5740f3: where the card will run and which line decided it

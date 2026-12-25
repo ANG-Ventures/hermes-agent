@@ -2004,6 +2004,8 @@ def _handle_create(args: dict, **kw) -> str:
             raise ValueError(str(exc).replace("--session ", "session_id=")) from exc
         dup_warning = store.near_duplicate_warning(new_tid)
         scope_warning = kb.inferred_scope_warning(store.get_task(new_tid).body)
+        from hermes_cli.kanban_skill_hint import missing_skill_note
+        skill_note = missing_skill_note(store.get_task(new_tid))
         # Placeholder-assignee lint (``default``/``apollo``/``human:x``) runs inside
         # ``create_task`` so it can see the parent's lane (r16 K); read the remap back.
         _remap_row = conn.execute(
@@ -2046,7 +2048,8 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),
-                   **({"scope_warning": scope_warning} if scope_warning else {}))
+                   **({"scope_warning": scope_warning} if scope_warning else {}),
+                   **({"skill_warning": skill_note} if skill_note else {}))
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
