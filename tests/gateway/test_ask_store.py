@@ -1,7 +1,9 @@
 """Saved questions while the "Needs you" list is on: extra fields, typed questions kept, closed by the asker."""
 
+import asyncio
 import errno
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -338,3 +340,157 @@ async def test_a_question_closed_while_the_owner_answers_is_no_gap(fleet, monkey
     reach.saw("telegram", "message")
     await fleet.settle()
     assert reach.questions == {}
+
+
+def _fail_once(monkeypatch, reach, event):
+    """The next ``event`` row does not reach the ledger. Returns the keys of the rows that failed."""
+    append, failed = reach._append, []
+
+    def full_once(name, key, **fields):
+        if name == event and not failed:
+            failed.append(key)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        append(name, key, **fields)
+
+    monkeypatch.setattr(reach, "_append", full_once)
+    return failed
+
+
+@pytest.mark.asyncio
+async def test_a_failed_asked_row_keeps_the_reach_of_every_question(fleet, monkeypatch):
+    await _blocking(fleet, "Ship?")
+    failed = _fail_once(monkeypatch, owner_reach._active, "asked")
+    await _blocking(fleet, "Pay?")
+    await fleet.run(7200)
+    assert len(failed) == 1
+    assert sorted((kind, text) for kind, text, _ in fleet.sent) == [
+        ("call", "Pay?"), ("call", "Ship?"), ("text", "Pay?"), ("text", "Ship?")]
+
+
+@pytest.mark.asyncio
+async def test_a_question_closed_while_its_asked_row_fails_is_not_reached_about(fleet, monkeypatch):
+    adapter, call = _chat(user_id=OWNER)
+    await fleet.run(60)
+    ids = call({"wait": False, "questions": [{**QUESTION, "blocking": True}]})["ids"]
+
+    async def send(**kwargs):
+        call({"close": ids})
+        return SendResult(success=True)
+
+    adapter.send = send
+    failed = _fail_once(monkeypatch, owner_reach._active, "asked")
+    await adapter.pop_post_delivery_callback("s", generation=3)()
+    await fleet.run(7200)
+    assert len(failed) == 1 and fleet.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_for_a_question_nobody_is_reached_about_keeps_the_others(fleet, monkeypatch):
+    """``arm`` turns a question down with a row of its own: here the turn answers somebody else."""
+    await _blocking(fleet, "Ship?")
+    failed = _fail_once(monkeypatch, owner_reach._active, "not_armed")
+    adapter, call = _chat("other", user_id="somebody else")
+    await _ask(adapter, call, {**QUESTION, "blocking": True}, key="other")
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert len(failed) == 1
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Ship?")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_for_a_dropped_question_does_not_stop_the_tick(fleet, monkeypatch):
+    """Raised out of ``tick``, it would restart the watcher, which forgets every question."""
+    await _blocking(fleet, "Ship?")
+    fleet.door_row("text", "by hand")  # drops "Ship?" at the next tick; "Pay?" is asked after it
+    fleet.clock.now += 1
+    adapter, call = _chat("other", user_id=OWNER)
+    await _ask(adapter, call, {**QUESTION, "question": "Pay?", "blocking": True}, key="other")
+    failed = _fail_once(monkeypatch, owner_reach._active, "cancelled")
+    await fleet.run(7200)
+    assert len(failed) == 1
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Pay?"), ("call", "Pay?")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_for_an_answered_question_keeps_the_reach_of_the_others(fleet, monkeypatch):
+    """The questions the agent waits for end through ``Asked.closed``."""
+    await _blocking(fleet, "Ship?")
+    asked = owner_reach.Asked([{"question": "Pay?", "blocking": True}], "other")
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="c", user_id=OWNER)
+    await asked.posted(source, SendResult(success=True))
+    failed = _fail_once(monkeypatch, owner_reach._active, "cancelled")
+    asked.closed()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert len(failed) == 1
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Ship?")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_row_after_a_text_stops_only_that_question(fleet, monkeypatch):
+    """Without the row that says how the text went there is no call about it."""
+    await _blocking(fleet, "Ship?")
+    await _blocking(fleet, "Pay?")
+    failed = _fail_once(monkeypatch, owner_reach._active, "texted")
+    await fleet.run(7200)
+    assert len(failed) == 1
+    assert sorted(kind for kind, *_ in fleet.sent) == ["call", "text", "text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("set_back", [False, True])
+async def test_a_question_closed_while_it_is_cancelled_gets_one_row(fleet, monkeypatch, set_back):
+    """The close lands after ``saw`` or the clock check listed the open questions, before it takes them out."""
+    call, ids = await _blocking(fleet, "Ship?")
+    reach = owner_reach._active
+
+    class ThenClose(dict):
+        closing = False
+
+        def values(self):
+            found = list(super().values())
+            if found and not self.closing:
+                self.closing = True
+                call({"close": ids})
+            return found
+
+    monkeypatch.setattr(reach, "questions", ThenClose(reach.questions))
+    if set_back:
+        fleet.clock.set_back = 30
+        reach._check_clock()
+    else:
+        reach.saw("telegram", "message")
+    await fleet.settle()
+    assert reach.questions == {} and fleet.why() == ["the question was closed"]
+
+
+@pytest.mark.asyncio
+async def test_a_send_waits_for_a_close_that_is_halfway(fleet, monkeypatch):
+    """``close`` on its own thread took "Ship?" off the question but has not worded the rest yet (``_close_lock``)."""
+    call, (first, _) = await _blocking(fleet, "Ship?", "Pay?")
+    reach = owner_reach._active
+    survey, door, summary = reach._survey, reach._door, owner_reach._summary
+    halfway, sent, closing = threading.Event(), threading.Event(), []
+
+    def slow_summary(asks):
+        if closing and threading.current_thread() is closing[0]:
+            halfway.set()
+            sent.wait(0.5)  # with the lock the send waits for us, so this runs out; without it, it is woken
+        return summary(asks)
+
+    def then_half_close(q):
+        answer = survey(q)
+        if q.busy and not closing:
+            closing.append(threading.Thread(target=call, args=({"close": [first]},)))
+            closing[0].start()
+            assert halfway.wait(10)
+        return answer
+
+    async def noted_door(*args):
+        sent.set()
+        return await door(*args)
+
+    monkeypatch.setattr(owner_reach, "_summary", slow_summary)
+    monkeypatch.setattr(reach, "_survey", then_half_close)
+    monkeypatch.setattr(reach, "_door", noted_door)
+    await fleet.run(TEXT_AFTER_S + 60)
+    await asyncio.to_thread(closing[0].join, 10)
+    assert [(kind, text) for kind, text, _ in fleet.sent] == [("text", "Pay?")]

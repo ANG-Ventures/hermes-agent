@@ -85,12 +85,16 @@ def _one_line(text: str, limit: int) -> str:
 
 
 def _rows(path: Path) -> list[dict]:
-    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. Unreadable or torn raises."""
+    """Rows of a jsonl ledger, ``[]`` when it does not exist yet. Unreadable or torn raises, except a last row that
+    is still being written: it counts as not there yet."""
     try:
-        raw = path.read_text(encoding="utf-8-sig")
+        *lines, last = path.read_bytes().split(b"\n")
     except FileNotFoundError:
         return []
-    return [json.loads(line) for line in raw.split("\n") if line.strip()]
+    rows = [json.loads(line) for line in lines if line.strip()]
+    with contextlib.suppress(ValueError):
+        rows += [json.loads(last)] if last.strip() else []
+    return rows
 
 
 class OwnerReach:
@@ -125,9 +129,8 @@ class OwnerReach:
         at = now - idle
         if self.last_event is None or at >= self.last_event["at"]:
             self.last_event = {"at": at, "platform": platform, "kind": kind}
-        cancelled = [q for q in list(self.questions.values()) if q.since <= at]
-        for q in cancelled:
-            self.questions.pop(q.key, None)  # the agent thread may have closed it just now
+        cancelled = [q for q in list(self.questions.values())  # the agent thread may have closed one just now
+                     if q.since <= at and self.questions.pop(q.key, None)]
         if cancelled or now - self._event_beat >= 1:  # a terminal sends one event per key; the next tick writes the rest
             self._event_beat = now
             self._spawn(self._record_event(cancelled, f"owner event: {platform} {kind} on {self.profile}"))
@@ -142,8 +145,7 @@ class OwnerReach:
         if offset < self._clock_offset - 1:
             self.gap("the clock was set back")
             self._read_until = self._heard_until = 0.0
-            dropped = list(self.questions.values())
-            self.questions.clear()
+            dropped = [q for q in list(self.questions.values()) if self.questions.pop(q.key, None)]
             self._spawn(self._record_event(dropped, "unknown: the clock was set back"))
         self._clock_offset = offset
 
@@ -171,7 +173,7 @@ class OwnerReach:
     def withdraw(self, key: str) -> None:
         """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
         if self.questions.pop(key, None) is not None:
-            self._append("cancelled", key, why="the question was closed")
+            self._note("cancelled", key, why="the question was closed")
 
     def close(self, session_key: str) -> None:
         """The agent closed some posted questions of this chat (``_closed``). Runs on the agent thread."""
@@ -186,10 +188,7 @@ class OwnerReach:
                 elif self.questions.pop(q.key, None) is not None:
                     cancelled.append(q.key)
         for key in cancelled:
-            try:
-                self._append("cancelled", key, why="the question was closed")
-            except OSError:  # raised, it would count as a gap and drop every open question of every chat
-                logger.exception("owner reach: the close of question %s is not in the ledger", key)
+            self._note("cancelled", key, why="the question was closed")
 
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
 
@@ -303,7 +302,8 @@ class OwnerReach:
                 return
             rc, out = await self._door(kind, q, text, send)
             result = next((line for line in reversed(out.splitlines()) if line.startswith("RESULT:")), "")
-            await self._log(f"{kind}_refused" if rc in _REFUSED else f"{kind}ed", q.key, rc=rc, result=result)
+            await asyncio.to_thread(  # not ``_log``: without this row the question goes no further
+                self._append, f"{kind}_refused" if rc in _REFUSED else f"{kind}ed", q.key, rc=rc, result=result)
             if kind == "call":
                 self.questions.pop(q.key, None)
             elif self._open(q):
@@ -371,7 +371,14 @@ class OwnerReach:
             await self._log("cancelled", q.key, why=why, stage="call" if q.texted else "text")
 
     async def _log(self, event: str, key: str, **fields: Any) -> None:
-        await asyncio.to_thread(self._append, event, key, **fields)
+        await asyncio.to_thread(self._note, event, key, **fields)
+
+    def _note(self, event: str, key: str, **fields: Any) -> None:
+        """A row that may be missing: raised, its failure could drop every open question of every chat."""
+        try:
+            self._append(event, key, **fields)
+        except OSError:
+            logger.exception("owner reach: the %s row of question %s is not in the ledger", event, key)
 
     def _append(self, event: str, key: str, **fields: Any) -> None:
         now = self.clock()
