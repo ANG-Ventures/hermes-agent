@@ -60,6 +60,7 @@ _SP = r"(?:[ \t]|\\t)"
 _SEP = r"%s{0,3}(?:[-\u2010-\u2015]|\\u201[0-5])%s{0,3}|%s{1,3}" % (_SP, _SP, _SP)
 _RUN = re.compile(r"\d+(?:(?:%s)\d+)*" % _SEP)
 _GROUP = re.compile(r"\\u201[0-5]|\d+")
+_TAIL_SEP = re.compile(f"(?:{_SEP})?")
 
 TESSERACT = ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract")
 OCR_TIMEOUT_S = 5.0
@@ -126,6 +127,27 @@ def _card_spans(text: str, *, strict: bool) -> Iterator[List[Tuple[int, int]]]:
                         continue
                 yield [(run.start() + g.start(), run.start() + g.end()) for g in part]
                 break
+
+
+def unfinished_card_start(text: str) -> int:
+    """Where a digit run that ends *text*, and that more digits could still make a card number, starts; else
+    ``len(text)``. It has 8 or more digits in card grouping (a group may have its separator already) and a
+    card-network prefix, and touches no letter or digit."""
+    lo = max(0, len(text) - 96)  # longer than any card with its separators
+    tail = left_guard(text, lo) + text[lo:]
+    run = next((r for r in _RUN.finditer(tail) if _TAIL_SEP.fullmatch(tail, r.end())), None)
+    groups = [g for g in _GROUP.finditer(run[0]) if g[0][0] != "\\"] if run else []
+    for i, first in enumerate(groups):
+        start, sizes = run.start() + first.start(), tuple(len(g[0]) for g in groups[i:])
+        digits = "".join(str(int(c)) for g in groups[i:] for c in g[0])
+        if len(digits) < 8 or _touches_word(tail, start, run.end()):
+            continue
+        for shape in GROUPINGS:
+            whole = shape[:len(sizes)]  # with a separator after it the last group is whole too
+            fits = sizes == whole or (run.end() == len(tail) and sizes[:-1] == whole[:-1] and sizes[-1] < whole[-1])
+            if fits and len(digits) < sum(shape) and has_network_prefix(digits.ljust(sum(shape), "0")):
+                return len(text) - len(tail) + start
+    return len(text)
 
 
 def count_card_numbers(text: str) -> int:
@@ -335,18 +357,21 @@ def _quote_share(text: str, q: int) -> int:
     return n & ~(n + 1)
 
 
-def mask_card_numbers(text: str, *, json_quoting: bool = True, cut_short: bool = False) -> str:
+def mask_card_numbers(text: str, *, json_quoting: bool = True, cut_short: bool = False, stopped: bool = False) -> str:
     """*text* with every card number masked to its last four, plus labelled CVC/expiry near one.
 
     Digits become ``X`` and separators are kept. Numbers that share a group are masked together. A masked
     bare JSON number (``"cvv":123``, ``[4000...]``, or the whole text) is quoted so a valid JSON payload
     stays valid; array/root quotes only for number tokens outside every string of a valid JSON *text*.
     ``json_quoting=False`` (chat replies, display previews) adds no characters: same length out as in.
-    ``cut_short``: *text* stopped mid-way, so a CVC/expiry that was still arriving is masked too."""
+    ``cut_short``: *text* stopped mid-way, so a CVC/expiry that was still arriving is masked too.
+    ``stopped``: nor may a card number be complete: a CVC/expiry before one that was still arriving at the end is
+    masked as if it were; its own digits stay, since it may be any other number."""
     if not isinstance(text, str) or len(text) < 15:
         return text
     cards = list(_card_spans(text, strict=True))
-    if not cards:
+    arriving = unfinished_card_start(text) if stopped else len(text)
+    if not cards and arriving == len(text):
         return text
     masked: set = set()
     values: List[Tuple[int, int]] = []
@@ -355,6 +380,8 @@ def mask_card_numbers(text: str, *, json_quoting: bool = True, cut_short: bool =
         masked.update(digit_pos[:-4])
         values.append((groups[0][0], groups[-1][1]))
     found = _labelled_values(text, values)
+    if arriving < len(text):
+        found += [v for v in _labelled_values(text, [(arriving, len(text))]) if v[1] <= arriving]
     if cut_short:
         context = card_context(text)
         found.append((len(text) - len(context) + _cut_value_start(context), len(text)))
@@ -515,11 +542,11 @@ def mask_tool_result_content(content: Any) -> Any:
     return mask_card_numbers_in_content(content)
 
 
-def mask_reply_text(text: Any, *, cut_short: bool = False) -> Any:
+def mask_reply_text(text: Any, *, cut_short: bool = False, stopped: bool = False) -> Any:
     """Chat-reply entry point (``security.mask_card_numbers_replies``): length-preserving, adds no characters."""
     if not card_knob("mask_card_numbers_replies"):
         return text
-    return mask_card_numbers(text, json_quoting=False, cut_short=cut_short)
+    return mask_card_numbers(text, json_quoting=False, cut_short=cut_short, stopped=stopped)
 
 
 def scrub_reply(text: str, scrub: Callable[[str], str]) -> str:

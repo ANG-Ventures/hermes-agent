@@ -153,6 +153,24 @@ def test_a_value_cut_short_is_masked_only_when_asked_and_beside_a_card(cut):
         assert redact_cards.mask_reply_text("no number\n" + cut, cut_short=True) == "no number\n" + cut
 
 
+@pytest.mark.parametrize("number, may_be_a_card", [
+    (VISA[:8], True), (VISA[:15], True), (f"{VISA[:4]} {VISA[4:8]}", True), (f"{VISA[:4]}-{VISA[4:8]}-", True),
+    (f"{VISA[:4]} {VISA[4:8]} {VISA[8:12]} {VISA[12:15]}", True), (f"{AMEX[:4]} {AMEX[4:10]} 1", True),
+    (f"12 {VISA[:4]} {VISA[4:8]}", True), (VISA[:7], False), (f"{VISA[:4]} {VISA[4:7]}", False),
+    ("12345678", False), ("+1 805 555 0123", False), ("805-555-0123", False), (f"{VISA[:8]} ", False),
+    (f"{VISA[:8]}\n", False), (f"{VISA[:8]}.", False), (f"a{VISA[:8]}", False), (f"{VISA[:15]}9", False),
+    (f"{VISA[:4]} {VISA[4:7]} 12", False), (f"{AMEX[:4]} {AMEX[4:9]} ", False), ("1" * 200, False),
+])
+def test_a_value_before_an_unfinished_card_number_is_masked_only_when_the_text_stopped_there(number, may_be_a_card):
+    text = f"CVC: 417\nExp: 08/29, no. {number}"
+    masked = text.replace("417", "XXX").replace("08/29", "XX/XX") if may_be_a_card else text
+    with _cfg():
+        assert redact_cards.mask_reply_text(text, cut_short=True, stopped=True) == masked
+        assert redact_cards.mask_reply_text(text, cut_short=True) == text
+        far = "CVC: 417\n" + "line\n" * 4 + number
+        assert redact_cards.mask_reply_text(far, cut_short=True, stopped=True) == far
+
+
 def test_cvc_needs_its_label_and_a_masked_number():
     assert mask_card_numbers(f"card {VISA}\nqty 417") == "card XXXXXXXXXXXX0366\nqty 417"
     assert mask_card_numbers("cvc: 417 exp 08/29") == "cvc: 417 exp 08/29"

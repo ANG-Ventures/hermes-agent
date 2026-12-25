@@ -135,9 +135,9 @@ def _unfinished_card_start(text: str) -> int:
                 if card[-1][1] == len(tail)), default=len(text))
 
 
-def _mask_card_values(text: str, *, cut_short: bool = False) -> str:
+def _mask_card_values(text: str, *, cut_short: bool = False, stopped: bool = False) -> str:
     """``text`` with the CVC/expiry beside a card masked and the card's own digits left as they are."""
-    masked = mask_reply_text(text, cut_short=cut_short)
+    masked = mask_reply_text(text, cut_short=cut_short, stopped=stopped)
     if masked == text:
         return text
     out = list(masked)
@@ -241,6 +241,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._internal_held: list[str] = []
         self._internal_final_text: Optional[str] = None
         self._final_text_known = False  # finish() carried the complete reply: no value in it is cut short
+        self._stopped = False  # the turn ended without it (a cancel, a reset, an error, a bare finish())
         self._delivered_segment_texts: list[str] = []  # finalized text per past segment
         self._last_segment_delivery: Optional[tuple[str, Optional[float], str, set[str]]] = None
         self._superseded_reply_ids: set[str] = set()
@@ -474,7 +475,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if not ledger or self._display_payload(ledger) != target:
             return ()
         shown = mask_reply_text(self._clean_for_display(_mask_card_values(ledger), mask=False))
-        return ensure_closed_code_fences(shown).strip(), self._display_payload(mask_reply_text(ledger, cut_short=True))
+        return ensure_closed_code_fences(shown).strip(), self._display_payload(
+            mask_reply_text(ledger, cut_short=True, stopped=self._stopped))
 
     def has_delivered_text(self, text: str) -> bool:
         """Return True if *text* was already delivered as visible chat content."""
@@ -897,6 +899,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             if item is _DONE:
                 self._done_queued = False
+                self._stopped = not self._final_text_known
                 tick.got_done = True
                 return tick
             if item is _NEW_SEGMENT:
@@ -1120,7 +1123,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if not done and self._accumulated == self._settled_for:
             return len(self._redacted_prefix)  # several checks per tick, one scan
         whole, prefix, scanned = self._accumulated, self._redacted_prefix, 0
-        shown = len(prefix) if whole.startswith(prefix) else 0  # a split leaves the old buffer's prefix behind
+        # A split leaves the old buffer's prefix behind. No cut inside the carded head either: with a shorter text
+        # its card would be forgotten.
+        shown = max(len(prefix) if whole.startswith(prefix) else 0, self._carded_until(whole)[0])
         cut, bound = len(whole) if done else max(_unfinished_card_start(whole), shown), -1
         self._value_held = self._value_held and done  # a stop still has to publish what the last frame held
         while not done:  # what settles must not end between a CVC/expiry and the card that would mask it
@@ -1178,7 +1183,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         if end <= start:
             return text
         mask = functools.partial(_mask_card_values if self._cumulative_transport() else mask_reply_text,
-                                 cut_short=done and not self._final_text_known)
+                                 cut_short=done and not self._final_text_known, stopped=done and self._stopped)
         fresh = mask(context + text[start:end])[len(context):]
         if done and self._stream_ledger.endswith(text[start:end]):
             fresh = _masked_in_either(mask(self._stream_ledger)[start - end:], fresh)
@@ -1423,6 +1428,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         lands mid-withdrawal (a slow preview delete outlasting the gateway's stream wait)."""
         if self._withdraw_requested:
             return
+        self._stopped = not self._final_text_known
         if await self._ceiling_cancelled():
             return
         best_effort_ok = False
@@ -1445,12 +1451,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
 
     def _text_held(self) -> bool:
         """Whether the last frame left text out, for a card that may come or for a first line of code."""
-        return self._value_held or self._waits_for_first_code_line(self._accumulated)
+        return self._value_held or self._waits_for_first_code_line(self._accumulated[:len(self._redacted_prefix)])
 
     async def _publish_held_text(self, *, seal_follows: bool = False) -> bool:
         """The stream stopped while text was held back (_text_held): put it on screen, masked as at a segment's end.
         ``seal_follows``: the caller seals the draft with that text, so no frame is needed. True when all of it
         landed in real messages. Never raises."""
+        self._stopped = not self._final_text_known
         if not (self._text_held() and self._accumulated):
             return False
         self._value_held, self._publishing_held = False, True
