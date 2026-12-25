@@ -56,7 +56,8 @@ jobs:
         with:
           # Node and pnpm: the /undo canary of the Ink TUI drives the real built bundle.
           toolchain: ${{ startsWith(matrix.lane, 'files') && 'all' || 'python' }}
-          extras: ${{ matrix.lane == 'ptb' && '["all", "telegram"]' || '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "matrix", "mem0"]' }}
+          # discord: a registered e2e file drives the real discord.py; without it the file skips, and a skip is RED.
+          extras: ${{ matrix.lane == 'ptb' && '["all", "telegram"]' || matrix.lane == 'dir' && '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "matrix", "mem0"]' || '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "matrix", "mem0", "discord"]' }}
           test-environment: 'true'
           prune-python-cache: true
       # A canary that needs one of these would skip, and a skip is RED: tesseract reads card images, pdftotext reads
