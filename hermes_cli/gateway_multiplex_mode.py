@@ -33,6 +33,12 @@ AUTO_MIGRATION_OPTED_OUT_REASON = (
     "gateway.auto_multiplex_migration is false, so this gateway serves only its own profile; "
     "run `hermes gateway migrate --multiplex` to serve every profile")
 
+#: Only on-demand gateways hold other profiles. They end themselves when idle, so the reconcile watcher
+#: keeps retrying this verdict and starts multiplexing in place once they are gone.
+ON_DEMAND_GATEWAYS_REASON = (
+    "another profile's on-demand gateway is still running; this gateway starts serving every profile "
+    "once it ends")
+
 #: ``gateway.standalone: true`` is a TEMPORARY backwards-compatibility shim, not a supported topology.
 #: It exists so fleets that lost per-profile gateways in the multiplex-only switch keep working while
 #: the remaining multiplexing gaps (per-profile stop/restart, WhatsApp bridge/relay on secondaries,
@@ -179,6 +185,10 @@ def implicit_multiplex_blocker() -> Optional[str]:
         return host_reason
     plan = build_migration_plan()
     if plan.standalone_secondaries:
+        from gateway.run_sessions_only import running_gateway_is_sessions_only
+        if all(p.pid and not p.services and running_gateway_is_sessions_only(p.home, p.pid)
+               for p in plan.standalone_secondaries):
+            return ON_DEMAND_GATEWAYS_REASON
         owned = ", ".join(
             f"'{p.name}' ({'pid ' + str(p.pid) if p.pid else p.service_label()})"
             for p in plan.standalone_secondaries)

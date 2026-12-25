@@ -142,11 +142,15 @@ REACHABLE_BASELINE = frozenset({
     # A local (Desktop / TUI) submit that carries attachments copies them on the loop.
     "gateway/session_authority.py _submit -> os.replace",
     # Parity slice 3 (t_7e1b7b4c): upstream's new or moved coroutines, baselined as operator ruling 4 of
-    # 2026-12-23 did for the platform plugins. None is a fork chain. Boot, profile-add or shutdown only:
+    # 2026-12-23 did for the platform plugins. None is a fork chain. Both are PERMANENT (t_c399c1a7):
+    # Startup or platform reconnect, once per interrupted session: ``AutoResumeAttemptStore.consume`` records
+    # the one automatic attempt, and its answer picks the resume mode before the resume task first runs. The
+    # pass claims every session's slot without an await, so an inbound message cannot start a second agent.
+    # Same chain as the ``_schedule_resume_pending_sessions`` rows above.
     "gateway/authz_mixin.py _resume_candidates_when_prepared -> os.fsync",
+    # Boot, before the runner, its adapters and any turn exist: ``_start_gateway_reserve_profiles`` takes the
+    # ownership locks that decide whether this process may start, so the loop has nothing else to serve.
     "gateway/run_bootstrap.py _start_gateway_runtime -> os.fsync",
-    # One small file per typed /mute.
-    "gateway/slash_commands.py _handle_mute_command -> atomic_json_write",
 })
 
 

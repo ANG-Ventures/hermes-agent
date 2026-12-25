@@ -1541,7 +1541,7 @@ def judge_goal(
         logger.info("goal judge: auxiliary client unavailable (%s) — falling through to continue", exc)
         return "continue", f"goal_judge auxiliary client unavailable: {exc}", False, None, True
     except Exception as exc:
-        logger.info("goal judge: API call failed (%s) — falling through to continue", exc)
+        logger.info("goal judge: API call failed (%s) — falling through to continue", exc, exc_info=True)
         return "continue", f"judge error: {type(exc).__name__}", False, None, True
 
     verdict, reason, parse_failed, wait_directive = _parse_judge_response(raw)
@@ -1637,9 +1637,9 @@ def kanban_handoff_rejection(
                 max_total_s=left,
             )
         except Exception as exc:
-            verdict, reason, parse_failed, transport_failed = (
-                "continue", f"judge error: {type(exc).__name__}", False, True,
-            )
+            logger.info("goal judge: handoff judge raised", exc_info=True)
+            verdict, parse_failed, transport_failed = "continue", False, True
+            reason = f"judge error: {type(exc).__name__}"
         if not (parse_failed or transport_failed):
             return reason if verdict != "done" else None
     if conn is not None and task_id:

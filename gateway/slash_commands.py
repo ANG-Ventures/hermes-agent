@@ -22,7 +22,7 @@ from typing import Any, Optional, Union
 
 from agent.i18n import t
 from agent.prepared_compaction import hand_over
-from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, set_chat_mute
+from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, save_mutes, set_chat_mute
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
@@ -1229,24 +1229,24 @@ class GatewaySlashCommandsMixin(
 
         While muted, the gateway drops this chat's inbound conversational messages
         deterministically (no agent turn, no tokens, no reply); slash commands always
-        pierce it. A bare ``/mute`` toggles; ``/mute 30m|2h|1d`` (bare number =
-        minutes) mutes for that long, replacing any current mute.
+        pierce it. A bare ``/mute`` toggles; ``/mute 30m|2h|1d`` (bare number = minutes) replaces any mute.
         """
         key, arrived = self._voice_key_for_source(event.source), event._received_at
         arg = event.get_command_args().strip().lower()
         self._flush_chat_text_batch(event, key)
 
         if not arg and clear_chat_mute(key, at=arrived):
+            await asyncio.to_thread(save_mutes)
             return t("gateway.mute.unmuted")
 
         ok, duration_seconds = parse_mute_duration(arg)
         if not ok:
             return t("gateway.mute.usage")
 
-        entry = set_chat_mute(key, duration_seconds, at=arrived)
-        if duration_seconds is not None:
-            return t("gateway.mute.muted_timed", remaining=format_remaining(entry))
-        return t("gateway.mute.muted_indefinite")
+        entry = set_chat_mute(key, duration_seconds, at=arrived)  # in force before the await below
+        await asyncio.to_thread(save_mutes)
+        return (t("gateway.mute.muted_indefinite") if duration_seconds is None
+                else t("gateway.mute.muted_timed", remaining=format_remaining(entry)))
 
     def _flush_chat_text_batch(self, event: MessageEvent, mute_key: str) -> None:
         """A text batch never spans a ``/mute`` toggle: the chat's text still waiting for its quiet
