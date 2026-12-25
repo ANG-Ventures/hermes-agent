@@ -234,10 +234,12 @@ def test_background_output_split_anywhere_reads_as_the_whole_text_scrub_after_ex
 
 
 @pytest.mark.platforms("posix")
-def test_killed_background_process_keeps_output_that_ends_in_a_value_prefix():
+def test_killed_background_process_keeps_output_that_ends_in_a_value_prefix(tmp_path, monkeypatch):
     from terminal_backends.process_registry import process_registry
     from tests.waiting import wait_until
 
+    (tmp_path / ".hushlogin").touch()  # Ubuntu's bash.bashrc prints a sudo hint to sudo-group users without it
+    monkeypatch.setenv("HOME", str(tmp_path))
     tts._register_piped_sudo_password("hunter2")
     session_id = json.loads(tt.terminal_tool("printf 'stage hun'; sleep 30", background=True, timeout=30))["session_id"]
     wait_until(lambda: process_registry.get(session_id)._scrubber.held_back() == "hun", timeout=10,
