@@ -1974,7 +1974,8 @@ def _omitted_headings(content: str, start: int, end: int, limit: int = 15) -> li
     return headings[:limit] + (["..."] if len(headings) > limit else [])
 
 
-def load_soul_md(context_length: Optional[int] = None, home_override: Path | None = None) -> Optional[str]:
+def load_soul_md(context_length: Optional[int] = None, home_override: Path | None = None,
+                 drop_sections: tuple[str, ...] = ()) -> Optional[str]:
     """SOUL.md from HERMES_HOME (identity slot #1), or None.
 
     Callers must pass ``skip_soul=True`` to ``build_context_files_prompt`` so it isn't injected twice.
@@ -1984,6 +1985,8 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
     session_db path). Without it, resolution is ambient — which on a thread that lost the HERMES_HOME
     ContextVar falls back to the launch home and reads the wrong profile's SOUL.md (#50233, same class as
     the skills-index leak fixed in #86313).
+
+    ``drop_sections`` (``agent.prompt_trim``) are removed before the size limit applies, so they use none of it.
     """
     from agent.safe_worker_policy import safe_worker_enabled
     from tools.context import host_feature_enabled
@@ -2019,8 +2022,11 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
         except Exception as e:  # unparseable manifest is still a distribution: fail closed
             logger.debug("Could not read distribution manifest next to %s: %s", soul_path, e)
             user_authored = False
-        return _truncate_content(_scan_context_content(content, "SOUL.md", user_authored=user_authored), "SOUL.md",
-                                 context_length=context_length, read_path=str(soul_path))
+        content = _scan_context_content(content, "SOUL.md", user_authored=user_authored)
+        if drop_sections:
+            from agent.prompt_trim import drop_soul_sections
+            content = drop_soul_sections(content, drop_sections)
+        return _truncate_content(content, "SOUL.md", context_length=context_length, read_path=str(soul_path))
     except Exception as e:
         logger.debug("Could not read SOUL.md from %s: %s", soul_path, e)
         return None

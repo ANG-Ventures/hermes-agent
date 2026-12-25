@@ -105,6 +105,23 @@ def test_a_name_that_is_no_section_removes_nothing_and_is_logged(caplog, name):
     assert f"no section ['{name}']" in caplog.text
 
 
+def test_inline_code_in_a_dropped_section_does_not_swallow_the_next_one():
+    soul = "## Voice\n```make test```\nTerse.\n\n## Identity\nBuilder.\n"
+    assert drop_soul_sections(soul, ("Voice",)) == "## Identity\nBuilder.\n"
+
+
+def test_dropped_sections_use_none_of_the_size_limit(home, caplog):
+    """The limit used to cut first: it kept a stub of the dropped section and lost the middle of a kept one."""
+    kept = "KEEP " * 200                                # with "Identity": about 1,600 characters, under the limit below
+    (home / "SOUL.md").write_text(f"## Identity\n{'a' * 500}\n## Voice\n{'b' * 3_000}\n## Git discipline\n{kept}\n")
+    _trim(home, True)
+    with (home / "config.yaml").open("a") as f:
+        f.write("context_file_max_chars: 2000\n")
+    prompt = _start()[1]
+    assert kept.strip() in prompt and "bbb" not in prompt and "truncated SOUL.md" not in prompt
+    assert "SOUL.md TRUNCATED" not in caplog.text and "no section" not in caplog.text
+
+
 def test_a_malformed_value_leaves_the_trim_off(home):
     for raw in (None, True, "on", {"enabled": "false"}, {"drop_soul_sections": ["Voice"]}):
         (home / "config.yaml").write_text(yaml.safe_dump({"agent": {"prompt_trim": raw}}), encoding="utf-8")
