@@ -448,6 +448,10 @@ jobs:
             --junit-dir ci-junit --result-file ci-junit/slice-result.json -- -v
         env:
           HERMES_TEST_FILE_TIMEOUT: "600"
+          # Import pytest and the third-party libraries once per slice and fork each
+          # file from there (scripts/run_tests_launch.py): still one process per file,
+          # with its own junit. Rollback, with the slice count: CI_PY_TEST_PLAN=old.
+          HERMES_TEST_FORKSERVER: ${{ vars.CI_PY_TEST_PLAN != 'old' && '1' || '' }}
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""

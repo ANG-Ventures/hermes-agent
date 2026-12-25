@@ -371,7 +371,11 @@ jobs:
       # per slice; push 36222117773 at 16: 106-322 s. Dynamic slots are
       # disarmed, so ci-placement never writes the variable and this default
       # is what merge_group runs. Rollback: set CI_MERGE_GROUP_SLICES=8.
-      slice_count: ${{ github.event_name == 'merge_group' && (vars.CI_MERGE_GROUP_SLICES == '' && 16 || (fromJSON(vars.CI_MERGE_GROUP_SLICES) < 4 && 4 || (fromJSON(vars.CI_MERGE_GROUP_SLICES) > 16 && 16 || fromJSON(vars.CI_MERGE_GROUP_SLICES)))) || 16 }}
+      #
+      # 2026-12-24 (t_d0e63f93): pull_request and push 16 -> 40. The suite is ~11,600
+      # files and 16 even slices took 21-44 min each. tests.yml's fork server pays for
+      # the 24 extra job setups. Rollback for both: repo variable CI_PY_TEST_PLAN=old.
+      slice_count: ${{ github.event_name == 'merge_group' && (vars.CI_MERGE_GROUP_SLICES == '' && 16 || (fromJSON(vars.CI_MERGE_GROUP_SLICES) < 4 && 4 || (fromJSON(vars.CI_MERGE_GROUP_SLICES) > 16 && 16 || fromJSON(vars.CI_MERGE_GROUP_SLICES)))) || (vars.CI_PY_TEST_PLAN == 'old' && 16 || 40) }}
       test_scope: ${{ needs.detect.outputs.test_scope }}
       # pull_request is a pre-filter: test-impact-selected files only. The
       # merge_group run is the only required gate and always runs full, so a
