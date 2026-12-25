@@ -45,9 +45,7 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import signal
-import tempfile
 import time
 from pathlib import Path
 from typing import Iterator
@@ -117,16 +115,10 @@ _HOSTILE_DEPS = f"""    {_DEPS_MARK}
 @pytest.fixture(scope="module")
 def w() -> Iterator[G.World]:
     """A SHORT root (the gateway's AF_UNIX control socket lives under ``$HERMES_HOME``; pytest's deep
-    ``tmp_path`` overflows ``sun_path``). Set ``HERMES_E2E_KEEP_ROOT=1`` to keep it for a post-mortem."""
-    base = os.environ.get("TMPDIR") or tempfile.gettempdir()
-    root = Path(tempfile.mkdtemp(prefix="hp", dir=base))
-    try:
-        with G.world(root, base=I.head_sha()) as world:
-            _edit_config(world, lambda cfg: cfg.update(updates={**(cfg.get("updates") or {}), "check": False}))
-            yield world
-    finally:
-        if not os.environ.get("HERMES_E2E_KEEP_ROOT"):
-            shutil.rmtree(root, ignore_errors=True)
+    ``tmp_path`` overflows ``sun_path``), on a disk with room for the install (``I.install_root``)."""
+    with I.install_root("hp") as root, G.world(root, base=I.head_sha()) as world:
+        _edit_config(world, lambda cfg: cfg.update(updates={**(cfg.get("updates") or {}), "check": False}))
+        yield world
 
 
 def _config_path(w: G.World) -> Path:

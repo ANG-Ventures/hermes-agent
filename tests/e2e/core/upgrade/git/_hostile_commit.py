@@ -51,7 +51,6 @@ from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.core.upgrade import _install_helpers as I
 from tests.e2e.core.upgrade.pm import _pm as P
 from tests.e2e.core.upgrade.test_upgrade_path import _RETRY_PREFIX
-from tests.fakes.fake_llm_provider import FakeLLMServer
 
 pytestmark = [
     pytest.mark.platforms("linux"),
@@ -68,21 +67,17 @@ ARTIFACT_SUFFIXES = (".hermes-update-staging", ".hermes-update-old")
 
 
 @pytest.fixture(scope="module")
-def provider():
-    with FakeLLMServer(default_text="fake reply for the hostile commit suite") as srv:
-        yield srv
-
-
-@pytest.fixture(scope="module")
-def installed(tmp_path_factory, provider):
+def installed():
     """One real install of HEAD and an untouched copy of it. An install takes minutes, a copy seconds."""
-    base = tmp_path_factory.mktemp("hostile-commit")
-    root, pristine = base / "live", base / "pristine"
-    root.mkdir()
-    sb, origin = P.install_head(root)
-    P.configure(sb, provider.base_url)
-    root.rename(pristine)
-    return sb, origin, root, pristine
+    with I.install_root("hc") as base:
+        root, pristine = base / "live", base / "pristine"
+        root.mkdir()
+        sb, origin = P.install_head(root, lean=True)
+        # No turn is sent, so no provider answers; lazy installs off: the first launch would otherwise
+        # fetch the default plugins from GitHub.
+        P.configure(sb, "http://127.0.0.1:9/v1", "security:\n  allow_lazy_installs: false\n")
+        root.rename(pristine)
+        yield sb, origin, root, pristine
 
 
 @pytest.fixture()
@@ -90,8 +85,9 @@ def world(installed):
     """The fresh install, put back whole for each cell at the path it was installed at (launchers, the
     venv and the install key all name that path)."""
     sb, origin, root, pristine = installed
-    subprocess.run(["rm", "-rf", "--", str(root)], check=True)
-    subprocess.run(["cp", "-a", "--reflink=auto", "--", str(pristine), str(root)], check=True)
+    for argv in (["rm", "-rf", "--", str(root)], ["cp", "-a", "--reflink=auto", "--", str(pristine), str(root)]):
+        cp = subprocess.run(argv, capture_output=True, text=True, check=False)
+        assert cp.returncode == 0, f"{argv[0]} failed (rc={cp.returncode}): {cp.stderr[-2000:]}"
     shim = sb.root / "wrap" / "git"
     return {"sb": sb, "origin": origin, "root": root, "shim": shim, "shim_text": shim.read_text(encoding="utf-8-sig"), "n": 0}
 
@@ -124,9 +120,10 @@ def _stamp_commit(sb) -> str:
         return ""
 
 
-def _launch(sb, marker: str) -> subprocess.CompletedProcess:
-    """A later real launch by the user (fresh pid, lazy installs on: the real launch path)."""
-    return P.run_env(sb, [*_RETRY_PREFIX, sb.hermes, "-z", marker], P.lazy_env(sb), timeout=P.UPDATE_TIMEOUT)
+def _launch(sb) -> subprocess.CompletedProcess:
+    """A later real launch by the user (fresh pid, the real launch path). A command that sends no turn: the
+    repair and the owed tail run before any command, and a turn would only add a gateway boot."""
+    return P.run_env(sb, [*_RETRY_PREFIX, sb.hermes, "sessions", "list"], P.lazy_env(sb), timeout=P.UPDATE_TIMEOUT)
 
 
 def _update(sb) -> subprocess.CompletedProcess:

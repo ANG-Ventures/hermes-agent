@@ -40,11 +40,15 @@ def ok(cp: subprocess.CompletedProcess, what: str = "") -> subprocess.CompletedP
     return cp
 
 
-def install_head(root: Path) -> tuple[I.Sandbox, Path]:
-    """HEAD installed by its own ``scripts/install.sh`` into an empty sandbox HOME."""
-    origin = I.make_origin(root, I.head_sha())
+def install_head(root: Path, *, lean: bool = False) -> tuple[I.Sandbox, Path]:
+    """HEAD installed by its own ``scripts/install.sh`` into an empty sandbox HOME.
+
+    ``lean``: from a one-commit origin and without the optional browser and computer-use downloads, for a
+    suite whose subject is neither history nor those tools."""
+    origin = I.make_origin(root, I.head_sha(), history=not lean)
     sb = I.new_sandbox(root / "sb", origin)
-    ok(I.run_installer(sb), "install.sh failed on an empty HOME")
+    ok(I.run_installer(sb, flags=("--skip-browser", "--skip-computer-use") if lean else ()),
+       "install.sh failed on an empty HOME")
     return sb, origin
 
 

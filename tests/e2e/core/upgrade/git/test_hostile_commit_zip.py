@@ -11,7 +11,6 @@ from tests.e2e.core.upgrade.git._hostile_commit import (
     _tracked_dirty,
     _update,
     installed,
-    provider,
     pytestmark,
     world,
 )
@@ -68,7 +67,7 @@ def test_kill_mid_zip_swap_is_settled_by_the_next_launch(world):
                "new_entry": (sb.checkout / "e2e_zip_release.py").exists()}
     assert at_kill["artifacts"] and at_kill["dirty"], (
         f"harness: the ZIP swap was not killed mid-rename ({at_kill['dirty']!r})\n" + I.describe(killed))
-    launch = _launch(sb, "first launch after a kill mid ZIP swap")
+    launch = _launch(sb)
     leftovers = _artifacts(sb)
     assert not leftovers, (f"{len(leftovers)} staging/backup siblings leaked and wedge the next update: "
                            f"{leftovers[:5]} (at kill: {len(at_kill['artifacts'])} siblings, "
@@ -86,7 +85,7 @@ def test_kill_mid_zip_swap_with_hermes_cli_moved_aside_reaches_recovery(world):
     killed = _zip_killed_at(world, "hermes_cli-moved-aside")
     assert not (sb.checkout / "hermes_cli").exists() and (sb.checkout / "hermes_cli.hermes-update-old").is_dir(), (
         "harness: the ZIP swap was not killed with hermes_cli/ moved aside\n" + I.describe(killed))
-    launch = _launch(sb, "first launch after a kill with hermes_cli moved aside")
+    launch = _launch(sb)
     assert launch.returncode == 0 and (sb.checkout / "hermes_cli" / "main.py").is_file(), (
         "the launch after a kill with hermes_cli/ moved aside could not reach recovery\n" + I.describe(launch))
     assert not _artifacts(sb) and _head(sb) == pre and not _tracked_dirty(sb), (
@@ -106,7 +105,7 @@ def test_kill_mid_zip_swap_over_leftover_backup_keeps_the_entry(world):
     killed = _zip_killed_at(world, "after:e2e_zip_lost", {"e2e_zip_lost/m.py": "NEW = 1\n"})
     assert (lost / "m.py").read_text(encoding="utf-8-sig") == "NEW = 1\n" and (sb.checkout / "e2e_zip_lost.hermes-update-old").is_dir(), (
         "harness: the swap was not killed right after e2e_zip_lost landed\n" + I.describe(killed))
-    launch = _launch(sb, "first launch after a kill over a leftover backup")
+    launch = _launch(sb)
     assert (lost / "m.py").is_file() and (lost / "m.py").read_text(encoding="utf-8-sig") == "OLD = 1\n", (
         "recovery deleted both copies of an entry whose backup was healed before the swap: "
         f"{sorted(p.name for p in sb.checkout.iterdir() if p.name.startswith('e2e_zip'))}\n" + I.describe(launch))

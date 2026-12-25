@@ -14,6 +14,7 @@ of that this module stages what a real user machine looks like to the installer 
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -21,8 +22,10 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from tests.e2e.core.upgrade import _helpers as H
 from tests.e2e.environ_snapshot import environ_snapshot
@@ -124,8 +127,30 @@ def upgrade_base(generation: str | None = None) -> UpgradeBase | None:
     return UpgradeBase(tags[0], git("rev-parse", f"{tags[0]}^{{commit}}", cwd=H.WORKTREE))
 
 
-def make_origin(root: Path, ref: str) -> Path:
-    """Bare origin with ``main`` at ``ref``.
+#: An install is about 3 GB, a cell that keeps a copy of it twice that.
+INSTALL_ROOM_BYTES = 8 * 1024 ** 3
+
+
+@contextlib.contextmanager
+def install_root(prefix: str) -> Iterator[Path]:
+    """A short temp dir with room for an install, removed on exit (``HERMES_E2E_KEEP_ROOT=1`` keeps it).
+
+    The deploy grader's ``TMPDIR`` is a few GB of RAM shared by every test file it runs: an install there
+    dies of ENOSPC and takes its neighbours along. Such a root goes to ``/var/tmp`` (disk) instead."""
+    base = tempfile.gettempdir()
+    if shutil.disk_usage(base).free < INSTALL_ROOM_BYTES and os.access("/var/tmp", os.W_OK):
+        base = "/var/tmp"
+    root = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+    try:
+        yield root
+    finally:
+        if not os.environ.get("HERMES_E2E_KEEP_ROOT"):
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def make_origin(root: Path, ref: str, *, history: bool = True) -> Path:
+    """Bare origin with ``main`` at ``ref``; ``history=False``: at a parentless commit of ``ref``'s tree,
+    the only one served (cloning all of history is most of a minute on a loaded host).
 
     ``--single-branch``: only this checkout's branch is copied, never every local branch of the
     host repository (a blobless developer clone holds branches whose blobs it never fetched, and
@@ -134,8 +159,15 @@ def make_origin(root: Path, ref: str) -> Path:
     installer's clone of this origin needs the filter capability to be served from it."""
     origin = root / "origin.git"
     git("clone", "-q", "--bare", "--shared", "--no-tags", "--single-branch", str(H.WORKTREE), str(origin), cwd=root)
+    if not history:
+        ref = git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit-tree", f"{ref}^{{tree}}",
+                  "-m", "e2e: HEAD without its history", cwd=origin)
     git("update-ref", "refs/heads/main", ref, cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+    if not history:
+        for other in git("for-each-ref", "--format=%(refname)", cwd=origin).split():
+            if other != "refs/heads/main":
+                git("update-ref", "-d", other, cwd=origin)
     git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=origin)
     git("config", "uploadpack.allowFilter", "true", cwd=origin)
     return origin
@@ -239,14 +271,15 @@ def new_sandbox(root: Path, origin: Path | None = None, *, pythonpath: Path | No
     return Sandbox(root=root, env=env)
 
 
-def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None) -> subprocess.CompletedProcess:
+def run_installer(sb: Sandbox, *, timeout: float = 1800, ref: str | None = None,
+                  flags: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     """``scripts/install.sh`` of ``ref`` (None: HEAD's), non-interactive, as the documented `curl | bash` run does it."""
     script = sb.root / "install.sh"
     if ref is None:
         shutil.copy(H.WORKTREE / "scripts" / "install.sh", script)
     else:
         script.write_text(git("show", f"{ref}:scripts/install.sh", cwd=H.WORKTREE) + "\n", encoding="utf-8")
-    return sb.run(["bash", str(script), "--non-interactive"], timeout=timeout, input="",
+    return sb.run(["bash", str(script), "--non-interactive", *flags], timeout=timeout, input="",
                   env=fresh_install_env(sb))
 
 

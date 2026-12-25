@@ -10,7 +10,6 @@ from tests.e2e.core.upgrade.git._hostile_commit import (
     _release,
     _update,
     installed,
-    provider,
     pytestmark,
     world,
 )
@@ -33,7 +32,7 @@ def test_kill_during_branch_switch_is_restored(world):
     _hostile_git(world, "")
     assert (sb.checkout / "e2e_cp0_a.py").is_file() and _head(sb) == parked, (
         "harness: the kill did not land mid-switch\n" + I.describe(killed))
-    launch = _launch(sb, "first launch after a kill during the branch switch")
+    launch = _launch(sb)
     assert _head(sb) == parked and not (sb.checkout / "e2e_cp0_a.py").exists(), (
         "a kill during the CP0 branch switch left main's files in the parked checkout\n"
         + P.diagnostics(sb, killed, launch))
@@ -63,7 +62,7 @@ def test_kill_during_branch_switch_without_local_branch_is_restored(world):
     _hostile_git(world, "")
     assert (sb.checkout / "e2e_dwim_a.py").is_file() and _head(sb) == parked, (
         "harness: the kill did not land mid-switch\n" + I.describe(killed))
-    launch = _launch(sb, "first launch after a kill during a guessed branch switch")
+    launch = _launch(sb)
     assert _head(sb) == parked and not (sb.checkout / "e2e_dwim_a.py").exists(), (
         "a kill while git created main from origin/main left main's files in the parked checkout "
         "(no interrupted-pull marker)\n" + P.diagnostics(sb, killed, launch))
