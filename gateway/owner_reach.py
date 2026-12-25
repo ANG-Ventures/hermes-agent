@@ -4,17 +4,16 @@ Silence is decided on inbound events as they arrive, never from the chat stores:
 all happen later and lose what he sent. Any event from the owner on any gateway cancels every open question for good.
 
 Each surface reports from the ONE place all its input passes, ahead of any handler: Discord's raw gateway socket,
-Telegram's ``process_update``, Matrix's raw /sync answer. Only
-platforms with an entry in ``owner_ids`` count: any other (desktop, web, CLI, API server, webhook) neither blocks a
-send nor cancels one. An adapter with an entry and no such place keeps ``intake_age`` None: its gateway is "unknown". His iMessages and SMS reach no
-gateway: they are read from the host's text store before every text and call (``owner_reach_texts``).
+Telegram's ``process_update``, Matrix's raw /sync answer. Only platforms with an entry in
+``owner_ids`` count: any other (desktop, web, CLI, API server, webhook) neither blocks a send nor cancels one. An
+adapter with an entry and no such place keeps ``intake_age`` None: its gateway is "unknown". His iMessages and SMS
+reach no gateway: they are read from the host's text store before every text and call (``owner_reach_texts``).
 
 Each gateway is its own process, so each writes a small beat file under ``<root>/state/owner-reach/gateways``:
 since when it has listened without a gap, up to when every platform is known to have been read, and the owner's last
 event there. A text or call needs every live gateway on this host that runs such a platform to have been read up to
-the due time; while one still starts, it waits. A gateway that
-restarted, reconnected or does not report since the question was asked means "unknown", and so does a clock set back.
-Unknown means no text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its
+the due time; while one still starts, it waits. A gateway that restarted, reconnected or does not report since the
+question was asked means "unknown", and so does a clock set back. Unknown means no text, no call. Known limit: a clock that jumps forward makes a question look older than it is, so its
 text can go out early.
 
 The hooks on the intake and turn paths (``_hook``) never raise into their caller; one that fails is a gap.

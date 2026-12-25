@@ -167,11 +167,11 @@ async def test_a_gateway_counts_only_with_a_platform_that_has_an_owner_id(fleet,
         await fleet.run(TEXT_AFTER_S)
         assert fleet.sent == [] and fleet.why() == []  # not known yet whether it counts
         _peer_state(fleet, "momus", gateway_state="running")
-        momus()
+        await momus().tick()  # it reports as soon as it runs
     elif life == "gone":
         del fleet.gateways["momus"]
         _peer_state(fleet, "momus", alive=False, updated_at="2100-01-01T00:00:00+00:00")
-    await fleet.run(TEXT_AFTER_S + 60, skip={"momus"} if life == "frozen" else ())
+    await fleet.run(TEXT_AFTER_S, skip={"momus"} if life == "frozen" else ())
     assert [kind for kind, *_ in fleet.sent] == ([] if serves and life != "up" else ["text"])
     assert [why.split(":")[0] for why in fleet.why()] == (["unknown"] if serves and life != "up" else [])
 
