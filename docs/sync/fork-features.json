@@ -9254,5 +9254,26 @@
       "cli",
       "gateway"
     ]
+  },
+  {
+    "feature": "A config edit that rebuilds a platform adapter keeps its running turns: they are not cancelled, answer through the new adapter, each message runs once, and a reply that failed in between is sent again; channel_overrides rebuild nothing, nor do the launch profile's group admin lists (a served profile's rebuild its adapter)",
+    "tests": [
+      "tests/gateway/test_restart_queue_overflow_spool.py",
+      "tests/gateway/test_platform_hot_start.py",
+      "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py"
+    ],
+    "paths": [
+      "gateway/run_platform_reconcile.py",
+      "gateway/run_profile_reconcile.py",
+      "gateway/run_adapters.py"
+    ],
+    "why": "2026-12-24: three edits of the discord: block in config.yaml restarted the live Discord adapter and cut 41 running turns; 31 final answers never reached the chat and one message was refused after the 30-minute turn-lease wait. The retire path cancelled the adapter's turn tasks while their agents ran on. Card t_f92448df.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ],
+    "proposed_canary": "tests/e2e/core/platforms/test_discord_adapter_restart_mid_turn.py (RED-proven t_f92448df: all four cases fail on main 77f711ee)"
   }
 ]

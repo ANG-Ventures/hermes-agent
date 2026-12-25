@@ -343,6 +343,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 self._drop_stale_platform_verdicts(name)
             try:
                 connected = await self._start_one_profile_adapters(name, current[name], claimed)
+                await self._redeliver_after_profile_restart(name)
             except MultiplexConfigError as exc:
                 # Runtime config refusal is a real park, not an adapter-less served profile:
                 # withdraw the authority/tickets, release the reservation and publish the

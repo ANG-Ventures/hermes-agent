@@ -277,3 +277,19 @@ async def test_shared_event_written_for_one_session_is_restored_to_the_other(hom
         first._queued_events.pop(KEY, None)
         first._queued_events.pop(key2, None)
         await asyncio.wait_for(first.stop(), timeout=30)
+
+
+@pytest.mark.asyncio
+async def test_a_message_waiting_on_a_replaced_adapter_survives_a_gateway_stop(home):
+    """An adapter replaced by a config edit keeps its running turn and what waits behind it; a gateway
+    stop before that turn ends must spool the waiting message too (t_f92448df)."""
+    runner = _runner(home, [])
+    old = _RecordingAdapter(Platform.TELEGRAM, [])
+    turn = asyncio.create_task(asyncio.Event().wait())
+    old._background_tasks.add(turn)
+    old._pending_messages[KEY] = _person("waits behind the turn")
+    await runner._disconnect_replaced_adapter(old, Platform.TELEGRAM)
+    assert not turn.cancelling() and KEY in old._pending_messages
+    runner.adapters[Platform.TELEGRAM] = _RecordingAdapter(Platform.TELEGRAM, [])
+    assert await runner._spool_queued_for_restart() == 1
+    turn.cancel()
