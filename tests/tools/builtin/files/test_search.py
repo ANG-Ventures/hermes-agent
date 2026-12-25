@@ -1723,6 +1723,8 @@ def test_no_engine_prints_a_row_of_a_refused_place(tmp_path, monkeypatch, lane, 
     expected = set() if spelling == "parent" and name == ".hermes" else {"r.txt", "notes.txt", "mine.txt"}
     for args in (dict(), dict(context=1), dict(output_mode="files_only"), dict(output_mode="count"),
                  dict(target="files"), dict(target="files", order="modified")):
+        if lane == "grep" and sys.platform == "darwin" and "order" in args:
+            continue  # needs GNU find
         seen.clear()
         reply = _j(search_tool(pattern="*.txt" if args.get("target") else "needle", path=str(path), task_id=task, **args))
         assert not reply.get("error"), (args, reply)

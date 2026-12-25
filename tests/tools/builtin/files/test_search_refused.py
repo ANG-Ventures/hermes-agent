@@ -336,6 +336,43 @@ def test_folders_searched_after_the_time_is_up_are_reported_as_cut(tmp_path, mon
     assert reply["truncated"] and reply["limit_reason"] == "search_timeout" and reply["total_count"] < 3 and sum(used) <= 61
 
 
+@pytest.mark.parametrize("lane", ["native", "shell"], indirect=True)
+def test_a_file_name_search_cut_while_it_sorts_keeps_its_folders_and_says_so(tmp_path, monkeypatch, ops):
+    """It answered with the files alone, as if complete, and only a kill ended the loop that stats each folder."""
+    names = {str(_write(tmp_path / "work" / f"{i}.txt")) for i in range(3)}
+    for i in range(40):
+        (tmp_path / "work" / f"d{i}").mkdir()
+        names.add(str(tmp_path / "work" / f"d{i}"))
+    real = ops.shell.run
+
+    def slow_stat(command, *args, **options):
+        if "stat -c%Y" in command:  # a second for each path, and nothing but the loop's own clock to end it
+            command, options["timeout"] = f'stat() {{ sleep 1; command stat "$@"; }}; {command}', 300
+        return real(command, *args, **options)
+
+    monkeypatch.setattr(ops.shell, "run", slow_stat)
+    monkeypatch.setattr(refused, "_SEARCH_SECONDS", 10)
+    start = time.monotonic()
+    reply = _search(tmp_path / "work", pattern="*", target="files", limit=200)
+    took = time.monotonic() - start
+    assert set(reply["files"]) == names and reply["truncated"] and reply["limit_reason"] == "search_timeout"
+    assert took < 30  # 10 and a busy host; one stat for each folder alone takes 40
+
+
+@pytest.mark.parametrize("lane", ["native"], indirect=True)
+@pytest.mark.parametrize("locked", [False, True])
+def test_a_file_name_search_that_lost_its_folders_to_the_time_limit_says_so(tmp_path, monkeypatch, ops, locked):
+    if locked and os.geteuid() == 0:
+        pytest.skip("root reads mode-000 folders")
+    (tmp_path / "work" / "sub").mkdir(parents=True)
+    (tmp_path / "work" / "sub").chmod(0 if locked else 0o755)
+    monkeypatch.setattr(ops.searcher, "_search_directories_with_find", lambda *args: ([], "search_timeout"))
+    reply = _search(tmp_path / "work", pattern="*", target="files")
+    (tmp_path / "work" / "sub").chmod(0o755)  # the test runner removes it
+    assert reply["total_count"] == 0 and reply["truncated"] and reply["limit_reason"] == "search_timeout"
+    assert ("unreadable" in reply.get("warning", "")) is locked
+
+
 def test_waiting_for_another_search_costs_no_search_time(tmp_path, monkeypatch, ops):
     _write(tmp_path / "work" / "a.txt")
     waited = []

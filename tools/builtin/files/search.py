@@ -1390,13 +1390,16 @@ class Searcher:
         ignored = {name.replace("\0", "\n") for name in result.stdout.split("\n")}
         return [item_path for item_path in paths if item_path not in ignored]
 
-    def _sort_paths_by_mtime(self, paths: list[str], call: SearchCall) -> list[str]:
-        """Sort paths newest-first using metadata from the active backend."""
+    def _sort_paths_by_mtime(self, paths: list[str], call: SearchCall) -> tuple[list[str], Optional[str]]:
+        """``(paths newest-first by the backend's metadata, "search_timeout" if the time ran out on the way)``.
+        The loop ends itself just before the deadline: a command that has to be killed runs past it."""
         if len(paths) < 2:
-            return paths
-
+            return paths, None
+        if not (seconds := call.seconds(60) - 1):
+            return paths, "search_timeout"
         script = (
-            f"{_SWAP_NUL_NEWLINE} | while IFS= read -r -d '' item || [ -n \"$item\" ]; do "
+            f"__end=$((SECONDS + {seconds})); {_SWAP_NUL_NEWLINE} | "
+            "while [ $SECONDS -lt $__end ] && { IFS= read -r -d '' item || [ -n \"$item\" ]; }; do "
             'mtime="$(stat -c%Y "$item" 2>/dev/null '
             '|| stat -f%m "$item" 2>/dev/null || true)"; '
             "printf '%s\\n' \"${mtime:-0}\"; "
@@ -1411,15 +1414,12 @@ class Searcher:
                 mtimes.append(float(line))
             except ValueError:
                 mtimes.append(0.0)
-        # A path can disappear between traversal and stat. Keep such paths at
-        # the end, preserving their existing relative order as a stable fallback.
+        # A path can disappear between traversal and stat, or its turn never come. Keep such
+        # paths at the end, preserving their existing relative order as a stable fallback.
+        limit_reason = "search_timeout" if len(mtimes) < len(paths) or result.exit_code == 124 else None
         mtimes.extend([0.0] * (len(paths) - len(mtimes)))
-        return [
-            item
-            for _, item in sorted(
-                zip(mtimes, paths), key=lambda pair: pair[0], reverse=True
-            )
-        ]
+        ranked = sorted(zip(mtimes, paths), key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in ranked], limit_reason
 
     def _search_directories_with_find(
         self, pattern: str, path: str, fetch_limit: int, call: SearchCall
@@ -1449,7 +1449,7 @@ class Searcher:
         base = f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d ! -name '.*' -name {escaped_pattern}"
         result = self.shell.run(
             _rows_command(f"{base} -printf '%T@ %p\\0' | {_SWAP_NUL_NEWLINE} | sort -rn | {_SWAP_NUL_NEWLINE}"),
-            cwd=lookup_cwd, timeout=call.seconds(30))
+            cwd=lookup_cwd, timeout=min(30, engine_seconds(call.deadline, 30)))
         if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
             return [], None
         rows = _read_rows(result)
@@ -1457,7 +1457,8 @@ class Searcher:
 
         if not dirs and not limit_reason:
             # Try without -printf (BSD find compatibility -- macOS)
-            rows = _read_rows(self.shell.run(_rows_command(f"{base} -print0"), cwd=lookup_cwd, timeout=call.seconds(30)))
+            rows = _read_rows(self.shell.run(_rows_command(f"{base} -print0"), cwd=lookup_cwd,
+                                             timeout=min(30, engine_seconds(call.deadline, 30))))
             dirs, limit_reason = _split_names(rows.text), rows.limit_reason
 
         if dirs:
@@ -1466,9 +1467,10 @@ class Searcher:
             if self._root_under_hidden_dir(path):
                 dirs = self._filter_hidden_descendants(dirs, Path(path))
             dirs = self._filter_gitignored_paths(dirs, path, call)
-        allowed, checked = _allowed_before(
-            call.deadline, [(name, "") for name in self._sort_paths_by_mtime(dirs, call)], call.refuses)
-        return [name for name, _ in allowed[:fetch_limit]], limit_reason if checked else "search_timeout"
+        # Checked before they are sorted: a sort that uses up the time then costs the order, not the folders.
+        allowed, checked = _allowed_before(call.deadline, [(name, "") for name in dirs], call.refuses)
+        dirs, sort_reason = self._sort_paths_by_mtime([name for name, _ in allowed], call)
+        return dirs[:fetch_limit], limit_reason or (sort_reason if checked else "search_timeout")
 
     @staticmethod
     def _admitted(keys: tuple[tuple[str, str, str], ...], call: SearchCall) -> bool:
@@ -1699,15 +1701,13 @@ class Searcher:
                 glob_pattern, path, fetch_limit, call)
             if dirs:
                 existing = set(all_files)
-                merged_entries = self._sort_paths_by_mtime(
+                # rg is authoritative for files; the merged view is newest-first globally.
+                all_files, sort_reason = self._sort_paths_by_mtime(
                     all_files + [d for d in dirs if d not in existing], call)
-                # Under exact modified order rg is authoritative for files;
-                # the merged view keeps the newest-first contract globally.
-                all_files = merged_entries
-                limit_reason = limit_reason or directory_limit_reason
+                directory_limit_reason = directory_limit_reason or sort_reason
+            limit_reason = limit_reason or directory_limit_reason
         if permission_only and not all_files:
-            return SearchResult(files=[], total_count=0,
-                                warning=f"{warning} {_PERMISSION_SEARCH_HINT}", skipped_count=skipped)
+            warning = f"{warning} {_PERMISSION_SEARCH_HINT}"
         return SearchResult(
             files=all_files[offset:offset + limit], total_count=len(all_files),
             truncated=len(all_files) > offset + limit or bool(limit_reason),
