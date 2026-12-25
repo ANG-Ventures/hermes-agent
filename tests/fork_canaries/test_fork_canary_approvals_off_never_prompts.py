@@ -455,10 +455,10 @@ CALL_SITES = {
     ("agent/terminal_approval_batch.py", "terminal_approval_batch"): NOT_A_PROMPT,  # channel lookup; asks via command
     ("approval/context.py", "_resolve_cli_approval_callback"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_ask_human"): _CORE,
-    ("approval/gate.py", "_command_guards"): "command",
     ("approval/gate.py", "_is_local_viewer_turn"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_presence"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "_run_approval_gate"): "plugin_rule",
+    ("approval/gate.py", "_scan_verdict"): "command",
     ("approval/gate.py", "_unattended_platform_without_approver"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "unasked_answer"): NOT_A_PROMPT,  # channel lookup
     ("approval/gate.py", "check_execute_code_guard"): "script",

@@ -28,6 +28,7 @@ logger = logging.getLogger("approval.gate")
 _POLICY_UNVERIFIED_DESCRIPTION = "approvals.deny rules could not be read (config.yaml is unreadable or invalid)"
 
 
+@_parser_budget.time_limit()
 def _match_user_deny_rule(command: str) -> str | None:
     """Return the matching ``approvals.deny`` glob, or None. User-defined fnmatch
     globs that block unconditionally — like the hardline floor, a match fires
@@ -47,7 +48,7 @@ def _match_user_deny_rule(command: str) -> str | None:
     if not globs:
         return None
     # Two reads of the command: the floors' detection variants (the walk the hardline scan runs under an
-    # equal budget) and the deny projections. Each gets its own budget: sharing one left the projections
+    # equal budget) and the deny projections. Each gets its own step budget: sharing one left the projections
     # only what the first read had not spent, refusing benign commands the hardline scan reads in full.
     # Code a read did not inspect (eval nested past the limit, a spent budget) refuses, not "no rule matched".
     capped: list[str] = []

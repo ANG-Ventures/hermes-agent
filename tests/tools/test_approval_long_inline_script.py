@@ -5,14 +5,17 @@ pass its own timeout before it started. What still takes too long is refused or 
 """
 
 import contextlib
+import contextvars
 import random
 import re
+import threading
 import time
 
 import pytest
 
 from approval import context as approval_context, floors, gate, smart
-from approval.detection import parser_budget, patterns as detection, rule_search
+from approval.detection import match_steps, parser_budget, patterns as detection, rule_search
+from cron import lifecycle_guard
 
 
 def _inline_script(lines: int) -> str:
@@ -55,6 +58,21 @@ def test_reading_single_words_does_not_search_the_whole_text():
     assert spent < 1.5, f"reading took {spent:.1f} CPU seconds"
 
 
+@pytest.mark.parametrize("command", [
+    pytest.param("kill hermes " * 950, id="kill-hermes"),  # 12 KB took 22 to 31 s, and was then allowed
+    pytest.param("-p hermes " * 1100, id="profile-flags"),
+    pytest.param("/" * 50_000, id="slashes"),
+    pytest.param("curl -d @.env" + "A" * 50_000, id="upload-path"),
+])
+def test_one_search_does_not_read_the_same_text_again_and_again(command, monkeypatch):
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", float("inf"))
+    detection.detect_dangerous_command("true")
+    start = time.thread_time()
+    detection.detect_dangerous_command(command + "\nls")
+    spent = time.thread_time() - start
+    assert spent < 4, f"scan took {spent:.1f} CPU seconds"
+
+
 # --- a scan that runs out of time -------------------------------------------------------------------------
 
 @pytest.fixture
@@ -92,6 +110,142 @@ def test_time_is_checked_while_variants_are_built(monkeypatch):
     start = time.thread_time()
     assert detection.detect_hardline_command(command) == (True, detection._PARSER_LIMIT_DESCRIPTION)
     assert time.thread_time() - start < 3
+
+
+@pytest.mark.parametrize("command", [
+    pytest.param("<<E\n" * 24_000, id="open-heredocs"),
+    pytest.param("python3 - <<'E'\n" + "push\n$(\n-rf\n" * 8000, id="open-substitutions"),
+    pytest.param("${" * 49_000, id="open-expansions"),
+    pytest.param("curl -d @.env" + ".env.a" * 16_000, id="env-names"),
+])
+def test_time_is_checked_inside_the_loops_that_overran(command, monkeypatch):
+    """With a 10 s limit these ran for 20 s to over a minute."""
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 0.3)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    for check in (detection.detect_hardline_command, detection.detect_dangerous_command):
+        start = time.thread_time()
+        verdict = check(command + "\nls")
+        spent = time.thread_time() - start
+        assert spent < 2.5, f"{check.__name__} took {spent:.1f} CPU seconds"
+    assert verdict[0] is True
+
+
+@pytest.mark.parametrize("command", ["kill hermes " * 7600, "pkill a " * 12_000, "hermes -p hermes " * 5000])
+def test_the_lifecycle_check_looks_at_the_clock(command, monkeypatch):
+    monkeypatch.setattr(parser_budget, "SCAN_CPU_SECONDS", 0.3)
+    start = time.thread_time()
+    with pytest.raises(parser_budget.ScanTimeExceeded), parser_budget.parser_budget(command):
+        for _ in range(20):
+            lifecycle_guard.contains_gateway_lifecycle_command(command)
+    assert time.thread_time() - start < 2
+
+
+def test_the_lifecycle_check_out_of_time_goes_to_a_person(monkeypatch):
+    """It is the last check of the dangerous scan: nothing before it finds anything in this command."""
+    command = "kill hermes " * 7600 + "\nls"
+    guardian, asked = [], []
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "smart")
+    monkeypatch.setattr(gate, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(gate, "_presence", lambda callback: (callback, True, False, False))
+    monkeypatch.setattr(smart, "_smart_approve", lambda *a, **k: guardian.append(a) or "approve")
+    lifecycle = detection._is_shell_token_spliced_gateway_lifecycle
+
+    def out_of_time(text):
+        parser_budget.active().deadline = time.thread_time()
+        return lifecycle(text)
+
+    monkeypatch.setattr(detection, "_is_shell_token_spliced_gateway_lifecycle", out_of_time)
+    person = lambda *a, **k: asked.append(k) or "deny"
+    assert gate.check_all_command_guards(command, "local", approval_callback=person)["approved"] is False
+    assert (len(guardian), len(asked)) == (0, 1)
+    assert asked[0].get("allow_session") is False
+
+
+class _Clock:
+    """Stands in for the thread's CPU clock."""
+
+    def __init__(self, monkeypatch):
+        self.now = 0.0
+        monkeypatch.setattr(parser_budget.time, "thread_time", lambda: self.now)
+
+
+def test_all_checks_of_a_command_share_one_limit(monkeypatch):
+    clock, scans = _Clock(monkeypatch), []
+
+    def slow(command, **_):
+        for _ in range(9):
+            clock.now += 1
+            parser_budget.check_time()
+        scans.append(command)
+        return iter(())
+
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    monkeypatch.setattr(detection, "_detect_hardline_command", lambda command: (slow(command), (False, None))[1])
+    monkeypatch.setattr(detection, "_iter_dangerous_descriptions", slow)
+    asked = []
+    monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
+    monkeypatch.setattr(gate, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(gate, "_presence", lambda callback: (callback, True, False, False))
+
+    def person(*args, **kwargs):
+        asked.append(parser_budget._shared_deadline.get())
+        return "deny"
+
+    # Hardline 9 s, dangerous 9 s: both finish, and nothing is found.
+    assert gate.check_all_command_guards("ls", "local", approval_callback=person)["approved"] is True
+    assert len(scans) == 2 and not asked
+
+    # One second less for the command and the second check no longer finishes: a person is asked, off the clock.
+    monkeypatch.setattr(parser_budget, "COMMAND_CPU_SECONDS", 17.0)
+    clock.now = 0.0
+    assert gate.check_all_command_guards("ls", "local", approval_callback=person)["approved"] is False
+    assert clock.now <= 19 and asked == [None]
+
+
+def test_trailing_amp_is_not_dropped_when_neither_spelling_was_read(monkeypatch):
+    """`hermes gateway run &` has a rule of its own that the command without the `&` does not match."""
+    from tools import terminal_tool_guards
+    assert terminal_tool_guards.trailing_amp_background_command("sleep 5 &") == "sleep 5"
+    assert terminal_tool_guards.trailing_amp_background_command("hermes gateway run &") is None
+    monkeypatch.setattr(parser_budget, "COMMAND_CPU_SECONDS", -1.0)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    assert terminal_tool_guards.trailing_amp_background_command("hermes gateway run &") is None
+
+
+def test_the_quick_read_gets_no_fresh_limit(monkeypatch):
+    clock = _Clock(monkeypatch)
+
+    def out_of_steps(_command):
+        clock.now += 9
+        raise parser_budget.ParserBudgetExceeded
+
+    def quick_read(_command):
+        clock.now += 2
+        parser_budget.check_time()
+
+    monkeypatch.setattr(detection, "_detect_hardline_command", out_of_steps)
+    monkeypatch.setattr(detection, "_hardline_fallback", quick_read)
+    assert detection.detect_hardline_command("ls") == (True, detection._PARSER_LIMIT_DESCRIPTION)
+
+
+def test_a_limit_from_another_thread_is_not_used():
+    """Each thread has its own CPU clock."""
+    with parser_budget.time_limit():
+        context = contextvars.copy_context()
+    seen = []
+
+    def scan():
+        with parser_budget.parser_budget("ls"):
+            seen.append(parser_budget.active().deadline - time.thread_time())
+
+    with parser_budget.time_limit():
+        parser_budget._shared_deadline.set((threading.get_ident(), -1.0))
+        context = contextvars.copy_context()
+        thread = threading.Thread(target=context.run, args=(scan,))
+        thread.start()
+        thread.join()
+    assert seen[0] > parser_budget.SCAN_CPU_SECONDS - 1
 
 
 def test_out_of_steps_that_the_quick_read_clears_still_needs_a_person(monkeypatch):
@@ -195,6 +349,46 @@ def test_rules_match_what_their_patterns_match():
 def test_rule_shapes_not_in_the_tables_yet(pattern, text):
     assert re.search(pattern, text)
     assert rule_search.Rule(pattern).search(text)
+
+
+_LIFECYCLE_WORDS = ("kill pkill taskkill stop-process xkill hermes hermes hermes.exe hermes-gateway gateway gateway gateways launchctl "
+                    "systemctl stop restart uninstall -p -p --profile --profile=a -x --user a ; | \n / -").split(" ")
+
+
+@pytest.mark.parametrize("pattern", [lifecycle_guard._GATEWAY_LIFECYCLE_PATTERN,
+                                     lifecycle_guard._PROFILE_FLAG_LIFECYCLE_PATTERN], ids=["direct", "profile-flag"])
+def test_lifecycle_matches_are_those_of_the_whole_search(pattern):
+    """The lookaheads only end a hopeless try early, so without them the matches are the same."""
+    plain, removed = re.subn(r"\(\?=\(\?>.*?gateway\)(?=\[)|\(\?=\(\?>.*?hermes\)(?=\[)|\(\?=\(\?:\\s\+\+.*?stop\)\)",
+                             "", pattern.pattern)
+    assert removed == (2 if pattern is lifecycle_guard._GATEWAY_LIFECYCLE_PATTERN else 1)
+    rnd, found = random.Random(4), 0
+    for _ in range(20_000):
+        text = "".join(rnd.choice(_LIFECYCLE_WORDS) + rnd.choice([" ", " ", "  ", ""]) for _ in range(rnd.randint(2, 12)))
+        text += rnd.choice(["", " gateway restart"])
+        expected = [(match.span(), match.groups()) for match in re.finditer(plain, text)]
+        assert expected == [(match.span(), match.groups()) for match in match_steps.iter_matches(
+            pattern, text, lifecycle_guard._LIFECYCLE_OPENING_RE)], text
+        found += bool(expected)
+    assert found > 100
+
+
+def test_credential_rules_match_what_their_patterns_match():
+    upload, pipe = ((re.compile(pattern, detection._RE_FLAGS), rule)
+                    for (pattern, _), (rule, name) in zip(detection.DANGEROUS_PATTERNS, detection.DANGEROUS_PATTERNS_COMPILED)
+                    if name == detection._CREDENTIAL_UPLOAD_DESCRIPTION or name.startswith("pipe a credential file"))
+    pieces = [" -d ", " -T", " --data=", "@", '"', "'", "$(", ")", ")/", "a)b/", ".env", ".env.a", ".env.", ".envx", "a/", "../",
+              "/", "$key", "~/.ssh/", "~/.hermes/.env", "id_rsa", "|", ";", " ", "|curl -d", "\n", "-"]
+    rnd, found = random.Random(5), [0, 0]
+    for _ in range(30_000):
+        text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(2, 10)))
+        expected = [match.start() for match in upload[0].finditer(text)]
+        assert expected == [match.start() for match in match_steps.iter_matches(
+            upload[1], text, detection._UPLOAD_FLAG_START_RE)], text
+        assert bool(pipe[0].search(text)) == bool(pipe[1].search(text)), text
+        found[0] += bool(expected)
+        found[1] += bool(pipe[0].search(text))
+    assert min(found) > 500
 
 
 def test_every_linear_form_is_in_use():

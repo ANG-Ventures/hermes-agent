@@ -19,6 +19,7 @@ import stat
 from pathlib import Path
 from typing import Any, Optional
 
+from approval.detection.parser_budget import time_limit
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
 logger = logging.getLogger("tools.terminal_tool")
@@ -525,8 +526,10 @@ def trailing_amp_background_command(command: str) -> str | None:
     # Approval runs on what executes (the stripped command). Some patterns key on the `&` itself
     # (`hermes gateway run &` = gateway outside its service manager), and approvals are stored per
     # pattern key, so a different key would let a pre-approval for another category pass.
-    if _approval_identity(command) != _approval_identity(stripped):
-        return None
+    # One limit for both. Once it is spent the two only look alike because neither was read.
+    with time_limit(whole_command=True) as spent:
+        if _approval_identity(command) != _approval_identity(stripped) or spent():
+            return None
     return stripped
 
 

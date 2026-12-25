@@ -44,6 +44,7 @@ OPENINGS = [
     (COMMAND_START, _COMMAND_PLACES),
     (r"(?:\r[^\S\r]*|" + COMMAND_START, r"\r|" + _COMMAND_PLACES),  # windows_hardline._win_cmdpos
     (r"(?:^|[;&|({`]|\n(?![^\S\n]*+\n)", r"^|[;&|({`]|\n(?![^\S\n]*+\n)|\bcmd"),  # powershell at command position
+    (r"(?:(?:~|\$home|\$\{home\})/\.ssh(?:/|$)|", r"[~$]|/etc|\.env|id_"),  # a credential file
 ]
 
 

@@ -198,3 +198,15 @@ def boundary_facts(env_type: str, config: dict | None = None, *, has_host_access
         facts.update(availability=pinned or ("configured" if env_type in _REMOTE_SANDBOX else "unknown"),
                      mounts=dict(_UNKNOWN_MOUNTS), network=dict(_UNKNOWN_NETWORK))
     return facts
+
+
+def device_availability() -> str:
+    """``verified`` while the route of the ``device="user"`` call being guarded is connected and on,
+    ``unavailable`` once it dropped or was withdrawn, ``unknown`` outside such a call."""
+    # health: allow PLC0415 -- tools.user_device pulls in the tool registry; read only for a device card
+    from tools.user_device.routes import current_call
+    held = current_call.get()
+    route = held.route if held is not None else None
+    if route is None:
+        return "unknown"
+    return "verified" if not route.withdrawn and route.connected() else "unavailable"
