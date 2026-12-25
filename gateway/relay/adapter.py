@@ -38,6 +38,7 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
+from gateway.relay.holder_link import framed
 from gateway.relay.media import RelayMediaClient
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
 from datetime import UTC
@@ -417,8 +418,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         """
         op = str(action.get("op", "?"))
         result = await self._transport.send_outbound(  # type: ignore[union-attr]
-            action, platform=self._platform_by_chat.get(str(chat_id))
-        )
+            framed(self, action), platform=self._platform_by_chat.get(str(chat_id)))
         if isinstance(result, dict):
             if not result.get("success") and is_egress_decline(result):
                 log_decline(op, chat_id, result)
@@ -447,7 +447,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             return None
         try:
             result = await self._transport.send_outbound(
-                action, platform=platform or self._platform_by_chat.get(str(chat_id))
+                framed(self, action), platform=platform or self._platform_by_chat.get(str(chat_id))
             )
         except Exception:
             logger.debug("relay %s transport failure", op, exc_info=True)
@@ -602,7 +602,7 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         async def _attempt() -> Optional[dict[str, Any]]:
             """One seal attempt; None means ambiguous (exception or lost ack)."""
             try:
-                r = await _transport.send_outbound(seal_frame, platform=_seal_platform)
+                r = await _transport.send_outbound(framed(self, seal_frame), platform=_seal_platform)
             except Exception as e:
                 logger.warning("relay seal transport error (ambiguous): %s", e)
                 return None
@@ -1219,13 +1219,13 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
         if not replay:
             _sfp_metadata = self._with_scope(chat_id, _sfp_metadata, platform_value)
         result = await self._transport.send_outbound(
-            {
+            framed(self, {
                 "op": "send",
                 "chat_id": chat_id,
                 "content": content,
                 "reply_to": reply_to,
                 "metadata": _sfp_metadata,
-            },
+            }),
             platform=platform_value,
         )
         if isinstance(result, dict):
@@ -1587,13 +1587,13 @@ class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePl
             if profile:
                 follow_up_metadata["profile"] = profile
         result = await self._transport.send_follow_up(
-            {
+            framed(self, {
                 "op": "follow_up",
                 "session_key": session_key,
                 "kind": kind,
                 "content": content,
                 "metadata": follow_up_metadata,
-            },
+            }),
             platform=follow_up_platform,
         )
         # CARRY THE STRUCTURED DECLINE. This lane is addressed by `session_key`,
