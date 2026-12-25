@@ -9,6 +9,8 @@ import subprocess
 import sys
 import threading
 import urllib.error
+import urllib.request
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -430,6 +432,28 @@ def test_a_tail_holds_every_message_that_a_whole_session_batch_dropped_from_one_
         ("A", "A"), ("B", "B"), ("C", "C"), ("A", "A, a newer copy")]
 
 
+def test_a_whole_session_batch_with_an_older_version_of_a_row_files_the_newer_one(store):
+    """Under one host and epoch the copy holds version 2 of row 1, and a whole-session batch brings version 1 of
+    it (the host's store went back to before the edit): the conversation holds version 1, the tail version 2."""
+    host = _first_push(store, "u1")
+    first = host.history()[0]
+    host.change(1, content="u1, edited")
+    assert host.send(store)["result"] == "applied"
+    edited = host.history()[0]
+    assert _held(store) == [edited] and store.tails() == []
+
+    restored = _went_back(host, "u1")
+    assert [entry["version"] for entry in restored.batch(whole=True)["rows"]] == [1]
+    assert restored.send(store, whole=True)["result"] == "applied"
+    assert _held(store) == [first]
+    [tail] = store.tails()
+    assert (tail["host"], tail["epoch"], tail["rows"]) == ("gpu-box", 7, 1)
+    assert store.tail_rows(tail["tail_id"]) == [edited]
+
+    assert restored.send(store, whole=True)["result"] == "applied"  # the same version again files nothing more
+    assert _held(store) == [first] and store.tail_rows(tail["tail_id"]) == [edited]
+
+
 def test_a_tail_holds_every_late_message_that_one_row_id_named(store):
     """A stale host files row 3, goes back in time and files another message as row 3, then writes that one again:
     the tail has all three. A batch delivered a second time, after a newer one, changes nothing."""
@@ -708,6 +732,33 @@ def test_the_last_carry_manifest_of_each_epoch_is_returned(store):
     assert store.manifest(SESSION, 9) is None and store.manifest("no-such-session") is None
 
 
+def test_an_early_batch_delivered_again_does_not_bring_back_its_older_manifest(store):
+    """Epoch 7's host pushes late twice, each batch with the manifest of its time, and the first of the two
+    arrives once more: epoch 7's manifest is still the second's. Which came later is read from the batches'
+    ``through_version``, the host's own write counter, not from a clock."""
+    def manifest(at):
+        return dict(MANIFEST, at_ms=MANIFEST["at_ms"] + at)
+
+    old = _first_push(store, "u1")
+    new = Host("ci-box", 8, first_row_id=100)
+    new.adopt(store.export_session(SESSION))
+    assert new.send(store, whole=True)["result"] == "applied"
+
+    old.write("late-1")
+    early = old.batch(manifest=manifest(1))
+    assert store.push(early)["result"] == "tail"
+    old.write("late-2")
+    assert old.send(store, manifest=manifest(2))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(2)
+
+    assert store.push(early)["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(2)
+    old.write("late-3")                                             # a later batch still replaces it
+    assert old.send(store, manifest=manifest(0))["result"] == "tail"
+    assert store.manifest(SESSION, 7)["manifest"] == manifest(0)
+    assert store.manifest(SESSION)["epoch"] == 8
+
+
 # ---- the door and the commands
 
 @pytest.fixture
@@ -805,6 +856,29 @@ def test_every_call_of_the_door_needs_a_credential_and_one_without_it_touches_no
         body = json.dumps(args).encode("ascii")
         assert _post(url, name, args, wire.sign_call(name, body, clock[0] - 60_000, "test-1", KEYS["test-1"]))[0] == 200
     assert store.position(other.session)["row_count"] == 1 and store.tails()[0]["kept"] is True
+
+
+@pytest.mark.parametrize("length, status", [
+    (None, 400), ("-1", 400), ("", 400), ("12 bytes", 400), (str(service.MAX_BODY_BYTES + 1), 413)],
+    ids=["no length", "a negative length", "an empty length", "not a number", "over the limit"])
+def test_the_door_refuses_a_body_of_no_stated_or_too_great_a_length_before_reading_it(store, url, length, status):
+    """The body is read before the credential can be checked, so its length is checked first. No byte of a body
+    is sent here: an answer at all means the door did not wait to read one."""
+    address, port = url.removeprefix("http://").split(":")
+    door = HTTPConnection(address, int(port), timeout=30)
+    try:
+        door.putrequest("POST", "/push")
+        if length is not None:
+            door.putheader("Content-Length", length)
+        door.endheaders()
+        response = door.getresponse()
+        assert response.status == status and "Content-Length" in json.loads(response.read())["error"]
+    finally:
+        door.close()
+    assert store.position(SESSION) is None
+    host = Host("gpu-box", 7)                                       # a body of exactly the stated length is let in
+    host.write("u1")
+    assert _ask(url, "push", host.batch(whole=True))["result"] == "applied"
 
 
 def test_the_door_listens_beyond_loopback_only_with_a_key(tmp_path, store, keys_file, capsys):
