@@ -17,6 +17,12 @@ from hermes_cli import default_plugins
 from hermes_cli.plugin_catalog import entry_from_mapping
 
 
+@pytest.fixture(autouse=True)
+def _catalog_defaults_on(monkeypatch):
+    """The fork installs no catalog defaults (tests/fork_canaries/test_fork_canary_no_default_plugins.py)."""
+    monkeypatch.setattr(default_plugins, "INSTALL_CATALOG_DEFAULTS", True)
+
+
 def _entry(name: str, tier: str = "official"):
     return entry_from_mapping({"name": name, "repo": "https://github.com/NousResearch/hermes-official-plugins",
                                "sha": "a" * 40, "description": "d", "maintainer": "NousResearch", "tier": tier,

@@ -1,5 +1,7 @@
 """Bounded verdict chains exercise real auxiliary HTTP calls in disposable homes."""
 import json
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +51,28 @@ def endpoint():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_a_checkout_that_moves_under_a_worker_does_not_break_its_judge():
+    """t_ea52c190: three workers booted on one tree and judged on the next. The judge module, first imported at the
+    judge call, asked the already loaded older spawner for ``popen``: AttributeError, and the card was blocked."""
+    script = """if True:
+        import sys, types
+        from hermes_cli.goals import manager
+        # From here on an import gets another tree's spawner, one without popen.
+        import agent
+        real = sys.modules.get('agent.shell_hook_spawner')
+        sys.modules['agent.shell_hook_spawner'] = agent.shell_hook_spawner = types.ModuleType('agent.shell_hook_spawner')
+        if real is not None:
+            def popen(*a, **k):
+                raise OSError('no child in this test')
+            real.popen = popen
+        import hermes_cli.goal_judge_chain as chain
+        chain.chain_config = lambda timeout: ([dict(provider='p', model='m', timeout=5)], 10)
+        print(manager.judge_goal('goal', 'report', completion_handoff=True)[1])
+    """
+    out = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=120, check=False)
+    assert out.stdout.strip().splitlines()[-1:] == ['goal judge chain failed: worker_error'], out.stdout + out.stderr
 
 
 def configure(home, url, **extra):

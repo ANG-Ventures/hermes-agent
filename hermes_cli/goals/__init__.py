@@ -6,6 +6,7 @@
   finishes its card), judged by ``manager``'s judge.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.
 """
+import hermes_cli.goal_judge_chain  # loaded with the judge's caller, so both come from one tree (t_ea52c190)
 from hermes_cli.goals.kanban_loop import (
     KANBAN_GOAL_CONTINUATION_TEMPLATE,
     KANBAN_GOAL_FINALIZE_TEMPLATE,

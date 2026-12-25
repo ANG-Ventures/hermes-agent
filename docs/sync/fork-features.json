@@ -8210,5 +8210,23 @@
       "cron"
     ],
     "proposed_canary": "the two tests above (RED-proven t_88f71d6b: session_system_prompt=agent._cached_system_prompt restored at the two senders)"
+  },
+  {
+    "feature": "The plugin catalog's default plugins are never installed or enabled unasked",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_no_default_plugins.py"
+    ],
+    "paths": [
+      "hermes_cli/default_plugins.py",
+      "hermes_cli/default_plugins_*.py"
+    ],
+    "why": "Parity 2026-12-22 rehearsal: any first command on the merged tree fetched google, hermes-mobile-app-connector, qqbot and weixin in the background and enabled them. The list comes from upstream's live catalog, so it can grow without a release. Optional upstream features stay off on the fork. On a merge keep INSTALL_CATALOG_DEFAULTS = False as the first check in _filter_defaults, which every reader goes through. Card t_ea52c190.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
   }
 ]
