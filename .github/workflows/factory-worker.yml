@@ -172,7 +172,7 @@ jobs:
             echo "::notice::run budget spent, no work done"
           fi
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         if: steps.budget.outputs.over != 'true'
         with:
           ref: ${{ env.DEFAULT_BRANCH }}
@@ -615,7 +615,7 @@ jobs:
             echo "crashed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
         with:
           name: result-${{ github.run_id }}-${{ github.run_attempt }}
@@ -623,7 +623,7 @@ jobs:
           retention-days: 7
 
       - name: agent files (private repo)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v4.6.2; only agent_run.py's copies: regular files, never a symlink the agent left
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2; only agent_run.py's copies: regular files, never a symlink the agent left
         if: always() && steps.inputs.outputs.mode == 'agent' && steps.visibility.outputs.private == 'true'
         with:
           name: agent-${{ github.run_id }}-${{ github.run_attempt }}
@@ -632,7 +632,7 @@ jobs:
           retention-days: 7
 
       - name: agent files (public repo, the named outputs only)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v4.6.2; no transcript, no other file on a public repo
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2; no transcript, no other file on a public repo
         if: always() && steps.inputs.outputs.mode == 'agent' && steps.visibility.outputs.private != 'true'
         with:
           name: agent-${{ github.run_id }}-${{ github.run_attempt }}
