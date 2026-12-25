@@ -700,7 +700,8 @@ class GatewayPlatformReconcileMixin:
                            "config.yaml but no plugin registered it)", platform.value)
         # Only a platform that can heal on its own is queued for the reconnect watcher; either way flag
         # it so the unserved enabled platform is visible.
-        heals = self._adapter_may_heal(platform, platform_config)
+        # A deferred install that failed (another process held the dependency lock) can succeed later.
+        heals = self._adapter_may_heal(platform, platform_config, (deps_verdicts or {}).get(platform))
         self._mark_adapter_unavailable(platform.value, platform, retrying=heals, needs_attention=True)
         if heals:
             self._failed_platforms[platform] = self._startup_retry_entry(platform, None, platform_config)

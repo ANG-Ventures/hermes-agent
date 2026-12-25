@@ -20,6 +20,12 @@ from hermes_cli import default_plugins
 from hermes_cli.plugin_catalog import entry_from_mapping
 
 
+@pytest.fixture(autouse=True)
+def _catalog_defaults_on(monkeypatch):
+    """The fork installs no catalog defaults (tests/fork_canaries/test_fork_canary_no_default_plugins.py)."""
+    monkeypatch.setattr(default_plugins, "INSTALL_CATALOG_DEFAULTS", True)
+
+
 def _entry_dict(name: str, *, tier: str = "official", sha: str = "a" * 40, default: bool = True) -> dict:
     return {
         "name": name,
@@ -438,6 +444,7 @@ def test_fast_settled_hit_invalidates_when_live_cache_file_changes(tmp_path, mon
     monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path / "empty-in-tree")
     monkeypatch.setattr(pc, "_in_tree_catalog_time", None)
     monkeypatch.setattr(lcm_migrate, "_install_into", _fake_install_into(calls))
+    monkeypatch.setattr(default_plugins, "INSTALL_CATALOG_DEFAULTS", True)
     _inline_installer_child(monkeypatch)  # undone with the rest above
 
     cache_file.write_text(
