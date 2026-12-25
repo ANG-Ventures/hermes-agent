@@ -551,9 +551,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             elif not already_streamed and self._status_adapter_now() and str(text or "").strip():
                 # Interim commentary: never the turn-final, and a split-capping adapter delivers
                 # it as one message (t_784a01bd).
+                from agent.redact_cards import mask_reply_text
                 from gateway.platforms.base import mark_commentary_send
                 self._send_status_text(
-                    text, mark_commentary_send(ctx._status_thread_metadata),
+                    mask_reply_text(text), mark_commentary_send(ctx._status_thread_metadata),
                     "interim_assistant_callback scheduling error",
                 )
 
