@@ -1,0 +1,177 @@
+"""``runs_on`` on a scheduled row (card t_e39315a9): which computer's tick runs it, over real stores and an injected
+clock. A computer here is a thread with its own host name and HERMES_HOME."""
+from __future__ import annotations
+
+import json
+import socket
+import threading
+from collections import Counter
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+import cron.jobs as jobs
+import cron.scheduler as scheduler
+from cron import runs_on
+from fabric.contracts import wire
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+T0 = datetime(2026, 12, 25, 0, 0, tzinfo=UTC)
+HOSTS = {
+    "nas-stores": {"lifecycle": {"state": "prepared"}},
+    "mac-studio": {"aliases": ["studio", "mac-studio-m3u"], "lifecycle": {"state": "active"}},
+    "msa2-1": {"lifecycle": {"state": "active"}},
+}
+CHAIN = ["nas-stores", "mac-studio", "msa2-1"]
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    """``rig.on(host, home, fn, ...)`` runs *fn* as that computer; ``rig.now`` is the clock; ``rig.ran`` the runs."""
+    class Rig:
+        now, ran, here = T0, [], threading.local()
+
+        def on(self, host, home, fn, *args, **kwargs):
+            token = set_hermes_home_override(str(home))
+            self.here.host = host
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                reset_hermes_home_override(token)
+
+        def store(self, name, rows, role=None):
+            home = tmp_path / name
+            for rel, doc in (("config/fleet-hosts.json", {"hosts": HOSTS}),
+                             ("fleet/roles.json", {"roles": {"coordinator": role or {"enabled": False, "chain": CHAIN}}})):
+                (home / rel).parent.mkdir(parents=True, exist_ok=True)
+                (home / rel).write_text(json.dumps(doc), encoding="utf-8")
+            self.on("setup", home, jobs.save_jobs, [dict(row) for row in rows])
+            return home
+
+        def due(self, host, home, **kwargs):
+            return [job["id"] for job in self.on(host, home, jobs.get_due_jobs, **kwargs)]
+
+        def tick(self, host, home, **kwargs):
+            def run(job):
+                if jobs.claim_job_for_fire(job["id"]):
+                    self.ran.append((self.now, job["id"], host))
+                    jobs.mark_job_run(job["id"], True)
+            self.here.run = run
+            return self.on(host, home, scheduler.tick, verbose=False, **kwargs)
+
+    r = Rig()
+    monkeypatch.setattr(socket, "gethostname", lambda: getattr(r.here, "host", "nobody"))
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: r.now)
+    monkeypatch.setattr(runs_on, "_warned", set())
+    # A pool thread is not the computer's thread, so the run (claim, record, mark) happens at the submit instead.
+    monkeypatch.setattr(scheduler, "_submit_with_guard", lambda job, _pool, _fn: r.here.run(job))
+    return r
+
+
+def row(name, expr="*/5 * * * *", at=T0, **fields):
+    return {"id": name, "name": name, "script": f"{name}.py", "no_agent": True, "enabled": True, "state": "scheduled",
+            "schedule": {"kind": "cron", "expr": expr}, "next_run_at": at.isoformat(), **fields}
+
+
+def test_a_named_row_runs_only_on_that_computer(rig):
+    home = rig.store("shared", [row("plain"), row("named", runs_on="msa2-1")])
+    before = rig.on("setup", home, jobs.load_jobs)[1]
+    assert rig.due("Mac-Studio-M3U.local", home) == ["plain"]
+    assert rig.on("setup", home, jobs.load_jobs)[1] == before, "the skipped row is untouched for its owner"
+    assert rig.due("msa2-1.lan", home, named_rows_only=True) == ["named"]
+
+
+def test_the_host_name_is_matched_through_the_registry_alias(rig):
+    home = rig.store("shared", [row("studio-row", runs_on="mac-studio")])
+    assert rig.due("msa2-1", home) == []
+    assert rig.due("mac-studio-m3u", home) == ["studio-row"]
+
+
+@pytest.mark.parametrize("role, holder", [
+    ({"enabled": True, "chain": CHAIN}, "mac-studio"),  # nas-stores is not active yet, so the chain skips it
+    ({"enabled": True, "chain": ["msa2-1", "mac-studio"]}, "msa2-1"),
+    ({"enabled": False, "chain": CHAIN}, None),
+])
+def test_a_coordinator_row_runs_where_the_role_is(rig, role, holder):
+    home = rig.store("shared", [row("board-job", runs_on="coordinator")], role)
+    ran = [host for host in ("nas-stores", "mac-studio", "msa2-1") if rig.due(host, home)]
+    assert ran == ([holder] if holder else [])
+
+
+def test_an_unreadable_registry_never_moves_a_row_to_a_second_computer(rig):
+    home = rig.store("shared", [row("board-job", runs_on="coordinator"), row("named", runs_on="msa2-1")])
+    for rel in (runs_on.HOSTS_REL, runs_on.ROLES_REL):
+        (home / rel).write_text("{", encoding="utf-8")
+    assert rig.due("mac-studio-m3u", home) == []
+    assert rig.due("msa2-1", home) == ["named"]
+
+
+def test_a_value_that_is_not_a_host_id_reads_as_unset(rig):
+    home = rig.store("shared", [row("typo", runs_on="CI box")])
+    assert rig.due("msa2-1", home, named_rows_only=True) == []
+    assert rig.due("mac-studio-m3u", home) == ["typo"]
+
+
+@pytest.mark.parametrize("stores", ["one shared store", "a store each"])
+def test_two_schedulers_never_run_a_job_twice_in_a_tick(rig, stores):
+    rows = [row("plain"), row("minutely", "* * * * *"), row("studio-row", runs_on="mac-studio"),
+            row("named", "* * * * *", runs_on="msa2-1"), row("board-job", runs_on="coordinator")]
+    role = {"enabled": True, "chain": CHAIN}
+    first = rig.store("first", rows, role)
+    second = first if stores == "one shared store" else rig.store("second", rows, role)
+    for minute in range(100):
+        rig.now = T0 + timedelta(minutes=minute)
+        gate = threading.Barrier(2)
+
+        def computer(host, home, **kwargs):
+            gate.wait()
+            for _ in range(2):  # a second tick in the same minute finds what a busy lock made it miss
+                rig.tick(host, home, **kwargs)
+
+        both = [threading.Thread(target=computer, args=("mac-studio-m3u", first)),
+                threading.Thread(target=computer, args=("msa2-1", second), kwargs={"named_rows_only": True})]
+        for thread in both:
+            thread.start()
+        for thread in both:
+            thread.join()
+        rig.tick("mac-studio-m3u", first)
+        rig.tick("msa2-1", second, named_rows_only=True)
+
+    assert max(Counter((at, job) for at, job, _ in rig.ran).values()) == 1
+    assert Counter((job, host) for _, job, host in rig.ran) == {
+        ("plain", "mac-studio-m3u"): 20, ("minutely", "mac-studio-m3u"): 100, ("studio-row", "mac-studio-m3u"): 20,
+        ("board-job", "mac-studio-m3u"): 20, ("named", "msa2-1"): 100}
+
+
+def test_with_runs_on_unset_a_day_of_ticks_selects_what_the_scan_without_it_selects(rig, monkeypatch):
+    rows = [row(f"j{i}", expr) for i, expr in enumerate(
+        ("*/5 * * * *", "*/7 * * * *", "0 * * * *", "30 3 * * *", "15 6,18 * * *", "0 9 * * 1"))]
+    rows.append(row("every", schedule={"kind": "interval", "minutes": 11}))
+
+    def day(name):
+        home = rig.store(name, rows)
+        rig.ran = []
+        for minute in range(0, 24 * 60, 5):
+            rig.now = T0 + timedelta(minutes=minute)
+            rig.tick("mac-studio-m3u", home)
+        return rig.ran
+
+    with_the_field = day("head")
+    monkeypatch.setattr(runs_on, "rows_for_this_host", lambda jobs, **_: jobs)
+    assert with_the_field == day("base")
+    assert len(with_the_field) > 288
+
+
+def test_the_off_path_makes_no_new_call(rig, monkeypatch):
+    home = rig.store("shared", [row("plain")])
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a store with no runs_on row must not reach this")
+
+    for name in ("_registry", "this_host", "coordinator_host"):
+        monkeypatch.setattr(runs_on, name, refuse)
+    monkeypatch.setattr(wire, "read_switch", refuse)
+    monkeypatch.setattr("fabric.contracts.read_switch", refuse)
+    assert rig.due("mac-studio-m3u", home) == ["plain"]
+    rows = [{"id": "a"}, {"id": "b", "runs_on": None}]
+    assert runs_on.rows_for_this_host(rows) is rows
