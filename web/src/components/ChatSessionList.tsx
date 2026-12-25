@@ -189,9 +189,9 @@ export function ChatSessionList({
     if (error) {
       return (
         <div className="flex flex-col items-start gap-2 px-2 py-4 text-xs">
-          <div className="flex items-start gap-2 text-destructive">
+          <div className="flex max-w-full items-start gap-2 text-destructive">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="wrap-break-word">{error}</span>
+            <span className="min-w-0 wrap-break-word">{error}</span>
           </div>
           <Button size="sm" outlined onClick={reload} prefix={<RefreshCw />}>
             {t.common.retry}
