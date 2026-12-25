@@ -655,7 +655,7 @@ def test_workflow_gate_blocks_a_red_lane_on_sync_prs_only(tmp_path, pr, gate, la
     jobs = yaml.safe_load((root / ".github/workflows/fork-canary-lane.yml").read_text(encoding="utf-8"))["jobs"]
     step = next(s for s in jobs["canary-lane"]["steps"] if s.get("name") == "run the canaries")
     fake = tmp_path / "python"
-    fake.write_text(f'#!/bin/bash\n[ "$3" = canary-lane ] && exit {lane_rc}\n'
+    fake.write_text(f'#!/usr/bin/env bash\n[ "$3" = canary-lane ] && exit {lane_rc}\n'
                     f'PYTHONPATH="{root}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
     fake.chmod(0o755)
     title, head, commits = pr
