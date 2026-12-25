@@ -14,6 +14,7 @@ import hashlib
 import logging
 import threading
 import time
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -403,3 +404,24 @@ def test_record_checksums_never_release_the_gil_under_the_lock(monkeypatch):
     sizes.clear()
     _seed({f"done{i}": _big_done_record(f"done{i}", size=30_000) for i in range(20)})
     assert sum(size >= 2048 for size in sizes) <= 2
+
+
+def test_a_registry_read_never_copies_two_records_in_one_call(monkeypatch):
+    """t_281d31ff: a marshal call keeps the GIL until it returns, so one call over the whole registry
+    stopped every thread of the gateway. Threads get their turn between records."""
+    _seed({f"d{i}": _big_done_record(f"d{i}", size=30_000) for i in range(12)})
+    before = store.read_registry()
+    real, copied = store.marshal.dumps, []
+
+    def dumps(value):
+        data = real(value)
+        copied.append(sum(f"d{i}:terminal:g0".encode() in data for i in range(12)))
+        return data
+
+    monkeypatch.setattr(store, "marshal", SimpleNamespace(dumps=dumps, loads=store.marshal.loads))
+    after = store.read_registry()
+    assert after == before and list(after) == list(before) and list(after["records"]) == list(before["records"])
+    assert sum(copied) == 12 and max(copied) == 1
+    after["records"]["d1"]["terminal"]["result"]["summary"] = "changed by a caller"
+    after["records"].pop("d2")
+    assert store.read_registry() == before

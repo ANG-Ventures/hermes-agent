@@ -225,11 +225,22 @@ def _invalidate_cache(path: Path) -> None:
 
 
 def _copy_registry(registry: dict[str, Any]) -> dict[str, Any]:
-    """Private copy of a JSON-native registry (marshal round trip is ~3x faster than deepcopy)."""
+    """Private copy of a JSON-native registry, one record at a time.
+
+    A marshal call keeps the GIL until it returns: over the whole registry that stopped every thread of the
+    gateway for tens of ms per read (t_281d31ff). Between two records a waiting thread gets its turn."""
+    return {
+        key: {rid: _copy_json(record) for rid, record in value.items()} if key == "records" else _copy_json(value)
+        for key, value in registry.items()
+    }
+
+
+def _copy_json(value: Any) -> Any:
+    """Private copy of a JSON-native value (marshal round trip is ~3x faster than deepcopy)."""
     try:
-        return marshal.loads(marshal.dumps(registry))
+        return marshal.loads(marshal.dumps(value))
     except (ValueError, TypeError):  # pragma: no cover - non-JSON-native value
-        return copy.deepcopy(registry)
+        return copy.deepcopy(value)
 
 
 def _load(
@@ -523,9 +534,7 @@ def locked_registry(
 ) -> Iterator[dict[str, Any]]:
     """Lock, load, and optionally atomically persist one profile registry.
 
-    ``write=False`` yields the process-wide cached registry: it is READ-ONLY (every in-tree
-    write=False caller only reads, or copies before handing data out). ``write=True`` yields a
-    private copy, so a writer can never mutate the cache in place. ``path`` (an already-resolved
+    Both modes yield a private copy (``_load``); ``write=False`` drops the caller's changes. ``path`` (an already-resolved
     registry path) lets a caller that needs the path again (backup) use the very file locked here.
     """
     if path is None:
