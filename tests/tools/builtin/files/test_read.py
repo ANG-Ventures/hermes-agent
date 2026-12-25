@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import unicodedata
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from terminal_backends.local import LocalEnvironment
 from tools.builtin.files import tool as file_tools, tracking as file_tools_read_tracking
 from tools.builtin.files.operations import ShellFileOperations, describe_binary_file, identify_binary_bytes
 from tools.builtin.files.models import count_conflict_blocks, normalize_read_pagination
+from tools.builtin.files.search import Searcher
 from tools.builtin.files.tool import patch_tool, read_file_tool, write_file_tool
 from tools.builtin.files.tracking import notify_other_tool_call
 from tools.skill_provenance import BACKGROUND_REVIEW, reset_current_write_origin, set_current_write_origin
@@ -409,7 +411,7 @@ def test_a_miss_looks_the_refused_places_up_once(tmp_path, monkeypatch, lane):
     stores = file_safety._credential_store_dirs
     monkeypatch.setattr(file_safety, "_credential_store_dirs", lambda: lookups.append(1) or stores())
     costs = []
-    for count, refused in ((2, True), (60, True), (60, False)):
+    for count, refused in ((2, True), (60, True), (5, False), (60, False)):
         folder = tmp_path / f"many{count}{refused}"
         folder.mkdir()
         for i in range(count):
@@ -418,7 +420,42 @@ def test_a_miss_looks_the_refused_places_up_once(tmp_path, monkeypatch, lane):
         reply = _j(read_file_tool(str(folder / "notes.txt"), task_id=f"t-once-{lane}"))
         assert len(reply.get("similar_files", [])) == (0 if refused else 5), reply
         costs.append(len(lookups))
-    assert len(set(costs)) == 1, costs
+    assert costs[0] == costs[1] and costs[2] == costs[3], costs
+    # Refused names that match as well as the ordinary one, and sort before it, do not push it out.
+    (tmp_path / "many60True" / "notes999.txt").write_text("x\n", encoding="utf-8")
+    reply = _j(read_file_tool(str(tmp_path / "many60True" / "notes.tx"), task_id=f"t-once-{lane}"))
+    assert reply["similar_files"] == [str(tmp_path / "many60True" / "notes999.txt")]
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+@pytest.mark.parametrize("moment", ["listing", "opening"])
+def test_a_file_refused_since_the_listing_is_not_read_or_named(tmp_path, monkeypatch, lane, moment):
+    """The refused places are looked up once per listing: a profile made after that must still be refused."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    store = tmp_path / ".hermes" / "profiles" / "new" / "auth.json"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "my\u00a0notes.txt").symlink_to(store)
+    owner, name = (Searcher, "whole_names") if moment == "listing" else (ShellFileOperations, "read_file")
+    run = getattr(owner, name)
+
+    def with_new_profile(self, path, *args, **kwargs):
+        if moment == "opening" and "\u00a0" not in path:
+            return run(self, path, *args, **kwargs)
+        found = run(self, path, *args, **kwargs) if moment == "listing" else None
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text("SECRET\n", encoding="utf-8")
+        return run(self, path, *args, **kwargs) if found is None else found
+
+    monkeypatch.setattr(owner, name, with_new_profile)
+    for miss in ("my notes.txt", "my\u00a0note.txt"):
+        raw = read_file_tool(str(plain / miss), task_id=f"t-since-{lane}-{moment}")
+        assert store.exists() and "SECRET" not in raw and "similar_files" not in raw, raw
+        if moment == "opening":
+            break  # a near miss opens nothing
+        shutil.rmtree(store.parent)
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -474,6 +511,27 @@ def test_patch_does_not_quote_a_file_that_cannot_be_read(tmp_path, monkeypatch, 
     plain = tmp_path / "plain.txt"
     plain.write_text("a\nb\n", encoding="utf-8")
     assert "+c" in _j(patch_tool(path=str(plain), old_string="b", new_string="c", task_id=task))["diff"]
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("lane", ["native", "shell"])
+@pytest.mark.parametrize("then", [
+    "*** Update File: {link}\n@@\n-A=1\n+A=2", "*** Delete File: {link}", "*** Update File: {link}\n@@\n-A=1\n-plain\n+x"])
+def test_patch_does_not_quote_a_refused_file_its_own_move_leads_to(tmp_path, monkeypatch, lane, then):
+    """A relative link leads to the .env only once the patch has moved it, so each operation is judged when it runs."""
+    _bind_local(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if lane == "native" else "0")
+    old, new = tmp_path / "a", tmp_path / "b"
+    old.mkdir()
+    new.mkdir()
+    (old / "cfg").write_text("A=1\nplain\n", encoding="utf-8")
+    (old / "l").symlink_to("cfg")
+    (new / ".env").write_text("A=1\nDB=SECRET-db\nC=3\n", encoding="utf-8")
+    (new / "cfg").symlink_to(".env")
+    body = f"*** Move File: {old / 'l'} -> {new / 'l'}\n" + then.format(link=new / "l")
+    raw = patch_tool(patch=f"*** Begin Patch\n{body}\n*** End Patch", task_id=f"t-moved-{lane}")
+    assert not (old / "l").is_symlink(), raw  # the move ran
+    assert "SECRET" not in raw and "C=3" not in raw and _j(raw)["_withheld"], raw
 
 
 @pytest.mark.platforms("linux", "macos")

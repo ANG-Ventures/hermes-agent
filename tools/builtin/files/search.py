@@ -5,6 +5,8 @@ helpers are pure (no I/O).
 """
 
 import base64
+import functools
+import itertools
 import math
 import os
 import posixpath
@@ -17,7 +19,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Collection, List, NamedTuple, Optional
 
-from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, get_read_block_error, read_rules
+from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES, _guard_homes, ReadRules, get_read_block_error, read_rules
 from agent.search_policy import SEARCH_PRUNE_DIR_NAMES
 from gateway.status import get_process_start_time
 import pm
@@ -1084,8 +1086,8 @@ class Searcher:
                 os.path.join(parent, e) for e in self.whole_names(parent, refused, first=20, cwd=lookup_cwd)
                 if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
                 and not refused(os.path.join(parent, e))]
-            if candidates:
-                hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
+            if shown := self.first_allowed(candidates):
+                hint_parts.append("Similar paths: " + ", ".join(shown))
         return SearchResult(error=". ".join(hint_parts), total_count=0)
 
     def _try_multi_path_search(self, pattern: str, path: str, target: str,
@@ -1197,25 +1199,32 @@ class Searcher:
                 return template.format(paths=named_files(sorted(counts), number=False))
         return None
 
-    def read_refused(self, path: str) -> bool:
-        """``read_check`` for one path."""
-        return self.read_check()(path)
-
-    def read_check(self) -> Callable[[str], bool]:
-        """A function telling whether the read rules refuse a path (as the search backend names it), for a
-        caller with many: the refused locations are looked up once, here. A hint must
-        not name or count such a file: that would confirm guesses about its content. The path is
+    def read_refused(self, path: str, rules: Optional[ReadRules] = None) -> bool:
+        """Whether the read rules refuse ``path`` (as the search backend names it), now. A hint must
+        not name or count such a file: that would confirm guesses about its content. ``path`` is
         not normalised first: ``link/../auth.json`` sits beside the link's target, not the link.
         A name that is not valid UTF-8 arrives with U+FFFD in it, so the real path cannot be checked."""
-        rules = read_rules()
+        try:
+            return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path), rules))
+        except RuntimeError:  # a link loop, on Python before 3.13
+            return True
 
-        def refused(path: str) -> bool:
-            try:
-                return "\ufffd" in path or bool(get_read_block_error(self.shell.native_path(path), rules))
-            except RuntimeError:  # a link loop, on Python before 3.13
-                return True
+    def read_check(self) -> Callable[[str], bool]:
+        """``read_refused`` for a caller that ranks many names: the refused locations are looked up once, here,
+        so the answer goes stale. Ask ``read_refused`` again before a file is opened or a name is shown."""
+        return functools.partial(self.read_refused, rules=read_rules())
 
-        return refused
+    def first_allowed(self, paths: list[str]) -> list[str]:
+        """The first five of ``paths`` the read rules allow now: the names a hint shows."""
+        return list(itertools.islice(itertools.filterfalse(self.read_refused, paths), 5))
+
+    def read_judged(self, path: str, read: Callable[[str], Any]) -> tuple[Any, bool]:
+        """``read(path)``, and whether the read rules refuse that file. Asked before and after the read, so a link
+        or a profile that changes meanwhile is caught, and on both spellings a mounted path has."""
+        spellings = {path, self.shell.expand_path(path)}
+        before = any(map(self.read_refused, spellings))
+        found = read(path)
+        return found, before or any(map(self.read_refused, spellings))
 
     def _holds_user_home(self, path: str) -> bool:
         """Whether ``path`` is, or holds, a home of the backend's user: locally the one a terminal

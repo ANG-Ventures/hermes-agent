@@ -35,9 +35,11 @@ from tools.builtin.files.models import (
     ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination)
+from tools.builtin.files.fuzzy import (
+    boundary_note, format_no_match_hint, fuzzy_find_and_replace, is_already_applied)
 from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
 from tools.builtin.files.search import Searcher, _bundled_rg
-from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
+from tools.builtin.files.v4a import JudgedReads, OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
 
 logger = logging.getLogger(__name__)
@@ -1297,7 +1299,7 @@ class ShellFileOperations(FileOperations):
         refused = self.searcher.read_check()
         names = self.searcher.whole_names(os.path.dirname(path) or ".", refused)
         variant = self._unicode_variant_match(path, names, refused)
-        if variant is not None:
+        if variant is not None and not self.searcher.read_refused(variant):
             result = self.read_file(variant, offset=offset, limit=limit)
             note = (
                 f"Note: '{path}' not found byte-for-byte; resolved to "
@@ -1305,7 +1307,8 @@ class ShellFileOperations(FileOperations):
                 "encoding difference: NFC/NFD or special space/quote "
                 "characters).")
             result.hint = f"{note} {result.hint}" if result.hint else note
-            return result
+            if not self.searcher.read_refused(variant):  # it may have become a refused file before it was opened
+                return result
         return self._suggest_similar_files(path, names, refused)
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
@@ -1466,7 +1469,7 @@ class ShellFileOperations(FileOperations):
                 scored.append((score, os.path.join(dir_path, f)))
         scored.sort(key=lambda x: -x[0])
         # Every match is checked, not only until five pass: the time taken must not tell how many are refused.
-        shown = [fp for _, fp in scored if not refused(fp)][:5]
+        shown = self.searcher.first_allowed([fp for _, fp in scored if not refused(fp)])
         return ReadResult(error=f"File not found: {path}", not_found=True, similar_files=shown)
 
     def read_file_raw(self, path: str) -> ReadResult:
@@ -1859,7 +1862,6 @@ class ShellFileOperations(FileOperations):
         most common production failure is a re-send of an edit that already landed,
         and a success-shaped no-op stops the model burning turns on re-reads.
         Otherwise attach a best-effort "Did you mean?" snippet to the error."""
-        from tools.builtin.files.fuzzy import format_no_match_hint, is_already_applied
         if is_already_applied(content, old_string, new_string):
             return PatchResult(
                 success=True, no_change=True,
@@ -1903,17 +1905,21 @@ class ShellFileOperations(FileOperations):
         denied = get_write_denied_error(path)
         if denied:
             return PatchResult(error=denied)
-        data, failed = self._read_exact_bytes(path)
+        (data, failed), refused = self.searcher.read_judged(path, self._read_exact_bytes)
         if data is None:
             return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
+        result = self._replace_in(path, data, old_string, new_string, replace_all)
+        result._read_refused = refused
+        return result
+
+    def _replace_in(self, path: str, data: bytes, old_string: str, new_string: str, replace_all: bool) -> PatchResult:
+        """``patch_replace`` on the file's exact bytes."""
         # Every line the replacement does not touch is written back, so read the exact bytes;
         # surrogateescape lets write_file restore any byte UTF-8 cannot decode (#79178).
         # Match and diff on BOM-stripped content (a phantom U+FEFF defeats an exact
         # first-line match); the raw read becomes write_file's pre_content.
         raw_content = data.decode("utf-8", "surrogateescape")
         content, _ = _strip_bom(raw_content)
-
-        from tools.builtin.files.fuzzy import boundary_note, fuzzy_find_and_replace
         correction_notes = []
         new_content, match_count, strategy, error = fuzzy_find_and_replace(
             content, old_string, new_string, replace_all, correction_notes=correction_notes,
@@ -1973,7 +1979,10 @@ class ShellFileOperations(FileOperations):
             if op.operation in (OperationType.ADD, OperationType.UPDATE):
                 if denied := get_write_denied_error(self._expand_path(op.file_path)):
                     return PatchResult(error=denied)
-        return apply_v4a_operations(operations, self)
+        judged = JudgedReads(self)
+        result = apply_v4a_operations(operations, judged)
+        result._read_refused = judged.refused
+        return result
 
     # --- SEARCH -------------------------------------------------------------
 

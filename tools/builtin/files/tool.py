@@ -1153,8 +1153,9 @@ def _withhold_refused_content(result_dict: dict, refused: bool) -> None:
     if error := result_dict.get("error"):
         first, *rest = str(error).split("\n")
         result_dict["error"] = "\n".join([first, *(row for row in rest if row.startswith("  \u2022 "))])
-    result_dict["_withheld"] = ("The diff and any matching lines are left out: the read rules refuse this file's "
-                                "content. Ask the user to check the file if the edit has to be confirmed.")
+    result_dict["_withheld"] = ("The diff, any matching lines and any lint or diagnostics output are left out, for "
+                                "every file of this patch: the read rules refuse the content of one of them. "
+                                "Ask the user to check that file if the edit has to be confirmed.")
 
 
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
@@ -1192,7 +1193,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         # the same order). An unresolvable path is simply not locked.
         _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
         _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
-        # Asked before the patch runs: afterwards a deleted or moved link no longer leads to the file.
+        # As the headers stand now; ``PatchResult._read_refused`` judges each file again when it is read.
         _read_refused = _any_read_refused(_path_to_resolved)
         with ExitStack() as _locks:
             for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
@@ -1269,7 +1270,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                 result_dict["_hint"] = (
                     "old_string not found. Use read_file to verify the current "
                     "content, or search_files to locate the text.")
-        _withhold_refused_content(result_dict, _read_refused)
+        _withhold_refused_content(result_dict, _read_refused or getattr(result, "_read_refused", False) is True)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
