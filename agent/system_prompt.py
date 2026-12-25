@@ -28,7 +28,7 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
 from agent import prompt_builder as _pb, skills_refresh
-from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim, drop_soul_sections
+from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
 from agent.skill_utils import can_read_skills, skill_roots_identity
 from tools.toolsets import _select_tool_names
@@ -647,10 +647,9 @@ def _identity_parts(agent: Any, ctx_len: Optional[int]) -> tuple[list[str], bool
     instructions, scoped to the agent's OWN home) or the default identity.
     Returns ``(parts, soul_loaded)``."""
     wants_soul = agent.load_soul_identity or not agent.skip_context_files
-    _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent)) if wants_soul else None
     trim = _prompt_trim(agent)
-    if _soul_content and trim:
-        _soul_content = drop_soul_sections(_soul_content, trim.drop_soul_sections)
+    _soul_content = _pb.load_soul_md(ctx_len, home_override=_agent_home(agent),
+                                     drop_sections=trim.drop_soul_sections if trim else ()) if wants_soul else None
     return ([_soul_content], True) if _soul_content else ([DEFAULT_AGENT_IDENTITY], False)
 
 
