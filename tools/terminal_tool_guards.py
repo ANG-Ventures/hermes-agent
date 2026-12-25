@@ -497,7 +497,6 @@ def _approval_identity(command: str) -> tuple:
     )
 
 
-@time_limit(whole_command=True)  # both spellings together
 def trailing_amp_background_command(command: str) -> str | None:
     """The command without its trailing `&` when that `&` is its ONLY backgrounding, else None.
 
@@ -527,8 +526,10 @@ def trailing_amp_background_command(command: str) -> str | None:
     # Approval runs on what executes (the stripped command). Some patterns key on the `&` itself
     # (`hermes gateway run &` = gateway outside its service manager), and approvals are stored per
     # pattern key, so a different key would let a pre-approval for another category pass.
-    if _approval_identity(command) != _approval_identity(stripped):
-        return None
+    # One limit for both. Once it is spent the two only look alike because neither was read.
+    with time_limit(whole_command=True) as spent:
+        if _approval_identity(command) != _approval_identity(stripped) or spent():
+            return None
     return stripped
 
 

@@ -203,6 +203,16 @@ def test_all_checks_of_a_command_share_one_limit(monkeypatch):
     assert clock.now <= 19 and asked == [None]
 
 
+def test_trailing_amp_is_not_dropped_when_neither_spelling_was_read(monkeypatch):
+    """`hermes gateway run &` has a rule of its own that the command without the `&` does not match."""
+    from tools import terminal_tool_guards
+    assert terminal_tool_guards.trailing_amp_background_command("sleep 5 &") == "sleep 5"
+    assert terminal_tool_guards.trailing_amp_background_command("hermes gateway run &") is None
+    monkeypatch.setattr(parser_budget, "COMMAND_CPU_SECONDS", -1.0)
+    monkeypatch.setattr(parser_budget, "_scans", {})
+    assert terminal_tool_guards.trailing_amp_background_command("hermes gateway run &") is None
+
+
 def test_the_quick_read_gets_no_fresh_limit(monkeypatch):
     clock = _Clock(monkeypatch)
 

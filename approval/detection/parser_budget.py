@@ -86,11 +86,11 @@ class _Budget:
 @contextlib.contextmanager
 def time_limit(*, whole_command: bool = False):
     """One CPU limit for every scan run inside (each keeps its own step budget), never past an outer one. Scans
-    only: do not hold it while a person or a model answers."""
+    only: do not hold it while a person or a model answers. Yields a call that says whether it is spent."""
     deadline = _deadline(COMMAND_CPU_SECONDS if whole_command else SCAN_CPU_SECONDS)
     token = _shared_deadline.set((threading.get_ident(), deadline))
     try:
-        yield
+        yield lambda: time.thread_time() > deadline
     finally:
         _shared_deadline.reset(token)
 
