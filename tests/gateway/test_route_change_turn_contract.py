@@ -389,13 +389,13 @@ def make_turn_owner(agent, prior, *, cached=True, effort="medium"):
     return owner
 
 
-async def run_turn(owner, agent, adapter, user_config=None):
+async def run_turn(owner, agent, adapter, user_config=None, history=()):
     ctx = TurnContext(
         source=SessionSource(
             platform=Platform.DISCORD, chat_id="test-chat", user_id="test-user"
         ),
         message="hello",
-        history=[],
+        history=list(history),
         session_id=agent.session_id,
         session_key="test-session-key",
         user_config=user_config or {},
