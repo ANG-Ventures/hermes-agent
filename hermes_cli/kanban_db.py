@@ -15224,8 +15224,9 @@ _BOARD_HOME_CFG_CACHE: dict[str, tuple] = {}
 _BOARD_HOME_CFG_LOCK = threading.Lock()
 
 
-def _board_home_config_raw(path: Path) -> dict:
-    """``read_user_config_raw(path)`` memoized on the file signature; returns a deepcopy.
+def _board_home_config_raw(path: Path, section: Optional[str] = None) -> dict:
+    """``read_user_config_raw(path)`` memoized on the file signature; returns a deepcopy,
+    of only the top-level key ``section`` when given (the whole file is many times larger).
 
     Same contract: missing file -> ``{}``, non-mapping -> ``{}``, unparseable
     YAML raises (and is never cached, so a fixed file is seen next call).
@@ -15245,7 +15246,10 @@ def _board_home_config_raw(path: Path) -> dict:
     with _BOARD_HOME_CFG_LOCK:
         entry = _BOARD_HOME_CFG_CACHE.get(key)
     if entry is not None and entry[0] == sig:
-        return copy.deepcopy(entry[1])
+        cached = entry[1]
+        if section is not None:
+            cached = {section: cached[section]} if section in cached else {}
+        return copy.deepcopy(cached)
     data = read_user_config_raw(path)
     try:
         after = file_signature(os.stat(path))
@@ -15268,7 +15272,7 @@ def _board_home_kanban_cfg() -> dict:
     """
     from hermes_cli.config import _expand_env_vars
 
-    cfg = _expand_env_vars(_board_home_config_raw(kanban_home() / "config.yaml"))
+    cfg = _expand_env_vars(_board_home_config_raw(kanban_home() / "config.yaml", section="kanban"))
     if not isinstance(cfg, dict):
         cfg = {}
     try:
