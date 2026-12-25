@@ -9240,9 +9240,11 @@
     ],
     "paths": [
       "hermes_cli/gateway_chat.py",
+      "hermes_cli/gateway_chat_*.py",
       "hermes_cli/gateway_session_store.py",
       "hermes_cli/_parser.py",
-      "gateway/session_policy.py"
+      "gateway/session_policy.py",
+      "gateway/session_policy_*.py"
     ],
     "why": "Fleet jobs tag their CLI runs so their rows can be told apart: the Codex health probe on the voice host runs `hermes chat -Q --source codex-health-probe -q ping` and hermes-home prune-ping-probes.py prunes by that source. The 2026-12-22 parity merge brought upstream's client check (gateway_chat.run_gateway_chat and GatewaySessionStore._create_source), which refuses a source the gateway does not advertise, so every probe run failed while Codex served (t_2534434b). served_source asks gateway.session_policy.client_label (#1336), the gateway's own rule; do not write a second one. Parity-merge rule: when upstream rewrites either client check, keep served_source in both.",
     "lifecycle": "fork-permanent",

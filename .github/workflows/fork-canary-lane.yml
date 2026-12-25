@@ -7,7 +7,7 @@
 # A RED lane fails the check on a parity/upstream sync PR (`parity-classify` decides, t_01e8acf0). Anywhere else it
 # is ADVISORY: it prints a warning and its JSON record, and the check stays green. Repository variable
 # FORK_CANARY_GATE: `required` = a RED lane fails the check everywhere; `advisory-all` = the kill switch, advisory
-# on sync PRs too; unset or any other value = the rule above.
+# on sync PRs too; unset or any other value = the rule above. The registry lint step (ptb lane) ignores it.
 name: fork-canary-lane
 
 # path-filter-exempt: a registry `paths` glob can match any file, so every pull request runs the whole lane.
@@ -46,6 +46,8 @@ jobs:
         lane: [dir, files 1/6, files 2/6, files 3/6, files 4/6, files 5/6, files 6/6, ptb]
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: ${{ matrix.lane == 'ptb' && 2 || 1 }}  # the registry lint diffs the merge commit against its base
       - name: Install ripgrep (prebuilt binary)
         run: bash .github/scripts/install-ci-tool.sh ripgrep
       - name: Set up locked Python and test dependencies
@@ -97,6 +99,22 @@ jobs:
               exit 0
             fi
           fi
+          exit "$rc"
+      # Never advisory: a RED lint fails this check on every pull request. It runs in this lane because the lint
+      # collects every registered id, and only this lane's environment has both anthropic and python-telegram-bot.
+      # The time limit: when one id does not collect, the lint retries all of them one by one, which takes hours.
+      - name: lint the fork registry
+        if: ${{ !cancelled() && matrix.lane == 'ptb' && github.event_name == 'pull_request' }}
+        run: |
+          changed=$(git diff --name-only HEAD^1 HEAD -- docs/sync/fork-features.json docs/sync/fork-canary-manifests.txt 'docs/sync/review/canary-lanes-*/lane-*.json')
+          if [ -z "$changed" ]; then echo "no registry file changed: lint not needed"; exit 0; fi
+          rc=0
+          timeout 20m "$HERMES_PYTHON" -m scripts.hermes_parity lint-manifest --worktree . --base HEAD^1 --fork-ref HEAD^1 || rc=$?
+          case "$rc" in
+            0) echo "registry lint: ok" ;;
+            124) echo "::error title=fork registry lint::stopped after 20 minutes: probably a registered id that does not collect; the fork canaries job summaries name it" ;;
+            *) echo "::error title=fork registry lint::fix what is named above in docs/sync/fork-features.json" ;;
+          esac
           exit "$rc"
 
   scope:
