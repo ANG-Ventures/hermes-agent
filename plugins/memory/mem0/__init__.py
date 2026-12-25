@@ -475,6 +475,8 @@ def _url_origin(url: str) -> str:
 def _write_failure_text(exc: Exception) -> str:
     """Whether a failed write was applied, for the tool reply. Names no memory id."""
     from .capture_drain import _classify_add_error, _status_from_msg
+    if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
+        return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
     code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
     why = f"HTTP {code}" if code else "no answer from the store"
     kind = _classify_add_error(exc)
@@ -860,6 +862,12 @@ CONCLUDE_SCHEMA = {
 }
 
 # --- Destructive tools (gated; appended only when destructive_tools_enabled) ---
+
+# Added to both descriptions while mem0.json ``hindsight_curate`` is on (backend hindsight).
+_FACT_IDS_NOTE = (
+    "\nIDS: a search result's `id` (fact:...) names that one fact. Its `document_id` names everything "
+    "remembered from the same conversation turn; pass that only to take all of it."
+)
 
 FORGET_SCHEMA = {
     "name": "mem0_forget",
@@ -2943,6 +2951,8 @@ class Mem0MemoryProvider(MemoryProvider):
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, CONCLUDE_SCHEMA]
         if self._destructive_enabled:
             schemas += [FORGET_SCHEMA, DELETE_SCHEMA]
+            if self._curates():
+                schemas[-2:] = [{**s, "description": s["description"] + _FACT_IDS_NOTE} for s in schemas[-2:]]
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -2962,7 +2972,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 return json.dumps(held)
 
         side = self._recall_side() if tool_name == "mem0_search" else self
-        if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()):
+        if side._is_breaker_open() and not (tool_name in ("mem0_forget", "mem0_delete") and self._window_open()) and not (
+                tool_name == "mem0_forget" and self._save_waits(args)):
             if tool_name == "mem0_conclude" and args.get("conclusion"):
                 queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
                 if queued is not None:
@@ -3086,8 +3097,7 @@ class Mem0MemoryProvider(MemoryProvider):
                             out["history_hint"] = hint
                         return json.dumps(out)
                     return json.dumps({"result": "No relevant memories found."})
-                items = [{"id": self._mem_id(r), "memory": r.get("memory", ""),
-                          "score": r.get("score", 0)} for r in results]
+                items = [self._search_item(r) for r in results]
                 out = {"results": items, "count": len(items)}
                 if docs:
                     out["docs"] = docs
@@ -3139,6 +3149,50 @@ class Mem0MemoryProvider(MemoryProvider):
                 return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}")
 
         return tool_error(f"Unknown tool: {tool_name}")
+
+    def _curates(self) -> bool:
+        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
+
+    def _save_waits(self, args: dict) -> bool:
+        """A forget by id has something to do here though the store is down: a save of that memory waits."""
+        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
+            return False
+        try:
+            client = self._get_client()
+            return any(client.save_waits(str(i)) for i in self._collect_ids(args))
+        except Exception as e:
+            logger.debug("mem0: the queue could not be read: %s", e)
+            return False
+
+    @classmethod
+    def _search_item(cls, r: dict) -> dict:
+        """One mem0_search result. A row that lists its facts one by one (Hindsight, ``hindsight_curate``)
+        is shown by its best fact, whose id names that fact alone; the others that matched follow."""
+        facts = r.get("facts")
+        if not facts:
+            return {"id": cls._mem_id(r), "memory": r.get("memory", ""), "score": r.get("score", 0)}
+        return {**facts[0], "score": r.get("score", 0), "document_id": cls._mem_id(r),
+                **({"same_document": facts[1:]} if facts[1:] else {})}
+
+    @staticmethod
+    def _part_of(m: dict) -> dict:
+        """For the ledger: the document a single fact belongs to."""
+        return {"document_id": m["document_id"]} if m.get("document_id") else {}
+
+    def _gone(self, op: str, mode: str, mid: str, e: Exception) -> Optional[dict]:
+        """The result row, and the ledger's, of an id that vanished between the read and the change."""
+        if not getattr(e, "gone", False):
+            return None
+        self._ledger_append({"op": op, "mode": mode, "id": mid, "rows": 0, "outcome": "not_found"})
+        return {"id": mid, "outcome": "not_found", "error": str(e)}
+
+    def _also_done(self, answer: Any) -> dict:
+        """What Hindsight's delete of one fact did besides, or left undone, for the reply and the ledger: waiting writes
+        of its document that were dropped, a vector that could not be made, edges left in the graph (None: not known)."""
+        said = answer if self._backend == "hindsight" and isinstance(answer, dict) else {}
+        return {**{k: said[k] for k in ("queued_dropped", "graph_edges_held", "graph_skipped") if said.get(k)},
+                **({"reembedded": False} if said.get("reembedded") is False else {}),
+                **({"graph_edges_removed": None} if said.get("graph_edges_removed", 0) is None else {})}
 
     # -----------------------------------------------------------------------
     # Destructive tools (mem0_forget / mem0_delete) — gated, Apollo+Aegis only.
@@ -3200,7 +3254,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         rec = json.loads(line)
                     except ValueError:
                         continue
-                    if (rec.get("op") == op and rec.get("outcome") == "ok"
+                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
                             and rec.get("agent_id") == self._agent_id
                             and float(rec.get("ts", 0)) >= cutoff):
                         n += int(rec.get("rows", 1))
@@ -3381,7 +3435,9 @@ class Mem0MemoryProvider(MemoryProvider):
         """The top-level ``error`` of a by-id reply in which an id failed."""
         if failure is None:
             return {}
-        n = sum(1 for r in results if r["outcome"] in ("fail", "skipped"))
+        n = sum(1 for r in results if r["outcome"] in ("fail", "skipped", "partial"))
+        if part := sum(1 for r in results if r["outcome"] == "partial"):
+            return {"error": f"{n} of {len(results)} ids failed, {part} of them in part: their results say which facts are hidden."}
         return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
@@ -3414,31 +3470,69 @@ class Mem0MemoryProvider(MemoryProvider):
             return json.dumps(held)
         results, failure = [], None
         for mid in ids:
+            waited, m = {}, None
             try:
+                # Hindsight: a save of it that still waits would bring it to life later. Dropped before the store is asked: in
+                # an outage the change below fails, and the save would land first when the store is back.
+                if self._backend == "hindsight" and client.save_waits(mid):
+                    self._ledger_append({"op": "forget", "mode": "id", "id": mid, "queued_save": True, "outcome": "pending"})
+                    waited = {"queued_save_dropped": True} if client.drop_waiting_save(mid) else {}
                 m = self._read_before(client, mid)
-                if not m:
-                    results.append({"id": mid, "outcome": "not_found"})
+                hidden = "not_found" if not m else "already_forgotten" if self._is_forgotten(m) else ""
+                m = m or {}
+                if hidden and not waited and not (
+                        self._backend == "hindsight" and client.has_queued(m.get("document_id") or mid)):
+                    results.append({"id": mid, "outcome": hidden})
                     continue
                 original = m.get("memory", "")
-                if self._is_forgotten(m):
-                    results.append({"id": mid, "outcome": "already_forgotten"})
-                    continue
                 meta = dict(m.get("metadata") or {})
                 safe_reason = (reason or "superseded").replace("\n", " ")[:120]
                 meta.update({"forgotten": True, "forgotten_at": time.time(),
                              "forgotten_by": self._agent_id, "original_text": original})
-                self._ledger_append({"op": "forget", "mode": "id", "id": mid,
+                self._ledger_append({"op": "forget", "mode": "id", "id": mid, **self._part_of(m),
                                      **self._was(original), "outcome": "pending"})
-                client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
+                done = client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
+                said = ({**{k: done[k] for k in ("facts", "queued_save_dropped") if k in (done or {})}, **waited}
+                        if self._backend == "hindsight" else {})
+                if said.get("facts") == 0 and "queued_save_dropped" not in said:
+                    self._ledger_append({"op": "forget", "mode": "id", "id": mid, "rows": 0, "outcome": "noop"})
+                    results.append({"id": mid, "outcome": "nothing_changed",
+                                    "note": "no live fact to hide: already superseded"})
+                    continue
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                     "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "forgotten", **self._was(original)})
+                                     "rows": 1, **said, "outcome": "ok"})
+                results.append({"id": mid, "outcome": "forgotten", **self._was(original), **said,
+                                **({"note": "no live fact to hide; a save that was still waiting is dropped, and a restore "
+                                            "does not bring that back"} if said.get("facts") == 0 else {})})
             except Exception as e:
+                why, facts = str(e)[:120], getattr(e, "facts", None) or {}
+                lost = "queued save dropped; " if waited or getattr(e, "queued_save_dropped", False) else ""
+                if lost:   # that is a change: it is said, and it counts
+                    waited = {"queued_save_dropped": True}
+                which = {name: facts[k] for name, k in (("facts_hidden", "changed"), ("facts_not_hidden", "unchanged"),
+                                                        ("facts_unknown", "unknown")) if facts.get(k)}
+                if facts.get("changed"):
+                    failure = e
+                    total = sum(map(len, facts.values()))
+                    why = (f"{lost}only PARTLY forgotten: {len(facts['changed'])} of {total} facts are hidden. Re-issue the same "
+                           f"forget to hide the rest, or restore=true with this id to bring back what is hidden: {why}")
+                    self._ledger_append({"op": "forget", "mode": "id", "id": mid, "rows": 1, **waited, **which,
+                                         "outcome": "partial", "error": why})
+                    results.append({"id": mid, "outcome": "partial", "error": why, **waited, **which})
+                    continue
+                if waited:
+                    self._ledger_append({"op": "forget", "mode": "id", "id": mid, "rows": 1, **waited, "outcome": "ok"})
+                    why = (f"{lost}whether the stored copy was forgotten is NOT KNOWN, re-issue: {why}" if facts.get("unknown")
+                           else f"{lost}the stored copy was NOT forgotten, re-issue: {why}")
+                if row := self._gone("forget", "id", mid, e):
+                    results.append({**row, "error": why, **waited})
+                    continue
                 failure = e
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                     "outcome": "fail", "error": str(e)[:120]})
-                results.append({"id": mid, "outcome": "fail", "error": str(e)[:120]})
-        self._record_success()
+                                     "outcome": "fail", "error": why, **which})
+                results.append({"id": mid, "outcome": "fail", "error": why, **waited, **which})
+        if failure is None or self._backend != "hindsight":
+            self._record_success()
         return json.dumps({"tool": "mem0_forget", "results": results, **self._failed_ids(results, failure),
                            "forgotten": sum(1 for r in results if r["outcome"] == "forgotten")})
 
@@ -3516,14 +3610,17 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append({"id": mid, "outcome": "not_found"})
                     continue
                 original = m.get("memory", "")
-                self._ledger_append({"op": "delete", "mode": "id", "id": mid,
+                self._ledger_append({"op": "delete", "mode": "id", "id": mid, **self._part_of(m),
                                      **self._was(original), "delete_linked": delete_linked,
                                      "outcome": "pending"})
-                client.delete(mid, delete_linked=delete_linked)
+                said = self._also_done(client.delete(mid, delete_linked=delete_linked))
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
-                                     "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
+                                     "rows": 1, **said, "outcome": "ok"})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
             except Exception as e:
+                if row := self._gone("delete", "id", mid, e):
+                    results.append(row)
+                    continue
                 failure = e
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
@@ -3659,13 +3756,16 @@ class Mem0MemoryProvider(MemoryProvider):
                     results.append({"id": mid, "outcome": "not_found"})
                     continue
                 original = m.get("memory", "")
-                self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
+                self._ledger_append({"op": "delete", "mode": "filter", "id": mid, **self._part_of(m),
                                      **self._was(original), "outcome": "pending"})
-                client.delete(mid)
+                said = self._also_done(client.delete(mid))
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
-                                     "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
+                                     "rows": 1, **said, "outcome": "ok"})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original), **said})
             except Exception as e:
+                if row := self._gone("delete", "filter", mid, e):
+                    results.append(row)
+                    continue
                 failure = e
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})

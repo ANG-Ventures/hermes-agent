@@ -85,6 +85,7 @@ new session (a gateway restart). Both absent = mem0: no Hindsight request is mad
 | `hindsight_api_key` | | sent as a bearer token |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
+| `hindsight_curate` | off | forget and delete of a single fact ("One fact of a turn" below) |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -147,9 +148,30 @@ On `backend: hindsight` (`hindsight_backend.py`):
   turn with what it already holds (near-duplicate skip, supersession). A turn waiting out a retry does not hold back
   the later ones of its session.
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
-- **One captured turn is one document**: forgetting or deleting it takes all of the turn's facts. Forget is reversible.
-- **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
-  being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
+- **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
+  reversible.
+- **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
+  so switch that on in mem0-selfhost-deploy first). A `mem0_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
+  `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
+  recall do not change. Forget, restore and delete take either id. The ledger row of a fact has the `fact:` id and the
+  `document_id`. Deleting a fact replaces the turn's raw text in the store by the remaining facts. **Limits:** a forgotten
+  (not deleted) fact's words stay in that raw text, which the store still ranks the turn by and sends to its reranker; a
+  fact's id changes when its document is written anew (an old one is then "not_found": search again); a remaining fact that
+  repeats the deleted words keeps them. **A memory that lost a fact takes no later text** under its document id, also after
+  its last fact: a saved statement's id is made of its words, so saving the same words again is refused with "nothing was
+  stored" and the way out, which is to delete that id (by the operator, for a profile without `mem0_delete`). It does not
+  expire; the same turn sent again adds nothing. The reply says
+  so when the delete also dropped a waiting write of that turn (`queued_dropped`), when the turn has no vector now
+  (`reembedded: false`), and when the typed graph could not be cleaned.
+- **Forget and delete** drop a write of that memory, for this bank on this host, that is still queued, so it cannot come
+  back, and answer "still being written" while one is being sent. A forget says so (`queued_save_dropped`, with `facts`,
+  the count of live facts it hid), also when nothing was live or stored yet; `nothing_changed` means no live fact and no
+  waiting save. By document id it drops the save before it asks the store: in an outage the reply is a failure that says the
+  save is dropped and the stored copy is not forgotten, and it counts against the hourly cap. When only some facts of a
+  document could be hidden, the outcome is `partial`, and `facts_hidden`, `facts_not_hidden` and `facts_unknown` name them;
+  the same call again finishes it, `restore: true` undoes it, and it counts once. A captured turn that waits and is
+  not stored yet is "not_found" without `hindsight_curate`, "still being written" with it. They return ids and counts, never
+  stored text (the by-filter preview too).
   A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
   in its archive.
 - **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
