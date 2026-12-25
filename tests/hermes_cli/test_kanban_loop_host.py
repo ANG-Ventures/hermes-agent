@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -26,6 +27,7 @@ from hermes_cli.kanban_worker_pool import PoolHost
 
 from tests.hermes_cli.test_agent_start_line import _starts, load  # noqa: F401  (fixture)
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, _plan, home  # noqa: F401  (fixtures)
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("linux", "macos")
 
@@ -255,6 +257,149 @@ def test_a_closed_connection_ends_the_loops_group_and_board_calls_are_not_retrie
             proc.kill()
     assert proc.stdout.read() == b""                    # nothing was written after the end
     assert "Not retried" in json.loads(out.read_text(encoding="utf-8"))["after"]
+
+
+# -- group 1c: a deploy while the run lives (t_d0245a39) ------------------------------------------------------------
+
+_DEPLOYED_STUB = """
+import os, sys
+from hermes_cli import kanban_loop_stub as stub
+stub.ssh_argv = lambda commit, task: [sys.executable, os.environ["RIG_LOOP"]]
+sys.exit(stub.main())
+"""
+
+_NOT_PRODUCT = ("tests", "apps", "evals", "scripts", "skills", "optional-skills", ".github")
+
+
+def _git(tree, *args):
+    subprocess.run(["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@t.invalid", *args],
+                   check=True, capture_output=True, timeout=120)
+
+
+@pytest.fixture
+def studio(card, tmp_path):
+    """A stub on a checkout of its own, its loop, and an ``ssh`` that reaches this machine. ``run(script, deploy)``
+    calls ``deploy(tree)`` once the loop is connected and then lets ``script`` make its board calls."""
+    tree, bin_dir = tmp_path / "studio", tmp_path / "bin"
+    names = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "-co", "--exclude-standard", "--", "*.py", "*.yaml",
+                            "*.json", "*.toml", *(f":!{d}/" for d in _NOT_PRODUCT)],
+                           check=True, capture_output=True, timeout=60).stdout.decode().split("\0")
+    for name in filter(None, names):
+        if (REPO / name).is_file():
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / name, tree / name)
+    _git(tree, "init", "-q")
+    _git(tree, "add", "-Af")
+    _git(tree, "commit", "-qm", "X")
+    bin_dir.mkdir()
+    remote = 'while [ "$1" != -- ]; do shift; done; shift 2; exec bash -c "$*"'
+    for tool, does in (("ssh", remote), ("scp", "exit 1")):
+        (bin_dir / tool).write_text(f"#!/usr/bin/env bash\n{does}\n", encoding="utf-8")
+        (bin_dir / tool).chmod(0o755)
+    ready, go, out, loop = (tmp_path / n for n in ("ready", "go", "seen.json", "loop.py"))
+
+    def run(script, deploy):
+        head = _FAKE_LOOP.replace("@REPO@", repr(str(REPO))).replace('start["out"]', repr(str(out)))
+        loop.write_text(head + textwrap.dedent(f"""
+            import time
+            r.forward_board(link)
+            link.request("hello", home="/h", transcript="/h/state.db")
+            open({str(ready)!r}, "w").close()
+            while not os.path.exists({str(go)!r}):
+                time.sleep(0.05)
+        """) + textwrap.dedent(script), encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(tree), "PATH": f"{bin_dir}:{os.environ['PATH']}", "RIG_LOOP": str(loop),
+               "TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "pool-1.test", "TERMINAL_SSH_USER": "worker",
+               "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("HERMES_KANBAN_OWNER_PID")
+        log = tmp_path / "stub.log"
+        with open(log, "wb") as sink:
+            proc = subprocess.Popen([sys.executable, "-P", "-c", _DEPLOYED_STUB], env=env, stdout=sink, stderr=sink)
+        try:
+            wait_until(lambda: ready.exists() or proc.poll() is not None, timeout=120)
+            assert ready.exists(), log.read_text(encoding="utf-8")[-3000:]
+            deploy(tree)
+            go.touch()
+            code = proc.wait(180)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        assert out.exists(), log.read_text(encoding="utf-8")[-3000:]
+        return code, json.loads(out.read_text(encoding="utf-8"))
+    return run
+
+
+def _renamed(tree):
+    """The deploy of 2026-12-25: a name the file tools import from ``agent.file_safety``, in memory since the start."""
+    for name in subprocess.run(["git", "-C", str(tree), "grep", "-lzw", "ReadRules"], check=True, capture_output=True,
+                               timeout=60).stdout.decode().split("\0"):
+        if name:
+            text = (tree / name).read_text(encoding="utf-8")
+            (tree / name).write_text(re.sub(r"\bReadRules\b", "RulesOfReading", text), encoding="utf-8")
+    _git(tree, "commit", "-qam", "Y")
+
+
+def _gone(tree):
+    """No module is where it was: a call that still reads one from the new tree fails."""
+    _git(tree, "rm", "-rqf", "*.py")
+    _git(tree, "commit", "-qm", "Y")
+
+
+@pytest.mark.parametrize("deploy", [_renamed, _gone])
+def test_every_board_call_works_after_the_studios_tree_was_redeployed(card, studio, tmp_path, deploy):
+    report = tmp_path / "report.bin"
+    report.write_bytes(bytes(range(256)) * 9)
+    code, seen = studio(f"""
+        seen["attach"] = call("kanban_attach", {{"path": {str(report)!r}}})
+        made = json.loads(seen["attach"]).get("attachment_id", 0)
+        seen["list"] = call("kanban_attachments", {{}})
+        seen["read"] = call("kanban_attachment_read", {{"attachment_id": made}})
+        seen["comment"] = call("kanban_comment", {{"task_id": {card!r}, "body": "after the deploy"}})
+        seen["heartbeat"] = call("kanban_heartbeat", {{"note": "still here"}})
+        seen["tick"] = json.dumps({{"ok": link.request("tick", progress_at=None) == []}})
+        seen["show"] = json.dumps({{"ok": json.loads(call("kanban_show", {{}}))["task"]["id"] == {card!r}}})
+        seen["complete"] = call("kanban_complete", {{"summary": "done after the deploy"}})
+        save()
+        from hermes_cli import kanban_worker_exit
+        kanban_worker_exit.write_exit_status(0, model_turn_completed=True)
+    """, deploy)
+    seen.pop("env")
+    assert {k: json.loads(v).get("ok") for k, v in seen.items()} == dict.fromkeys(seen, True), seen
+    assert code == 0
+    with kb.connect_closing() as conn:
+        stored, = kb.list_attachments(conn, card)
+        assert Path(stored.stored_path).read_bytes() == report.read_bytes()
+        assert kb.get_task(conn, card).status == "done"
+
+
+def test_a_card_is_not_done_while_a_file_it_could_not_attach_is_still_on_the_host(card, tmp_path, monkeypatch):
+    import tools.kanban_tools  # (registers the toolset)
+    from tools.registry import registry
+    report, packed, other = (tmp_path / n for n in ("report.csv", "report.csv.gz", "reporting.gz"))
+    report.write_text("a,b", encoding="utf-8")
+    packed.write_text("packed", encoding="utf-8")
+    monkeypatch.setattr(registry.get_entry("kanban_attach"), "handler", lambda args, **kw: json.dumps(
+        {"ok": True} if args["path"].endswith(".gz") else {"error": "kanban_attach: cannot read path"}))
+    blocked = []
+    monkeypatch.setattr(registry.get_entry("kanban_block"), "handler",
+                        lambda args, **kw: blocked.append(args["reason"]) or json.dumps({"ok": True}))
+    monkeypatch.setattr(registry.get_entry("kanban_complete"), "handler", lambda args, **kw: json.dumps({"ok": True}))
+    _, seen = _serve(tmp_path, f"""
+        r.forward_board(link)
+        call("kanban_attach", {{"path": {str(tmp_path / "no-such-file")!r}}})     # a wrong path is no lost file
+        call("kanban_attach", {{"path": {str(report)!r}}})
+        seen["refused"] = [call(n, {{"summary": "done"}}) for n in ("kanban_complete", "kanban_request_review")]
+        call("kanban_attach", {{"path": {str(other)!r}}})
+        call("kanban_block", {{"reason": "the board does not take the report"}})
+        call("kanban_attach", {{"path": {str(packed)!r}}})
+        seen["after"] = call("kanban_complete", {{"summary": "done"}})
+        save()
+    """)
+    where = f"{os.uname().nodename}:{report}"
+    assert all(where in json.loads(a)["error"] and "no-such-file" not in a for a in seen["refused"])
+    assert blocked == [f"the board does not take the report\nNot attached, still on the host: {where}"]
+    assert json.loads(seen["after"])["ok"] is True
 
 
 # -- group 1b: the transcript comes home at exit ----------------------------------------------------------------------

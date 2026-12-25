@@ -14,6 +14,7 @@ import io
 import json
 import os
 import queue
+import re
 import signal
 import sys
 import tarfile
@@ -31,6 +32,26 @@ NO_BOARD = "/dev/null/no-board-on-a-pool-host"     # a board open fails here and
 
 class LinkClosed(Exception):
     """The connection is gone (or busy past the caller's wait): the request was not answered."""
+
+
+class Unattached:
+    """Files of this host whose ``kanban_attach`` failed. The run's workspace is not kept once its card is done, so a
+    handback waits for them: refused as done, and named in the reason when the card is blocked."""
+
+    def __init__(self):
+        self._paths: list[str] = []
+
+    def note(self, args: dict, answer: str) -> None:
+        path = os.path.expanduser(str(args.get("path") or ""))
+        if json.loads(answer).get("ok"):        # the file itself, or it packed or split: report.csv.gz, report-1.csv
+            name = str(args.get("filename") or os.path.basename(path))
+            self._paths = [p for p in self._paths
+                           if p != path and not re.match(re.escape(Path(p).stem) + r"(?![A-Za-z0-9])", name)]
+        elif path and path not in self._paths:
+            self._paths.append(path)
+
+    def left(self) -> str:
+        return ", ".join(f"{os.uname().nodename}:{p}" for p in self._paths if os.path.isfile(p))
 
 
 class Link:
@@ -87,13 +108,25 @@ def forward_board(link: Link) -> None:
     from tools import kanban_tools as kt
     from tools.registry import registry, tool_error
 
+    unattached = Unattached()
+
     def forwarder(name: str):
         def handler(args: dict, **kw: Any) -> str:
             if not kt._is_dispatcher_owned_worker():     # the stub cannot see a delegate child's context
                 return tool_error(f"{name} refused: only the card's own worker reaches the board")
+            left = unattached.left()
+            if left and name in ("kanban_complete", "kanban_request_review"):
+                return tool_error(f"{name} refused, the card is unchanged: kanban_attach failed for {left}. Attach each "
+                                  "file again (a file over the size limit compressed, under the same name), or call "
+                                  "kanban_block: the operator gets these paths with the reason.")
+            if left and name == "kanban_block" and args.get("reason"):
+                args = {**args, "reason": f"{args['reason']}\nNot attached, still on the host: {left}"}
             try:
-                return link.request("tool", name=name, args=args, session=resolve_current_session_id(),
-                                    task_id=kw.get("task_id"))
+                answer = link.request("tool", name=name, args=args, session=resolve_current_session_id(),
+                                      task_id=kw.get("task_id"))
+                if name == "kanban_attach":
+                    unattached.note(args, answer)
+                return answer
             except LinkClosed:
                 return tool_error(f"{name}: the board connection ended, so this run is over. Not retried.")
         return handler
