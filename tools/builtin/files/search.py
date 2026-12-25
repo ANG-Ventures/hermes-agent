@@ -781,7 +781,7 @@ class Searcher:
                 pattern, path, target, file_glob, limit, offset, output_mode, context, order, call)
             if multi is not None:
                 return multi
-            return self._path_not_found_result(path, call)
+            return self._path_not_found_result(path, call.places)
         result = self._dispatch_search(pattern, path, target, file_glob, limit, offset,
                                        output_mode, context, order, call)
         # Uncut answers get this from the tool's ``complete`` line, which a warning would suppress.
@@ -1099,7 +1099,7 @@ class Searcher:
             f" | {_SWAP_NUL_NEWLINE} | sort{head} | {_SWAP_NUL_NEWLINE}"), cwd=cwd))
         return [name for name in map(posixpath.basename, _split_names(listing.text)) if name.splitlines() == [name]]
 
-    def _path_not_found_result(self, path: str, call: SearchCall) -> SearchResult:
+    def _path_not_found_result(self, path: str, places: Optional[DeniedPlaces] = None) -> SearchResult:
         """Error result for a missing search root, with nearby-entry suggestions."""
         parent = os.path.dirname(path) or "."
         basename_query = os.path.basename(path)
@@ -1109,9 +1109,9 @@ class Searcher:
         if "yes" in parent_check.stdout and basename_query:
             lq = basename_query.lower()
             candidates = [
-                os.path.join(parent, e) for e in self.whole_names(parent, first=20, cwd=lookup_cwd, places=call.places)
+                os.path.join(parent, e) for e in self.whole_names(parent, first=20, cwd=lookup_cwd, places=places)
                 if (lq in e.lower() or e.lower() in lq or e.lower().startswith(lq[:3]))
-                and not self.read_refused(os.path.join(parent, e), call.places)]
+                and not self.read_refused(os.path.join(parent, e), places)]
             if candidates:
                 hint_parts.append("Similar paths: " + ", ".join(candidates[:5]))
         return SearchResult(error=". ".join(hint_parts), total_count=0)

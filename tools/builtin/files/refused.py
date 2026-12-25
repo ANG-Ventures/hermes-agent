@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from tools.builtin.files.operations import Shell
 
 _SEARCH_SECONDS = 60
-_CHECK_SHARE = 60  # an engine run leaves a sixtieth of its time, to check the rows of a run that was cut short
+_CHECK_SECONDS = 1  # what a long engine run leaves, to check the rows of a run that was cut short
 _FOLDS_CASE = sys.platform in ("darwin", "win32")  # as ``deny_key`` compares
 
 
@@ -62,7 +62,7 @@ class SearchCall:
 
 def engine_seconds(deadline: float, limit: float) -> int:
     """How long an engine run may take when it and its read checks must end by ``deadline``, ``limit`` in all."""
-    return max(1, math.ceil(deadline - time.monotonic() - limit / _CHECK_SHARE))
+    return max(1, math.ceil(deadline - time.monotonic() - (_CHECK_SECONDS if limit > 10 else 0)))
 
 
 # --- places -------------------------------------------------------------------------------------
@@ -160,6 +160,15 @@ _GLOB_TOKEN_RE = re.compile(r"\\(?P<escaped>.)|(?P<cls>\[[!^]?\]?[^\]]*\])|(?P<s
 _MOST_GLOBS = 300  # past this many, a file_glob is answered with ``refused_name_globs`` as they are
 
 
+def _stars(token: str, before: str, after: str, in_braces: bool) -> list[str]:
+    """A run of stars as tokens: ``**`` crosses folders only as a whole part of the path."""
+    starts = not before or (in_braces and before[-1] in "{,")
+    ends = not after or (in_braces and not starts and after[0] in ",}")
+    if token != "**" or not (starts or before[-1] == "/") or not (ends or after[0] == "/"):
+        return ["*"]
+    return ["**", "/", "*"] if ends else ["**"]
+
+
 def _without_braces(glob: str) -> Optional[list[list[str]]]:
     """Every sequence of tokens ``glob`` stands for (``{a,b}*`` is ``a*`` and ``b*``); None when rg refuses it
     or there are too many. An empty alternative counts for nothing, as in rg."""
@@ -184,8 +193,12 @@ def _without_braces(glob: str) -> Optional[list[list[str]]]:
             done, before = outer.pop()
             now = [[*start, *option] for start in before for option in options]
         else:
-            token = "/" if token == "\\/" else "*" if token.startswith("***") else token
-            now = [[*start, token] for start in now]
+            options = [["/"] if token == "\\/" else [token]]
+            if match["stars"]:
+                options = [_stars(token, glob[:match.start()], glob[at:], bool(outer))]
+            elif match["cls"] and ord("/") in (_token_bytes(token)[0] or ()):
+                options.append(["/"])  # rg lets a class such as ``[!a]`` cross into a folder
+            now = [[*start, *option] for start in now for option in options]
     return None if outer else now
 
 
@@ -206,7 +219,9 @@ def _token_bytes(token: str) -> list[Optional[set[int]]]:
 
 def _names_in_both(tokens: list[str], spelling: tuple[str, ...]) -> set[tuple[str, ...]]:
     """What the glob ``tokens`` and ``spelling`` both match, as spellings (of bytes, written as Latin-1)."""
-    wanted = [want for token in tokens for want in (["*"] if token[0] == "*" else _token_bytes(token))]
+    wanted: list[str | set[int] | None] = []
+    for token in tokens:
+        wanted += ["*"] if token[0] == "*" else _token_bytes(token)
     name = [part for chars in spelling
             for part in ([chars] if len(chars) > 1 else chars.encode("utf-8").decode("latin-1"))]
 
@@ -215,7 +230,7 @@ def _names_in_both(tokens: list[str], spelling: tuple[str, ...]) -> set[tuple[st
         if at == len(wanted):
             return frozenset([()] if pos == len(name) else [])
         want = wanted[at]
-        if want == "*":
+        if isinstance(want, str):  # a star
             longer = meet(at, pos + 1) if pos < len(name) else ()
             return meet(at + 1, pos) | {(name[pos], *tail) for tail in longer}
         common = "".join(c for c in name[pos] if want is None or ord(c) in want) if pos < len(name) else ""
@@ -237,12 +252,10 @@ def _refused_in_glob(file_glob: str) -> list[str]:
     globs: dict[str, None] = {}
     for tokens in texts or ():
         split = len(tokens) - tokens[::-1].index("/") if "/" in tokens else 0
-        folder, last = "".join(tokens[:split]), tokens[split:]
-        if last == ["**"] and anchored:
-            folder += "**/"  # ``src/**`` reaches every depth
+        folder = ("/" if anchored else "/**/" if split else "") + "".join(tokens[:split])
         for spelling in _refused_spellings():
-            globs.update((f"!{'/' * anchored}{folder}" + _name_glob(both).encode("latin-1").decode("utf-8"), None)
-                         for both in sorted(_names_in_both(last, spelling)))
+            globs.update((f"!{folder}{_name_glob(both).encode('latin-1').decode('utf-8')}", None)
+                         for both in sorted(_names_in_both(tokens[split:], spelling)))
     if texts is None or len(globs) > _MOST_GLOBS:
         globs = dict.fromkeys(f"!{name}" for name in refused_name_globs())
     return [*globs, f"{line}/"] if globs else []

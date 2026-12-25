@@ -1687,6 +1687,7 @@ def test_no_engine_prints_a_row_of_a_refused_place(tmp_path, monkeypatch, lane, 
         "several": (top, f"{home}/vault,{home}"),
     }[spelling]
     ops.shell.run(f"cd {ops.shell.quote(str(cwd))}")
+    record_session_cwd(task, str(cwd))
     # A hidden home is not searched from above.
     expected = set() if spelling == "parent" and name == ".hermes" else {"r.txt", "notes.txt", "mine.txt"}
     for args in (dict(), dict(context=1), dict(output_mode="files_only"), dict(output_mode="count"),
@@ -1724,7 +1725,8 @@ def test_every_place_a_search_skips_is_one_the_read_rules_refuse(tmp_path, monke
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     (tmp_path / "home" / "profiles" / "p").mkdir(parents=True)
-    places = read_denied_places()
+    denied = read_denied_places()
+    places = [*denied.files, *denied.trees]
     assert {tmp_path.resolve() / "home" / rest for rest in ("auth.json", "vault", "skills/.hub", "mcp-tokens")} <= set(places)
     assert [place for place in places if not get_read_block_error(str(place))] == []
 

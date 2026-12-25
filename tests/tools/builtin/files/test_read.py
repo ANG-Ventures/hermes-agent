@@ -385,10 +385,10 @@ def test_refused_files_and_odd_links_do_not_change_similar_files(tmp_path, monke
         (plain / f"a{i:02}.txt").symlink_to(vault / "RFN1.txt")
     (plain / "zebra-lop.txt").symlink_to("zebra-lop.txt")
 
-    def check(path):
+    def check(path, places=None):
         if path.endswith("zebra-lop.txt"):
             raise RuntimeError("Symlink loop")  # as Path.resolve() does before Python 3.13
-        return get_read_block_error(path)
+        return get_read_block_error(path, places)
 
     monkeypatch.setattr("tools.builtin.files.search.get_read_block_error", check)
     (plain / "zebra.txt").write_text("x\n", encoding="utf-8")
