@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from agent.i18n import t
 from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
+from agent.skill_utils import LARGE_SKILL_MD_BYTES
 from agent.thread_scoped_output import thread_scoped_silence
 
 logger = logging.getLogger(__name__)
@@ -622,6 +623,16 @@ _DO_NOT_CAPTURE_BLOCK = (
     "work' as a standalone constraint.\n\n"
 )
 
+# Shared by both prompts, right after the preference order. ``skill_md_bytes`` comes from skill_view
+# above LARGE_SKILL_MD_BYTES, so the reviewer reads the size instead of guessing it.
+_LARGE_SKILL_RULE = (
+    "Large SKILL.md (overrides the order above): skill_view returns `skill_md_bytes` only when that "
+    f"SKILL.md is over {LARGE_SKILL_MD_BYTES:,} bytes. For such a skill, put new detail in a "
+    "`references/` file, extending an existing one when it covers the topic, and change SKILL.md only "
+    "when the edit does not make it longer: fix a wrong sentence in place, or cut text to make room "
+    "for a new always-on rule or pointer.\n\n"
+)
+
 _SKILL_REVIEW_PROMPT = (
     "Review the conversation above and update the skill library. Be ACTIVE — most sessions produce "
     "at least one skill update, even if small. A pass that does nothing is a missed learning "
@@ -673,7 +684,7 @@ _SKILL_REVIEW_PROMPT = (
     "name MUST be at the class level. The name MUST NOT be a specific PR number, error string, "
     "feature codename, library-alone name, or 'fix-X / debug-Y / audit-Z-today' session artifact. "
     "If the proposed name only makes sense for today's task, it's wrong — fall back to (1), (2), "
-    "or (3).\n\n"
+    "or (3).\n\n" + _LARGE_SKILL_RULE +
     "Read-before-write (ENFORCED — skill_manage refuses otherwise): before you patch or edit an "
     "existing skill's SKILL.md, call skill_view(name) for that skill during this review. Before "
     "you overwrite or remove an EXISTING supporting file, call skill_view(name, file_path=...) for "
@@ -726,7 +737,7 @@ _COMBINED_REVIEW_PROMPT = (
     "probes). Add a one-line pointer in SKILL.md so future agents find them.\n"
     "  4. CREATE A NEW CLASS-LEVEL UMBRELLA when nothing exists. Name at the class level — NOT a "
     "PR number, error string, codename, library-alone name, or 'fix-X / debug-Y' session artifact. "
-    "If the name only fits today's task, fall back to (1), (2), or (3).\n\n"
+    "If the name only fits today's task, fall back to (1), (2), or (3).\n\n" + _LARGE_SKILL_RULE +
     "Read-before-write (ENFORCED — skill_manage refuses otherwise): before patching or editing an "
     "existing skill's SKILL.md, call skill_view(name) during this review; before overwriting or "
     "removing an EXISTING supporting file, call skill_view(name, file_path=...) for that exact "

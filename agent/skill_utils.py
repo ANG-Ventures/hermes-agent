@@ -31,6 +31,10 @@ EXCLUDED_SKILL_DIRS = frozenset((
     ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 ))
 
+# Above this, skill_view reports the size and background reviews add detail to references/ instead of
+# SKILL.md (writes are refused at skill_manager_tool.MAX_SKILL_CONTENT_CHARS, 100,000 characters).
+LARGE_SKILL_MD_BYTES = 80_000
+
 # Progressive-disclosure support dirs inside a skill package: loaded explicitly
 # via skill_view(skill, file_path=...), never scanned as standalone skills.
 SKILL_SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))

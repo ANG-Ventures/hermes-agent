@@ -22,6 +22,7 @@ from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS,
+    LARGE_SKILL_MD_BYTES,
     SKILL_SUPPORT_DIRS as _SKILL_SUPPORT_DIRS,
     is_skill_support_path as _is_skill_support_path,
 )
@@ -929,6 +930,13 @@ def _skill_not_found(name: str) -> str:
                  hint="Use skills_list to see all available skills")
 
 
+def _large_skill_md_field(content: str) -> dict:
+    """``skill_md_bytes`` for a SKILL.md over LARGE_SKILL_MD_BYTES, else nothing: the background
+    review prompt sends new detail to references/ when it sees the field."""
+    size = len(content.encode("utf-8", errors="replace"))
+    return {"skill_md_bytes": size} if size > LARGE_SKILL_MD_BYTES else {}
+
+
 def _view_library_skill(name: str, file_path: Optional[str]) -> Optional[str]:
     """Read-only skill_view of a skill in a shared group this profile does not mount (the same
     lookup skill_manage's patch/write_file/remove_file fall back to), so an agent can read what
@@ -958,7 +966,7 @@ def _view_library_skill(name: str, file_path: Optional[str]) -> Optional[str]:
         "library_note": (f"Not mounted by this profile: read from the shared library "
                          f"({skill_dir.parent.name}/). skill_manage patch/write_file/remove_file "
                          "reach it by this name; it is not loaded into this profile."),
-        "linked_files": linked_files or None})
+        "linked_files": linked_files or None, **_large_skill_md_field(content)})
 
 
 def locate_skill(name: str, local_category_name: Optional[str], roots, *,
@@ -1136,7 +1144,8 @@ def skill_view(
             "linked_files": linked_files if linked_files else None,
             "usage_hint": "To view linked files, call skill_view(name, file_path) where file_path is e.g. 'references/api.md' or 'assets/config.yaml'" if linked_files else None,
             **readiness,
-            **readiness_extras}
+            **readiness_extras,
+            **_large_skill_md_field(content)}
         if deps_note:
             result["deps_note"] = deps_note
         _mark_background_review_read(skill_md)
