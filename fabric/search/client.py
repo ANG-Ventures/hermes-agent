@@ -125,7 +125,7 @@ class CentralReads:
                             lambda hit: str(hit.session_id), lambda hit: hit.timestamp or 0.0)
 
     def lcm_grep_all(self, args: Mapping[str, Any], local: Sequence[Mapping[str, Any]]) -> Found:
-        """``lcm_grep`` with ``session_scope: all`` over every conversation: *args* are the tool's own, its times in
+        """``lcm_grep`` over every conversation, or over the one *args* name by ``session_id``: they are the tool's own, its times in
         epoch seconds, and *local* the rows it found in the computer's own ``lcm.db``. A central row has their shape
         with ``store_id`` None: that number names a row of one computer's file, for ``lcm_expand`` there."""
         if args.get("conversation_id"):
@@ -134,6 +134,7 @@ class CentralReads:
                   "sort": _LCM_SORT[args.get("sort") or "recency"],
                   "role_filter": [args["role"]] if args.get("role") else None,
                   "source_filter": [args["source"]] if args.get("source") else None,
+                  "session_ids": [args["session_id"]] if args.get("session_id") else None,
                   "message_from": args.get("time_from"), "message_to": args.get("time_to")}
         return self._merged(wanted, local, _lcm_row, lambda hit: hit["session_id"], lambda hit: hit["timestamp"] or 0.0)
 
