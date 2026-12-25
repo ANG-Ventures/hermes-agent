@@ -154,7 +154,7 @@ def _own_text(typed: Any) -> str:
 
 
 # What an unreadable message counts as: it asks for nothing, and it may have taken an earlier request back.
-_WITHDRAWN = "don't switch"
+WITHDRAWN = "don't switch"
 
 
 def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
@@ -163,7 +163,7 @@ def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
     if forwarded:
         return ()
     if typed is None:
-        return (Said(_WITHDRAWN),)
+        return (Said(WITHDRAWN),)
     return (Said(_own_text(typed), tuple(os.path.basename(str(p)) for p in own_media or ())),)
 
 

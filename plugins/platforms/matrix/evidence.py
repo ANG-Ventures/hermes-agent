@@ -92,10 +92,14 @@ def typed_text(content: dict, text: str) -> str | None:
 
 def media_caption(content: dict, text: str) -> str | None:
     """``typed_text`` of a media event's body as the turn shows it (*text*), "" without a caption: a body is one only
-    beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
+    beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like, unless it may hold
+    a quotation: None then too, as his words beside it may take a request back."""
+    if not text:
+        return ""
+    words = typed_text(content, text)
     name = content.get("filename")
     captioned = name and isinstance(name, str) and name not in (content.get("body"), text)
-    return typed_text(content, text) if captioned else ""
+    return words if words is None or captioned else ""
 
 
 def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None = None) -> dict | None:

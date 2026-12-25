@@ -64,6 +64,23 @@ async def test_a_matrix_message_with_a_quotation_asks_for_nothing(tmp_path, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body,html,extra,counts", [
+    (f"{Q}{DECLINE}", None, REPLY, False), (f"{Q}{DECLINE}", f"{BLOCK}{DECLINE}", REPLY, False),
+    (f"hello\n{DECLINE}", f"<blockquote>hello</blockquote>{DECLINE}", {}, False),
+    ("clip.ogg", None, REPLY, True), (None, None, {}, True),
+], ids=["body", "body and html", "html", "no quotation", "no body"])
+async def test_a_matrix_clip_with_a_quotation_and_no_filename(tmp_path, monkeypatch, x, body, html, extra, counts):
+    """Without a ``filename`` the body is the file's name, but one that quotes someone may hold a decline."""
+    a = x.adapter()
+    a._download_and_cache_media = AsyncMock(return_value="/tmp/clip.ogg")
+    content = {"msgtype": "m.audio", "url": "mxc://example.org/v", "org.matrix.msc3245.voice": {}, "body": body,
+               **({"formatted_body": html} if html else {}), **extra}
+    await a._handle_media_message("!room:example.org", "@alice:example.org", "$v", 0, content,
+                                  extra.get("m.relates_to", {}), "m.audio", mention_claimed=True)
+    await _check(tmp_path, monkeypatch, _got(a), counts, said=ASK)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("caption", [False, True], ids=["text", "caption"])
 @pytest.mark.parametrize("html", [None, f"<p>Switch to <strong>{M}</strong></p>"], ids=["plain", "html"])
 async def test_a_matrix_reply_without_a_quotation_still_counts(tmp_path, monkeypatch, x, html, caption):
@@ -165,7 +182,8 @@ async def test_a_quote_after_a_command_and_the_bots_address(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("text", ["@" + "/" * 100_000, "@" + "a/" * 50_000, "@a " * 33_000, "@a" + " " * 100_000 + "x",
                                   "/queue " + "@a " * 33_000, "/queue " + "edit 1 " * 14_000, "no, " * 25_000,
-                                  "don't switch" + " it" * 33_000 + " x", "don't switch" + ", " * 50_000 + "x"],
+                                  "don't switch" + " it" * 33_000 + " x", "don't switch" + ", " * 50_000 + "x",
+                                  "don't" + " " * 100_000 + "x", "don't" + " to that" * 12_500 + " x"],
                          ids=lambda t: t[:14].strip())
 def test_a_long_message_is_read_in_linear_time(text):
     started = time.process_time()
@@ -214,8 +232,10 @@ async def test_a_queue_edit_is_a_later_message_than_the_items_voice_note(tmp_pat
     *((text, False) for text in (
         "don't switch", "no, do not switch yet.", "/steer don't switch", "/steer @bot don't switch",
         "!queue edit 1 don't switch", "/queue @bot edit 1 don't switch", "/queue edit 1 @bot don't switch",
-        "@bot, don't switch", "don't switch, please", "don't switch models", "don't switch to it, please.")),
-    ("don't switch the lights off", True), ("don't switch to it yet, first check the lights", True)])
+        "@bot, don't switch", "don't switch, please", "don't switch models", "don't switch to it, please.",
+        "don't switch to that", "Don\u2019t switch to this.", "do not change to that yet", "no, don't", "No, please don't!", "don't")),
+    ("don't switch the lights off", True), ("don't switch to it yet, first check the lights", True),
+    ("no, don't restart the lights", True), ("don't switch to that lamp", True)])
 async def test_a_later_steer_that_only_says_dont_switch(tmp_path, monkeypatch, later, counts):
     rig = _voice_rig(tmp_path, monkeypatch, None)
     _r, agent = _turn(rig, "check the tablets")
@@ -223,6 +243,37 @@ async def test_a_later_steer_that_only_says_dont_switch(tmp_path, monkeypatch, l
     _steer(rig, agent, later)
     out = await rig.call(action="set", model=M)
     assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), out
+
+
+# A batch of his own quick messages (the REAL batcher) asks for nothing, and takes an earlier request back
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch,recorded,counts", [
+    (("wait", DECLINE), True, False), (("wait", "don't switch"), True, False), (("wait", ASK), True, False),
+    (("wait", DECLINE), False, True),
+], ids=["declined by name", "declined", "asked", "nobody recorded it"])
+async def test_a_batched_steer_takes_the_request_back(tmp_path, monkeypatch, batch, recorded, counts):
+    rig = _voice_rig(tmp_path, monkeypatch, None)
+    _r, agent = _turn(rig, "check the tablets")
+
+    async def steer_batch():
+        events = [_typed(text, message_id=f"b{i}") for i, text in enumerate(batch)]
+        for event in events:
+            event._said = event._said if recorded else None
+            rig.adapter._enqueue_text_event(event)
+        key = rig.adapter._text_batch_key(events[0])
+        merged = rig.adapter._pending_text_batches.pop(key)
+        rig.adapter._pending_text_batch_tasks.pop(key).cancel()
+        assert merged.inbound_merged and all(text in merged.text for text in batch)
+        assert rig.runner._try_agent_verb(agent, "steer", merged.text, rig.ka, event=merged) and agent._drain_pending_steer()
+    await steer_batch()
+    assert _model_refused(await rig.call(action="set", model=M))   # never a request
+    _steer(rig, agent, ASK)
+    await steer_batch()
+    out = await rig.call(action="set", model=M)
+    assert (out.get("status") == "queued") if counts else (_model_refused(out) and rig.nothing_queued()), out
+    if not counts:
+        _steer(rig, agent, ASK)      # asked again: it counts
+        assert (await rig.call(action="set", model=M)).get("status") == "queued"
 
 
 # 7. caae18cb58af, ruled by-design: ``>>>`` quotes to the end of the message on every platform, also in a code block
