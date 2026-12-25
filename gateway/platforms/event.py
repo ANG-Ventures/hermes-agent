@@ -15,7 +15,6 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, cast
 
 from gateway import inbound_record
-from gateway.config import Platform
 from gateway.session import SessionSource
 
 logger = logging.getLogger(__name__)
@@ -349,14 +348,11 @@ class MessageEvent:
         return None
 
     def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
-        """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* and
-        *forwarded* may be functions that read it. A failure here records nothing (no consent) and never costs the
-        message."""
+        """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* may be a
+        function that reads it. A failure here records nothing (no consent) and never costs the message."""
         self._said = None
         try:
-            self._said = inbound_record.said(typed() if callable(typed) else typed, own_media,
-                                             forwarded=forwarded() if callable(forwarded) else forwarded,
-                                             discord=self.source.platform == Platform.DISCORD)
+            self._said = inbound_record.said(typed() if callable(typed) else typed, own_media, forwarded=forwarded)
         except Exception as exc:  # health: allow BLE001 -- any recording failure must let the message through; no traceback, it can quote the text
             logger.warning("sender's words not recorded for message %s: %s", self.message_id, type(exc).__name__)
 

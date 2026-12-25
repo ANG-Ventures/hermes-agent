@@ -142,28 +142,22 @@ class Said(NamedTuple):
     heard: tuple = ()
 
 
-# A quoted line in typed text (``> ``). The first one may follow the bot's address and the command that lead the
-# message (``@bot > ...``, ``/queue > ...``, ``/queue @bot > ...``, ``/queue edit 1 > ...``).
-_ADDRESS = r"@[^\s>@]+\s*"
-_LEAD = rf"\A\s*(?:{_ADDRESS})*(?:[/!]\S+\s+(?:{_ADDRESS}|(?:add|(?:edit|set)\s+\d+)\s+)*)?"
-_QUOTED = re.compile(rf"(?:^[ \t]*|{_LEAD})>.*", re.MULTILINE | re.IGNORECASE)
-# Discord alone: ``>>> `` quotes to the end of the message, but not inside a closed code block (a Python prompt).
-_DISCORD_QUOTED = re.compile(rf"(?P<code>(?<!\\)```[\s\S]*?```)|(?:^[ \t]*|{_LEAD})>(?:>>[\s\S]*|.*)",
-                             re.MULTILINE | re.IGNORECASE)
+# A quoted block in typed text: ``> `` lines, and Discord's ``>>> `` to the end of the message. The first one may
+# follow the bot's address and the command that lead the message (``@bot > ...``, ``/queue @bot edit 1 > ...``).
+_ADDRESS = r"@[^\s>@]+(?:\s+|(?=>))"
+LEAD = rf"\A\s*(?:{_ADDRESS})*(?:[/!]\S+\s+(?:{_ADDRESS}|(?:add|(?:edit|set)\s+\d+)\s+)*)?"
+_QUOTED = re.compile(rf"(?:^[ \t]*|{LEAD})(?:>>>[\s\S]*|>.*)", re.MULTILINE | re.IGNORECASE)
 
 
-def _own_text(typed: Any, discord: bool) -> str:
-    typed = typed or ""
-    if discord:
-        typed = _DISCORD_QUOTED.sub(lambda m: m["code"] or "", typed)
-    return _QUOTED.sub("", typed)
+def own_text(typed: Any) -> str:
+    return _QUOTED.sub("", typed or "")
 
 
-def said(typed: Any, own_media: Any = (), *, forwarded: Any = False, discord: bool = True) -> tuple:
+def said(typed: Any, own_media: Any = (), *, forwarded: Any = False) -> tuple:
     """``MessageEvent._said`` of one platform message; a forward or a quoted block holds none of its sender's words.
-    ``discord``: read ``>>>`` as Discord does."""
-    return () if forwarded else (
-        Said(_own_text(typed, discord), tuple(os.path.basename(str(p)) for p in own_media or ())),)
+    *typed* None: he typed words that cannot be told from others', so nothing counts (they may withdraw his clip)."""
+    clips = tuple(os.path.basename(str(p)) for p in own_media or ())
+    return () if forwarded or typed is None else (Said(own_text(typed), clips),)
 
 
 def heard(event: Any, clips: Any) -> None:

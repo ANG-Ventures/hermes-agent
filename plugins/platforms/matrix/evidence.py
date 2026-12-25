@@ -70,7 +70,8 @@ def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
 
 
 _REPLY_HTML = re.compile(r"\A\s*<mx-reply>.*?</mx-reply>", re.DOTALL | re.IGNORECASE)
-_LINE_TAG = re.compile(r"<(?:br|/?(?:p|div|li|[uo]l|pre|h\d))\b[^<>]*>", re.IGNORECASE)
+_QUOTE_TAG = re.compile(r"<(?:blockquote|mx-reply)", re.IGNORECASE)
+_LINE_TAG = re.compile(r"<(?:br|hr|/?(?:p|div|li|[uo]l|pre|tr|h\d))\b[^<>]*>", re.IGNORECASE)
 _TAG = re.compile(r"<[^<>]*>")
 
 
@@ -79,23 +80,32 @@ def is_forwarded(content: dict) -> bool:
     return any("forward" in str(k).lower() for k in content)
 
 
-def typed_text(content: dict, text: str) -> str:
-    """*text* when the sender typed all of it, else "". A quotation that only the HTML marks (``| `` lines, or a
-    second line without ``> ``) cannot be told from his words in the body, so a ``<blockquote>`` outside the leading
-    reply fallback leaves none of them. Beside that fallback his words are read from the HTML after it: the body's
-    copy of the quote can hold lines without ``> `` too."""
+def forwarded_or_unread(event: Any, pending: bool) -> bool:
+    """For an event with no record: the SDK marked it forwarded, or its marks cannot be read."""
+    return _trust(event, pending)[::2] != (True, False)
+
+
+def typed_text(content: dict, text: str, strip_mention: Any = str) -> str | None:
+    """*text* when the sender typed all of it, None when his words cannot be told from a quote's: the HTML marks one
+    outside the leading reply fallback, or a reply's body has one and the HTML no fallback. Beside the fallback, the
+    last lines of *text*: exactly those the HTML has after it (it never adds a line), and none with a ``>``."""
     html = content.get("formatted_body")
     own, fallback = _REPLY_HTML.subn("", html) if isinstance(html, str) else ("", 0)
-    if "<blockquote" in own.lower():
-        return ""
-    return html_lib.unescape(_TAG.sub("", _LINE_TAG.sub("\n", own))) if fallback else text
+    quote = _QUOTE_TAG.search(own) or (not fallback and content["body"].lstrip().startswith(">")
+                                       and "m.in_reply_to" in (content.get("m.relates_to") or {}))
+    if not text or not (quote or fallback):
+        return text
+    his, kept = ([line for raw in words.splitlines() if (line := strip_mention(" ".join(raw.split())))] for words in (
+        html_lib.unescape(_TAG.sub("", _LINE_TAG.sub("\n", own))), inbound_record.own_text(text)))
+    return "\n".join(his) if not quote and his and his == kept[-len(his):] and ">" not in "".join(his) else None
 
 
-def media_caption(content: dict, text: str) -> str:
-    """*text* (the media event's body as the turn shows it) when the sender typed it, else "". A body is a caption
-    only beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
+def media_caption(content: dict, text: str, strip_mention: Any = str) -> str | None:
+    """``typed_text`` of a media event's body as the turn shows it (*text*), "" without a caption: a body is one only
+    beside a different ``filename`` (MSC2530); alone it is the file's name, whatever it looks like."""
     name = content.get("filename")
-    return typed_text(content, text) if name and isinstance(name, str) and name not in (content.get("body"), text) else ""
+    captioned = name and isinstance(name, str) and name not in (content.get("body"), text)
+    return typed_text(content, text, strip_mention) if captioned else ""
 
 
 def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None = None) -> dict | None:

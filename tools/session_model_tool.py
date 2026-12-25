@@ -26,6 +26,7 @@ import os
 import re
 import sys
 
+from gateway.inbound_record import LEAD
 from tools.registry import registry, tool_error
 
 # Consent: every change needs the user's own words in THIS turn's message, not negated. The words
@@ -119,9 +120,8 @@ def _turn_texts(runner, session_key: str) -> list:
 _SETTING_NOUNS = {"speed": r"speed|priority|fast mode", "effort": r"reasoning|effort|thinking", "model": r"model"}
 # A whole message that only takes the request back ("don't switch", "/queue edit 1 no, do not change it yet"): it names
 # no setting.
-_BARE_DECLINE = re.compile(r"^\s*(?:@\S+\s+)*(?:/\S+\s+(?:(?:edit|set)\s+\d+\s+)?)?"
-                           r"(?:(?:no|wait|actually|sorry|please)[\s,.!]+)*(?:don['\u2019]?t|do not)\s+(?:switch|change)"
-                           r"(?:\s+(?:it|that|this|anything|yet|now|please))*[\s.!]*$", re.I)
+_BARE_DECLINE = re.compile(LEAD + r"(?:(?:no|wait|actually|sorry|please)[\s,.!]+)*(?:don['\u2019]?t|do not)\s+(?:switch|change)"
+                           r"(?:[\s,]+(?:(?:to\s+)?it|that|this|anything|models|yet|now|please))*[\s.!]*$", re.I)
 _LEFT_ALONE = re.compile(r"^\s*(?:\w+\s+)?(?:alone|as[- ]is|unchanged|the same)\b", re.I)
 
 
