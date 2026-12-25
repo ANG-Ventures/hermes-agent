@@ -105,6 +105,8 @@ def slot_id(model: str) -> str:
     """A slot name (``opus``) as the id the fleet registry gives it today; any other value unchanged.
 
     The scratch home has no slot view, and the probes compare served ids, so the id is fixed here."""
+    if model.startswith("claude-"):  # an exact id needs no slot view
+        return model
     view = json.loads(PROD_SLOTS.read_text(encoding="utf-8-sig"))
     return view.get("slots", view).get(model, model)
 

@@ -76,6 +76,8 @@ def _set_ttl(node, ttl: str) -> int:
 def slot_id(model: str) -> str:
     """A slot name (``opus``) as the id the fleet registry gives it today, so result rows name the model
     that ran. Read from the real home: a scratch HERMES_HOME has no slot view. Any other value unchanged."""
+    if model.startswith("claude-"):  # an exact id needs no slot view
+        return model
     view = json.loads((Path.home() / ".hermes/config/model-slots.json").read_text(encoding="utf-8-sig"))
     return view.get("slots", view).get(model, model)
 
